@@ -22,9 +22,10 @@ import { ACP_TOOLS_ANTHROPIC } from "../src/compress-tool.ts";
 // model-visible id anywhere; the per-call override path survives purely as
 // legacy compat for models trained on the old schema. Covered here: manifest
 // schema (id-free), zero id in the wire system part, first-call routing
-// (peekSession fallback), unknown-id rejection, sticky plugin-mode flip via
-// successful-tool evidence, and the shim's per-call routing / arg stripping /
-// adoption guard / id-less forwarding (proxy-side routing, #1685).
+// (peekSession fallback), unknown-id rejection, ownership flip only on
+// host-stamped evidence (#9339: conversationId-only executions stay
+// non-binding), and the shim's per-call routing / arg stripping / adoption
+// guard / id-less forwarding (proxy-side routing, #1685).
 
 function listen(server: http.Server): Promise<void> {
     if (server.listening) return Promise.resolve();
@@ -269,7 +270,7 @@ test("canonical pfa-* id (derived, not the client's own) routes to the right ses
     }
 });
 
-test("successful MCP tool execution flips a wire-mode session to plugin mode (evidence-based)", async () => {
+test("#760b/#9339: only a host-stamped tool execution flips a wire-mode session to plugin mode; a conversationId-only call stays non-binding", async () => {
     const rig = await startRig();
     try {
         await postModel(rig, "conv-ev-a");
@@ -277,13 +278,26 @@ test("successful MCP tool execution flips a wire-mode session to plugin mode (ev
         await waitFor(() => rig.upstreamBodies.length >= 2, "two upstream bodies");
         // Neither is bound yet — both wire mode.
         assert.notEqual((await statusOf(rig, "conv-ev-a")).pluginAgent, "mcp", "A starts in wire mode");
-        // A successful tool call against A flips ONLY A.
+        // A conversationId-only call is an explicit session-targeted
+        // diagnostic/repair operation (#9339): it executes, but claims NO
+        // tool-delivery ownership, so the next headerless request keeps the
+        // injected ACP tools.
         const r = await toolCall(rig, "conv-ev-a");
         assert.equal(r.status, 200, `tool call succeeded: ${JSON.stringify(r.data)}`);
         const stA = await statusOf(rig, "conv-ev-a");
-        assert.equal(stA.pluginAgent, "mcp", "session flipped to plugin mode after its own MCP tool execution");
+        assert.notEqual(stA.pluginAgent, "mcp", "a conversationId-only call must not flip ownership (#9339)");
         const stB = await statusOf(rig, "conv-ev-b");
         assert.notEqual(stB.pluginAgent, "mcp", "sibling without a tool call stays wire mode");
+        // A host-stamped native caller (#2072/#2024) IS host identity evidence:
+        // the evidence-based flip still binds ONLY that session.
+        const native = await fetch(rig.proxyUrl("/__bili/plugin/tool"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ conversationId: "conv-ev-a", tool: "acp_status", args: {}, nativeCaller: true }),
+        });
+        assert.equal(native.status, 200, "host-stamped call succeeded");
+        assert.equal((await statusOf(rig, "conv-ev-a")).pluginAgent, "mcp", "session flipped to plugin mode after its own host-stamped tool execution");
+        assert.notEqual((await statusOf(rig, "conv-ev-b")).pluginAgent, "mcp", "sibling untouched");
     } finally {
         await rig.closeAll();
     }
@@ -323,7 +337,7 @@ function byId(lines: string[], n: number): Record<string, unknown> {
     return JSON.parse(lines.find((l) => (JSON.parse(l) as { id?: number }).id === n) ?? "{}");
 }
 
-test("shared shim, no env/meta id: per-call ids route two sessions independently and flip them to plugin mode", async () => {
+test("shared shim, no env/meta id: per-call ids route two sessions independently and stay non-binding (#9339)", async () => {
     const rig = await startRig();
     const h = spawnShell({
         BILI_MCP_PROXY: rig.proxyUrl(""),
@@ -357,9 +371,8 @@ test("shared shim, no env/meta id: per-call ids route two sessions independently
         await postModel(rig, "conv-mcp-b");
         h.send({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "acp_status", arguments: { conversation_id: canonicalOf("conv-mcp-b") } } });
         // Await the tool result BEFORE B's next request: real agents only
-        // resume the model loop after the tool call returns, and the
-        // evidence-based flip lands synchronously inside that call — the test
-        // must mirror that order.
+        // resume the model loop after the tool call returns — the test must
+        // mirror that order.
         await waitFor(() => h.lines.some((l) => (JSON.parse(l) as { id?: number }).id === 4), "per-call acp_status(B)");
         await postModel(rig, "conv-mcp-b");
         const callB = byId(h.lines, 4) as { result?: { content?: { text?: string }[]; isError?: boolean } };
@@ -369,20 +382,23 @@ test("shared shim, no env/meta id: per-call ids route two sessions independently
         // A's first request: wire mode — ephemeral compress tool injected, zero id bytes.
         assert.ok(toolNames(rig.upstreamBodies[0]).includes("compress"), "wire request carries the ephemeral compress tool");
         assert.doesNotMatch(sysText(rig.upstreamBodies[0]), /Your bili conversation id/, "no id in wire mode (#1685)");
-        // A's second request arrives AFTER the tool call landed:
-        // pure plugin mode — no ephemeral tools, still zero id bytes.
-        assert.ok(!toolNames(rig.upstreamBodies[2]).includes("compress"), "post-tool-call request drops the ephemeral compress tool");
-        assert.doesNotMatch(sysText(rig.upstreamBodies[2]), /Your bili conversation id/, "no id in plugin mode either (#1685)");
+        // A's second request arrives AFTER the per-call tool call landed: the
+        // call carried only a model-transcribed conversation id — no host
+        // identity (#9339), so ownership stays unclaimed and the wire
+        // injection remains in place; still zero id bytes.
+        assert.ok(toolNames(rig.upstreamBodies[2]).includes("compress"), "non-binding per-call execution keeps the injected compress tool (#9339)");
+        assert.doesNotMatch(sysText(rig.upstreamBodies[2]), /Your bili conversation id/, "no id in wire mode either (#1685)");
         // B's requests never carry A's id — no cross-talk (trivially true now,
         // but pins the zero-injection invariant per session).
         assert.doesNotMatch(sysText(rig.upstreamBodies[3]), /Your bili conversation id/);
 
-        // Sticky plugin-mode flip, and the untouched sibling stays wire mode.
+        // No plugin-mode flip from a conversationId-only call: both sessions
+        // stay wire mode; unrelated sessions were never involved.
         const stA = await statusOf(rig, "conv-mcp-a");
         assert.equal(stA.ok, true);
-        assert.equal(stA.pluginAgent, "mcp", "A flipped to plugin mode via successful-tool evidence");
+        assert.notEqual(stA.pluginAgent, "mcp", "a per-call id without host identity stays non-binding (#9339)");
         const stB = await statusOf(rig, "conv-mcp-b");
-        assert.equal(stB.pluginAgent, "mcp", "B flipped independently");
+        assert.notEqual(stB.pluginAgent, "mcp", "B stays non-binding too");
         const stOther = await statusOf(rig, "conv-other");
         assert.notEqual(stOther.pluginAgent, "mcp", "unrelated session NOT flipped (evidence flip touches only the session whose own tool ran)");
 
@@ -455,9 +471,9 @@ test("shim: per-call id strips the forwarded arg, routes on the body field, neve
         assert.equal(callX.result?.isError, false);
         assert.equal(callX.result?.content?.[0]?.text, "fine");
 
-        // No lazy registration for per-call ids anymore — the sticky flip comes
-        // from successful-tool evidence inside the call, not from a registration
-        // a raw-client-id request would never consume.
+        // No lazy registration for per-call ids — the call is an explicit
+        // session-targeted operation and claims no ownership (#9339), so there
+        // is no registration a raw-client-id request would consume.
         assert.equal(posts.filter((p) => p.url.startsWith("/__bili/plugin/register")).length, 0, "no lazy registration issued for a per-call id");
         const toolPost = posts.find((p) => p.url.startsWith("/__bili/plugin/tool") && p.body.conversationId === "X");
         assert.equal(toolPost?.body.conversationId, "X", "routes on the body-level field");

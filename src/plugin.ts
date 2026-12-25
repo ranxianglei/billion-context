@@ -2968,12 +2968,20 @@ export async function handlePluginTool(
     }
     releaseInFlight(session);
     if (result === undefined) return;
-    // #760b: evidence-based plugin-mode flip. A successful MCP tool execution proves
-    // this session's host owns the bili compression tools, so bind it to plugin mode
-    // (sticky) — the next model request stops injecting the duplicate ephemeral wire
-    // tools. Guarded: only flips a session with NO existing agent binding, never
-    // overriding a pi/omp/opencode plugin or a launcher-registered agent.
-    if (typeof session.metadata.pluginAgent !== "string") {
+    // #760b/#9339: plugin-mode ownership is claimed only on host tool-delivery
+    // evidence — a host-stamped per-call identity (nativeCaller, #2024/#2072), a
+    // host tool_use id this proxy witnessed in the caller's own stream (#4580),
+    // or an outbound witness of this exact call in this session (#1685). An
+    // explicit session-targeted call carrying only a conversationId (the manual
+    // acp_status diagnosis / compress repair flow) executes against the session
+    // but stays NON-BINDING: it says nothing about what the host declared to the
+    // model, and treating it as proof (the old #760b flip) stamped
+    // metadata.pluginAgent="mcp" on a headerless proxy session, so the next
+    // proxy request read pluginMode and silently stopped injecting the ACP tools
+    // (#9339). Guarded as before: never overrides a pi/omp/opencode plugin or a
+    // launcher-registered agent, and never clears a binding an older build wrote.
+    const hostToolDelivery = nativeCaller || toolUseSession !== undefined || witnessIds.has(session.id);
+    if (typeof session.metadata.pluginAgent !== "string" && hostToolDelivery) {
         session.metadata.pluginAgent = "mcp";
     }
     markDirty(session);

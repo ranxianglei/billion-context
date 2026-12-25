@@ -9,8 +9,9 @@
 // concurrent conversations (no env/meta session at all): every tool accepts an
 // optional conversation_id argument the model copies from the proxy's notes,
 // which overrides the default binding for that one call only. No registration
-// is issued for per-call ids — the proxy resolves them directly and flips the
-// target session to plugin mode on successful execution.
+// is issued for per-call ids — the proxy resolves them directly; the per-call
+// id alone is an explicit session-targeted call and claims no tool-delivery
+// ownership (#9339).
 // #2024: a fifth channel for hosts that stamp per-call MACHINE metadata —
 // Codex ≥0.160 puts the real thread id on every tools/call at _meta.threadId
 // (codex-rs core/src/mcp_tool_call.rs with_mcp_tool_call_ids_meta; its
