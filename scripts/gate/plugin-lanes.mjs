@@ -1084,6 +1084,29 @@ async function runLane(agent, recipe) {
       record(agent, `egress DB rows row-for-row (>=${marathonMinFolds} folds)`, a.status === 0, lines.slice(-2).join(" | ").slice(0, 200));
     }
   }
+  // ---- generic eg-mode DB calibration (any eg-on lane, not just fold marathons) ----
+  // User-enumerated eg-on invariants (eg<->state join, post-compression summary,
+  // nudge sanity, rid/op_seq density, U audit, misc reconciliation) run against ANY
+  // recorded egress session. Complements egress-db-assert.mjs (marathon rigor) and
+  // review-db-assert.mjs (review R1..R8). SKIPs (exit 2) when the plane was never
+  // recorded for this lane. Runs after the marathon verdict, before proxy teardown.
+  if (snapbaseOn()) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const egDbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+    if (fs.existsSync(egDbFile)) {
+      const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), egDbFile, "--json", ...(recipe.marathon ? ["--fold-workload"] : [])], { encoding: "utf8", timeout: 60_000 });
+      if (egA.status !== 2) {
+        let egSummary = "unparseable verdict";
+        try {
+          const j = JSON.parse(egA.stdout);
+          const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+          const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+          egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+        } catch {}
+        record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
+      }
+    }
+  }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   activeRec.delete(agent);
@@ -1344,6 +1367,23 @@ async function runReviewLane(agent, recipe) {
     } else {
       record(agent, "review ledger verdict (R1..R8)", false,
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
+    }
+  }
+  // ---- generic eg-mode DB calibration (user-enumerated eg-on invariants) ----
+  // Same generic eg<->state reconciliation as runLane: join, post-compression
+  // summary, nudge sanity, rid/op_seq density, U audit, misc. Complements the
+  // review R1..R8 verdict above. SKIPs (exit 2) when the plane never recorded.
+  if (snapbaseOn() && biliDb && fs.existsSync(biliDb)) {
+    const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), biliDb, "--json"], { encoding: "utf8", timeout: 60_000 });
+    if (egA.status !== 2) {
+      let egSummary = "unparseable verdict";
+      try {
+        const j = JSON.parse(egA.stdout);
+        const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+        const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+        egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+      } catch {}
+      record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
     }
   }
 }
