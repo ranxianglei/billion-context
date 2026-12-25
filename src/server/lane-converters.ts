@@ -564,6 +564,14 @@ const responsesAdapter: WireLaneAdapter = {
             if (chainWarn) a.log("warn", `[${a.session.id}] ${chainWarn}`);
             delete body.previous_response_id;
         }
+        // #9382: under the egress plane the responses protocol may chain via
+        // previous_response_id (the delta lane), which requires the upstream to
+        // persist the referenced response. Clients that send store=false (e.g.
+        // codex) would 404 on the chain ("Response with id ... not found").
+        // Force store=true so the response a later delta CONTINUE references is
+        // persisted. The client receives its response unchanged; only upstream
+        // storage is enabled.
+        if (egressPlaneGateOn()) body.store = true;
         delete body.instructions;
         return body;
     },
