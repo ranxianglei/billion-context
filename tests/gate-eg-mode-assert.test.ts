@@ -152,3 +152,47 @@ test("nudge should-have-folded check FAILS only under --fold-workload (record-on
   assert.ok(nudgeCheckF, "nudge check missing: " + withFlag.output);
   assert.equal(nudgeCheckF.pass, false, "nudge check should FAIL under --fold-workload with 0 folds: " + nudgeCheckF.detail);
 });
+
+test("an explicit --session that matches no flow rows SKIPs instead of false-FAILing", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-badsess-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, validSession);
+  const { status, json, output } = runScript(dbPath, ["--session", "no-such-session"]);
+  assert.equal(status, 2, "wrong --session must SKIP (exit 2), not FAIL: " + output);
+  assert.equal(json?.verdict, "SKIP");
+});
+
+test("--max-u rejects a non-integer value", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-maxu-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, validSession);
+  const res = spawnSync(process.execPath, [SCRIPT, dbPath, "--max-u", "abc"], { encoding: "utf8", timeout: 60000 });
+  assert.equal(res.status, 2, "bad --max-u must exit 2: " + (res.stdout ?? "") + (res.stderr ?? ""));
+  assert.match(res.stderr ?? "", /non-negative integer/);
+});
+
+test("scopes to a single session and does not mix rid spaces across sessions", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-multisess-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  const ins = (db: DatabaseSync, sess: string, op: number, rid: number) =>
+    db.prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, type, direction, payload, bytes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run(sess, op, "I", rid, sess + rid, "text", "req", JSON.stringify({ after: rid - 1 }), JSON.stringify({ id: sess + rid, role: "user" }), T0 + op);
+  buildDb(dbPath, (db) => {
+    // alpha = dominant (5 dense I rows rids 0..4); beta = fewer rows with a rid gap [0,1,3].
+    for (let rid = 0; rid <= 4; rid++) ins(db, "alpha", rid + 1, rid);
+    ins(db, "beta", 1, 0); ins(db, "beta", 2, 1); ins(db, "beta", 3, 3);
+  });
+  // Default scopes to the dominant session (alpha): dense -> PASS. If rid spaces
+  // were mixed, rid 0 would appear in both sessions (a duplicate) and check4 would
+  // false-FAIL — so this also proves no cross-session rid mixing.
+  const def = runScript(dbPath);
+  assert.equal(def.status, 0, "dominant session alpha is dense -> PASS: " + def.output);
+  assert.equal(def.json?.session, "alpha", "should scope to the dominant session: " + def.output);
+  // Explicit --session beta: beta's rid gap [0,1,3] -> FAIL density.
+  const beta = runScript(dbPath, ["--session", "beta"]);
+  assert.equal(beta.status, 1, "beta has a rid gap -> FAIL: " + beta.output);
+  assert.equal(beta.json?.session, "beta");
+});

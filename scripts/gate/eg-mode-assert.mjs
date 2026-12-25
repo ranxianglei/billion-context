@@ -36,7 +36,9 @@ const has = (flag) => args.includes(flag);
 const dbPath = args.find((a) => !a.startsWith("--") && a !== argOf("--session", ""));
 if (!dbPath) { console.error("usage: eg-mode-assert.mjs <index.db> [--json] [--session <id>] [--max-u N]"); process.exit(2); }
 const JSON_OUT = has("--json");
-const MAX_U = Number(argOf("--max-u", "8"));
+const MAX_U_RAW = argOf("--max-u", "8");
+const MAX_U = Number(MAX_U_RAW);
+if (!Number.isInteger(MAX_U) || MAX_U < 0) { console.error("--max-u must be a non-negative integer, got: " + MAX_U_RAW); process.exit(2); }
 const FOLD_WORKLOAD = has("--fold-workload");
 
 const db = new DatabaseSync("file:" + dbPath + "?mode=ro", { readOnly: true });
@@ -62,6 +64,16 @@ const blockState = db.prepare("SELECT block_id, pos, op_seq, flow_op_seq, payloa
 const usage = db.prepare("SELECT op_seq, row_type, at, payload FROM egress_usage WHERE session_id=? ORDER BY op_seq ASC").all(sess);
 const ext = db.prepare("SELECT key, value_json FROM session_ext WHERE session_id=?").all(sess);
 const extMap = new Map(ext.map((r) => [r.key, r.value_json]));
+
+// An explicit --session that matches no egress_flow rows is a caller error
+// (typo / wrong session id): SKIP with a clear reason rather than false-FAILing
+// the density check on an empty "NOTHING RECORDED" projection.
+if (sessArg && flow.length === 0) {
+  if (JSON_OUT) console.log(JSON.stringify({ verdict: "SKIP", reason: "session " + sessArg + " has no egress_flow rows (wrong --session?)" }));
+  else console.log("SKIP — session " + sessArg + " has no egress_flow rows (wrong --session?)");
+  db.close();
+  process.exit(2);
+}
 
 const flowI = flow.filter((r) => r.row_type === "I");
 const flowD = flow.filter((r) => r.row_type === "D");
