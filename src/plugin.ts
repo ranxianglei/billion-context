@@ -14,6 +14,7 @@ import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
+import { clearResponsesAnchor } from "./server/responses-lane.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
@@ -2807,6 +2808,16 @@ export async function handlePluginTool(
                 // Credit was already applied to lastInputTokens by the tool; do not net it twice.
                 const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) : 0;
                 recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
+            }
+            // #9371: a compress fold re-anchored the conversation. The responses lane's position
+            // anchor (a confirmed item count) cannot detect the replacement on its own — the
+            // re-rendered length can coincidentally equal the old count — so clear it here: the
+            // next turn full-replays from the folded conversation. Lane-agnostic and protocol-
+            // independent (the threads THREADS_REANCHOR_KEY is egress-gated and never fires under
+            // the egress-off suites); a cleared anchor makes the next response turn mode:"create",
+            // the correct recovery for any fold.
+            if ((toolResult.outcome === "applied" || toolResult.outcome === "partial") && (toolResult.blocksCreated ?? 0) > 0) {
+                clearResponsesAnchor(session.id, deps.log);
             }
             // #8887: a compress on an egress-plane session folds the branch, but the fold must be
             // booked into the flow table HERE — not deferred to the next model turn. The kernel

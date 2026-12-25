@@ -21,6 +21,7 @@ import { validateResponsesWsCreate } from "./wire-contract-fakes.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { peekSession } from "../src/session.ts";
+import { enterSessionContext } from "../src/logger.ts";
 import { BILI_ACP_TOOLS_RESPONSES } from "../src/compress-tool.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { createOpencodeV2Setup, type V2HttpRequestEvent } from "../src/agent/opencode-v2.ts";
@@ -155,7 +156,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
     // #4204: the 429-hold table is process-global (keyed by origin+credential); clear it per fixture so a prior test's hold cannot answer this fixture's first turn locally when the OS reuses the same ephemeral port (#4945 CI flake).
     _resetUpstreamThrottleForTest();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-responses-ws-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true, dir: tmp }));
     setRegistryForTest({});
     const rows: Array<{ request: Item; full: Item[]; headers: http.IncomingHttpHeaders }> = [];
     const snapshots = new Map<string, Item[]>();
@@ -410,6 +411,10 @@ for (const terminalOutput of ["empty", "omitted", "partial", "suffix"] as const)
         const f = await fixture(terminalOutput);
         const transport = new ResponsesWsUpstream();
         try {
+            // #9371: the persistent continuation anchor is keyed by the session context (ALS), which
+            // the real pipeline establishes before the transport runs. This test drives the transport
+            // directly (no pipeline), so bind a session context for the duration of the test.
+            enterSessionContext(`ses_ws_nonstream_${terminalOutput}`);
             const input = [user("preflight with streamed output")];
             const first = await transport.fetch(`${f.upstreamOrigin}/v1/responses`, { method: "POST", body: JSON.stringify({ model: "gpt-5.2", stream: false, input }) });
             const body = await first.json() as Item;
