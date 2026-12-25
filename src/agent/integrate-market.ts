@@ -11,7 +11,7 @@
 /** 官方自定义插件索引 bundle 包名。 */
 export const MARKET_BUNDLE = "@deepseek-ai/dsh-experimental-plugin-market-bundle";
 /** plugin-market 服务在 profile 补丁层的条目 id（settings 通道写入目标）。 */
-export const MARKET_ENTRY_ID = "plugin-market";
+const MARKET_ENTRY_ID = "plugin-market";
 /** SkillPie 精选插件索引源（DSH 插件市场索引 format 1）。 */
 export const FEATURED_INDEX_URL = "https://skillpie.cn/api/plugins/index.json";
 /** 轮询间隔与上限：服务未就绪时重试，超过上限放弃到下次激活。 */
