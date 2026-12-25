@@ -188,6 +188,28 @@ export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
 
+/** #9373: in plugin mode the `acp_summary` carrier row is a SECOND copy of a
+ *  summary that already rides the wire on the client's compress tool-call pair
+ *  (reconcilePluginFoldCallIds binds the block's compressCallId to the client's
+ *  toolCallId, and prune's #4311 exemption then keeps the kernel anchor out of
+ *  every render), so booking it into the flow as well stores the same summary
+ *  twice. The model lane stamps the decided channel into
+ *  `sessions.metadata.compressChannel` every turn; ONLY an explicit "plugin"
+ *  decision drops the carrier. Proxy — and any session that predates the stamp
+ *  and never decided — keeps booking it: in proxy mode the carrier is the
+ *  summary's ONLY landing point, so this is the conservative path that never
+ *  loses a summary. The D-run, U ops, and the block ledger are booked either
+ *  way (#8887: the fold must stay visible to the flow). Structural generic so
+ *  the caller's FoldDeltaInsertion[] flows through untouched. */
+export function dropRedundantFoldCarriers<T extends { message: { id: string } }>(
+    inserted: T[],
+    compressChannel: unknown,
+): T[] {
+    return compressChannel === "plugin"
+        ? inserted.filter((ins) => !ins.message.id.startsWith("acp_summary_"))
+        : inserted;
+}
+
 // #7497: line-format compress args header — "m00150–m0220 optional topic" per
 // the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
 // acceptance surface (kernel/src/parse-compress-input.ts REF_PAIR_IN_LINE +
@@ -2871,6 +2893,23 @@ export async function handlePluginTool(
                         foldDelta.reasoningBlankRefs,
                         foldDelta.updated,
                     );
+                    // #9373: the acp_summary carrier row exists for WIRE visibility —
+                    // in plugin mode the summary already rides the client's compress
+                    // tool-call pair (reconcile binds the block's compressCallId to the
+                    // client's toolCallId, and prune's #4311 exemption then keeps the
+                    // anchor out of every render), so booking an acp_summary row too
+                    // stores the same summary twice in the flow. The channel stamp the
+                    // model lane writes (sessions.metadata.compressChannel) says which
+                    // world this session is in; ONLY an explicit "plugin" decision skips
+                    // the carrier — any other value (proxy, or a session that predates
+                    // the stamp and never decided) keeps booking it, the conservative
+                    // path that never loses the summary. The D-run, U ops, and the block
+                    // ledger are booked either way (#8887: the fold must be visible to
+                    // the flow — an envelope client never resends the folded branch).
+                    const foldInserted = dropRedundantFoldCarriers(
+                        foldDelta.inserted,
+                        session.metadata.compressChannel,
+                    );
                     // #9232: the booking lands the delta through the gated
                     // append — the armed U-gate (accepted bytes frozen except
                     // provenance-exempt U) runs UNCHANGED; the view-level
@@ -2889,7 +2928,7 @@ export async function handlePluginTool(
                         sessionId: session.id,
                         foldSrc,
                         deletedIds: foldDelta.deletedIds,
-                        inserted: foldDelta.inserted,
+                        inserted: foldInserted,
                         updated: foldDelta.updated,
                         systemText,
                         nowMs: Date.now(),
