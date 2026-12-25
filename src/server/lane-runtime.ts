@@ -47,6 +47,11 @@ export interface LaneArgs {
     decide?: DecideConfig;
     isReprepare: boolean;
     incrHit?: IncrProbeHit;
+    /** #5403/#7398: the raw request body text (openai lane only) — the
+     *  watermark fastpath evaluates resend hits against the raw bytes; the
+     *  handle keeps it alive exactly for this gate. Undefined for every other
+     *  lane / when the retention rule released it. */
+    bodyText?: string;
     reasoning?: CompressReasoningConfig;
     resolvedModel?: string;
     /** #2218 restoration: the ingress-computed conversation identity for this

@@ -3939,7 +3939,7 @@ async function handleRequest(
                     const preparedOut = await runLane(inbound, outbound, {
                         parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
-                        visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
+                        visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit, bodyText,
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
                         identity: responsesIdentity,
                     });

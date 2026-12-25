@@ -168,7 +168,7 @@ export interface FastpathHit {
     readonly markerCounts: RawStripCounts;
 }
 
-interface FastpathOutcome {
+export interface FastpathOutcome {
     readonly hit: FastpathHit | null;
     /** Measured T whenever the structural scan succeeded (stampable regardless of verdict). */
     readonly measuredT: number | undefined;

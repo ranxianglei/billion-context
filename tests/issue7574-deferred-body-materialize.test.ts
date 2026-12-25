@@ -203,6 +203,12 @@ function upstreamBody(h: Harness, index: number): Record<string, unknown> {
 
 test("#7574 a deferred big body is always decoded back before it is forwarded", async () => {
     const savedEnv = process.env[ENV];
+    // #8994: pf/watermark is a legacy full-resend mechanism, force-OFF under the
+    // egress plane (eg mode) — the res-tag incremental arm owns resend detection
+    // there. This test exercises the LEGACY fastpath (incl. the turn-0 stamp),
+    // so it runs with eg OFF, same pin as the #5403/#6752 watermark tests.
+    const savedEg = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const roots: string[] = [];
     const lines: string[] = [];
     setLogCapture((_level, msg) => {
@@ -383,6 +389,8 @@ test("#7574 a deferred big body is always decoded back before it is forwarded", 
         setLogCapture(null);
         if (savedEnv === undefined) delete process.env[ENV];
         else process.env[ENV] = savedEnv;
+        if (savedEg === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedEg;
         for (const r of roots) rmSync(r, { recursive: true, force: true });
     }
 });

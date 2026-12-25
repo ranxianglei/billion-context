@@ -13,7 +13,7 @@
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
-import type { BiliMessage } from "acp-kernel/wire";
+import type { BiliMessage, OpenAIRequestBody } from "acp-kernel/wire";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
@@ -33,7 +33,7 @@ import { imageRescaleToolArmed } from "../store.js";
 import { rulesEnabled } from "../rules-feature.js";
 import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
+import { logRawStripCounts, markerArtifactCount, stripRawStage, type RawStripCounts } from "../marker/engine.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
 import { currentCalibrationFactor } from "../util.js";
@@ -43,7 +43,8 @@ import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
-import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
+import { CONVERTERS, materializeDeferredBody, resolvePromptCacheKey } from "./lane-converters.js";
+import { DeltaReanchorError, evaluateDeltaResend, evaluateWatermarkFastpath, finalizeWatermarkTurn, type FastpathHit, type FastpathOutcome } from "./fastpath.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
@@ -101,7 +102,7 @@ export function resolveFlowSystemFromTable(input: {
 export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: LaneArgs): Promise<Prepared> {
     const inA = CONVERTERS[inbound];
     const outA = CONVERTERS[outbound];
-    const { parsed: parsedIn, req, opts, core, config, prompts, surface, log, session, pluginMode, internalFallback, nativeWindow, model, stream, visibilityMarkers, upstreamOrigin, decide, isReprepare, incrHit } = a;
+    const { parsed: parsedIn, req, opts, core, config, prompts, surface, log, session, pluginMode, internalFallback, nativeWindow, model, stream, visibilityMarkers, upstreamOrigin, decide, isReprepare, incrHit, bodyText } = a;
     const sessionId = session.id;
     let parsed = parsedIn as Record<string, unknown>;
 
@@ -126,8 +127,52 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let inboundMessageCount = (() => { const c = parsed[convField]; return Array.isArray(c) ? c.length : 1; })();
     const renderStrategy = inA.renderStrategy({ isCompactionTrigger: inA.compactionTrigger?.(parsed) ?? false });
 
+    // #5403/#5418 watermark fastpath (rollout-gated; plugin lane only): a
+    // verified hit ASSERTS the re-sent prefix is unchanged, so this turn skips
+    // the full-body re-strip/re-convert below — the prefix view comes from the
+    // seed stash minted on identical bytes last turn (#3642 deterministic ids),
+    // while head + tail fragments and scalar fields are decoded from raw
+    // slices. Every miss falls through to the legacy path byte-identically.
+    // RESTORED: #9174 item-4 dropped the call sites from prepare-openai.ts;
+    // the engine (fastpath.ts) never moved, the stamp just stopped being made.
+    let wpHit: FastpathHit | undefined;
+    let wpOutcome: FastpathOutcome | null = null;
+    let wpFullText: string | undefined;
+    let wpModel = "";
+    let wpSeedSystemText = "";
+    let wpTurnStrip: RawStripCounts | undefined;
+    // #8994: pf/watermark is a legacy full-resend fastpath; under the egress plane
+    // (eg mode) the res-tag incremental arm owns resend detection, so pf is forced OFF.
+    if (inbound === "openai" && bodyText !== undefined && pluginMode && !isTitleGen && featureEnabled("pluginFullResendWatermark") && !egressPlaneGateOn()) {
+        wpFullText = bodyText;
+        wpModel = typeof parsed.model === "string" ? parsed.model : "";
+        // Delta arm first: a delta claim is EXCLUSIVE — the body carries only
+        // the tail slice, so the full-body lane cannot evaluate it at all. A
+        // satisfiable claim yields the same FastpathHit the full lane would;
+        // an unsatisfiable one throws the 400 re-anchor (handle.ts).
+        const wpDelta = evaluateDeltaResend(parsed as OpenAIRequestBody, bodyText, req, session, { pluginMode, titleGen: isTitleGen, model: wpModel }, log);
+        if (wpDelta !== null) {
+            if ("reanchor" in wpDelta) throw new DeltaReanchorError(wpDelta.reanchor);
+            wpOutcome = { hit: wpDelta.hit, measuredT: wpDelta.hit.totalT, decision: "delta-hit", creditedMiss: false, receivedTailIds: wpDelta.receivedTailIds };
+            log("debug", `[${session.id}] fastpath ${wpOutcome.decision} T=${wpDelta.hit.totalT}`);
+        } else {
+            wpOutcome = evaluateWatermarkFastpath(bodyText, req, session, { pluginMode, titleGen: isTitleGen, model: wpModel }, log);
+            log("debug", `[${session.id}] fastpath ${wpOutcome.hit ? "HIT" : wpOutcome.decision}${wpOutcome.creditedMiss ? "(credited)" : ""}${wpOutcome.measuredT !== undefined ? ` T=${wpOutcome.measuredT}` : ""}`);
+        }
+        // #7398 perf: on a hit the window view is all this turn decodes — the
+        // full-body materialization is replaced by the raw-span window (no
+        // prefix byte is ever decoded); every OTHER field stays as parsed.
+        if (wpOutcome.hit !== null) {
+            wpHit = wpOutcome.hit;
+            parsed = materializeDeferredBody(parsed as OpenAIRequestBody, wpHit.fieldSpans.keys(), wpHit.windowMessages) as unknown as Record<string, unknown>;
+            inboundMessageCount = wpHit.totalT;
+        }
+    }
+
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
-    let markerCounts = stripRawStage(parsed, inbound);
+    // On a watermark hit no walk runs this turn — the cached counts describe
+    // the window's logical view, so report zero wall time for THIS turn (#6018).
+    let markerCounts: RawStripCounts = wpHit !== undefined ? { ...wpHit.markerCounts, strippedMs: 0 } : stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
     const egressTailKey = JSON.stringify(parsed[convField] ?? null);
     if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
@@ -163,6 +208,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let cacheMarks: CacheMarksOutcome | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    // #6525/#4491/#8804: did the msgid pin reassign this turn's view? The
+    // watermark snapshot choice (below) keys off it — a length check alone would
+    // false-positive on an unpinned hit (msgs IS the view then).
+    let msgidPinApplied = false;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         let incrView: IncrAssembledView | undefined;
@@ -192,9 +241,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         const coreOut = incrView !== undefined
             ? { msgs: incrView.core, systemText: incrView.systemText }
+            // #5403: on a watermark hit the view IS the seed stash + this turn's
+            // window (old prepare-openai.ts:357) — the windowed parsed body is
+            // never converted; the stashed prefix cores are reused verbatim.
+            : wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText }
             : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
+        // #5403: the watermark seed's system text + this turn's strip counts —
+        // finalize stamps them when the fastpath ran (old prepare-openai.ts:368-371).
+        wpSeedSystemText = clientSystem;
+        wpTurnStrip = markerCounts;
         // #9275: did THIS turn's client carry a system? Captured before the
         // re-injection below so the write leg can tell a genuine omission (a
         // declare-once client relying on the ledger) from a client-supplied one.
@@ -218,6 +275,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             if (v.ok) {
                 msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
                 originalMessages = msgs;
+                msgidPinApplied = true;
             } else {
                 log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
             }
@@ -242,7 +300,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));
+        // Full-body text for the whole-wire image accounting (window-only bodies
+        // would under-count pre-existing images — old prepare-openai.ts:322-323).
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, wpHit !== undefined && wpFullText !== undefined ? wpFullText : parsed, opts, upstreamOrigin));
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const egMode = session.metadata["egressAuthority"] === true;
@@ -264,6 +324,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
         // rides the fold, not the per-turn pass (runCorePipeline no longer takes it).
         session.metadata.reasoningBlank = reasoningBlank;
+        // #7366/#7064: the wpHit pin/window snapshot choice (openai-only; dead
+        // under the egress plane — #8994 — where it collapses to the plain
+        // view). Restored with the watermark fastpath: an unpinned hit snapshots
+        // ONLY the window cores (the prefix is already resident); a pinned hit
+        // snapshots the full pinned view.
+        const wpHitPinned = wpHit !== undefined && msgidPinApplied && originalMessages.length === wpHit.view.length;
         // #9174: protocol-agnostic middle — the kernel pass.
         const pipeline = await runCorePipeline({
             session, log, sessionId, core, config, loopConfig,
@@ -276,6 +342,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
             retrievals: kopts?.retrievals,
             foldWarnSuppressed: kopts?.foldWarnSuppressed ?? isTitleGen,
+            snapshotTarget: wpHit !== undefined ? (wpHitPinned ? originalMessages : wpHit.windowCores) : undefined,
+            lastMessagesFolded: wpHit !== undefined ? (wpHitPinned ? false : true) : undefined,
         });
         const { turn, egressMessages, egIncremental, willInjectNudge, emergencyPressureHeld } = pipeline;
         nudge = pipeline.nudge;
@@ -509,9 +577,24 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     if (!snapFlush || !snapFlush.ok || (session.revisionEpoch ?? 0) !== snapFlush.epoch) markDirty(session);
     if (nudgeOutcome === "injected") recordNudgeInject(session, nudge);
     let responseHeaders: Record<string, string> | undefined;
+    // #5403/#7398: the watermark stamp rides the response headers (old
+    // prepare-openai.ts:995-1016) — the measured wire element count T tells the
+    // plugin client what the server actually measured this turn, hit or miss.
+    // The pin-mode signal (MSGID_MODE_HEADER) that used to ride along is NOT
+    // restored: the #6525/#4491/#8804 msgid-pin rewrite retired the pinMode
+    // output it was keyed to.
+    if (wpFullText !== undefined && wpOutcome !== null && wpTurnStrip !== undefined) {
+        responseHeaders = finalizeWatermarkTurn(session, wpOutcome, {
+            model: wpModel,
+            legacyCores: originalMessages,
+            rawSystemText: wpHit !== undefined ? wpHit.systemText : wpSeedSystemText,
+            turnStripCounts: wpTurnStrip,
+        });
+        if (Object.keys(responseHeaders).length === 0) responseHeaders = undefined;
+    }
     if (egressArmed && egressRecordOk) {
         const ack = buildAck(sessionId, egressPendingMaxRid);
-        if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
+        if (ack !== undefined) responseHeaders = { ...(responseHeaders ?? {}), [ENV_ACK_HEADER]: ack };
     }
     const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks };
     return {
