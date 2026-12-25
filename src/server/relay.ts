@@ -2759,12 +2759,25 @@ async function forwardCapturedInner(
             let loopSeparatorSlots: readonly SeparatorSlot[] = [];
             const refreshFolded = async (current: CoreMessage[]): Promise<CoreMessage[]> => {
                 return withSessionLock(prepared.session, async () => {
+                    // #9403: the round-2 re-render baseline must live in the SAME id
+                    // space the eg-on ledger mints. Under eg-on the codec leaves id-less
+                    // inbound rows as "" (#8949 server-issued identity — the plane, not
+                    // the codec, binds r<rid>), so prepared.originalMessages is ""-id
+                    // while the fold was booked over r<rid>. Feeding ""-id rows to
+                    // processTurn makes syncBlocks see no covered id -> freshFold=false
+                    // and the freshly booked fold is deactivated mid-turn (seed dies at
+                    // "has an active fold"). judgeBaseline is the stamped renderMsgs
+                    // (r<rid> view) — the exact eg-on analogue of originalMessages. Gate
+                    // on egMode so the eg-off path stays byte-identical (h_ ids).
+                    const renderBaseline: CoreMessage[] = egMode
+                        ? (prepared.judgeBaseline ?? prepared.originalMessages) as CoreMessage[]
+                        : prepared.originalMessages;
                     // #422: mirror the prepare's fold with the post-compress state so
                     // the re-request shows the compression the model just performed.
                     // Records from this loop round (acp_loop_* namespace) ride on top
                     // so the model still sees its own compress call + result.
                     const turn = core.processTurn({
-                        messages: prepared.originalMessages,
+                        messages: renderBaseline,
                         state: prepared.session.state,
                         config: loopConfig,
                         // #1492 doctrine (secondary processTurn feeds): the round-2
@@ -2809,7 +2822,11 @@ async function forwardCapturedInner(
                     // broke mid-history on every fold.
                     const dropped = out;
                     if (prepared.protocol === "responses") {
-                        const ordered = repairResponsesAssistantOrdering(dropped, prepared.originalMessages);
+                        // #9403: ordering-repair run keys are message ids; the re-render
+                        // baseline (renderBaseline) and the re-rendered view (dropped) must
+                        // share an id space or the run map never matches. Under eg-on both
+                        // are r<rid>; under eg-off both are h_ (renderBaseline===originalMessages).
+                        const ordered = repairResponsesAssistantOrdering(dropped, renderBaseline);
                         // #564/#2627: the round-2+ body is built from THIS array, so
                         // re-minted separator positions must travel with it or the
                         // continuity judge reads a newly added marker as a mid-insertion.
