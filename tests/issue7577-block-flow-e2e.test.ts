@@ -24,8 +24,9 @@
  *      multi-interval coverage proof (coveredRanges, recorded at fold time —
  *      #9120), so the D-retirement of its covered rows in the same turn
  *      changes nothing about its coverage;
- *   4. after restart: the view is byte-equal, tsStamps derive, and the
- *      MATERIALIZED block table reads to the live block set (#9143);
+ *   4. after restart: the view is byte-equal, no tsStamps derived (#9332 —
+ *      the kernel re-fills them from the frozen bytes on the first pass), and
+ *      the MATERIALIZED block table reads to the live block set (#9143);
  *   5. fork-to-now copies all four tables (row counts + byte-equal views);
  *      the flow is append-only (7773: no compaction base rows — the fold's
  *      D batch is the only record of the fold), so a point fork BELOW the
@@ -216,8 +217,10 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.ok(reloaded, "session loads after restart");
         const view4 = egressStateView(dbv, sid);
         assert.deepEqual(VIEW_KEY(view4), VIEW_KEY(row3), "post-restart view is byte-equal (replay works over the interleaved log)");
-        const tsStamps = db2.egressTsStamps(sid);
-        assert.ok(tsStamps && Object.keys(tsStamps).length >= 52, "tsStamps derive from the log after the trim");
+        // #9332: the load derives NO tsStamps from the ledger clock — the
+        // kernel re-fills them from each message's frozen bytes.ts on the
+        // first compress pass (issue9332-cold-restart-compress.test.ts).
+        assert.equal(reloaded.state.tsStamps, undefined, "the load derives no tsStamps (#9332)");
         // #9143: the live set is a DIRECT read of the materialized table.
         const live = egressBlockView(dbv, sid);
         assert.equal(live.size, 1, "the materialized table reads to the live set");

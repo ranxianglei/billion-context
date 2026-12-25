@@ -1,6 +1,6 @@
 # Egress 块流/状态：块正史 + checkpoint 退役
 
-> #7577（#7439 / #6785 后续）。新增两张表（`egress_block_flow`、`egress_block_state`），使块集合成为与消息视图（`egress_flow`/`egress_state`）平级的一等 op-log 公民。对 egress-on 会话退役 checkpoint（fork_base/replica/auto），改用点位 fork（4 表拷贝）。对 egress-on 会话裁剪 kstate 列（tsStamps/tokenSnapshot/lastPassIds 可从 flow 回放推导）。
+> #7577（#7439 / #6785 后续）。新增两张表（`egress_block_flow`、`egress_block_state`），使块集合成为与消息视图（`egress_flow`/`egress_state`）平级的一等 op-log 公民。对 egress-on 会话退役 checkpoint（fork_base/replica/auto），改用点位 fork（4 表拷贝）。对 egress-on 会话裁剪 kstate 列（tokenSnapshot/lastPassIds 可从 flow 回放推导；`tsStamps` 是成长集——#9332：绝不持久化、绝不重新派生）。
 
 ## 表
 
@@ -56,9 +56,9 @@
 
 ## kstate 裁剪（D4）
 
-对 egress-on 会话，`tsStamps`、`tokenSnapshot`、`lastPassIds` 从 `sessions.kstate_json` 列中排除（可从 egress 日志推导）。legacy 路径字节级不变。
+对 egress-on 会话，`tsStamps`、`tokenSnapshot`、`lastPassIds` 从 `sessions.kstate_json` 列中排除（tokenSnapshot/lastPassIds 可从 egress 日志推导；`tsStamps` 是成长集，见下）。legacy 路径字节级不变。
 
-加载时，store 为「列里无值」的 egress-on 会话重新推导 `tsStamps`：每个 I 行的 `msgid` 就是内核 raw id（`tsStamps` 的键），其 `ts` 是首见墙钟。已持久化的值永远优先 —— 推导只补裁剪留下的缺口。
+加载时，store 根本不派生 `tsStamps`（#9332）。旧的再派生把每个 I 行的 `msgid` 键到其 `ts` —— 那是 ledger 时钟（append 时的 `nowMs`），与行内 `bytes.ts` 冻结的渲染时钟不一致。内核 stamp 节点随后会对持久化高水位之上的每个存活行重新盖章，在冻结行上产生字节变化的 U 操作：每次重启后的首次 compress 都死于 egress 不变量门。现在加载把该字段留空，内核的 carried 分支在首轮从每行自带的 `bytes.ts` 回填（字节相同）。
 
 ## 门控
 

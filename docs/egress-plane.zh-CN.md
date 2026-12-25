@@ -67,7 +67,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 3. **Kernel**——kernel 输入 = **表视图 + 新尾**（#8312：四条车道全部在 processTurn 之前跑权威缝——armed 会话上 kernel 的已有行取自表、只有新尾取自客户端；bootstrap 轮（空 flow）与降级回退保持客户端路径字节不变）。折叠决策 = flow 操作**与块表操作同一事务**（#8312）：消息批（D × 覆盖行 + I 载体）与块批（摘要块生命周期的 I/U，带 `one`/`full`，外加 kstate 残差侧车）对着同一个 stamped 视图计算、原子写入——不存在「flow 已折叠而块账本晚一轮」的中间态。
 4. **上游**——回复中继；pf 头盖章。
 5. **保存**——会话信封保存为**仅索引**（bootstrap 起冻结）；egress-on 会话上**块账本已随准备阶段的记录落盘**（#8312——`egressBlockLedgerFor` 把内核块集交给 `recordEgressTurn`，折叠进准备阶段事务）；独立的保存时块记录器是 egress-OFF/legacy 路径：它把 `state.blocks` 与 `egress_block_state` diff，追加块 I/U 行，每行盖 `flow_op_seq = flow.MAX(op_seq)`。无逐轮统一 ingest（KDD #23）。
-6. **重启**——加载时重放 flow → `egress_state`（物化）；`tsStamps`/token 统计**从重放推导**，不再持久化；kstate 只留残差清单。state 副本损坏时，serving 读**全史重放重建**后照常服务（flow 是正史）；FLOW 本身不可重放时，`recoverEgressBase` 走**一趟全史 walk**（`egressFlowWalkBack`）：最新健康前缀截掉尾部、会话从那里继续；无任何健康点 ⇒ 响亮硬失败（7439-5）。
+6. **重启**——加载时重放 flow → `egress_state`（物化）；`tsStamps`/token 统计**不持久化**——`tsStamps` 是成长集（#9332）：加载绝不从 ledger 时钟派生，内核首轮从每行自带的 `bytes.ts` 回填；kstate 只留残差清单。state 副本损坏时，serving 读**全史重放重建**后照常服务（flow 是正史）；FLOW 本身不可重放时，`recoverEgressBase` 走**一趟全史 walk**（`egressFlowWalkBack`）：最新健康前缀截掉尾部、会话从那里继续；无任何健康点 ⇒ 响亮硬失败（7439-5）。
 
 ## 5. 为什么更快
 
@@ -76,7 +76,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 | 统一 ingest O(**总** messages 行数) ≈ p50 2s，双账本 2× | 每轮写入 = **仅新增 flow 行** |
 | 每个水位 HIT 轮 O(全表) re-ingest 0.5–0.8s | 滑动尾窗 **re-anchor delta**：逐行索引 identity 探针，**在写事务内**裁决；任何疑点 = 改前的全量路径 |
 | serving 读打在不断增长的 messages 账本上 | **有界 serving 读**——state 表**就是** live 视图（7773）：被覆盖行折叠时物理删除，每次 serving 读与 live 上下文本身一样小 |
-| `tsStamps`/token 统计随 kernel 状态一起持久化 | **加载时从 flow 重放推导**（kstate 残差裁剪到残差字段清单） |
+| `tsStamps`/token 统计随 kernel 状态一起持久化 | **不持久化**——`tsStamps` 首轮由内核从自带 `bytes.ts` 回填（#9332）；kstate 残差裁剪到残差字段清单 |
 | 每次身份判定读写 `l1_world` 游标 + resync | **无状态 stage-0** 从 op log 前沿计算 |
 
 让这一切成立的不变量：**serving 路径需要的每个读都不超过 live 上下文本身**；仅有的几个 O(全史) 路径（全史重放）只在重建/恢复/回退时各跑一次，不逐轮。
