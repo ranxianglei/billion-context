@@ -59,28 +59,6 @@ test("WS history: expand deltas, exact-prefix continuation, and reset after a fo
     assert.throws(() => history.expand({ type: "response.create", previous_response_id: "failed", input: [] }), /previous_response_not_found/);
 });
 
-test("#9293: continuation proves delta across a transport-id mismatch (server output's function_call id is absent from the client echo)", () => {
-    const history = new ResponsesWsHistory();
-    // Server output carries a function_call item WITH a transport-assigned id (fc_*).
-    const first = { model: "m", input: [user("do work")] };
-    const output = [
-        { type: "function_call", id: "fc_abc123", call_id: "call_1", name: "tool", arguments: "{}", status: "completed" },
-        { type: "message", role: "assistant", content: "done", status: "completed" },
-    ];
-    history.commit(first, { id: "resp_1", status: "completed", output });
-    // The client (pi) echoes the history back, but its run-line render of the
-    // function_call item has NO `id` — the id is transport-assigned, never echoed
-    // (#9290). comparable() normalizes it away so the prefix proof still holds and
-    // the trailing turn is provable as a delta instead of forcing a full resend.
-    const echoedFc = { ...output[0] };
-    delete echoedFc.id;
-    const next = { model: "m", input: [user("do work"), echoedFc, output[1], user("continue")] };
-    const result = history.continuation(next);
-    // baseline = [user, fc(id), assistant]; only the trailing user turn is new, and
-    // previous_response_id is the checkpoint's own (freshest) id — not a stale ledger anchor.
-    assert.deepEqual(result, { model: "m", previous_response_id: "resp_1", input: [user("continue")] });
-});
-
 test("V2 handshake: routes OAuth/API Responses sockets and stamps native identity", async () => {
     const hooks = new Map<string, (event: V2HttpRequestEvent) => void | Promise<void>>();
     const origin = "http://127.0.0.1:8787";

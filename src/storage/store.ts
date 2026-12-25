@@ -3077,7 +3077,6 @@ export class UnifiedStore {
                 AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
                 AND msgid NOT GLOB 'acp_summary_*'
                 AND msgid NOT GLOB 'acp_turn_sep_*'
-                AND direction <> 'res'
               LIMIT 1`,
         ).get(sessionId);
         return row !== undefined;
