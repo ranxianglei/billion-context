@@ -123,3 +123,52 @@ export function isPortBusyError(code: string | undefined, port: number, platform
     if (code === "EADDRINUSE") return true;
     return platform === "win32" && code === "EACCES" && port >= 1024;
 }
+
+function netshAddressFamily(address: string): "ipv4" | "ipv6" | undefined {
+    const literal = address.trim().replace(/^\[|\]$/g, "");
+    if (literal.includes(":")) return "ipv6";
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(literal) ? "ipv4" : undefined;
+}
+
+/** Node resolves a hostname before binding and reports the bound literal in
+ *  err.address; prefer it over opts.host (e.g. "localhost" -> "::1" on
+ *  Windows), and when only a bare hostname is known list both families'
+ *  read-only checks instead of guessing IPv4. */
+function netshExcludedPortCheck(host: string, boundAddress: string | undefined): string {
+    const family = (boundAddress !== undefined ? netshAddressFamily(boundAddress) : undefined) ?? netshAddressFamily(host);
+    if (family !== undefined) return `netsh int ${family} show excludedportrange protocol=tcp`;
+    return "netsh int ipv4 show excludedportrange protocol=tcp and netsh int ipv6 show excludedportrange protocol=tcp";
+}
+
+function windowsListenEaccesHint(port: number, host: string, reason: FailFastReason | undefined, boundAddress?: string): string {
+    const check = netshExcludedPortCheck(host, boundAddress);
+    const causes = `the port may be in use by another process, blocked by permissions/security policy, or inside a Windows excluded port range (Hyper-V/WSL2/Docker/WinNAT) even when nothing is listening; check with: ${check}`;
+    if (reason === "strict-port") {
+        return ` — port ${port} is pinned (strict-port mode), but the Windows TCP bind failed with EACCES: ${causes}. Free the port or point the client at another port (e.g. BILI_CLAUDE_NATIVE_PORT for the claude native posture).`;
+    }
+    if (reason === "upgrade-replacement") {
+        return ` — this process is an upgrade-restart replacement (#3044) and must own port ${port} exactly, but the Windows TCP bind failed with EACCES: ${causes}. Exiting instead of hopping to ${port + 1}.`;
+    }
+    return ` — Windows rejected the TCP bind on port ${port} with EACCES: ${causes}. Free the port or use --port <N>.`;
+}
+
+/** Build the listen-failure line while keeping every existing hint except
+ *  Windows EACCES, whose bind failure is ambiguous (occupancy, permissions or
+ *  a Windows excluded port range) and must not assert a definite cause.
+ *  Diagnostic only: no subprocess, no port change, no retry-policy change. */
+export function formatListenFailureLine(
+    code: string | undefined,
+    message: string,
+    port: number,
+    host: string,
+    busyReason: FailFastReason | undefined,
+    fallbackHint: string,
+    platform: NodeJS.Platform = process.platform,
+    boundAddress?: string,
+): string {
+    const hint =
+        platform === "win32" && code === "EACCES" && busyReason !== "twin-collision"
+            ? windowsListenEaccesHint(port, host, busyReason, boundAddress)
+            : fallbackHint;
+    return `listen failed: ${code ?? ""} ${message}${hint}`;
+}

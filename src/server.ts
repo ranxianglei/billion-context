@@ -58,7 +58,7 @@ import { biliToolsDeclaredOnWire, countBiliToolUses, evaluateSelfHealRound, nudg
 import { getSession, hasProcessedState, listSessions, peekSession, type Session, type NudgeStamps, initSessions, markDirty, flushAllSessions, acquireInFlight, releaseInFlight, totalInFlight, snapshotMessages, ensureCanonicalId, storeEffectiveConfig, foldCoverage, postRebuildAnchorTokens, setPostRebuildAnchor, tickPostRebuildAnchor, splitSessionWarnings, usageAnchorCycleStale, staleSmallAnchorFallback } from "./session.js";
 import type { SeparatorManifest } from "./server/responses-ordering.js";
 import { detectStaleInstall, isVersionNewer } from "./update.js";
-import { decideEaddrinuse, eaddrinuseExitCode, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
+import { decideEaddrinuse, eaddrinuseExitCode, formatListenFailureLine, isPortBusyError, postBindCanLadder, UPGRADE_REPLACEMENT_ENV, type FailFastReason } from "./listen-policy.js";
 import { gcDumpDirsAtBoot } from "./state-gc.js";
 import { getAdvisoryState, cannotResolveTarget } from "./advisory.js";
 import { pckNoticeActive } from "./pck-notice.js";
@@ -1852,7 +1852,9 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                     : err.code === "EACCES"
                       ? ` — port ${lastTriedPort} requires privileges. Use a port >= 1024.`
                       : "";
-            const listenLine = `listen failed: ${err.code ?? ""} ${err.message}${hint}`;
+            const failedAddressRaw = (err as NodeJS.ErrnoException & { address?: unknown }).address;
+            const failedAddress = typeof failedAddressRaw === "string" ? failedAddressRaw : undefined;
+            const listenLine = formatListenFailureLine(err.code, err.message, lastTriedPort, opts.host, busyReason, hint, process.platform, failedAddress);
             log("error", listenLine);
             // #3654/#3116: a spawner's failure message points users at the per-port
             // log, but post-#2864 this child mutes its stderr leg into bili.log —
