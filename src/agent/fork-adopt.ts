@@ -31,7 +31,7 @@ import { ACP_NAME_ALT } from "../loop/tag-echo-filter.js";
  * and fold reconcile settles the inherited folds (#3741) — but the child
  * loses the verified-prefix fast path (publicForkPrefix stays false, so the
  * side-lane heuristics keep their say) and pays one unfolded first request.
- * The parity is pinned by tests/dsh-fork-adopt.test.ts against the exported
+ * The parity is pinned by tests/fork-pure-functions.test.ts against the exported
  * plugin.ts hash.
  *
  * RESPONSES PIPELINE PARITY CONTRACT: the forkResponses* functions below are

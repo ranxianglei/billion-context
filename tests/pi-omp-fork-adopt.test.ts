@@ -289,7 +289,7 @@ test("createForkAdopter single-flights concurrent adoptions for the same child",
 });
 
 // ---------------------------------------------------------------------------
-// Real-proxy harness (mirrors tests/dsh-fork-adopt.test.ts): a stamped
+// Real-proxy harness (mirrors tests/fork-pure-functions.test.ts): a stamped
 // OpenAI-wire parent, then extension-driven adoption from the pi/omp plugin
 // wiring, then the child replay must be accepted.
 // ---------------------------------------------------------------------------
