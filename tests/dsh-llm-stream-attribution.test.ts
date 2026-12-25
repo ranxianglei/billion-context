@@ -35,6 +35,8 @@ import {
     type PluginContext,
     type ForkChildVerdict,
 } from "../src/agent/dsh-native.ts";
+import { _resetSessionGateForTest, configureSessionGate, readSessionGateRemote } from "../src/agent/dsh-session-gate.ts";
+import { installNativeFetchIntercept, _resetForTest as resetFetchIntercept } from "../src/agent/native-intercept.ts";
 import { __resetConversationRecallForTests } from "../src/agent/conversation-recall.ts";
 import { installNativeWebSocketIntercept, _resetForTest as resetWsIntercept } from "../src/agent/native-ws-intercept.ts";
 import { WebSocket, WebSocketServer } from "ws";
@@ -406,6 +408,93 @@ test("agentless compaction dispatch (sessionId, no initiator) is attributed", as
     });
 });
 
+test("DSH manual compact reaches the provider once, isolated from ACP sessions", async () => {
+    const anchor = globalThis.fetch;
+    const savedNative = process.env.BILI_DSH_NATIVE_COMPACTION;
+    // The native /compact bypass is owner-gated (BILI_DSH_NATIVE_COMPACTION);
+    // this test exercises the ON path, so it must turn the switch on.
+    process.env.BILI_DSH_NATIVE_COMPACTION = "1";
+    _resetSessionGateForTest();
+    try {
+        await withSetup(async (handle, proxy) => {
+            installNativeFetchIntercept(_nativeStateForTest());
+            // The gate is server-backed (SQLite via the admin route). Stub the
+            // backend so the test controls per-session opt-out without a real
+            // store, then pre-warm the cache to remove first-sight fail-open.
+            // Open-default contract: a session rides the compressed lane unless
+            // it is explicitly excluded — only "opted-out" says so.
+            configureSessionGate({
+                getBase: () => proxy.origin,
+                fetchImpl: async (input) => {
+                    const sid = new URL(String(input)).searchParams.get("sessionId") ?? "";
+                    const enabled = sid !== "opted-out";
+                    return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: sid, enabled }) } as unknown as Response;
+                },
+            });
+            await readSessionGateRemote("enabled");
+            await readSessionGateRemote("other-enabled");
+            await readSessionGateRemote("opted-out");
+            const { createServer } = await import("node:http");
+            const sent: Array<{ body: string; privateHeader: string | undefined }> = [];
+            const provider = createServer(async (req, res) => {
+                const chunks = [];
+                for await (const chunk of req) chunks.push(Buffer.from(chunk));
+                sent.push({ body: Buffer.concat(chunks).toString(), privateHeader: req.headers["x-bili-private"] as string | undefined });
+                res.writeHead(sent.length === 2 ? 503 : 200);
+                res.end("provider reply");
+            });
+            await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
+            try {
+                const address = provider.address();
+                assert.ok(address && typeof address !== "string");
+                const url = "http://127.0.0.1:" + address.port + "/v1/messages";
+                const body = JSON.stringify({ messages: [{ role: "user", content: "Summarize this native conversation" }] });
+                const lifecycle = handle.events.get("session/event")?.[0] as unknown as
+                    (session: { id: string }, event: unknown) => void;
+                assert.ok(lifecycle);
+                const native = _nativeStateForTest().isNativeDshCompaction;
+                const check = async (sid: string, purpose?: string) => {
+                    let active = false;
+                    const stream = runWaterfall(handle.events, { sessionId: sid, purpose }, async function* () {
+                        active = native?.() === true;
+                        yield 0;
+                    });
+                    await stream[Symbol.asyncIterator]().next();
+                    return active;
+                };
+                assert.equal(await check("enabled", "compaction"), false, "automatic compaction remains guarded for ACP");
+                lifecycle({ id: "enabled" }, { type: "compaction/start", data: { compactionId: "compact-1", sourceCommandId: "command-1", turn: null } });
+                assert.equal(await check("other-enabled", "compaction"), false, "manual event is scoped to its own session");
+                assert.equal(await check("enabled", "title"), false, "a different side request keeps its route");
+                const send = async (sid: string, target: string) => {
+                    let response: Response | undefined;
+                    const stream = runWaterfall(handle.events, { sessionId: sid, purpose: "compaction" }, async function* () {
+                        response = await fetch(target, { method: "POST", body, headers: { "x-bili-private": "private" } });
+                        yield 0;
+                    });
+                    await stream[Symbol.asyncIterator]().next();
+                    return response;
+                };
+                const manual = await send("enabled", url);
+                assert.equal(manual?.status, 200);
+                assert.equal(await manual?.text(), "provider reply");
+                lifecycle({ id: "enabled" }, { type: "compaction/end", data: { compactionId: "compact-1", turn: null } });
+                assert.equal(await check("enabled", "compaction"), false, "completed command cannot authorize another request");
+                const optedOut = await send("opted-out", proxy.origin + "/bili/" + url);
+                assert.equal(optedOut?.status, 503, "the provider's failure reaches DSH");
+                assert.deepEqual(sent, [{ body, privateHeader: undefined }, { body, privateHeader: undefined }]);
+            } finally {
+                provider.close();
+            }
+        });
+    } finally {
+        resetFetchIntercept({ anchor });
+        if (savedNative === undefined) delete process.env.BILI_DSH_NATIVE_COMPACTION;
+        else process.env.BILI_DSH_NATIVE_COMPACTION = savedNative;
+        _resetSessionGateForTest();
+    }
+});
+
 test("#6880: the dispatch purpose is captured into the scope and stamped per fetch", async (t) => {
     await withSetup(async (handle) => {
         const gate = _stateTakeoverGateForTest();
@@ -529,20 +618,33 @@ function withEnvelopeGates(fn: () => Promise<void>): Promise<void> {
     });
 }
 
-test("side dispatches (declared purpose) never ride the envelope; the main turn does (#6880 × envelope)", async () => {
+test("side dispatches (declared purpose) ride verbatim; the main turn rides the incremental lane (#6880 × #8994)", async () => {
     await withSetup(async (handle, proxy) => {
         await withEnvelopeGates(async () => {
             const beforeSend = _stateBeforeSendForTest();
             assert.ok(beforeSend, "beforeSend hook is installed after apply()");
-            // Host messages with usable ids — exactly the shape the envelope
-            // WOULD attach on (openai wire, ids align positionally).
-            const hostMsgs = [{ id: "u1", role: "user", content: "hello", timestamp: 1 }];
-            const wire = { model: "deepseek-chat", messages: [{ role: "user", content: "hello" }] };
+            // #8994 retired the x_bili_env envelope: the main turn now rides
+            // the incremental lane — an ORDINARY body whose conversation is cut
+            // to [anchor + delta] (anchor = the last dir="res" element, re-derived
+            // from the conversation). The conversation below carries a res-tagged
+            // anchor mid-branch so the cut is observable (pre-anchor prefix drops).
+            const resTagged = { role: "assistant", content: `\x3cacp dir="res" tokens="2" type="text"\x3em00002\x3c/acp\x3eold answer` };
+            const hostMsgs = [
+                { id: "u1", role: "user", content: "old question", timestamp: 1 },
+                { id: "a1", role: "assistant", content: "old answer", timestamp: 2 },
+                { id: "u2", role: "user", content: "new question", timestamp: 3 },
+            ];
+            const wire = { model: "deepseek-chat", messages: [
+                { role: "user", content: "old question" },
+                resTagged,
+                { role: "user", content: "new question" },
+            ] };
 
-            // 1. MAIN turn (no declared purpose) → the control case: the
-            //    envelope attaches and the body is swapped to the minimal
-            //    form (no vendor conversation, x_bili_env base handshake —
-            //    #8753: a fresh session's first request carries cmd "base").
+            // 1. MAIN turn (no declared purpose) → rides the incremental lane:
+            //    the conversation is cut to [anchor + delta] — the res-tagged
+            //    element and everything after it; the pre-anchor prefix stays in
+            //    the server ledger. No x_bili_env (envelope retired), no
+            //    minimal-body swap — an ordinary vendor body.
             let init: { headers?: Record<string, string>; body?: string } = {
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify(wire),
@@ -552,13 +654,9 @@ test("side dispatches (declared purpose) never ride the envelope; the main turn 
                 yield 1;
             })) { /* drain */ }
             const mainBody = JSON.parse(init.body as string) as Record<string, unknown>;
-            assert.ok(mainBody["x_bili_env"] && typeof mainBody["x_bili_env"] === "object",
-                `main turn: envelope attached — got ${JSON.stringify(Object.keys(mainBody))}`);
-            const env = mainBody["x_bili_env"] as { cmd: string; entries: Array<{ id: string }> };
-            assert.equal(env.cmd, "base");
-            assert.equal(env.entries.length, 1);
-            assert.equal(env.entries[0].id, "u1");
-            assert.equal(mainBody["messages"], undefined, "main turn: vendor conversation dropped (minimal body)");
+            assert.equal(mainBody["x_bili_env"], undefined, "main turn: envelope retired (#8994) — ordinary body");
+            assert.deepEqual(mainBody["messages"], [resTagged, { role: "user", content: "new question" }],
+                `main turn: conversation cut to [anchor + delta] — got ${JSON.stringify(mainBody["messages"])}`);
 
             // 2. SIDE turn (declared purpose) → the fix: no envelope, no
             //    legacy id stamp — the full vendor body rides the side lane

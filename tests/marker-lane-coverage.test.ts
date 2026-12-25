@@ -35,7 +35,7 @@ const MARKER_LINE_MESSAGE =
 // #1357: a FOREIGN literal tag is user data — raw stage keeps it byte-intact
 // (advisory processing); own echoes are stripped at the projection layer.
 // KDD#2: complete tags are hex-escaped in source.
-const RENDER_TAG_PROSE = 'the panel said \x3cacp tokens="60" type="text"\x3em00123\x3c/acp\x3e and that is all';
+const RENDER_TAG_PROSE = 'the panel said \x3cacp dir="req" tokens="60" type="text"\x3em00123\x3c/acp\x3e and that is all';
 const NUDGE_ECHO = "This is an efficiency nudge to compress early." + MARKER_INTEGRITY_NOTE;
 // Deliberately PRESERVED at raw stage — owned downstream:
 const SUMMARY_ANCHOR = "[Compressed conversation section] m00001–m00080";

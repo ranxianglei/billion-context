@@ -13,7 +13,7 @@ import { planIngest, loadLegacyView, type LegacySessionLike } from "../src/stora
 import { UnifiedStore } from "../src/storage/store.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "freeze-")), "missing.json");
 
 function mkBlock(blockId: string, refs: string[]) {
@@ -84,7 +84,7 @@ test("#4216: post-reap saves keep advancing (no freeze) and cold loads are fresh
             blocks: store.getBlocks("sess"),
             deadRefs: store.getDeadRefs("sess"),
             refs: store.getRefs("sess"),
-        }, undefined, store.getStateFields("sess"), store.getOrphanViews("sess") ?? {});
+        }, store.getStateFields("sess"), store.getOrphanViews("sess") ?? {});
         const viewState = view.state as unknown as { blocks: { blockId: string }[] };
         assert.equal(viewState.blocks.length, 2, "reaped block does NOT resurrect");
         assert.ok(view.blockContents.has("b3"), "orphan original survives for decompress");
@@ -100,7 +100,7 @@ test("#4216: post-reap saves keep advancing (no freeze) and cold loads are fresh
             blocks: store.getBlocks("sess"),
             deadRefs: store.getDeadRefs("sess"),
             refs: store.getRefs("sess"),
-        }, undefined, store.getStateFields("sess"), store.getOrphanViews("sess") ?? {});
+        }, store.getStateFields("sess"), store.getOrphanViews("sess") ?? {});
         assert.ok(view2.blockContents.has("b3"), "trimmed-away journal entry survives the merge");
 
         store.close();

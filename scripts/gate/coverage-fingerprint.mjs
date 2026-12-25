@@ -8,7 +8,9 @@
 // grows with the whole id corpus of the session (the drive-by issue's
 // proposed hardening: hash instead of materialize, equality-exact).
 //
-// Equality semantics are preserved EXACTLY. The old entry string was
+// Equality semantics are preserved EXACTLY for legacy payloads (#9120:
+// payloads carrying `coveredRanges` hash the sorted interval list in the
+// coord component instead — see coverageEntryHash). The old entry string was
 //   `${id}:${p.startSeq ?? ""}:${p.endSeq ?? ""}:${ids}:${p.active !== false}`
 // with `ids = Array.isArray(p.effectiveMessageIds) ? [...ids].sort().join(",") : ""`,
 // or `${id}:invalid` when the payload did not parse. Here the SAME component
@@ -36,9 +38,22 @@ export function coverageEntryHash(id, payload) {
     h.update("invalid");
     return h.digest("hex");
   }
-  h.update(String(p.startSeq ?? ""));
-  h.update(":");
-  h.update(String(p.endSeq ?? ""));
+  if (Array.isArray(p.coveredRanges)) {
+    // #9120: coverage is a multi-interval proof — the intervals ARE the
+    // coord component (the retired startSeq/endSeq pair would hash to the
+    // dead "" for every current payload). Sorted by (start,end) so equal
+    // coverage states hash equal regardless of array order.
+    const ranges = [...p.coveredRanges].sort((a, b) =>
+      (a?.start ?? 0) - (b?.start ?? 0) || (a?.end ?? 0) - (b?.end ?? 0));
+    for (let i = 0; i < ranges.length; i++) {
+      if (i > 0) h.update(",");
+      h.update(`${joinPart(ranges[i]?.start)}-${joinPart(ranges[i]?.end)}`);
+    }
+  } else {
+    h.update(String(p.startSeq ?? ""));
+    h.update(":");
+    h.update(String(p.endSeq ?? ""));
+  }
   h.update(":");
   if (Array.isArray(p.effectiveMessageIds)) {
     const ids = [...p.effectiveMessageIds].sort();

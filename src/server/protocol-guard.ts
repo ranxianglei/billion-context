@@ -4,10 +4,11 @@ import { pluginAgentHeader } from "../plugin.js";
 /**
  * Egress-plane protocol guard (#8530 follow-up — envelope-only enforcement).
  *
- * When the egress plane is ON, a plugin-lane request MUST speak the x-bili-env
- * envelope protocol and nothing else. Every request header that is not part of
- * the allowed protocol surface is rejected with a 400 that names the offending
- * header.
+ * When the egress plane is ON, a plugin-lane request MUST stay on the
+ * plugin-lane header surface (the [anchor+delta] incremental wire; the
+ * x-bili-env envelope protocol was retired in #8994). Every request header
+ * that is not part of the allowed protocol surface is rejected with a 400
+ * that names the offending header.
  *
  * This is deliberately a STRICT allowlist, not a denylist: the goal is to make
  * non-protocol traffic fail loudly (and turn CI red) so the truly useless headers
@@ -56,6 +57,24 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     "x-bili-plugin-instructions-mutable",
     "x-bili-plugin-agent",
     "x-bili-plugin-purpose",
+    // --- dsh llm-adapter declaration headers (llm-deepseek adapter.ts) ---
+    // dsh's llm-deepseek adapter stamps these on the wire request itself:
+    // x-deepseek-harness-session-id on EVERY call (the dispatch's session id)
+    // and x-deepseek-harness-compact: 1 on purpose=compaction dispatches.
+    // Both ride bili's native relay untouched (RELAY_REQUEST_DROP does not
+    // cover them) and cannot be dropped from a third-party client. bili
+    // CONSUMES x-deepseek-harness-compact as the declared-compaction signal on
+    // every guard lane (src/server/dsh-compaction-guard.ts dshCompactHeaderDeclared
+    // — identification that no longer depends on instruction wording, the #2193
+    // lesson); x-deepseek-harness-session-id is deliberately NOT consumed for
+    // identity (audit #8310: a per-process counter would merge conversations
+    // across dsh restarts) but must still pass the surface, or every dsh
+    // request 400s under egress-on (the dsh e2e lanes pin
+    // BILI_ROLLOUT_EGRESS_PLANE=0 — tests/e2e/e2e-native-dsh.test.ts:230 — so
+    // nothing else covers this interaction). Proven by
+    // tests/protocol-guard.test.ts + the issue2709/6880/5686 declared lanes.
+    "x-deepseek-harness-compact",
+    "x-deepseek-harness-session-id",
     // --- client-provided conversation identity ladder (src/session-id.ts) ---
     "x-session-id",
     "x-session-affinity",
@@ -176,6 +195,14 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     // and tests/issue7574-deferred-body-materialize.test.ts sends it on the
     // plugin lane and expects 200 — the guard 400'd it (x-bili-pf-count rejected).
     "x-bili-pf-",
+    // Incremental-lane turn correlation id (#5658, src/agent/incremental-client.ts
+    // INCREMENTAL_TURN_ID_HEADER): the native plugins (opencode-native / dsh / omp)
+    // stamp it on the diverted [anchor+delta] request alongside x-bili-plugin-turn
+    // for in-process read-back ("the lane ignores it" — pure host↔bili bookkeeping,
+    // stripped at egress by src/server/headers.ts). The guard 400'd it on the plugin
+    // lane, hanging e2e-native-opencode's one-shot + compress lanes on the 400
+    // (envelope FAULT). Proven to belong, re-added here.
+    "x-bili-turn-id",
     // zcode memory-attribution family (src/session-id.ts zcodeMemoryConversation):
     // -query-source, -session-type. tests/zcode-memory-isolation.test.ts sends
     // them on the plugin lane; the guard 400'd x-zcode-session-type.

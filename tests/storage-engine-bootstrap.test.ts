@@ -76,7 +76,7 @@ process.env.BILI_CONFIG_FILE = path.join(HERMETIC_ROOT, "no-config.json");
 // Absent everywhere now resolves to the full DEFAULT (#3818 flip; before that the
 // #2815 rollout flip made shadow the default);
 // this suite needs the explicit legacy baseline (per-test legs override it).
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 delete process.env.BILI_SQLITE_AUTO_DOWNLOAD;
 delete process.env.BILI_UPDATE_REGISTRY;
 
@@ -638,31 +638,6 @@ test("bootstrap: disabled knob gates the fetch (cached copies would still be use
             const out = await ensureSqliteEngine({ env: { ...UNIFIED_ENV, BILI_SQLITE_AUTO_DOWNLOAD: "0" } });
             assert.equal(out.status, "disabled");
             assert.equal(reg!.requests(), 0, "disabled knob must not touch the network");
-        });
-    } finally {
-        await reg?.close();
-        resetAllSeams();
-        restoreCache(cachePrev);
-        rmrf(cachePrev);
-    }
-});
-
-test("bootstrap: legacy mode short-circuits before any probe or fetch", async () => {
-    const cachePrev = isolateCache();
-    let reg: MockRegistry | null = null;
-    try {
-        resetAllSeams();
-        const tgz = fakePackageTgz();
-        setEngineBootstrapSpecForTests({ version: "13.0.3", sha512Base64: sha512B64(tgz), minNodeMajor: 20 });
-        setSqliteProbeOverridesForTests({ builtin: false, host: false });
-        reg = await startMockRegistry(tgz);
-        await withRegistry(reg.base, async () => {
-            // Absent-everywhere now resolves to the full DEFAULT (#3818 flip; #2815 rollout
-            // flip), so the short-circuit needs an EXPLICIT legacy opt-out.
-            const out = await ensureSqliteEngine({ env: { BILI_STORAGE_UNIFIED: "legacy" } });
-            assert.equal(out.status, "not-needed");
-            assert.match(out.detail ?? "", /unified storage disabled/);
-            assert.equal(reg!.requests(), 0);
         });
     } finally {
         await reg?.close();

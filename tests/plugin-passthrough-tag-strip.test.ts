@@ -56,6 +56,24 @@ function streamOf(events: string[]): ReadableStream<Uint8Array> {
 const TAG_OPEN = "\x3cacp tokens=\"247\" type=\"text\"\x3e";
 const TAG_CLOSE = "\x3c/acp\x3e";
 
+test("Responses answer carried only in completed output does not trigger a retry", async () => {
+    const out: string[] = [];
+    let refetches = 0;
+    const events = [
+        sse({ type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "r1" } }),
+        sse({ type: "response.reasoning_summary_text.delta", item_id: "r1", output_index: 0, delta: "Thinking" }),
+        sse({ type: "response.completed", response: { status: "completed", output: [
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: "The answer is here." }] },
+        ] } }),
+    ];
+    await pipePluginResponsesWithStrip(streamOf(events), makeRes(out), makeSession(), undefined, async () => {
+        refetches += 1;
+        return null;
+    });
+    assert.equal(refetches, 0);
+    assert.match(out.join(""), /The answer is here\./);
+});
+
 test("plugin passthrough strips render tags from output_text.delta (single event)", async () => {
     const out: string[] = [];
     const res = makeRes(out);

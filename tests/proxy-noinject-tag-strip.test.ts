@@ -17,7 +17,7 @@ import { activeThrottleHolds, _resetUpstreamThrottleForTest } from "../src/upstr
 // appears in this file's source.
 const LT = "\x3c";
 const GT = "\x3e";
-const TAG = (id: string, tokens = 177) => `${LT}acp tokens="${tokens}" type="text"${GT}${id}${LT}/acp${GT}`;
+const TAG = (id: string, tokens = 177) => `${LT}acp dir="req" tokens="${tokens}" type="text"${GT}${id}${LT}/acp${GT}`;
 const OPEN_MARK = `${LT}acp `;
 const CLOSE_MARK = `${LT}/acp${GT}`;
 

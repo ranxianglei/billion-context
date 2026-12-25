@@ -11,7 +11,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultConfig, ABSORB_TOOL_NAME, RULE_TOOL_NAME, RETRIEVE_TOOL_NAME, type CoreMessage } from "acp-kernel";
+import { defaultConfig, ABSORB_TOOL_NAME, RULE_TOOL_NAME, type CoreMessage } from "acp-kernel";
 import { settleUsageReport } from "../src/cache-ledger.ts";
 import { startServer, BILI_TOOL_NAMES, effectiveTokenCount } from "../src/server.ts";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../src/compress-tool.ts";
@@ -344,12 +344,22 @@ test("(F2) output-budget plumbing re-export identity (#6752 / #1440 P2 cut 2)", 
 // isAudioOutputCall — same category once more: a pure toolless audio-output
 // shape predicate (no threshold, no session state) consulted to set sideIntent
 // and to keep the call out of the restoreOutputBudget high-water path,
-// exactly like the #5073 structured-output predicate.
+// exactly like the #5073 structured-output predicate. #8974 adds
+// isZcodeAuxRequest — same category once more: a pure zcode attribution-header
+// predicate (the x-zcode-query-source value, no body shape, no threshold, no
+// session state) consulted to set sideIntent for zcode's title/compact/web-search
+// sidecars, which share the parent session id and carry budgets far above the
+// 200-token heuristic. #8982 adds isCodebuddyAuxPurpose — same category once
+// more: a pure CodeBuddy attribution-header predicate (the x-agent-purpose
+// value, no body shape, no threshold, no session state) consulted to set
+// sideIntent for CodeBuddy's auxiliary purposes (title/summary/side_question/
+// view_image/memory_*/classifier/reviewer/non-compaction context-summary),
+// which reuse the main X-Conversation-ID.
 test("(G) extracted pipeline module keeps the side-lane boundary (#1440 P2 cut 3)", () => {
     const text = readFileSync(fileURLToPath(new URL("../src/server/handle.ts", import.meta.url)), "utf8");
     const laneInternals = /\bSIDE_REQUEST_MAX_TOKENS\b|\bSIDE_REQUEST_AGENTS\b|\bDemoteGateSignals\b|\bSideLaneSignals\b|\bSideLaneDecision\b|\bBILI_TOOL_NAMES\b|\bOutputBudgetField\b|\boutputBudgetField\b|\breadOutputBudget\b|\bwriteOutputBudget\b|\b_resetNoOutputCeilingWarningsForTest\b/;
     assert.doesNotMatch(text, laneInternals, "handle.ts must stay decoupled from the side-lane engine internals");
-    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isClaudeCodeTitleRequest", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
+    const allowlist = new Set(["hasLeakedBiliToolsOnly", "hasSingleShotBudget", "isAudioOutputCall", "isClaudeCodeTitleRequest", "isCodebuddyAuxPurpose", "isDshAutoReviewRequest", "isDshSingleShotSidecar", "isDshTitleRequest", "isMcodeOneShotAuxRequest", "isMcodeTitleRequest", "isOpencodeTitleRequest", "isResponsesServerToolSingleShot", "isServerToolUtilityCall", "isSideRequest", "isStructuredOutputCall", "isZcodeAuxRequest", "resolveSideLane", "demoteGate", "stripLeakedBiliTools", "restoreOutputBudget", "sideRequestGuard"]);
     let sawImport = false;
     for (const m of text.matchAll(/\{([^}]*)\}\s*from\s*["'][^"']*side-request\.js["']/g)) {
         sawImport = true;
@@ -386,7 +396,6 @@ test("(H) extracted relay module keeps the side-lane boundary (#1440 P2 cut 4)",
 test("(I) revival (#3402): the absorb tool name is bili-owned again", () => {
     assert.ok(BILI_TOOL_NAMES.has(ABSORB_TOOL_NAME), "absorb is back in the bili-owned set");
     assert.ok(BILI_TOOL_NAMES.has(RULE_TOOL_NAME), "rules tool still bili-owned");
-    assert.ok(BILI_TOOL_NAMES.has(RETRIEVE_TOOL_NAME), "retrieve tool still bili-owned");
 });
 
 // (#3400): acp_read_original_image is bili's own context-management tool. A
@@ -406,7 +415,7 @@ test("(J) post-#3400: acp_read_original_image is bili-owned for #1897 demotion",
 // staleness cannot catch a seconds-old contaminant, so the defense is
 // directional SIZE plus credit exemption, at two independent decision
 // points (each guard alone breaks the freeze loop; incident regression
-// detail in tests/issue4805-anchor-pollution.test.ts).
+// detail in #4805).
 function anchorSession(anchor: number): Session {
     return {
         id: "s4805",
@@ -418,7 +427,7 @@ function anchorSession(anchor: number): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     } as never as Session;
 }
 
@@ -713,78 +722,6 @@ test("(O) #7009: the preflight egress-fuse probe block is structurally unreachab
         assert.equal(session.stats.requests, requests0, "the side request counts nowhere (#388)");
         assert.equal(session.stats.lastInputTokens, 7_300_000, "the meter is untouched by the side rejection");
         assert.equal(session.metadata.localRefusals, undefined, "no refusal record may be written");
-    } finally {
-        await h.close();
-    }
-});
-
-// #6880 × envelope (egressplane gate finding 2026-12-05): a SIDE-lane
-// request (declared auxiliary purpose) that still carries the envelope
-// fields must NOT forward them upstream — the side lane is passthrough with
-// no envelope splice, so a minimal body (bili-only carriers, no vendor
-// conversation) would 400 the upstream AND leak the internal field. The
-// relay strips both carriers before the hop; the upstream's own rejection
-// of the conversation-less body stays the loud signal. A normal side body
-// (full vendor conversation) rides verbatim, unchanged.
-test("(P) side lane never relays the envelope field upstream (#6880 x envelope, gate finding 2026-12-05)", async () => {
-    const h = await harness();
-    try {
-        const conv = "env-side";
-        await h.dshSend(conv, [mainMsg(0)], "main", "MAIN OPERATING SYSTEM", 256);
-        const hits0 = h.forwarded.length;
-        const sideHeaders: Record<string, string> = {
-            "content-type": "application/json",
-            "x-acp-session": conv,
-            "x-bili-plugin": "dsh",
-            "x-bili-plugin-conversation": conv,
-            "x-bili-plugin-purpose": "session-title", // declared auxiliary -> side lane (#6880)
-        };
-        // 1. Miswired shape: a client attached the envelope on the side dispatch.
-        const r1 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
-            method: "POST",
-            headers: sideHeaders,
-            body: JSON.stringify({
-                model: "claude-test",
-                max_tokens: 256,
-                stream: false,
-                x_bili_system: "You generate short titles.",
-                x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", content: [{ type: "text", text: "hello" }] } }] },
-            }),
-        });
-        assert.equal(r1.status, 200, await r1.text());
-        assert.equal(h.forwarded.length, hits0 + 1, "the side request reaches upstream exactly once");
-        const stripped = h.forwarded.at(-1)! as Record<string, unknown>;
-        assert.equal("x_bili_env" in stripped, false, "x_bili_env must never reach upstream");
-        assert.equal("x_bili_system" in stripped, false, "x_bili_system must never reach upstream");
-        assert.equal(stripped["model"], "claude-test", "the model scalar survives the strip");
-        assert.equal(stripped["max_tokens"], 256, "the scalar fields survive the strip");
-        // 1b. Miswired shape with the legacy msgid stamp on top: the strip
-        //     re-serializes the POST-SCRUB buffer, so the fields the scrubs
-        //     already removed (biliMsgIds/biliLedgerSeqs, #6539) stay removed
-        //     — spreading the pre-scrub object would resurrect them.
-        const r2 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, {
-            method: "POST",
-            headers: sideHeaders,
-            body: JSON.stringify({
-                model: "claude-test",
-                max_tokens: 256,
-                stream: false,
-                x_bili_env: { v: 1, cmd: "create", entries: [{ id: "u1", msg: { role: "user", content: [{ type: "text", text: "hello" }] } }] },
-                biliMsgIds: ["m00001"],
-                biliLedgerSeqs: [1],
-            }),
-        });
-        assert.equal(r2.status, 200, await r2.text());
-        assert.equal(h.forwarded.length, hits0 + 2, "the second side request reaches upstream exactly once");
-        const stripped2 = h.forwarded.at(-1)! as Record<string, unknown>;
-        assert.equal("x_bili_env" in stripped2, false, "x_bili_env must never reach upstream");
-        assert.equal("biliMsgIds" in stripped2, false, "the scrubbed msgid stamp must not be resurrected by the strip");
-        assert.equal("biliLedgerSeqs" in stripped2, false, "the scrubbed ledger seqs must not be resurrected by the strip");
-        // 2. Control: a full vendor body side request rides through unchanged
-        //    (what a correctly-wired client sends).
-        await h.dshSend(conv, [mainMsg(0), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024);
-        const plain = h.forwarded.at(-1)! as { messages?: unknown[] };
-        assert.ok(plain.messages?.some((m) => JSON.stringify(m).includes("Generate a title.")), "the full vendor conversation rides through unchanged");
     } finally {
         await h.close();
     }

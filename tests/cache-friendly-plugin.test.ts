@@ -106,9 +106,8 @@ const CLOSE_TAG = LT + "/acp" + GT;
 const CHAIN_PREFIX = LT + "bili-chain v=";
 const NUDGE_PREFIX = "This is an efficiency nudge";
 const IMGNOTE_PREFIX = "[Downscaled screenshots:";
-const RETRNOTE_PREFIX = "[billion-context] Earlier acp_retrieve";
 const SUM_MARKER = "[Compressed conversation section]";
-const TAG_RE = new RegExp(`^${LT}acp tokens="[0-9]+(\\.[0-9])?K?" type="text"${GT}(m[0-9]+)${CLOSE_TAG}\n`);
+const TAG_RE = new RegExp(`^${LT}acp dir="req" tokens="[0-9]+(\\.[0-9])?K?" type="text"${GT}(m[0-9]+)${CLOSE_TAG}\n`);
 
 const SUM_A = "Cache-friendly plugin fold summary covering m00001..m00002 alpha";
 const SUM_B = "Cache-friendly plugin fold summary covering m00003..m00005 beta";
@@ -135,7 +134,6 @@ function slotKind(x: string): string | null {
     if (x.startsWith(CHAIN_PREFIX)) return "chain";
     if (x.startsWith(NUDGE_PREFIX)) return "nudge";
     if (x.startsWith(IMGNOTE_PREFIX)) return "imgnote";
-    if (x.startsWith(RETRNOTE_PREFIX)) return "retrnote";
     return null;
 }
 
@@ -348,7 +346,7 @@ function assertFoldTransition(prev: Unit[], next: Unit[], cover: string[], inser
 function assertSlotsTail(c: Canon, label: string): void {
     assert.ok(c.slots.length <= 4, `${label}: ${c.slots.length} tail slots (> 4): ${c.slots.join(",")}`);
     const kinds = c.slots.join(",");
-    assert.ok(kinds === "" || /(?:chain|nudge|imgnote|retrnote)(?:,(?:chain|nudge|imgnote|retrnote))*$/.test(kinds), `${label}: unexpected slot kinds ${kinds}`);
+    assert.ok(kinds === "" || /(?:chain|nudge|imgnote)(?:,(?:chain|nudge|imgnote))*$/.test(kinds), `${label}: unexpected slot kinds ${kinds}`);
 }
 
 function assertTagPolicy(cans: Canon[], label: string, eraBreak?: number): void {

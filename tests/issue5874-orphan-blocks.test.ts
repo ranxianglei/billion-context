@@ -75,7 +75,7 @@ const mkSession = (id: string, orphan?: { one: unknown; full: unknown }): Legacy
         lastMessages: undefined,
         lastMessagesFolded: undefined,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as unknown as LegacySessionLike;
 };
 
@@ -99,7 +99,6 @@ const loadView = (store: UnifiedStore, id: string) => {
     const builder = new LegacyViewBuilder(rows.session, rows.refs, rows.deadRefs);
     builder.addBlocks(rows.blocks);
     builder.addMessages(rows.messages);
-    builder.addCcrEntries(store.getCcrEntries(id));
     builder.addOrphanViews(store.getOrphanViews(id) ?? {});
     return builder.finish();
 };

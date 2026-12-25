@@ -57,6 +57,17 @@ test("coverageEntryHash: hashed bytes === sha256 of the old entry string, for ev
   }
 });
 
+test("coverageEntryHash: #9120 payloads hash the sorted coveredRanges (coord component alive)", () => {
+  const a = JSON.stringify({ coveredRanges: [{ start: 3, end: 10 }, { start: 12, end: 15 }], effectiveMessageIds: ["m5"], active: true });
+  const b = JSON.stringify({ coveredRanges: [{ start: 12, end: 15 }, { start: 3, end: 10 }], effectiveMessageIds: ["m5"], active: true });
+  const c = JSON.stringify({ coveredRanges: [{ start: 3, end: 10 }], effectiveMessageIds: ["m5"], active: true });
+  assert.equal(coverageEntryHash("b1", a), coverageEntryHash("b1", b), "interval order does not matter");
+  assert.notEqual(coverageEntryHash("b1", a), coverageEntryHash("b1", c), "different coverage hashes differently");
+  const empty = JSON.stringify({ coveredRanges: [], effectiveMessageIds: [], active: true });
+  const legacyUnproven = JSON.stringify({ startSeq: 0, endSeq: 0, effectiveMessageIds: [], active: true });
+  assert.notEqual(coverageEntryHash("b1", empty), coverageEntryHash("b1", legacyUnproven), "new-shape [] and legacy 0/0 are different coord components");
+});
+
 test("coverageEntryHash: unparseable payload hashes the old `${id}:invalid` entry", () => {
   assert.equal(coverageEntryHash("b7", "{oops"), sha256("b7:invalid"));
 });

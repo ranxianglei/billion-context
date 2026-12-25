@@ -258,17 +258,9 @@ interface WebOverview {
 interface WebSessionDetail extends WebSessionSummary {
     lastInputTokens: number;
     compressCreditTokens: number;
-    retrieveCalls: number;
-    retrieveHits: number;
-    retrieveMisses: number;
-    storedBytes: number;
-    storeBytesSaved: number;
-    /** #3671 direction 4: decompress usage — whole-block restores, how many of
-     *  those had a cheaper precise path available at restore time (#1336), and
-     *  range restores. Lets a human judge what the retained originals are worth. */
+    /** #3671 direction 4: decompress usage — whole-block restores. Lets a human
+     *  judge what the retained originals are worth. */
     wholeBlockRestores: number;
-    wholeBlockRestoresPreciseAvailable: number;
-    rangeRestores: number;
     activePack?: string;
     /** Which client produced this session (plugin agent name or header/UA hint). */
     clientHint?: string;
@@ -389,9 +381,9 @@ function yieldToGc(): Promise<void> {
 
 /** Recursive *.json walk under the sessions dir, stat-based (metadata only,
  *  no decoding). Excludes dotfiles (.bili-migration-* markers), temp files
- *  (.tmp-* kernel temps, *.tmp-enc-* codec temps) and CCR content-store
- *  envelopes (*.content-store.json — payload bytes, not session records; they
- *  would fail validation anyway and can be huge). A TOP-LEVEL failure (missing
+ *  (.tmp-* kernel temps, *.tmp-enc-* codec temps) and legacy content-store
+ *  sidecars (*.content-store.json — pre-#9228 payload bytes, not session
+ *  records; they would fail validation anyway and can be huge). A TOP-LEVEL failure (missing
  *  dir / EACCES) throws so callers can distinguish "no data" from "unreadable";
  *  subdirectory failures skip that subtree. */
 async function walkSessionFiles(dir: string): Promise<Array<{ abs: string; mtimeMs: number; size: number }>> {
@@ -1569,14 +1561,7 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         ...summaryOf(session, live),
         lastInputTokens: session.stats.lastInputTokens,
         compressCreditTokens: session.stats.compressCreditTokens,
-        retrieveCalls: session.stats.retrieveCalls,
-        retrieveHits: session.stats.retrieveHits,
-        retrieveMisses: session.stats.retrieveMisses,
-        storedBytes: session.stats.storedBytes,
-        storeBytesSaved: session.stats.storeBytesSaved,
         wholeBlockRestores: session.stats.wholeBlockRestores ?? 0,
-        wholeBlockRestoresPreciseAvailable: session.stats.wholeBlockRestoresPreciseAvailable ?? 0,
-        rangeRestores: session.stats.rangeRestores,
         ...(session.meta.activePack ? { activePack: session.meta.activePack } : {}),
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
