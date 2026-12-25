@@ -259,24 +259,27 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // (The admin endpoint still refuses these points with 400 — a
         // conservative gate on the public surface, not a data constraint.)
         assert.ok(ptrRow.flow_op_seq > wm1, "the block row's pointer is past turn 1 (save ran after the fold's own flow ops — 7773 has no compaction base; the pointer is the flow watermark at save time)");
-        // #9302: a point fork takes a MEMBERSHIP of live rids (a conversation
-        // prefix), NOT an op_seq/pos watermark. The child reconstructs the prefix
-        // from the live state by replay (write-order). The watermark/past-view
-        // model is gone — the public surface never exposed historical forks anyway.
-        const liveView = egressStateView(dbv, sid);
-        const liveOrig = liveView.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+        // #9355: a point fork cuts at an op_seq watermark — the flow rows with
+        // op_seq <= W are copied and the state is rebuilt by replay. Fork BELOW the
+        // fold's D-ops -> the PRE-FOLD view: W = the 40th conversation I-op's op_seq,
+        // so the fold's retirement D-ops (written later in the flow) are not copied
+        // and the child reconstructs the first 40 messages exactly as they were written.
+        const flowConvI = dbv.prepare(
+            `SELECT op_seq, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND msgid IS NOT NULL AND msgid <> ? ORDER BY op_seq`,
+        ).all(sid, EGRESS_SYSTEM_MSGID) as { op_seq: number; msgid: string }[];
         const prefixLen = 40;
-        const prefixRids = liveOrig.slice(0, prefixLen).map((r) => r.rid!);
+        const prefixW = flowConvI[prefixLen - 1]!.op_seq;
         const floorId = "child-prefix";
         const floorSession = createSession(floorId);
         floorSession.metadata["egressAuthority"] = true;
         assert.ok(store.flushSync(floorSession), "prefix child session row persisted");
-        assert.ok(db2.egressPointForkSession(sid, floorId, prefixRids), "membership point fork of a 40-message prefix");
+        assert.ok(db2.egressForkAtOpSeqSession(sid, floorId, prefixW), "op_seq point fork of the first 40-message prefix");
         const floorView = egressStateView(dbv, floorId);
+        assert.equal(floorView[0]!.msgid, EGRESS_SYSTEM_MSGID, "the op_seq child carries the system sentinel");
         assert.deepEqual(
-            floorView.map((r) => r.msgid),
-            [liveView[0]!.msgid, ...liveOrig.slice(0, prefixLen).map((r) => r.msgid)],
-            "the membership child rebuilt the exact 40-message prefix (+ system row) by write-order replay",
+            floorView.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map((r) => r.msgid),
+            flowConvI.slice(0, prefixLen).map((r) => r.msgid),
+            "the op_seq child rebuilt the exact 40-message pre-fold prefix by replay",
         );
 
         // ---------------- point fork: AT the base watermark ----------------
@@ -284,19 +287,17 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         const foldSession = createSession(foldId);
         foldSession.metadata["egressAuthority"] = true;
         assert.ok(store.flushSync(foldSession), "fold child session row persisted");
-        // #9302: the point fork takes a MEMBERSHIP of the folded view's live rids
-        // (the summary + the 49 live originals; the 31 retired originals are not
-        // in the live state, so they are correctly absent from the child).
-        const foldView = egressStateView(dbv, sid).filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
-        const foldRids = foldView.map((r) => r.rid!);
-        assert.ok(db2.egressPointForkSession(sid, foldId, foldRids), "point fork at the folded view");
+        // #9355: fork at the high-water op_seq (W = parentMax) — the FULL flow
+        // replays to the CURRENT (folded) view: the fold's D-ops retire the 31 folded
+        // originals in the child too, so the child reproduces the live view exactly.
+        // This is the op_seq fork-to-now (replay path; the verbatim path above is the
+        // fast special case — both must agree).
+        assert.ok(db2.egressForkAtOpSeqSession(sid, foldId, parentMax), "point fork at the high-water op_seq (folded view)");
         const foldChildView = egressStateView(dbv, foldId);
-        // The membership cut includes the system sentinel (rid 0) automatically,
-        // so the child reproduces the FULL live view (system + folded originals).
         assert.deepEqual(
             foldChildView.map((r) => r.msgid),
             egressStateView(dbv, sid).map((r) => r.msgid),
-            "fold child has the FOLDED view (summary in, 31 retired originals out) — the membership cut reproduces the live view exactly",
+            "fold child has the FOLDED view (summary in, 31 retired originals out) — the op_seq replay reproduces the live view exactly",
         );
         const foldBlocks = db2.egressBlockView(foldId);
         assert.equal(foldBlocks.size, 1, "the fold's block IS in scope at its own pointer");

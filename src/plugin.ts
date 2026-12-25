@@ -11,7 +11,7 @@ import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { RESPONSES_REANCHOR_KEY } from "./server/responses-delta-lane.js";
-import { EgressFullTableLoadError } from "./storage/egress-state.js";
+import { EgressFullTableLoadError, EgressStateCorruptError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, foldReasoningReclaimRids } from "./server/egress-lane-io.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
@@ -1332,23 +1332,18 @@ export function comparableHistory(value: unknown): boolean {
     if (part.parts !== undefined) return comparableHistory(part.parts);
     return typeof part.text === "string" || Array.isArray(part.tool_calls);
 }
+// #9355 op_seq fork: the client identifies the fork point by message rid
+// (the ledger's one-shot identity) and/or wall-clock time. The server
+// resolves them to an op_seq watermark (the ledger's append order) and cuts
+// the flow there — reproducing the conversation as it stood at that point,
+// including state from before any later compaction. rid wins when both are
+// present (a rid is exact; a timestamp only approximates a position).
+type ForkPoint = { rid?: number; time?: number };
 type ForkRequest = {
-    protocolVersion: 1 | 2;
     parentConversationId: string;
     childConversationId: string;
-    parentRevision: string;
-    branchPoint: { messageCount: number; orderHash: string };
-    orderedMessages: ForkIdentity[];
     idempotencyKey: string;
-    // #6262 principle 1 (msgid identity track, discussion #6262): the child's
-    // host-stable ids for the claimed prefix. A host-pinned parent exposes the
-    // host ids AS its snapshot rawIds, so the gate in handlePluginFork is rawId
-    // equality — no new validation copy (identifier() below is the SAME check
-    // every rawId already passes).
-    prefixMsgIds?: string[];
-    // Where the byte-verified prefix stopped and the identity track extended it.
-    // Only rides WITH prefixMsgIds; >= messageCount normalizes to "no drift".
-    driftFrom?: number;
+    forkPoint: ForkPoint;
 };
 
 function stableJson(value: unknown): string {
@@ -1705,7 +1700,31 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // the revision is only the cheap early-exit token.
     const activeBlockSet = session.state.blocks.filter((b) => b.active).map((b) => b.blockId).sort();
     const parentRevision = forkHash({ sessionId: session.id, seq: orderedMessages.length, blockSet: activeBlockSet });
-    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, orderedRids: messages.map((m) => m.ledgerSeq), messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
+    // #9355: expose per-message first-observed wall clock (epoch ms) so the
+    // client can send forkPoint{rid, time}. Read from the egress ledger's ts
+    // column (authoritative, immutable, never renumbered #9013) - NOT from the
+    // message objects: stampFlowNumbers deliberately does not bake ts into the
+    // shared source (#9052: baking ts there desyncs the U-gate on compress /
+    // fold). Keyed by snapshot rawId (`r<rid>` for conversation rows) so the
+    // client reads timestamps[anchorRawId]. Rows without a numeric rid (summary
+    // carriers) are skipped - the client falls back to a rid-only anchor for
+    // those (the resolver keys on rid, which orderedRids still carries).
+    let timestamps: Record<string, number> = {};
+    if (session.metadata.egressAuthority === true) {
+        const tsStore = getStore().egressOpLogStore();
+        if (tsStore) {
+            try {
+                for (const row of tsStore.egressStateView(session.id)) {
+                    if (typeof row.ts !== "number" || typeof row.rid !== "number" || row.rid < 1) continue;
+                    timestamps[`r${row.rid}`] = row.ts;
+                }
+            } catch (err) {
+                if (err instanceof EgressFullTableLoadError) throw err;
+                loggerLog("warn", `[plugin] forkSnapshot anchor-ts view unreadable for ${session.id} - timestamps fall back to empty: ${String(err)}`);
+            }
+        }
+    }
+    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, orderedRids: messages.map((m) => m.ledgerSeq), timestamps, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
 }
 
 /** #2671 Phase 2b transition digest: fork protocol v1 hashed the ENTIRE
@@ -1886,32 +1905,21 @@ function parseForkRequest(payload: string): ForkRequest {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected fork object");
     const b = value as Record<string, unknown>;
     const identifier = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && v.trim() === v && !/[\x00-\x1f\x7f]/.test(v);
-    const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
-    if (b.protocolVersion !== 1 && b.protocolVersion !== 2) throw new Error("unsupported fork protocolVersion (expected 1 or 2)");
-    if (!identifier(b.parentConversationId) || !identifier(b.childConversationId) || !identifier(b.idempotencyKey) || !hash(b.parentRevision)) throw new Error("invalid fork identity/revision");
+    if (!identifier(b.parentConversationId) || !identifier(b.childConversationId) || !identifier(b.idempotencyKey)) throw new Error("invalid fork identity");
     if (b.parentConversationId === b.childConversationId) throw new Error("parent and child must differ");
-    const point = b.branchPoint as Record<string, unknown> | null;
-    if (!point || !Number.isSafeInteger(point.messageCount) || (point.messageCount as number) < 0 || !hash(point.orderHash) || !Array.isArray(b.orderedMessages) || b.orderedMessages.length !== point.messageCount) throw new Error("invalid branchPoint/orderedMessages");
-    const orderedMessages = b.orderedMessages.map((v: unknown): ForkIdentity => {
-        if (!v || typeof v !== "object") throw new Error("invalid ordered identity");
-        const item = v as Record<string, unknown>;
-        // #2620: ref null = intentionally unaddressable (kernel-protected) prefix message.
-        if (!identifier(item.rawId) || !(item.ref === null || (typeof item.ref === "string" && /^m\d{5,}$/.test(item.ref))) || !hash(item.identityHash)) throw new Error("invalid raw/ref identity");
-        return { rawId: item.rawId, ref: item.ref, identityHash: item.identityHash };
-    });
-    // #6262 principle 1: optional msgid track. identifier() is REUSED, not copied —
-    // the same shape check every claimed rawId already passes above.
-    let prefixMsgIds: string[] | undefined;
-    if (b.prefixMsgIds !== undefined) {
-        if (!Array.isArray(b.prefixMsgIds) || b.prefixMsgIds.length !== (point.messageCount as number) || b.prefixMsgIds.some((v: unknown) => !identifier(v))) throw new Error("invalid prefixMsgIds");
-        prefixMsgIds = b.prefixMsgIds as string[];
-    }
-    let driftFrom: number | undefined;
-    if (b.driftFrom !== undefined) {
-        if (prefixMsgIds === undefined || !Number.isSafeInteger(b.driftFrom) || (b.driftFrom as number) < 0 || (b.driftFrom as number) > (point.messageCount as number)) throw new Error("invalid driftFrom");
-        driftFrom = (b.driftFrom as number) < (point.messageCount as number) ? (b.driftFrom as number) : undefined;
-    }
-    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}) };
+    const fp = b.forkPoint as Record<string, unknown> | null;
+    if (!fp || typeof fp !== "object" || Array.isArray(fp)) throw new Error("invalid forkPoint (expected {rid?, time?})");
+    const rid = fp.rid;
+    const time = fp.time;
+    if (rid === undefined && time === undefined) throw new Error("forkPoint needs at least one of rid / time");
+    if (rid !== undefined && (!Number.isSafeInteger(rid) || (rid as number) < 1)) throw new Error("invalid forkPoint.rid (expected a positive integer ledger number)");
+    if (time !== undefined && (!Number.isSafeInteger(time) || (time as number) < 0)) throw new Error("invalid forkPoint.time (expected a non-negative epoch ms)");
+    return {
+        parentConversationId: b.parentConversationId,
+        childConversationId: b.childConversationId,
+        idempotencyKey: b.idempotencyKey,
+        forkPoint: { ...(rid !== undefined ? { rid: rid as number } : {}), ...(time !== undefined ? { time: time as number } : {}) },
+    };
 }
 
 /** [#2399 stage 2] omp/pi identity-register their session ids at session_start
@@ -1955,38 +1963,101 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
         await withSessionLock(parent, async () => {
             if (await replay()) return;
             if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
-            // #5140 item 4: a cold non-retained parent has no resident snapshot;
-            // stand in with the verified unified raw tail (no fresh model call).
-            const source = forkSourceOf(parent);
-            let snapshot: ReturnType<typeof forkSnapshot>;
-            try { snapshot = forkSnapshot(parent, source); }
-            catch (err) { return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) }); }
-            if (snapshot.parentRevision !== request.parentRevision) {
-                // #2671 Phase 2b: accept a stale v1 revision (whole-store hash) from
-                // clients that snapshotted under an older proxy — one transition
-                // version, then the mismatch is a real conflict.
-                let legacy: string | null = null;
-                try { legacy = forkParentRevisionLegacy(parent); } catch { legacy = null; }
-                if (legacy !== request.parentRevision) return forkReply(res, 409, { ok: false, code: "PARENT_REVISION_CONFLICT", error: "parent revision changed" });
+            // #9355 op_seq fork: resolve the fork-point watermark (op_seq) from
+            // the client's rid/time anchor, then replay the flow PREFIX at that
+            // watermark to get the conversation the child inherits. The anchor
+            // IS the positioning proof - there is no client-claimed prefix to
+            // byte-compare (the server cuts its own fresh snapshot at the
+            // resolved watermark), so the parentRevision / orderedMessages gate
+            // is gone. rid wins over time when both are present.
+            const st = getStore().egressOpLogStore();
+            if (!st) return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_UNAVAILABLE", error: "parent has no egress ledger to fork (egress plane off)" });
+            const forkOpSeq = st.egressResolveForkOpSeq(parent.id, request.forkPoint);
+            if (forkOpSeq === null) {
+                // A null resolve is EITHER a genuinely stale anchor (healthy
+                // ledger, the anchor message was never in it) OR a damaged
+                // ledger (the anchor's own I row was corrupted away, so the
+                // SELECT finds nothing). Distinguish by replaying the flow: a
+                // damaged ledger throws here (EgressStateCorruptError) and
+                // degrades to the structured 409 (#7658 T11 - a raw corruption
+                // error must never escape as a 503 FORK_FAILED); a healthy
+                // ledger means the anchor is truly stale.
+                try {
+                    st.egressConversationAtOpSeq(parent.id, st.egressStateMaxSeq(parent.id));
+                } catch (err) {
+                    if (err instanceof EgressStateCorruptError) {
+                        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id}: ${String(err)}`);
+                        return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt" });
+                    }
+                    throw err;
+                }
+                return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_STALE", error: "fork point anchor matches nothing in the parent ledger (stale) - re-snapshot and reposition" });
             }
-            const prefix = snapshot.orderedMessages.slice(0, request.branchPoint.messageCount);
-            if (prefix.length !== request.branchPoint.messageCount || forkOrderHash(request.orderedMessages) !== request.branchPoint.orderHash || stableJson(prefix) !== stableJson(request.orderedMessages)) return forkReply(res, 409, { ok: false, code: "BRANCH_POINT_CONFLICT", error: "ordered prefix/hash does not match parent" });
-            // #6262 principle 1 (msgid identity track): the byte check above is
-            // final for the prefix AS CLAIMED (the client copies the parent's
-            // identities verbatim, including the drift region). When the client
-            // additionally claims host-stable ids for the prefix and every one
-            // equals the parent's rawId at its slot (host-pinned parents: the
-            // rawId IS the host id), the region [driftFrom, messageCount) is
-            // identity-stable byte drift — the host re-rendered those messages
-            // after the parent saw them but kept their ids. Blocks and refs are
-            // keyed by rawId, and the child's pinned ids match the parent's, so
-            // everything copied below stays valid in the child: accept and mark
-            // the receipt. Gate failure (parent not host-pinned — its rawIds are
-            // content digests, never host ids — or any id/length mismatch) → the
-            // byte-verified fork proceeds EXACTLY as before: strict, no 409.
-            let forkDriftFrom: number | undefined;
-            if (request.prefixMsgIds !== undefined && request.prefixMsgIds.length === prefix.length && request.prefixMsgIds.every((id, k) => id === prefix[k]!.rawId)) {
-                forkDriftFrom = request.driftFrom;
+            const byRawAtW = parent.state.messageRefs.byRaw;
+            const byRefAtW = parent.state.messageRefs.byRef;
+            // #9355 / #7658 T11: a damaged ledger makes the flow replay throw
+            // (EgressStateCorruptError - a missing anchor / update target /
+            // duplicate rid). Degrade to the structured 409 (logged) instead of
+            // letting the raw DB-internal error escape the lock scope and surface
+            // as a 503 FORK_FAILED whose body leaks it to the client.
+            let conversationAtW;
+            try {
+                conversationAtW = st.egressConversationAtOpSeq(parent.id, forkOpSeq)
+                    .filter((r) => r.type !== "system" && (byRawAtW[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
+            } catch (err) {
+                if (err instanceof EgressStateCorruptError) {
+                    loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at op_seq ${forkOpSeq}: ${String(err)}`);
+                    return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt at the fork point" });
+                }
+                throw err;
+            }
+            if (conversationAtW.length === 0) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "no conversation messages at the fork point" });
+            const rebuiltAtW = rebuildCoreFromLog(conversationAtW);
+            if (!rebuiltAtW) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the fork point" });
+            const source = stampFlowNumbers(rebuiltAtW, conversationAtW);
+            // Derive the fork identity prefix (rawId/ref) from the source at the
+            // watermark - the same derivation forkSnapshot uses, so the block /
+            // ref / latch logic below keys off the conversation exactly as it
+            // stood at the fork point.
+            let prefix: ForkIdentity[];
+            try {
+                prefix = source.map((m): ForkIdentity => {
+                    if (isRenderedSummaryMessage(m)) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+                    const ref = byRawAtW[m.id];
+                    if (!ref || (ref !== BLOCKED_REF && byRefAtW[ref] !== m.id)) throw new Error(`raw/ref mapping inconsistent (msg ${m.id})`);
+                    return { rawId: m.id, ref: ref === BLOCKED_REF ? null : ref, identityHash: forkMessageIdentityHash(m) };
+                });
+            } catch (err) {
+                return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) });
+            }
+            // fork-to-now: the child inherits the whole conversation and the
+            // ledger copies verbatim. Two ways to be "to now": the resolved
+            // watermark IS the flow high-water mark, OR the anchor points at the
+            // LAST message of the parent's current conversation. The anchor's
+            // birth op_seq alone is NOT the test - ops land after the last
+            // conversation message (echoed responses), so a last-message anchor
+            // still has birth < high-water and a naive `>=` test would mis-cut it
+            // as a point fork (dropping the tail ops). Detect "anchor is the last
+            // conversation message" by comparing its rid to the last rid of the
+            // conversation view replayed at the high-water mark (the same filter
+            // the snapshot endpoint uses, so echoed/separator rows never count).
+            const flowMax = st.egressStateMaxSeq(parent.id);
+            let forkToNow = forkOpSeq >= flowMax;
+            if (!forkToNow && request.forkPoint.rid !== undefined) {
+                let convAtMax;
+                try {
+                    convAtMax = st.egressConversationAtOpSeq(parent.id, flowMax)
+                        .filter((r) => r.type !== "system" && (byRawAtW[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
+                } catch (err) {
+                    if (err instanceof EgressStateCorruptError) {
+                        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at high-water ${flowMax}: ${String(err)}`);
+                        return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt" });
+                    }
+                    throw err;
+                }
+                let lastConvRid = 0;
+                for (const r of convAtMax) if (typeof r.rid === "number" && r.rid > lastConvRid) lastConvRid = r.rid;
+                forkToNow = request.forkPoint.rid >= lastConvRid;
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
@@ -2003,55 +2074,18 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 child.state.blocks.push({ ...structuredClone(b), ...(expandedChildren.has(b.blockId) ? { active: false, expanded: true } : {}) });
                 child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
             }
-            // #9302: forkToNow = the fork point is the parent's current end (the
-            // child inherits the whole conversation). forkPrefixRids = the rid (ledgerSeq)
-            // of the conversation prefix the child inherits — the egress ledger's cut
-            // boundary, selected MEMBERSHIP-wise by exact rid. rid IS the message identity
-            // (#9013: msgid retired; rawId is NOT identity — parsing "r<rid>" back out is a
-            // rule-0 fallback that silently degrades host/summary ids, and a summary's id
-            // carries no rid at all). ledgerSeq is the row's structured rid, stamped at
-            // source by stampFlowNumbers for EVERY conversation row (kernel + summary
-            // alike). Non-null only for an EGRESS-plane mid-history cut (a fork-to-now has
-            // no cut; an egress-off parent has no egress ledger to cut, and its served
-            // conversation is rebuilt from kernel state regardless). The membership
-            // identifies the prefix rows exactly, so host-pinned parents and folded
-            // prefixes cut correctly (review B) and interleaved res/system rows are never
-            // counted as conversation rows. Computed here because the ref namespace below
-            // depends on it.
-            const forkToNow = prefix.length === snapshot.orderedMessages.length;
-            let forkPrefixRids: number[] | null = null;
-            if (!forkToNow && parent.metadata.egressAuthority === true) {
-                // A point cut needs the prefix's exact rids. orderedRids is parallel to
-                // orderedMessages (both derived from the same stamped source); an undefined
-                // rid means the source was not rid-stamped (op-log unavailable) — refuse
-                // loudly rather than cut on a guessed boundary (no-fallback).
-                const rids = snapshot.orderedRids.slice(0, request.branchPoint.messageCount);
-                if (rids.some((r) => typeof r !== "number")) {
-                    return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_RIDS_MISSING", error: "mid-history egress fork: the prefix carries no stamped rid (ledgerSeq) — the op-log source is unavailable, cannot cut the ledger membership-wise" });
-                }
-                forkPrefixRids = rids as number[];
-            }
-            // #9302: a position-0 mid-history EGRESS fork (empty prefix) has no messages
-            // to cut the ledger to — refuse loudly rather than silently whole-copying the
-            // parent tail (no-fallback). (Host-pinned parents and folded prefixes are NOT
-            // refused: the membership cut attributes them correctly.) Egress-OFF forks
-            // are untouched: they have no egress ledger to cut, and the child's served
-            // conversation is rebuilt from its kernel state (the prefix) regardless.
-            if (!forkToNow && parent.metadata.egressAuthority === true && prefix.length === 0) {
-                return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_EMPTY_PREFIX", error: "mid-history egress fork with an empty prefix (position-0) has no messages to cut the ledger to" });
-            }
             // A cut (mid-history) EGRESS fork inherits only the prefix, so the
             // parent's post-prefix refs would be stale: they collide with the child's
             // divergent rid space and make the egress view filter retain the child's
             // own response rows (the child's first response re-issues a rid the
             // parent had spent on a message the child never received). Prune the ref
-            // namespace to the prefix for egress cuts (forkPrefixRids != null). Everything
+            // namespace to the prefix for point cuts (!forkToNow). Everything
             // else — egress-off forks and fork-to-now — keeps the parent's full
             // namespace reserved: the child must never reuse a parent ref (#2620
             // dead-ref reservation).
-            child.state.messageRefs = forkPrefixRids !== null
-                ? { byRaw: {}, byRef: {} }
-                : structuredClone(parent.state.messageRefs);
+            child.state.messageRefs = forkToNow
+                ? structuredClone(parent.state.messageRefs)
+                : { byRaw: {}, byRef: {} };
             for (const { rawId, ref } of prefix) {
                 // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
                 // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
@@ -2105,8 +2139,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.state.deadRefs = parent.state.deadRefs?.filter((ref) => !forkRefs.has(ref));
             child.state.stats.tokensCompressed = child.state.blocks.filter((b) => b.active).reduce((sum, b) => sum + b.compressedTokens, 0);
             child.state.stats.compressionCount = blocks.length;
-            if (prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
-            child.pluginSnapshot = structuredClone(source!.slice(0, request.branchPoint.messageCount));
+            if (forkToNow) child.state.nudge = structuredClone(parent.state.nudge);
+            child.pluginSnapshot = structuredClone(source);
             const forkView = prune(child.pluginSnapshot, child.state);
             // Hiding the original pair is safe only if its summary survives the fork.
             child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
@@ -2119,7 +2153,6 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.metadata.publicSnapshotTextComparable = true;
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
-            child.metadata.parentRevision = request.parentRevision;
             child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
             child.stats.contextTokensSource = "estimate";
             recordContextObservation(child, child.stats.contextTokens, "estimate");
@@ -2139,16 +2172,14 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // takes precedence immediately (#728 invariant), and every prepare*
             // overwrites it with the measured outbound each turn.
             child.stats.localInputEstimate = child.stats.contextTokens;
-            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
+            const response = { ok: true, status: crossing.length > 0 ? "expanded" : "exact", parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, forkOpSeq, childRevision: forkSnapshot(child).parentRevision, expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
-            // #9302: forkPrefixRids (computed above beside the ref namespace) —
-            // cloneSessionRows cuts the egress ledger at this prefix (membership-wise)
-            // instead of copying the parent's post-branch tail (which would mis-pair
-            // with the child's divergent first turn — the data-loss shape). The #8841
-            // egress_base_rid seeding this replaces is gone: the cut ledger has no
-            // post-branch tail to hide, so the child's first envelope handshake rebuilds
-            // the prefix from its own flow.
-            await publishForkSession(child, parent.id, forkPrefixRids);
+            // #9355: publishForkSession cuts the egress ledger at the resolved
+            // fork-point watermark (forkOpSeq) for a point cut, or copies it
+            // verbatim for fork-to-now (null). The watermark cut copies the flow
+            // prefix and replays it into the child's state, so the child's ledger
+            // is exactly the conversation as it stood at the fork point.
+            await publishForkSession(child, parent.id, forkToNow ? null : forkOpSeq);
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
@@ -2166,7 +2197,10 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // #5140 item 4: only a SUCCESSFUL fork retains the verified source —
             // materialize the reconstructed tail on the parent so the flushSync
             // below persists the real raw copy for continuity (GET never does).
-            if (source && source !== parent.pluginSnapshot) parent.pluginSnapshot = structuredClone(source);
+            // The fork cuts at a historical watermark, so the PARENT's current
+            // snapshot (not the at-watermark source) is what gets retained.
+            const parentSource = forkSourceOf(parent);
+            if (parentSource && parentSource !== parent.pluginSnapshot) parent.pluginSnapshot = structuredClone(parentSource);
             parent.metadata.publicSnapshotRetained = true;
             if (!getStore().flushSync(parent)) loggerLog("warn", `fork ${request.childConversationId}: parent snapshot flush failed (${parent.id}); the debounced save will retry`);
             forkReply(res, 201, response);
