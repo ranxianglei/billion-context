@@ -311,7 +311,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // Reconciliation can retire a kernel block once the authoritative
         // flow has replaced its inputs. Match the booked summary in the
         // actual outgoing view, not a session-wide compression counter.
-        if (pluginMode && !isTitleGen && pluginAgentHeader(req.headers) === "dsh" && session.state.blocks.length) {
+        if (pluginMode && !isTitleGen && session.state.blocks.length && laneDecisions.profile.reportsFoldedUsage
+            && pluginAgentHeader(req.headers) === laneDecisions.profile.identity) {
             const live = new Set(recorded?.filter(row => row.type === "acp_summary").map(row => row.rid));
             const visible = new Set(processedMessages.map(m => baseIdOf(m.id)));
             const summaries = new Set<string>();
