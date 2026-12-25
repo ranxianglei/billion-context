@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,6 +21,19 @@ import {
 import type { HungFile, ProcRecord } from "../scripts/ci-watchdog.mjs";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Review finding: the windows snapshot/kill paths have never run in CI, and
+// the integration guard below swallows a broken snapshot — a silent quoting
+// bug would otherwise cost every windows-node24 leg ~30min of mystery
+// slow-fail. This smoke assertion breaks in <2s with a clear message instead.
+test("snapshotProcessTree smoke: non-empty and includes this process", async () => {
+    const procs = await snapshotProcessTree();
+    assert.ok(procs.length > 0, "the process snapshot must not be empty");
+    assert.ok(
+        procs.some((p) => p.pid === process.pid),
+        "this test process must appear in its own snapshot (linux ps / windows Get-CimInstance path sanity)",
+    );
+});
 
 test("defaults: 15-minute bounds on both levers", () => {
     assert.equal(DEFAULT_SILENCE_MS, 15 * 60 * 1000);
@@ -40,10 +53,13 @@ test("parseMsEnv: passes valid overrides through; falls back loudly on junk", ()
         assert.equal(parseMsEnv("abc", 1000, "CI_TEST_WATCHDOG_MS"), 1000);
         assert.equal(parseMsEnv("-5", 1000, "CI_TEST_WATCHDOG_MS"), 1000);
         assert.equal(parseMsEnv("1.5", 1000, "CI_TEST_WATCHDOG_MS"), 1000);
+        // "0x10" must NOT slip through as 16 — Number() accepts hex and a
+        // typo'd override would silently arm a 16ms watchdog (review finding).
+        assert.equal(parseMsEnv("0x10", 1000, "CI_TEST_WATCHDOG_MS"), 1000);
     } finally {
         console.error = origErr;
     }
-    assert.equal(errs.length, 3);
+    assert.equal(errs.length, 4);
     assert.ok(errs[0].includes('CI_TEST_WATCHDOG_MS="abc" is not a positive integer'));
     assert.ok(errs[0].includes("using 1000"));
 });
@@ -125,10 +141,16 @@ test("E2E: a silent child is killed and diagnosed (#7819 main path)", async () =
 test("E2E: a phase that keeps emitting is NEVER killed (the other direction)", async () => {
     const child = spawn(
         process.execPath,
-        ["-e", "const t = setInterval(() => process.stdout.write('tick\\n'), 200); setTimeout(() => { clearInterval(t); process.exit(0); }, 2500);"],
+        ["-e", "const t = setInterval(() => process.stdout.write('tick\\n'), 200); setTimeout(() => { clearInterval(t); process.exit(0); }, 8000);"],
         { stdio: ["ignore", "pipe", "pipe"] },
     );
     const watchdog = armInactivityWatchdog({ label: "e2e-ticking", child, files: [], silenceMs: 5000, getOutLines: () => [] });
+    // The wiring under test: run-ci-tests.mjs calls markOutput() on every
+    // stdout/stderr chunk. The child keeps emitting PAST the 5s silence
+    // window (ticks until 8s), so without that wiring the watchdog would
+    // false-kill a healthy phase — this asserts the clock-reset path itself,
+    // not just an early exit (review finding).
+    child.stdout?.on("data", () => watchdog.markOutput());
     const errs: string[] = [];
     const origErr = console.error;
     console.error = (...args: unknown[]) => {
@@ -168,8 +190,11 @@ test("E2E: killProcessTree SIGKILLs a real parent+child tree (posix)", async (t)
         const m = d.toString().match(/CHILD:(\d+)/);
         if (m) childPid = Number(m[1]);
     });
-    await sleep(800);
-    assert.ok(childPid > 0, "child pid must be reported by the parent");
+    // Poll for the pid instead of a flat sleep: on a loaded runner, node
+    // startup + fork + pipe write can exceed any fixed wait (review finding).
+    const pidDeadline = Date.now() + 5000;
+    while (childPid === 0 && Date.now() < pidDeadline) await sleep(50);
+    assert.ok(childPid > 0, "child pid must be reported by the parent within 5s");
     const procs = await snapshotProcessTree();
     const killed = await killProcessTree(procs, parentPid);
     assert.ok(killed.includes(childPid), "the child pid must be in the killed set");
@@ -193,6 +218,7 @@ test("--test-timeout turns a handle-holding hang into a testTimeoutFailure (boun
         return;
     }
     const dir = mkdtempSync(join(tmpdir(), "ci-watchdog-timeout-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
     const fixture = join(dir, "hang-stuck.test.mjs");
     writeFileSync(
         fixture,
@@ -215,7 +241,7 @@ test("--test-timeout turns a handle-holding hang into a testTimeoutFailure (boun
     for (const k of Object.keys(innerEnv)) {
         if (k.startsWith("NODE_TEST")) delete innerEnv[k];
     }
-    const child = spawn(process.execPath, ["--test", "--test-timeout=1500", "--test-reporter=tap", fixture], {
+    const child = spawn(process.execPath, ["--test", "--test-timeout=1500", "--test-force-exit", "--test-reporter=tap", fixture], {
         stdio: ["ignore", "pipe", "pipe"],
         env: innerEnv,
     });
@@ -231,16 +257,26 @@ test("--test-timeout turns a handle-holding hang into a testTimeoutFailure (boun
     // this test bounded on BOTH node lineages either way.
     const childPid = child.pid;
     assert.ok(childPid !== undefined, "child pid must exist after spawn");
-    // The runner can outlive its usefulness: when a worker holds a leaked
-    // handle (node 24+ cancels the test but the worker lingers), the runner
-    // waits for it and the stdio pipes stay open — 'close' may NEVER fire and
-    // child.kill alone orphans the worker (the exact leak this PR fights).
-    // So: wait for 'exit' (fires on process death regardless of stdio) and
+    // --test-force-exit makes the runner exit right after the timeout entry
+    // (production parity), so on healthy node lineages the guard never fires.
+    // It stays as a backstop AND exercises the kill path: a worker holding a
+    // leaked handle can keep the runner alive ('close' may NEVER fire, and
+    // child.kill alone orphans the worker — the exact leak this PR fights),
+    // so wait on 'exit' (fires on process death regardless of stdio) and
     // kill the WHOLE tree on guard.
     const guard = setTimeout(() => {
         snapshotProcessTree()
             .then((procs) => killProcessTree(procs, childPid))
-            .catch(() => {});
+            .catch(() => {
+                // Review finding: never swallow — if the snapshot path itself
+                // is broken (e.g. windows quoting), kill the child directly so
+                // this test stays bounded instead of hanging to the outer cap.
+                try {
+                    process.kill(childPid, "SIGKILL");
+                } catch {
+                    /* already gone */
+                }
+            });
     }, 20000);
     const code: number | null = await new Promise((resolve) => {
         child.on("exit", (c: number | null) => resolve(c));

@@ -144,14 +144,16 @@ export function countNotOkEntries(output) {
 
 // The #7819 hang shape: the per-test bound (--test-timeout) fired at least
 // once. node emits `failureType: 'testTimeoutFailure'` inside the failing
-// entry's YAML block — node 24 at test granularity (the entry line is a test
-// NAME), node 22 at file granularity (the entry line is the FILE). Walking
-// back to the nearest not-ok line names the hung thing either way.
+// entry's YAML block — on 24+ the entry line is the test NAME, on 22.24.0 it
+// was the FILE (observed; newer 22.x may differ). Walking back to the
+// nearest not-ok line names the hung thing either way, and the quoting is
+// not pinned: 'x', "x" and bare all match, so a future reporter change
+// cannot silently re-open the DRAIN-PASS masking hole (review finding).
 export function extractTimeoutFailures(output) {
     const lines = output.split(/\r?\n/);
     const found = new Set();
     for (let i = 0; i < lines.length; i++) {
-        if (!/failureType:\s*'testTimeoutFailure'/.test(lines[i])) continue;
+        if (!/failureType:\s*['"]?testTimeoutFailure\b/.test(lines[i])) continue;
         for (let j = i - 1; j >= 0 && i - j <= 30; j--) {
             const m = lines[j].match(/^\s*not ok \d+ - (.+?)(\s+# SKIP.*)?\s*$/);
             if (m) {
@@ -226,7 +228,7 @@ export function extractDrainCancelledTests(output) {
         const m = lines[i].match(/^not ok \d+ - (.+?)\s*$/);
         if (!m) continue;
         const window = lines.slice(i, i + 20).join("\n");
-        if (!/failureType:\s*'cancelledByParent'/.test(window)) continue;
+        if (!/failureType:\s*['"]?cancelledByParent\b/.test(window)) continue;
         found.add(m[1].trim());
     }
     return [...found];
@@ -249,10 +251,11 @@ export function describeDrainPass(first, retry, cancelledTests, eventName) {
 export function describeRetryOutcome(verdict) {
     if (verdict.kind === "test-timeout") {
         return (
-            `retry reproduced the hung-test signature (${verdict.count} test(s) timed out: ` +
-            `${verdict.names.join(", ")}) -> the hang is DETERMINISTIC on this code, not a runner ` +
-            `condition; the retry spent another full timeout window reproducing it (#7819 stopgap: ` +
-            `fix the named test — rerunning will burn the same window again)`
+            `the retry hit the hung-test signature (${verdict.count} test(s) timed out: ` +
+            `${verdict.names.join(", ")}) -> on this code the hang is DETERMINISTIC, not a runner ` +
+            `condition (the first attempt may have shown a different shape; the timeout can surface ` +
+            `on the retry alone). #7819 stopgap: fix the named test — rerunning will burn the same ` +
+            `window again)`
         );
     }
     if (verdict.kind === "cancelled-drain") {

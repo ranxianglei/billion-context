@@ -195,8 +195,14 @@ const MAX_CAPTURE = 32 * 1024 * 1024; // bound in-memory capture; real runs are 
 
 // #7819 stopgap knobs (env-overridable for local experiments; CI runs the
 // 15-minute defaults). TEST_TIMEOUT_MS bounds any SINGLE test via
-// --test-timeout (node cancels the stuck test itself; node 22 at file, node
-// 24 at test granularity). WATCHDOG_SILENCE_MS bounds a SILENT phase: zero
+// --test-timeout (node cancels the stuck test itself; the failureType lands
+// on the test entry on 24+, on the file entry on 22.24.0 — both handled),
+// paired with --test-force-exit (flag verified on node 22/24/25) so the
+// runner exits right after the timeout entry instead of lingering on leaked
+// handles — the hang tail collapses from ~30min to ~15min. The silence
+// watchdog stays as the backstop for hangs the per-test bound cannot see
+// (module load, pre-test hooks, runner-level stalls).
+// WATCHDOG_SILENCE_MS bounds a SILENT phase: zero
 // output for the whole window => the shard is hung, not slow (#7819 shows
 // TAP stopping 3-6min in while every other leg finishes in 7-23min) =>
 // snapshot the process tree, name the stuck shard file(s) from the live
@@ -221,6 +227,10 @@ function runNodeTest(files, concurrency, label) {
                 String(concurrency),
                 "--test-timeout",
                 String(TEST_TIMEOUT_MS),
+                // #7819 review: a cancelled-by-timeout test can leave a leaked
+                // handle that keeps the worker (and runner) alive forever; this
+                // makes the runner exit right after the timeout entry instead.
+                "--test-force-exit",
                 "--test-reporter=tap",
                 ...files,
             ],
@@ -290,7 +300,7 @@ function runIsolated(fileRel) {
     const t0 = Date.now();
     console.log(`[ci-tests] DIAGNOSTIC isolated re-run (serial): ${fileRel} — full output below`);
     return new Promise((resolve) => {
-        const child = spawn(process.execPath, [...PRELOAD_ARGS, "--test", "--test-timeout", String(TEST_TIMEOUT_MS), "--test-reporter=tap", fileRel], { cwd: root });
+        const child = spawn(process.execPath, [...PRELOAD_ARGS, "--test", "--test-timeout", String(TEST_TIMEOUT_MS), "--test-force-exit", "--test-reporter=tap", fileRel], { cwd: root });
         const watchdog = armInactivityWatchdog({
             label: `isolated re-run ${fileRel}`,
             child,
@@ -321,6 +331,21 @@ function runIsolated(fileRel) {
 
 (async () => {
     const first = await runNodeTest(selectedFiles, 4, "all");
+    // #7819: the silence watchdog killed a HUNG shard (zero output for the
+    // whole window; the diagnosis above names the stuck shard file(s)). A hang
+    // is deterministic (#7819: same files, same shards, days apart, both
+    // OSes) — retrying would burn another full window to reproduce it, so
+    // this fails hard WITHOUT the bounded retry. Checked BEFORE the exit-code
+    // branch (review finding): a watchdog fire that races a legitimate exit-0
+    // must NOT go green with a misleading ::error:: WATCHDOG annotation.
+    if (first.watchdog?.stalled === true) {
+        console.error(
+            "[ci-tests] HUNG SHARD: the silence watchdog (#7819) killed this phase — zero output for " +
+                `${Math.round(WATCHDOG_SILENCE_MS / 1000)}s; see the diagnosis above for the stuck shard file(s). ` +
+                "Failing WITHOUT auto-retry: the hang reproduces, a retry only burns another window.",
+        );
+        process.exit(1);
+    }
     if (first.code === 0) {
         console.log(`[ci-tests] all ok in ${(first.ms / 1000).toFixed(1)}s`);
         return;
@@ -337,19 +362,6 @@ function runIsolated(fileRel) {
         console.error(
             "[ci-tests] child wrote nothing to stderr (node --test reports test failures on the TAP stdout above; nothing extra to surface here)",
         );
-    }
-    // #7819: the silence watchdog killed a HUNG shard (zero output for the
-    // whole window; the diagnosis above names the stuck shard file(s)). A hang
-    // is deterministic (#7819: same files, same shards, days apart, both
-    // OSes) — retrying would burn another full window to reproduce it, so
-    // this fails hard WITHOUT the bounded retry.
-    if (first.watchdog?.stalled === true) {
-        console.error(
-            "[ci-tests] HUNG SHARD: the silence watchdog (#7819) killed this phase — zero output for " +
-                `${Math.round(WATCHDOG_SILENCE_MS / 1000)}s; see the diagnosis above for the stuck shard file(s). ` +
-                "Failing WITHOUT auto-retry: the hang reproduces, a retry only burns another window.",
-        );
-        process.exit(1);
     }
     const verdict = classifyPhaseFailure(first.out, baseToFile);
     // #7819: the per-test bound (--test-timeout) fired — a test hung and node

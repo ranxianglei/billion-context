@@ -12,10 +12,17 @@
 //
 // The two levers, both wired in run-ci-tests.mjs:
 //   1. --test-timeout (DEFAULT_TEST_TIMEOUT_MS): bounds any SINGLE test. node
-//      cancels the stuck test itself (failureType 'testTimeoutFailure'); node
-//      22 does this at file granularity, node 24 at test granularity — but a
-//      leaked handle can still keep a node-24 worker process alive, so the
-//      timeout alone does not guarantee the phase ends.
+//      cancels the stuck test itself (failureType 'testTimeoutFailure'); the
+//      TAP entry carrying that failureType is the test name on node 24+ and
+//      was the file on 22.24.0 (observed) — the classifier walks back to the
+//      owning not-ok line, so both shapes are handled. A leaked handle can
+//      still keep a worker process alive after cancellation — which is why
+//      the runner also gets --test-force-exit (flag verified on node 22/24/25):
+//      the runner exits right after the timeout entry instead of lingering,
+//      collapsing the worst-case hang tail from ~30min to ~15min. The
+//      watchdog below remains essential for hangs the per-test bound cannot
+//      see (module load, pre-test hooks, runner-level stalls) and as the
+//      backstop should any future node lineage regress force-exit.
 //   2. armInactivityWatchdog (DEFAULT_SILENCE_MS): bounds a SILENT phase. Zero
 //      output for the whole window => snapshot the process tree, name the
 //      stuck shard file(s) from the live worker cmdlines (node --test spawns
@@ -34,10 +41,15 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
-// 15 minutes each. Evidence for the margins: the heaviest measured shard file
-// is 150s (ci-shard-weights.json, dsh-native capped) and the heaviest shard
-// slice wall is ~20min on windows — so a single test going silent for 15min,
-// or a whole phase silent for 15min, is 6x beyond anything legitimate.
+// 15 minutes each. Evidence for the margins: the heaviest UNCAPPED measured
+// shard file is ~67s (incremental-lane, ci-shard-weights.json) and the
+// heaviest shard slice wall is ~20min on windows — a single test or a whole
+// phase silent for 15min is >13x beyond anything legitimate. The two files
+// formerly capped at 150s (dsh-native, dsh-settings-ui — stale "local-env
+// hangs" from the 2026-10-23 measurement) re-measure at 9.1s and 1.2s with
+// the full CI preload on 2026-12-25; the table now carries the measured
+// values, and if either ever hangs again the first watchdog-enabled run
+// names it instead of guessing.
 export const DEFAULT_SILENCE_MS = 15 * 60 * 1000;
 export const DEFAULT_TEST_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -47,12 +59,15 @@ const SNAPSHOT_TIMEOUT_MS = 30_000;
 // 0ms watchdog (instant false kills) or disable the per-test bound.
 export function parseMsEnv(raw, fallback, name) {
     if (raw === undefined || String(raw).trim() === "") return fallback;
-    const n = Number(String(raw).trim());
-    if (!Number.isInteger(n) || n <= 0) {
+    const s = String(raw).trim();
+    // Digits-only FIRST: Number() would also accept "0x10" (=> 16 — a typo'd
+    // override would silently arm a 16ms watchdog) and "1e3"; the regex keeps
+    // the parser honest about what it accepts (review finding).
+    if (!/^\d+$/.test(s) || Number(s) <= 0) {
         console.error(`[ci-watchdog] ${name}="${raw}" is not a positive integer of milliseconds — using ${fallback}`);
         return fallback;
     }
-    return n;
+    return Number(s);
 }
 
 // One normalized process record across platforms:
@@ -199,7 +214,19 @@ export function formatDiagnosis({ label, silenceMs, procs, rootPid, hungFiles, k
         );
     }
     if (tree.length > cap) lines.push(`  … (${tree.length - cap} more process(es) truncated)`);
-    const tail = (tapTail ?? []).filter((l) => l.trim() !== "").slice(-30);
+    let tail = (tapTail ?? []).filter((l) => l.trim() !== "").slice(-30);
+    // Bound the block: console.error to a pipe flushes synchronously only
+    // below ~64KB (uv_try_write) and process.exit() follows shortly after —
+    // a pathological TAP tail (long YAML blocks) must not push the diagnosis
+    // past the flush threshold (review finding). Keep the LAST ~24KB.
+    let bytes = 0;
+    const capped = [];
+    for (let i = tail.length - 1; i >= 0; i--) {
+        bytes += tail[i].length + 1;
+        if (bytes > 24 * 1024 && capped.length > 0) break;
+        capped.unshift(tail[i]);
+    }
+    tail = capped;
     if (tail.length > 0) {
         lines.push("[ci-watchdog] last 30 output lines before the silence:");
         for (const t of tail) lines.push(`  ${t}`);
@@ -238,6 +265,19 @@ export function armInactivityWatchdog({ label, child, files, silenceMs, getOutLi
                 killedPids = await killProcessTree(procs, child.pid);
             } catch (e) {
                 console.error(`[ci-watchdog] kill failed: ${e && e.message ? e.message : e}`);
+            }
+            // Review finding (#7819 orphans): a worker re-parented to init IS
+            // named by extractHungFiles but is NOT a descendant of the runner,
+            // so killProcessTree misses it. Best-effort: kill each named
+            // orphan's own tree too — on ephemeral runners it dies at job
+            // teardown anyway, on self-hosted runners the leak is real.
+            for (const hf of hungFiles) {
+                if (killedPids.includes(hf.pid)) continue;
+                try {
+                    killedPids.push(...(await killProcessTree(procs, hf.pid)));
+                } catch (e) {
+                    console.error(`[ci-watchdog] orphan kill failed: ${e && e.message ? e.message : e}`);
+                }
             }
             console.error(
                 formatDiagnosis({

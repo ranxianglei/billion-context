@@ -533,11 +533,11 @@ test("describeDrainPass: counts both attempts, names the lost tests, never claim
     assert.doesNotMatch(msg, /genuine failure/);
 });
 
-// #7819: the per-test bound (--test-timeout) fired. node 24 cancels at TEST
-// granularity (the not-ok entry is a test NAME), node 22 at FILE granularity
-// (the entry is the FILE). Both tails can carry fail=0/cancelled>0 — the #3665
-// drain signature — which is exactly why test-timeout must classify FIRST and
-// never drain (#4212's DRAIN-PASS must not pass a hung test on a merge gate).
+// #7819: the per-test bound (--test-timeout) fired. On 24+ the not-ok entry
+// is a test NAME; on 22.24.0 it was the FILE (observed). Both tails can carry
+// fail=0/cancelled>0 — the #3665 drain signature — which is exactly why
+// test-timeout must classify FIRST and never drain (#4212's DRAIN-PASS must
+// not pass a hung test on a merge gate).
 const TIMEOUT_TAP_TEST_LEVEL = [
     "TAP version 13",
     "    # Subtest: hangs with a leaked handle",
@@ -609,4 +609,24 @@ test("describeRetryOutcome: test-timeout verdict says deterministic hang, not ru
     assert.match(msg, /DETERMINISTIC/);
     assert.match(msg, /#7819/);
     assert.doesNotMatch(msg, /fresh runner/);
+});
+
+test("#7819: the failureType quoting is not pinned (future reporters)", () => {
+    // A reporter change from 'single' to "double" quotes must not silently
+    // reclassify a timeout as the drain shape — that would re-open the
+    // #4212 DRAIN-PASS masking hole on a merge gate.
+    const dqTimeout = TIMEOUT_TAP_TEST_LEVEL.replace(
+        "failureType: 'testTimeoutFailure'",
+        'failureType: "testTimeoutFailure"',
+    );
+    const v = classifyPhaseFailure(dqTimeout, baseToFile);
+    assert.equal(v.kind, "test-timeout");
+    assert.deepEqual(extractTimeoutFailures(dqTimeout), ["hangs with a leaked handle"]);
+    // Symmetry: the drain shape keeps working with double quotes too.
+    const dqDrain = DRAIN_TAP.replace(
+        /failureType: 'cancelledByParent'/g,
+        'failureType: "cancelledByParent"',
+    );
+    assert.equal(classifyPhaseFailure(dqDrain, baseToFile).kind, "cancelled-drain");
+    assert.deepEqual(extractDrainCancelledTests(dqDrain), extractDrainCancelledTests(DRAIN_TAP));
 });
