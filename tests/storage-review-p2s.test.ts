@@ -27,7 +27,7 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { identitySigForTest } from "../src/server/snapshot-render.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "p2s-")), "missing.json");
 
 /** CoreMessage-shaped fixture; wireIndex simulates the positional metadata the

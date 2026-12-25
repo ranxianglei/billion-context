@@ -27,7 +27,7 @@ import { openSqliteDatabase } from "../src/storage/driver.js";
 import { UnifiedStore } from "../src/storage/store.js";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "rollback-7574-cfg-")), "missing.json");
 
 const RULE_BEFORE = { id: "r1", text: "always run the tests" };

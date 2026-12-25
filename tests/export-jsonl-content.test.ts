@@ -87,7 +87,7 @@ for (const [name, raw, expected] of [
 for (const full of [false, true]) {
     test(`public JSONL export retains a retired null row with full=${full}`, async () => {
         const previous = process.env.BILI_STORAGE_UNIFIED;
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         const dir = mkdtempSync(join(tmpdir(), "jsonl-retired-content-"));
         const store = UnifiedStore.open(join(dir, "index.db"));
         const persisted = new SessionStore({ dir, enabled: true, debounceMs: 0 });

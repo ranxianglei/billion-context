@@ -440,8 +440,7 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session)
         }
     }
     const index = path.join(store.dir, "index.db");
-    const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
-    if (existsSync(index) && !encrypted) {
+    if (existsSync(index)) {
         // #3931: the selection is enforced at open time, mirroring the lane-boot
         // split — a registered-but-unshipped choice (mysql, step 2) fails here
         // with its documented backend error before any file access, so a deliberate
@@ -465,9 +464,6 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session)
         }
         // Guarded open: a corrupt/foreign index.db must degrade to the
         // legacy-tail renderer, not fail the export (#2690 review notes).
-        // Encryption gates the read for the same reason the ingest side
-        // does — index.db holds cleartext payloads, so an encrypted lane
-        // must never read from it.
         try {
             // #3931 step 2: openBackend is async (network backends
             // open a pool + DDL init); the sqlite path resolves

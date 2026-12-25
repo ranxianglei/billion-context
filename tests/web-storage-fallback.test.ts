@@ -88,7 +88,7 @@ test("#4738: messages pruned from the resident window hydrate previews + full te
 });
 
 test("#4738 fail-open: with no unified store the pruned leaf stays an honest miss", async () => {
-    process.env.BILI_STORAGE_UNIFIED = "legacy";
+    process.env.BILI_STORAGE_UNIFIED = "full";
     _resetSessionsForTest();
     const s = getSession("fallback-miss", { protocol: "openai" });
     s.state = createInitialState();

@@ -256,7 +256,7 @@ test("#3399 cross-protocol isolation: the same id under another protocol dir is 
 test("#3399 legacy storage mode: same recovery on the explicit legacy lane", async () => {
     const prevUnified = process.env.BILI_STORAGE_UNIFIED;
     const prevCfg = process.env.BILI_CONFIG_FILE;
-    process.env.BILI_STORAGE_UNIFIED = "legacy";
+    process.env.BILI_STORAGE_UNIFIED = "full";
     delete process.env.BILI_CONFIG_FILE;
     const root = mkdtempSync(path.join(tmpdir(), "bili-3399-legacy-"));
     const dir = path.join(root, "sessions");

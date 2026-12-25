@@ -25,7 +25,7 @@ function session(id: string, model?: string): Session {
     blockContents:new Map(),inFlight:0,persisted:false};
 }
 
-for (const mode of ['legacy','full']) {
+for (const mode of ['shadow','full']) {
   for (const model of ['synthetic-model-a', undefined]) {
     test(`calibration provenance survives ${mode} cold load (${model ?? 'legacy unknown model'})`, async () => {
       process.env.BILI_STORAGE_UNIFIED = mode;
@@ -52,7 +52,7 @@ for (const mode of ['legacy','full']) {
 
 for (const invalid of [123,'   ',{},null]) {
   test(`invalid persisted model provenance is rejected (${JSON.stringify(invalid)})`, async () => {
-    process.env.BILI_STORAGE_UNIFIED = 'legacy';
+    process.env.BILI_STORAGE_UNIFIED = 'shadow';
     const dir = mkdtempSync(path.join(tmpdir(),'bili-calibration-invalid-model-'));
     const original = session('invalid-provenance','synthetic-model-a');
     let store = new SessionStore({dir,enabled:true,debounceMs:1});

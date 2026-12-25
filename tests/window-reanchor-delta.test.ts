@@ -30,7 +30,7 @@ import type { CoreMessage } from "../kernel/src/types.js";
 
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-reanchor-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 function tmpdir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

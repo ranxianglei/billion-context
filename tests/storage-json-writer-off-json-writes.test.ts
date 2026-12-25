@@ -51,7 +51,7 @@ process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jwgate-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 /** The categories of .json writes the off mode is allowed to make in the
  *  sessions dir. Each entry names the code path and why the index cannot

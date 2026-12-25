@@ -34,7 +34,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // #8452 flipped the egress plane default ON; an egress-on store no longer
 // creates the legacy `messages`/`content` projection (KDD #25). This suite
 // asserts the LEGACY identity baseline, so it runs with the plane explicitly
@@ -96,7 +96,7 @@ test("full mode: provider switch keeps the fold ledger (unified-first, #2847)", 
     } finally {
         // #3818: absent now resolves to the full DEFAULT — restore the
         // suite's declared legacy baseline instead of deleting the var.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         loader?.closeQuietly();
         db?.close();
         try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handle */ }
@@ -144,7 +144,7 @@ test("full mode: plugin lane namespaces the row (metadata.pluginAgent)", async (
     } finally {
         // #3818: absent now resolves to the full DEFAULT — restore the
         // suite's declared legacy baseline instead of deleting the var.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         loader?.closeQuietly();
         db?.close();
         try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handle */ }
@@ -154,6 +154,8 @@ test("full mode: plugin lane namespaces the row (metadata.pluginAgent)", async (
 test("legacy mode: switched-origin lookup misses (the defect unified closes) + boot keeps freshest", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-id-legacy-"));
     let loader: SessionStore | null = null;
+    const prevMode = process.env.BILI_STORAGE_UNIFIED;
+    process.env.BILI_STORAGE_UNIFIED = "shadow";
     try {
         const dir = corpusDir(tmp);
         loader = new SessionStore({ dir, debounceMs: 1, enabled: true });
@@ -186,6 +188,8 @@ test("legacy mode: switched-origin lookup misses (the defect unified closes) + b
         booter.closeQuietly();
     } finally {
         loader?.closeQuietly();
+        if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
+        else process.env.BILI_STORAGE_UNIFIED = prevMode;
         try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handle */ }
     }
 });
@@ -226,7 +230,7 @@ test("R2.1 identity index: ingest claims, first claimant wins, deleteSession swe
     } finally {
         // #3818: absent now resolves to the full DEFAULT — restore the
         // suite's declared legacy baseline instead of deleting the var.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         loader?.closeQuietly();
         db?.close();
         try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handle */ }
@@ -259,7 +263,7 @@ test("R2.1 boot union: full mode keeps index rows whose legacy file disappeared"
     } finally {
         // #3818: absent now resolves to the full DEFAULT — restore the
         // suite's declared legacy baseline instead of deleting the var.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         loader?.closeQuietly();
         try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handle */ }
     }
@@ -271,8 +275,8 @@ test("R2.1 list fast path: full-mode summaries match the legacy walk (parity)", 
     let loader: SessionStore | null = null;
     try {
         const dir = corpusDir(tmp);
-        // Legacy baseline FIRST (no index yet): the walk over the corpus.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        // JSON-walk baseline FIRST (no index yet): the walk over the corpus.
+        process.env.BILI_STORAGE_UNIFIED = "shadow";
         const legacyList = await listSessions({ dir });
         assert.equal(legacyList.length, 1, "legacy walk finds the corpus session");
 
@@ -299,7 +303,7 @@ test("R2.1 list fast path: full-mode summaries match the legacy walk (parity)", 
     } finally {
         // #3818: absent now resolves to the full DEFAULT — restore the
         // suite's declared legacy baseline instead of deleting the var.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         loader?.closeQuietly();
         try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows stray handle */ }
     }

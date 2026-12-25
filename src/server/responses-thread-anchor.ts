@@ -15,7 +15,7 @@ import { getStore } from "../persist.js";
 
 export { stashResponseAnchor, peekResponseAnchor, clearResponseAnchor } from "../resid-stash.js";
 
-export interface ResponseAnchor {
+interface ResponseAnchor {
     /** The upstream response id carried in the res row's msgid. */
     resid: string;
     /** The ledger rid of that res row (the delta cut boundary). */

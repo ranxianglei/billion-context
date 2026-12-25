@@ -44,7 +44,7 @@ import { RESPONSES_TURN_SEPARATOR_ID_PREFIX, isResponsesTurnSeparatorId, without
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-9121-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 // ---- store harness (same shape as the #9013 suite) ------------------------
 

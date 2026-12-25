@@ -13,8 +13,8 @@
  *
  *  The store surface is the same synchronous SessionStore every other
  *  server-side session_ext user rides (fastpath.ts, threads-lane.ts,
- *  egress-usage.ts "usage:stats"). A legacy-only instance (no unified
- *  store) or a store error answers 503 — the plugin side fails open, which
+ *  egress-usage.ts "usage:stats"). An instance without a unified
+ *  store, or a store error, answers 503 — the plugin side fails open, which
  *  IS the historical behavior; an unavailable store must never flip the
  *  default closed.
  */
