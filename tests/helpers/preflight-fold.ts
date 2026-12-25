@@ -26,7 +26,7 @@ import { createCore, defaultConfig, type CoreMessage } from "acp-kernel";
 import type { ProxyOptions } from "../../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../../src/persist.ts";
 import { getSession } from "../../src/session.ts";
-import { outboundPayloadBreakdown, preflightCompressIfNeeded, type Prepared } from "../../src/server.ts";
+import { outboundPayloadBreakdown, preflightCompressIfNeeded, type Prepared, type PreflightFailFast } from "../../src/server.ts";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY } from "../../src/util.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../../src/fetch-util.ts";
 
@@ -67,10 +67,13 @@ export function cjkConversation(chars = 2495, count = 12): CoreMessage[] {
     return msgs;
 }
 
-export type FoldMode = "overflow" | "overflow-fresh" | "fits";
-export type FoldProtocol = "responses" | "openai" | "anthropic" | "google";
+// INTERNAL_ONLY (#9319 harness): these types are referenced only inside this
+// helper file — test callers pass object/string literals, so they must not be
+// exported (unused-exports guard). Drop the `export` keyword per the guard fix.
+type FoldMode = "overflow" | "overflow-fresh" | "fits";
+type FoldProtocol = "responses" | "openai" | "anthropic" | "google";
 
-export interface FoldHarnessOptions {
+interface FoldHarnessOptions {
     messages: CoreMessage[];
     mode?: FoldMode;
     protocol?: FoldProtocol;
@@ -91,7 +94,7 @@ export interface FoldHarnessOptions {
     configOptions?: {
         preserveRecentMessages?: number;
         preserveRecentTokens?: number;
-        compress?: { minCompressRange?: number; maxSummaryLength?: number; minSummaryLength?: number };
+        compress?: { minCompressRange: number; maxSummaryLength: number; minSummaryLength: number };
     };
     // Per-call summary RESPONSE control (status + raw body) for fail-fast /
     // error-path tests: return undefined to fall back to the default 200 +
@@ -112,7 +115,7 @@ export interface FoldHarness {
     summaryCalls: () => number;
     activeBlocks: () => Array<Record<string, unknown>>;
     teardown: () => Promise<void>;
-    run: () => Promise<unknown>;
+    run: () => Promise<Prepared | PreflightFailFast>;
 }
 
 function summaryResponse(protocol: FoldProtocol, text: string): unknown {
@@ -282,7 +285,7 @@ export async function makeFoldHarness(options: FoldHarnessOptions): Promise<Fold
     return {
         session, core, config, opts, prepared, route, limit, logs, summaryRequests,
         summaryCalls: () => summaryRequests.length,
-        activeBlocks: () => ((session.state.blocks ?? []) as Array<Record<string, unknown>>).filter((b) => b.active),
+        activeBlocks: () => ((session.state.blocks ?? []) as unknown as Array<Record<string, unknown>>).filter((b) => b.active),
         teardown,
         run,
     };

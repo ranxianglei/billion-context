@@ -40,7 +40,7 @@ installFoldTeardown();
 // cap. Both rejection orders (stream-first, max_output_tokens-first) must
 // recover, and standard providers must be untouched.
 
-type ParsedBody = { stream?: boolean; instructions?: unknown; input?: unknown; messages?: unknown[]; max_output_tokens?: number; max_tokens?: number; model?: string };
+type ParsedBody = { stream?: boolean; instructions?: unknown; input?: unknown; messages?: unknown[]; system?: unknown; max_output_tokens?: number; max_tokens?: number; model?: string };
 
 function parseBody(raw: string): ParsedBody {
     try {
