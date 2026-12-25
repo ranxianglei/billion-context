@@ -85,6 +85,18 @@ export interface FoldHarnessOptions {
     fitsFactor?: number;
     fixedWindow?: number;
     sessionPrefix?: string;
+    // Kernel-config overrides (deep-fold / budget tests need preserveRecent and
+    // compress min/max tuned to the fixture, not the harness defaults).
+    configWindow?: number;
+    configOptions?: {
+        preserveRecentMessages?: number;
+        preserveRecentTokens?: number;
+        compress?: { minCompressRange?: number; maxSummaryLength?: number; minSummaryLength?: number };
+    };
+    // Per-call summary RESPONSE control (status + raw body) for fail-fast /
+    // error-path tests: return undefined to fall back to the default 200 +
+    // protocol summary. idx is the 1-based summarization-call number.
+    summaryResponseFor?: (idx: number) => { status?: number; contentType?: string; body?: string } | undefined;
 }
 
 export interface FoldHarness {
@@ -165,7 +177,14 @@ export async function makeFoldHarness(options: FoldHarnessOptions): Promise<Fold
             try { parsed = JSON.parse(raw); } catch { /* keep {} */ }
             if (!parsed.stream) {
                 summaryRequests.push(raw);
-                const text = options.summaryTextFor ? options.summaryTextFor(summaryRequests.length) : summaryText;
+                const idx = summaryRequests.length;
+                const override = options.summaryResponseFor ? options.summaryResponseFor(idx) : undefined;
+                if (override) {
+                    res.writeHead(override.status ?? 200, { "content-type": override.contentType ?? "application/json" });
+                    res.end(override.body ?? "");
+                    return;
+                }
+                const text = options.summaryTextFor ? options.summaryTextFor(idx) : summaryText;
                 res.writeHead(200, { "content-type": "application/json" });
                 res.end(JSON.stringify(summaryResponse(protocol, text)));
                 return;
@@ -184,7 +203,11 @@ export async function makeFoldHarness(options: FoldHarnessOptions): Promise<Fold
 
     const session = getSession((options.sessionPrefix ?? "preflight-fold-") + randomUUID());
     const core = createCore();
-    const config = defaultConfig(10_000, { preserveRecentMessages: 0, preserveRecentTokens: 0 });
+    const config = defaultConfig(options.configWindow ?? 10_000, {
+        preserveRecentMessages: options.configOptions?.preserveRecentMessages ?? 0,
+        preserveRecentTokens: options.configOptions?.preserveRecentTokens ?? 0,
+        ...(options.configOptions?.compress ? { compress: options.configOptions.compress } : {}),
+    });
     const prepared: Prepared = {
         body: buildRequestBody(protocol, model, messages),
         session,
