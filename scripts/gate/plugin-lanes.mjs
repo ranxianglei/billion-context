@@ -1697,6 +1697,27 @@ function codexRolloutScan(codexHome) {
   return sid ? { sid, file } : null;
 }
 
+function codexLastAgentAnswer(codexHome) {
+  // The egress plane appends the delta-lane anchor (<bili-anchor rid="N">) as a
+  // separate assistant message, so codex's --output-last-message (and
+  // task_complete.last_agent_message) is the anchor, NOT the model's answer.
+  // Recover the answer from the session transcript: the last agent_message
+  // whose text is not a bili anchor.
+  const file = newestJsonl(path.join(codexHome, "sessions"), (n) => n.startsWith("rollout-"));
+  if (!file) return null;
+  let last = null;
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o && o.type === "event_msg" && o.payload && o.payload.type === "agent_message" && typeof o.payload.message === "string") {
+        if (!/^<bili-anchor\b/.test(o.payload.message.trim())) last = o.payload.message;
+      }
+    }
+  } catch {}
+  return last;
+}
+
 function claudeTranscriptScan(cfgDir) {
   // claude-code appends projects/<encoded-cwd>/<sessionId>.jsonl — one v4 UUID
   // per session, the same id it sends as x-claude-code-session-id (the harvest
@@ -1858,7 +1879,13 @@ export const RECIPES = {
       if (tag !== "t1") args.push("resume", "--last");
       args.push(prompt);
       const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
-      const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      // The egress plane's anchor rides as a separate assistant message, so
+      // --output-last-message is the anchor, not the answer. Prefer the
+      // transcript's last non-anchor agent message; fall back to the CLI's
+      // last-message file when the transcript yields nothing.
+      const answer = codexLastAgentAnswer(path.join(ctx.laneDir, "codex-home"));
+      const lastMessage = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      const final = answer !== null && answer.trim().length > 0 ? answer : lastMessage;
       return { ok: r.status === 0 && final.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final };
     },
   },
