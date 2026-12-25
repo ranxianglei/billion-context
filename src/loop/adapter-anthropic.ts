@@ -1,5 +1,5 @@
 import type { CoreMessage } from "acp-kernel";
-import { buildSystem, coreToAnthropic, type AnthropicRequestBody } from "acp-kernel/wire";
+import { buildSystem, coreToAnthropic, hoistAnthropicMidSystems, type AnthropicRequestBody } from "acp-kernel/wire";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
 import { appendSystemText, declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
 import { stampAnthropicSystemCacheControl } from "./cache-control.js";
@@ -274,7 +274,12 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             // [#5688] round-2 re-renders from the core view fold reconstruction
             // can leave adjacent effort directives in — collapse like the
             // steady egress or the rebuild 400s where the main request passed.
-            const messages = dedupeAdjacentOutputConfig(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
+            // #4570 companion: hoist content-bearing mid-conversation systems
+            // before the #5688 collapse so the round-2 rebuild keeps the
+            // tool_addition/tool_removal deltas on the system role, and any
+            // directives the hoist leaves adjacent are collapsed too.
+            const hoistedMessages = hoistAnthropicMidSystems(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
+            const messages = dedupeAdjacentOutputConfig(hoistedMessages);
             // #9229: flow-table authority — when the lane booked a system row,
             // round-2 renders that exact text shaped like the client's original
             // system (the same buildSystem the steady toWire uses), so main and

@@ -36,6 +36,7 @@ import {
     extractSystem,
     googleToCore,
     healAnthropicSystemPositions,
+    hoistAnthropicMidSystems,
     injectOpenaiSystem,
     injectResponsesDeveloperMessage,
     insertBeforeTrailingSystemRun,
@@ -286,8 +287,13 @@ const anthropicAdapter: WireLaneAdapter = {
         // output_config}) adjacent — OpenRouter rejects that shape with a hard
         // 400 on every retry. Collapse to the latter before egress; the helper
         // returns the input array unchanged on the clean path.
-        const deduped = dedupeAdjacentOutputConfig(messages);
-        if (deduped !== messages) {
+        // #4570 egress companion: first hoist content-bearing mid-conversation
+        // systems forward, so a hoist that leaves two directives adjacent is
+        // collapsed too, and tool_addition/tool_removal deltas keep the system
+        // role instead of being demoted by the heal below.
+        const biliHoisted = hoistAnthropicMidSystems(messages);
+        const deduped = dedupeAdjacentOutputConfig(biliHoisted);
+        if (deduped !== biliHoisted) {
             a.log("warn", `[${a.session.id}] adjacent-output-config: collapsed duplicate effort directive(s) after fold reconstruction (#5688)`);
         }
         // #4570: notes, nudges and the tail nudge append AFTER coreToAnthropic's
