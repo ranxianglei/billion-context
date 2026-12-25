@@ -383,8 +383,16 @@ export function rebuildEgressKstateOverlay(
         // the row from the citation space — that is the tag-drift class on an
         // idless session's restart.
         let idKey: string | undefined = row.msgid;
+        // #9332: tsStamps must carry the RENDERING clock frozen in the message
+        // bytes (the kernel's mint-time stamp), NOT the row's ts COLUMN (the
+        // booking clock — nowMs at append time, egress-record.ts:1496). The
+        // two differ by a few ms; using the booking clock makes the stamp node
+        // (compress.ts:1430-1443) see m.ts !== stamped for every surviving
+        // row above the high-water mark → re-stamp → byte drift → fold-delta
+        // U on frozen rows → invariant fault → 500 on every restart.
+        let bytesTs: number | undefined;
         if (idKey === "") {
-            let parsed: { id?: unknown } | null = null;
+            let parsed: { id?: unknown; ts?: unknown } | null = null;
             try {
                 parsed = JSON.parse(row.bytes);
             } catch (err) {
@@ -411,8 +419,22 @@ export function rebuildEgressKstateOverlay(
             // sidecar that would drift the frozen bytes. Tool-continuation rows
             // keep working exactly as before.
             idKey = parsed != null && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
+            if (parsed != null && typeof parsed.ts === "number") bytesTs = parsed.ts;
         }
         if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;
+        // #9332: msgid'd rows — extract the rendering ts from the frozen bytes.
+        // In production every row's bytes are core JSON (egress-record.ts
+        // writes JSON.stringify(record)); unparseable bytes are corruption
+        // that the message-reconstruction leg (rebuildCoreFromLog) fails loud
+        // on — the overlay only needs the ts for the stamp map, so a parse
+        // failure skips this row's entry rather than blocking the ref-map
+        // rebuild for the whole session.
+        if (row.msgid !== "" && bytesTs === undefined) {
+            try {
+                const p = JSON.parse(row.bytes) as { ts?: unknown };
+                if (p != null && typeof p.ts === "number") bytesTs = p.ts;
+            } catch { /* corruption — the reconstruction leg owns this */ }
+        }
         const ref = "m" + String(row.rid).padStart(5, "0");
         const wireId = renderCoreId(idKey, row.partNum ?? 0);
         // 2026-11-29 (owner ruling): the kernel looks its ref map up by the
@@ -453,9 +475,11 @@ export function rebuildEgressKstateOverlay(
             if (!(serverId in byRaw)) byRaw[serverId] = ref;
             byRef[ref] = serverId;
         }
-        if (row.ts !== undefined) {
-            if (!(idKey in tsStamps)) tsStamps[idKey] = row.ts;
-            if (row.partNum !== undefined) tsStamps[wireId] = row.ts;
+        // #9332: derive from the FROZEN bytes' ts (rendering clock), not
+        // row.ts (booking clock). See the bytesTs extraction above.
+        if (bytesTs !== undefined) {
+            if (!(idKey in tsStamps)) tsStamps[idKey] = bytesTs;
+            if (row.partNum !== undefined) tsStamps[wireId] = bytesTs;
         }
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };

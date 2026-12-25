@@ -3178,15 +3178,26 @@ export class UnifiedStore {
 
     /** #7577 (b): tsStamps for an egress-on session is NOT persisted (the
      *  write path trims it — see ingest.ts KSTATE_TRIM_FIELDS); it is DERIVED
-     *  from the live egress view, where each row's msgid IS the kernel raw
-     *  message id and ts is the first-observed wall clock. Returns null when
-     *  the session has no egress rows (egress-off) or a corrupt log. */
+     *  from the live egress view. #9332: the derivation reads the RENDERING
+     *  clock frozen in each row's bytes (the kernel's mint-time stamp), NOT
+     *  the row's ts column (the booking clock, nowMs at append time — the two
+     *  differ by a few ms and the booking clock caused the #9323 cold-restart
+     *  500). Each row's bytes.id IS the kernel raw message id. Returns null
+     *  when the session has no egress rows (egress-off) or a corrupt log. */
     egressTsStamps(sessionId: string): Record<string, number> | null {
         try {
             const view = egressStateView(this.db, sessionId);
             const out: Record<string, number> = {};
             for (const row of view) {
-                if (row.ts !== undefined) out[row.msgid] = row.ts;
+                // #9332: parse the frozen bytes for the rendering ts. In
+                // production every row's bytes are core JSON; unparseable
+                // bytes are corruption handled by the reconstruction leg.
+                try {
+                    const parsed = JSON.parse(row.bytes) as { id?: unknown; ts?: unknown };
+                    if (parsed != null && typeof parsed.ts === "number" && typeof parsed.id === "string" && parsed.id.length > 0) {
+                        out[parsed.id] = parsed.ts;
+                    }
+                } catch { /* corruption — skip this row's stamp */ }
             }
             return Object.keys(out).length > 0 ? out : null;
         } catch (err) {

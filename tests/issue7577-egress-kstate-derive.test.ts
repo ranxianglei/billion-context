@@ -1,13 +1,15 @@
 /**
  * #7577 (b): tsStamps for egress-on sessions is NOT persisted (the write path
  * trims it — ingest.ts KSTATE_TRIM_FIELDS) and is DERIVED from the live egress
- * view on load (store.egressTsStamps, wired in shadow.viewFor). The I row's
- * msgid IS the kernel raw message id and its ts is the first-observed wall
- * clock, so the derivation reproduces the stamp map the kernel needs to
- * re-render <acp time=> attributes after a restart.
+ * view on load (store.egressTsStamps, wired in shadow.viewFor).
+ * #9332: the derivation reads the RENDERING clock frozen in each row's bytes
+ * (the kernel's mint-time stamp), NOT the row's ts column (the booking clock).
+ * The bytes.id IS the kernel raw message id, so the derivation reproduces the
+ * stamp map the kernel needs to re-render <acp time=> attributes after a restart.
  *
  * Pinned contract:
- *   - live view msgid→ts map, byte values verbatim;
+ *   - live view bytes.id→bytes.ts map, byte values verbatim (booking-clock ts
+ *     column intentionally diverged to pin the source);
  *   - folded (deleted) messages drop out — they are not rendered, so no stamp;
  *   - no egress rows (egress-off session) → null, never a fabricated map;
  *   - corrupt log → null, never a throw into the load path.
@@ -42,16 +44,18 @@ function closeH(h: { store: UnifiedStore; dir: string }): void {
     } catch { /* leaked temp dir is harmless */ }
 }
 
-test("egressTsStamps derives the live view's msgid→ts map verbatim", () => {
+test("egressTsStamps derives the live view's bytes.id→bytes.ts map verbatim (not the booking-clock column)", () => {
     const h = openStore();
     try {
         const sid = "egress-on-session";
+        // #9332: bytes carry the RENDERING ts; the op's ts column (booking
+        // clock, 999ms later) is intentionally diverged to pin the source.
         h.store.egressAppendTurn(sid, [
-            { type: "I", rid: 1, msgid: "rawA", after: null, tokens: 3, typeTag: "text", bytes: "hello", ts: 1_730_000_000_000 },
-        ], 0, 1_730_000_000_000);
+            { type: "I", rid: 1, msgid: "rawA", after: null, tokens: 3, typeTag: "text", bytes: JSON.stringify({ id: "rawA", ts: 1_730_000_000_000 }), ts: 1_730_000_000_999 },
+        ], 0, 1_730_000_000_999);
         h.store.egressAppendTurn(sid, [
-            { type: "I", rid: 2, msgid: "rawB", after: 1, tokens: 4, typeTag: "text", bytes: "there", ts: 1_730_000_001_500 },
-        ], 1, 1_730_000_001_500);
+            { type: "I", rid: 2, msgid: "rawB", after: 1, tokens: 4, typeTag: "text", bytes: JSON.stringify({ id: "rawB", ts: 1_730_000_001_500 }), ts: 1_730_000_002_500 },
+        ], 1, 1_730_000_002_500);
         assert.deepEqual(h.store.egressTsStamps(sid), {
             rawA: 1_730_000_000_000,
             rawB: 1_730_000_001_500,
@@ -64,8 +68,8 @@ test("folded messages drop out of the derived stamps (they are not rendered)", (
     try {
         const sid = "egress-on-fold";
         h.store.egressAppendTurn(sid, [
-            { type: "I", rid: 1, msgid: "rawA", after: null, tokens: 3, typeTag: "text", bytes: "hello", ts: 1_730_000_000_000 },
-            { type: "I", rid: 2, msgid: "rawB", after: 1, tokens: 4, typeTag: "text", bytes: "there", ts: 1_730_000_001_500 },
+            { type: "I", rid: 1, msgid: "rawA", after: null, tokens: 3, typeTag: "text", bytes: JSON.stringify({ id: "rawA", ts: 1_730_000_000_000 }), ts: 1_730_000_000_000 },
+            { type: "I", rid: 2, msgid: "rawB", after: 1, tokens: 4, typeTag: "text", bytes: JSON.stringify({ id: "rawB", ts: 1_730_000_001_500 }), ts: 1_730_000_001_500 },
         ], 0, 1_730_000_001_500);
         // fold both away (compaction in the same write)
         h.store.egressAppendTurn(sid, [
@@ -76,7 +80,7 @@ test("folded messages drop out of the derived stamps (they are not rendered)", (
         // a message that survived the fold keeps its birth stamp
         // (the D turn consumed op 3 — 7773 has no in-step compaction row)
         h.store.egressAppendTurn(sid, [
-            { type: "I", rid: 3, msgid: "rawC", after: null, tokens: 5, typeTag: "text", bytes: "survivor", ts: 1_730_000_012_000 },
+            { type: "I", rid: 3, msgid: "rawC", after: null, tokens: 5, typeTag: "text", bytes: JSON.stringify({ id: "rawC", ts: 1_730_000_012_000 }), ts: 1_730_000_012_000 },
         ], 3, 1_730_000_012_000);
         assert.deepEqual(h.store.egressTsStamps(sid), { rawC: 1_730_000_012_000 });
     } finally { closeH(h); }
