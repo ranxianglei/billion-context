@@ -742,6 +742,13 @@ export function recordEgressTurnSafely(
           *  cutoff does not reject them (which re-mints each seed row every
           *  turn and bloats the ledger). */
         incrementalResend?: boolean;
+        /** #9301: the client's anchor rid this turn reconciles FROM — set iff the
+          * turn is a RECONCILE (the client's anchor was BEHIND the last anchor the
+          * server issued and the reply's delivery was lost). Forwarded to
+          * recordEgressTurn so the record leg retires ONLY the orphan rows booked
+          * after it (buildReconcileOps) and keeps the prefix the client still
+          * holds — instead of a whole-round re-anchor that would drop the prefix. */
+        reconcileAnchorRid?: number;
         /** #8970: passed straight to recordEgressTurn — when present, the
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
@@ -769,6 +776,7 @@ export function recordEgressTurnSafely(
             chainDeclared: args.chainDeclared,
             truncatedRids: args.truncatedRids,
             incrementalResend: args.incrementalResend,
+            reconcileAnchorRid: args.reconcileAnchorRid,
             deferTo: args.deferTo,
         });
     } catch (err) {

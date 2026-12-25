@@ -693,6 +693,18 @@ export interface IncrAssembledView {
      *  this to render the outbound `thread` field; the ACP resend arm leaves it
      *  undefined. */
     readonly threads?: boolean;
+    /** #9301: true when the client's anchor was BEHIND the last anchor the server
+     *  issued (a reply's delivery was lost) and this view reconciles it — the turn
+     *  is served from the client's anchor and the orphan rows booked after it are
+     *  retired. The lane records this turn through buildReconcileOps so the
+     *  orphans are D-retired; see assembleIncrementalView. Undefined for the threads
+     *  arm and for a normal (anchor-equal) continue. */
+    readonly reconcile?: boolean;
+    /** #9301: the client's anchor rid this view reconciled FROM (set iff
+     *  `reconcile`). The lane threads it to the record leg as the scoped-retire
+     *  boundary so buildReconcileOps retires ONLY the orphan rows booked after it
+     *  and keeps the prefix the client still holds. */
+    readonly reconcileAnchorRid?: number;
 }
 
 /**
@@ -700,10 +712,13 @@ export interface IncrAssembledView {
  * incremental path is ENGAGED (a probe hit), EVERY checkpoint must hold or this
  * THROWS IncrementalResendError — there is NO silent full-parse fallback (#8966
  * / rule 0); the caller never gets a null to fall back on:
- *   - the anchor rid is a res row in the ledger, and
+ *   - the anchor rid is a live ledger row, and
  *   - it is the last anchor the server ISSUED (egress:lastAnchorRid; pre-fix
- *     sessions fall back to the ledger's last res row) — a stale, forged, or
- *     older anchor is rejected, and
+ *     sessions fall back to the ledger's last res row) — a forged (ahead) anchor
+ *     is rejected, and (#9301) a BEHIND-but-live anchor with a known issued anchor
+ *     is RECONCILED (served from the client's anchor, the orphan rows booked after
+ *     it are retired) rather than rejected; a behind anchor on a pre-fix session
+ *     (no issued anchor) is still rejected, and
  *   - the ledger prefix rebuilds to a non-empty core, and
  *   - the tail decodes, is non-empty, and carries no system content.
  *
@@ -823,16 +838,49 @@ export function assembleIncrementalView(opts: {
     // above still requires the anchor to be a LIVE row, so a fold that retired the
     // anchored row still fails loud here.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
-    if (hit.anchorRid !== lastAnchoredRid) {
-        // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
-        // message said "the ledger's last res rid", but lastAnchoredRid is now the
-        // PERSISTED issued anchor — an operator inspecting the ledger would see a
-        // different number and be misled (the exact confusion that made #9076 hard).
-        const src = lastAnchorRid !== undefined
-            ? `egress:lastAnchorRid=${lastAnchorRid}`
-            : `no persisted anchor — pre-fix session, falling back to the ledger`;
-        log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${src}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the last anchor the server issued (${src}; ledger last res rid=${lastResRid}) — stale anchor`);
+    // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
+    // message said "the ledger's last res rid", but lastAnchoredRid is now the
+    // PERSISTED issued anchor — an operator inspecting the ledger would see a
+    // different number and be misled (the exact confusion that made #9076 hard).
+    const anchorSrc = lastAnchorRid !== undefined
+        ? `egress:lastAnchorRid=${lastAnchorRid}`
+        : `no persisted anchor — pre-fix session, falling back to the ledger`;
+    // #9301: a BEHIND but LIVE anchor is a RECONCILIATION, not a hard fail. The
+    // client's anchor is a live ledger row (anchorRowIdx>=0 above) yet sits BEHIND
+    // the last anchor the server issued — a reply was generated and booked (which
+    // advanced the issued anchor) but its DELIVERY was lost, so the client never
+    // saw it and keeps resending the older anchor. Pre-fix every retry re-hit this
+    // mismatch and hard-500'd forever (the #9301 deadlock: the session is
+    // permanently stuck, no self-heal). Reconcile: serve from the client's anchor
+    // (the ledger prefix up to it) and retire the orphan rows booked after it — the
+    // reply the client never received is regenerated. Reconcile fires ONLY when the
+    // issued anchor is known (lastAnchorRid set): a pre-fix session (no persisted
+    // anchor) keeps the #9076 migration shim's hard fail, and an AHEAD anchor (the
+    // client carries one the server never issued — forged / forked) still hard-fails.
+    let reconcile = false;
+    let reconcileAnchorRid: number | undefined;
+    if (lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) {
+        // Orphan band = the live rows strictly AFTER the client's anchor (the view
+        // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
+        // after the last reply the client received — the lost reply's rows. The
+        // record leg retires them: the reconcile turn records through
+        // buildReconcileOps, which D-retires exactly the orphan band after the anchor
+        // and chains the regenerated tail after it. The seed below already stops at the
+        // client's anchor, so the lost reply never re-enters the model input.
+        const orphanRids: number[] = [];
+        for (let i = anchorRowIdx + 1; i < view.length; i++) {
+            const r = view[i];
+            if (typeof r.rid === "number" && r.rid >= 1) orphanRids.push(r.rid);
+        }
+        reconcile = true;
+        reconcileAnchorRid = hit.anchorRid;
+        log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
+    } else if (hit.anchorRid !== lastAnchoredRid) {
+        // Ahead anchor (> the last issued), or a behind anchor with no issued anchor
+        // (pre-fix session — the #9076 migration shim keeps its old hard fail). Hard
+        // fail (rule 0: no silent full-parse fallback).
+        log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${anchorSrc}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);
+        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the last anchor the server issued (${anchorSrc}; ledger last res rid=${lastResRid}) — stale anchor`);
     }
 
     const seed = rebuildCoreFromLog(view.slice(0, anchorRowIdx + 1));
@@ -893,6 +941,12 @@ export function assembleIncrementalView(opts: {
         tailArray,
         tailCount: tailSpans.length,
         seedCount: seed.length,
+        // #9301: true when this view was assembled from a BEHIND-but-live anchor
+        // that the server is reconciling (regenerating from the client's anchor and
+        // retiring the orphan rows booked after it). The lane records the turn
+        // through buildReconcileOps so the orphans are D-retired.
+        reconcile,
+        reconcileAnchorRid,
     };
 }
 
