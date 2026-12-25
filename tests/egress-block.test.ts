@@ -33,7 +33,7 @@ import {
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "../src/storage/egress-block.ts";
-import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressStateView, EgressStateCorruptError } from "../src/storage/egress-state.ts";
 import type { CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -208,6 +208,57 @@ test("#9302 review B1: a U edit on a PREFIX row recorded AFTER post-branch rows 
         const childView = egressStateView(H.db, "b1-child");
         assert.deepEqual(childView.map((r) => r.rid), [0, 1, 2]);
         assert.equal(childView[2]!.bytes, "b-edited", "the prefix row's post-branch U edit is part of the prefix (the fork request byte-validates against the parent's current state)");
+    } finally { close(H); }
+});
+
+test("#9302 review sys_in: a U edit on the system row (rid 0) changes the typed sys_in column while the payload keeps the BIRTH sysIn — the fork rebuild must re-stamp $.sysIn from the typed column, or the child serves the stale birth system prompt", () => {
+    const H = open();
+    try {
+        const P = "sysin-parent";
+        // The system row (rid 0) is born with the client's RAW system text "SYS_OLD"
+        // (payload.sysIn = birth). A mid-session system change re-stamps the typed sys_in
+        // column to "SYS_NEW" via a U op — the payload column keeps the BIRTH value
+        // (the current-vs-birth split, #8949 for role, same shape for sys_in).
+        egressAppendTurn(H.db, P, [
+            { type: "I", rid: 0, msgid: "egress-system", after: null, tokens: 1, typeTag: "system", bytes: "assembled-out", sysIn: "SYS_OLD" },
+            { type: "I", rid: 1, msgid: "m1", after: 0, tokens: 2, typeTag: "text", bytes: "a" },
+        ], 1_000, { baseSeq: 0 });
+        egressAppendTurn(H.db, P, [
+            { type: "U", rid: 0, bytes: "assembled-out", sysIn: "SYS_NEW" },
+        ], 2_000, { baseSeq: 2 });
+        // the parent state row carries CURRENT sys_in; its payload preserves BIRTH.
+        const pState = H.db.prepare("SELECT sys_in, payload FROM egress_state WHERE session_id = ? AND rid = 0").get(P) as { sys_in: string; payload: string };
+        assert.equal(pState.sys_in, "SYS_NEW", "the U edit updated the typed sys_in column");
+        assert.equal(JSON.parse(pState.payload).sysIn, "SYS_OLD", "the payload column preserves the BIRTH sysIn");
+        // fork a prefix that includes the system row.
+        egressPointFork(H.db, P, "sysin-child", [0, 1]);
+        const cState = H.db.prepare("SELECT sys_in, payload FROM egress_state WHERE session_id = ? AND rid = 0").get("sysin-child") as { sys_in: string; payload: string };
+        assert.equal(cState.sys_in, "SYS_NEW", "the child's served sys_in is the PARENT'S CURRENT value, not the stale birth one (the serving path egressSystemInput reads this column)");
+        assert.equal(JSON.parse(cState.payload).sysIn, "SYS_NEW", "the rebuilt I op re-stamped $.sysIn from the typed column");
+    } finally { close(H); }
+});
+
+test("#9302 review MINOR-2: a ghost conversation rid in the fork prefix (numeric but absent from the parent egress_state) fails LOUD via the membership-completeness assertion — never silently shrinks the child ledger (rule 0)", () => {
+    const H = open();
+    try {
+        const P = "ghost-parent";
+        egressAppendTurn(H.db, P, [
+            { type: "I", rid: 0, msgid: "egress-system", after: null, tokens: 1, typeTag: "system", bytes: "sys" },
+            { type: "I", rid: 1, msgid: "m1", after: 0, tokens: 2, typeTag: "text", bytes: "a" },
+        ], 1_000, { baseSeq: 0 });
+        // rid 99 is a phantom ledgerSeq (a degenerate/corrupt parent or a fallback
+        // source emitting a numeric rid the ledger never recorded). The cut resolves
+        // "rid IN (state ∩ requested)" and would silently copy only rid {0,1}; the
+        // completeness assertion must refuse instead. (rid 0 is the system sentinel,
+        // added by the cut and excluded from the check by design.)
+        assert.throws(
+            () => egressPointFork(H.db, P, "ghost-child", [1, 99]),
+            (e: unknown) => e instanceof EgressStateCorruptError && /membership incomplete: 2 conversation rids requested but only 1 present/.test((e as Error).message),
+            "a ghost conversation rid must fail the membership-completeness assertion loudly",
+        );
+        // and the child must NOT have been created (the throw is before any write).
+        const childRows = H.db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = 'ghost-child'").get() as { c: number };
+        assert.equal(childRows.c, 0, "a refused fork writes nothing");
     } finally { close(H); }
 });
 
