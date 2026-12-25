@@ -5,12 +5,15 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, type CompressionCore, type Config } from "acp-kernel";
+import type { ResponsesRequestBody } from "acp-kernel/wire";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { listSessions, _resetSessionsForTest } from "../src/session.ts";
+import { listSessions, _resetSessionsForTest, type Session } from "../src/session.ts";
+import { prepareResponsesCompact } from "../src/server/lane-converters.ts";
+import { BILI_SNAPSHOT_TAG_PREFIX } from "../src/server/dsh-authored-compaction.ts";
 import { buildTriggerForgeBody } from "../src/codex-compact.ts";
 import { noteOutboundContextEstimates } from "../src/cache-ledger.ts";
 
@@ -675,4 +678,85 @@ test("prompt-form detection is codex-only: same template from a non-codex client
         await response.text();
         assert.ok(await reachesUpstreamRequests(h, 1, 2_000), "non-codex UA → ordinary turn");
     });
+});
+
+// ---------------------------------------------------------------------------
+// #9389 review round 1 (M2): positive+negative coverage for the re-wired gate
+// surfaces — prompt-form JSON branch, the dsh declared-header precedence over
+// the codex prompt-form text exclusion, and the endpoint forge catch path.
+
+test("prompt-form auto-compact, stream:false → forged JSON {output}, upstream untouched (#9389)", async () => {
+    await withHarness({ firstTurnTokens: 100, mode: "intercept" }, async (h) => {
+        const after = await setupCompressedSession(h);
+        const body = promptFormBody(SESSION);
+        body.stream = false;
+        const response = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+            body: JSON.stringify(body),
+        });
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get("content-type")!, /application\/json/);
+        const json = JSON.parse(await response.text()) as { output?: Array<{ type?: string; role?: string; content?: Array<{ text?: string }> }> };
+        assert.ok(Array.isArray(json.output) && json.output.length > 0, "forged JSON carries an output array");
+        const item = json.output[0]!;
+        assert.equal(item.type, "message");
+        assert.equal(item.role, "assistant");
+        assert.ok(item.content?.[0]?.text?.includes("MAIN-SUMMARY-SETUP-CONTEXT-FOLDED"), "forged assistant message carries the block summary");
+        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(h.bodies.length, after, "upstream not contacted for the intercepted auto-compact");
+        const s = listSessions().find((x) => x.meta.label === SESSION);
+        const captured = s!.metadata.codexForgedSummaries as string[] | undefined;
+        assert.ok(captured && captured.length > 0, "summaries captured for post-compaction re-injection");
+    });
+});
+
+test("declared dsh compact header still routes to the dsh-authored guard, not the codex forge (#9389)", async () => {
+    process.env.BILI_DSH_AUTHORED_COMPACTION = "1";
+    try {
+        await withHarness({ firstTurnTokens: 100, mode: "intercept" }, async (h) => {
+            const after = await setupCompressedSession(h);
+            const response = await fetch(h.url, {
+                method: "POST",
+                headers: { "content-type": "application/json", "user-agent": CODEX_UA, "x-deepseek-harness-compact": "1" },
+                body: JSON.stringify(promptFormBody(SESSION)),
+            });
+            assert.equal(response.status, 200);
+            const text = await response.text();
+            assert.ok(text.includes(BILI_SNAPSHOT_TAG_PREFIX), "dsh identity header present (dsh-authored answer)");
+            assert.ok(!text.includes("fc_bili_") && !text.includes("bili:acp:"), "no codex forge artifact leaked");
+            await new Promise((r) => setTimeout(r, 60));
+            assert.equal(h.bodies.length, after, "upstream not contacted");
+            const s = listSessions().find((x) => x.meta.label === SESSION);
+            assert.equal(s!.metadata["dshAuthoredCompactions"], 1, "dsh-authored counter incremented");
+            assert.equal(s!.metadata.codexForgedSummaries, undefined, "codex forge did not fire");
+        });
+    } finally {
+        delete process.env.BILI_DSH_AUTHORED_COMPACTION;
+    }
+});
+
+test("endpoint forge: transform failure restores state and passes through (#9389)", () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
+    process.env.BILI_CODEX_COMPACT = "intercept";
+    try {
+        const session = {
+            id: "s-endpoint-catch",
+            stats: { requests: 0, lastInputTokens: 100 },
+            metadata: {},
+            state: { blocks: [{ blockId: "b1", summary: "x", active: true }], messageRefs: { byRaw: {} } },
+        } as unknown as Session;
+        const prevState = session.state;
+        const req = { headers: { "user-agent": CODEX_UA } } as unknown as http.IncomingMessage;
+        const core = { processTurn: () => { throw new Error("boom"); } } as unknown as CompressionCore;
+        const config = { modelContextLimit: 15_000 } as unknown as Config;
+        const parsed = { model: "m", stream: false, input: [{ type: "message", role: "user", content: "hi" }] } as unknown as ResponsesRequestBody;
+        const buf = Buffer.from(JSON.stringify(parsed), "utf8");
+        const prepared = prepareResponsesCompact(buf, parsed, session, req, core, config, () => {});
+        assert.equal((prepared as { codexForge?: unknown }).codexForge, undefined, "no forge after transform failure");
+        assert.equal(session.state, prevState, "state restored to pre-forge value");
+    } finally {
+        delete process.env.BILI_CODEX_COMPACT;
+    }
 });

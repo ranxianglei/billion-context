@@ -125,7 +125,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     const convField = inA.conversationField;
     const inboundConversation = (body: Record<string, unknown>): unknown[] => { const c = body[convField]; return Array.isArray(c) ? c : []; };
     let inboundMessageCount = (() => { const c = parsed[convField]; return Array.isArray(c) ? c.length : 1; })();
-    const renderStrategy = inA.renderStrategy({ isCompactionTrigger: inA.compactionTrigger?.(parsed) ?? false });
+    // #9389: hoisted so sysParts assembly gates the compress prompt on the same
+    // flag the render strategy uses — pre-regression gated BOTH on
+    // isCompactionTrigger (prepare-responses.ts:267 renderTags, :790 compress prompt).
+    const isCompactionTriggerTurn = inA.compactionTrigger?.(parsed) ?? false;
+    const renderStrategy = inA.renderStrategy({ isCompactionTrigger: isCompactionTriggerTurn });
 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
@@ -319,7 +323,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         sysParts = [];
         if (clientSystem) sysParts.push(clientSystem);
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        if (laneDecisions.compressSurfaceOn && !isCompactionTriggerTurn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
         else if (!isTitleGen && renderStrategy !== "none") {
             const tagsOnly = buildAcpTagsOnlyPrompt(outA.dialect, prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }

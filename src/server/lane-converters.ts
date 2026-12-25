@@ -480,6 +480,11 @@ interface ResponsesLaneState {
      *  message. A drop-only echo (legacy marker, nothing extractable) leaves
      *  this false so the forge-time re-injection fallback still fires (#1064). */
     echoReplaced: boolean;
+    /** #9389: replace/drop counts from the echo-normalization pass (toCore).
+     *  toWire carries the session log, so the pre-regression
+     *  "replaced N echoed bili compaction item(s)…" diagnostic is logged there
+     *  (review F1 — toCore's signature has no log). */
+    echoCounts: { replaced: number; dropped: number };
 }
 
 const responsesAdapter: WireLaneAdapter = {
@@ -487,7 +492,9 @@ const responsesAdapter: WireLaneAdapter = {
     dialect: "function",
     imageReserveWire: "responses",
     conversationField: "input",
-    renderStrategy: () => (knobRenderNone() ? "none" : "text-plus-tool-result"),
+    // #9389: compaction-trigger turns render WITHOUT tags — pre-regression
+    // prepare-responses.ts:267 gated renderTags on `knobRenderNone() || isCompactionTrigger`.
+    renderStrategy: (a) => (knobRenderNone() || a.isCompactionTrigger ? "none" : "text-plus-tool-result"),
     // codex/responses sends NO max_output_tokens on a normal turn. isTitleGen must default to
     // FALSE (egressTinyBudget semantics: absent or 0 → not title-gen, src/server/egress-lane-io.ts:259),
     // else every codex turn is misread as title-gen and tool-injection + egress + stats all get skipped.
@@ -521,10 +528,12 @@ const responsesAdapter: WireLaneAdapter = {
         // retention keeps — instead of forwarding a foreign opaque blob. Real
         // OpenAI blobs carry no bili marker and pass through untouched.
         let echoReplaced = false;
+        let echoCounts = { replaced: 0, dropped: 0 };
         if (Array.isArray(body.input)) {
             const { items, replaced, dropped } = replaceBiliCompactionItems(body.input);
             if (replaced + dropped > 0) {
                 if (replaced > 0) echoReplaced = true;
+                echoCounts = { replaced, dropped };
                 body.input = items;
             }
         }
@@ -532,7 +541,7 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             msgs: projection.msgs as BiliMessage[],
             systemText: projection.systemParts.join("\n\n"),
-            laneState: { projection, originalMessages: projection.msgs as BiliMessage[], echoReplaced } satisfies ResponsesLaneState,
+            laneState: { projection, originalMessages: projection.msgs as BiliMessage[], echoReplaced, echoCounts } satisfies ResponsesLaneState,
         };
     },
 
@@ -540,6 +549,12 @@ const responsesAdapter: WireLaneAdapter = {
         const laneState = a.laneState as ResponsesLaneState | undefined;
         const projection = laneState?.projection;
         const src = a.parsed as Record<string, unknown>;
+        // #9389 (review F1): restore the pre-regression echo diagnostic — the
+        // replacement itself happened in toCore, which carries no session log.
+        if (laneState && laneState.echoCounts.replaced + laneState.echoCounts.dropped > 0) {
+            a.log("info", `[${a.session.id}] replaced ${laneState.echoCounts.replaced} echoed bili compaction item(s) with summary handoff message(s)`
+                + (laneState.echoCounts.dropped > 0 ? `, dropped ${laneState.echoCounts.dropped} legacy marker item(s)` : ""));
+        }
         // #9382: responses delta lane — on CONTINUE, render only the
         // ledger-derived delta (the new items past the seed) and reference the
         // observed upstream response id (previous_response_id). The conversation
@@ -775,7 +790,7 @@ export function prepareResponsesCompact(
         session.state = prevState;
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
-        log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
+        log("error", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
         return base;
     }
 }
