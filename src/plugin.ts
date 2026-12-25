@@ -1686,7 +1686,9 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // the revision is only the cheap early-exit token.
     const activeBlockSet = session.state.blocks.filter((b) => b.active).map((b) => b.blockId).sort();
     const parentRevision = forkHash({ sessionId: session.id, seq: orderedMessages.length, blockSet: activeBlockSet });
-    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, orderedRids: messages.map((m) => m.ledgerSeq), messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
+    // #9303: include timestamps for fork protocol (clients need this to send forkTimestamp)
+    const timestamps = getStore().egressOpLogStore()?.egressTsStamps(session.id) ?? null;
+    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, orderedRids: messages.map((m) => m.ledgerSeq), timestamps, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
 }
 
 /** #2671 Phase 2b transition digest: fork protocol v1 hashed the ENTIRE
