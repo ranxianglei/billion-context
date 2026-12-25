@@ -149,7 +149,7 @@ export function isDshCompactionCall(protocol: string | null, parsed: unknown): b
 
 /** Index into DSH_COMPACTION_INSTRUCTION_PREFIXES the final user message starts
  * with (undefined = no tracked wording). */
-export function dshCompactionWordingIndex(protocol: string | null, parsed: unknown): number | undefined {
+function dshCompactionWordingIndex(protocol: string | null, parsed: unknown): number | undefined {
     let finalUser: string | undefined;
     if (protocol === "responses") finalUser = lastResponsesInputUserText(parsed);
     else if (protocol === "openai" || protocol === "anthropic") finalUser = lastUserMessageText(protocol, parsed);

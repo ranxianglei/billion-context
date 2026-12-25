@@ -11,7 +11,7 @@
 // cache from there (#6922 lesson). The module was dropped in #9376 when the head
 // became a single table row; #9389 brings back a second section, so the
 // separator returns to one place instead of being spelled at each call site.
-export const RESPONSES_SYSTEM_SECTION_SEPARATOR = "\n\n---\n\n";
+const RESPONSES_SYSTEM_SECTION_SEPARATOR = "\n\n---\n\n";
 
 export function joinResponsesSystemSections(sections: readonly string[]): string {
     return sections.join(RESPONSES_SYSTEM_SECTION_SEPARATOR);

@@ -45,7 +45,7 @@ export function codexCompactForm(input: unknown): "trigger" | "prompt" | undefin
     return undefined;
 }
 
-export interface CodexEchoOutcome {
+interface CodexEchoOutcome {
     replaced: number;
     dropped: number;
 }
@@ -64,7 +64,7 @@ export function normalizeCodexEcho(parsed: ResponsesRequestBody): CodexEchoOutco
 /** Append-only capture of every active block summary the session has folded.
  *  Codex's own truncation can drop the fold markers from the resent history;
  *  the captured list is what keeps the model aware of what was compressed. */
-export function captureCodexForgedSummaries(session: Session): string[] {
+function captureCodexForgedSummaries(session: Session): string[] {
     const prev = session.metadata.codexForgedSummaries as string[] | undefined;
     const captured = mergeForgedSummaries(prev, session.state.blocks);
     if (captured.length !== (prev?.length ?? 0)) {
@@ -113,7 +113,7 @@ export function markCodexForgeReanchor(session: Session, log: (level: string, ms
     }
 }
 
-export interface CodexForgeInput {
+interface CodexForgeInput {
     session: Session;
     config: Config;
     parsed: ResponsesRequestBody;
