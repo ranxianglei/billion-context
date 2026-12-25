@@ -223,6 +223,18 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
             }
         }
+        // #9388: flush any native-compaction boundary an EARLIER turn left
+        // pendingRebase BEFORE this turn reads session state (egress resolve and
+        // knownRefsBefore below). Restored from prepare-responses.ts:95, which the
+        // runLane consolidation (aa89b88) dropped. Two mark sites defer the rebase
+        // to the NEXT turn without reconciling (relay.ts native-compact endpoint,
+        // generation-boundary), so without this unconditional drain a pendingRebase
+        // boundary lingers forever on plain continuation turns — the drift-forever
+        // failure the suite guards against. reconcile() is a no-op when nothing is
+        // pending.
+        if (reconcileNativeCompactionBoundary(session)) {
+            log("info", `[${sessionId}] reconciled ACP state after native Responses compact boundary`);
+        }
         // #8312 PRE-KERNEL AUTHORITY SEAM: resolve + swap BEFORE the kernel pass.
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
@@ -277,8 +289,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #9388 sub-mechanism B: re-arm the codex local-compaction rebase (#2372/#4521).
         // The runLane consolidation hard-coded checkCodex:false, killing the codex branch
         // of detectAndRebaseNativeCompaction; the old prepare-responses.ts gated it on
-        // isCodexHost(req.headers). Restore that gating.
-        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: true, codexHost: isCodexHost(req.headers) });
+        // isCodexHost(req.headers). Restore that gating. Also restore the pre-turn
+        // knownRefsBefore the dsh novelty gate (#2621) consumes — the consolidation
+        // passed undefined, silently disabling dedup of historical marker quotes.
+        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: !isCompactionTrigger, codexHost: isCodexHost(req.headers) });
         if (pluginMode && !isTitleGen && !isCompactionTrigger) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
