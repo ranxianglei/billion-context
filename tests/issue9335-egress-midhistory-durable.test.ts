@@ -2,7 +2,7 @@
 // plane fold-replay path and get wrongly folded.
 //
 // The mechanism (to be confirmed by this repro): the recorder stamps EVERY
-// addressable flow row with a leading <acp …> citation tag (#8856 invariant
+// addressable flow row with a leading \x3cacp …\x3e citation tag (#8856 invariant
 // "the flow table renders exactly what it holds" — stampEgressOpCitations in
 // src/storage/egress-record.ts, no exemption for protected/BLOCKED rows). The
 // kernel's own renderer NEVER tags a BLOCKED message (kernel render-refs:
@@ -47,7 +47,7 @@ const MAIN_SYSTEM = "You are DeepSeek Harness, the main coding agent.";
 
 // #2447 workspace-instructions baseline (the durable AGENTS.md hard constraint).
 const RULE_MARKER = "$HOME/.agents/rules/web-access-rules/web-access-rules.md";
-const INSTR_MSG = `<system-reminder>
+const INSTR_MSG = `\x3csystem-reminder\x3e
 Instructions from: ~/.dsh/AGENTS.md
 
 ## 规则
@@ -58,7 +58,7 @@ Instructions from: AGENTS.md
 
 ## 项目约定
 - 提交信息使用中文
-</system-reminder> `;
+\x3c/system-reminder\x3e `;
 
 function filler(tag: string): string {
     return `${tag}-` + "z".repeat(900);
@@ -157,7 +157,7 @@ function parseRefIds(body: string): string[] {
         .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")))
         .join("\n");
     const ids: string[] = [];
-    const re = /<(?:acp|dcp-message-id)[^>]*>\s*(m\d+)\s*<\/(?:acp|dcp-message-id)>/g;
+    const re = /\x3c(?:acp|dcp-message-id)[^\x3e]*>\s*(m\d+)\s*\x3c\/(?:acp|dcp-message-id)\x3e/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) ids.push(m[1]!);
     return ids;
@@ -211,6 +211,11 @@ test("#9335-1: recorded baseline bytes carry the recorder citation tag; the BLOC
         const instrRow = rows.find((r) => typeof r.bytes === "string" && r.bytes.includes("Instructions from:"));
         assert.ok(instrRow, "the baseline must be recorded in the flow");
         console.log("9335-1 recorded baseline row bytes prefix:", instrRow!.bytes!.slice(0, 160));
+        // The repro's premise, ASSERTED (not just logged): the recorded row's
+        // text must carry the recorder's leading citation tag — else the
+        // warm-replay assertion below would pass vacuously.
+        const rowText = (JSON.parse(instrRow!.bytes!) as { text?: string }).text;
+        assert.ok(typeof rowText === "string" && rowText.startsWith("\x3cacp "), `the recorded baseline row's text must start with the recorder's citation tag (the repro's premise), got ` + JSON.stringify(typeof rowText === "string" ? rowText.slice(0, 80) : rowText));
 
         // Turn 2: the SAME full history resent warm (the stateless client
         // protocol). Master pairs rows against the base and swaps in the

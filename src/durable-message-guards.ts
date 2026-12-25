@@ -94,8 +94,9 @@ function opensSystemReminderFrame(text: string): boolean {
     return text.trimStart().startsWith(SYSTEM_REMINDER_FRAME);
 }
 
-/** #9335: strip well-formed LEADING render-citation tags (ACP `<acp …>ref</acp>`
- *  and `<dcp-message-id>…</dcp-message-id>`) plus surrounding whitespace from
+/** #9335: strip well-formed LEADING render-citation tags (ACP
+ *  `\x3cacp …\x3eref\x3c/acp\x3e` and `\x3cdcp-message-id\x3e…\x3c/dcp-message-id\x3e`)
+ *  plus surrounding whitespace from
  *  the front of a message body. The fold/compress replay paths (rebuildCoreFromLog
  *  raw JSON.parse, the plugin mem window) hand the kernel the RECORDED text, and
  *  on the egress plane the recorder stamps the citation tag at the FRONT of every
@@ -104,17 +105,25 @@ function opensSystemReminderFrame(text: string): boolean {
  *  the system-reminder frame (or the time-context marker) arrives here prefixed
  *  by its own citation and every PREFIX-gated detector below misses it,
  *  de-blocking the carrier mid-history (#9335: the AGENTS.md hard-constraint
- *  baseline loses its BLOCKED stamp and the next fold retires it). The wire
- *  path's kernel input is rendered by the kernel itself and BLOCKED rows are
- *  never tagged (kernel/src/render-refs.ts), so this is a no-op there; it only
- *  ever skips a tag the recorder itself stamped. Only a WELL-FORMED leading tag
- *  whose body carries no `<` is skipped — a quote of the frame mid-text still
- *  fails the frame gate (#7153 discipline intact). */
+ *  baseline loses its BLOCKED stamp and the next fold retires it). The strip
+ *  fires whenever the text arrives pre-tagged — the egress plane's replay
+ *  paths (the recorder-stamped recorded bytes, the case above) and, off the
+ *  plane, a stateless client resending history the kernel itself tagged
+ *  (kernel/src/render-refs.ts tags every non-BLOCKED row): the same bug
+ *  class, strictly beneficial; on clean input it is a no-op. Only a
+ *  WELL-FORMED leading tag whose body carries no `<` is skipped — a quote of
+ *  the frame mid-text still fails the frame gate (#7153 discipline intact).
+ *  Residual (#7153 surface, acknowledged): a message LITERALLY beginning with
+ *  a well-formed citation tag followed by a complete frame (wire/flow-table
+ *  output pasted back) classifies as durable and, under latest-per-identity,
+ *  can take the identity over from the real baseline — deliberate/log-derived
+ *  construction only; assistant echoes stay blocked by the #2766 role gate;
+ *  this layer has no provenance to tell a paste from an injection. */
 function stripLeadingCitationTags(text: string): string {
-    const ACP_OPEN = "<acp ";
-    const ACP_CLOSE = "</acp>";
-    const DCP_OPEN = "<dcp-message-id";
-    const DCP_CLOSE = "</dcp-message-id>";
+    const ACP_OPEN = "\x3cacp ";
+    const ACP_CLOSE = "\x3c/acp\x3e";
+    const DCP_OPEN = "\x3cdcp-message-id";
+    const DCP_CLOSE = "\x3c/dcp-message-id\x3e";
     let rest = text.replace(/^\s+/, "");
     for (;;) {
         let open: string | undefined;
@@ -510,7 +519,7 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
  *  the newest human request from the protected zone. */
 function dshDurableToolPath(msg: CoreMessage): string | undefined {
     // #9335: classify on the citation-free semantic body (on the egress plane the
-    // recorded/replayed text carries the recorder's leading <acp> citation tag in
+    // recorded/replayed text carries the recorder's leading \x3cacp\x3e citation tag in
     // front of the frame/marker every prefix-gated detector below keys on).
     const view = semanticText(msg);
     return (
@@ -574,7 +583,7 @@ export function withDurableProtection(config: Config, classifier: DurableMessage
 export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
     // #9335: classify on the citation-free semantic body — symmetry with
     // dshDurableToolPath. A carrier reaching fold-reconcile's drift accounting
-    // with the recorder's leading <acp> tag must still be recognized (else it
+    // with the recorder's leading \x3cacp\x3e tag must still be recognized (else it
     // lands in "missing" and drags an O(full-history) alignment tax, #5139 class).
     dsh: (msg) => {
         const view = semanticText(msg);
