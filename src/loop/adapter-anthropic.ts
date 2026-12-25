@@ -7,7 +7,6 @@ import { buildVisibilityMarker } from "./core.js";
 import { composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { stashResponseAnchor } from "../resid-stash.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
 import type {
     CompressLoopAdapter,
@@ -132,7 +131,7 @@ function buildTextDeltaEvent(index: number, text: string): Buffer {
     );
 }
 
-export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean, flowSystem?: string, sessionId?: string): CompressLoopAdapter {
+export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean, flowSystem?: string): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? undefined;
     let messageId: string | undefined;
     let stopSequence: string | null = null;
@@ -142,6 +141,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
     // it (the client pairs its next continue off the id it last saw). First-
     // round-only `messageId` cannot express either.
     let threadTailId: string | undefined;
+    const threadResponseIds: string[] = [];
     let clientIndex = 0;
     let messageStartForwarded = false;
     const openBlocks: number[] = [];
@@ -427,10 +427,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                     if (typeof msg.id === "string" && !messageId) messageId = msg.id;
                     if (typeof msg.id === "string") {
                         threadTailId = msg.id;
-                        // #9293: thread tail now lives in the ledger (res-row msgid),
-                        // not session.metadata. Stash the observed response id so the
-                        // egress recording path stamps it as the res row's msgid.
-                        if (sessionId) stashResponseAnchor(sessionId, msg.id);
+                        if (!threadResponseIds.includes(msg.id)) threadResponseIds.push(msg.id);
                     }
                     const u = (msg.usage ?? {}) as Record<string, unknown>;
                     if (typeof u.input_tokens === "number") roundInput = u.input_tokens;
@@ -843,6 +840,9 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
         // inbound continue rewriting).
         threadTailId() {
             return threadTailId;
+        },
+        threadResponseIds() {
+            return [...threadResponseIds];
         },
 
         emitError(message) {

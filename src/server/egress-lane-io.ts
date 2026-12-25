@@ -1191,10 +1191,7 @@ export function recordEgressReply(
         // view-based check alone would wrongly record a "" reply onto such a
         // session and collide with the idless sentinel — the exact corruption
         // this skip exists to prevent).
-        // #9293: res rows are server-issued; their msgid carries the upstream
-        // response id (resid), never a client identity — exclude them from the
-        // host check so a stamped resid can't flip an idless session to host.
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && r.direction !== "res" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
+        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
             || (st.egressHasHostMsgid?.(sessionId) ?? false);
         if (ledgerIsHost) return false;
         // Idempotency / degenerate-continuation guard (review M3/M1): a reply

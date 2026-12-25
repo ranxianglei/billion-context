@@ -6,7 +6,7 @@ import type { Session } from "../src/session.ts";
 import type { LoopCtx } from "../src/loop/core.ts";
 import { runCompressLoop, createAnthropicAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
-import { peekResponseAnchor } from "../src/resid-stash.ts";
+import { readThreadTail, recordThreadTail, resetThreadTailTracking } from "../src/server/thread-tracking.ts";
 
 // #2701: Anthropic Threads continue-turns. The conversation lives server-side
 // behind `thread.previous_message_id`; the request body carries only this
@@ -121,7 +121,7 @@ async function drain(
     const chunks: Buffer[] = [];
     const orig = globalThis.fetch;
     globalThis.fetch = fetchImpl;
-    const adapter = createAnthropicAdapter(requestBody, undefined, undefined, undefined, undefined, undefined, undefined, ctx.session.id);
+    const adapter = createAnthropicAdapter(requestBody);
     try {
         for await (const chunk of runCompressLoop(
             streamOf(round1),
@@ -176,10 +176,9 @@ test("threads-continue: re-request continues from round-1 id, delta-only message
     assert.deepEqual(reReq.system, CLIENT_SYSTEM, "system unchanged (thread fingerprint)");
     assert.deepEqual(reReq.tools, CLIENT_TOOLS, "tools unchanged (thread fingerprint)");
 
-    // (4) the final observed upstream response id is captured — stashed at
-    // message_start (#9293); the egress recording path stamps it as the res
-    // row's msgid, the ledger tail readResponseAnchor resolves. No session.meta.
-    assert.equal(peekResponseAnchor(ctx.session.id), "msg_r2", "the final upstream response id is captured as the threads tail");
+    // (4) both observed ids persisted: round-1's rolled into consumed, tail = final
+    const tracking = readThreadTail(ctx.session);
+    assert.deepEqual(tracking, { tail: "msg_r2", consumed: ["msg_r1"] }, "session metadata records consumed ids and the final tail");
 
     // (5) the terminal message_delta reports the TAIL id — the client pairs
     // its next continue off the id it last saw.
@@ -207,7 +206,7 @@ test("threads-continue: truncation BEFORE any response id — blind retry stays 
     assert.deepEqual(fetchBodies[0]!.thread, { type: "continue", previous_message_id: "msg_prev" }, "re-send keeps the unconsumed client target");
     assert.deepEqual(fetchBodies[0]!.messages, body.messages, "re-send is byte-identical (roundBody replay)");
     assert.ok(out.includes("ok"), "retry's answer reached the client");
-    assert.equal(peekResponseAnchor(ctx.session.id), "msg_r2");
+    assert.equal(readThreadTail(ctx.session)?.tail, "msg_r2");
 });
 
 test("threads-continue: truncation AFTER the response started — blind re-send barred (target consumed)", async () => {
@@ -255,3 +254,23 @@ test("threads-create: legacy full-rebuild path preserved (fold delivery channel)
     assert.ok(out.includes("done"));
 });
 
+test("thread-tracking unit: roll, cap, reset", () => {
+    const session = { metadata: {} } as Session;
+    assert.equal(readThreadTail(session), undefined);
+
+    recordThreadTail(session, "a");
+    assert.deepEqual(readThreadTail(session), { tail: "a", consumed: [] });
+    recordThreadTail(session, "b");
+    assert.deepEqual(readThreadTail(session), { tail: "b", consumed: ["a"] });
+    recordThreadTail(session, "b"); // idempotent
+    assert.deepEqual(readThreadTail(session), { tail: "b", consumed: ["a"] });
+
+    for (let i = 0; i < 30; i++) recordThreadTail(session, `id_${i}`);
+    const t = readThreadTail(session)!;
+    assert.equal(t.tail, "id_29");
+    assert.ok(t.consumed.length <= 20, `consumed capped (got ${t.consumed.length})`);
+
+
+    resetThreadTailTracking(session);
+    assert.equal(readThreadTail(session), undefined);
+});
