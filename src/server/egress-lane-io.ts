@@ -957,11 +957,11 @@ function withServerRowId(m: BiliMessage, rid: number): BiliMessage {
  *
  *   - a row whose leading acp tag (declaredRid) or server-issued `r<rid>` id
  *     (serverRid, recovered by buildEgressViewRows) names a LIVE row binds to
- *     that rid. The same two guards upsertEgressRows uses (#8841 direction,
- *     #8841 fork cutoff — #9013 retired msgid agreement: the rid IS the
- *     identity) are applied HERE so the number the kernel sees IS the number
- *     the record leg will claim — the two legs can never diverge on which row
- *     a rid binds.
+ *     that rid. The same guard upsertEgressRows uses (#8841 direction —
+ *     #9013 retired msgid agreement and #9350 retired the #8841 fork cutoff:
+ *     the rid IS the identity) is applied HERE so the number the kernel sees
+ *     IS the number the record leg will claim — the two legs can never
+ *     diverge on which row a rid binds.
  *   - any other row is a fresh row and takes the next number above the frontier
  *     (dense, monotonic, never reused).
  *
@@ -999,34 +999,28 @@ export function ingressEgressRows(
     // frontier starts at the store's MAX(rid) and rises over every live rid, so
     // a fresh number is always above everything ever issued.
     const liveByRid = new Map<number, EgressViewRow>();
-    // #9014: view position of each live row, so the fork cutoff is evaluated BY
-    // POSITION (a mid-view row sits earlier in the view than the tail but
-    // carries a HIGHER rid — a numeric `existing.rid <= cut` rejects it).
-    const livePosByRid = new Map<number, number>();
     let rid = Math.max(st.egressStateMaxRid?.(sessionId) ?? 0, 0);
-    for (const [vi, r] of view.entries()) {
+    for (const r of view) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
         if (typeof r.rid === "number" && r.rid >= 1) {
             if (!liveByRid.has(r.rid)) {
                 liveByRid.set(r.rid, r);
-                livePosByRid.set(r.rid, vi);
             }
             if (r.rid > rid) rid = r.rid;
         }
     }
     const forceRetire =
         opts?.reanchor === true && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
-    // #9021: the incremental-resend arm (#8966) replays the session's OWN
-    // ledger seed rows (rebuilt from the recorded bytes) — the same "server
-    // re-recording its own view" category the compress fold is exempted under
-    // (recordEgressTurn matchCutoffRid). The ack watermark (egress_base_rid)
-    // lags a raw-client resend that never acks, so the fork cutoff would
-    // reject every seed row's bind and re-mint it to a fresh rid each turn
-    // (ledger bloat -> stale anchor). Skip the cutoff for the incremental arm.
-    const cut = opts?.incrementalResend === true ? undefined : (st.getEgressBaseRid?.(sessionId) ?? undefined);
-    // #9014: the cutoff row's view position (undefined when it is not in the
-    // live view — retired — and the numeric compare is the fallback below).
-    const cutPos = cut !== undefined && cut >= 1 ? livePosByRid.get(cut) : undefined;
+    // #9350: the #8841/#9014 fork cutoff (egress_base_rid / matchCutoffRid) is
+    // REMOVED from this bind leg. #9302 made forks membership-based, so a fork
+    // child's egress_base_rid is NULL and this gate was already inert there; on
+    // a normal session buildAck pins egress_base_rid to the LAST req row, so the
+    // gate rejected every post-base row — which is exactly the res echo a raw
+    // client replays without an anchor — and re-minted it to a fresh rid each
+    // turn (duplicate ledger rows + a per-turn I1 mid-history-rewrite). Binding
+    // now relies on dirOk plus the record leg's content-confirm and armed
+    // U-gate; a forged or drifted r<rid> still fails those. The ack watermark is
+    // still written (buildAck) and still read by the swapBaseView cap.
     const consumed = new Set<number>();
     const sysOffset = next.length - msgs.length;
     let touched = false;
@@ -1041,11 +1035,12 @@ export function ingressEgressRows(
         const bindRid = forceRetire ? undefined : (row.rid ?? row.declaredRid);
         const existing = bindRid !== undefined && bindRid >= 1 ? liveByRid.get(bindRid) : undefined;
         if (existing !== undefined && !consumed.has(existing.rid!)) {
-            // Same guards as upsertEgressRows — #9013: the rid IS the identity
+            // Same guard as upsertEgressRows — #9013: the rid IS the identity
             // (the msgid-agreement guard is retired; keeping it would re-diverge
             // the two legs on exactly the fork rows this binds): never cross
-            // directions (#8841), never bind a post-fork occurrence (#8841).
-            // A rejected bind falls through to a fresh number.
+            // directions (#8841). The #8841 fork cutoff is gone (#9350 — inert
+            // for forks since #9302, and it only rejected a booked echo's
+            // re-entry). A rejected bind falls through to a fresh number.
             const pd = existing.direction;
             // #9276: a bind keyed by the server-issued r<rid> IS the row's
             // identity (#9013) — the row explicitly claims the ledger rid. The
@@ -1059,14 +1054,9 @@ export function ingressEgressRows(
             // its own dir.
             const bindById = row.rid !== undefined;
             const dirOk = bindById || pd === undefined || row.direction === undefined || pd === row.direction;
-            // #9014: fork cutoff BY VIEW POSITION (see `cutPos` above) — a
-            // mid-view row at or before the tail binds even when its rid is above
-            // the tail's; the numeric compare is the retired-cutoff fallback.
-            // Mirrors upsertEgressRows' guard exactly.
-            const existingPos = livePosByRid.get(existing.rid!);
-            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number"
-                || (cutPos !== undefined ? existingPos !== undefined && existingPos <= cutPos : existing.rid <= cut);
-            if (dirOk && cutOk) {
+            // #9350: the fork cutoff (cutOk) is gone — see the note above. A
+            // direction-consistent bind takes the row's existing rid.
+            if (dirOk) {
                 n = existing.rid!;
                 consumed.add(n);
             } else {
