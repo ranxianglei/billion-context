@@ -2261,8 +2261,9 @@ export type Prepared = {
      *  prefix is never written to the prefix cache. */
     anthropicClientCacheControls?: Map<string, unknown>;
     /** Original leading system/developer prefix text captured by the kernel's
-     *  openai hoist (0.0.37). The fold space no longer carries it, so every
-     *  rebuilt payload and compress-loop round must re-inject it. */
+     *  hoist (openai: the hoisted system message, 0.0.37; responses: the
+     *  instructions/developer prefix). The fold space no longer carries it, so
+     *  every rebuilt payload and compress-loop round must re-inject it. */
     openaiSystemText?: string;
     /** #9229: the flow table's system row text booked for this turn — the
      *  assembled outbound system, rendered AS-IS to the wire. When defined,
