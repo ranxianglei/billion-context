@@ -64,7 +64,8 @@
 //
 // Env: TGZ, REPO, WORKDIR, MODEL1_BASE_URL, MODEL1_MODEL, MODEL1_API_KEY,
 //      GATE_AGENTS (default "dsh,pi"), GATE_SKIP=r, GATE_TURN_TIMEOUT_MS,
-//      GATE_R_CORPUS_TOKENS (default 80000), GATE_R_WINDOW (default 16384),
+//      GATE_R_CORPUS_TOKENS (default 80000), GATE_R_WINDOW (default 16384 —
+//      the base window; dsh/claude are widened to 32768 by restart-window.mjs, #9328),
 //      GATE_R_CAP_RATIO (default 0.4)
 
 import { spawn, spawnSync } from "node:child_process";

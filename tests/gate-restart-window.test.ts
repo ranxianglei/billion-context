@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
 import { WIDE_WINDOW, smallWindowForAgent } from "../scripts/gate/restart-window.mjs";
 
 // #9328: Lane R gave dsh the same 16384 small window as pi, but dsh's
@@ -11,7 +12,8 @@ import { WIDE_WINDOW, smallWindowForAgent } from "../scripts/gate/restart-window
 // payload reaches the wall get the wide window; everyone else keeps the
 // lane default. These tests pin the policy and both sides of the window
 // invariant (clears the measured floor, still below the raw fiber so the
-// fold fires).
+// fold fires), plus the lane's call site so a revert to the old hardcoded
+// ternary cannot pass silently.
 const DEFAULT_WINDOW = 16384;
 
 test("dsh gets the wide small window (#9328)", () => {
@@ -38,4 +40,10 @@ test("wide window still forces the fold", () => {
   // Below the ~35k-token raw corpus fiber (80k-token corpus), or the t3
   // small-window turn stops folding and the lane loses fold-state coverage.
   assert.ok(WIDE_WINDOW < 35_000, `WIDE_WINDOW ${WIDE_WINDOW} must stay below the raw fiber`);
+});
+
+test("the lane call site routes through the policy, not a hardcoded ternary", () => {
+  const src = readFileSync(new URL("../scripts/gate/restart-lanes.mjs", import.meta.url), "utf8");
+  assert.match(src, /setHostWindow\(smallWindowForAgent\(agent, R_WINDOW\)\)/);
+  assert.doesNotMatch(src, /setHostWindow\(agent === "claude" \? 32768 : R_WINDOW\)/);
 });
