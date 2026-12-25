@@ -1393,7 +1393,7 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // lost delivery, not a client-driven chain record. (The D-gate that once keyed on
     // reanchor was retired in #8908; reconcileAnchorRid must be tested first.)
     const ops: EgressOp[] = args.reconcileAnchorRid !== undefined
-        ? buildReconcileOps(prev, next, ridHigh, args.reconcileAnchorRid)
+        ? buildReconcileOps(sessionId, prev, next, ridHigh, args.reconcileAnchorRid)
         : reanchor
             ? (createIsUntagged
                 ? buildCreateReanchorOps(prev, next, ridHigh)
