@@ -75,6 +75,7 @@ import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
+import { hasGlobalScopeSystem } from "../loop/cache-control.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { DeltaReanchorError } from "./fastpath.js";
@@ -3423,6 +3424,56 @@ async function handleRequest(
             };
             logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
             await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
+            return;
+        }
+        // #2648/#9210: global-scope system stand-down (anthropic). The host pins
+        // a cache_control.scope:"global" system block — its cross-prompt posture
+        // (Claude Code threads' main loop). Anthropic renders tools BEFORE the
+        // system, so bili's unscoped tool injection would land ahead of the
+        // global block and the upstream 400s ("scope:global … found after
+        // content with a narrower cache scope"). Stand down: forward the host's
+        // body verbatim, kernel untouched — the #2648 behavior that #9175's
+        // three-layer split dropped (hasGlobalScopeSystem had no home).
+        //
+        // Tradeoff (#9210 review m2): this returns before preflightCompressIfNeeded, so an
+        // over-window global-scope request is forwarded (and 400s upstream) rather than
+        // failing fast locally. Accepted: a stand-down does not modify the payload, so bili's
+        // local window judgment does not apply; upstream still rejects an over-window body.
+        //
+        // Ordering constraint (#9210 review m3 / #2884): if the threads lane (#2926, currently
+        // unwired — see #9214) is ever re-wired inside runLane, it must claim the turn BEFORE
+        // this stand-down. This check sits ahead of the main pipeline, so a re-wired threads
+        // lane would never see a global-scope turn. Keep this in mind when wiring #9214.
+        if (
+            protocol === "anthropic" && !countTokens && !responsesCompact && !pluginMode &&
+            parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) &&
+            hasGlobalScopeSystem((parsed as AnthropicRequestBody).system)
+        ) {
+            log("info", `[${session.id}] [global-scope] anthropic system carries cache_control.scope:"global" — standing down, forwarding verbatim (no compress/tool injection, kernel untouched; #2648/#9210)`);
+            await ensureBodyBuffer();
+            let gsBody = scrubAnthropicPck(protocol, bodyBuffer, log);
+            gsBody = scrubCompatDrop(gsBody, compatDropPaths, log);
+            gsBody = scrubMsgIdFields(gsBody, log);
+            const gsPrepared: Prepared = {
+                body: gsBody,
+                session,
+                processedMessages: [],
+                originalMessages: [],
+                protocol,
+                model: throttleModel,
+                stream: vertexModel !== undefined ? urlPath.includes(":streamRawPredict") : (parsed as AnthropicRequestBody).stream === true,
+                compressInjected: false,
+                // Deliberately NOT setting sidePassthrough: this is a MAIN-loop turn that
+                // bili is standing down on, not a #388 side request. The compress loop is
+                // already bypassed by compressInjected:false + processedMessages:[] (the
+                // relay's useRewriter requires BOTH), so main-send forensics /
+                // thinking-signature ladder / fake-completion retry / prompt-cache keepalive
+                // stay active and the first-byte watchdog labels the lane "main" — matching
+                // the pre-#9175 #2648 path exactly. Setting sidePassthrough here would
+                // silently disable all of those and mislabel the lane "side" (#9210 review M1).
+            };
+            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, gsBody);
+            await forward(req, res, opts, gsBody, gsPrepared, core, reqConfig, log, route, instanceId, affinity);
             return;
         }
         // #2170 measure 4 (runtime canary): every legitimately side-shaped
