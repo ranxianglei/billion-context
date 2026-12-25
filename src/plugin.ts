@@ -6261,7 +6261,9 @@ export async function pipePluginJson(
         // #9336: the non-streaming twin of the streaming pipe's terminal write
         // (and of relay.ts's non-streaming branch) must append the wire anchor too.
         // Without it a non-streaming plugin-lane client never gets a fork point:
-        // its warm resend has nothing to echo and the session wedges at turn 2.
+        // its warm resend has nothing to echo, so it can never take the
+        // incremental path — on affected server versions this 500s and wedges
+        // the session (on master it falls back to full parse instead).
         const anchor = reply?.anchorTag();
         if (anchor != null && appendAnchorToWire(json, protocol, anchor)) mutated = true;
     }

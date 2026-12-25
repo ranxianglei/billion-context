@@ -26,7 +26,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { getSession, _resetSessionsForTest } from "../src/session.ts";
+import { _resetSessionsForTest } from "../src/session.ts";
 import { setLogCapture } from "../src/logger.ts";
 
 process.env.NODE_ENV = "test";
