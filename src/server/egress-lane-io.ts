@@ -65,7 +65,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -677,6 +677,34 @@ export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined):
     for (const ref of refs ?? []) {
         const idx = refToIndex(ref);
         if (idx !== null) rids.add(idx);
+    }
+    return rids;
+}
+
+/**
+ * #9362: build the fold's reasoning-reclaim declaration — the set of reasoning
+ * rids the fold delta carries. reasoningBlankRidsFromRefs covers only the rows
+ * the kernel's blank node zeroed (over threshold); the fold re-render can also
+ * change OTHER reasoning rows' bytes (a re-stamped ts, a companion prune). The
+ * fold delta's input is the server's own egress ledger (no client input enters
+ * it), so every reasoning byte change in the delta is reclaim by provenance —
+ * the armed U-gate must exempt those U's, or the whole booking aborts and the
+ * fold's D-retirement + summary carrier leak (#9362's "born but never retired"
+ * block). Scoped to reasoning rows only; the gate stays armed for everything
+ * else and for callers that omit the declaration (#9232-2).
+ */
+export function foldReasoningReclaimRids(
+    reasoningBlankRefs: readonly string[] | undefined,
+    updated: readonly FoldDeltaUpdate[],
+): Set<number> {
+    const rids = new Set(reasoningBlankRidsFromRefs(reasoningBlankRefs));
+    for (const u of updated) {
+        if (u.message.contentType !== "reasoning") continue;
+        const rid =
+            typeof u.message.ledgerSeq === "number"
+                ? u.message.ledgerSeq
+                : Number(/^r([1-9]\d*)$/.exec(u.id)?.[1]);
+        if (Number.isInteger(rid)) rids.add(rid);
     }
     return rids;
 }
