@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
+import { defaultCountTokens, defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, extractSystem, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
@@ -32,7 +32,7 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
-import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { buildPromptForgeBody, buildTriggerForgeBody, codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionPrompt, hasCompactionTrigger, isCodexHost, mergeForgedSummaries, replaceBiliCompactionItems } from "../codex-compact.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -3203,7 +3203,14 @@ async function handleRequest(
         // fallback (#2193 lesson — 0.3.0 rewrote the wording and a text-only
         // guard is silently blind on every newer dsh).
         const declaredCompactHeader = dshCompactHeaderDeclared(req.headers);
-        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
+        // #9389: dsh 0.3.0's compaction instruction opens with the SAME sentence
+        // codex's built-in compact template anchors on. On the responses wire the
+        // text match must not swallow codex's local auto-compact turn — the codex
+        // forge answers it (intercept mode) and non-codex hosts forward it. dsh's
+        // OWN identification rides the declared headers, which stay intact.
+        const dshTextMatch = isDshCompactionCall(protocol, parsed)
+            && !(protocol === "responses" && hasCompactionPrompt((parsed as ResponsesRequestBody).input));
+        if (protocol !== null && (dshTextMatch || declaredDshCompaction || declaredCompactHeader)) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration
@@ -3947,6 +3954,43 @@ async function handleRequest(
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
                     preparedOut.model = requestModel;
+                    // #9389: codex local-compaction forge (trigger + prompt forms).
+                    // runLane ran the full pipeline above; when THIS request is a
+                    // codex compaction turn and the safety-valve gate passes, answer
+                    // it LOCALLY — prepared.codexForge makes relay.ts serve the forged
+                    // success without contacting upstream (the same zero-egress
+                    // contract autoModeForge uses). Gate order mirrors the pre-
+                    // regression wiring: pipeline survived → kill-switch → host
+                    // policy (#3686) → health gate (≥90% baseline or no active
+                    // block ⇒ forward, never forge into a dying context).
+                    if (protocol === "responses" && isCodexHost(req.headers)) {
+                        const forgeInput = (parsed as ResponsesRequestBody).input;
+                        const compactForm = hasCompactionTrigger(forgeInput) ? ("trigger" as const)
+                            : hasCompactionPrompt(forgeInput) ? ("prompt" as const) : undefined;
+                        if (compactForm !== undefined && codexCompactMode() === "intercept") {
+                            const transformOk = preparedOut.processedMessages.length > 0;
+                            if (codexCompactGate(session, reqConfig.modelContextLimit, transformOk)) {
+                                const summaries = session.state.blocks.filter((b) => b.active).map((b) => b.summary);
+                                const prevForged = session.metadata.codexForgedSummaries as string[] | undefined;
+                                const captured = mergeForgedSummaries(prevForged, session.state.blocks);
+                                if (captured.length !== (prevForged?.length ?? 0)) {
+                                    session.metadata.codexForgedSummaries = captured;
+                                    markDirty(session);
+                                }
+                                // Codex recomputes its ledger from the next real
+                                // request, but the usage we mint here must not read
+                                // as an empty context: fall back to estimating the
+                                // payload itself when lastInputTokens is stale/zero.
+                                // The reply honors the request's stream flag.
+                                const est = defaultCountTokens(typeof forgeInput === "string" ? forgeInput : JSON.stringify(forgeInput ?? ""));
+                                const total = Math.max(session.stats.lastInputTokens, est, 1);
+                                preparedOut.codexForge = compactForm === "trigger"
+                                    ? { kind: "trigger", ...buildTriggerForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, laneStream) }
+                                    : { kind: "prompt", ...buildPromptForgeBody(summaries.join("\n\n"), { inputTokens: total, outputTokens: 0, totalTokens: total }, laneStream) };
+                                log("info", `[${session.id}] codex compact intercepted (${compactForm} form); forged ${laneStream ? "SSE" : "JSON"} with ${summaries.length} block summary(s), upstream not contacted`);
+                            }
+                        }
+                    }
                     return preparedOut;
                 };
                 // #1295: stamp the envelope meta onto every Prepared for this
