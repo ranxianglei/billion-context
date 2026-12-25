@@ -3167,13 +3167,15 @@ export class UnifiedStore {
         return egressBlockView(this.db, sessionId);
     }
 
-    /** #7577 D5: point fork — copy the parent's egress + block op logs up to
-     *  (and including) FLOW watermark wm to the child (one transaction; the
-     *  child inherits the parent's number space). Block rows are selected by
-     *  their flow_op_seq pointer. wm = egressStateMaxSeq is the whole-copy
-     *  special case. */
-    egressPointForkSession(parentId: string, childId: string, wm: number): boolean {
-        return egressPointFork(this.db, parentId, childId, wm) > 0;
+    /** #7577 D5 / #9302: fork copy — copy the parent's egress + block op logs to
+     *  the child (one transaction). forkRid = the last message number (rid) the
+     *  child inherits: null → whole-table copy (fork-to-now); a number → the copy
+     *  is CUT at that message number, by RID (the row clock), never by an op_seq
+     *  watermark (a U edit on a prefix row lands at the current op_seq and would
+     *  inflate an op_seq watermark past the fork point — review B1). Block rows
+     *  align on the prefix's flow completion point via their flow_op_seq pointer. */
+    egressPointForkSession(parentId: string, childId: string, forkRid: number | null): boolean {
+        return egressPointFork(this.db, parentId, childId, forkRid) > 0;
     }
 
     /** #7577 (b): tsStamps for an egress-on session is NOT persisted (the
@@ -5355,27 +5357,27 @@ export class UnifiedStore {
             // space and retired marks, nothing is re-issued across the
             // fork, and no other logic changes. No-op when the parent has
             // no egress rows (proxy-mode / egress-off sessions).
-            // #7577 (dual clocks, owner ruling 2026-11-24): the watermark is
-            // the FLOW clock (egressStateMaxSeq — the flow table keeps its
-            // exclusive number pool). The point fork copies ALL FOUR tables
-            // (egress_state, egress_flow, egress_block_state, egress_block_flow):
-            // block rows align on wm via their flow_op_seq pointer, so the
-            // child inherits the parent's block set as of that flow point.
-            // #9302: the fork copies the parent's egress ledger up to the fork
-            // point. forkRid (the last message number the child inherits) selects
-            // the flow-clock watermark: the highest flow op_seq at or before rid
-            // forkRid. null/undefined → whole-table copy (fork-to-now, or a
-            // host-pinned parent whose ids are not r<rid>). egressPointFork cuts
-            // egress_flow on op_seq <= wm, egress_block_* on flow_op_seq <= wm,
-            // egress_state on rid <= forkRid (derived inside it).
+            // #7577 (dual clocks, owner ruling 2026-11-24) / #9302: the fork copies
+            // the parent's egress ledger up to the fork point. forkRid (the last
+            // message number the child inherits) is the cut boundary; null/undefined
+            // → whole-table copy (fork-to-now, or a host-pinned parent whose ids are
+            // not r<rid>, or an egress-off parent). egressPointFork cuts by RID (the
+            // row clock), never by an op_seq watermark — a U edit on a prefix row lands
+            // at the current op_seq and would inflate an op_seq watermark past the fork
+            // point, sweeping the parent's tail into the child (review B1). The four
+            // egress tables are copied: egress_flow on (rid <= forkRid) plus in-prefix
+            // D ranges, egress_state on rid <= forkRid, egress_block_* on the prefix's
+            // flow completion point.
             const parentEgressMax = this.egressStateMaxSeq(parentId);
-            const forkWatermark = forkRid !== null && forkRid !== undefined
-                ? (this.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND rid <= ?").get(parentId, forkRid) as { m: number }).m
+            const cutForkRid = forkRid ?? null;
+            this.egressPointForkSession(parentId, childId, cutForkRid);
+            // #7658: record the egress fork point next to the (often NULL) unified
+            // fork_point_seq — the FLOW op_seq at which the copied prefix completes
+            // (the fork point for a point cut; the parent's high water for a
+            // whole-copy). NULL when the parent has no egress rows.
+            const forkWatermark = cutForkRid !== null
+                ? (this.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND rid <= ?").get(parentId, cutForkRid) as { m: number }).m
                 : parentEgressMax;
-            this.egressPointForkSession(parentId, childId, forkWatermark);
-            // #7658: record the egress fork point next to the (often NULL)
-            // unified fork_point_seq — the FLOW watermark the four tables
-            // were copied at. NULL when the parent has no egress rows.
             const egressWatermark = parentEgressMax > 0 ? forkWatermark : null;
             this.db
                 .prepare(

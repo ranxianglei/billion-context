@@ -1989,8 +1989,22 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // namespace below depends on it.
             const forkToNow = prefix.length === snapshot.orderedMessages.length;
             const forkLastRawId = prefix.length > 0 ? prefix[prefix.length - 1]!.rawId : undefined;
-            const forkRidMatch = forkLastRawId !== undefined ? /^r(\d+)$/.exec(forkLastRawId) : null;
+            // Kernel message ids are `r<rid>`, or `r<rid>#p<ordinal>` for a multi-part
+            // message (egress-lane-io.ts:938); the fork point inherits the message's base
+            // rid (every part of it). Host-pinned ids (h_/host) never match.
+            const forkRidMatch = forkLastRawId !== undefined ? /^r(\d+)(#p\d+)?$/.exec(forkLastRawId) : null;
             const forkRid = !forkToNow && forkRidMatch !== null ? Number(forkRidMatch[1]) : null;
+            // #9302: a mid-history EGRESS fork whose fork point cannot be attributed to a
+            // flow rid (host-pinned id, or a position-0/empty prefix) must NOT silently fall
+            // back to a whole-table copy — that reintroduces exactly the parent-tail data
+            // loss this standardization removes (the child would serve the parent's
+            // post-branch history as its own). Refuse loudly instead (no-fallback). Egress-OFF
+            // forks are untouched: they have no egress ledger to cut, and the child's served
+            // conversation is rebuilt from its kernel state (the prefix) regardless of the
+            // messages leg.
+            if (!forkToNow && forkRid === null && parent.metadata.egressAuthority === true) {
+                return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_UNATTRIBUTABLE", error: "mid-history egress fork: cannot derive the fork-point message number (host-pinned id or position-0 fork point); refusing to copy the parent tail" });
+            }
             // A cut (mid-history) EGRESS fork inherits only the prefix, so the
             // parent's post-prefix refs would be stale: they collide with the child's
             // divergent rid space and make the egress view filter retain the child's

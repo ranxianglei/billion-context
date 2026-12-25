@@ -148,9 +148,9 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // pointer sanity: I row → 1, U row → 2
         const ptrs = H.db.prepare("SELECT row_type, flow_op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq").all(P) as { row_type: string; flow_op_seq: number }[];
         assert.deepEqual(ptrs.map((r) => [r.row_type, r.flow_op_seq]), [["I", 1], ["U", 2]]);
-        // #9302: a point fork (wm < flow high water) CUTS the ledger at the fork
-        // point instead of copying the parent's post-branch tail (pure insert...select,
-        // no in-JS materialization). The block set aligns to the FLOW watermark via
+        // #9302: a point fork (forkRid < the parent's last message number) CUTS the
+        // ledger at the fork point instead of copying the parent's post-branch tail
+        // (pure insert...select, no in-JS materialization). The block set aligns via
         // flow_op_seq (dual clocks): only the I row (flow_op_seq 1) is copied, the
         // U row (flow_op_seq 2, the parent's post-branch edit) is not.
         egressPointFork(H.db, P, "child", 1);
@@ -160,8 +160,8 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
             "the point-fork child's flow is the prefix up to the watermark",
         );
         assert.equal(egressBlockView(H.db, "child").get("b1")!.active, true, "the child inherits the block's birth state, not the parent's post-branch edit");
-        // fork-to-now at FLOW watermark 2 (parent's flow MAX) -> includes the U
-        egressPointFork(H.db, P, "child2", 2);
+        // fork-to-now (forkRid=null) -> includes the parent's post-branch U edit.
+        egressPointFork(H.db, P, "child2", null);
         assert.equal(egressBlockView(H.db, "child2").get("b1")!.active, false);
         // the child's block clock is ITS OWN: after a fork-to-now it appends
         // independently of the parent's block clock position.
@@ -169,6 +169,40 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
             { type: "I", blockId: "b2", snapshot: snap({ tier: 2 }) },
         ], null, 3_000);
         assert.equal(egressBlockView(H.db, "child2").size, 2);
+    } finally { close(H); }
+});
+
+test("#9302 review B1: a U edit on a PREFIX row recorded AFTER post-branch rows must not leak the tail — the cut is by RID, never an op_seq watermark", () => {
+    const H = open();
+    try {
+        const P = "b1-parent";
+        // sys(rid0)@op1, a(rid1)@op2, b(rid2)@op3 — the prefix up to the fork point.
+        egressAppendTurn(H.db, P, [
+            { type: "I", rid: 0, msgid: "egress-system", after: null, tokens: 1, typeTag: "system", bytes: "sys" },
+            { type: "I", rid: 1, msgid: "m1", after: 0, tokens: 2, typeTag: "text", bytes: "a" },
+            { type: "I", rid: 2, msgid: "m2", after: 1, tokens: 3, typeTag: "text", bytes: "b" },
+        ], 1_000, { baseSeq: 0 });
+        // post-branch tail: c(rid3)@op4, d(rid4)@op5.
+        egressAppendTurn(H.db, P, [
+            { type: "I", rid: 3, msgid: "m3", after: 2, tokens: 4, typeTag: "text", bytes: "c" },
+            { type: "I", rid: 4, msgid: "m4", after: 3, tokens: 5, typeTag: "text", bytes: "d" },
+        ], 2_000, { baseSeq: 3 });
+        // A U edit on prefix row b (rid2) lands at op6 — AFTER the tail rows. Under the
+        // old op_seq watermark this inflated wm=MAX(op_seq WHERE rid<=2)=6 == the flow
+        // high water, so the fork took the whole-copy branch and leaked rid 3,4 into the
+        // child (the #8841 data-loss shape). The rid cut copies rid<=2 only.
+        egressAppendTurn(H.db, P, [
+            { type: "U", rid: 2, bytes: "b-edited" },
+        ], 3_000, { baseSeq: 5 });
+        const parentFlowMax = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(P) as { m: number }).m;
+        assert.ok(parentFlowMax > 2, "the U edit must land above the fork point for this to be a real interleave");
+        egressPointFork(H.db, P, "b1-child", 2);
+        const childRids = H.db.prepare("SELECT rid FROM egress_state WHERE session_id = ? ORDER BY rid").all("b1-child").map((r) => (r as { rid: number }).rid);
+        assert.deepEqual(childRids, [0, 1, 2], "the child must NOT leak the post-branch tail (rid 3,4) despite the U on rid2 landing after them");
+        // the child's served view is the prefix, and the U edit on the prefix row is kept.
+        const childView = egressStateView(H.db, "b1-child");
+        assert.deepEqual(childView.map((r) => r.rid), [0, 1, 2]);
+        assert.equal(childView[2]!.bytes, "b-edited", "the prefix row's post-branch U edit is part of the prefix (the fork request byte-validates against the parent's current state)");
     } finally { close(H); }
 });
 
@@ -194,7 +228,10 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         // clocks) — the block table's own op_seq space is self-contained.
         const parentMax = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(P) as { m: number }).m;
         const C = "child-a";
-        egressPointFork(H.db, P, C, parentMax);
+        // #9302: fork-to-now is forkRid=null (whole-table copy). (Passing parentMax — an
+        // op_seq — would be read as forkRid=3 and, because P's fold retired every state
+        // row, trip the point-cut "no live state row" guard.)
+        egressPointFork(H.db, P, C, null);
 
         // every one of the four tables is byte-identical to the parent's
         for (const [table, cols] of [
@@ -214,9 +251,9 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         assert.equal(childMax, parentMax + 1);
         assert.equal(egressBlockView(H.db, C).get("blk_1")!.active, true);
 
-        // #9133 (owner ruling): a TRUE point fork (wm < flow high water) is an
-        // explicit error - the state-materialization replay it needed was removed.
-        // Only fork-to-now (pure insert...select) is supported.
+        // #9302 supersedes #9133: a point fork is no longer an error — it CUTS the
+        // ledger at the fork point (by message number rid, pure insert...select).
+        // P2 below exercises a point fork (child-a-point) against fork-to-now (C3).
         const P2 = "parent-a2";
         egressAppendTurn(H.db, P2, [
             { type: "I", rid: 1, msgid: "m00001", after: null, tokens: 3, typeTag: "text", bytes: "hello" },
@@ -226,18 +263,18 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         ], 2_000, { baseSeq: 1 });
         // blk_1's flow_op_seq pointer is 2 - it "exists at flow point 2"
         egressBlockAppend(H.db, P2, [{ type: "I", blockId: "blk_1", snapshot: snap() }], null, 3_000);
-        // #9302: a point fork (wm=1 < flow high water=2) cuts at the fork point —
-        // the child's flow is the prefix [rid 1], and blk_1 (flow_op_seq 2, the
-        // parent's post-branch block) is not copied.
+        // #9302: a point fork (forkRid=1 < the parent's last message number 2) cuts
+        // at the fork point — the child's flow is the prefix [rid 1], and blk_1
+        // (flow_op_seq 2, the parent's post-branch block) is not copied.
         egressPointFork(H.db, P2, "child-a-point", 1);
         assert.deepEqual(
             H.db.prepare("SELECT rid FROM egress_flow WHERE session_id = ? ORDER BY rid").all("child-a-point").map((r) => (r as { rid: number }).rid),
             [1],
         );
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get("child-a-point") as { c: number }).c, 0);
-        // ... while fork-to-now at the high water still copies the block row.
+        // ... while fork-to-now (forkRid=null) still copies the block row.
         const C3 = "child-a-point2";
-        egressPointFork(H.db, P2, C3, 2);
+        egressPointFork(H.db, P2, C3, null);
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get(C3) as { c: number }).c, 1);
     } finally { close(H); }
 });

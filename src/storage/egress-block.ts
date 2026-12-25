@@ -834,40 +834,50 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
 /** Fork copy (#7577 D5, dual-clock ruling; owner ruling 2026-12-23 — a fork is
  *  a pure SQL insert...select): copy the parent's four egress tables
  *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its
- *  whole usage stream to the child session_id inside ONE transaction. `wm` is the
- *  FLOW-clock watermark: when it covers the parent's flow high water this is a
- *  whole-table copy (fork-to-now — the child inherits the parent's full number
- *  space); when it sits below the high water it is a POINT fork and the copy is
- *  CUT at that flow point (#9302) — egress_flow on op_seq <= wm, egress_block_*
- *  on flow_op_seq <= wm, egress_state on rid <= cutRid, where cutRid is the
- *  highest message number at or before wm read off the already-materialized
- *  state (no in-JS flow replay). op_seq/rid inside the copied prefix are
- *  preserved verbatim. Pre-existing child rows are replaced (an idempotent
- *  re-fork of the same parent pair). Returns the number of egress_flow rows
- *  copied. */
-export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSessionId: string, wm: number): number {
+ *  whole usage stream to the child session_id inside ONE transaction. `forkRid`
+ *  is the message number (rid) of the last prefix message the child inherits:
+ *  null → whole-table copy (fork-to-now — the child inherits the parent's full
+ *  number space); a number → POINT fork, the copy is CUT at that message number
+ *  (#9302) — egress_flow on (rid <= forkRid) plus in-prefix D ranges,
+ *  egress_state on rid <= forkRid, egress_block_flow on flow_op_seq <= forkOpSeq
+ *  (the prefix's completion point), egress_block_state replayed from the copied
+ *  block-flow in SQL. The cut is by RID, never by an op_seq watermark (op_seq is
+ *  an event clock; a U edit on a prefix row lands at the current op_seq and would
+ *  inflate an op_seq watermark past the fork point — review-B1). op_seq/rid inside
+ *  the copied prefix are preserved verbatim. Pre-existing child rows are replaced
+ *  (an idempotent re-fork of the same parent pair). Returns the number of
+ *  egress_flow rows copied. */
+export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSessionId: string, forkRid: number | null): number {
     if (fromSessionId === toSessionId) throw new Error("egressPointFork: conflicting fork lineage (child equals parent)");
     return db.transaction(() => {
         // #9302 fork standardization: a fork copies the parent's ledger up to the
-        // fork point. `wm` is the FLOW clock watermark (dual clocks, #7577). When it
-        // covers the parent's flow high water the fork is a whole-table copy
-        // (fork-to-now); when it sits below the high water it is a POINT fork and the
-        // copy is CUT at that flow point. The cut is a pure SQL insert...select subset
-        // (owner ruling 2026-12-23: no in-JS materialization) — the fork-point rid is
-        // read off the already-materialized state (the highest message number at or
-        // before wm), so no flow replay is needed.
-        const parentFlowMax = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { m: number }).m;
-        let cutRid: number | null = null;
-        if (wm < parentFlowMax) {
-            const cut = db.prepare("SELECT MAX(rid) AS m FROM egress_state WHERE session_id = ? AND op_seq <= ? AND rid >= 1").get(fromSessionId, wm) as { m: number | null };
-            if (cut.m === null || cut.m === undefined) {
-                throw new Error(`egressPointFork: point fork (wm=${wm} < flow high water=${parentFlowMax}) has no state row at/before the watermark — cannot cut (e.g. below a compaction fold that retired the originals)`);
+        // fork point. `forkRid` is the message number (rid) of the last prefix
+        // message. null → whole-table copy (fork-to-now). A number → POINT fork:
+        // the copy is CUT at that message number, by RID (the row clock), never by
+        // an op_seq watermark (the event clock — a U edit on a prefix row lands at
+        // the current op_seq and would sweep the parent's tail into the child, the
+        // review-B1 data loss). Pure SQL insert...select subset (owner ruling
+        // 2026-12-23: no in-JS materialization); the parent's state is already
+        // materialized, so cutting it by rid reproduces the fork-point view.
+        let forkOpSeq: number | null = null;
+        if (forkRid !== null) {
+            // Block-table boundary (dual clocks, #7577): the flow op_seq at which the
+            // prefix's last message was born. Block ops carry a flow_op_seq pointer;
+            // only block ops at or before the fork point belong to the child. Derived
+            // from I rows only (the prefix's births) so a later U edit cannot inflate it.
+            forkOpSeq = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND rid <= ?").get(fromSessionId, forkRid) as { m: number }).m;
+            // A point fork must have at least one live prefix message. Zero means the
+            // fork point falls below a compaction fold that retired the originals (or a
+            // position-0 fork) — refuse loudly rather than silently producing a lossy
+            // clone (no-fallback discipline).
+            const hasState = db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ? AND rid >= 1 AND rid <= ?").get(fromSessionId, forkRid) as { c: number };
+            if (hasState.c === 0) {
+                throw new Error(`egressPointFork: point fork (forkRid=${forkRid}) has no live state row at/before the fork point — cannot cut (e.g. below a compaction fold that retired the originals, or a position-0 fork)`);
             }
-            cutRid = cut.m;
         }
-        const n = cutRid === null
+        const n = forkRid === null
             ? db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { c: number }
-            : db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq <= ?").get(fromSessionId, wm) as { c: number };
+            : db.prepare(`SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND ((rid IS NOT NULL AND rid <= ?) OR (row_type = 'D' AND json_extract(payload, '$.end') <= ?))`).get(fromSessionId, forkRid, forkRid) as { c: number };
         db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
@@ -875,7 +885,7 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         // Usage stream (8th egress table): the child inherits the parent's WHOLE
         // usage stream (owner ruling: one usage stream per session).
         egressUsageForkCopy(db, fromSessionId, toSessionId);
-        if (cutRid === null) {
+        if (forkRid === null) {
             db.prepare(
                 `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
                  SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
@@ -893,25 +903,41 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
                  SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
         } else {
+            // egress_flow: every I/U row of a prefix rid (at ANY op_seq — a late U
+            // edit on a prefix row IS prefix history and keeps the state row's op_seq
+            // pointer matching the flow's MAX(op_seq) for that rid, which the serving
+            // read's twin-invariant checks) PLUS D rows whose retired range lies fully
+            // inside the prefix (so a fold completed before the fork point does not
+            // resurrect retired rows on a deliberate flow→state repair). A D straddling
+            // the fork point is a documented pathological edge (a fold retiring rows
+            // across the fork point). json_extract is safe: every flow payload is JSON.
             db.prepare(
                 `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
-            ).run(toSessionId, fromSessionId, wm);
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ? AND ((rid IS NOT NULL AND rid <= ?) OR (row_type = 'D' AND json_extract(payload, '$.end') <= ?))`,
+            ).run(toSessionId, fromSessionId, forkRid, forkRid);
+            // egress_block_flow: block ops whose flow_op_seq pointer is at or before
+            // the fork point (the prefix's completion).
             db.prepare(
                 `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
                  SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ? AND flow_op_seq <= ?`,
-            ).run(toSessionId, fromSessionId, wm);
+            ).run(toSessionId, fromSessionId, forkOpSeq);
+            // egress_state: the live prefix (rid <= forkRid). The fork request
+            // byte-validates the client's prefix against the parent's CURRENT snapshot,
+            // so the parent's current state at rid <= forkRid IS the client's prefix —
+            // no in-JS reconstruction needed (the state is the flow's materialization).
             db.prepare(
                 `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
                  SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ? AND rid <= ?`,
-            ).run(toSessionId, fromSessionId, cutRid);
+            ).run(toSessionId, fromSessionId, forkRid);
             // #9302: reconstruct the child's materialized block state from the
             // copied block-flow prefix. The block_state table stores each block's
             // CURRENT state (a U op edits the row in place), so a plain row copy
             // would both MISS blocks the parent edited after the fork point and
             // hand edited blocks the wrong (post-fork) snapshot. Replay the copied
-            // block-flow in SQL instead: the last I/U op per block at or before the
-            // watermark wins, D blocks drop out, pos is re-densified in birth order.
+            // block-flow in SQL instead: the last I/U op per block wins, D blocks drop
+            // out, pos is re-densified in birth order. birth_op_seq is the block's
+            // CURRENT birth (MAX I op_seq, not MIN) so a reaped-then-reborn block lands
+            // at its live tail position, matching egressBlockAppendBody's I→MAX+1.
             // Pure insert...select — no in-JS materialization.
             db.prepare(
                 `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
@@ -920,14 +946,14 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
                         ranked.op_seq, ranked.flow_op_seq, ranked.payload, ranked.kstate_json, ranked.created_at
                  FROM (
                      SELECT f.session_id, f.block_id, f.op_seq, f.flow_op_seq, f.payload, f.kstate_json, f.created_at, f.row_type,
-                            (SELECT MIN(ib.op_seq) FROM egress_block_flow ib
+                            (SELECT MAX(ib.op_seq) FROM egress_block_flow ib
                               WHERE ib.session_id = f.session_id AND ib.block_id = f.block_id AND ib.row_type = 'I') AS birth_op_seq,
                             ROW_NUMBER() OVER (PARTITION BY f.block_id ORDER BY f.op_seq DESC) AS last_rn
                      FROM egress_block_flow f
                      WHERE f.session_id = ? AND f.flow_op_seq <= ?
                  ) ranked
                  WHERE ranked.last_rn = 1 AND ranked.row_type <> 'D'`,
-            ).run(toSessionId, wm);
+            ).run(toSessionId, forkOpSeq);
         }
         return Number(n.c);
     });
