@@ -202,7 +202,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 
 **不重放边界（文档化，接受）：** seam-suspect 计数器（自首次 live settle 重新计算——live/replay 构造上同基线，`detectOrphanSweeps` 两侧都在首样本建基线）、结算后填的 line 证据字段（`bd`/`be`/`bs`/`bl`/`captureId`/`captureRound`）、`xMeasured` seam 调整（瞬态结算上下文，重放时缺席——样本在 ledger 面上无它们重跑）。这些字段在 live 与重放 ledger 间可以不同；聚合、lines、folds 与重启哨兵不会不同。
 
-**Fork。** fork-to-now 拷贝**整条流**（子会话继承父会话的 ledger 历史——「按 session 复制一个 usage」，owner 裁定）；点位 W 的 fork 拷 `at <= W` 前缀（W = 父 flow 在 `op_seq <= W` 处 `MAX(created_at)` 推出）。重复 fork 幂等（先删子会话的行再拷）。会话删除清流 + 删 stats 行（`deleteEgressOps`）。
+**Fork。** fork-to-now 拷贝**整条流**（子会话继承父会话的 ledger 历史——「按 session 复制一个 usage」，owner 裁定）。`at <= W` 点位切断前缀变体见文档但**未接线**：`egressPointFork` 无论消息平面按 rid 如何切断都拷贝整条 usage 流。重复 fork 幂等（先删子会话的行再拷）。会话删除清流 + 删 stats 行（`deleteEgressOps`）。
 
 **测试。** `tests/egress-usage.test.ts` — A：存储（DDL/表集、append 序号、fork 整拷/前缀/幂等、删除）；B：发射（精确样本 S、仅 rs=1 的 M 先于 S、零 total 隔离样本 S、有界 stats JSON）；C：重放（字节相等 ledger、M 重武装、坏流降级）；D：载入门（egressAuthority 门、非 egress 跳过、坏流 warn 降级）。
 

@@ -269,16 +269,18 @@ test("#8351 every flow fork path preserves the type column", () => {
         assert.deepEqual(readFlow(H.db, wholeChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const nowChild = "issue8351-fork-now";
-        // #9302: fork-to-now is forkRid=null (whole-table copy).
+        // #9302: fork-to-now is forkCount=null (whole-table copy).
         egressPointFork(H.db, parent, nowChild, null);
         assert.deepEqual(readFlow(H.db, nowChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const pointChild = "issue8351-fork-point";
-        // #9302: a point fork cuts by message number (rid). The fork point is after
-        // the 2nd flow row, so forkRid = that row's rid — NOT its op_seq (the old
-        // watermark clock; review B1: op_seq and rid diverge under U/fold interleave).
-        const forkRid = parentFlow[1]!.rid as number;
-        egressPointFork(H.db, parent, pointChild, forkRid);
+        // #9302: a point fork cuts by VIEW PREFIX — forkCount = the number of prefix
+        // (non-system) messages. The fork point is after the 2nd flow row (system +
+        // the first message), so forkCount = 1 = that row's rid here (the fixture is
+        // unfolded, so rid order == view order). The cut never uses an op_seq watermark
+        // (review B1: op_seq and view position diverge under U/fold interleave).
+        const forkCount = parentFlow[1]!.rid as number;
+        egressPointFork(H.db, parent, pointChild, forkCount);
         assert.deepEqual(readFlow(H.db, pointChild).map((row) => row.type), parentFlow.slice(0, 2).map((row) => row.type));
     } finally {
         H.db.close();

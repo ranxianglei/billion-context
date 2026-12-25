@@ -9,17 +9,20 @@
 //   409 SNAPSHOT_UNAVAILABLE even though the op-log holds the full bytes; it
 //   flips to 201 when the forkSnapshot egress-on source lands.
 //
-// Invariants pinned here (from #7439/#7577 rulings):
+// Invariants pinned here (#9302 fork standardization, superseding the #7439
+// whole-table-copy ruling for mid-history forks):
 //   - a fork-to-now child inherits the parent's flow VERBATIM (numbers,
 //     retired marks, op order) in the same transaction as the session clone;
-//   - a mid-history fork self-heals: the child's first turn diffs its prefix
-//     against the copied parent view → one D-run covering the dropped tail,
-//     rid continues strictly above the parent's high water (never re-
-//     issued), and the probe passes without legacy downgrade;
-//   - the unified projection of the child is exactly the child's prefix
-//     (cloned rows beyond the branch point are retired by the completeLog
-//     historian sweep — children have no session_ext, so the sweep always
-//     runs for them).
+//   - a mid-history fork CUTS the egress ledger at the fork point's message
+//     number (rid): the child inherits only the prefix (egress_state
+//     rid <= forkRid, the egress_flow prefix, blocks up to the prefix's flow
+//     completion) and its first turn appends after the cut — no D-run, no
+//     re-anchor, no parent tail; the child's rid continues from its own
+//     frontier (forkRid + 1), never the parent's high water;
+//   - an unattributable mid-history egress fork (host-pinned id or position-0)
+//     is refused 409 FORK_POINT_UNATTRIBUTABLE instead of copying the tail;
+//   - the child is served from its own cut egress ledger (prefix + new turns);
+//     the unified leg is a full inert copy (the egress ledger is the authority).
 
 import assert from "node:assert/strict";
 import http from "node:http";

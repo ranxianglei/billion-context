@@ -1981,40 +1981,35 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
             }
             // #9302: forkToNow = the fork point is the parent's current end (the
-            // child inherits the whole conversation). forkRid = the kernel flow rid
-            // of the fork point — the highest message number the child inherits —
-            // derived from the prefix's last message kernel id ("r<rid>"). Non-null
-            // only for an EGRESS-plane mid-history cut: egress-off messages carry no
-            // such id, and a fork-to-now has no cut. Computed here because the ref
+            // child inherits the whole conversation). forkCount = the number of prefix
+            // VIEW messages the child inherits — the egress ledger's cut boundary.
+            // Non-null only for an EGRESS-plane mid-history cut (a fork-to-now has no
+            // cut; an egress-off parent has no egress ledger to cut, and its served
+            // conversation is rebuilt from kernel state regardless). The cut is by VIEW
+            // POSITION, so it needs no kernel-id parsing — host-pinned parents and
+            // folded prefixes cut correctly (review B). Computed here because the ref
             // namespace below depends on it.
             const forkToNow = prefix.length === snapshot.orderedMessages.length;
-            const forkLastRawId = prefix.length > 0 ? prefix[prefix.length - 1]!.rawId : undefined;
-            // Kernel message ids are `r<rid>`, or `r<rid>#p<ordinal>` for a multi-part
-            // message (egress-lane-io.ts:938); the fork point inherits the message's base
-            // rid (every part of it). Host-pinned ids (h_/host) never match.
-            const forkRidMatch = forkLastRawId !== undefined ? /^r(\d+)(#p\d+)?$/.exec(forkLastRawId) : null;
-            const forkRid = !forkToNow && forkRidMatch !== null ? Number(forkRidMatch[1]) : null;
-            // #9302: a mid-history EGRESS fork whose fork point cannot be attributed to a
-            // flow rid (host-pinned id, or a position-0/empty prefix) must NOT silently fall
-            // back to a whole-table copy — that reintroduces exactly the parent-tail data
-            // loss this standardization removes (the child would serve the parent's
-            // post-branch history as its own). Refuse loudly instead (no-fallback). Egress-OFF
-            // forks are untouched: they have no egress ledger to cut, and the child's served
-            // conversation is rebuilt from its kernel state (the prefix) regardless of the
-            // messages leg.
-            if (!forkToNow && forkRid === null && parent.metadata.egressAuthority === true) {
-                return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_UNATTRIBUTABLE", error: "mid-history egress fork: cannot derive the fork-point message number (host-pinned id or position-0 fork point); refusing to copy the parent tail" });
+            const forkCount = !forkToNow && parent.metadata.egressAuthority === true ? prefix.length : null;
+            // #9302: a position-0 mid-history EGRESS fork (empty prefix) has no messages
+            // to cut the ledger to — refuse loudly rather than silently whole-copying the
+            // parent tail (no-fallback). (Host-pinned parents and folded prefixes are NOT
+            // refused: the view-position cut attributes them correctly.) Egress-OFF forks
+            // are untouched: they have no egress ledger to cut, and the child's served
+            // conversation is rebuilt from its kernel state (the prefix) regardless.
+            if (!forkToNow && parent.metadata.egressAuthority === true && prefix.length === 0) {
+                return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_EMPTY_PREFIX", error: "mid-history egress fork with an empty prefix (position-0) has no messages to cut the ledger to" });
             }
             // A cut (mid-history) EGRESS fork inherits only the prefix, so the
             // parent's post-prefix refs would be stale: they collide with the child's
             // divergent rid space and make the egress view filter retain the child's
             // own response rows (the child's first response re-issues a rid the
             // parent had spent on a message the child never received). Prune the ref
-            // namespace to the prefix for egress cuts (forkRid != null). Everything
+            // namespace to the prefix for egress cuts (forkCount != null). Everything
             // else — egress-off forks and fork-to-now — keeps the parent's full
             // namespace reserved: the child must never reuse a parent ref (#2620
             // dead-ref reservation).
-            child.state.messageRefs = forkRid !== null
+            child.state.messageRefs = forkCount !== null
                 ? { byRaw: {}, byRef: {} }
                 : structuredClone(parent.state.messageRefs);
             for (const { rawId, ref } of prefix) {
@@ -2106,11 +2101,11 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.stats.localInputEstimate = child.stats.contextTokens;
             const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
-            // #9302: forkRid (computed above beside the ref namespace) — cloneSessionRows
-            // cuts the egress ledger at this rid instead of copying the parent's
+            // #9302: forkCount (computed above beside the ref namespace) — cloneSessionRows
+            // cuts the egress ledger at this VIEW prefix instead of copying the parent's
             // post-branch tail (which would mis-pair with the child's divergent first
             // turn — the data-loss shape).
-            await publishForkSession(child, parent.id, forkRid);
+            await publishForkSession(child, parent.id, forkCount);
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the
