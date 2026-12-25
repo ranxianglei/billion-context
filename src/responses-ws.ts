@@ -9,6 +9,7 @@ import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
+import { currentAnchorKey, resolveUpstreamRequest, recordResponsesContinuation, clearResponsesAnchor } from "./server/responses-lane.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
@@ -351,6 +352,9 @@ export class ResponsesWsUpstream {
     private key?: string;
     private history = new ResponsesWsHistory();
     private active?: { fail: (error: Error, reason?: string) => void };
+    // #9371: the session anchor key of the current/last fetch, stored so close() can
+    // drop the persistent anchor when the UPSTREAM socket is torn down for a reconnect.
+    private anchorKey?: string;
 
     constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {}
 
@@ -364,7 +368,19 @@ export class ResponsesWsUpstream {
         this.socket = undefined;
         this.key = undefined;
         if (this.active) this.active.fail(new Error("Responses WebSocket closed"), reason);
-        else if (socket) this.resetHistory(reason);
+        else if (socket) {
+            this.resetHistory(reason);
+            // #9371: the UPSTREAM socket was torn down for a reconnect (the client is
+            // still connected) — the upstream's response chain is gone, so drop the
+            // persistent anchor and let the next turn restart (create). Mirrors the
+            // retired checkpoint's reset-on-reconnect. Deliberately NOT cleared on
+            // client-close: the anchor must survive a client/proxy restart (#9371
+            // hard-injury 2); a responseId dangling across a reconnect is caught by
+            // continuation-rejected (resend-full) instead.
+            if ((reason === "reconnect" || reason === "connection-key-changed") && this.anchorKey !== undefined) {
+                clearResponsesAnchor(this.anchorKey, this.log);
+            }
+        }
         else this.history.clear();
         if (socket && socket.readyState < UpstreamWebSocket.CLOSING) socket.close();
     }
@@ -456,6 +472,13 @@ export class ResponsesWsUpstream {
         const parsed: unknown = JSON.parse(bodyText);
         if (!object(parsed) || !Array.isArray(parsed.input)) throw new Error("Invalid Responses WebSocket request");
         const { stream, stream_options: streamOptions, background: _background, previous_response_id: _previous, type: _type, ...body } = parsed;
+        // #9371: capture the session anchor key ONCE, synchronously, at fetch entry. The WS
+        // message handler that later records the anchor runs OUTSIDE this request's async chain,
+        // so the completion record reuses this captured key instead of re-reading the context.
+        // body stays the FULL rendered conversation — only the outgoing frame is sliced (see
+        // resolveUpstreamRequest), so a continuation-rejected can still resend the full body.
+        const anchorKey = currentAnchorKey();
+        this.anchorKey = anchorKey;
         // #3063 wire fidelity (WC-017): the codex lane admits stream/stream_options from
         // the client and must forward them verbatim — real codex create frames always carry
         // stream:true (required field), and dropping it made chatgpt.com answer with a
@@ -482,7 +505,10 @@ export class ResponsesWsUpstream {
             return this.egressHttp(url, options, body, egressTransportFields);
         }
         if (this.active) throw new Error("Responses WebSocket exchange already active");
-        const request = this.history.continuation(body);
+        // #9371/#9293: the delta cut is a persistent position anchor (session_ext), NOT the
+        // retired in-memory byte-prefix checkpoint. Position-based, so injected ACP markers and
+        // upstream id reshaping are irrelevant; persisted, so a restart keeps working.
+        const request = resolveUpstreamRequest(anchorKey, body, this.log);
         const connection = this.connectionGeneration;
         const { input: _diagnosticInput, ...settings } = body;
         const settingsHash = cacheDiagnosticHash(canonical({ ...settings, ...egressTransportFields }));
@@ -528,6 +554,10 @@ export class ResponsesWsUpstream {
             };
             const fail = (error: Error, reason = "transport-close"): void => {
                 if (ended) return;
+                // #9371: the turn did not complete (disconnect / abort / cancel / invalid event) —
+                // drop the persistent anchor so the next turn restarts (create), matching the
+                // retired checkpoint's reset-on-interruption semantics.
+                clearResponsesAnchor(anchorKey, this.log);
                 this.resetHistory(reason);
                 clean();
                 if (settled) controller?.error(error);
@@ -557,6 +587,9 @@ export class ResponsesWsUpstream {
                     if (bare && !settled) {
                         if (retryFull && continuationRejected(bare.error, bare.frame.status)) {
                             retryFull = false;
+                            // #9371: drop the persistent anchor — the upstream lost track of the
+                            // continuation, so the next turn must restart (mode:"create").
+                            clearResponsesAnchor(anchorKey, this.log);
                             this.resetHistory("continuation-rejected");
                             this.log("debug", "upstream retry reason=continuation-rejected action=resend-full");
                             sendCreate(body);
@@ -593,11 +626,17 @@ export class ResponsesWsUpstream {
                             this.log("debug", "upstream retry reason=connection-limit action=reconnect-full");
                             clean();
                             this.close("connection-limit");
+                            // #9371: drop the persistent anchor so the reconnect re-sends FULL
+                            // (create) — a fresh socket must not resume a delta chain the
+                            // upstream may have lost, matching the "reconnect-full" intent.
+                            clearResponsesAnchor(anchorKey, this.log);
                             resolve(this.fetch(url, options, false));
                             return;
                         }
                         if (retryFull && continuationRejected(error, frame.status)) {
                             retryFull = false;
+                            // #9371: drop the persistent anchor so the next turn restarts (create).
+                            clearResponsesAnchor(anchorKey, this.log);
                             this.resetHistory("continuation-rejected");
                             this.log("debug", "upstream retry reason=continuation-rejected action=resend-full");
                             sendCreate(body);
@@ -615,7 +654,8 @@ export class ResponsesWsUpstream {
                             clean();
                             if (completed) this.history.clear();
                             else this.resetHistory(frame.type);
-                            this.history.commit(body, completed);
+                            // #9371: the response truly completed — persist the position anchor.
+                            recordResponsesContinuation(anchorKey, body, completed, this.log);
                             resolve(new Response(JSON.stringify(completed ?? frame.response), { headers: { "content-type": "application/json" } }));
                         } else if (frame.type === "error") fail(new Error("Responses WebSocket upstream error"), "upstream-error");
                         return;
@@ -637,7 +677,8 @@ export class ResponsesWsUpstream {
                         clean();
                         if (completed) this.history.clear();
                         else this.resetHistory(String(frame.type));
-                        this.history.commit(body, completed);
+                        // #9371: the response truly completed — persist the position anchor.
+                        recordResponsesContinuation(anchorKey, body, completed, this.log);
                         controller?.close();
                     }
                 } catch (error) {

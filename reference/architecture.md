@@ -50,6 +50,7 @@ billion-context/
 │   │   ├── lane-run.ts           #   THE single protocol-agnostic lane spine: one orchestration for all four wire lanes, called from one place (handle.ts) (#9174)
 │   │   ├── lane-runtime.ts       #   Shared request-pipeline contract for the four wire lanes: what a lane adapter is and must satisfy (#9174)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
+│   │   ├── responses-lane.ts     #   Responses WS lane delta continuation: persistent position anchor {responseId, confirmedCount} in session_ext — cuts the delta by position (byte/text-blind, marker-proof) and survives restart; a fold drops it for a full replay (#9371/#9293)
 │   │   ├── snapshot-render.ts    #   Snapshot render: outbound prefix from server transcript (#3756) + egress stable-prefix cache splice/cut (#5874 v2)
 │   │   ├── thread-tracking.ts    #   Anthropic Threads previous_message_id repair (#2701)
 │   │   ├── threads-lane.ts       #   Anthropic Threads lane: ledger-as-seed incremental assembly, relay thread-field rendering, fold re-anchor guard (#2926/#9214)
