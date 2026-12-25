@@ -47,7 +47,7 @@
  * corrupted/truncated log).
  */
 
-import { buildFoldOps, buildCreateReanchorOps, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
+import { buildFoldOps, buildCreateReanchorOps, buildReconcileOps, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -1178,6 +1178,14 @@ export function recordEgressTurn(args: {
      *  bind-based pass (buildFoldOps). A fork child's first turn no longer
      *  re-anchors — the clone-time completeLog sweep already retired the tail. */
     reanchor?: boolean;
+    /** #9301: this turn is a RECONCILE — the client's anchor was BEHIND the last
+     *  anchor the server issued (a reply's delivery was lost) and is being served
+     *  from the client's anchor. `reconcileAnchorRid` is that anchor; the record leg
+     *  retires ONLY the orphan rows booked after it (buildReconcileOps) and keeps the
+     *  prefix the client still holds, instead of a whole-round re-anchor that would
+     *  drop the prefix. Set together with reanchor=true (which exempts the chain guard
+     *  and arms the D-gate). */
+    reconcileAnchorRid?: number;
     /** #8908 pt 3: this record is the COMPRESS FOLD booking (plugin.ts books the
      *  fold into the flow at compress time, atomically with the eg block
      *  ledger). The fold is the ONE writer that retires rows, so it keeps
@@ -1378,13 +1386,19 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // create keeps cited rows' identity and takes the bind-based pass. Mirrors the
     // force-retire test in src/server/egress-lane-io.ts (#9298).
     const createIsUntagged = !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
-    const ops: EgressOp[] = reanchor
-        ? (createIsUntagged
-            ? buildCreateReanchorOps(prev, next, ridHigh)
-            : buildFoldOps(prev, next, ridHigh, { matchCutoffRid }))
-        : args.fold === true
-            ? buildFoldOps(prev, next, ridHigh, { matchCutoffRid })
-            : upsertEgressRows(prev, next, ridHigh, { matchCutoffRid });
+    // #9301: a RECONCILE turn retires ONLY the orphan band (the rows booked after the
+    // client's stale anchor) and keeps the prefix — an explicit, caller-shaped retire,
+    // checked BEFORE the reanchor/fold/upsert paths. It sets reanchor=true too (chain
+    // guard exempt + D-gate armed), so reconcileAnchorRid must be tested first.
+    const ops: EgressOp[] = args.reconcileAnchorRid !== undefined
+        ? buildReconcileOps(prev, next, ridHigh, args.reconcileAnchorRid)
+        : reanchor
+            ? (createIsUntagged
+                ? buildCreateReanchorOps(prev, next, ridHigh)
+                : buildFoldOps(prev, next, ridHigh, { matchCutoffRid }))
+            : args.fold === true
+                ? buildFoldOps(prev, next, ridHigh, { matchCutoffRid })
+                : upsertEgressRows(prev, next, ridHigh, { matchCutoffRid });
     // 2026-12-10 (owner ruling — previous_response_id as identity anchor): the chain
     // anchor guard. A declared chain turn whose record diff would rewrite or
     // retire existing rows fails HERE — atomically, before any write, nothing
