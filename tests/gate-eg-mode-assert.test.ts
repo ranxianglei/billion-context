@@ -1,0 +1,154 @@
+import { test } from "node:test";
+import assert from "node:assert";
+import { spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Generic eg-mode DB calibration (scripts/gate/eg-mode-assert.mjs): the
+// user-enumerated eg-on invariants (eg<->state join, post-compression summary,
+// nudge sanity, rid/op_seq density, U audit, misc reconciliation). Builds
+// synthetic index.db planes with raw SQL (precedent: gate-egress-db-assert-9327)
+// and runs the script with --json.
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SCRIPT = path.join(ROOT, "scripts", "gate", "eg-mode-assert.mjs");
+const SESSION = "s-egmode";
+const T0 = 1760000000000;
+
+const DDL = [
+  "CREATE TABLE egress_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, rid INTEGER, msgid TEXT, type TEXT, direction TEXT, payload TEXT, bytes TEXT, created_at INTEGER)",
+  "CREATE TABLE egress_state (session_id TEXT, rid INTEGER, msgid TEXT, part_num INTEGER, pos INTEGER, op_seq INTEGER, tokens INTEGER, type TEXT, direction TEXT, role TEXT, ts INTEGER, sys_in INTEGER, payload TEXT, bytes TEXT, created_at INTEGER)",
+  "CREATE TABLE egress_block_flow (session_id TEXT, op_seq INTEGER, flow_op_seq INTEGER, row_type TEXT, block_id TEXT, payload TEXT, kstate_json TEXT, created_at INTEGER)",
+  "CREATE TABLE egress_block_state (session_id TEXT, block_id TEXT, pos INTEGER, op_seq INTEGER, flow_op_seq INTEGER, payload TEXT, kstate_json TEXT, created_at INTEGER)",
+  "CREATE TABLE egress_usage (session_id TEXT, op_seq INTEGER, row_type TEXT, at INTEGER, payload TEXT, created_at INTEGER)",
+  "CREATE TABLE session_ext (session_id TEXT, key TEXT, value_json TEXT, updated_at INTEGER)",
+].join("; ");
+
+type Verdict = { verdict: string; session: string; folds: number; checks: { name: string; pass: boolean; detail: string; skip?: boolean }[] };
+
+function buildDb(file: string, build: (db: DatabaseSync) => void) {
+  const db = new DatabaseSync(file);
+  db.exec(DDL);
+  build(db);
+  db.close();
+}
+
+function runScript(dbPath: string, extraArgs: string[] = []): { status: number | null; json: Verdict | null; output: string } {
+  const res = spawnSync(process.execPath, [SCRIPT, dbPath, "--json", ...extraArgs], { encoding: "utf8", timeout: 60000 });
+  assert.equal(res.error, undefined, "spawn failed: " + res.error);
+  const output = (res.stdout ?? "") + (res.stderr ?? "");
+  let json: Verdict | null = null;
+  try { json = JSON.parse(res.stdout ?? ""); } catch { json = null; }
+  return { status: res.status as number | null, json, output };
+}
+
+const insFlow = (db: DatabaseSync, op: number, rowType: string, rid: number | null, msgid: string | null, type: string | null, direction: string | null, payload: string, bytes: string | null) =>
+  db.prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, type, direction, payload, bytes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(SESSION, op, rowType, rid, msgid, type, direction, payload, bytes, T0 + op);
+const insState = (db: DatabaseSync, rid: number, msgid: string, pos: number, op: number, type: string, direction: string, role: string, bytes: string) =>
+  db.prepare("INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(SESSION, rid, msgid, null, pos, op, 10, type, direction, role, T0, null, JSON.stringify({}), bytes, T0);
+const insBlockFlow = (db: DatabaseSync, op: number, rowType: string, blockId: string, payload: string) =>
+  db.prepare("INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at) VALUES (?,?,?,?,?,?,?,?)").run(SESSION, op, op, rowType, blockId, payload, null, T0 + op);
+const insUsage = (db: DatabaseSync, op: number, rowType: string, payload: string) =>
+  db.prepare("INSERT INTO egress_usage (session_id, op_seq, row_type, at, payload, created_at) VALUES (?,?,?,?,?,?)").run(SESSION, op, rowType, T0 + op, payload, T0 + op);
+const insExt = (db: DatabaseSync, key: string, value: string) =>
+  db.prepare("INSERT INTO session_ext (session_id, key, value_json, updated_at) VALUES (?,?,?,?)").run(SESSION, key, value, T0);
+
+// A minimal, well-formed eg-on session: system sentinel + 3 messages (dense
+// rids 0..3), one fold block b1 (summaryText + full), traceable state, a usage
+// F row, and persisted nudge state.
+function validSession(db: DatabaseSync) {
+  insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+  insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+  insFlow(db, 3, "I", 2, "m2", "text", "res", JSON.stringify({ after: 1 }), JSON.stringify({ id: "m2", role: "assistant" }));
+  insFlow(db, 4, "I", 3, "m3", "text", "req", JSON.stringify({ after: 2 }), JSON.stringify({ id: "m3", role: "user" }));
+  insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+  insState(db, 2, "m2", 2, 3, "text", "res", "assistant", JSON.stringify({ id: "m2", role: "assistant" }));
+  insState(db, 3, "m3", 3, 4, "text", "req", "user", JSON.stringify({ id: "m3", role: "user" }));
+  insBlockFlow(db, 5, "I", "b1", JSON.stringify({ coveredRanges: [{ start: 1, end: 2 }], summaryText: "fold 1 compressed 2 refs", full: JSON.stringify({ text: "full transcript b1" }), active: true }));
+  insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
+  insUsage(db, 2, "F", JSON.stringify({ blockId: "b1", at: T0 + 2 }));
+  insExt(db, "kstate:constants", JSON.stringify({ nudge: { lastPerMessageNudgeTokens: 0, absorbCount: 0 } }));
+}
+
+test("valid eg-on session passes all generic assertions", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-valid-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, validSession);
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 0, "expected PASS exit 0: " + output);
+  assert.ok(json, "expected JSON verdict: " + output);
+  assert.equal(json.verdict, "PASS");
+  const fails = json.checks.filter((c) => !c.skip && !c.pass);
+  assert.equal(fails.length, 0, "unexpected failures: " + JSON.stringify(fails));
+});
+
+test("rid gap fails the density assertion (the check the old 1224 DB tripped)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-gap-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insFlow(db, 3, "I", 2, "m2", "text", "res", JSON.stringify({ after: 1 }), JSON.stringify({ id: "m2", role: "assistant" }));
+    insFlow(db, 4, "I", 4, "m4", "text", "req", JSON.stringify({ after: 2 }), JSON.stringify({ id: "m4", role: "user" }));
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 1, "expected FAIL exit 1 for a rid gap: " + output);
+  assert.ok(json, "expected JSON verdict: " + output);
+  const density = json.checks.find((c) => c.name.includes("dense"));
+  assert.ok(density, "density assertion missing: " + output);
+  assert.equal(density.pass, false, "density should FAIL on a rid gap: " + density.detail);
+});
+
+test("DB without egress plane tables skips (eg not recorded)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-noeg-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE unrelated (x INTEGER)");
+  db.exec("INSERT INTO unrelated VALUES (1)");
+  db.close();
+  const { status, output } = runScript(dbPath);
+  assert.equal(status, 2, "expected SKIP exit 2 for a non-eg DB: " + output);
+});
+
+// A SUBSTANTIAL session (>=20 messages, >16KB payload) that never folded and
+// has no U rows - the shape of a record-only / review lane. Proves the nudge
+// should-have-folded check is a FAILURE only under --fold-workload (marathon)
+// and informational otherwise (reviewer P2: record-only lanes must not false-FAIL).
+function substantialNoFoldSession(db: DatabaseSync) {
+  insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+  for (let rid = 1; rid <= 20; rid++) {
+    const role = rid % 2 === 1 ? "user" : "assistant";
+    const dir = rid % 2 === 1 ? "req" : "res";
+    const bytes = JSON.stringify({ id: "m" + rid, role, text: "x".repeat(950) });
+    insFlow(db, rid + 1, "I", rid, "m" + rid, "text", dir, JSON.stringify({ after: rid - 1 }), bytes);
+    insState(db, rid, "m" + rid, rid, rid + 1, "text", dir, role, bytes);
+  }
+  insExt(db, "kstate:constants", JSON.stringify({ nudge: { lastPerMessageNudgeTokens: 0, absorbCount: 0 } }));
+}
+
+test("nudge should-have-folded check FAILS only under --fold-workload (record-only lanes not false-FAILed)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-foldwl-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, substantialNoFoldSession);
+
+  const without = runScript(dbPath);
+  assert.equal(without.status, 0, "record-only session must not false-FAIL: " + without.output);
+  assert.equal(without.json?.verdict, "PASS");
+  const nudgeCheck = without.json?.checks.find((c) => c.name.includes("nudge"));
+  assert.ok(nudgeCheck, "nudge check missing: " + without.output);
+  assert.equal(nudgeCheck.pass, true, "nudge check should PASS without --fold-workload: " + nudgeCheck.detail);
+
+  const withFlag = runScript(dbPath, ["--fold-workload"]);
+  assert.equal(withFlag.status, 1, "fold workload with 0 folds must FAIL: " + withFlag.output);
+  assert.equal(withFlag.json?.verdict, "FAIL");
+  const nudgeCheckF = withFlag.json?.checks.find((c) => c.name.includes("nudge"));
+  assert.ok(nudgeCheckF, "nudge check missing: " + withFlag.output);
+  assert.equal(nudgeCheckF.pass, false, "nudge check should FAIL under --fold-workload with 0 folds: " + nudgeCheckF.detail);
+});
