@@ -246,6 +246,33 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // other lanes leave it undefined.
         laneState = (coreOut as { laneState?: unknown }).laneState;
         originalMessages = msgs;
+        // #2372: an opaque native checkpoint explicitly announces a replacement
+        // history even after old blocks were reaped (old prepare-responses.ts:372-389;
+        // dropped with the shell by the #9174 lane unification — re-wired here).
+        // Persist its identity so replay/restart cannot reset newer folds; only
+        // rebase when coverage is missing or the substrate is empty. Placed BEFORE
+        // the msgid pin and the egress authority seam so foldCoverage sees the
+        // client's actual resent history — the old block ran on the raw projection
+        // (projection.msgs), pre-pin (:436) and pre-swap (:496); review finding #1.
+        const codexHost = isCodexHost(req.headers);
+        if (inbound === "responses") {
+            const checkpoint = codexHost && !isCompactionTrigger ? nativeCompactionKey(parsed.input) : undefined;
+            if (checkpoint !== undefined && checkpoint !== session.metadata.codexNativeCompactionKey) {
+                const covered = coveredRealHistoryIds(session.state.blocks);
+                const gap = foldCoverage(covered, msgs.map((message) => message.id));
+                // A checkpoint may predate this process's first observation (for
+                // example after an upgrade). Keep folds whose entire source still
+                // exists; only missing coverage or an empty substrate needs rebasing.
+                const rebase = covered.size === 0 || gap !== null;
+                if (rebase) {
+                    markNativeCompactionBoundary(session);
+                    reconcileNativeCompactionBoundary(session);
+                }
+                session.metadata.codexNativeCompactionKey = checkpoint;
+                markDirty(session);
+                log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
+            }
+        }
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
         if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
             const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
@@ -271,30 +298,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                     const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
                     if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
                 }
-            }
-        }
-        // #2372: an opaque native checkpoint explicitly announces a replacement
-        // history even after old blocks were reaped (old prepare-responses.ts:372-389;
-        // dropped with the shell by the #9174 lane unification — re-wired here).
-        // Persist its identity so replay/restart cannot reset newer folds; only
-        // rebase when coverage is missing or the substrate is empty.
-        const codexHost = isCodexHost(req.headers);
-        if (inbound === "responses") {
-            const checkpoint = codexHost && !isCompactionTrigger ? nativeCompactionKey(parsed.input) : undefined;
-            if (checkpoint !== undefined && checkpoint !== session.metadata.codexNativeCompactionKey) {
-                const covered = coveredRealHistoryIds(session.state.blocks);
-                const gap = foldCoverage(covered, msgs.map((message) => message.id));
-                // A checkpoint may predate this process's first observation (for
-                // example after an upgrade). Keep folds whose entire source still
-                // exists; only missing coverage or an empty substrate needs rebasing.
-                const rebase = covered.size === 0 || gap !== null;
-                if (rebase) {
-                    markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
-                }
-                session.metadata.codexNativeCompactionKey = checkpoint;
-                markDirty(session);
-                log("info", `[${sessionId}] native opaque Responses checkpoint observed; ACP state ${rebase ? "rebased" : "retained (coverage intact)"}`);
             }
         }
         // #3756 snapshot render + #7439 live rid stamp.
