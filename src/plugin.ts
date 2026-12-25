@@ -4602,7 +4602,10 @@ export async function pipePluginChatWithStrip(
                     // count before the turn may be called empty. The event's output is
                     // dropped only when the retry takes the turn over.
                     if (turnTerminal !== undefined && (await retryEmptyTurn(turnTerminal))) continue;
-                    if (out.length > 0) await write(offsetRetryIndices(out), sawTerminal || (protocol === "openai" && turnTerminal !== undefined));
+                    // DSH settles the Messages stream on stop_reason. Emit the
+                    // anchor before that delta, while a new block is still legal.
+                    const settled = (protocol === "openai" || protocol === "anthropic") && turnTerminal !== undefined;
+                    if (out.length > 0) await write(offsetRetryIndices(out), sawTerminal || settled);
                 }
             }
             if (done) break;
