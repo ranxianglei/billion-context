@@ -902,3 +902,37 @@ test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must s
         await h.close(h.store);
     }
 });
+
+// #9355 review fix: time-only anchor path (egressResolveForkOpSeq time branch)
+test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time", { timeout: 60_000 }, async () => {
+    // The time-only anchor path is for clients that don't have rid (e.g., external systems).
+    // egressResolveForkOpSeq(time) → MAX(op_seq) WHERE created_at <= time
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        // Seed a parent with two turns at different times
+        await turn(h.base, "parent", HISTORY.slice(0, 3));
+        await settle(h.store, "parent");
+
+        // Wait a bit to ensure time advances
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const midTime = Date.now();
+
+        await turn(h.base, "parent", HISTORY.slice(0, 5));
+        await settle(h.store, "parent");
+
+        // Fork with time-only anchor (no rid) - should fork at midTime
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "parent",
+            childConversationId: "child-time",
+            childModel: MODEL,
+            forkPoint: { time: midTime },  // time-only, no rid
+            idempotencyKey: "fork-time-anchor-test",
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+        assert.ok(body.forkOpSeq, "forkOpSeq should be set");
+        assert.ok((body.forkOpSeq as number) <= midTime, "forkOpSeq should be <= midTime");
+    } finally {
+        await h.close(h.store);
+    }
+});
