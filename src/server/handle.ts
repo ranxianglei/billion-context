@@ -3213,7 +3213,6 @@ async function handleRequest(
         // call with its adapter header, and BOTH declaration branches below stay
         // armed for every host — identity-by-declaration outranks UA guessing, so
         // a codex-shaped UA that declares a dsh compaction is still refused.
-        if (process.env.BILI_DEBUG_9389) console.error("DBG9389 guard", { protocol, decisive: protocol !== null ? isDshCompactionCallDecisive(protocol, parsed) : null, declaredDshCompaction, declaredCompactHeader, ua: req.headers["user-agent"] });
         if (protocol !== null && (isDshCompactionCallDecisive(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the

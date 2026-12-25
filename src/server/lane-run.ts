@@ -342,7 +342,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // forward. transformOk is true by construction here — a failed kernel
         // pass never reaches this point (the catch below forwards unchanged).
         if (codexForm !== undefined) {
-            if (process.env.BILI_DEBUG_9389) console.error("DBG9389 call", { codexForm, isCompactionTrigger });
             codexForge = buildCodexForge({ session, config, parsed: parsed as ResponsesRequestBody, stream, form: codexForm, headers: req.headers, transformOk: true, log });
         }
         // #2372 echo: on a codex turn whose history no longer echoes the forged

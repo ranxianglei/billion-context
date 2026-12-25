@@ -423,7 +423,6 @@ async function forwardCapturedInner(
     const hostOwnsTruncationRecovery = req.headers[BILI_HOST_RECOVERY_OWNER_HEADER] === BILI_HOST_RECOVERY_OWNER_OMP;
         // E2: a codex native-compaction request intercepted in prepare() carries a
     // forged success response — serve it without contacting upstream.
-    if (process.env.BILI_DEBUG_9389) console.error("DBG9389 relay", { forge: prepared?.codexForge?.kind ?? null, bodyLen: prepared?.codexForge?.body.length ?? 0, status: res.statusCode });
     if (prepared?.codexForge) {
         onWireBody?.();        releaseRequestInput?.();        log("info", `[${prepared.session.id}] codex compact served locally (${prepared.codexForge.kind}); upstream not contacted`);
         if (!res.headersSent) res.writeHead(200, { "content-type": prepared.codexForge.contentType });
