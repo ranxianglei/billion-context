@@ -275,7 +275,10 @@ record(
     }
     blockGroups.set(flowOp, target);
     // Bounded sha256 fingerprint (scripts/gate/coverage-fingerprint.mjs) —
-    // equality-exact with the old full-ids join string, 64 chars per block.
+    // retirement proof only: coveredRanges/coords + active (#9327 dropped
+    // effectiveMessageIds from the hash — distill U rows grow ids without
+    // changing coverage and must NOT open a coverage group here), 64 chars
+    // per block.
     const coverage = coverageFingerprint(liveBlocks.entries());
     if (coverage !== previousCoverage) coverageGroups.add(flowOp);
     previousCoverage = coverage;
