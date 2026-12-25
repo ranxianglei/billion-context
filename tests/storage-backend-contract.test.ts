@@ -249,11 +249,13 @@ test("contract: fork clone copies rows, records lineage, replays idempotently (#
             const parentRows = await backend.getMessages("sess-clone-parent");
             assert.equal(parentRows.length, 3, "parent rows landed");
 
-            // throughSeq is INCLUSIVE: seq 0..1 of the three rows are copied.
+            // #9302: fork = FULL copy — the whole parent ledger is cloned. The
+            // throughSeq argument now only records the fork point; it no longer
+            // truncates the copy (the fork-point cut lives in the egress leg).
             const refBefore = await backend.contentRefCountOfBody("alpha ");
             assert.ok(await backend.cloneSessionRows("sess-clone-parent", "sess-clone-child", 1), "clone ok");
             const childRows = await backend.getMessages("sess-clone-child");
-            assert.equal(childRows.length, 2, "throughSeq is inclusive");
+            assert.equal(childRows.length, 3, "#9302 full copy: every parent row is cloned");
             for (let i = 0; i < childRows.length; i++) {
                 assert.equal(childRows[i]!.seq, parentRows[i]!.seq, "child keeps the parent's seq values");
                 assert.equal(childRows[i]!.msgId, parentRows[i]!.msgId);
@@ -265,9 +267,10 @@ test("contract: fork clone copies rows, records lineage, replays idempotently (#
             assert.equal(childRow!.forkPointSeq, 1, "fork point recorded");
             assert.equal(await backend.contentRefCountOfBody("alpha "), refBefore + 1, "one refcount bump per copied row");
 
-            // Idempotent replay — a retried fork must not duplicate rows.
+            // Idempotent replay — a retried fork must not duplicate rows (the
+            // full copy stays at 3, it is not re-applied to 6).
             assert.ok(await backend.cloneSessionRows("sess-clone-parent", "sess-clone-child", 1), "replay ok");
-            assert.equal((await backend.getMessages("sess-clone-child")).length, 2, "replay is a no-op");
+            assert.equal((await backend.getMessages("sess-clone-child")).length, 3, "replay is a no-op");
 
             // A parent with no row clones nothing and reports false (the fork
             // then proceeds kernel-only) — both backends must agree on this.

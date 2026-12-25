@@ -256,7 +256,7 @@ test("#7658 T1: fork-to-now — egress-on parent, child flow is the verbatim who
     }
 });
 
-test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid never re-issues", async () => {
+test("#7658 T2: mid-history fork — child inherits the fork-point prefix, serves prefix+new with no parent tail (#9302)", async () => {
     const logs: string[] = [];
     const h = await harness(logs);
     try {
@@ -275,31 +275,31 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         // its first turn instead of being served from its own copied flow.
         assert.equal(peekSession("c2")!.metadata.egressAuthority, true, "child inherits the egressAuthority latch");
 
-        // #9302 fork standardization: fork = full clone. The child's ledger
-        // is the WHOLE parent flow copied verbatim (no fork-point truncation,
-        // no historian sweep), and the child is served from its own copied
-        // flow through the ordinary load path — zero fork special handling.
-        // So the host's conversation after the fork is the FULL history plus
-        // its new message, and the served view is that same full copy.
-        const childMsgs = [...HISTORY, m("user", 6)];
+        // #9302 fork standardization (cut at the fork point): a fork copies the
+        // parent's ledger up to the fork point — the child inherits the PREFIX
+        // (the first messageCount messages), NOT the parent's post-branch tail.
+        // The child is served from its own copied ledger through the ordinary
+        // load path. So the host's conversation after the fork is the prefix
+        // plus its new message, and the served view is exactly that: the parent
+        // tail never enters the child, so it can never mis-pair with the child's
+        // divergent first turn (the data-loss shape a whole-table copy caused).
+        const childMsgs = [...HISTORY.slice(0, 3), m("user", 6)];
         await turn(h.base, "c2", childMsgs);
         await settle(h.store, "c2");
         const childTexts = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts, [
-            ...HISTORY.map((msg) => msg.content), m("user", 6).content,
-        ], "the child serves the full copied parent history plus its new message");
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content,
+        ], "the child serves the fork-point prefix plus its new message");
 
         // Parent isolation: the child's turns must not touch the parent.
         const parentTexts = (await snapshotFull(h.origin, "p2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(parentTexts, HISTORY.map((msg) => msg.content), "the parent's conversation is untouched by the child's turns");
 
-        // Second turn: the child is served from its own flow (no legacy
-        // downgrade — a probe failure would leave the conversation exactly as
-        // the first turn left it) and grows by one cell.
+        // Second turn: the child is served from its own flow and grows by one cell.
         await turn(h.base, "c2", [...childMsgs, m("assistant", 7)]);
         const childTexts2 = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts2, [
-            ...HISTORY.map((msg) => msg.content), m("user", 6).content, m("assistant", 7).content,
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content, m("assistant", 7).content,
         ], "the child's second turn adds one cell");
     } finally {
         await h.close(h.store);

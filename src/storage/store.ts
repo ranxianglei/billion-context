@@ -5254,7 +5254,7 @@ export class UnifiedStore {
      *  so neither ledger rows nor a half-initialized child survive failure.
      *  An unmirrored parent with initial still creates that snapshot and
      *  returns true, without inventing ledger lineage or copied rows. */
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): boolean {
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkRid?: number | null): boolean {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         return this.db.transaction(() => {
@@ -5361,11 +5361,22 @@ export class UnifiedStore {
             // (egress_state, egress_flow, egress_block_state, egress_block_flow):
             // block rows align on wm via their flow_op_seq pointer, so the
             // child inherits the parent's block set as of that flow point.
-            this.egressPointForkSession(parentId, childId, this.egressStateMaxSeq(parentId));
+            // #9302: the fork copies the parent's egress ledger up to the fork
+            // point. forkRid (the last message number the child inherits) selects
+            // the flow-clock watermark: the highest flow op_seq at or before rid
+            // forkRid. null/undefined → whole-table copy (fork-to-now, or a
+            // host-pinned parent whose ids are not r<rid>). egressPointFork cuts
+            // egress_flow on op_seq <= wm, egress_block_* on flow_op_seq <= wm,
+            // egress_state on rid <= forkRid (derived inside it).
+            const parentEgressMax = this.egressStateMaxSeq(parentId);
+            const forkWatermark = forkRid !== null && forkRid !== undefined
+                ? (this.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND rid <= ?").get(parentId, forkRid) as { m: number }).m
+                : parentEgressMax;
+            this.egressPointForkSession(parentId, childId, forkWatermark);
             // #7658: record the egress fork point next to the (often NULL)
             // unified fork_point_seq — the FLOW watermark the four tables
             // were copied at. NULL when the parent has no egress rows.
-            const egressWatermark = this.egressStateMaxSeq(parentId) > 0 ? this.egressStateMaxSeq(parentId) : null;
+            const egressWatermark = parentEgressMax > 0 ? forkWatermark : null;
             this.db
                 .prepare(
                     `INSERT INTO sessions (session_id, created_at, updated_at, parent_session_id, fork_point_seq, fork_egress_watermark)
