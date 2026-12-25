@@ -2015,7 +2015,12 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // (deadRefs). Un-echoed captures never got a ref (their rid number
             // is skipped in the ref space, e.g. a res row at rid 4 leaves
             // m00004 unissued), so they stay out and the #8841 dense-conversation
-            // property holds.
+            // property holds. Caveat (review round 2): byRaw/deadRefs are the
+            // parent's state at REQUEST time, not at W — a capture booked <= W
+            // whose echo landed after W (ref issued between the watermark and
+            // this request) counts as cited here. Reachable only via time
+            // anchors or out-of-order echoes; the twin invariant is unaffected
+            // (the row is in the child's flow prefix, replay and snapshot agree).
             const deadRefAtW = new Set(parent.state.deadRefs ?? []);
             const isCitedRow = (rid: unknown): boolean => {
                 if (typeof rid !== "number" || !Number.isInteger(rid) || rid < 1 || rid > 9_999_999) return false;

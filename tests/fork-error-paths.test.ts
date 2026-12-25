@@ -247,3 +247,39 @@ test("CHILD_CONFLICT: child exists with different lineage returns 409", { timeou
         await h.close(h.store);
     }
 });
+
+// Replay conflict: same idempotencyKey + same child id but a DIFFERENT payload
+// → the stored receipt's requestHash differs → 409 CHILD_CONFLICT (the else
+// branch of replay() in handlePluginFork — the sibling of the 200-replay test).
+test("CHILD_CONFLICT: same idempotencyKey with different payload returns 409", { timeout: 60_000 }, async () => {
+    const logs: string[] = [];
+    const h = await harness(logs, "1");
+    try {
+        await turn(h.base, "parent", HISTORY.slice(0, 3));
+        await settle(h.store, "parent");
+        const snap = await snapshot(h.origin, "parent");
+        const rid = snap.orderedRids![snap.orderedRids!.length - 1]!;
+
+        const first = await postFork(h.origin, {
+            parentConversationId: "parent",
+            childConversationId: "child-replay-conflict",
+            childModel: MODEL,
+            forkPoint: { rid },
+            idempotencyKey: "fork-replay-conflict",
+        });
+        assert.equal(first.status, 201, JSON.stringify(first.body));
+
+        // Same key + same child id, but a different forkPoint → requestHash differs
+        const second = await postFork(h.origin, {
+            parentConversationId: "parent",
+            childConversationId: "child-replay-conflict",
+            childModel: MODEL,
+            forkPoint: { rid: 1 },
+            idempotencyKey: "fork-replay-conflict",
+        });
+        assert.equal(second.status, 409, JSON.stringify(second.body));
+        assert.equal(second.body.code, "CHILD_CONFLICT");
+    } finally {
+        await h.close(h.store);
+    }
+});
