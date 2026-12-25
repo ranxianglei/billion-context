@@ -1713,11 +1713,23 @@ export async function* runCompressLoop(
                 }
             }
 
+            const mixedProxyResults = realCalls > 0
+                ? proxyResults.filter((pr) => pr.name !== COMPRESS_TOOL_NAME || proxyToolResultFailed(pr.result))
+                : [];
+            for (const pr of mixedProxyResults) {
+                replyKind = undefined;
+                ctx.reply?.tool(`tool_${++replyPart}`, pr.name, pr.callId, pr.wireArguments);
+            }
+
             for (const tc of realToolCalls) {
                 if (tc.passthrough) continue;
                 replyKind = undefined;
                 ctx.reply?.tool(`tool_${++replyPart}`, tc.name, tc.callId, tc.arguments);
                 yield adapter.emitToolCall(tc);
+            }
+
+            for (const pr of mixedProxyResults) {
+                ctx.reply?.toolResult(`tool_${++replyPart}`, pr.name, pr.callId, pr.result);
             }
 
             // Re-request so the model receives the proxy-tool result and can
