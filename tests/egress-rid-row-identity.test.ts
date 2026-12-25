@@ -27,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { buildFoldOps, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recordEgressTurnDelta, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { stampEgressRids, stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -122,7 +122,7 @@ const strOf = (o: object, k: string): string | undefined => (o as Record<string,
  *  a reorder and diverge the replay permanently (silent, no fault). */
 const view = (rows: EgressViewRow[]) =>
     rows.map((r) => ({ rid: r.rid ?? null, msgid: r.msgid, bytes: r.bytes, direction: r.direction ?? null }));
-function assertReplay(prev: EgressViewRow[], ops: ReturnType<typeof diffEgressView>, next: EgressViewRow[]): void {
+function assertReplay(prev: EgressViewRow[], ops: ReturnType<typeof buildFoldOps>, next: EgressViewRow[]): void {
     const replayed = egressReplay(prev, ops, "s");
     assert.deepEqual(view(replayed), view(next), `replay must reproduce next exactly; ops=${JSON.stringify(ops)}`);
 }
@@ -140,7 +140,7 @@ test("rid-first: a tagged row IS the live row with that rid — bytes drift is a
         row("u1", undefined, textBytes("u1", "q"), "req", 3),               // unchanged, declares rid 3
         row("a1", undefined, textBytes("a1", "EDITED answer"), "req", 4),   // drifted, declares rid 4
     ];
-    const ops = diffEgressView(prev, next, 0);
+    const ops = buildFoldOps(prev, next, 0);
     // One U on the declared rid — no D, no I: the row kept its identity.
     assert.equal(ops.length, 1, `expected a single U, got ${JSON.stringify(ops)}`);
     assert.equal(ops[0]!.type, "U");
@@ -157,7 +157,7 @@ test("rid-first: a full resend of unchanged tagged rows produces ZERO ops (the c
         row("u1", undefined, textBytes("u1", "q"), "req", 1),
         row("a1", undefined, textBytes("a1", "a"), "req", 2),
     ];
-    assert.deepEqual(diffEgressView(prev, next, 0), []);
+    assert.deepEqual(buildFoldOps(prev, next, 0), []);
 });
 
 // REMOVED (rid-only ruling 2026-12-18, #8877): the structural-key fallthrough
@@ -188,7 +188,7 @@ test("rid-only: reordering rid-declared rows is a no-op — each row is found by
         row("b1", undefined, textBytes("b1", "B"), "req", 2),
         row("a1", undefined, textBytes("a1", "A"), "req", 1),
     ];
-    assert.deepEqual(diffEgressView(prev, next, 0), []);
+    assert.deepEqual(buildFoldOps(prev, next, 0), []);
 });
 
 // REMOVED (rid-only ruling 2026-12-18, #8877): the PASS-2 positional fallback
@@ -213,7 +213,7 @@ test("create (no rid declared): a reanchor retires every conversation row and re
         row("x1", undefined, textBytes("x1", "fresh"), "req"),  // untagged: no identity claim
         row("x2", undefined, textBytes("x2", "fresh2"), "req"),
     ];
-    const ops = diffEgressView(prev, next, 0, { reanchor: true });
+    const ops = buildFoldOps(prev, next, 0, { reanchor: true });
     // Force-retire: the whole old conversation goes as ONE D-run …
     const ds = ops.filter((o) => o.type === "D");
     assert.equal(ds.length, 1, `expected one D-run, got ${JSON.stringify(ops)}`);
@@ -242,7 +242,7 @@ test("create (rid declared): cited rows keep their identity; uncited rows retire
         row("a1", undefined, textBytes("a1", "a"), "req", 2),  // cites rid 2 — keeps identity, no op
         row("n1", undefined, textBytes("n1", "new"), "req"),   // new, untagged → I
     ];
-    const ops = diffEgressView(prev, next, 0, { reanchor: true });
+    const ops = buildFoldOps(prev, next, 0, { reanchor: true });
     // A declared rid switches force-retire OFF: the rid-first pass runs.
     assert.equal(ops.length, 2, `expected D(u1)+I(n1), got ${JSON.stringify(ops)}`);
     const d = ops.find((o) => o.type === "D");
@@ -263,7 +263,7 @@ test("a declared rid switches force-retire OFF — cited rows keep identity, an 
         row("u1", undefined, textBytes("u1", "q"), "req", 1),   // cites rid 1 — kept, no op
         row("a1", undefined, textBytes("a1", "a"), "res", 2),   // captured reply, rid 2 not in prev → I
     ];
-    const ops = diffEgressView(prev, next, 0, { reanchor: true });
+    const ops = buildFoldOps(prev, next, 0, { reanchor: true });
     assert.equal(ops.length, 1, `expected only the fresh I, got ${JSON.stringify(ops)}`);
     assert.equal(ops[0]!.type, "I");
     assert.equal(numOf(ops[0]!, "rid"), 2);

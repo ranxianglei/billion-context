@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressFoldDelta, markForkReanchorPending, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
@@ -2104,11 +2104,18 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                     } catch (err) {
                         loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
                     }
-                    // #8908: mark the child so its FIRST record leg re-anchors
-                    // (force-retires the copied parent tail). Self-limiting: the
-                    // record leg honours it only while egress_base_rid still equals
-                    // this fork point (the first ack moves it on).
-                    markForkReanchorPending(request.childConversationId, Number(ridMatch[1]));
+                    // #9298: the child's first record leg no longer re-anchors — #8908's
+                    // forkFirstTurn reanchor is removed with the diff engine. It retired
+                    // the dropped tail lazily on the first turn, but it retired EVERY
+                    // untagged row, destroying the inherited prefix too (#7658 T2's
+                    // child-texts=[message-6] on master). Retiring just the tail is NOT
+                    // a blunt "rid > fork point" range: the fork point is the last PREFIX
+                    // conversation row, while the flow interleaves req/res rows, so a
+                    // mid-history fork's child would also drop the branch row's own res
+                    // (and fork-to-now would drop the parent's last answer). The egress
+                    // tail retirement the fork needs is a #9298 follow-up — the sweep
+                    // (completeLog) covers the UNIFIED leg only; the egress flow's post-
+                    // branch tail is still served to the child until it is folded away.
                 }
             }
             recordPluginSession(request.childConversationId, child.id);

@@ -25,7 +25,7 @@ import type { BiliMessage } from "acp-kernel/wire";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
-import { EgressConcurrentWriteError, EgressStateCorruptError, diffEgressView, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { EgressConcurrentWriteError, EgressStateCorruptError, buildFoldOps, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -81,11 +81,11 @@ test("two requests on one session: the second writer is refused and the first tu
         assert.deepEqual(ids(base), [SYS, "a", "b", "c"]);
         // request 1 deletes b …
         const afterDelete = buildEgressViewRows([M("a", "1"), M("c", "3")], "sys");
-        H.store.egressAppendTurn(S, diffEgressView(base, afterDelete), baseSeq, 2);
+        H.store.egressAppendTurn(S, buildFoldOps(base, afterDelete), baseSeq, 2);
         const written = shape(H, S);
         // … request 2 (the older view) inserts d "after b" — b is gone by now
         const afterInsert = buildEgressViewRows([M("a", "1"), M("b", "2"), M("d", "4"), M("c", "3")], "sys");
-        assert.throws(() => H.store.egressAppendTurn(S, diffEgressView(base, afterInsert), baseSeq, 3), (e: unknown) => e instanceof EgressConcurrentWriteError && /moved during the turn/.test(e.message));
+        assert.throws(() => H.store.egressAppendTurn(S, buildFoldOps(base, afterInsert), baseSeq, 3), (e: unknown) => e instanceof EgressConcurrentWriteError && /moved during the turn/.test(e.message));
         assert.deepEqual(shape(H, S), written, "nothing of the refused request was written");
         assert.deepEqual(ids(H.store.egressStateView(S)), [SYS, "a", "c"], "the log holds the first request's turn");
     } finally {
