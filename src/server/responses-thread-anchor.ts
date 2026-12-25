@@ -45,6 +45,10 @@ export function readResponseAnchor(sessionId: string): ResponseAnchor | undefine
         const r = view[i]!;
         if (r.direction !== "res") continue;
         if (typeof r.msgid !== "string" || r.msgid === "") continue;
+        // Ledger rows always carry a rid — diffEgressView allocates it at insert
+        // (EgressViewRow.rid is optional only for client-built diff inputs). A res
+        // row without one cannot be the delta-cut boundary, so skip it.
+        if (typeof r.rid !== "number") continue;
         return { resid: r.msgid, anchorRid: r.rid };
     }
     return undefined;
