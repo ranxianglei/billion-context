@@ -780,6 +780,69 @@ export function buildCreateReanchorOps(
     return ops;
 }
 
+/** #9301: an explicit, caller-shaped retirement for a RECONCILE turn. When a reply's
+ *  delivery was lost, the client's anchor (anchorRid) sits BEHIND the last anchor the
+ *  server issued — the rows booked after it (the lost reply's rows) are ORPHANS the
+ *  client never received. This turn is served from the client's anchor and the
+ *  regenerated reply replaces the orphans: retire exactly the orphan band (the
+ *  non-system rows AFTER the anchor) and keep the prefix (the system row + everything
+ *  up to and including the anchor) the client still holds. Unlike
+ *  buildCreateReanchorOps (a whole-round re-anchor that drops the prefix) or
+ *  upsertEgressRows (emits no D, so the orphans would poison every future seed), this
+ *  retires ONLY the orphans — the prefix survives and the regenerated tail chains
+ *  after the anchor. The caller knows WHY this round retires rows (a lost delivery,
+ *  not a client trim or a fold), which is exactly the #9298 principle: retirement is
+ *  explicit and shaped by the caller's knowledge, not a positional diff. */
+export function buildReconcileOps(
+    prev: EgressViewRow[],
+    next: EgressViewRow[],
+    ridHighWater: number,
+    anchorRid: number,
+): EgressOp[] {
+    const ops: EgressOp[] = [];
+    // Allocate prev rids first so the D+range endpoints and the kept-prev frontier are
+    // real (a prev row missing a rid — test shim — gets one from the same counter,
+    // mirroring buildCreateReanchorOps). The system row takes the sentinel rid 0.
+    let rid = Math.max(ridHighWater, 0);
+    for (const r of prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            r.rid = 0;
+        } else if (typeof r.rid !== "number" || r.rid < 1) {
+            rid += 1;
+            r.rid = rid;
+        } else if (r.rid > rid) {
+            rid = r.rid;
+        }
+    }
+    // The anchor is the client's last-received row — a LIVE ledger row (the caller
+    // validated it). If it is not here, the caller's premise is broken; refuse to
+    // retire anything rather than guess a boundary (rule 0: fail loud, no silent
+    // fallback).
+    const anchorPos = prev.findIndex((r) => r.rid === anchorRid);
+    if (anchorPos < 0) {
+        throw new Error(`buildReconcileOps: anchor rid ${anchorRid} is not a live ledger row — cannot scope the retire`);
+    }
+    // The orphan band = the non-system rows AFTER the anchor (the view is op_seq ASC and
+    // rids rise with it, so these all carry rid > anchorRid). One D+range over
+    // [firstOrphan.rid, last.rid] retires exactly that span; the system row (rid 0) and
+    // the prefix are outside it and survive. Retired rids interleaved in the span are
+    // already gone and do not widen the deletion (mirrors buildCreateReanchorOps).
+    const firstOrphan = prev.slice(anchorPos + 1).find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    const lastRow = prev.length > 0 ? prev[prev.length - 1] : undefined;
+    if (firstOrphan !== undefined && lastRow !== undefined
+        && typeof firstOrphan.rid === "number" && typeof lastRow.rid === "number") {
+        ops.push({ type: "D", start: firstOrphan.rid, end: lastRow.rid });
+    }
+    // keptPrev = the system row + the prefix up to and including the anchor. The
+    // regenerated tail (next) enters fresh against it: upsert's prevFrontierRid is the
+    // anchor's rid, so the first tail row chains AFTER the anchor (not after the system
+    // header, #9174) and the rest chain within `next`. Fresh rids start strictly above
+    // the allocated frontier — the retired orphans' rids are never re-issued.
+    const keptPrev = prev.slice(0, anchorPos + 1);
+    ops.push(...upsertEgressRows(keptPrev, next, rid, { matchCutoffRid: undefined }));
+    return ops;
+}
+
 /** #8908: the record path's per-row upsert — REPLACES the former diffEgressView's full
  *  structural diff on the persistence leg. Each next row binds to its prev
  *  counterpart BY RID ALONE (the leading acp tag's declared rid first, else the

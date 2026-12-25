@@ -127,6 +127,19 @@ export function recordEgressLaneTurn(args: {
     egressArmed: boolean;
     egressSwapApplied: boolean;
     incrementalResend: boolean;
+    /** #9301: true when this turn reconciles a BEHIND-but-live anchor (the client
+     *  never received a reply the server booked, so it keeps resending an older
+     *  anchor). The turn is served from the client's anchor and the orphan rows
+     *  booked after it must be RETIRED — so the record runs through diffEgressView
+     *  (reanchor), the only no-fold path that emits the D-run. Set from
+     *  incrView.reconcile in the lane; undefined/false on every other turn (which
+     *  records through the no-D per-row upsert). */
+    reanchor?: boolean;
+    /** #9301: the client's anchor rid when this turn reconciles a BEHIND-but-live
+     *  anchor (set iff `reanchor`). Threaded to the record leg as the scoped-retire
+     *  boundary: diffEgressView retires ONLY orphan rows booked after it, keeping
+     *  the prefix the client still holds. Undefined on every other turn. */
+    reconcileAnchorRid?: number;
     /** The kernel's OUTPUT this turn, in the shape recordEgressTurn expects
      *  (the caller applies withoutTurnSeparators when its core still carries
      *  turn separators; the responses core is pre-cleaned). */
@@ -140,12 +153,14 @@ export function recordEgressLaneTurn(args: {
     chainDeclared?: boolean;
     deferTo: EgressDeferHandler;
 }): EgressViewRow[] | null {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,
         incrementalResend,
+        reanchor,
+        reconcileAnchorRid,
         conversation,
         systemText,
         systemInput,
