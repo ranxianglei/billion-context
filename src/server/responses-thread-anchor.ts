@@ -45,6 +45,10 @@ export function readResponseAnchor(sessionId: string): ResponseAnchor | undefine
         const r = view[i]!;
         if (r.direction !== "res") continue;
         if (typeof r.msgid !== "string" || r.msgid === "") continue;
+        // The anchor's cut boundary IS the ledger rid; a res row without one
+        // cannot form an anchor (res rows are server-issued and always carry a
+        // rid, so this guard is type-level only — it never fires at runtime).
+        if (typeof r.rid !== "number") continue;
         return { resid: r.msgid, anchorRid: r.rid };
     }
     return undefined;
