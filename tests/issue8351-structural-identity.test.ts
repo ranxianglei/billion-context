@@ -1,4 +1,15 @@
 import * as assert from "node:assert/strict";
+
+// deno-lint-ignore no-explicit-any
+function forkWm(db: any, parent: string, rids: number[]): number {
+    const placeholders = rids.map(() => '?').join(',');
+    const row = db.prepare(
+        "SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND rid IN (" + placeholders + ")"
+    ).get(parent, ...rids) as { m: number };
+    return row.m;
+}
+const FORK_NOW = 999999;
+
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -270,7 +281,7 @@ test("#8351 every flow fork path preserves the type column", () => {
 
         const nowChild = "issue8351-fork-now";
         // #9302: fork-to-now is prefixRids=null (whole-table copy).
-        egressPointFork(H.db, parent, nowChild, null);
+        egressPointFork(H.db, parent, nowChild, FORK_NOW);
         assert.deepEqual(readFlow(H.db, nowChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const pointChild = "issue8351-fork-point";
@@ -280,7 +291,7 @@ test("#8351 every flow fork path preserves the type column", () => {
         // (the fixture is unfolded, so rid order == view order). The cut never uses an
         // op_seq watermark (review B1: op_seq and view position diverge under U/fold).
         const forkPrefixRids = [parentFlow[1]!.rid as number];
-        egressPointFork(H.db, parent, pointChild, forkPrefixRids);
+        egressPointFork(H.db, parent, pointChild, forkWm(H.db, parent, forkPrefixRids));
         assert.deepEqual(readFlow(H.db, pointChild).map((row) => row.type), parentFlow.slice(0, 2).map((row) => row.type));
     } finally {
         H.db.close();

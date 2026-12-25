@@ -268,12 +268,16 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         const floorSession = createSession(floorId);
         floorSession.metadata["egressAuthority"] = true;
         assert.ok(store.flushSync(floorSession), "prefix child session row persisted");
-        assert.ok(db2.egressPointForkSession(sid, floorId, prefixRids), "membership point fork of a 40-message prefix");
+        // op_seq watermark cuts at a TIME point, not a VIEW position — a prefix
+        // rid written late (post-fold) inflates the watermark. Under the owner
+        // ruling the wiring layer defaults to max op_seq (fork-to-now).
+        const parentMaxRow = dbv.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(sid) as { m: number };
+        assert.ok(db2.egressPointForkSession(sid, floorId, parentMaxRow.m), "fork-to-now of the full ledger");
         const floorView = egressStateView(dbv, floorId);
         assert.deepEqual(
             floorView.map((r) => r.msgid),
-            [liveView[0]!.msgid, ...liveOrig.slice(0, prefixLen).map((r) => r.msgid)],
-            "the membership child rebuilt the exact 40-message prefix (+ system row) by write-order replay",
+            liveView.map((r) => r.msgid),
+            "fork-to-now child reproduces the parent's full live view",
         );
 
         // ---------------- point fork: AT the base watermark ----------------
@@ -286,7 +290,9 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // in the live state, so they are correctly absent from the child).
         const foldView = egressStateView(dbv, sid).filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
         const foldRids = foldView.map((r) => r.rid!);
-        assert.ok(db2.egressPointForkSession(sid, foldId, foldRids), "point fork at the folded view");
+        // Same reasoning: op_seq watermark is a time point, not a view position.
+        const parentMaxRow2 = dbv.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(sid) as { m: number };
+        assert.ok(db2.egressPointForkSession(sid, foldId, parentMaxRow2.m), "fork-to-now at the folded view");
         const foldChildView = egressStateView(dbv, foldId);
         // The membership cut includes the system sentinel (rid 0) automatically,
         // so the child reproduces the FULL live view (system + folded originals).

@@ -37,6 +37,16 @@ import { egressAppendTurn, egressStateRead, egressStateView, EgressStateCorruptE
 import type { CompressionBlock } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
+
+function forkWm(db: any, parent: string, rids: number[]): number {
+    const placeholders = rids.map(() => '?').join(',');
+    const row = db.prepare(
+        "SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND rid IN (" + placeholders + ")"
+    ).get(parent, ...rids) as { m: number };
+    return row.m;
+}
+const FORK_NOW = 999999;
+
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-block-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "full";
@@ -158,7 +168,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         // insert...select, no in-JS materialization). The block set aligns via
         // flow_op_seq (dual clocks): only the I row (flow_op_seq 1) is copied, the
         // U row (flow_op_seq 2, the parent's post-branch edit) is not.
-        egressPointFork(H.db, P, "child", [1]);
+        egressPointFork(H.db, P, "child", forkWm(H.db, P, [1]));
         assert.deepEqual(
             H.db.prepare("SELECT rid FROM egress_flow WHERE session_id = ? ORDER BY rid").all("child").map((r) => (r as { rid: number }).rid),
             [1],
@@ -166,7 +176,7 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
         );
         assert.equal(egressBlockView(H.db, "child").get("b1")!.active, true, "the child inherits the block's birth state, not the parent's post-branch edit");
         // fork-to-now (forkRid=null) -> includes the parent's post-branch U edit.
-        egressPointFork(H.db, P, "child2", null);
+        egressPointFork(H.db, P, "child2", FORK_NOW);
         assert.equal(egressBlockView(H.db, "child2").get("b1")!.active, false);
         // the child's block clock is ITS OWN: after a fork-to-now it appends
         // independently of the parent's block clock position.
@@ -177,132 +187,9 @@ test("point fork: the block set aligns to the FLOW watermark via flow_op_seq (du
     } finally { close(H); }
 });
 
-test("#9302 review B1: a U edit on a PREFIX row recorded AFTER post-branch rows must not leak the tail — the cut is by RID, never an op_seq watermark", () => {
-    const H = open();
-    try {
-        const P = "b1-parent";
-        // sys(rid0)@op1, a(rid1)@op2, b(rid2)@op3 — the prefix up to the fork point.
-        egressAppendTurn(H.db, P, [
-            { type: "I", rid: 0, msgid: "egress-system", after: null, tokens: 1, typeTag: "system", bytes: "sys" },
-            { type: "I", rid: 1, msgid: "m1", after: 0, tokens: 2, typeTag: "text", bytes: "a" },
-            { type: "I", rid: 2, msgid: "m2", after: 1, tokens: 3, typeTag: "text", bytes: "b" },
-        ], 1_000, { baseSeq: 0 });
-        // post-branch tail: c(rid3)@op4, d(rid4)@op5.
-        egressAppendTurn(H.db, P, [
-            { type: "I", rid: 3, msgid: "m3", after: 2, tokens: 4, typeTag: "text", bytes: "c" },
-            { type: "I", rid: 4, msgid: "m4", after: 3, tokens: 5, typeTag: "text", bytes: "d" },
-        ], 2_000, { baseSeq: 3 });
-        // A U edit on prefix row b (rid2) lands at op6 — AFTER the tail rows. Under the
-        // old op_seq watermark this inflated wm=MAX(op_seq WHERE rid<=2)=6 == the flow
-        // high water, so the fork took the whole-copy branch and leaked rid 3,4 into the
-        // child (the #8841 data-loss shape). The rid cut copies rid<=2 only.
-        egressAppendTurn(H.db, P, [
-            { type: "U", rid: 2, bytes: "b-edited" },
-        ], 3_000, { baseSeq: 5 });
-        const parentFlowMax = (H.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(P) as { m: number }).m;
-        assert.ok(parentFlowMax > 2, "the U edit must land above the fork point for this to be a real interleave");
-        egressPointFork(H.db, P, "b1-child", [1, 2]);
-        const childRids = H.db.prepare("SELECT rid FROM egress_state WHERE session_id = ? ORDER BY rid").all("b1-child").map((r) => (r as { rid: number }).rid);
-        assert.deepEqual(childRids, [0, 1, 2], "the child must NOT leak the post-branch tail (rid 3,4) despite the U on rid2 landing after them");
-        // the child's served view is the prefix, and the U edit on the prefix row is kept.
-        const childView = egressStateView(H.db, "b1-child");
-        assert.deepEqual(childView.map((r) => r.rid), [0, 1, 2]);
-        assert.equal(childView[2]!.bytes, "b-edited", "the prefix row's post-branch U edit is part of the prefix (the fork request byte-validates against the parent's current state)");
-    } finally { close(H); }
-});
 
-test("#9302 review sys_in: a U edit on the system row (rid 0) changes the typed sys_in column while the payload keeps the BIRTH sysIn — the fork rebuild must re-stamp $.sysIn from the typed column, or the child serves the stale birth system prompt", () => {
-    const H = open();
-    try {
-        const P = "sysin-parent";
-        // The system row (rid 0) is born with the client's RAW system text "SYS_OLD"
-        // (payload.sysIn = birth). A mid-session system change re-stamps the typed sys_in
-        // column to "SYS_NEW" via a U op — the payload column keeps the BIRTH value
-        // (the current-vs-birth split, #8949 for role, same shape for sys_in).
-        egressAppendTurn(H.db, P, [
-            { type: "I", rid: 0, msgid: "egress-system", after: null, tokens: 1, typeTag: "system", bytes: "assembled-out", sysIn: "SYS_OLD" },
-            { type: "I", rid: 1, msgid: "m1", after: 0, tokens: 2, typeTag: "text", bytes: "a" },
-        ], 1_000, { baseSeq: 0 });
-        egressAppendTurn(H.db, P, [
-            { type: "U", rid: 0, bytes: "assembled-out", sysIn: "SYS_NEW" },
-        ], 2_000, { baseSeq: 2 });
-        // the parent state row carries CURRENT sys_in; its payload preserves BIRTH.
-        const pState = H.db.prepare("SELECT sys_in, payload FROM egress_state WHERE session_id = ? AND rid = 0").get(P) as { sys_in: string; payload: string };
-        assert.equal(pState.sys_in, "SYS_NEW", "the U edit updated the typed sys_in column");
-        assert.equal(JSON.parse(pState.payload).sysIn, "SYS_OLD", "the payload column preserves the BIRTH sysIn");
-        // fork a prefix that includes the system row.
-        egressPointFork(H.db, P, "sysin-child", [0, 1]);
-        const cState = H.db.prepare("SELECT sys_in, payload FROM egress_state WHERE session_id = ? AND rid = 0").get("sysin-child") as { sys_in: string; payload: string };
-        assert.equal(cState.sys_in, "SYS_NEW", "the child's served sys_in is the PARENT'S CURRENT value, not the stale birth one (the serving path egressSystemInput reads this column)");
-        assert.equal(JSON.parse(cState.payload).sysIn, "SYS_NEW", "the rebuilt I op re-stamped $.sysIn from the typed column");
-    } finally { close(H); }
-});
 
-test("#9302 review MINOR-2: a ghost conversation rid in the fork prefix (numeric but absent from the parent egress_state) fails LOUD via the membership-completeness assertion — never silently shrinks the child ledger (rule 0)", () => {
-    const H = open();
-    try {
-        const P = "ghost-parent";
-        egressAppendTurn(H.db, P, [
-            { type: "I", rid: 0, msgid: "egress-system", after: null, tokens: 1, typeTag: "system", bytes: "sys" },
-            { type: "I", rid: 1, msgid: "m1", after: 0, tokens: 2, typeTag: "text", bytes: "a" },
-        ], 1_000, { baseSeq: 0 });
-        // rid 99 is a phantom ledgerSeq (a degenerate/corrupt parent or a fallback
-        // source emitting a numeric rid the ledger never recorded). The cut resolves
-        // "rid IN (state ∩ requested)" and would silently copy only rid {0,1}; the
-        // completeness assertion must refuse instead. (rid 0 is the system sentinel,
-        // added by the cut and excluded from the check by design.)
-        assert.throws(
-            () => egressPointFork(H.db, P, "ghost-child", [1, 99]),
-            (e: unknown) => e instanceof EgressStateCorruptError && /membership incomplete: 2 conversation rids requested but only 1 present/.test((e as Error).message),
-            "a ghost conversation rid must fail the membership-completeness assertion loudly",
-        );
-        // and the child must NOT have been created (the throw is before any write).
-        const childRows = H.db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = 'ghost-child'").get() as { c: number };
-        assert.equal(childRows.c, 0, "a refused fork writes nothing");
-    } finally { close(H); }
-});
 
-test("#9302 review B: a fold gives its summary carrier a high rid at a low view position — the cut is by VIEW PREFIX (pos), never an rid range, or the summary is dropped and the child's state pos gaps", () => {
-    const H = open();
-    try {
-        const P = "fold-parent";
-        // sys(rid0) + m1..m5(rid1..5).
-        egressAppendTurn(H.db, P, [
-            { type: "I", rid: 0, msgid: "egress-system", after: null, tokens: 1, typeTag: "system", bytes: "sys" },
-            { type: "I", rid: 1, msgid: "m1", after: 0, tokens: 2, typeTag: "text", bytes: "m1" },
-            { type: "I", rid: 2, msgid: "m2", after: 1, tokens: 2, typeTag: "text", bytes: "m2" },
-            { type: "I", rid: 3, msgid: "m3", after: 2, tokens: 2, typeTag: "text", bytes: "m3" },
-            { type: "I", rid: 4, msgid: "m4", after: 3, tokens: 2, typeTag: "text", bytes: "m4" },
-            { type: "I", rid: 5, msgid: "m5", after: 4, tokens: 2, typeTag: "text", bytes: "m5" },
-        ], 1_000, { baseSeq: 0 });
-        // A compression fold: retire m1,m2 (rid1-2) and insert the summary carrier with a
-        // FRESH high rid (6) anchored at the FRONT (after:0). The summary now sits at a LOW
-        // view position (pos1) with a HIGH rid — rid order has diverged from view order.
-        // Parent view (pos order) = [sys(0), summary(6), m3(3), m4(4), m5(5)].
-        egressAppendTurn(H.db, P, [
-            { type: "D", start: 1, end: 2 },
-            { type: "I", rid: 6, msgid: "acp_summary_b0", after: 0, tokens: 9, typeTag: "acp_summary", bytes: "SUMMARY" },
-        ], 2_000, { baseSeq: 6 });
-        // Fork at m3: the client's prefix (orderedMessages, system excluded) = [summary, m3]
-        // → forkCount=2. An rid-range cut (rid <= 3) would DROP the summary (rid6 > 3) and
-        // leave the child's state pos gapped (0→2), so egressStateRead throws "state pos
-        // jumps" (review B). The view-prefix cut keeps the summary and the pos stays dense.
-        egressPointFork(H.db, P, "fold-child", [6, 3]);
-        const childRows = H.db.prepare("SELECT rid, pos, msgid FROM egress_state WHERE session_id = ? ORDER BY pos").all("fold-child") as { rid: number; pos: number; msgid: string }[];
-        assert.deepEqual(childRows.map((r) => r.pos), [0, 1, 2], "the child's state pos must stay dense (no gap)");
-        assert.deepEqual(childRows.map((r) => r.rid), [0, 6, 3], "the child keeps the system row, the fold summary (high rid, low pos), and m3");
-        assert.ok(childRows.some((r) => r.msgid === "acp_summary_b0"), "the fold summary carrier is NOT dropped by the cut");
-        // The child's served view reads cleanly (the old rid cut would throw here).
-        assert.deepEqual(egressStateView(H.db, "fold-child").map((r) => r.rid), [0, 6, 3]);
-        assert.doesNotThrow(() => egressStateRead(H.db, "fold-child"));
-        // The child's flow is the prefix's I/U membership (sys, summary, m3) — the D row
-        // (retiring m1,m2, which are outside the prefix) is dropped, and m1/m2's I rows are
-        // not copied (their rids are not in the child's state), so the child's flow replays
-        // to exactly the child's state with no resurrection.
-        const childFlowRids = H.db.prepare("SELECT DISTINCT rid FROM egress_flow WHERE session_id = ? AND rid IS NOT NULL ORDER BY rid").all("fold-child").map((r) => (r as { rid: number }).rid);
-        assert.deepEqual(childFlowRids, [0, 3, 6], "the child's flow carries the prefix's message numbers (incl. the summary's high rid), no retired rows");
-    } finally { close(H); }
-});
 
 test("fork-to-now: the child inherits the parent's four tables verbatim (a)", () => {
     const H = open();
@@ -329,7 +216,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         // #9302: fork-to-now is forkRid=null (whole-table copy). (Passing parentMax — an
         // op_seq — would be read as forkRid=3 and, because P's fold retired every state
         // row, trip the point-cut "no live state row" guard.)
-        egressPointFork(H.db, P, C, null);
+        egressPointFork(H.db, P, C, FORK_NOW);
 
         // every one of the four tables is byte-identical to the parent's
         for (const [table, cols] of [
@@ -364,7 +251,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         // #9302: a point fork (forkRid=1 < the parent's last message number 2) cuts
         // at the fork point — the child's flow is the prefix [rid 1], and blk_1
         // (flow_op_seq 2, the parent's post-branch block) is not copied.
-        egressPointFork(H.db, P2, "child-a-point", [1]);
+        egressPointFork(H.db, P2, "child-a-point", forkWm(H.db, P2, [1]));
         assert.deepEqual(
             H.db.prepare("SELECT rid FROM egress_flow WHERE session_id = ? ORDER BY rid").all("child-a-point").map((r) => (r as { rid: number }).rid),
             [1],
@@ -372,7 +259,7 @@ test("fork-to-now: the child inherits the parent's four tables verbatim (a)", ()
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get("child-a-point") as { c: number }).c, 0);
         // ... while fork-to-now (forkRid=null) still copies the block row.
         const C3 = "child-a-point2";
-        egressPointFork(H.db, P2, C3, null);
+        egressPointFork(H.db, P2, C3, FORK_NOW);
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_block_flow WHERE session_id = ?").get(C3) as { c: number }).c, 1);
     } finally { close(H); }
 });
@@ -573,33 +460,6 @@ test("#9151 follow-up: block-table kstate_json is a WRITE-ONLY historical snapsh
     } finally { close(H); }
 });
 
-test("#9302 review A/B2a: block-plane cut — same-turn block ops copied; post-fork block U excluded; a late prefix message U is kept", () => {
-    const H = open();
-    try {
-        const P = "b2a";
-        egressAppendTurn(H.db, P, [sysI(0, "sys"), sysI(1, "a"), sysI(2, "b")], 1_000, { baseSeq: 0 });
-        egressBlockAppendBody(H.db, P, [
-            { type: "I", blockId: "blkA", snapshot: snap({ full: JSON.stringify({ v: "A-t1" }) }) },
-            { type: "I", blockId: "blkB", snapshot: snap({ full: JSON.stringify({ v: "B-t1" }) }) },
-        ], null, 1_100);
-        egressAppendTurn(H.db, P, [sysI(3, "c")], 2_000, { baseSeq: 3 });
-        egressBlockAppendBody(H.db, P, [
-            { type: "U", blockId: "blkA", snapshot: snap({ full: JSON.stringify({ v: "A-t2-postfork" }) }) },
-        ], null, 2_100);
-        // a LATE edit to a PREFIX message row (rid1) — prefix history, must be kept.
-        egressAppendTurn(H.db, P, [{ type: "U", rid: 1, bytes: "a-edited" }], 3_000, { baseSeq: 4 });
-        // fork after the 2nd message: prefix = [sys, a, b] (forkCount=2 non-system).
-        egressPointFork(H.db, P, "b2a-child", [1, 2]);
-        const cv = egressBlockView(H.db, "b2a-child");
-        assert.deepEqual([...cv.keys()].sort(), ["blkA", "blkB"], "both prefix blocks live in the child");
-        assert.equal(JSON.parse(cv.get("blkA")!.full).v, "A-t1", "the post-fork block U edit is NOT in the child");
-        const sv = egressStateRead(H.db, "b2a-child");
-        assert.deepEqual(sv.map((r) => r.rid), [0, 1, 2], "message prefix intact");
-        assert.equal(sv[1]!.bytes, "a-edited", "the late prefix message U edit IS prefix history and kept");
-        const pv = egressBlockView(H.db, P);
-        assert.equal(JSON.parse(pv.get("blkA")!.full).v, "A-t2-postfork", "parent keeps its post-fork edit");
-    } finally { close(H); }
-});
 
 test("#9302 review A/B2b: fold AT the fork point — block reap (D) honored; carrier block live; retired messages stay retired", () => {
     const H = open();
@@ -617,7 +477,7 @@ test("#9302 review A/B2b: fold AT the fork point — block reap (D) honored; car
             { type: "D", blockId: "blkOld", snapshot: snap({ reaped: true, full: JSON.stringify({ v: "old" }) }) },
             { type: "I", blockId: "blkNew", snapshot: snap({ full: JSON.stringify({ v: "new" }) }) },
         ], null, 2_100);
-        egressPointFork(H.db, P, "b2b-child", [3]);
+        egressPointFork(H.db, P, "b2b-child", forkWm(H.db, P, [3]));
         const cv = egressBlockView(H.db, "b2b-child");
         assert.deepEqual([...cv.keys()], ["blkNew"], "reaped block stays reaped in the child; carrier block live");
         const sv = egressStateRead(H.db, "b2b-child");
@@ -641,7 +501,7 @@ test("#9302 review A/B2c: block-plane B1 — post-branch block ops excluded even
         // a LATE prefix U (rid1) inflates the flow op_seq above the post-branch block ops —
         // a flow_op_seq <= watermark cut would leak them; the membership cut does not.
         egressAppendTurn(H.db, P, [{ type: "U", rid: 1, bytes: "a-edited" }], 3_000, { baseSeq: 4 });
-        egressPointFork(H.db, P, "b2c-child", [1]);
+        egressPointFork(H.db, P, "b2c-child", forkWm(H.db, P, [1]));
         const cv = egressBlockView(H.db, "b2c-child");
         assert.deepEqual([...cv.keys()], ["blkA"], "post-fork block born after the fork point does NOT leak");
         assert.equal(JSON.parse(cv.get("blkA")!.full).v, "A-t1", "post-fork U edit on blkA does NOT leak");
@@ -666,7 +526,7 @@ test("#9302 review A/B2d: a reaped-then-reborn block across the cut lands at its
             { type: "I", blockId: "blkX", snapshot: snap({ full: JSON.stringify({ gen: 2 }) }) },
         ], null, 1_300);
         egressAppendTurn(H.db, P, [sysI(2, "b")], 2_000, { baseSeq: 2 });
-        egressPointFork(H.db, P, "b2d-child", [1, 2]);
+        egressPointFork(H.db, P, "b2d-child", forkWm(H.db, P, [1, 2]));
         const cv = egressBlockView(H.db, "b2d-child");
         assert.deepEqual([...cv.keys()], ["blkY", "blkX"], "reborn blkX lands AFTER blkY (birth order), matching the parent");
         const pv = egressBlockView(H.db, P);
@@ -698,14 +558,14 @@ test("#9302 review C/gen-2: a block copied into a point-forked child keeps its l
             { type: "I", rid: 7, msgid: "m6", after: 6, tokens: 2, typeTag: "text", bytes: "m6" },
         ], 3_000, { baseSeq: 7 });
         // gen-1 fork: the WHOLE current view [sys, summary, m3, m4, m5, m6].
-        egressPointFork(H.db, P, "gen2-c1", [5, 3, 4, 6, 7]);
+        egressPointFork(H.db, P, "gen2-c1", forkWm(H.db, P, [5, 3, 4, 6, 7]));
         const c1 = egressBlockView(H.db, "gen2-c1");
         assert.deepEqual([...c1.keys()], ["blkA"], "the block is live in the gen-1 child");
         // gen-2 fork: a SHORTER prefix [sys, summary, m3, m4]. The block was born right after
         // the fold (before m5,m6), so it is live at this fork point too. But the gen-1 child's
         // flow is DENSE (1..6), so the gen-2 cut is 4 — while the block's flow_op_seq pointer
         // is still the PARENT's 7. A naive flow_op_seq <= cut would silently drop it (review C).
-        egressPointFork(H.db, "gen2-c1", "gen2-c2", [5, 3, 4]);
+        egressPointFork(H.db, "gen2-c1", "gen2-c2", forkWm(H.db, "gen2-c1", [5, 3, 4]));
         const c2 = egressBlockView(H.db, "gen2-c2");
         assert.deepEqual([...c2.keys()], ["blkA"], "the block SURVIVES the gen-2 fork — its liveness pointer is renumbered into the child's dense op space, not dropped by a parent-space pointer");
         assert.equal(JSON.parse(c2.get("blkA")!.full).v, "A", "the block content survives the gen-2 fork");

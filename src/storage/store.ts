@@ -3167,8 +3167,8 @@ export class UnifiedStore {
      *  the fork point, and un-echoed res rows sit in the state but not the
      *  conversation — review B / B1). Block rows align on the prefix's flow completion
      *  point via their flow_op_seq pointer. */
-    egressPointForkSession(parentId: string, childId: string, forkPrefixRids: number[] | null): boolean {
-        return egressPointFork(this.db, parentId, childId, forkPrefixRids) > 0;
+    egressPointForkSession(parentId: string, childId: string, wm: number): boolean {
+        return egressPointFork(this.db, parentId, childId, wm) > 0;
     }
 
     /** #7577 (b): tsStamps for an egress-on session is NOT persisted (the
@@ -5249,7 +5249,7 @@ export class UnifiedStore {
      *  so neither ledger rows nor a half-initialized child survive failure.
      *  An unmirrored parent with initial still creates that snapshot and
      *  returns true, without inventing ledger lineage or copied rows. */
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkPrefixRids?: number[] | null): boolean {
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): boolean {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         return this.db.transaction(() => {
@@ -5359,16 +5359,13 @@ export class UnifiedStore {
             // view order, egress_state replayed from it, egress_block_* on the prefix's
             // flow completion point.
             const parentEgressMax = this.egressStateMaxSeq(parentId);
-            const cutForkPrefixRids = forkPrefixRids ?? null;
-            this.egressPointForkSession(parentId, childId, cutForkPrefixRids);
+            this.egressPointForkSession(parentId, childId, parentEgressMax);
             // #7658: record the egress fork point next to the (often NULL) unified
             // fork_point_seq — the FLOW op_seq at which the copied prefix completes
             // (the fork point for a point cut; the parent's high water for a
             // whole-copy). NULL when the parent has no egress rows. For a point cut
             // the child's own flow I-MAX(op_seq) IS that completion point.
-            const forkWatermark = cutForkPrefixRids !== null
-                ? (this.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND row_type = 'I'").get(childId) as { m: number }).m
-                : parentEgressMax;
+            const forkWatermark = parentEgressMax;
             const egressWatermark = parentEgressMax > 0 ? forkWatermark : null;
             this.db
                 .prepare(
