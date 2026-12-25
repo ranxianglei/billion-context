@@ -269,12 +269,18 @@ test("#8351 every flow fork path preserves the type column", () => {
         assert.deepEqual(readFlow(H.db, wholeChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const nowChild = "issue8351-fork-now";
-        egressPointFork(H.db, parent, nowChild, parentFlow.at(-1)!.op_seq);
+        // #9302: fork-to-now is prefixRids=null (whole-table copy).
+        egressPointFork(H.db, parent, nowChild, null);
         assert.deepEqual(readFlow(H.db, nowChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const pointChild = "issue8351-fork-point";
-        const watermark = parentFlow[1].op_seq;
-        egressPointFork(H.db, parent, pointChild, watermark);
+        // #9302: a point fork cuts by MEMBERSHIP — forkPrefixRids is the ledger rid of
+        // each prefix (non-system) message. The fork point is after the 2nd flow row
+        // (system + the first message), so the prefix membership is that row's rid here
+        // (the fixture is unfolded, so rid order == view order). The cut never uses an
+        // op_seq watermark (review B1: op_seq and view position diverge under U/fold).
+        const forkPrefixRids = [parentFlow[1]!.rid as number];
+        egressPointFork(H.db, parent, pointChild, forkPrefixRids);
         assert.deepEqual(readFlow(H.db, pointChild).map((row) => row.type), parentFlow.slice(0, 2).map((row) => row.type));
     } finally {
         H.db.close();

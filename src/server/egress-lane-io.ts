@@ -440,19 +440,20 @@ export function resolveEgressAuthority(args: {
     // record diff's `prev`) stays the full view so capture rows are still retired
     // / preserved by the diff.
     //
-    // #8841 (mid-history fork): also cap the swap base at the fork point
-    // (egress_base_rid). A fork child inherits the parent's WHOLE flow, but its
-    // branch diverges at the fork point — rows beyond it are the PARENT's
-    // continuation, never the child's lineage. Without the cap, arrival-order
-    // pairing over-pairs the child's fresh tail onto a parent row past the fork
-    // (the child's new message was replaced by the parent's: T2 child conv showed
-    // the parent's u5 where the child's message-6 belonged). For a normal session
-    // egress_base_rid == the last recorded row (buildAck sets it to currentBaseRid
-    // each turn), so the cap is a no-op; it only bites a diverged child whose
-    // seeded base rid sits behind the inherited flow's max rid. The returned
-    // `base` (the record diff's prev) stays the FULL view so the parent rows past
-    // the fork are still retired by the diff (one D-run), never copied into the
-    // child's swap identity.
+    // #8841 / #9302 (swap base cap): cap the swap base at the fork point /
+    // client ack base (egress_base_rid). The cap's original rationale (#8841) was
+    // mid-history fork children that inherited the parent's WHOLE flow — rows past
+    // the fork were the PARENT's continuation, and arrival-order pairing
+    // over-paired the child's fresh tail onto them (T2: the child's conv showed the
+    // parent's u5 where the child's message-6 belonged). #9302 CUTS the egress
+    // ledger at the fork point, so a fork child's flow no longer holds the parent's
+    // post-fork rows and the cap is no longer load-bearing for that case. It stays
+    // as the general incremental-lane guard: for a normal session egress_base_rid
+    // == the last recorded row (buildAck sets it to currentBaseRid each turn), so
+    // the cap is a no-op; it only bites a diverged session whose base rid sits
+    // behind the flow's max rid (e.g. a client echo reordered past the ack base).
+    // The returned `base` (the record diff's prev) stays the FULL view so rows past
+    // the base are still retired by the diff, never copied into the swap identity.
     const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
     const swapBaseView = base0.view.filter((r) => {
         if (r.direction === "res") return false;

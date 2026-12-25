@@ -700,12 +700,14 @@ export interface EgressOpLogStore {
      *  one transaction). */
     ensureEgressIdentity?(input: EgressIdentityInput): void;
     /** #8841: the STORED egress base rid (sessions.egress_base_rid), written on
-     *  every envelope ack by buildAck. The fork path seeds a mid-history child's
-     *  base at its fork point so the child's first append-protocol turn re-anchors
-     *  there instead of falling back to the inherited flow's last rid; resolveEgressAuthority
-     *  then caps its swap base at that rid (a diverged child must not pair its fresh
-     *  tail onto a parent row past the fork). Optional: a shim without it keeps
-     *  running (the cap no-ops); the production UnifiedStore implements it. */
+     *  every envelope ack by buildAck; resolveEgressAuthority caps its swap base
+     *  at that rid (a diverged child must not pair its fresh tail onto a parent
+     *  row past the fork). #9302: the fork path NO LONGER seeds this — the child's
+     *  ledger is physically cut at the fork point (view-prefix membership copy),
+     *  so there is no inherited tail for the child's first turn to re-anchor away
+     *  from; the child's base stays null until its own first ack. Optional: a shim
+     *  without it keeps running (the cap no-ops); the production UnifiedStore
+     *  implements it. */
     getEgressBaseRid?(sessionId: string): number | null;
 }
 
@@ -1176,7 +1178,8 @@ export function recordEgressTurn(args: {
      *  prior round's rows via an explicit D+range (buildCreateReanchorOps) and
      *  re-enters fresh; a rid-TAGGED create keeps cited rows' identity via the
      *  bind-based pass (buildFoldOps). A fork child's first turn no longer
-     *  re-anchors — the clone-time completeLog sweep already retired the tail. */
+     *  re-anchors — #9302 cuts the child's egress ledger at the fork point, so
+     *  there is no inherited tail to retire. */
     reanchor?: boolean;
     /** #9301: this turn is a RECONCILE — the client's anchor was BEHIND the last
      *  anchor the server issued (a reply's delivery was lost) and is being served
@@ -1360,14 +1363,11 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // A fork child's FIRST turn no longer re-anchors: #8908's forkReanchorPending
     // mark (and the retire-all D-run it drove) is removed with the diff engine —
     // that retire-all was the #7658 T2 prefix-loss source (it dropped the child's
-    // untagged prefix). The child's first turn is now an ordinary upsert. NOTE:
-    // the clone-time completeLog sweep retires the dropped tail on the UNIFIED leg
-    // only; the EGRESS flow's post-branch tail is not yet retired there (egressFork
-    // copies the whole flow verbatim, ruling 7439), so a mid-history fork child
-    // still serves the parent tail until it is folded away — a #9298 follow-up.
-    // The fork point does NOT map cleanly to a flow-rid retirement range: the flow
-    // interleaves req/res rows, so a blunt "rid > fork point" D also drops the
-    // branch row's own res and fork-to-now's last answer (verified, reverted).
+    // untagged prefix). The child's first turn is now an ordinary upsert. #9302:
+    // the fork itself CUTS the child's egress ledger at the fork point (view-prefix
+    // copy of the parent's state up to the branch), so the child never inherits the
+    // parent's post-branch tail — there is no tail to retire, and the first turn
+    // binds the inherited prefix by rid and appends the branch fresh.
     const reanchor = args.reanchor === true;
     // #8908: the #8841 fork cutoff (sessions.egress_base_rid = the client ack
     // watermark) guards CLIENT binds — a fork child must never bind a fresh row onto
