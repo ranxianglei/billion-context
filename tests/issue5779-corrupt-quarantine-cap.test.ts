@@ -26,7 +26,7 @@ import { rmrf } from "./tmp-rm.ts";
  *  served from index.db and a corrupt JSON envelope is never even probed, so
  *  pin the same tier the CI non-storage corpus baseline uses
  *  (tests/preload-storage-baseline.mjs). */
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 
 type LogLine = { level: string; msg: string };
 

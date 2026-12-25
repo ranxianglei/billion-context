@@ -38,7 +38,7 @@ function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: num
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = mkdtempSync(join(tmpdir(), "bili-egress-lifecycle-hermetic-"));
 process.env.BILI_CONFIG_FILE = join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const M = (id: string, text: string, role: string = "user") => ({ id, role, contentType: "text", text });
 

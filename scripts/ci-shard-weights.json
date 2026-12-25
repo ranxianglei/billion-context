@@ -1,12 +1,9 @@
 {
   "v": 1,
   "platform": "linux",
-  "note": "measured 2026-10-23 post-#4380 (closeAllConnections linger cut), node --test single-file, VM; ms are wall time incl. spawn; rc=124 files capped at 150000 (local-env hangs, CI completes them); rc=1 local env-fails excluded",
+  "note": "measured 2026-10-23 post-#4380 (closeAllConnections linger cut), node --test single-file, VM; ms are wall time incl. spawn; rc=1 local env-fails excluded; 2026-12-25 re-measurement (#7819 review): the two stale 'local-env hangs' (dsh-native, dsh-settings-ui) complete with the full CI preload in 9070ms/1224ms — timedOut cleared, weights set to measured values",
   "msPerLineFallback": 4,
-  "timedOut": [
-    "tests/dsh-native.test.ts",
-    "tests/dsh-settings-ui.test.ts"
-  ],
+  "timedOut": [],
   "files": {
     "tests/accept-encoding-restrict.test.ts": 246,
     "tests/absorb-emission.test.ts": 414,
@@ -193,7 +190,7 @@
     "tests/fix-1439-responses-json-triggers.test.ts": 360,
     "tests/fix-15-abort-lifetime.test.ts": 436,
     "tests/fix-1760-cjk-single-line-visible-turn.test.ts": 375,
-    "tests/dsh-native.test.ts": 150009,
+    "tests/dsh-native.test.ts": 9070,
     "tests/fix-401-storage.test.ts": 3315,
     "tests/fix-1117-passthrough.test.ts": 9598,
     "tests/fix-437-idle-timeout.test.ts": 2525,
@@ -202,7 +199,7 @@
     "tests/fix-1897-leaked-tools-side.test.ts": 12619,
     "tests/fix-78-connect-timeout.test.ts": 272,
     "tests/external-summary-autofold.test.ts": 64651,
-    "tests/dsh-settings-ui.test.ts": 1000,
+    "tests/dsh-settings-ui.test.ts": 1224,
     "tests/fix-488-multimodal.test.ts": 9815,
     "tests/fix-781-summary-images.test.ts": 9673,
     "tests/fix-config-session.test.ts": 275,

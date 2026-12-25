@@ -25,7 +25,7 @@ function session(): Session {
     };
 }
 
-for (const mode of ["legacy", "full"]) {
+for (const mode of ["full"]) {
     test(`JSONL output writes exactly the exported records in ${mode} storage`, async () => {
         const previous = process.env.BILI_STORAGE_UNIFIED;
         process.env.BILI_STORAGE_UNIFIED = mode;

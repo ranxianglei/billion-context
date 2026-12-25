@@ -41,7 +41,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 
@@ -61,7 +61,7 @@ async function withMode<T>(mode: string, fn: () => Promise<T>): Promise<T> {
     } finally {
         // Restore the hermetic legacy baseline — deleting would land on the
         // shadow DEFAULT and flip later legs.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
     }
 }
 

@@ -1314,7 +1314,7 @@ export async function main(): Promise<void> {
     void hydrateNoticeReceipts();
     // #5753: the same carrier rules now cover host-plugin dismissals, the
     // apig-resign pending queue, the rollout install id, and the
-    // prefix-affinity snapshot. All no-op on legacy-only instances and
+    // prefix-affinity snapshot. All no-op on instances without a unified store and
     // before anything created the storage singleton.
     void hydrateHostPluginDismissals();
     void hydrateResignPending();

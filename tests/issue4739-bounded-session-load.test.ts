@@ -22,7 +22,7 @@ process.env.BILI_CONFIG_FILE = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "bili-4739-hermetic-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
 // any self-generated h_ id fails the egress_flow write). This bounded-load
 // suite exercises the legacy storage tier, not the egress plane — pin it OFF.

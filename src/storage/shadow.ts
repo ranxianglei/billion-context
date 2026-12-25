@@ -19,9 +19,11 @@
  *     the unified layer must replay legacy bytes exactly, and production
  *     traffic becomes the migration test corpus. The JSON envelope stays
  *     the sole source of truth at this level.
- *   - `legacy`: the one-line escape hatch — no sidecar at all.
+ *   - `legacy` is RETIRED (#9272): there is no JSON-only lane anymore — a
+ *     legacy or garbage spelling refuses the lane (knobs.ts throws) instead
+ *     of silently running without a sidecar.
  *
- * Failure policy: sidecar problems must NEVER break the legacy write path.
+ * Failure policy: sidecar problems must NEVER break the JSON envelope write path.
  * All work is try/catch'd. The sidecar NEVER gives up on index writes
  * (2026-10-30 owner policy): an ingest failure is recorded loudly — one warn
  * per DISTINCT error message, so a stuck failure mode does not spam every
@@ -89,7 +91,6 @@ export function storageStancePureSqlite(
     fileBackend?: string,
 ): boolean {
     if (resolveStorageMode(env, fileUnified) !== "full") return false;
-    if ((env.BILI_ENCRYPTION_KEY ?? "").trim() !== "") return false; // encryption blocks the sidecar → legacy-only, envelope IS the source of truth
     if (resolveBackendName(env, fileBackend) !== "sqlite") return false; // network backends keep the envelope as the sync read path
     return effectiveJsonWriterOff(env, fileJsonWriter, fileUnified);
 }
@@ -115,8 +116,8 @@ export function legacyDegradeAllowed(env: NodeJS.ProcessEnv = process.env): bool
  *     hatch). This stance historically degraded, which served a near-empty
  *     non-persistent JSON view over the only durable copy — strictly worse
  *     than refusing.
- *   - every other stance (explicit dual-write full, shadow, legacy,
- *     network backends, encryption) → fall through; the caller keeps the
+ *   - every other stance (explicit dual-write full, shadow, network
+ *     backends) → fall through; the caller keeps the
  *     historical 2026-10-30 contract (loud alarm + start WITHOUT the index). */
 function applyProvenCorruptionPolicy(
     dir: string,
@@ -135,7 +136,7 @@ function applyProvenCorruptionPolicy(
     recordSidecarOpenFailure(`REFUSING TO START (pure-sqlite stance): ${detail}`);
     loggerLog(
         "error",
-        `[storage] REFUSING TO START — the SQLite index (${path.join(dir, "index.db")}) is PROVEN CORRUPT (${detail}) and this process runs in the PURE-SQLITE stance, so the JSON envelopes are NOT a durable copy of your sessions — degrading to them would serve a near-empty, non-persistent view while your only durable history sits in the corrupt index. Refusing beats losing (2026-11-21 owner policy, #7156 incident). Fix it by hand: 1) back up ${path.join(dir, "index.db")}{,-wal,-shm}; 2) MOVE those files aside; 3) start again — the fresh index re-imports the JSON envelopes written since; 4) restore/recover what the backup can give (sqlite3 .recover is your friend). Set BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1 only if you consciously accept serving the near-empty legacy view instead.`,
+        `[storage] REFUSING TO START — the SQLite index (${path.join(dir, "index.db")}) is PROVEN CORRUPT (${detail}) and this process runs in the PURE-SQLITE stance, so the JSON envelopes are NOT a durable copy of your sessions — degrading to them would serve a near-empty, non-persistent view while your only durable history sits in the corrupt index. Refusing beats losing (2026-11-21 owner policy, #7156 incident). Fix it by hand: 1) back up ${path.join(dir, "index.db")}{,-wal,-shm}; 2) MOVE those files aside; 3) start again — the fresh index re-imports the JSON envelopes written since; 4) restore/recover what the backup can give (sqlite3 .recover is your friend). Set BILI_STORAGE_ALLOW_LEGACY_DEGRADE=1 only if you consciously accept serving the near-empty JSON-only view instead.`,
     );
     throw err;
 }
@@ -328,8 +329,8 @@ export class UnifiedShadow {
     private queueTail: Promise<void> = Promise.resolve();
     private readonly legacyLoad: (record: unknown) => LegacySessionLike | null;
     /** #5103: the sqlite file behind this shadow (null on network backends).
-     *  Ingest-failure warnings must name it — "staying legacy-only" without a
-     *  path left users hunting %TEMP% logs for which file said what. */
+     *  Ingest-failure warnings must name it — a warning without a path left
+     *  users hunting %TEMP% logs for which file said what (#5103). */
     private readonly dbPath: string | null;
     /** Streak gauge for diagnostics/wire only — it never disables anything
      *  (the breaker was removed, 2026-10-30 owner policy); resets on the next
@@ -439,7 +440,6 @@ export class UnifiedShadow {
         fileJsonWriter?: string,
     ): UnifiedShadow | null {
         const mode = resolveStorageMode(env, fileUnified);
-        if (mode === "legacy") return null;
         const walLimit = resolveStorageWalJournalSizeLimit(env, fileWalLimit);
         // #3931: the backend seam. Step 1 keeps sqlite as the only real
         // implementation; a non-sqlite selection (e.g. "mysql", step 2)
@@ -615,7 +615,6 @@ export class UnifiedShadow {
         const backendName = resolveBackendName(env, fileBackend);
         if (backendName !== "mysql") return UnifiedShadow.maybeOpen(dir, env, legacyLoad, fileUnified, fileWalLimit, fileBackend, fileJsonWriter);
         const mode = resolveStorageMode(env, fileUnified);
-        if (mode === "legacy") return null;
         const dsn = (env.BILI_MYSQL_DSN ?? fileMysqlDsn ?? "").trim();
         if (!dsn) {
             const msg = "[storage] storage.backend=mysql selected but no DSN is configured (BILI_MYSQL_DSN or storage.mysql.dsn) — REFUSING TO START; configure the DSN or unset storage.backend (see the CONFIGURATION storage section)";

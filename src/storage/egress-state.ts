@@ -479,7 +479,16 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
     return view;
 }
 
-/** Deterministic diff between two consecutive views (owner design, 4 upper
+/** #9298: the COMPRESS-FOLD retirement builder — the bind-based view diff that
+ * retires covered cells and re-enters fresh rows. This is the former
+ * `diffEgressView`, narrowed to its one remaining job after the owner ruling
+ * (2026-12-25): the create/reanchor path no longer runs a structural diff (it
+ * emits an explicit D+range via `buildCreateReanchorOps`), and the fork child's
+ * first turn no longer re-anchors at all (the clone-time completeLog historian
+ * sweep retires the dropped tail). Only the test-only `fold:true` view path and
+ * any future caller that genuinely needs bind-based retirement use this.
+ *
+ * Deterministic diff between two consecutive views (owner design, 4 upper
  * cases: tail append / nudge appear+vanish / fold replace / content edit).
  * The diff keys on RID identity (the server-issued row number) + bytes.
  * Ruling 2026-12-18 (egress rid-only): rid IS the row identity. A next row
@@ -508,7 +517,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
 // rebuilt ledger rows. Its #8351 guarantees (toolCallId family split,
 // single-vs-split shape) live on there.
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
+export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -647,6 +656,16 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     let runEnd: EgressViewRow | null = null;
     for (let i = 0; i < prev.length; i++) {
         const r = prev[i];
+        // #9275 / #9294: the system row (rid 0) is the carrier — NEVER retired.
+        // A write-skip reanchor (next carries no system row) must not let the D-run
+        // reach it; close any open run at the carrier and exempt the row itself.
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            if (runStart !== null) {
+                ops.push({ type: "D", start: runStart.rid!, end: runEnd!.rid! });
+                runStart = runEnd = null;
+            }
+            continue;
+        }
         if (!matchedPrev.has(i)) {
             if (runStart === null) runStart = r;
             runEnd = r;
@@ -707,7 +726,61 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     return ops;
 }
 
-/** #8908: the record path's per-row upsert — REPLACES diffEgressView's full
+/** #9298: the CREATE / REANCHOR retirement — explicit, no structural diff. A
+ * create re-prepare is the client's fresh truth: the caller (recordCore) KNOWS
+ * it retires the whole previous round, so it emits the retirement itself — one
+ * D+range over the non-system prev rows (the system carrier rid 0 is never in
+ * the span, #9275) — then enters the create's rows. The fresh rows are upserted
+ * against a SYSTEM-ONLY prev so they chain within `next` (each `after` = the
+ * preceding next row) instead of anchoring to a just-retired row (#9174's
+ * prevFrontierRid would dangle off a deleted rid and wedge egressReplay).
+ * Untagged creates bind nothing here by construction; a create that DOES carry
+ * rid tags is handled by the upsert binding the system row + any tag hits. */
+export function buildCreateReanchorOps(
+    prev: EgressViewRow[],
+    next: EgressViewRow[],
+    ridHighWater = 0,
+): EgressOp[] {
+    const ops: EgressOp[] = [];
+    // Allocate prev rids first so the D+range endpoints are real (a prev row
+    // missing a rid — test shim — gets one from the same counter, mirroring
+    // buildFoldOps/upsertEgressRows). The system row takes the sentinel rid 0.
+    let rid = Math.max(ridHighWater, 0);
+    for (const r of prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            r.rid = 0;
+        } else if (typeof r.rid !== "number" || r.rid < 1) {
+            rid += 1;
+            r.rid = rid;
+        } else if (r.rid > rid) {
+            rid = r.rid;
+        }
+    }
+    // One D+range over the non-system prev span. prev is the live view: the
+    // system row (if any) sits at pos 0 and every message row is contiguous after
+    // it, so [firstNonSystem.rid, last.rid] deletes by pos span exactly the
+    // non-system rows and nothing else. Retired rids interleaved in the span are
+    // already gone from the table and do not widen the deletion.
+    const firstNonSystem = prev.find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    const lastRow = prev.length > 0 ? prev[prev.length - 1] : undefined;
+    if (firstNonSystem !== undefined && lastRow !== undefined
+        && typeof firstNonSystem.rid === "number" && typeof lastRow.rid === "number") {
+        ops.push({ type: "D", start: firstNonSystem.rid, end: lastRow.rid });
+    }
+    // Enter the create's rows against a system-only prev: the system row binds
+    // positionally (U if its bytes changed, never retired); message rows enter
+    // fresh (I) chained within `next`. matchCutoffRid is undefined — a create is
+    // not a client ack bind, the fork cutoff does not apply.
+    const prevSystemOnly = prev.filter((r) => r.msgid === EGRESS_SYSTEM_MSGID);
+    // Pass the ALLOCATED frontier (rid), not the original high-water: the prior
+    // round's rids were just retired by the D+range and are never re-issued, so
+    // the fresh rows must start strictly above them (upsert re-walks the
+    // system-only prev, whose max rid is 0, so rid is the only correct floor).
+    ops.push(...upsertEgressRows(prevSystemOnly, next, rid, { matchCutoffRid: undefined }));
+    return ops;
+}
+
+/** #8908: the record path's per-row upsert — REPLACES the former diffEgressView's full
  *  structural diff on the persistence leg. Each next row binds to its prev
  *  counterpart BY RID ALONE (the leading acp tag's declared rid first, else the
  *  server-issued r<rid> the ingress leg stamped onto the row): a bound row whose

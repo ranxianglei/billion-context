@@ -375,7 +375,7 @@ const MAX_PLUGIN_CONVERSATIONS = 1024;
 // #5753: the routing table rides the UNIFIED storage (kv_store namespace
 // "plugin-conversations", single row "table" holding id→{sessionId,lastSeen})
 // under the #5548 carrier rules: kv primary once hydrated, the legacy file
-// kept as pre-hydration fallback + sole carrier on legacy-only instances,
+// kept as pre-hydration fallback + sole carrier on instances without a unified store,
 // one-time migration on first hydration. Side benefit vs the file: sqlite
 // atomicity removes the torn-write class that spawned the .corrupt backups.
 const CONV_NS = "plugin-conversations";
@@ -2104,7 +2104,9 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // #9302: forkCount (computed above beside the ref namespace) — cloneSessionRows
             // cuts the egress ledger at this VIEW prefix instead of copying the parent's
             // post-branch tail (which would mis-pair with the child's divergent first
-            // turn — the data-loss shape).
+            // turn — the data-loss shape). The #8841 egress_base_rid seeding this
+            // replaces is gone: the cut ledger has no post-branch tail to hide, so the
+            // child's first envelope handshake rebuilds the prefix from its own flow.
             await publishForkSession(child, parent.id, forkCount);
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
@@ -2362,9 +2364,9 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         // isolates pruned originals on one scale.
         panel = buildStatusPanel({
             version: `billion-context@${PROXY_VERSION}${BUILD_COMMIT && BUILD_COMMIT !== "unknown" ? ` (${BUILD_COMMIT})` : ""} · pack: ${session.meta.activePack ?? "default"}${deps.inlineLane ? " · inline" : ""}${deps.webOrigin ? ` · via ${deps.webOrigin}` : ""}`,
-            // #2671: effective storage mode — legacy/shadow/full, including
-            // the encryption-blocked downgrade. Display-only, from the env the
-            // store actually resolved.
+            // #2671: effective storage mode — shadow/full, or the "legacy"
+            // posture when there is no unified store (persistence disabled /
+            // sidecar closed). Display-only, from the env the store resolved.
             storage: storageStatusLabel(),
             // ⚡ext marker: blocks whose summaries the external summary
             // chain wrote. Display-only set, computed from compressCallId.
@@ -2890,9 +2892,9 @@ export async function handlePluginTool(
                     // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
                     // stale upstream thread. The relay clears it at the CREATE's
                     // res-done (handoff-response.ts); a failed forward leaves it set.
-                    // #9270: guarded like the anchor write below — on a legacy-only
-                    // instance (no unified sidecar: BILI_STORAGE_UNIFIED=legacy, the
-                    // encryption block, or a proven-corrupt boot) setSessionExt throws
+                    // #9270: guarded like the anchor write below — on an instance with
+                    // no unified sidecar (persistence disabled, the sidecar closed, or
+                    // a proven-corrupt boot) setSessionExt throws
                     // through liveShadow() and 500s the WHOLE fold. A failed stamp
                     // costs the next continue its forced re-CREATE (it falls back to
                     // the recorded tail / CREATE decision); the fold itself must never

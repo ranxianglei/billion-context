@@ -7,9 +7,9 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 process.env.NODE_ENV = "test";
-// #4004/#4242: envelope-corruption rejection is the legacy-layer guard; pin
+// #4004/#4242: envelope-corruption rejection is the envelope-layer guard; pin
 // it so the unified index cannot mask the tampered envelope.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 
 import { createInitialState, defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";

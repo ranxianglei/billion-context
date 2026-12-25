@@ -33,7 +33,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
 // `messages`); this JSONL export suite renders from the legacy unified tables,
 // so pin the plane OFF.
@@ -65,7 +65,7 @@ async function withMode<T>(mode: string, fn: () => Promise<T> | T): Promise<T> {
     } finally {
         // Restore the hermetic legacy baseline — deleting would land on the
         // shadow DEFAULT and flip later legs.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
     }
 }
 
@@ -166,15 +166,23 @@ test("--jsonl includes retired (rewound) rows marked by retiredAt; live rows omi
     }
 });
 
-test("--jsonl falls back to the legacy tail when no index exists (deadrefs corpus)", async () => {
+test("--jsonl falls back to the legacy tail renderer when the index is unreadable (deadrefs corpus)", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jsonl-legacy-"));
     try {
         const session = await loadCorpusCase(dir, "deadrefs", "corpus-deadrefs", "anthropic");
-        const store = new SessionStore({ dir: path.join(dir, "deadrefs"), debounceMs: 1, enabled: true });
+        const store = new SessionStore({ dir: path.join(dir, "deadrefs"), debounceMs: 1, enabled: false });
         await store.writeNow(session);
         await store.flushAll(); // closes the unified handle (Windows: an open index.db blocks rmSync)
         store.cancelAll();
-        assert.ok(!fs.existsSync(path.join(dir, "deadrefs", "index.db")), "legacy dir must not grow an index");
+        // exportSession organic-imports under the unified baseline, so a merely
+        // missing index is rebuilt and served as "unified". The legacy-tail
+        // renderer is reached when the index is UNREADABLE — corrupt it to
+        // exercise that documented fallback (export.ts: the legacy-tail
+        // renderer runs "exactly like a corrupt index does").
+        for (const suffix of [".lock", ".chk", "-wal", "-shm"]) {
+            fs.rmSync(path.join(dir, "deadrefs", "index.db" + suffix), { force: true });
+        }
+        fs.writeFileSync(path.join(dir, "deadrefs", "index.db"), "this is not a sqlite database");
 
         const text = await exportSession(session.id, { dir: path.join(dir, "deadrefs"), jsonl: true });
         const lines = parseLines(text);

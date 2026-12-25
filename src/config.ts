@@ -2304,9 +2304,10 @@ type FileConfig = {
          attachUrl?: string;
      };
     /** Unified SQLite storage sidecar (#2671). `storage.unified` selects the
-     *  whole-lane mode ("legacy" | "shadow" | "full"); env
-     *  BILI_STORAGE_UNIFIED wins over this file value, absent/invalid falls
-     *  back to "legacy". Resolved at store construction (lane boot) — hot
+     *  whole-lane mode ("shadow" | "full" | "sqlite"); env
+     *  BILI_STORAGE_UNIFIED wins over this file value, absent falls back to the
+     *  pure-SQLite default; a retired "legacy" spelling or garbage REFUSES
+     *  the lane (throw, #9272). Resolved at store construction (lane boot) — hot
      *  edits apply on the next restart, not mid-session. */
     storage?: {
         unified?: string;
@@ -2318,7 +2319,7 @@ type FileConfig = {
         /** SQLite engine self-download (#2833): when unified storage is
          *  requested but neither builtin node:sqlite nor a host-installed
          *  better-sqlite3 exists, bili downloads a pinned N-API prebuilt at
-         *  startup instead of degrading to legacy-only. Default true; env
+         *  startup instead of serving without the unified store. Default true; env
          *  BILI_SQLITE_AUTO_DOWNLOAD wins. A cached copy is still used when
          *  this is false — the switch gates the network fetch only. */
         sqliteAutoDownload?: boolean;

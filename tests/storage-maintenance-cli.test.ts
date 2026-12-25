@@ -262,30 +262,3 @@ test("storage gc: e2e numbers match the direct store.gc() path on an equivalent 
     }
 });
 
-test("legacy-only lane: archive/restore/gc refuse with the unified-store hint; ls/rm still work", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "maint-legacy-"));
-    const prevMode = process.env.BILI_STORAGE_UNIFIED;
-    process.env.BILI_STORAGE_UNIFIED = "legacy";
-    try {
-        await seed(dir, [["s-leg", "legacy-label"]]);
-        const arc = await runSessionsCommand({ sub: "archive", target: "s-leg", dir });
-        assert.equal(arc.code, 1);
-        assert.match(arc.text, /BILI_STORAGE_UNIFIED/);
-        const rst = await runSessionsCommand({ sub: "restore", target: "s-leg", dir });
-        assert.equal(rst.code, 1);
-        assert.match(rst.text, /BILI_STORAGE_UNIFIED/);
-        const gc = await runStorageGcCommand({ days: 365, dir });
-        assert.equal(gc.code, 1);
-        assert.match(gc.text, /BILI_STORAGE_UNIFIED/);
-
-        const ls = await runSessionsCommand({ sub: "ls", dir });
-        assert.equal(ls.code, 0);
-        assert.match(ls.text, /s-leg/);
-        const rm = await runSessionsCommand({ sub: "rm", target: "s-leg", dir });
-        assert.equal(rm.code, 0, rm.text);
-    } finally {
-        if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED;
-        else process.env.BILI_STORAGE_UNIFIED = prevMode;
-        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
-});

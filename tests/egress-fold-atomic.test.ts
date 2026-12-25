@@ -25,7 +25,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateRead, egressRowHighWater, diffEgressView, type EgressOp } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressRowHighWater, buildFoldOps, type EgressOp } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { egressBlockAppend, egressBlockView, EgressBlockCorruptError, type EgressBlockOp, type EgressBlockSnapshot, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import {
@@ -39,7 +39,7 @@ import {
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-fold-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 interface Harness {
     db: ReturnType<typeof openSqliteDatabase>["db"];
@@ -136,7 +136,7 @@ test("#8312-1: the fold write is atomic — message batch and block batch land t
     try {
         const S = "s-fold-atomic";
         const next = buildEgressViewRows([M("a1", "alpha"), M("b1", "bravo")], "SYS");
-        const ops = diffEgressView([], next, 0);
+        const ops = buildFoldOps([], next, 0);
         assert.ok(ops.length >= 2);
         const stamped = egressAppendFoldTurn(H.db, S, ops, now, { baseSeq: 0 }, { ops: [{ type: "I", blockId: "b1", snapshot: snap() }] });
         // message plane landed
@@ -161,7 +161,7 @@ test("#8312-2: a corrupt block batch rolls the WHOLE fold back — the message b
     try {
         const S = "s-fold-rollback";
         const next = buildEgressViewRows([M("a1", "alpha")], "SYS");
-        const ops = diffEgressView([], next, 0);
+        const ops = buildFoldOps([], next, 0);
         // D on a missing block = the corrupt-batch shape egressBlockAppendBody
         // rejects during validation (before any write inside the transaction).
         assert.throws(
