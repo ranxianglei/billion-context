@@ -97,7 +97,6 @@ async function drain(
             OPENAI_BODY,
             { url: "http://mock", headers: {} },
             createOpenaiAdapter(OPENAI_BODY),
-            buildCompressSystemPrompt(),
         )) {
             emitted.push(c);
         }

@@ -40,7 +40,7 @@ function forwarded(events: ParsedStreamEvent[]): string {
 
 async function collect(values: Array<Record<string, unknown>>, mode: "sse" | "array" = "sse"): Promise<ParsedStreamEvent[]> {
     const wire = mode === "sse" ? values.map(sse).join("") : JSON.stringify(values);
-    const adapter = createGoogleAdapter({}, undefined, undefined, "gemini-test");
+    const adapter = createGoogleAdapter({}, undefined, "gemini-test");
     const events: ParsedStreamEvent[] = [];
     for await (const event of adapter.parseStream(new Response(wire).body!, 1)) events.push(event);
     return events;

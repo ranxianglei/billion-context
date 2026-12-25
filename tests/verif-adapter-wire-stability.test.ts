@@ -99,23 +99,23 @@ const adapters = [
   {
     name: "openai",
     build: (msgs: CoreMessage[]) => {
-      const a = createOpenaiAdapter(openaiBody, CLIENT_SYS, "absorb_x");
-      return a.buildRequest(msgs, SYS, structuredClone(openaiBody));
+      const a = createOpenaiAdapter(openaiBody, "absorb_x");
+      return a.buildRequest(msgs, structuredClone(openaiBody));
     },
     bare: (msgs: CoreMessage[]) => {
-      const a = createOpenaiAdapter(openaiBody, CLIENT_SYS, "absorb_x");
-      return a.buildRequest(msgs, SYS, structuredClone(openaiBody));
+      const a = createOpenaiAdapter(openaiBody, "absorb_x");
+      return a.buildRequest(msgs, structuredClone(openaiBody));
     },
   },
   {
     name: "anthropic",
     build: (msgs: CoreMessage[]) => {
       const a = createAnthropicAdapter(anthropicBody, "client original system");
-      return a.buildRequest(msgs, SYS, structuredClone(anthropicBody));
+      return a.buildRequest(msgs, structuredClone(anthropicBody));
     },
     bare: (msgs: CoreMessage[]) => {
       const a = createAnthropicAdapter(anthropicBody, "client original system");
-      return a.buildRequest(msgs, SYS, structuredClone(anthropicBody));
+      return a.buildRequest(msgs, structuredClone(anthropicBody));
     },
   },
   {
@@ -123,23 +123,23 @@ const adapters = [
     build: (msgs: CoreMessage[]) => {
       const marks = new Map<string, { type: "ephemeral" }>([["u1", { type: "ephemeral" }], ["a3", { type: "ephemeral" }]]);
       const a = createAnthropicAdapter(anthropicBody, "client original system", "protocol", marks);
-      return a.buildRequest(msgs, SYS, structuredClone(anthropicBody));
+      return a.buildRequest(msgs, structuredClone(anthropicBody));
     },
     bare: (msgs: CoreMessage[]) => {
       const marks = new Map<string, { type: "ephemeral" }>([["u1", { type: "ephemeral" }], ["a3", { type: "ephemeral" }]]);
       const a = createAnthropicAdapter(anthropicBody, "client original system", "protocol", marks);
-      return a.buildRequest(msgs, SYS, structuredClone(anthropicBody));
+      return a.buildRequest(msgs, structuredClone(anthropicBody));
     },
   },
   {
     name: "google",
     build: (msgs: CoreMessage[]) => {
-      const a = createGoogleAdapter(googleBody, CLIENT_SYS, undefined, "gemini-2");
-      return a.buildRequest(msgs, SYS, structuredClone(googleBody));
+      const a = createGoogleAdapter(googleBody, undefined, "gemini-2");
+      return a.buildRequest(msgs, structuredClone(googleBody));
     },
     bare: (msgs: CoreMessage[]) => {
-      const a = createGoogleAdapter(googleBody, CLIENT_SYS, undefined, "gemini-2");
-      return a.buildRequest(msgs, SYS, structuredClone(googleBody));
+      const a = createGoogleAdapter(googleBody, undefined, "gemini-2");
+      return a.buildRequest(msgs, structuredClone(googleBody));
     },
   },
 ];

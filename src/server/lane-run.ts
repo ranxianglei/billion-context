@@ -107,8 +107,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     ++session.stats.requests;
 
     let clientSystem = "";
-    let flowSystem: string | undefined;
+    let flowSystem: string;
     let outboundSystem: string | undefined;
+    let systemToBook = "";
+    let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
     let processedMessages: CoreMessage[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
@@ -270,15 +272,18 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         outboundSystem = sysParts.join("\n\n");
 
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
-        let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
         const bookedSystem = outboundSystem ?? clientSystem;
-        // #9275: book a system row ONLY when this turn's client carried a system.
-        // On an omission turn the assembled head is just the bili blocks (no
-        // client system); writing it would clobber the established head the table
-        // already holds. Skip the write — the table persists the head (the diff
-        // never retires rid 0) and the read below serves it. A client that sends a
-        // system wins outright and re-stamps sys_in with its RAW.
-        const systemToBook = clientProvidedSystem ? bookedSystem : "";
+        // #9376: the table ALWAYS holds the session's system head. Book it
+        // whenever this turn declares one (a client system wins outright and
+        // re-stamps sys_in with its RAW) OR the table holds no head yet (fresh
+        // session / bootstrap): until a declaration replaces it, the assembled
+        // head IS the session's system. On an omission turn with an established
+        // head the write is skipped — the table persists the head (the diff
+        // never retires rid 0) and the read serves it (#9275). Internal
+        // fallback lanes (#8991/#9006, non-echo payload) never establish: a
+        // lane-specific head must not poison the session's.
+        const establishedHead = egressAuth !== null && egressAuth.base.some((r) => r.rid === 0);
+        systemToBook = clientProvidedSystem || (egressArmed && !establishedHead) ? bookedSystem : "";
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -286,16 +291,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 egressRecordOk = recorded !== null;
             }
         }
-        // #9229/#9275 flow-authority READ: the table's system row IS the outbound
-        // head — the table is the authority (owner ruling: "flow 表是啥渲染啥").
-        // On an omission turn the write leg books NO system row, so the
-        // established head persists in the table (the diff never retires rid 0)
-        // and readFlowSystem resolves that prior row — serving it is the #9275
-        // fix, not a stale resurrect. bookedSystem here is the re-injected full
-        // head (non-empty), so the read is trusted; undefined (no system row at
-        // all, e.g. a fresh session that never declared one) keeps the legacy
-        // assembly.
-        flowSystem = recorded !== null && bookedSystem.length > 0 ? readFlowSystem(recorded) : undefined;
         // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
         // res-done commit (the pending handle carries the intent so a failed
         // forward leaves the flag set and the retry re-CREATEs the thread). No
@@ -363,8 +358,41 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         processedMessages = [];
     }
 
+    // #9376 flow-authority READ — ONE authority per turn, no dynamic fallback
+    // (owner ruling: "flow 表是啥渲染啥"). The table's system row (rid 0) IS
+    // the outbound head:
+    //  * the table served this turn (recorded !== null — egress on, flow
+    //    healthy): render EXACTLY the table's row. A turn that booked a head
+    //    always finds it (the establish booking above; the diff never retires
+    //    rid 0) — a missing row there is an invariant fault, loud per rule 0,
+    //    never a re-rendered dynamic head beside the ledger. An omission turn
+    //    (or internal lane) that booked nothing serves the established head;
+    //    a session that never declared anything and has no blocks to speak of
+    //    gets the table's truth: "" (no system). Internal fallback lanes on a
+    //    never-established session (non-echo payload, #8991/#9006) render
+    //    their own assembled head — the pre-#9376 bytes for that corner;
+    //    they never book, so they never poison the session's head.
+    //  * no table this turn (title-gen / egress off / store absent / flow
+    //    latched-unreadable → recordCore null; an ARMED turn in that state
+    //    never gets here — resolveEgressAuthority already threw): the turn's
+    //    own assembled head, exactly the bytes the record leg would book.
+    if (recorded !== null) {
+        const fromTable = readFlowSystem(recorded);
+        if (fromTable !== undefined) {
+            flowSystem = fromTable;
+        } else if (systemToBook.length > 0) {
+            throw new EgressInvariantFaultError(`egress-system: session ${sessionId} — this turn booked a system head but the flow table came back without one; refusing to re-render a dynamic head beside the ledger (#9376)`);
+        } else if (!egressArmed) {
+            flowSystem = outboundSystem ?? clientSystem;
+        } else {
+            flowSystem = "";
+        }
+    } else {
+        flowSystem = outboundSystem ?? clientSystem;
+    }
+
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine

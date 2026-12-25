@@ -184,7 +184,7 @@ test("thinking-strip retry keeps a large history after an Anthropic 400", async 
         const body = { model: "claude-test", max_tokens: 512, stream: true };
         const chunks: Buffer[] = [];
         for await (const chunk of runCompressLoop(new Response(firstRound).body!, ctx, body,
-            { url: "http://mock", headers: {} }, createAnthropicAdapter(body), SYS_PROMPT)) {
+            { url: "http://mock", headers: {} }, createAnthropicAdapter(body))) {
             chunks.push(chunk);
         }
         assert.equal(requests.length, 2, "a neutral 400 gets the one permitted thinking-strip retry");
@@ -211,7 +211,7 @@ async function drain(
     adapter: ReturnType<typeof createResponsesAdapter> = createResponsesAdapter(),
 ): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, adapter, SYS_PROMPT)) {
+    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

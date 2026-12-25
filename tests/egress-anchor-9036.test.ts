@@ -520,7 +520,7 @@ function mockReply(anchorRid: number | null, calls: { save: number; tool: string
 
 async function drainLoop(ctx: Parameters<typeof runCompressLoop>[1], parts: string[]): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(sseFromStrings(parts), ctx, {}, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(sseFromStrings(parts), ctx, {}, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

@@ -1,30 +1,30 @@
 /**
- * #9229 — the flow table is the authority for the outbound system prompt.
+ * #9229/#9376 — the flow table is the authority for the outbound system prompt.
  *
  * The ruling: 「flow 表是啥渲染啥」. Every booked turn writes its assembled
  * outbound system into the flow table's system row (sentinel rid 0, msgid
- * `egress-system`); the outbound render now READS that row back and renders
- * its bytes as-is on all four wires. The stable-system anchor patch (#1085,
- * `stableSystemAnchor` / `BILI_STABLE_SYSTEM_ANCHOR`) is removed with it —
- * instruction drift is no longer sticky-replayed or diff-annotated at the
- * wire layer (root fix belongs client-side).
+ * egress-system); the outbound render READS that row back and renders its
+ * bytes as-is on all four wires. #9376 removed the last dynamic fallback:
+ * flowSystem is ALWAYS defined at the seam (the table row when the table
+ * served the turn, else the turn's own assembled head), and the degenerate
+ * "" (the table's truth: this session has no system) renders no system at
+ * all — the request's own system passthrough, never a re-stitched head.
  *
  * Pinned here:
  *   1. readFlowSystem picks the booked system row out of the recorded view;
- *      no row (egress off / title-gen / record gate) → undefined → legacy.
+ *      no row → undefined (the lane-run seam turns that into "" or a fault,
+ *      never a dynamic re-render).
  *   2. per-wire render with flowSystem set: anthropic whole-system string /
  *      block array keeping the client cache breakpoint; openai single leading
  *      system message; google single-part systemInstruction; responses single
  *      head developer message.
- *   3. legacy fallback (flowSystem undefined) is byte-identical to the
- *      pre-#9229 assembly (anthropic head + appendSystemText join; google
- *      all-parts instruction).
+ *   3. degenerate "" (the table's truth: no system): every wire renders NO
+ *      system — the request's own system passthrough (anthropic/google), no
+ *      injection (openai/responses). No legacy re-stitch exists any more.
  *   4. recordEgressTurn integration: the table carries the CURRENT outbound
  *      system across turns — SYS-A then a changed SYS-B overwrites rid 0 and
  *      readFlowSystem follows the table (the authority, not the client head).
- *   5. legacy fallback for openai (parts join) and responses (section join) —
- *      the pre-#9229 assembly is byte-identical on every wire.
- *   6. the deferred (#8970) PROJECTED view carries this turn's system row —
+ *   5. the deferred (#8970) PROJECTED view carries this turn's system row —
  *      the flow read consumes it exactly like a stamped view.
  */
 import { test } from "node:test";
@@ -66,8 +66,9 @@ function wireArgs(over: Partial<ToWireArgs>): ToWireArgs {
         core: [],
         nudgeText: undefined,
         model: undefined,
-        clientSystem: "",
-        systemParts: [],
+        // #9376: flowSystem is ALWAYS defined at the seam — "" is the
+        // degenerate "the table says this session has no system".
+        flowSystem: "",
         tools: [],
         parsed: {},
         session: fakeSession("9229"),
@@ -88,8 +89,8 @@ test("#9229 readFlowSystem: the booked system row (sentinel rid 0) is the sole a
     const sysRow: EgressViewRow = { rid: 0, msgid: EGRESS_SYSTEM_MSGID, tokens: 10, type: "system", role: "system", bytes: FLOW };
     const msgRow: EgressViewRow = { rid: 1, msgid: "m1", tokens: 5, type: "text", role: "user", bytes: "{}" };
     assert.equal(readFlowSystem([sysRow, msgRow]), FLOW, "the system row's bytes render as-is");
-    assert.equal(readFlowSystem([msgRow]), undefined, "no system row → legacy render");
-    assert.equal(readFlowSystem([]), undefined, "empty view → legacy render");
+    assert.equal(readFlowSystem([msgRow]), undefined, "no system row → undefined (the seam never re-renders a head)");
+    assert.equal(readFlowSystem([]), undefined, "empty view → undefined");
     // #9013: the sentinel IS the rid — an un-stamped row (no rid assigned yet)
     // is not the booked carrier.
     const unStamped: EgressViewRow = { msgid: EGRESS_SYSTEM_MSGID, tokens: 1, type: "system", role: "system", bytes: "X" };
@@ -148,43 +149,48 @@ test("#9229 responses toWire: flowSystem renders as the single head developer me
 });
 
 // ---------------------------------------------------------------------------
-// 3. legacy fallback (flowSystem undefined) — pre-#9229 assembly unchanged
+// 3. degenerate "" (#9376) — the table's truth is "no system"; NO dynamic
+//    fallback re-stitches a head on any wire.
 // ---------------------------------------------------------------------------
 
-test("#9229 legacy fallback: anthropic re-stitches client head + bili parts; google rides all parts", () => {
+test('#9376 degenerate "": the table\'s truth wins — the request\'s own system is NOT re-stitched (no fallback)', () => {
     const body = { model: "m", max_tokens: 100, messages: [{ role: "user", content: "q" }] };
     const core = CONVERTERS.anthropic.toCore(body as never, { egressPlaneOn: false }).msgs;
-    const out = CONVERTERS.anthropic.toWire(wireArgs({
-        core, parsed: body, clientSystem: "LEGACY-HEAD", systemParts: ["LEGACY-HEAD", "EXTRA-PART"],
-    }));
-    assert.equal(out["system"], "LEGACY-HEAD\n\n---\n\nEXTRA-PART", "appendSystemText string join unchanged");
+    const out = CONVERTERS.anthropic.toWire(wireArgs({ core, parsed: body, flowSystem: "" }));
+    assert.equal(out["system"], "", 'buildSystem("", undefined) = "" — no system, no legacy head');
 
-    const gBody = { contents: [{ role: "user", parts: [{ text: "q" }] }] };
-    const gCore = CONVERTERS.google.toCore(gBody as never, { egressPlaneOn: false }).msgs;
-    const gOut = CONVERTERS.google.toWire(wireArgs({
-        core: gCore, parsed: gBody, clientSystem: "LEGACY-HEAD", systemParts: ["LEGACY-HEAD", "EXTRA-PART"],
-    }));
-    assert.deepEqual(gOut["systemInstruction"], { parts: [{ text: "LEGACY-HEAD" }, { text: "EXTRA-PART" }] });
+    const withSys = { model: "m", max_tokens: 100, system: "CLIENT-RAW", messages: [{ role: "user", content: "q" }] };
+    const wsCore = CONVERTERS.anthropic.toCore(withSys as never, { egressPlaneOn: false }).msgs;
+    const wsOut = CONVERTERS.anthropic.toWire(wireArgs({ core: wsCore, parsed: withSys, flowSystem: "" }));
+    assert.equal(wsOut["system"], "", 'buildSystem("", "CLIENT-RAW") = "" — the table says no system; the request\'s own head is never a source (#9376)');
 });
 
-test("#9229 legacy fallback: openai rides all parts as one system message; responses joins them as sections", () => {
+test('#9376 degenerate "": openai injects NO system message; responses injects NO developer message', () => {
     const body = { model: "m", messages: [{ role: "user", content: "q" }] };
     const core = CONVERTERS.openai.toCore(body as never, { egressPlaneOn: false }).msgs;
-    const out = CONVERTERS.openai.toWire(wireArgs({
-        core, parsed: body, clientSystem: "LEGACY-HEAD", systemParts: ["LEGACY-HEAD", "EXTRA-PART"],
-    }));
-    const messages = out["messages"] as Array<{ role: string; content: unknown }>;
-    assert.equal(messages[0]["role"], "system");
-    assert.equal(messages[0]["content"], "LEGACY-HEAD\n\nEXTRA-PART", "the parts join is unchanged");
+    const out = CONVERTERS.openai.toWire(wireArgs({ core, parsed: body, flowSystem: "" }));
+    const messages = out["messages"] as Array<{ role: string }>;
+    assert.equal(messages[0]["role"], "user", "no leading system message is injected");
+    assert.ok(!messages.some((m) => m["role"] === "system"), "no system message at all");
 
     const rBody = { model: "m", input: [{ type: "message", role: "user", content: "q" }] };
     const rCore = CONVERTERS.responses.toCore(rBody as never, { egressPlaneOn: false }).msgs;
-    const rOut = CONVERTERS.responses.toWire(wireArgs({
-        core: rCore, parsed: rBody, clientSystem: "LEGACY-HEAD", systemParts: ["LEGACY-HEAD", "EXTRA-PART"],
-    }));
-    const input = rOut["input"] as Array<{ type: string; role: string; content: unknown }>;
-    assert.equal(input[0]["role"], "developer");
-    assert.equal(input[0]["content"], "LEGACY-HEAD\n\n---\n\nEXTRA-PART", "the section join is unchanged");
+    const rOut = CONVERTERS.responses.toWire(wireArgs({ core: rCore, parsed: rBody, flowSystem: "" }));
+    const input = rOut["input"] as Array<{ type: string; role: string }>;
+    assert.equal(input[0]["role"], "user", "no head developer message is injected");
+    assert.ok(!input.some((i) => i["role"] === "developer"), "no developer message at all");
+});
+
+test('#9376 degenerate "": google renders NO systemInstruction — the request\'s own instruction is never a source (#9376)', () => {
+    const body = { contents: [{ role: "user", parts: [{ text: "q" }] }] };
+    const core = CONVERTERS.google.toCore(body as never, { egressPlaneOn: false }).msgs;
+    const out = CONVERTERS.google.toWire(wireArgs({ core, parsed: body, flowSystem: "" }));
+    assert.equal(out["systemInstruction"], undefined, "absent instruction stays absent — nothing is synthesized");
+
+    const withSys = { contents: [{ role: "user", parts: [{ text: "q" }] }], systemInstruction: { parts: [{ text: "CLIENT-RAW" }] } };
+    const wsCore = CONVERTERS.google.toCore(withSys as never, { egressPlaneOn: false }).msgs;
+    const wsOut = CONVERTERS.google.toWire(wireArgs({ core: wsCore, parsed: withSys, flowSystem: "" }));
+    assert.equal(wsOut["systemInstruction"], undefined, 'the table\'s truth (no system) wins — no instruction, no request fallback');
 });
 
 // ---------------------------------------------------------------------------
@@ -211,7 +217,7 @@ test("#9229 recordEgressTurn integration: SYS-A then a changed SYS-B — rid 0 i
     assert.equal(readFlowSystem(view2), "SYS-B", "the changed system overwrites rid 0 — the table is the authority");
 
     const view3 = recordEgressTurn({ store: st, sessionId: "sess-9229-no-system", prev: undefined, conversation: [M("m1", "q1")], systemText: "", nowMs: 1000 });
-    assert.equal(readFlowSystem(view3), undefined, "no system text → no system row → legacy render");
+    assert.equal(readFlowSystem(view3), undefined, 'no system text → no system row (the seam renders "" — the table\'s truth)');
 });
 
 test("#9229 deferred (#8970) booking: the PROJECTED view carries this turn's system row — the flow read consumes it like a stamped view", { timeout: 60_000 }, () => {

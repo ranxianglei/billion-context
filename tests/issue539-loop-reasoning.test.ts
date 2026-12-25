@@ -116,9 +116,9 @@ test("#539: acp-loop re-request echoes reasoning_content on the proxy-tool assis
 
     const probe = reFetchProbe(() => new Response(REFETCH_DONE, { status: 200, headers: SSEHeaders }));
     try {
-        const adapter = createOpenaiAdapter(OPENAI_BODY, systemText);
+        const adapter = createOpenaiAdapter(OPENAI_BODY);
         const ctx = { core, config, messages: processed, session, log: () => {}, protocol: "openai" as const };
-        for await (const _c of runCompressLoop(new Response(ROUND1_STATUS, { status: 200 }).body!, ctx, OPENAI_BODY, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt(config as unknown as Prompts))) { /* drain */ }
+        for await (const _c of runCompressLoop(new Response(ROUND1_STATUS, { status: 200 }).body!, ctx, OPENAI_BODY, { url: "http://mock", headers: {} }, adapter)) { /* drain */ }
     } finally {
         probe.restore();
     }
@@ -182,7 +182,7 @@ test("#539 compress-variant: current-round reasoning_content survives hideConsum
     // — mirror tests/loop-compress.test.ts withRefs so the compress range resolves.
     session.state.messageRefs = assignRefs(processed, { existing: emptyRefMap(), nextIndex: 0 }).map;
     try {
-        const adapter = createOpenaiAdapter(body, systemText);
+        const adapter = createOpenaiAdapter(body);
         const ctx = {
             core, config,
             messages: processed,
@@ -200,7 +200,7 @@ test("#539 compress-variant: current-round reasoning_content survives hideConsum
                 return [...t.messages, ...records];
             },
         };
-        for await (const _c of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt(config as unknown as Prompts))) { /* drain */ }
+        for await (const _c of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter)) { /* drain */ }
     } finally {
         probe.restore();
     }
@@ -233,9 +233,9 @@ test("#539 follow-up: rejected re-request (non-transient 4xx, OpenAI) propagates
     const probe = reFetchProbe(() => new Response(JSON.stringify({ error: { message: "policy rejection, not transient" } }), { status: 400 }));
     let out = "";
     try {
-        const adapter = createOpenaiAdapter(OPENAI_BODY, systemText);
+        const adapter = createOpenaiAdapter(OPENAI_BODY);
         const ctx = { core, config, messages: processed, session, log: () => {}, protocol: "openai" as const };
-        for await (const c of runCompressLoop(new Response(ROUND1_STATUS, { status: 200 }).body!, ctx, OPENAI_BODY, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt(config as unknown as Prompts))) out += c.toString();
+        for await (const c of runCompressLoop(new Response(ROUND1_STATUS, { status: 200 }).body!, ctx, OPENAI_BODY, { url: "http://mock", headers: {} }, adapter)) out += c.toString();
     } finally {
         probe.restore();
     }

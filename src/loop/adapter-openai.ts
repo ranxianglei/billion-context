@@ -193,7 +193,7 @@ function openaiCachedTokens(u: Record<string, unknown>): number | null {
     return null;
 }
 
-export function createOpenaiAdapter(requestBody: Record<string, unknown>, clientSystem?: string, absorbName?: string, errorShape: "protocol" | "completion" = "protocol", flowSystem?: string): CompressLoopAdapter {
+export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorbName?: string, errorShape: "protocol" | "completion" = "protocol", flowSystem: string = ""): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? "unknown";
     // OpenAI clients opt into the trailing usage frame with
     // stream_options.include_usage. bili forces the upstream option on for its
@@ -278,22 +278,21 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, client
         );
 
     return {
-        buildRequest(coreMessages, systemPrompt, body) {
+        buildRequest(coreMessages, body) {
             // Kernel 0.0.37 hoists the leading system/developer prefix out of
             // the openai fold space (fingerprints must not depend on host
             // runtime state), so coreMessages no longer carries it — re-inject
-            // the CLIENT's original system ahead of the compress prompt,
-            // mirroring the anthropic adapter's anthropicSystem path.
+            // the system head ahead of the conversation, mirroring the
+            // anthropic adapter's system path.
             // #4166: re-voice ONLY bili's own summary carriers; client-origin
             // mid system/developer cores re-emit verbatim (rawOpenaiMessage
             // sidecar) and must match the prepare lane byte-for-byte.
             const messages = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(coreMessages, (m) => isRenderedSummaryMessage(m))));
-            // #9229: flow-table authority — when the lane booked a system row,
-            // round-2 renders that exact text (byte-identical to the steady
-            // wire's head — #6922 seam parity); legacy assembly otherwise.
-            const withSys = injectOpenaiSystem(messages, flowSystem !== undefined
-                ? [flowSystem]
-                : [clientSystem, systemPrompt].filter((p): p is string => typeof p === "string" && p.length > 0));
+            // #9229/#9376: flow-table authority — round-2 renders the SAME
+            // system head the steady wire renders (byte-identical — #6922 seam
+            // parity). No dynamic fallback: "" (the table's truth: no system)
+            // injects nothing.
+            const withSys = injectOpenaiSystem(messages, flowSystem.length > 0 ? [flowSystem] : []);
             return { ...body, messages: withSys };
         },
 

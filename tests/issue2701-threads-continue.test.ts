@@ -129,7 +129,6 @@ async function drain(
             requestBody,
             { url: "http://mock", headers: {} },
             adapter,
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(chunk);
         }

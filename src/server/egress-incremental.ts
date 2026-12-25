@@ -353,8 +353,10 @@ function extractBodySystemText(
     if (protocol === "google") {
         // mirror googleSystemText (kernel/src/wire/google.ts:74) on the synth-
         // decoded systemInstruction (googleSystemText is not re-exported from
-        // the wire index, so inline the same join).
-        const si = synth.systemInstruction as { parts?: Array<{ text?: unknown }> } | undefined;
+        // the wire index, so inline the same join — including the #9376
+        // bare-string lift).
+        const si = synth.systemInstruction as { parts?: Array<{ text?: unknown }> } | string | undefined;
+        if (typeof si === "string") return si;
         const parts = si?.parts;
         if (!Array.isArray(parts)) return "";
         const texts: string[] = [];

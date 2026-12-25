@@ -60,7 +60,7 @@ import {
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
-import { appendSystemText, hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
+import { hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
 import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
@@ -70,7 +70,6 @@ import {
     responsesToCoreWithToolImages as responsesToCore,
 } from "../responses-tool-output.js";
 import { repairResponsesAssistantOrdering } from "./responses-ordering.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
@@ -119,11 +118,12 @@ const googleAdapter: WireLaneAdapter = {
         let contents: GoogleContent[] = coreToGoogle(a.core as BiliMessage[], { model: a.model });
         if (a.nudgeText !== undefined) contents = appendGoogleNudge(contents, a.nudgeText, a.model);
         const src = a.parsed as GoogleRequestBody;
-        // #9229: flow-table authority — the booked system row renders as-is;
-        // the legacy path re-stitches client head + bili parts (unchanged).
-        const extraParts = a.systemParts.slice(a.clientSystem ? 1 : 0);
-        const legacyInstruction = extraParts.length > 0 ? { parts: a.systemParts.map((text) => ({ text })) } : src.systemInstruction;
-        const systemInstruction = a.flowSystem !== undefined ? { parts: [{ text: a.flowSystem }] } : legacyInstruction;
+        // #9229/#9376: flow-table authority — the system head renders as-is;
+        // "" (the table's truth: no system) renders NO instruction. The
+        // request's own instruction is never a source (#9376: no fallback) —
+        // every reachable "" state coincides with an absent instruction (a
+        // client-sent system books a table row before the render).
+        const systemInstruction = a.flowSystem.length > 0 ? { parts: [{ text: a.flowSystem }] } : undefined;
         return { ...src, contents, tools: a.tools, systemInstruction };
     },
     buildTools: (a: BuildToolsArgs) => {
@@ -155,7 +155,7 @@ const googleAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
-        google: { system: a.clientSystem, model: a.model },
+        google: { model: a.model },
         renderTags: a.renderStrategy,
     }),
 };
@@ -197,6 +197,7 @@ export function prepareGoogleCountTokens(
             protocol: "google",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
@@ -210,6 +211,7 @@ export function prepareGoogleCountTokens(
             protocol: "google",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     }
 }
@@ -300,25 +302,14 @@ const anthropicAdapter: WireLaneAdapter = {
         // [#2864] diagnostic: a signed thinking pair lost between inbound and
         // outbound is a replayable-asset violation worth one warn per episode.
         warnAnthropicThinkingPairs((src.messages ?? []) as unknown[], messages, a.log, a.session.id);
-        // #9229: flow-table authority — when the booked view carries the system
-        // row, its text IS the outbound head, rendered as-is. The table holds
-        // ONE flat string, so a client array head collapses to a single text
-        // block carrying the FIRST client cache_control (later blocks'
-        // breakpoints are not preserved — inherent to "render what the table
-        // says"). Without a booked row the legacy path applies: the client's
-        // head rides byte-exact (an array stays an array — never flattened,
-        // never mutated); bili's parts append as a trailing block.
-        let system: AnthropicRequestBody["system"];
-        if (a.flowSystem !== undefined) {
-            system = buildSystem(a.flowSystem, src.system);
-        } else {
-            const fresh = extractSystem(src.system) ?? "";
-            const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
-            const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
-                ? a.systemParts.slice(1)
-                : a.systemParts;
-            system = appendSystemText(biliParts.join("\n\n"), head);
-        }
+        // #9229/#9376: flow-table authority — the system head (the table's row
+        // when the table served the turn, else this turn's assembled head)
+        // renders as-is. The head is ONE flat string, so a client array head
+        // collapses to a single text block carrying the FIRST client
+        // cache_control (later blocks' breakpoints are not preserved —
+        // inherent to "render what the table says"). "" (the table's truth:
+        // no system) renders no system.
+        let system: AnthropicRequestBody["system"] = buildSystem(a.flowSystem, src.system);
         // #1637/#1876: stamp bili's fallback breakpoint — only when the client
         // does not manage its own caching (client marks win, never doubled).
         system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
@@ -419,8 +410,9 @@ const openaiAdapter: WireLaneAdapter = {
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as OpenAIRequestBody;
         let messages: OpenAIMessage[] = coreToOpenai(systemToUser(a.core as BiliMessage[], (m) => isRenderedSummaryMessage(m)));
-        // #9229: flow-table authority — the booked system row renders as-is.
-        messages = injectOpenaiSystem(messages, a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts);
+        // #9229/#9376: flow-table authority — the system head is ONE part.
+        // "" (the table's truth: no system) injects nothing.
+        messages = injectOpenaiSystem(messages, a.flowSystem.length > 0 ? [a.flowSystem] : []);
         if (a.nudgeText !== undefined) messages = [...messages, { role: "user", content: a.nudgeText }];
         messages = hardenOpenaiAssistantContent(messages);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
@@ -451,7 +443,6 @@ const openaiAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
-        openaiSystemText: a.clientSystem,
         renderTags: a.renderStrategy,
         reasoningBlank: a.reasoningBlank,
     }),
@@ -522,13 +513,11 @@ const responsesAdapter: WireLaneAdapter = {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
         rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
-        // developer message: the assembled system parts joined responses-style
-        // and injected at the head role. #9229: the booked flow-table system
-        // row renders as-is when present.
-        const devParts = a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts.filter((s) => s && s.length > 0);
-        if (devParts.length > 0) {
-            const devContent = joinResponsesSystemSections(devParts);
-            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], devContent, projection?.headRole ?? "developer");
+        // developer message: the system head injected at the head role.
+        // #9229/#9376: the flow-table system row renders as-is when the table
+        // served the turn. "" (the table's truth: no system) injects nothing.
+        if (a.flowSystem.length > 0) {
+            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], a.flowSystem, projection?.headRole ?? "developer");
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {
@@ -626,6 +615,7 @@ export function prepareResponsesCompact(
         protocol: "responses",
         stream: parsed.stream === true,
         compressInjected: false,
+        flowSystem: "",
         resetAfterSuccess: true,
     };
 }

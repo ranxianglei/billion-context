@@ -135,7 +135,6 @@ test("#5495: unsigned thinking on an anthropic lane replays verbatim on the comp
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) {
             out += chunk.toString();
         }
@@ -165,7 +164,6 @@ test("#5495: same replay on the acp_status path (both proxy-tool append sites sh
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) { /* drain */ }
     } finally {
         probe.restore();
@@ -207,7 +205,6 @@ test("#5495 negative control: a round that SAW a signature keeps the requirement
             { model: "claude-test", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) { /* drain */ }
     } finally {
         probe.restore();
@@ -239,7 +236,6 @@ test("#5495: 'must be passed back' 400 propagates — no degraded strip-retry, l
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) {
             out += chunk.toString();
         }
@@ -271,7 +267,6 @@ test("#5495 contrast: a neutral 400 still gets the degraded strip-retry (exclusi
             { model: "claude-test", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) { /* drain */ }
     } finally {
         probe.restore();

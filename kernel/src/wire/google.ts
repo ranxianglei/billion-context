@@ -72,7 +72,14 @@ export type GoogleFlat = { msgs: BiliMessage[]; systemText: string };
  *  prompt from the rebuilt wire. The adapter re-injects it as
  *  `systemInstruction` at egress. */
 export function googleSystemText(body: GoogleRequestBody): string {
-  const parts = body.systemInstruction?.parts;
+  // #9376: a bare-string instruction carries the same system dimension as
+  // the {parts} form — lift it too. The flow table is the render authority:
+  // a system that never lands in systemText escapes the table (it rides the
+  // request passthrough instead) and the table-rendered head would silently
+  // drop it.
+  const si: GoogleSystemInstruction | string | undefined = body.systemInstruction;
+  if (typeof si === "string") return si;
+  const parts = si?.parts;
   if (!Array.isArray(parts)) return "";
   const texts: string[] = [];
   for (const part of parts) {

@@ -10,7 +10,7 @@ import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorM
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { type CompressionCore, type Config, type CoreMessage, buildBlockOpsSystemPrompt, defaultCountTokens, defaultPrompts, resolveOutputSteeringConfig } from "acp-kernel";
+import { type CompressionCore, type Config, type CoreMessage, defaultCountTokens, resolveOutputSteeringConfig } from "acp-kernel";
 import { type BiliMessage } from "acp-kernel/wire";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
 import { APIG_RESIGN_SCHEME, resignApig } from "../apig-resign.js";
@@ -26,13 +26,9 @@ import { builtinCompatRoles, builtinRoleRestorePoints, withRestoredRoles } from 
 import { compressLoopAnthropicJson } from "../compress-loop-anthropic.js";
 import { compressLoopResponsesJson } from "../compress-loop-responses.js";
 import { resolveCompress } from "../compress-settings.js";
-import { buildAbsorbSystemPrompt, buildCompressHybridSystemPrompt, buildCompressSystemPrompt, withMarkerIntegrityNote, withMcpDialectNote, withProjectAttribution, withSummaryBudgetNote } from "../compress-tool.js";
-import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { findRoute, resolveDeclaredProtocol, resolveV1EgressDialect, type ProxyOptions } from "../config.js";
 import { makeContinuationRefetch } from "../degenerate-retry.js";
 import { dumpRejectedBody } from "../error-dump.js";
-import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { fakeBufCap, injectFakeCompletionHint, isFakeCompletion, maxFakeCompletionRetries } from "../fake-completion.js";
 import { fetchWithTimeout, fetchWithTransportRetry } from "../fetch-util.js";
 import { applyEgressTransforms, type EgressTransformBase } from "../egress-transforms.js";
@@ -77,7 +73,7 @@ import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputB
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
-import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
+import { effectiveAbsorbBlock } from "./lane-config.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
 import { prependAcpTagToWire, appendAnchorToWire } from "./acp-tag-wire.js";
@@ -2737,10 +2733,6 @@ async function forwardCapturedInner(
             // loop re-request forks at the absorb section (prefix-cache break).
             const egMode = prepared.session.metadata["egressAuthority"] === true;
             const absorbActive = absorbBlock?.enabled === true && opts.compress.injectTool && !textProtocol && !egMode;
-            // #5765 cache-seam parity: the block-ops section rides the round-2
-            // rebuild exactly like the steady prepare* paths (hybrid lane on
-            // text protocol — it is a function tool there).
-            const blockOpsActive = effectiveBlockOpsEnabled(prepared.pluginMode === true, config, opts.compress.blockOps) && opts.compress.injectTool;
             // #9235: the round-2 re-render is a plane feed too — but it CANNOT arm
             // egressPlaneOn: prepared.originalMessages may carry pre-upgrade log
             // rows without ledgerSeq stamps, and arming would 500 the re-request on
@@ -2748,53 +2740,19 @@ async function forwardCapturedInner(
             // truncate node ALONE (no clip, no latch replay) without the tripwires;
             // egMode is the same session-level signal the absorb guard above uses.
             const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, reasoningBlank: prepared.reasoningBlank, emergencyTruncateDisabled: egMode ? true : undefined };
-            // Cache-seam: the compress<->absorb join must be byte-identical to
-            // the steady prepare* paths. The Responses wire joins its system
-            // sections with the "---" divider (see joinResponsesSystemSections,
-            // #6922) — round-2 must reuse the SAME helper or the developer
-            // element forks at the boundary-note position on every fold and the
-            // upstream prefix re-bills everything after it. Every OTHER steady
-            // wire joins the absorb section with a plain "\n\n" (sysParts.join /
-            // injectSystem parts join), so the non-responses rebuild keeps that
-            // historical "\n\n" glue (probes P1-P3 verified byte parity there).
-            const absorbSection = absorbActive
-                ? buildAbsorbSystemPrompt(absorbToolName(loopConfig))
-                : "";
-            const blockOpsSection = blockOpsActive
-                ? buildBlockOpsSystemPrompt(textProtocol ? "hybrid" : "function")
-                : "";
+            // #9376: the round-2 system head is NO LONGER re-assembled here —
+            // prepared.flowSystem (the flow-table row the steady path rendered,
+            // or this turn's assembled head when no table served it) is handed
+            // to the adapter and rendered as-is, byte-identical to the steady
+            // wire by construction (#6922 F2 seam). The old dual assembly
+            // (this file re-stitching compress/absorb/block-ops/boundary notes
+            // into a systemPrompt) is deleted: one authority, no drift surface.
             const visibilityMarkers = resolveCompress(opts.routes, route?.rewrittenUrl, (parsedReq as { model?: string }).model ?? prepared.model, opts.compress).visibilityMarkers ?? true;
-            // #3298 cache-seam parity: every steady prepare* path appends the
-            // project-attribution outermost, so the round-2 rebuild must too or
-            // the head bytes drift at every fold.
-            // absorbSection sits OUTSIDE withProjectAttribution: every steady
-            // prepare* path appends the attribution to the compress prompt and
-            // only THEN pushes the absorb section (sysParts order). Nesting it
-            // inside flipped the two sections on round-2 and broke the
-            // system-element prefix at every fold (cache-seam-probes P1+P2/P3).
-            // #4344: the round-2 rebuild threads the MCP-dialect note inside the
-            // same nesting for byte-parity with the steady prepare paths. Round-2
-            // is proxy-loop-only today (proxy mode never sets the flag — bili
-            // injects the bare tools there), so `prepared.mcpDialectNote === true`
-            // is the explicit seam, not a live branch yet.
-            // #4305 cache-seam parity: the standing generation-boundary note sits
-            // between the compress prompt and the absorb section on every steady
-            // prepare* path — the round-2 rebuild must keep that exact order or
-            // the system-element prefix forks at every fold of an affected session.
-            const genBoundaryNote = detectGenerationBoundary(prepared.session, prepared.originalMessages, log) ? GENERATION_BOUNDARY_NOTE : "";
-            const baseSystemPrompt = withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(textProtocol ? buildCompressHybridSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)), "hybrid")) : buildCompressSystemPrompt(prepared.prompts ?? defaultPrompts, messageTimestampSections(conversationPromptSections(prepared.surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), prepared.mcpDialectNote === true, blockOpsActive));
-            // #6922: Responses goes through the shared section joiner (the
-            // steady prepare-responses path calls the very same function), so
-            // section order AND separators can no longer drift between the two
-            // builders. Non-responses keeps the historical plain-\n\n glue.
-            const systemPrompt = prepared.protocol === "responses"
-                ? joinResponsesSystemSections([baseSystemPrompt, genBoundaryNote, absorbSection, blockOpsSection].filter(s => s !== ""))
-                : baseSystemPrompt + (genBoundaryNote ? `\n\n${genBoundaryNote}` : "") + (absorbSection ? `\n\n${absorbSection}` : "") + (blockOpsSection ? `\n\n${blockOpsSection}` : "");
             // #1295: commandcode keeps the internal protocol "openai" (request
             // shape is openai-completions) but speaks bare JSONL on the wire.
             const adapter = prepared.commandcode
-                ? createCommandcodeAdapter(parsedReq, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.flowSystem)
-                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, prepared.openaiSystemText, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive, prepared.flowSystem);
+                ? createCommandcodeAdapter(parsedReq, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.flowSystem)
+                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive, prepared.flowSystem);
             // #564/#2627: separator slots for the CURRENT round's body, refreshed
             // by each fold. The loop reads this through `ctx.separatorSlots` so the
             // continuity judge sees the same producer record prepare sees.
@@ -2877,7 +2835,6 @@ async function forwardCapturedInner(
                 // single adoption point or parseStream sees no candidates.
                 { url: upstreamUrl, headers: reqHeaders, model: throttleModel, wireTransform, resign: applyResign, egress: (b) => runEgress(b, "loop", reqHeaders), responseStreamTransform: v1Active ? v1UnwrapStream : undefined },
                 adapter,
-                systemPrompt,
                 clientAbort.signal,
             );
             let protocolFragmentWarned = false;

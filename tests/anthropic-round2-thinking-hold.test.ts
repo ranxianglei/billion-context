@@ -241,7 +241,6 @@ async function drainRound2(
             body,
             { url: "http://mock", headers: {} },
             createAnthropicAdapter(body),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(c);
         }
