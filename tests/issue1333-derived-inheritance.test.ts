@@ -21,6 +21,16 @@ import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
 
+// #9444: two hermeticity pins. (1) The e2e derived-inheritance fold subtests run
+// the OFF-plane preflight path; with the egress plane DEFAULT-ON
+// (src/knobs.ts egressPlaneGateOn) the h_ tripwire (kernel/src/refs.ts, e1cc05ea7)
+// leaves refs unassigned → no ranges → no folded block. (2) #2986 scans for *.json
+// session files to assert derivedFromSessionId durability, but the pure-SQLite
+// default (5a80e2b8e) writes index-only; enable the dual-write JSON writer so the
+// lineage is observable on disk.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+process.env.BILI_STORAGE_JSON_WRITER = "1";
+
 /**
  * #1333: pi RLM inline spawns create DERIVED sessions — the child's pi
  * session header names its parent (parentSession = path of the parent

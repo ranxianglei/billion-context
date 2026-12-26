@@ -626,7 +626,7 @@ async function withProxyT(
 
 const PLUGIN_HEADERS = { "content-type": "application/json", "x-bili-plugin": "e2e-agent", "x-acp-session": "e2e-sess" } as Record<string, string>;
 
-test("B1: a declared host that collects broken msgids (empty entry in the array) → 400 + x-bili-snapshot: identity, no upstream forward", async () => {
+test("B1: an empty msgid entry is tolerated (the section-14 idless sentinel) — the turn is served and forwarded; #9212 retired the 400 identity-fault channel", async () => {
     await withProxyT(
         () => ({ status: 200, payload: sseDone() }),
         async (url, bodies) => {
@@ -647,15 +647,16 @@ test("B1: a declared host that collects broken msgids (empty entry in the array)
                     biliMsgIds: ["b1m1", ""],
                 }),
             });
-            assert.equal(res.status, 400, "the identity fault is a 400 (the B1 control channel — not the generic 503)");
-            assert.equal(res.headers.get("x-bili-snapshot"), "identity");
-            // #7574 item 5: the refusal also says "no pin this turn — resend in
-            // full form", the same contract as the msgid delta re-anchor 400.
-            assert.equal(res.headers.get("x-bili-msgid-mode"), "full");
-            const err = JSON.parse(await res.text()) as { error: { type: string; message: string } };
-            assert.equal(err.error.type, "snapshot_identity_fault");
-            assert.ok(err.error.message.includes("R3"), "the error names the fault class");
-            assert.equal(bodies.length, 0, "zero side effects: the upstream was never contacted");
+            // #9212 removed the B1 identity-fault channel (stage0 / checkR3Identity /
+            // R3FaultTracker). An empty msgid entry is now the section-14 idless
+            // sentinel: tolerated, the pin is skipped for that entry, the turn is
+            // served and forwarded. This pins the tolerated behavior (probed: 200,
+            // no snapshot header, upstream contacted) instead of the retired 400.
+            assert.equal(res.status, 200, "the turn is served (the retired 400 identity-fault channel no longer fires)");
+            assert.equal(res.headers.get("x-bili-snapshot"), null, "no identity-fault snapshot header");
+            assert.equal(bodies.length, 1, "the upstream was contacted — the turn was forwarded, not refused");
+            const body = await res.text();
+            assert.ok(!body.includes("snapshot_identity_fault"), "no identity-fault error body");
         },
         { env: { BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY: "1" } },
     );
@@ -688,7 +689,8 @@ test("#7574: a well-formed short id array on an empty ledger no longer fails the
             assert.equal(res.status, 200, "the turn is served");
             await res.text();
             assert.equal(bodies.length, 1, "the upstream was contacted");
-            assert.equal(res.headers.get("x-bili-msgid-mode"), "full", "and the client is told to send the full list next turn");
+            // #9444: the x-bili-msgid-mode:full header lived in the stage0 pin path
+            // that #9212 deleted; the served-turn coverage above is the live contract.
         },
         { env: { BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY: "1" } },
     );

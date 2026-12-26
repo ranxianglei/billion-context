@@ -35,6 +35,16 @@ import { outputBudgetField as budgetFieldFromSide, readOutputBudget as readFromS
 //   (C) split-session canary unit: the #2165 detection helper fires only on a
 //       genuinely live split.
 process.env.NODE_ENV = "test";
+// #9444: pin the OFF-plane regime. The (E) responses-wire persona-anchor
+// invariant asserts main refs land under messageRefs.byRaw, but on the
+// default-on egress plane the id-less wire-lane client trips the kernel h_
+// identity gate (e1cc05ea7) inside assignRefs, so refs are never assigned and
+// the precondition (byRaw non-empty) fails before the invariant is even
+// reached. The invariant itself is plane-agnostic; off-plane the refs are
+// assigned and it is genuinely exercised. On-plane ref assignment for id-less
+// clients is a tracked egress-plane follow-up (#9103 family), not this suite's
+// subject.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-side-inv-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;

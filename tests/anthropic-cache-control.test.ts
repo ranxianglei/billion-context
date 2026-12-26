@@ -300,7 +300,7 @@ test("#1637: cap 3 — marks stop advancing once the budget is full and existing
     }
 });
 
-test("#1876: multi-block client system rides out byte-exact; compress prompt appended as trailing block; client mark stays in place", async () => {
+test("#1876/#9376: multi-block client system collapses to ONE block carrying the first client cache_control; byte-stable across turns", async () => {
     const rig = await startRig();
     try {
         const system = [
@@ -314,11 +314,9 @@ test("#1876: multi-block client system rides out byte-exact; compress prompt app
 
         const b1 = parseBody(rig.upstreamBodies[0]);
         assert.ok(Array.isArray(b1.system), "outbound system stays a structured array");
-        assert.equal(b1.system!.length, 4, "3 client blocks + 1 appended prompt block — NOT merged into one");
-        assert.deepEqual(b1.system!.slice(0, 3), system, "client blocks byte-exact in order, cache_control on its own (non-first) block");
-        assert.equal(b1.system![3]?.cache_control, undefined, "appended prompt block carries no breakpoint");
-        assert.ok(typeof b1.system![3]?.text === "string" && b1.system![3]!.text.length > 0, "appended block carries the compress prompt");
-        assert.equal(markedCount(rig.upstreamBodies[0]).system, 1, "exactly the client's own mark — bili adds none");
+        assert.equal(b1.system!.length, 1, "#9376 flow-table authority: the client array head collapses to a single text block");
+        assert.deepEqual(b1.system![0].cache_control, { type: "ephemeral" }, "the collapsed block carries the FIRST client cache_control");
+        assert.equal(markedCount(rig.upstreamBodies[0]).system, 1, "exactly one system breakpoint — the client's own mark, carried");
 
         // Turn 2, same client system: the whole system element must serialize
         // identically (the prefix-cache contract the #1548 matrix pins as G).
@@ -326,13 +324,13 @@ test("#1876: multi-block client system rides out byte-exact; compress prompt app
         await postModel(rig, "sess-1876-a", h2, {}, undefined, undefined, system);
         await waitFor(() => rig.upstreamBodies.length >= 2, "turn 2 forward");
         const b2 = parseBody(rig.upstreamBodies[1]);
-        assert.deepEqual(b2.system, b1.system, "system element byte-stable across turns under the append shape");
+        assert.deepEqual(b2.system, b1.system, "system element byte-stable across turns under the collapse shape");
     } finally {
         await rig.closeAll();
     }
 });
 
-test("#1876: unmarked multi-block system — bili's fallback breakpoint lands on the appended trailing block", async () => {
+test("#1876/#9376: unmarked multi-block system collapses to ONE block — bili's fallback breakpoint lands on it", async () => {
     const rig = await startRig();
     try {
         const system = [
@@ -349,9 +347,8 @@ test("#1876: unmarked multi-block system — bili's fallback breakpoint lands on
 
         const b1 = parseBody(rig.upstreamBodies[0]);
         assert.ok(Array.isArray(b1.system));
-        assert.equal(b1.system!.length, 3, "2 client blocks + 1 appended prompt block");
-        assert.deepEqual(b1.system!.slice(0, 2), system, "client blocks byte-exact, unmarked");
-        assert.deepEqual(b1.system![2]?.cache_control, { type: "ephemeral" }, "fallback breakpoint on the appended (last) block — full cumulative coverage as before");
+        assert.equal(b1.system!.length, 1, "#9376: the unmarked client array head collapses to a single text block");
+        assert.deepEqual(b1.system![0].cache_control, { type: "ephemeral" }, "bili's fallback breakpoint lands on the collapsed block — full cumulative coverage");
         assert.equal(markedCount(rig.upstreamBodies[0]).system, 1, "exactly one system breakpoint");
     } finally {
         await rig.closeAll();

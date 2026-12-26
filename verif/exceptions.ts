@@ -84,4 +84,11 @@ export const EXCEPTIONS: readonly SubsetException[] = [
     reason:
       "process.env.ACP_REASONING_KEEP read — process-wide config constant, modeled as a fixed symbolic boolean, never mutated inside the guarded scope.",
   },
+  {
+    file: "kernel/src/compress.ts",
+    code: "INHERITANCE",
+    detail: "extends/implements",
+    reason:
+      "#9160 incremental turn input — the export interface ProcessTurnIncrementalInput extends ProcessTurnInput is a type-level interface extension adding two type-only fields (ledgerView + the assign-refs protection sets). TypeScript interfaces are erased at compile time, so a HeritageClause here has no runtime construct for the symbolic executor to verify. The subset guard flags the extends keyword syntactically without distinguishing type-level interface inheritance from class implementation; it carries no runtime semantics and is orthogonal to every verified cache/coverage invariant. The guard can be taught to skip interface (type-only) heritage once translator coverage grows.",
+  },
 ];

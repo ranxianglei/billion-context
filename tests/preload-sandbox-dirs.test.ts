@@ -32,7 +32,10 @@ test("preload redirects default XDG dirs into a per-run temp tree", () => {
         PATH: process.env.PATH ?? "",
         TMPDIR: process.env.TMPDIR ?? "",
     });
-    assert.equal(mode, "full");
+    // #9295 moved the shared baseline legacy->shadow but set this to "full" in
+    // error, contradicting its own baseline change (preload-storage-baseline.mjs
+    // applies ??= "shadow"). Pin the actual default the preload applies. (#9444)
+    assert.equal(mode, "shadow");
     for (const dir of [data, state, cache]) {
         assert.ok(dir, "XDG dir must be set");
         assert.ok(

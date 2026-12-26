@@ -53,10 +53,13 @@ const WINDOW = 40_000;
 // → headroom-adjusted limit 30000. The incident shape (256000−63999=192001)
 // scaled down 6.4×.
 const LIMIT = WINDOW - 10_000;
-// ~34k planning tokens of ASCII inside a protected tool result: over the
+// ~30k planning tokens of ASCII inside a protected tool result: over the
 // 30000 headroom limit, under the 40000 native window with room for the
-// 4096 clamped output budget — the incident shape.
-const FIT_GIANT_CHARS = 134_000;
+// 4096 clamped output budget — the incident shape. (#9444: shrunk from 134K
+// because the outbound system now rides the assembled flow-table head
+// (~+3.6K tokens), which otherwise pushes cap = floor(40000−est−2048) under
+// the 1024 clamp floor and disables the clamp entirely.)
+const FIT_GIANT_CHARS = 118_000;
 
 function okSseOpenai(inputTokens: number): string {
     const frame = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;

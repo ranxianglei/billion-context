@@ -41,7 +41,14 @@ function writeGeneration(logPath: string, at: number, bytes: number, counter: st
     const dir = path.join(archiveOf(logPath), `${generationStamp(at)}-${pid}-${counter}`);
     fs.mkdirSync(dir, { recursive: true, mode: LOG_DIR_MODE });
     const file = path.join(dir, "bili.log");
-    const head = `${new Date(at).toISOString().slice(0, 23)} [info] [v=0] seal ${counter}\n`;
+    // #9444: stamp the head in LOCAL wall clock (same shape as src/logger.ts
+    // logTimestamp), not UTC-minus-Z: firstStamp Date.parse()s a zone-less stamp
+    // as LOCAL, so a UTC stamp reads 8h older under TZ=Asia/Shanghai and inflates
+    // the measured span past the 48h target.
+    const d = new Date(at);
+    const z = (n: number, w = 2): string => String(n).padStart(w, "0");
+    const stamp = `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}T${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}.${z(d.getMilliseconds(), 3)}`;
+    const head = `${stamp} [info] [v=0] seal ${counter}\n`;
     fs.writeFileSync(file, head + "x".repeat(Math.max(0, bytes - head.length)));
     return file;
 }

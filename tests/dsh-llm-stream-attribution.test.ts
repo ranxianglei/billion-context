@@ -628,7 +628,7 @@ test("side dispatches (declared purpose) ride verbatim; the main turn rides the 
             // to [anchor + delta] (anchor = the last dir="res" element, re-derived
             // from the conversation). The conversation below carries a res-tagged
             // anchor mid-branch so the cut is observable (pre-anchor prefix drops).
-            const resTagged = { role: "assistant", content: `\x3cacp dir="res" tokens="2" type="text"\x3em00002\x3c/acp\x3eold answer` };
+            const resTagged = { role: "assistant", content: `\x3cacp dir="res" tokens="2" type="text"\x3em00002\x3c/acp\x3eold answer\x3cbili-anchor rid="2"\x3e\x3c/bili-anchor\x3e` };
             const hostMsgs = [
                 { id: "u1", role: "user", content: "old question", timestamp: 1 },
                 { id: "a1", role: "assistant", content: "old answer", timestamp: 2 },

@@ -16,6 +16,12 @@ after(() => envKeys.forEach((key, i) => {
 }));
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
+// #9444: the memory-tool round folds via the off-plane compress path. With the
+// egress plane DEFAULT-ON (src/knobs.ts egressPlaneGateOn) the h_ tripwire
+// (kernel/src/refs.ts, e1cc05ea7) leaves refs unassigned, so the fold call's
+// ranges come out undefined ("missing range bounds"). Pin the plane off so the
+// suite exercises the off-plane fold it was written for.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");

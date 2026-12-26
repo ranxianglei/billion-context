@@ -57,6 +57,14 @@ import { test, type TestContext } from "node:test";
 import { rmrf } from "./tmp-rm.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
+// #9444: the restart-survival fold is the OFF-plane preflight path (deterministic
+// digest regime, EMERGENCY_FOLD_COVERAGE). The egress plane is DEFAULT-ON
+// (src/knobs.ts egressPlaneGateOn) and the h_ tripwire (kernel/src/refs.ts,
+// e1cc05ea7) leaves refs unassigned on unstamped wire → no ranges → the 6 MiB
+// fiber forwards raw ("fold never engaged"). The eg-mode over-window fold trigger
+// is a known #9103 follow-up. Pin the plane off so the suite pins the off-plane
+// fold it was written for; the spawned proxy children inherit this via ...process.env.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // ---- tunables --------------------------------------------------------------------
 

@@ -31,6 +31,14 @@ const root = mkdtempSync(join(tmpdir(), "bili-invariant-judge-"));
 test.after(() => rmSync(root, { recursive: true, force: true }));
 for (const key of ["HOME", "APPHOME", "HERMES_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = root;
 process.env.NODE_ENV = "test";
+// #9444: this suite pins the OFF-plane preflight-fold path (I2 live-path fold
+// within 60 turns on an 8K window + #4401 range resolution). The egress plane
+// is DEFAULT-ON since the 2026-12-09 owner ruling (src/knobs.ts egressPlaneGateOn)
+// and the h_ tripwire (kernel/src/refs.ts, widened by e1cc05ea7) makes unstamped
+// wire refs throw on-plane, so refs are never assigned → no compressible ranges →
+// nothing to fold (the eg-mode over-window fold trigger is a known #9103
+// follow-up). Opt the plane out so the suite tests the off-plane fold it pins.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // Deterministic PRNG so CI runs are reproducible (tests must not rely on luck).
 function mulberry32(seed: number): () => number {
