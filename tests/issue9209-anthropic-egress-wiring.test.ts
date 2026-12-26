@@ -134,6 +134,7 @@ test("#9209 toWire: adjacent directives are collapsed at the seam and the collap
         opts: {} as ProxyOptions,
         config: defaultConfig(100_000),
         upstreamOrigin: "http://127.0.0.1",
+        strictEchoArmed: false,
         log: cap.log,
     });
     const messages = outBody["messages"] as WireMsg[];
@@ -173,6 +174,7 @@ test("#9209 toWire: a signed thinking pair lost between inbound and outbound is 
         opts: {} as ProxyOptions,
         config: defaultConfig(100_000),
         upstreamOrigin: "http://127.0.0.1",
+        strictEchoArmed: false,
         log: cap.log,
     });
     assert.ok(

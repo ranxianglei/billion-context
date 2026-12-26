@@ -112,12 +112,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     delete parsed[MSG_SEQS_BODY_FIELD];
 
     // #762/#1027: strict-echo criterion — ONE evaluation per turn, shared by the
-    // reasoning-blank gate and the decide side-body args (learned flag OR
-    // deepseek upstream origin OR deepseek model id). The outbound wire repair
-    // (#9436) lives inside the protocol adapters: ToWireArgs already carries
-    // session/upstreamOrigin/parsed, so the openai/responses toWire paths
-    // re-derive the same criterion from their own args — no wire shape and no
-    // protocol branch in this spine.
+    // reasoning-blank gate, the decide side-body args, AND the outbound toWire
+    // (learned flag OR deepseek upstream origin OR deepseek model id). The
+    // outbound wire repair (#9436) lives inside the protocol adapters: they
+    // consume this resolved fact (handed down through ToWireArgs) — no wire
+    // shape and no protocol branch in this spine, and no second evaluation.
     const strictEchoArmed = isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed));
 
     // Title-gen detection is per-wire (budget field differs); defaults to max_tokens <= 200.
@@ -495,8 +494,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
-
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine

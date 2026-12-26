@@ -43,6 +43,7 @@ function baseArgs(overrides: Partial<ToWireArgs>): ToWireArgs {
         opts: {},
         config: {},
         upstreamOrigin: "http://127.0.0.1:1",
+        strictEchoArmed: false,
         log: () => {},
         ...overrides,
     } as unknown as ToWireArgs;

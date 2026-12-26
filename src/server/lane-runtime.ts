@@ -105,6 +105,12 @@ export interface ToWireArgs {
     opts: ProxyOptions;
     config: Config;
     upstreamOrigin: string;
+    /** #762/#9436: the strict-echo decision, resolved ONCE per turn by the
+     *  spine (lane-run) and handed down — the same resolved fact the decide
+     *  side-body receives via DecideSideBodyArgs. Adapters consume it; they
+     *  never re-derive it (single source of truth: one evaluation of
+     *  isStrictReasoningEcho per turn, not one per adapter). */
+    strictEchoArmed: boolean;
     log: (level: string, msg: string) => void;
     /**
      * Protocol-specific state produced by `toCore` and handed back to
