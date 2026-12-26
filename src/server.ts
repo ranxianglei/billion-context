@@ -3683,7 +3683,7 @@ export async function runNudgeDecision(args: {
  *  preflight could not fix it, so the proxy answers with a structured error
  *  instead of forwarding a guaranteed-400 payload (wasted quota + retry
  *  storms). */
-interface PreflightFailFast {
+export interface PreflightFailFast {
     failFast: true;
     status: number;
     message: string;
