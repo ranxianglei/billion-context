@@ -4394,11 +4394,16 @@ async function handleRequest(
                 // previous_response_id, so non-responses protocols never reach it.
                 const continuationRefold = pendingForward.prepared
                     ? async (): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
-                          resetResponsesWireTail(session);
                           // Same server-side re-prepare mark as the overflow hook
                           // (#8784): the captured envelope is re-injected and the
-                          // create/replay fences stay skipped.
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, undefined, true));
+                          // create/replay fences stay skipped. The reset lives
+                          // INSIDE the session lock so a concurrent turn cannot
+                          // re-record a live wire tail between the reset and the
+                          // re-prepare (#9392 review).
+                          const next = await withSessionLock(session, () => {
+                              resetResponsesWireTail(session);
+                              return runPreparedPipeline!(false, undefined, true);
+                          });
                           if (!next || String(next.body) === String(pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;

@@ -2035,8 +2035,19 @@ export async function* runCompressLoop(
         // observed real upstream response ids). Harmless when the delta lane is
         // inactive (eg OFF): the recorded tail is simply never read.
         if (ctx.protocol === "responses") {
-            for (const id of adapter.threadResponseIds?.() ?? []) {
-                recordResponsesWireTail(ctx.session, id);
+            // #9392: the wire tail persists via setSessionExt, which throws
+            // through liveShadow() when persistence is disabled or the store is
+            // proven-corrupt — the plugin.ts re-anchor stamp guards the same way.
+            // This runs in the generation finally: an unguarded throw would kill
+            // the whole turn (and skip the activeClearTimer cleanup below). A lost
+            // tail record is safe — the next responses turn simply re-anchors with
+            // a full CREATE. Loud log, never silent (rule 0).
+            try {
+                for (const id of adapter.threadResponseIds?.() ?? []) {
+                    recordResponsesWireTail(ctx.session, id);
+                }
+            } catch (tailErr) {
+                loggerLog("error", `[${ctx.session.id ?? "unknown"}] responses wire-tail record FAILED (${String(tailErr)}) — turn unaffected; the next responses turn re-anchors with a full CREATE`);
             }
         }
         if (activeClearTimer) {

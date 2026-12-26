@@ -2021,7 +2021,10 @@ async function forwardCapturedInner(
     // latest error answers below verbatim. One attempt, no retry loop. The
     // gate mirrors the overflow block above: a 400/404 with a response body on
     // a live client socket, plus the wire body carrying a previous_response_id
-    // (only a delta-lane CONTINUE carries one).
+    // (normally only a delta-lane CONTINUE carries one; with the egress plane
+    // off a client-supplied stale id can ride along too — harmless, since the
+    // trigger is the upstream's OWN rejection and recovery is one bounded full
+    // CREATE resend).
     if (
         continuationRefold &&
         prepared?.session &&
@@ -2053,31 +2056,42 @@ async function forwardCapturedInner(
             };
             if (isContinuationRejection(contRejText)) {
                 log("info", `[${contSessionId}] responses continuation rejected (status=${upstreamResult.response.status}) — re-anchoring with a full CREATE resend within the same request (#9392)`);
-                const refolded = await continuationRefold().catch(() => null);
-                if (refolded) {
-                    const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
-                    const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(retryBody) }, undefined, clientAbort.signal);
-                    upstreamResult.clearTimer();
-                    if (retried.response.ok) {
-                        wireBody = retryBody; // the accepted body is the next wire base
-                        upstreamResult = retried;
-                        prepared = refolded.prepared;
-                        log("info", `[${contSessionId}] responses continuation self-heal accepted — upstream chain re-anchored (full CREATE)`);
-                    } else {
-                        // The re-anchored CREATE was rejected too — pass the
-                        // latest error through, buffered so the error path reads
-                        // it verbatim.
-                        const retryText = retried.response.body
-                            ? await readStreamToBuffer(retried.response.body).then(body => body.toString("utf8"), () => "")
-                            : "";
-                        upstreamResult = {
-                            ...retried,
-                            response: new Response(retryText, {
-                                status: retried.response.status,
-                                statusText: retried.response.statusText,
-                                headers: new Headers(retried.response.headers),
-                            }),
-                        };
+                // Same abort gate + swallow shape as the overflow resend above:
+                // if the client already left, or the retry transport itself
+                // fails, the buffered 404 below still answers the request
+                // verbatim rather than a transport fault replacing the upstream
+                // verdict (#9392 review, MAJOR-2).
+                if (!clientAbort.signal.aborted) {
+                    try {
+                        const refolded = await continuationRefold().catch(() => null);
+                        if (refolded) {
+                            const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
+                            const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(retryBody) }, undefined, clientAbort.signal);
+                            upstreamResult.clearTimer();
+                            if (retried.response.ok) {
+                                wireBody = retryBody; // the accepted body is the next wire base
+                                upstreamResult = retried;
+                                prepared = refolded.prepared;
+                                log("info", `[${contSessionId}] responses continuation self-heal accepted — upstream chain re-anchored (full CREATE)`);
+                            } else {
+                                // The re-anchored CREATE was rejected too — pass the
+                                // latest error through, buffered so the error path reads
+                                // it verbatim.
+                                const retryText = retried.response.body
+                                    ? await readStreamToBuffer(retried.response.body).then(body => body.toString("utf8"), () => "")
+                                    : "";
+                                upstreamResult = {
+                                    ...retried,
+                                    response: new Response(retryText, {
+                                        status: retried.response.status,
+                                        statusText: retried.response.statusText,
+                                        headers: new Headers(retried.response.headers),
+                                    }),
+                                };
+                            }
+                        }
+                    } catch {
+                        // The most recent buffered rejection answers below.
                     }
                 }
             }
