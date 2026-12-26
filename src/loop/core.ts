@@ -113,6 +113,46 @@ export function buildVisibilityMarker(toolName: string, result: string): string 
     return `\n${icon} [ACP] ${inner}\n`;
 }
 
+// #8629: Anthropic rejects a request whose final assistant content ends
+// with trailing whitespace. The loop builds its own continuation bodies
+// (failed-proxy recovery receipt, marker/prose tails), so trimming only
+// the inbound client body (#8625) never sees them: the receipt marker
+// ends in "\n" by construction and the re-request 400s, killing the turn.
+// Trim the trailing text of the final assistant message at the loop send
+// chokepoint, dropping text blocks that empty out and the message itself
+// when nothing remains. Non-text tail blocks (tool_use, signed thinking)
+// stop the walk untouched, and a message carrying tool_calls is never
+// dropped: its placeholder keeps the calls from being orphaned.
+export function trimLoopFinalAssistantTail(body: Record<string, unknown>): void {
+    const messages = body.messages;
+    if (!Array.isArray(messages) || messages.length === 0) return;
+    const last = messages[messages.length - 1] as Record<string, unknown> | null;
+    if (last === null || typeof last !== "object" || Array.isArray(last) || last.role !== "assistant") return;
+    const hasToolCalls = Array.isArray(last.tool_calls) && last.tool_calls.length > 0;
+    if (typeof last.content === "string") {
+        const trimmed = last.content.trimEnd();
+        if (trimmed.length > 0) {
+            last.content = trimmed;
+        } else if (!hasToolCalls) {
+            messages.pop();
+        }
+        return;
+    }
+    if (!Array.isArray(last.content)) return;
+    for (let k = last.content.length - 1; k >= 0; k--) {
+        const part = last.content[k] as Record<string, unknown> | null;
+        if (part === null || typeof part !== "object" || Array.isArray(part) || typeof part.text !== "string") break;
+        if (part.type !== undefined && part.type !== "text") break;
+        const trimmed = part.text.trimEnd();
+        if (trimmed.length > 0) {
+            part.text = trimmed;
+            break;
+        }
+        last.content.splice(k, 1);
+    }
+    if (last.content.length === 0 && !hasToolCalls) messages.pop();
+}
+
 // #3302 (Ask 6): accumulate endpoint values from failed compress receipts and
 // report the first endpoint that saw ≥2 distinct values — the probe-family
 // signature. Pure so it is unit-testable without driving a full loop.
@@ -585,6 +625,10 @@ export async function* runCompressLoop(
     const seenMarkers = new Set<string>();
 
     const fetchUpstream = async (body: Record<string, unknown>) => {
+        // #8629: loop-built continuation bodies can end on an assistant
+        // receipt/marker tail with trailing whitespace; trim before the
+        // wire transform so every loop send carries the fix.
+        trimLoopFinalAssistantTail(body);
         // #1592-family seam forensics: remember the body actually sent so the
         // next usage settle can pair it with the previous one (LCP on miss).
         // #2131: also hand over the exact message count — bodies above the
