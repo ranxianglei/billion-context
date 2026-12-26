@@ -4,6 +4,7 @@ import type { ResponsesRequestBody } from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
 import { fetchWithTimeout, type FetchOptions } from "./fetch-util.js";
+import { isLoopbackUpstreamUrl } from "./util.js";
 import { egressPlaneGateOn, limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
@@ -12,7 +13,7 @@ import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "
 import { RESPONSE_NOT_FOUND_RE } from "./server/responses-delta-lane.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
-import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
+import { connectionNamedHeaders, isBiliPluginProtocolHeader, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
 import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings, sseEventData } from "./sse-util.js";
 import type { WsBridgeCodec, WsBridgeContext, WsBridgeSession } from "./ws-bridge.js";
@@ -122,9 +123,9 @@ function describeEventType(frame: unknown): string {
 // #2359: Azure OpenAI caps custom request headers on the WS upgrade (documented
 // 10). Bili's forwarded x-bili-* metadata (already consumed at ingress) plus
 // OpenCode's own x-* headers push a typical handshake past it, so the gateway
-// closes with 1011 before any event. Strip bili-internal headers at final egress
-// to *.openai.azure.com ONLY — auth + OpenCode headers stay intact, and every
-// other host keeps its existing forwarding/chaining behavior byte-for-byte.
+// closes with 1011 before any event. Azure gets a wider sweep (every x-bili-*
+// is stripped); all hosts already lose the plugin-protocol headers in
+// finalizeResponsesWsUpstreamHeaders (#8981).
 function isAzureOpenAiHost(url: string): boolean {
     try {
         return new URL(url).hostname.toLowerCase().endsWith(".openai.azure.com");
@@ -134,15 +135,18 @@ function isAzureOpenAiHost(url: string): boolean {
 }
 
 /** Final wire header set for an upstream Responses WebSocket upgrade: drop
- *  hop-by-hop + sec-websocket- markers, strip codex's own remote-compaction
- *  beta feature (#3073: parity with the HTTP forward path — probe and turn
- *  must present the same surface), then (azure only) the consumed x-bili-*
- *  metadata. Exported so the exact egress decision — including the #2359 azure
- *  custom-header-cap strip — is asserted directly rather than via a permissive
- *  round-trip mock. */
+ *  hop-by-hop + sec-websocket- markers and, toward an external host, the
+ *  ingress-only x-bili-plugin* protocol headers (#8981: parity with
+ *  buildForwardTarget; loopback keeps them, #9273). Strip codex's own
+ *  remote-compaction beta feature (#3073: parity with the HTTP forward path
+ *  — probe and turn must present the same surface), then (azure only) the
+ *  remaining consumed x-bili-* metadata. Exported so the exact egress
+ *  decision — including the #2359 azure custom-header-cap strip — is asserted
+ *  directly rather than via a permissive round-trip mock. */
 export function finalizeResponsesWsUpstreamHeaders(url: string, rawHeaders: FetchOptions["headers"]): Record<string, string> {
     const headers = Object.fromEntries(new Headers(rawHeaders).entries());
-    for (const key of Object.keys(headers)) if (UPSTREAM_HOP_HEADERS.has(key) || key.startsWith("sec-websocket-")) delete headers[key];
+    const external = !isLoopbackUpstreamUrl(url);
+    for (const key of Object.keys(headers)) if (UPSTREAM_HOP_HEADERS.has(key) || (external && isBiliPluginProtocolHeader(key)) || key.startsWith("sec-websocket-")) delete headers[key];
     stripRemoteCompactionBetaFeature(headers);
     if (isAzureOpenAiHost(url)) for (const key of Object.keys(headers)) if (key.startsWith("x-bili-")) delete headers[key];
     return headers;

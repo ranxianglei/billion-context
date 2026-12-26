@@ -74,6 +74,17 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     "expect",
 ]);
 
+// #8981: host↔bili protocol headers, consumed at ingress only. Matches the
+// bare x-bili-plugin head and the x-bili-plugin-* family. Both egress
+// chokepoints (buildForwardTarget and finalizeResponsesWsUpstreamHeaders)
+// strip them toward EXTERNAL upstreams; a loopback upstream keeps them — it
+// is the local trust domain and may group the conversation by them (#9273).
+// x-bili-hop / x-bili-tunnel and x-session-id are not part of this family.
+export function isBiliPluginProtocolHeader(name: string): boolean {
+    const lower = name.toLowerCase();
+    return lower === "x-bili-plugin" || lower.startsWith("x-bili-plugin-");
+}
+
 // content-encoding is end-to-end (RFC 9110 §7.2), NOT hop-by-hop — but the two
 // directions need opposite treatment. RESPONSES: Node's fetch transparently
 // decodes compressed bodies, so the upstream's encoding marker must not reach
