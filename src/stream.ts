@@ -2132,10 +2132,14 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
     let requestText: string | undefined;
     for (const blk of newContent) {
         const t = (blk as { type?: string; text?: string }).text;
-        // #9484: gate — disarmed machine leaves the block text untouched.
-        if (tagEchoStripArmed() && typeof t === "string" && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
+        // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only
+        // (marker lines / bili artifacts), streaming parity.
+        const stripArmed = tagEchoStripArmed();
+        if (typeof t === "string"
+            && ((stripArmed && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t))))
+                || (!stripArmed && (containsMarkerLineText(t) || containsBiliInternalText(t))))) {
             ctx.log(`[tag-echo] stripped: non-stream model output ACP echo (render tags/markers/internal artifacts): ${t.slice(0, 120).replace(/\n/g, " ")}`);
-            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined);
+            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed && stripArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined, !stripArmed);
         }
     }
     return body;

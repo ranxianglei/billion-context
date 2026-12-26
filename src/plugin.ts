@@ -5982,18 +5982,21 @@ export async function pipePluginResponsesWithStrip(
                         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
-                        // #9484: while the strip machine is disarmed (egress plane
-                        // on, switch off — the default) nothing gets stripped, so the
-                        // "stripped an echo" flag and the echo-driven rebuild must not
-                        // fire on echo SHAPE alone; the text rides through as visible
-                        // prose and the degenerate gate sees it there.
+                        // #9484: while the SHAPE machine is disarmed (egress plane
+                        // on, switch off — the default) the echo-SHAPE flag and the
+                        // shape-driven rebuild must not fire on echo SHAPE alone; the
+                        // render-tag text rides through as visible prose and the
+                        // degenerate gate sees it there. The EXACT-grammar channels
+                        // (marker lines / bili artifacts) still strip and still set
+                        // the flag — streaming parity.
                         const stripArmed = tagEchoStripArmed();
                         const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission);
+                        const exactHit = !stripArmed && (containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr));
+                        const hadEchoText = (stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission)) || exactHit;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
-                        if (rebuild) evOut = stripArmed ? stripResponsesText(ev, dropEmission, requestText) : ev;
+                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText, !stripArmed);
                         rewriteRetryIds(evOut);
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
@@ -6021,13 +6024,15 @@ export async function pipePluginResponsesWithStrip(
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
                         // #9484: see the done-family twin above — disarmed machine ⇒
-                        // no echo-shaped rebuild, no "stripped" claim.
+                        // no echo-SHAPE rebuild, no "stripped" claim; the exact-
+                        // grammar channels still strip and still set the flag.
                         const stripArmed = tagEchoStripArmed();
                         const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission);
+                        const exactHit = !stripArmed && (containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr));
+                        const hadEchoText = (stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission)) || exactHit;
                         if (hadEchoText) sawStrippedEcho = true;
                         let rebuild = hadEchoText || retryRewritePending();
-                        const evOut = rebuild && stripArmed ? stripResponsesText(ev, dropEmission, requestText) : ev;
+                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText, !stripArmed) : ev;
                         const response = evOut.response as Record<string, unknown> | undefined;
                         // Some providers send answer prose only in the final projection.
                         if (type === "response.completed" && !answerProse.trim() && Array.isArray(response?.output)) {
@@ -6353,7 +6358,7 @@ function rebuildEvent(rawEvent: string, ev: Record<string, unknown>): string {
 // `thought:true` reasoning parts share that one field. Mirrors
 // stripOpenaiChatText / stripAnthropicText; mutates in place (the returned
 // reference is the input's).
-function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string): T {
+function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
     const candidates = o["candidates"];
@@ -6376,7 +6381,7 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
                     return part["thought"] !== true
                         && !(typeof part["thoughtSignature"] === "string" && part["thoughtSignature"].length > 0)
                         && typeof part["text"] === "string"
-                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText) }
+                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText, exactOnly) }
                         : p;
                 }),
             },
@@ -6387,14 +6392,14 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
 
 // Without `alt=sse` a Gemini streaming response is a JSON ARRAY of the same
 // chunk objects, so the non-stream strip applies to each element as well.
-function stripGoogleText<T>(obj: T, drop: boolean = false, requestText?: string): T {
+function stripGoogleText<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (Array.isArray(obj)) {
         obj.forEach((c) => {
-            stripGoogleChunk(c, drop, requestText);
+            stripGoogleChunk(c, drop, requestText, exactOnly);
         });
         return obj;
     }
-    return stripGoogleChunk(obj, drop, requestText);
+    return stripGoogleChunk(obj, drop, requestText, exactOnly);
 }
 
 export async function pipePluginJson(
@@ -6490,21 +6495,23 @@ export async function pipePluginJson(
         // tool-call emission written as prose — the raw-body probe is
         // escape-tolerant so it fires on the serialized JSON too.
         // #9484: the whole-body strip rides the same gate as the streaming
-        // machine — disarmed (egress plane on, switch off) ⇒ JSON bodies ride
-        // through byte-for-byte, echo shape and all. The emission probe rides
-        // the same gate (review n2): no shape scan at all when disarmed.
+        // machine — disarmed (egress plane on, switch off) ⇒ the SHAPE machine
+        // is off (no emission probe, no render-tag guess — review n2), but the
+        // exact-grammar channels (marker lines / bili artifacts) still strip,
+        // streaming parity.
         const stripArmed = tagEchoStripArmed();
         const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(text);
-        if (json && stripArmed && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+        if (json && ((stripArmed && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) || (!stripArmed && (containsMarkerLineText(text) || containsBiliInternalText(text))))) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in
         // place, so this composes with the #408 usage backfill above — one
         // parse, one reserialize.
-        json = protocol === "responses" ? stripResponsesText(json, dropEmission, requestText)
-            : protocol === "anthropic" ? stripAnthropicText(json, dropEmission, requestText)
-            : protocol === "google" ? stripGoogleText(json, dropEmission, requestText)
-            : stripOpenaiChatText(json, dropEmission, requestText);
+        const exactOnly = !stripArmed;
+        json = protocol === "responses" ? stripResponsesText(json, dropEmission, requestText, exactOnly)
+            : protocol === "anthropic" ? stripAnthropicText(json, dropEmission, requestText, exactOnly)
+            : protocol === "google" ? stripGoogleText(json, dropEmission, requestText, exactOnly)
+            : stripOpenaiChatText(json, dropEmission, requestText, exactOnly);
         mutated = true;
     }
     if (json && !res.destroyed) {

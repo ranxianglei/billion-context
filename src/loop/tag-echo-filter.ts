@@ -478,7 +478,17 @@ function laterChannelAttested(text: string): boolean {
  *  carries the input-side evidence computed once on the ORIGINAL text
  *  (#4106); `out !== text` adds this pass's own earlier-channel removals as
  *  evidence. */
-function stripPass(text: string, dropToolCallEmission: boolean, requestText: string | undefined, attested: boolean): string {
+function stripPass(text: string, dropToolCallEmission: boolean, requestText: string | undefined, attested: boolean, exactOnly = false): string {
+    // #9484: exactOnly — the residue of the strip when the SHAPE machine is
+    // disarmed (eg mode default). Only the two EXACT-GRAMMAR channels run:
+    // the MARKER_LINE regex (emoji-anchored, requires a literal "[ACP]" at
+    // line start) and the bili artifact literals. Neither guesses shapes —
+    // and both stay ON when disarmed, mirroring the streaming composition
+    // where createMarkerLineFilter + createBiliArtifactFilter are ungated
+    // next to the gated tag-echo machine.
+    if (exactOnly) {
+        return stripBiliArtifacts(text.replace(MARKER_LINE, ""));
+    }
     // A whole-field tool-call emission first: the field IS the call, so the
     // span goes whole (see toolCallEmissionSpan). Gated by the caller; the
     // m00885 echo check keeps a span the user asked to be emitted verbatim.
@@ -576,12 +586,15 @@ const STRIP_PASS_CAP = 8;
  *  stable bytes). Beyond the cap — attacker-shaped fields layering more
  *  cross-stage exposures than this deep — the walk stops and keeps its
  *  residue; a repeated call may peel further (the CPU bound outranks
- *  completeness there, see the STRIP_PASS_CAP note above). */
-export function stripAcpTags(text: string, dropToolCallEmission = false, requestText?: string): string {
-    const attested = laterChannelAttested(text);
+ *  completeness there, see the STRIP_PASS_CAP note above). `exactOnly` (#9484)
+ *  runs ONLY the exact-grammar channels (marker lines + bili artifacts) — the
+ *  shape machine stays off; the whole-body sites pass it when the eg-mode gate
+ *  disarms the machine. */
+export function stripAcpTags(text: string, dropToolCallEmission = false, requestText?: string, exactOnly = false): string {
+    const attested = exactOnly ? false : laterChannelAttested(text);
     let out = text;
     for (let i = 0; i < STRIP_PASS_CAP; i++) {
-        const next = stripPass(out, dropToolCallEmission, requestText, attested);
+        const next = stripPass(out, dropToolCallEmission, requestText, attested, exactOnly);
         if (next === out) return out;
         out = next;
     }
@@ -1755,17 +1768,17 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
     };
 }
 
-function stripParts(content: unknown, drop: boolean, requestText?: string): unknown {
+function stripParts(content: unknown, drop: boolean, requestText?: string, exactOnly = false): unknown {
     if (!Array.isArray(content)) return content;
     return content.map((part) => {
         if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
-            return { ...(part as Record<string, unknown>), text: stripAcpTags((part as Record<string, unknown>).text as string, drop, requestText) };
+            return { ...(part as Record<string, unknown>), text: stripAcpTags((part as Record<string, unknown>).text as string, drop, requestText, exactOnly) };
         }
         return part;
     });
 }
 
-function stripItemContent(it: unknown, drop: boolean, requestText?: string): unknown {
+function stripItemContent(it: unknown, drop: boolean, requestText?: string, exactOnly = false): unknown {
     if (!it || typeof it !== "object") return it;
     const io = it as Record<string, unknown>;
     let out: Record<string, unknown> | undefined;
@@ -1773,7 +1786,7 @@ function stripItemContent(it: unknown, drop: boolean, requestText?: string): unk
         out ??= { ...io };
         out[k] = v;
     };
-    if (Array.isArray(io.content)) set("content", stripParts(io.content, drop, requestText));
+    if (Array.isArray(io.content)) set("content", stripParts(io.content, drop, requestText, exactOnly));
     // Unified ACP invariant: reasoning summaries are the thinking channel —
     // byte-verbatim, never rewritten (matches stripOpenaiChatText leaving
     // reasoning_content alone and the adapters' identity filters).
@@ -1781,8 +1794,8 @@ function stripItemContent(it: unknown, drop: boolean, requestText?: string): unk
     return out ?? it;
 }
 
-function stripIfString(v: unknown, drop: boolean, requestText?: string): unknown {
-    return typeof v === "string" ? stripAcpTags(v, drop, requestText) : v;
+function stripIfString(v: unknown, drop: boolean, requestText?: string, exactOnly = false): unknown {
+    return typeof v === "string" ? stripAcpTags(v, drop, requestText, exactOnly) : v;
 }
 
 // Plugin-passthrough parity for the OpenAI chat-completions wire (issue #14:
@@ -1794,7 +1807,7 @@ function stripIfString(v: unknown, drop: boolean, requestText?: string): unknown
 // execute/persist, so a shape-based false positive would silently corrupt
 // data — only model prose is stripped. Mutates in place, mirroring
 // stripResponsesText.
-export function stripOpenaiChatText<T>(obj: T, drop: boolean = false, requestText?: string): T {
+export function stripOpenaiChatText<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
     if (!Array.isArray(o["choices"])) return obj;
@@ -1805,7 +1818,7 @@ export function stripOpenaiChatText<T>(obj: T, drop: boolean = false, requestTex
             const h = ch[holder];
             if (h && typeof h === "object") {
                 const hh = { ...(h as Record<string, unknown>) };
-                hh["content"] = stripIfString(hh["content"], drop, requestText);
+                hh["content"] = stripIfString(hh["content"], drop, requestText, exactOnly);
                 // Unified ACP invariant (owner directive, #2229): the
                 // thinking/reasoning channel is byte-verbatim — it is the
                 // model's private channel, not prose, and reasoning replay
@@ -1825,13 +1838,13 @@ export function stripOpenaiChatText<T>(obj: T, drop: boolean = false, requestTex
 // (#1960/KDD#10): they are verified against their signature on replay, so any
 // rewrite desyncs them and bricks the session — matching the loop adapters'
 // "prose filters never touch thinking" treatment. Mutates in place.
-export function stripAnthropicText<T>(obj: T, drop: boolean = false, requestText?: string): T {
+export function stripAnthropicText<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
     const d = o["delta"];
     if (d && typeof d === "object") {
         const dd = { ...(d as Record<string, unknown>) };
-        dd["text"] = stripIfString(dd["text"], drop, requestText);
+        dd["text"] = stripIfString(dd["text"], drop, requestText, exactOnly);
         o["delta"] = dd;
     }
     if (Array.isArray(o["content"])) {
@@ -1839,7 +1852,7 @@ export function stripAnthropicText<T>(obj: T, drop: boolean = false, requestText
             if (!c || typeof c !== "object") return c;
             const cc = c as Record<string, unknown>;
             if (typeof cc["text"] !== "string") return c;
-            return { ...cc, text: stripIfString(cc["text"], drop, requestText) };
+            return { ...cc, text: stripIfString(cc["text"], drop, requestText, exactOnly) };
         });
     }
     return obj;
@@ -1853,25 +1866,25 @@ export function stripAnthropicText<T>(obj: T, drop: boolean = false, requestText
 // fragment carriers) are deliberately untouched (#1039): they carry user
 // intent that hosts execute/persist, so a shape-based false positive would
 // silently corrupt data — only model prose is stripped.
-export function stripResponsesText<T>(obj: T, drop: boolean = false, requestText?: string): T {
+export function stripResponsesText<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
-    if (typeof o.text === "string") o.text = stripAcpTags(o.text, drop, requestText);
+    if (typeof o.text === "string") o.text = stripAcpTags(o.text, drop, requestText, exactOnly);
     if (o.part && typeof o.part === "object" && typeof (o.part as Record<string, unknown>).text === "string") {
-        o.part = { ...(o.part as Record<string, unknown>), text: stripAcpTags((o.part as Record<string, unknown>).text as string, drop, requestText) };
+        o.part = { ...(o.part as Record<string, unknown>), text: stripAcpTags((o.part as Record<string, unknown>).text as string, drop, requestText, exactOnly) };
     }
     if (o.item && typeof o.item === "object") {
-        o.item = stripItemContent(o.item, drop, requestText);
+        o.item = stripItemContent(o.item, drop, requestText, exactOnly);
     }
     if (o.response && typeof o.response === "object") {
         const resp = { ...(o.response as Record<string, unknown>) };
         if (Array.isArray(resp.output)) {
-            resp.output = (resp.output as unknown[]).map((it) => stripItemContent(it, drop, requestText));
+            resp.output = (resp.output as unknown[]).map((it) => stripItemContent(it, drop, requestText, exactOnly));
         }
         o.response = resp;
     }
     if (Array.isArray(o.output)) {
-        o.output = (o.output as unknown[]).map((it) => stripItemContent(it, drop, requestText));
+        o.output = (o.output as unknown[]).map((it) => stripItemContent(it, drop, requestText, exactOnly));
     }
     return obj;
 }

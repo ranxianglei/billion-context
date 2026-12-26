@@ -628,8 +628,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // this fallthrough — strip on detection like the message
                         // branches above (stripResponsesText never touches tool
                         // argument fields).
-                        // #9484: gate — disarmed ⇒ the raw event rides through.
-                        const chunk = (tagEchoStripArmed() && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                        // channels only (marker lines / bili artifacts), streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (
@@ -639,10 +641,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 ) {
                     const mapped = remapped.get(typeof obj.item_id === "string" ? obj.item_id : "");
                     if (mapped) {
-                        yield { kind: "meta", chunk: rewriteRefEvent(type, tagEchoStripArmed() ? stripResponsesText(obj) : obj, mapped), firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: rewriteRefEvent(type, stripResponsesText(obj, false, undefined, !tagEchoStripArmed()), mapped), firstRoundOnly: false } as ParsedStreamEvent;
                     } else if (!suppressTextLifecycle) {
-                        // #9484: gate — disarmed ⇒ the raw event rides through.
-                        const chunk = (tagEchoStripArmed() && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                        // channels only (marker lines / bili artifacts), streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.output_text.delta") {
@@ -766,10 +770,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         const mapped = remapped.get(origId);
                         if (mapped) {
                             remapped.delete(origId);
-                            yield { kind: "meta", chunk: rewriteItemEvent(type, tagEchoStripArmed() ? stripResponsesText(obj) : obj, mapped), firstRoundOnly: false } as ParsedStreamEvent;
+                            yield { kind: "meta", chunk: rewriteItemEvent(type, stripResponsesText(obj, false, undefined, !tagEchoStripArmed()), mapped), firstRoundOnly: false } as ParsedStreamEvent;
                         } else if (!suppressTextLifecycle) {
-                            // #9484: gate — disarmed ⇒ the raw event rides through.
-                            const chunk = (tagEchoStripArmed() && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                            // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                            // channels only (marker lines / bili artifacts), streaming parity.
+                            const stripArmed = tagEchoStripArmed();
+                            const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
@@ -777,15 +783,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // this fallthrough — strip on detection like the message
                         // branches above (stripResponsesText never touches tool
                         // argument fields).
-                        // #9484: gate — disarmed ⇒ the raw event rides through.
-                        const chunk = (tagEchoStripArmed() && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                        // channels only (marker lines / bili artifacts), streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.completed") {
                     yield* flushFilter();
                     yield* settleNamelessDiag();
-                    // #9484: gate — disarmed ⇒ the completed response rides through.
-                    responseObj = tagEchoStripArmed() ? stripResponsesText((obj.response as Record<string, unknown>) ?? null, absorbArmedLocal, shippedRequestText) : ((obj.response as Record<string, unknown>) ?? null);
+                    // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only.
+                    responseObj = stripResponsesText((obj.response as Record<string, unknown>) ?? null, absorbArmedLocal, shippedRequestText, !tagEchoStripArmed());
                     terminalKind = "completed";
                     terminalRaw = null;
                     const respUsage = (responseObj as Record<string, unknown> | null)?.usage as

@@ -55,12 +55,13 @@ function* rewriteOpenaiJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
     // actually instructed the model about absorb — the shape check alone
     // cannot tell an emission from a user-quoted fragment.
     const absorbArmed = effectiveAbsorbConfig(ctx.session, ctx.config)?.enabled === true;
-    // #9484: gate the whole-body strip — disarmed (egress plane on, switch
-    // off) ⇒ the body rides through byte-for-byte, echo shape and all.
-    if (tagEchoStripArmed() && existingText && (containsRenderTagText(existingText) || containsMarkerLineText(existingText) || containsBiliInternalText(existingText) || (absorbArmed && containsToolCallEmissionText(existingText)))) {
+    // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only
+    // (marker lines / bili artifacts), streaming parity.
+    const stripArmed = tagEchoStripArmed();
+    if (existingText && ((stripArmed && (containsRenderTagText(existingText) || containsMarkerLineText(existingText) || containsBiliInternalText(existingText) || (absorbArmed && containsToolCallEmissionText(existingText)))) || (!stripArmed && (containsMarkerLineText(existingText) || containsBiliInternalText(existingText))))) {
         ctx.log(`[tag-echo] stripped: non-stream openai output ACP echo (render tags/markers/internal artifacts): ${existingText.slice(0, 120).replace(/\n/g, " ")}`);
-        const requestText = absorbArmed ? JSON.stringify(ctx.messages) : undefined;
-        existingText = stripAcpTags(existingText, absorbArmed, requestText);
+        const requestText = absorbArmed && stripArmed ? JSON.stringify(ctx.messages) : undefined;
+        existingText = stripAcpTags(existingText, absorbArmed, requestText, !stripArmed);
         msg.content = existingText;
     }
     if (!converted) return body;

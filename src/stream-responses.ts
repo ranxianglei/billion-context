@@ -38,12 +38,13 @@ function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<J
     // Absorb signature in whole text (m00885): drop only when the request
     // actually instructed the model about absorb.
     const absorbArmed = effectiveAbsorbConfig(ctx.session, ctx.config)?.enabled === true;
-    // #9484: gate — disarmed (egress plane on, switch off) ⇒ no strip, the
-    // body rides through byte-for-byte.
-    if (tagEchoStripArmed() && (containsRenderTagText(probe) || containsMarkerLineText(probe) || containsBiliInternalText(probe) || (absorbArmed && containsToolCallEmissionText(probe)))) {
+    // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only
+    // (marker lines / bili artifacts), streaming parity.
+    const stripArmed = tagEchoStripArmed();
+    if (((stripArmed && (containsRenderTagText(probe) || containsMarkerLineText(probe) || containsBiliInternalText(probe) || (absorbArmed && containsToolCallEmissionText(probe)))) || (!stripArmed && (containsMarkerLineText(probe) || containsBiliInternalText(probe))))) {
         ctx.log(`[tag-echo] stripped: non-stream responses output ACP echo (render tags/markers/internal artifacts): ${probe.slice(0, 120).replace(/\n/g, " ")}`);
-        const requestText = absorbArmed ? JSON.stringify(ctx.messages) : undefined;
-        stripResponsesText(b, absorbArmed, requestText);
+        const requestText = absorbArmed && stripArmed ? JSON.stringify(ctx.messages) : undefined;
+        stripResponsesText(b, absorbArmed, requestText, !stripArmed);
     }
     let converted = false;
     let sawReal = false;

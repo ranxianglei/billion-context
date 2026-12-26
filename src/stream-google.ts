@@ -27,9 +27,12 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
     // Absorb signature in whole text (m00885): drop only when the request
     // actually instructed the model about absorb.
     const absorbArmed = effectiveAbsorbConfig(ctx.session, ctx.config)?.enabled === true;
+    // #9484: the shape machine's gate — disarmed ⇒ no requestText capture and
+    // no emission probe (the exact-only strip never consults either).
+    const stripArmed = tagEchoStripArmed();
     const containsEcho = (text: string): boolean => containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || (absorbArmed && containsToolCallEmissionText(text));
     // Capture request evidence before a yielded proxy tool can change the context.
-    const requestText = absorbArmed && parts.some(part => part && typeof part === "object"
+    const requestText = absorbArmed && stripArmed && parts.some(part => part && typeof part === "object"
         && (part as { thought?: boolean }).thought !== true
         && !(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0)
         && typeof part.text === "string" && containsEcho(part.text))
@@ -50,13 +53,18 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
         // #1960/KDD#10: thought parts and signed ordinary text are replayed
         // verbatim. Rewriting their text desyncs the signed payload; strip
         // prose only from unsigned, non-thought parts.
-        // #9484: gate — disarmed machine leaves unsigned prose untouched too.
-        if (tagEchoStripArmed()
-            && (part as { thought?: boolean }).thought !== true
-            && !(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0)
-            && typeof part.text === "string" && containsEcho(part.text)) {
-            ctx.log(`[tag-echo] stripped: non-stream google output ACP echo (render tags/markers/internal artifacts): ${part.text.slice(0, 120).replace(/\n/g, " ")}`);
-            part.text = stripAcpTags(part.text, absorbArmed, requestText);
+        // #9484: gate the SHAPE MACHINE only — disarmed ⇒ the exact-grammar
+        // channels (marker lines / bili artifacts) still strip on unsigned
+        // prose; thought parts and signed text stay byte-for-byte either way
+        // (#1960/KDD#10).
+        const unsignedProse = (part as { thought?: boolean }).thought !== true
+            && !(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0);
+        const textOf = typeof part.text === "string" ? part.text : undefined;
+        if (unsignedProse && textOf !== undefined
+            && ((stripArmed && containsEcho(textOf))
+                || (!stripArmed && (containsMarkerLineText(textOf) || containsBiliInternalText(textOf))))) {
+            ctx.log(`[tag-echo] stripped: non-stream google output ACP echo (render tags/markers/internal artifacts): ${textOf.slice(0, 120).replace(/\n/g, " ")}`);
+            part.text = stripAcpTags(textOf, absorbArmed, requestText, !stripArmed);
         }
         keptParts.push(part);
     }

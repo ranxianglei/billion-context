@@ -152,9 +152,9 @@ export async function compressLoopResponsesJson(
 ): Promise<Record<string, unknown>> {
     let current = initialResponse;
     for (let loopCount = 1; loopCount <= MAX_LOOP_ROUNDS; loopCount++) {
-        // #9484: gate — the compress loop's per-round strip rides the same
-        // switch as the streaming machine (disarmed ⇒ rounds pass through).
-        current = tagEchoStripArmed() ? stripResponsesText(current) : current;
+        // #9484: the per-round strip rides the same gate as the streaming
+        // machine — disarmed ⇒ exact-grammar channels only (streaming parity).
+        current = stripResponsesText(current, false, undefined, !tagEchoStripArmed());
         const output = responsesJsonOutput(current);
         const extracted = extractResponsesTextTriggers(output.text);
         const allCalls = [...output.calls, ...extracted.calls.map((c): FunctionCallAccumulator => ({ itemId: `fc_${c.callId}`, callId: c.callId, name: c.name, arguments: c.arguments }))].filter((call) => call.name.length > 0);

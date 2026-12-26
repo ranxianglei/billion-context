@@ -28,6 +28,9 @@ import path from "node:path";
 //      eg default still strips literal "[ACP]" lines (it does not guess);
 //   5. req side: the inbound raw stage keeps render tags byte-intact in both
 //      switch states (#1357) — the strip machine never sees request content.
+//   6. non-stream exact-grammar parity (review round 2): disarmed non-stream
+//      bodies still strip literal "[ACP]" marker lines and bili internal
+//      artifacts — same content, same mode, same result as the streaming path.
 
 const root = mkdtempSync(path.join(tmpdir(), "issue9484-"));
 const cfgFile = path.join(root, "billion-context.json");
@@ -211,4 +214,35 @@ test("req side: raw stage keeps render tags byte-intact in both switch states (#
             assert.equal(counts.carriers, 0);
         });
     }
+});
+
+// ---------------------------------------------------------------------------
+// 6. non-stream exact-grammar parity (review round 2): the SHAPE machine is
+//    gated, but the exact-grammar channels stay active on the non-stream path
+//    too — same content, same mode, same result as the streaming composition
+//    (test 4 pins the streaming side).
+// ---------------------------------------------------------------------------
+
+test("non-stream disarmed: exact-grammar channels still strip (marker lines, bili artifacts) — streaming parity", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => {
+        // Literal "[ACP]" marker line: exact grammar (emoji-anchored line
+        // shape), not a guess — strips even with the machine disarmed.
+        const markerBody: OpenaiBody = { choices: [{ message: { content: "answer prose\n📦 [ACP] Compressed 123 blocks\nmore prose" }, finish_reason: "stop" }] };
+        const out1 = rewriteOpenaiJsonResponse(markerBody, fakeCtx([])) as OpenaiBody;
+        assert.ok(!out1.choices[0].message.content.includes("[ACP]"), "marker line must strip even when the machine is disarmed");
+        assert.ok(out1.choices[0].message.content.includes("answer prose"), "prose before the marker line survives");
+        assert.ok(out1.choices[0].message.content.includes("more prose"), "prose after the marker line survives");
+        // Bili internal artifact header: exact literal — same reasoning. The
+        // forged-header cut removes the header through end-of-text, the
+        // established stripBiliArtifacts behavior.
+        const biliBody: OpenaiBody = { choices: [{ message: { content: "prose\n[Compressed conversation section]\ntail" }, finish_reason: "stop" }] };
+        const out2 = rewriteOpenaiJsonResponse(biliBody, fakeCtx([])) as OpenaiBody;
+        assert.ok(!out2.choices[0].message.content.includes("[Compressed conversation section]"), "bili internal header must strip even when disarmed");
+        assert.ok(out2.choices[0].message.content.includes("prose"), "prose before the forged header survives");
+        assert.ok(!out2.choices[0].message.content.includes("tail"), "forged header cuts to end of text (established behavior)");
+        // Render-tag echo: shape machine — OFF when disarmed, rides byte-for-byte.
+        const out3 = rewriteOpenaiJsonResponse(fakeBody(), fakeCtx([])) as OpenaiBody;
+        assert.equal(out3.choices[0].message.content, ECHO, "render-tag echo rides while the machine is disarmed");
+    });
 });
