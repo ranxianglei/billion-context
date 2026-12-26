@@ -219,6 +219,7 @@ export function buildEgressBlockSnapshots(
 ): Map<string, EgressBlockSnapshot> {
     const out = new Map<string, EgressBlockSnapshot>();
     for (const b of ledger.state.blocks) {
+        const carried = prev?.get(b.blockId);
         // #9414: a block's coverage addresses the rid-keyed flow (r<rid>) —
         // the egress plane's identity. A kernel content-hash id (h_) in block
         // coverage means this fold ran against the raw plugin window (hash
@@ -229,21 +230,31 @@ export function buildEgressBlockSnapshots(
         // identity HERE, the block-write chokepoint both computeFoldBlockPlan
         // (fold) and ledgerEgressBlocks (turn pickup) ride through. Loud
         // (rule 0): the whole write is rejected, nothing is recorded.
-        for (const ids of [b.effectiveMessageIds, b.directMessageIds]) {
-            if (!Array.isArray(ids)) continue;
-            for (const id of ids) {
-                if (typeof id !== "string") continue;
-                const hashAt = id.indexOf("#");
-                const base = hashAt === -1 ? id : id.slice(0, hashAt);
-                if (EGRESS_H_ROOT_RE.test(base)) {
-                    throw new EgressIdentityFaultError(
-                        `#9414: block ${b.blockId} coverage carries a content-hash id (${id}) — an h_ id is a fingerprint, not an identity; the egress plane's identity is the server-issued r<rid>. This fold ran against the raw plugin window, not the normed flow, so its blocks would retire nothing and orphan the folded originals. The write is rejected; nothing is recorded.`,
-                    );
+        //
+        // #9414 review F1 (BLOCK): scoped to BIRTHED blocks only. A block
+        // already in the stored table (`carried`) was born under an earlier
+        // code state; re-faulting a STORED h_-coverage block on every turn
+        // would brick sessions already corrupted by #9414 (this PR ships no
+        // migration). New h_ coverage is caught at birth; stored h_ blocks
+        // stay functional pending a separate repair. This mirrors the
+        // birthed-only scoping of the birthed-without-D guard in
+        // recordEgressFoldDelta, so the two #9414 detectors agree on scope.
+        if (carried === undefined) {
+            for (const ids of [b.effectiveMessageIds, b.directMessageIds]) {
+                if (!Array.isArray(ids)) continue;
+                for (const id of ids) {
+                    if (typeof id !== "string") continue;
+                    const hashAt = id.indexOf("#");
+                    const base = hashAt === -1 ? id : id.slice(0, hashAt);
+                    if (EGRESS_H_ROOT_RE.test(base)) {
+                        throw new EgressIdentityFaultError(
+                            `#9414: block ${b.blockId} coverage carries a content-hash id (${id}) — an h_ id is a fingerprint, not an identity; the egress plane's identity is the server-issued r<rid>. This fold ran against the raw plugin window, not the normed flow, so its blocks would retire nothing and orphan the folded originals. The write is rejected; nothing is recorded.`,
+                        );
+                    }
                 }
             }
         }
         const c = ledger.blockContents.get(b.blockId);
-        const carried = prev?.get(b.blockId);
         // #8312 (phenomenon 1, owner-approved fix): when the live blockContents
         // map is EMPTY for this block — a restart, where blockContents is not
         // persisted for egress sessions — CARRY the stored content (the I/U

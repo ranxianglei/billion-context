@@ -279,6 +279,46 @@ test("#9414 h_ check: buildEgressBlockSnapshots rejects a block whose coverage c
     assert.doesNotThrow(() => buildEgressBlockSnapshots(okLedger), "rid coverage is accepted");
 });
 
+test("#9414 F1: a STORED h_-coverage block does NOT re-fault — the h_ check is scoped to BIRTHED blocks (already-corrupted sessions stay functional, not bricked)", () => {
+    // Review F1 (BLOCK): the h_ check must NOT re-fault a block already in the
+    // stored table — a session corrupted by #9414 (an h_-coverage block sitting
+    // in egress_block_state) would otherwise 400 on every turn after this
+    // deploys, and every restart reloads the corrupt block (no migration ships
+    // here). The check is birthed-only (mirrors the birthed-without-D guard):
+    // a block present in `prev` is carried forward, never re-checked.
+    const ledger = {
+        state: {
+            blocks: [{
+                blockId: "b9414h",
+                effectiveMessageIds: ["h_0123456789abcdef"],
+                directMessageIds: ["h_0123456789abcdef_1"],
+            }],
+        },
+        blockContents: new Map(),
+    } as never;
+    const storedSnapshot = {
+        tier: 1,
+        coveredRanges: [],
+        supersedesBlockId: null,
+        active: true,
+        reaped: false,
+        one: null,
+        full: "{}",
+        effectiveMessageIds: ["h_0123456789abcdef"],
+    };
+    const prev = new Map<string, typeof storedSnapshot>([["b9414h", storedSnapshot]]) as never;
+    assert.doesNotThrow(
+        () => buildEgressBlockSnapshots(ledger, prev),
+        "a STORED h_-coverage block must NOT re-fault — birthed-only scoping keeps corrupted sessions functional",
+    );
+    // Sanity: the SAME block IS rejected when it is NOT in prev (birthed).
+    assert.throws(
+        () => buildEgressBlockSnapshots(ledger),
+        (err: unknown) => err instanceof EgressIdentityFaultError && /#9414/.test(err.message),
+        "the same h_ block IS rejected when birthed (not in prev)",
+    );
+});
+
 test("#9414 h_ check end-to-end: a fold whose ledger births an h_-coverage block is rejected and writes nothing (even when the delta retires rows)", async () => {
     const sid = "sess-9414-h-e2e";
     const { dir, store, ustore, foldSrc } = await setupRidFlow(sid);

@@ -2078,6 +2078,16 @@ function ledgerEgressBlocks(
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);
     } catch (err) {
+        // #9414: a hard IDENTITY fault (buildEgressBlockSnapshots rejecting an
+        // h_ content-hash coverage id) is a bug, not a transient write failure —
+        // rethrow it so it stays loud (rule 0 / owner: errors must surface, not
+        // be silently swallowed). The best-effort "self-heals next turn"
+        // discipline below is for TRANSIENT failures only (busy/locked/IO): the
+        // flow already advanced, so a transient block-ledger write must not fail
+        // the turn. An identity fault will never self-heal (the orphan block is
+        // deterministically in the ledger every turn), so swallowing it would
+        // silently persist the #9414 corruption.
+        if (err instanceof EgressIdentityFaultError) throw err;
         loggerLog(
             "warn",
             `[storage] egress session=${sessionId}: block ledger not recorded this turn (self-heals next turn): ${String(err)}`,
