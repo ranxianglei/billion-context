@@ -954,7 +954,10 @@ export interface ProjectionShared {
   integrityPre: IntegrityPre;
   /** #9398: visibility pointers for the scoped integrity gate, cached by
    *  invisibleIds identity (undefined = no coverage set). One build per
-   *  (messages, coverage) pair serves every candidate unit of the pass. */
+   *  (messages, coverage) pair serves every candidate unit of the pass.
+   *  The cache keys on Set identity, so a coverage Set must not be mutated
+   *  in place after its first use - see the mutation contract on
+   *  buildIntegrityScope. */
   integrityScopes: Map<ReadonlySet<string> | undefined, IntegrityScope>;
   /** Index spans [start..end] of every active block's effectiveMessageIds
    *  over `messages`, sorted by start — the clampAdjustmentAtCoverage

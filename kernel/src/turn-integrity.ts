@@ -576,7 +576,15 @@ function isPassableMessage(
 
 /** #9398: build the scoped walk's visibility pointers for one
  *  (messages, invisibleIds) pair. O(n), once per screening pass (see
- *  IntegrityScope). */
+ *  IntegrityScope).
+ *
+ *  Mutation contract: the pointers snapshot invisibleIds at build time.
+ *  A caller that caches the result (ProjectionShared.integrityScopes keys
+ *  the cache on the Set identity) MUST treat the coverage Set as immutable
+ *  afterwards - mutating it in place would silently stale the cached
+ *  pointers. Every current caller passes a stable set per screening pass:
+ *  the fresh path reuses one preExistingCoverage object for the whole
+ *  pass, the merge paths pass undefined. */
 export function buildIntegrityScope(
   messages: CoreMessage[],
   invisibleIds?: ReadonlySet<string>,
