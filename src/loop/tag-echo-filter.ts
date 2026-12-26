@@ -366,8 +366,9 @@ function orphanCloseSpans(s: string): { start: number; end: number }[] {
 // OWN tag grammar — a real tag the model echoed from context and got cut
 // mid-attribute — is not an imitation. Grammar (kernel/src/render-refs.ts
 // acpTag): slots in emission order `dir="req"|"res"`, `tokens="N"`,
-// `type="T"`, `time="yyyy-mm-dd hh:mm:ss"`; `dir` is absent in pre-#4313
-// history, `time` optional-last. The truncation states of a real echo that
+// `type="T"`, `time="yyyy-mm-dd hh:mm:ss"`; `dir` only arrived in
+// #8908 — every earlier tag starts at `tokens` (the #4313 era had `time`, no
+// `dir`); `time` optional-last. The truncation states of a real echo that
 // reach the odd-quote attestation are exactly the cuts INSIDE a value — its
 // quote opened but never closed (`time="20`, `tokens="1`); a cut at a unit
 // boundary leaves the attribute list balanced and never reaches this check. A
@@ -378,14 +379,16 @@ function orphanCloseSpans(s: string): { start: number; end: number }[] {
 // attribute names (`text="text` — the recorded architect 01a0a0cb imitation)
 // fail the check and keep the imitation verdict; the type slot also rejects
 // `tool:`-prefixed values, which the kernel never renders (#6557's fabrication
-// marker keeps its verdict at every quote parity). A kernel prefix falls through
-// to the plain-opening verdicts: #644 (over-budget mixed tails release as
-// content) and #1720/#2023 (the tag goes, the prose stays). Production #9465:
+// marker keeps its verdict at every quote parity). A kernel prefix is dropped
+// as an echo — whole-text strips the opening (#1720/#2023: the tag goes, the
+// prose stays); streaming drops it alone with NO swallow session, so no budget
+// rule ever applies and a short tail survives at EOF (split-invariance,
+// #4178/#4210). Production #9465:
 // an echoed user tag cut inside `time="20…` read as an imitation and swallowed
 // a 612-char reply whole — the truncated text then exploded the fold's
 // protected zone and silently no-op'd every later compress.
 const KERNEL_TAG_SLOTS = [
-    /^dir\s*=\s*"?(?:req|res|re|r)?"?/i, // optional leading slot; value may be cut empty
+    /^dir\s*=\s*"(?:req|res)"|^dir\s*=\s*"?(?:req|res|re|r)?/i, // optional leading slot: a CLOSED value must be exactly req|res (the kernel's own); an unclosed one may be any truncation prefix (round-2 review: reject closed garbage like dir="r)
     /^tokens\s*=\s*"(?:\d[\d.kK]*)?"?/i,
     // Only the `tool:` prefix is rejected (#6557's fabrication marker — the
     // kernel never renders it). Every other word value is ACCEPTED: the kernel
@@ -401,7 +404,7 @@ function isKernelTagPrefix(open: string): boolean {
     const gt = open.lastIndexOf(">");
     if (sp < 0 || gt <= sp) return false;
     let s = open.slice(sp + 1, gt).trim();
-    // `dir` is optional: pre-#4313 tags start at `tokens`.
+    // `dir` is optional: tags before #8908 start at `tokens`.
     if (/^dir/i.test(s)) {
         const m = KERNEL_TAG_SLOTS[0].exec(s);
         if (m === null) return false;
@@ -1583,7 +1586,6 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // (the recorded architect 01a0a0cb imitation) — falls through to
                 // the swallow below, unchanged.
                 if (
-                    !bare &&
                     ((m[0].match(/"/g) ?? []).length & 1) === 1 &&
                     isKernelTagPrefix(m[0])
                 ) {

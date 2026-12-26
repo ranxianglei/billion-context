@@ -159,6 +159,25 @@ test("#9465 review M1: a kernel echo before an imitation must not blind the atte
     }
 });
 
+// Review (round 2): the scan-all fix also settles a PRE-EXISTING divergence
+// for a different first-opening shape — a BALANCED genuine opening followed by
+// an imitation. Before the fix, whole-text read only the first opening (genuine
+// → no wrapper) and leaked the imitation's payload as prose, while the stream
+// swallowed it. Now both paths agree: the genuine opening goes by the standing
+// lone-open rule, the imitation's payload dies in both. Pinned so the
+// agreement cannot silently regress (probe-verified at every split position).
+test("#9465 round-2: a balanced genuine opening before an imitation — both paths swallow the payload", () => {
+    const GENUINE_OPEN = `${LT}acp dir="req" tokens="177" type="text"${GT}`; // balanced — genuine
+    const MIMIC_OPEN = `${LT}acp tokens="1" text="text${GT}`; // 3 quotes — odd, non-kernel
+    const input = `PRE1 ${GENUINE_OPEN} MID ${MIMIC_OPEN} ${FILLER.repeat(2)}`;
+    const expected = "PRE1  MID ";
+    assert.equal(stripAcpTags(input), expected, "whole-text");
+    assert.equal(runStream(input, [input.length]), expected, "stream");
+    for (const cuts of allCuts(input)) {
+        assert.equal(runStream(input, cuts), expected, `split mismatch at ${cuts.join("+")}`);
+    }
+});
+
 // Review M-1 (round 1): the drop-alone path exists precisely so a SHORT tail
 // (≤ SWALLOW_CAP=80) survives — an in-session exemption would discard it at
 // EOF per the #644 attrs rule. The 118-char tail above is over budget and
@@ -174,7 +193,7 @@ test("#9465 review M-1: a short (≤80) tail after a kernel echo survives both p
     }
 });
 
-// Review N-1 (round 1): the pre-#4313 historical format — no `dir` slot —
+// Review N-1 (round 1): the pre-#8908 historical format — no `dir` slot —
 // is exempted too (the grammar skips the optional dir slot when absent).
 // 5 quotes (odd), every slot valid.
 test("#9465 review N-1: the dir-less historical format is exempted too", () => {
