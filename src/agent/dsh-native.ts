@@ -1013,6 +1013,19 @@ export async function rotatePinnedStaleProxy(origin: string): Promise<boolean> {
 // CONVERGE TO CONTINUED REFUSAL: the identical call is blocked for the rest
 // of the session until ANY argument changes or the tool switches. The loop
 // still breaks — the identical call simply never executes again.
+//
+// Config resolution: guardrailRepetition() is read ONCE here at module load
+// (the pi lane re-resolves per plugin bootstrap). A hot config reload of
+// guardrails.repetition therefore needs a process restart to take effect on
+// this lane — documented, not silently divergent.
+//
+// Tracker lifecycle: per-session trackers are created lazily and never
+// disposed — this lane's PluginContext surface exposes no session-destroyed
+// event (the pi lane disposes its trackers on session_shutdown). The map is
+// bounded by the number of distinct sessions in the process lifetime and each
+// entry is small (counters + last fingerprint), so growth is negligible; a
+// resumed session intentionally keeps its count rather than resetting the
+// breaker mid-loop.
 let identicalCallGuard = createIdenticalCallGuard({ repetition: guardrailRepetition() });
 
 /** Test hook: re-resolve the guard (config may have changed since module load). */
