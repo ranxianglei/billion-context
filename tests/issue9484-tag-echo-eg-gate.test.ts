@@ -1,0 +1,199 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+// #9484: the tag-echo machine guesses which prose spans are model-mimicked
+// bili tags by SHAPE (quote parity, attribute-column collisions). In eg
+// (egress-plane) mode the server already holds every message's exact rid, so
+// the guessing buys nothing and keeps the #9465 class of body-swallow risk
+// alive — the owner ruling (2026-12-26) is: DEFAULT OFF under the egress
+// plane, with a switch (BILI_ROLLOUT_TAG_ECHO_IN_EGRESS /
+// rollout.features.tagEchoInEgress) to re-arm it; armed, it may only ever
+// touch res (model output), never req — request content rides byte-intact.
+//
+// The contract pinned here:
+//   1. gate truth table: plane off ⇒ armed; plane on + switch unset ⇒
+//      DISARMED (the ruling default); switch values 0/false off, anything
+//      else on; config file tier; env beats config; switch never re-arms
+//      with the plane off;
+//   2. createTagEchoFilterGated: disarmed ⇒ bytes verbatim + honest zero
+//      stats (degenerate-turn accounting stays real); armed ⇒ echo span
+//      stripped, surrounding prose kept;
+//   3. non-stream openai lane (rewriteOpenaiJsonResponse): disarmed ⇒ body
+//      byte-exact AND no "[tag-echo] stripped" log; armed ⇒ stripped +
+//      logged;
+//   4. scope discipline: the exact-grammar marker-line filter is NOT gated —
+//      eg default still strips literal "[ACP]" lines (it does not guess);
+//   5. req side: the inbound raw stage keeps render tags byte-intact in both
+//      switch states (#1357) — the strip machine never sees request content.
+
+const root = mkdtempSync(path.join(tmpdir(), "issue9484-"));
+const cfgFile = path.join(root, "billion-context.json");
+
+function setConfig(obj: unknown): void {
+    writeFileSync(cfgFile, JSON.stringify(obj, null, 2), "utf8");
+    process.env.BILI_CONFIG_FILE = cfgFile;
+}
+function clearConfig(): void {
+    process.env.BILI_CONFIG_FILE = "/nonexistent/bili-issue9484-config.json";
+}
+function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
+    const saved: [string, string | undefined][] = [];
+    for (const [k, v] of Object.entries(vars)) {
+        saved.push([k, process.env[k]]);
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+    }
+    try { fn(); } finally {
+        for (const [k, v] of saved) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+}
+
+const filter = await import("../src/loop/tag-echo-filter.js");
+const { rewriteOpenaiJsonResponse } = await import("../src/stream-openai.js");
+const { stripRawStage } = await import("../src/marker/engine.js");
+
+const PLANE = "BILI_ROLLOUT_EGRESS_PLANE";
+const SWITCH = "BILI_ROLLOUT_TAG_ECHO_IN_EGRESS";
+const ECHO = "<acp a=b>hello from the model</acp a=b> tail prose";
+
+// ---------------------------------------------------------------------------
+// 1. gate truth table
+// ---------------------------------------------------------------------------
+
+test("gate: plane off ⇒ armed regardless of the switch", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "0", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), true));
+    withEnv({ [PLANE]: "0", [SWITCH]: "0" }, () => assert.equal(filter.tagEchoStripArmed(), true));
+    withEnv({ [PLANE]: "false", [SWITCH]: "1" }, () => assert.equal(filter.tagEchoStripArmed(), true));
+});
+
+test("gate: plane on (the code default) + switch unset ⇒ DISARMED — the #9484 ruling", () => {
+    clearConfig();
+    withEnv({ [PLANE]: undefined, [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), false));
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), false));
+});
+
+test("gate: switch values — 0/false off, anything else on (env tier)", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: "0" }, () => assert.equal(filter.tagEchoStripArmed(), false));
+    withEnv({ [PLANE]: "1", [SWITCH]: "false" }, () => assert.equal(filter.tagEchoStripArmed(), false));
+    withEnv({ [PLANE]: "1", [SWITCH]: "1" }, () => assert.equal(filter.tagEchoStripArmed(), true));
+    withEnv({ [PLANE]: "1", [SWITCH]: "true" }, () => assert.equal(filter.tagEchoStripArmed(), true));
+    withEnv({ [PLANE]: "1", [SWITCH]: "garbage" }, () => assert.equal(filter.tagEchoStripArmed(), true));
+});
+
+test("gate: config-file tier — boolean shorthand and {enabled} object, env beats file", () => {
+    setConfig({ rollout: { features: { tagEchoInEgress: true } } });
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), true));
+    setConfig({ rollout: { features: { tagEchoInEgress: false } } });
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), false));
+    setConfig({ rollout: { features: { tagEchoInEgress: { enabled: true } } } });
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), true));
+    setConfig({ rollout: { features: { tagEchoInEgress: { enabled: false } } } });
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), false));
+    // env tier wins over the file tier, both directions
+    setConfig({ rollout: { features: { tagEchoInEgress: true } } });
+    withEnv({ [PLANE]: "1", [SWITCH]: "0" }, () => assert.equal(filter.tagEchoStripArmed(), false));
+    setConfig({ rollout: { features: { tagEchoInEgress: false } } });
+    withEnv({ [PLANE]: "1", [SWITCH]: "1" }, () => assert.equal(filter.tagEchoStripArmed(), true));
+});
+
+// ---------------------------------------------------------------------------
+// 2. gated factory
+// ---------------------------------------------------------------------------
+
+test("gated factory: disarmed ⇒ bytes verbatim, honest zero stats", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => {
+        const f = filter.createTagEchoFilterGated();
+        assert.equal(f.push(ECHO), ECHO);
+        assert.equal(f.flush(), "");
+        assert.equal(f.dropped(), false);
+        const s = f.stats();
+        assert.equal(s.inputChars, ECHO.length);
+        assert.equal(s.outputChars, ECHO.length);
+        assert.equal(s.dropCount, 0);
+    });
+});
+
+test("gated factory: armed ⇒ echo processed (tag gone, stream changed)", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: "1" }, () => {
+        const f = filter.createTagEchoFilterGated();
+        const out = f.push(ECHO) + f.flush();
+        // The armed machine's span semantics (strip vs. swallow-the-tail, the
+        // #9465 risk class) are NOT pinned here — #9484 only requires that the
+        // gate flips the machine on; the echo tag itself must never survive.
+        assert.ok(!out.includes("<acp"), "echo tag must not survive when armed");
+        assert.notEqual(out, ECHO, "armed machine must actually process the echo");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 3. non-stream openai lane
+// ---------------------------------------------------------------------------
+
+type OpenaiBody = { choices: Array<{ message: { content: string }; finish_reason: string }> };
+function fakeBody(): OpenaiBody {
+    return { choices: [{ message: { content: ECHO }, finish_reason: "stop" }] };
+}
+function fakeCtx(logs: string[]): never {
+    return { core: {}, config: {}, messages: [], session: { metadata: {} }, log: (m: string) => logs.push(m) } as never;
+}
+
+test("non-stream openai: disarmed ⇒ body byte-exact, no strip log; armed ⇒ stripped + logged", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => {
+        const logs: string[] = [];
+        const out = rewriteOpenaiJsonResponse(fakeBody(), fakeCtx(logs)) as OpenaiBody;
+        assert.equal(out.choices[0].message.content, ECHO);
+        assert.deepEqual(logs, [], "disarmed pass must not claim a strip");
+    });
+    withEnv({ [PLANE]: "1", [SWITCH]: "1" }, () => {
+        const logs: string[] = [];
+        const out = rewriteOpenaiJsonResponse(fakeBody(), fakeCtx(logs)) as OpenaiBody;
+        assert.ok(!out.choices[0].message.content.includes("<acp"), "armed pass must strip the echo");
+        assert.ok(logs.some((l) => l.includes("[tag-echo] stripped")), "armed pass must log the strip");
+    });
+    withEnv({ [PLANE]: "0" }, () => {
+        const out = rewriteOpenaiJsonResponse(fakeBody(), fakeCtx([])) as OpenaiBody;
+        assert.ok(!out.choices[0].message.content.includes("<acp"), "plane off ⇒ armed regardless of switch");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 4. scope discipline: exact-grammar filters stay active under eg default
+// ---------------------------------------------------------------------------
+
+test("scope: marker-line strip is NOT shape-guessing — eg default still strips literal [ACP] lines", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => {
+        const f = filter.composeStreamFilters(filter.createTagEchoFilterGated(), filter.createMarkerLineFilter());
+        // MARKER_LINE anchors ^\p{So} — the marker must open its own line.
+        const out = f.push("prose\n📦 [ACP] Compressed 123 blocks\nmore " + ECHO) + f.flush();
+        assert.ok(!out.includes("[ACP]"), "exact marker line must still be stripped");
+        assert.ok(out.includes("<acp a=b>"), "render-tag echo rides while the machine is disarmed");
+        assert.ok(out.includes("prose") && out.includes("more"), "neighbouring prose survives");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 5. req side: inbound raw stage never touches render tags, both states
+// ---------------------------------------------------------------------------
+
+test("req side: raw stage keeps render tags byte-intact in both switch states (#1357, #9484 point 4)", () => {
+    const reqText = "user text <acp a=b>quoted</acp a=b> end";
+    clearConfig();
+    for (const sw of [undefined, "1"]) {
+        withEnv({ [PLANE]: "1", [SWITCH]: sw }, () => {
+            const parsed = { messages: [{ role: "user", content: reqText }] };
+            const counts = stripRawStage(parsed, "openai");
+            assert.equal(parsed.messages[0].content, reqText, "req content must ride untouched — the strip machine never sees req");
+            assert.equal(counts.markerLines, 0);
+            assert.equal(counts.carriers, 0);
+        });
+    }
+});

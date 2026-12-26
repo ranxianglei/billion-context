@@ -11,7 +11,7 @@ import { hoistTrappedToolItems } from "./tool-pair-order.js";
 import { mergeAdjacentConfigurationUpdates } from "./responses-tool-output.js";
 import { type ResponseInputItem } from "acp-kernel/wire";
 import { MAX_LOOP_ROUNDS } from "./loop/index.js";
-import { stripResponsesText } from "./loop/tag-echo-filter.js";
+import { stripResponsesText, tagEchoStripArmed } from "./loop/tag-echo-filter.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { safePrefix, safeSuffix } from "./text-safe.js";
@@ -152,7 +152,9 @@ export async function compressLoopResponsesJson(
 ): Promise<Record<string, unknown>> {
     let current = initialResponse;
     for (let loopCount = 1; loopCount <= MAX_LOOP_ROUNDS; loopCount++) {
-        current = stripResponsesText(current);
+        // #9484: gate — the compress loop's per-round strip rides the same
+        // switch as the streaming machine (disarmed ⇒ rounds pass through).
+        current = tagEchoStripArmed() ? stripResponsesText(current) : current;
         const output = responsesJsonOutput(current);
         const extracted = extractResponsesTextTriggers(output.text);
         const allCalls = [...output.calls, ...extracted.calls.map((c): FunctionCallAccumulator => ({ itemId: `fc_${c.callId}`, callId: c.callId, name: c.name, arguments: c.arguments }))].filter((call) => call.name.length > 0);

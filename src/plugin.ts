@@ -29,7 +29,7 @@ import { executeProxyToolAsync } from "./loop/core.js";
 import { buildMessageItemSequence, buildReasoningItemSequence } from "./loop/adapter-responses.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilterGated, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, tagEchoStripArmed, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
@@ -3522,7 +3522,7 @@ export async function pipePluginChatWithStrip(
             // openai reasoning fields — the thinking channel is NEVER
             // rewritten, only the visible text channel is.
             const signedThinking = field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
-            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
+            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
             streams.set(key, s);
         }
         return s;
@@ -4933,8 +4933,8 @@ export async function pipePluginJsonlWithStrip(
         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
         log?.(`[tag-echo] ${head}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const textFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
-    const reasonFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
+    const textFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
+    const reasonFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
     let sawTerminal = false;
     let visibleTextChars = 0;
     let finalFinishReason: string | undefined;
@@ -5323,7 +5323,7 @@ export async function pipePluginResponsesWithStrip(
     };
     const tagFilter = composeStreamFilters(
         composeStreamFilters(
-            createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
+            createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText),
             createMarkerLineFilter((snippet) => {
                 loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
             }),
@@ -5845,7 +5845,7 @@ export async function pipePluginResponsesWithStrip(
             for (const k of ["item_id", "output_index", "summary_index"]) {
                 if (ev[k] !== undefined) meta[k] = ev[k];
             }
-            s = { filter: composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
+            s = { filter: composeStreamFilters(createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
             argStreams.set(key, s);
         }
         return s;
@@ -5982,12 +5982,18 @@ export async function pipePluginResponsesWithStrip(
                         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        // #9484: while the strip machine is disarmed (egress plane
+                        // on, switch off — the default) nothing gets stripped, so the
+                        // "stripped an echo" flag and the echo-driven rebuild must not
+                        // fire on echo SHAPE alone; the text rides through as visible
+                        // prose and the degenerate gate sees it there.
+                        const stripArmed = tagEchoStripArmed();
+                        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const hadEchoText = stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission);
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
-                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
+                        if (rebuild) evOut = stripArmed ? stripResponsesText(ev, dropEmission, requestText) : ev;
                         rewriteRetryIds(evOut);
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
@@ -6014,11 +6020,14 @@ export async function pipePluginResponsesWithStrip(
                     }
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        // #9484: see the done-family twin above — disarmed machine ⇒
+                        // no echo-shaped rebuild, no "stripped" claim.
+                        const stripArmed = tagEchoStripArmed();
+                        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const hadEchoText = stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission);
                         if (hadEchoText) sawStrippedEcho = true;
                         let rebuild = hadEchoText || retryRewritePending();
-                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText) : ev;
+                        const evOut = rebuild && stripArmed ? stripResponsesText(ev, dropEmission, requestText) : ev;
                         const response = evOut.response as Record<string, unknown> | undefined;
                         // Some providers send answer prose only in the final projection.
                         if (type === "response.completed" && !answerProse.trim() && Array.isArray(response?.output)) {
@@ -6481,7 +6490,10 @@ export async function pipePluginJson(
         // tool-call emission written as prose — the raw-body probe is
         // escape-tolerant so it fires on the serialized JSON too.
         const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
-        if (json && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+        // #9484: the whole-body strip rides the same gate as the streaming
+        // machine — disarmed (egress plane on, switch off) ⇒ JSON bodies ride
+        // through byte-for-byte, echo shape and all.
+        if (json && tagEchoStripArmed() && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in

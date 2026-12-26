@@ -4,7 +4,7 @@ import type { Session } from "./session.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { executeProxyToolAsync } from "./loop/core.js";
 import { runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
-import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags, tagEchoStripArmed } from "./loop/tag-echo-filter.js";
 
 export async function rewriteGoogleJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteGoogleJsonSteps(body, ctx), async (call) => (await executeProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, undefined, signal)).text);
@@ -50,7 +50,9 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
         // #1960/KDD#10: thought parts and signed ordinary text are replayed
         // verbatim. Rewriting their text desyncs the signed payload; strip
         // prose only from unsigned, non-thought parts.
-        if ((part as { thought?: boolean }).thought !== true
+        // #9484: gate — disarmed machine leaves unsigned prose untouched too.
+        if (tagEchoStripArmed()
+            && (part as { thought?: boolean }).thought !== true
             && !(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0)
             && typeof part.text === "string" && containsEcho(part.text)) {
             ctx.log(`[tag-echo] stripped: non-stream google output ACP echo (render tags/markers/internal artifacts): ${part.text.slice(0, 120).replace(/\n/g, " ")}`);

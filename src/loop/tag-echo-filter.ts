@@ -1,5 +1,6 @@
 import { parseChainCheckpoint, TAG_OPEN } from "../chain-checkpoint.js";
 import { CODEX_FORGED_HANDOFF_HEADER, FORGED_SUMMARY_HEADER } from "../codex-compact.js";
+import { egressPlaneGateOn, tagEchoInEgress } from "../knobs.js";
 
 // Streaming-safe stripper for model-emitted literal ACP render tags (#206).
 // Compressed history is rendered to the model as render tags; models sometimes
@@ -1052,6 +1053,32 @@ export function createBiliArtifactFilter(onDrop?: (snippet: string) => void): Ta
         pending: () => buf.length > 0 || swallowing,
         stats: () => ({ inputChars, outputChars, dropped: droppedAny, dropCount }),
     };
+}
+
+/** #9484 (owner ruling 2026-12-26): is the shape-guessing render-tag machine
+ *  armed for this process? Egress plane ON + switch OFF (the default) ⇒ NO —
+ *  the plane holds every message's exact rid and identity binding, so the
+ *  guess-work has no job left and its false positives eat real reply bytes
+ *  (#9465). Plane OFF ⇒ the machine runs exactly as before (legacy path
+ *  unchanged). When armed it only ever sees model OUTPUT streams — every
+ *  application site is a res adapter or an output rewriter; request (req)
+ *  bytes are never its input in any mode, which is the ruling's "res-only"
+ *  half, structural rather than configured. */
+export function tagEchoStripArmed(): boolean {
+    return !egressPlaneGateOn() || tagEchoInEgress();
+}
+
+/** #9484: createTagEchoFilter behind the gate. Disarmed ⇒ an identity filter
+ *  (honest char accounting, zero drops) so every composition site
+ *  (composeStreamFilters / stats / flush / degenerate-turn accounting) keeps
+ *  working untouched. The precise-grammar siblings — createMarkerLineFilter
+ *  (literal "[ACP]" line shape) and createBiliArtifactFilter (exact internal
+ *  artifact strings) — are NOT gated: they match exact strings, not shapes,
+ *  so they cannot eat prose the way the shape machine did. */
+export function createTagEchoFilterGated(onDrop?: (snippet: string, duringDrain?: boolean) => void, onResidueWarn?: (snippet: string) => void, absorbInstructed?: boolean, requestText?: string, onDropVerdict?: (leavesInterior: boolean) => void): TagEchoFilter {
+    return tagEchoStripArmed()
+        ? createTagEchoFilter(onDrop, onResidueWarn, absorbInstructed, requestText, onDropVerdict)
+        : createIdentityStreamFilter();
 }
 
 export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boolean) => void, onResidueWarn?: (snippet: string) => void, absorbInstructed?: boolean, requestText?: string, onDropVerdict?: (leavesInterior: boolean) => void): TagEchoFilter {
