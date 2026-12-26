@@ -27,7 +27,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressGenerationOrphan, egressEchoContentEq, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressTurnDelta, recordEgressGenerationOrphan, egressEchoContentEq, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { EgressIdentityFaultError } from "../src/storage/egress-state.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
@@ -343,4 +343,80 @@ test("#9044 Fix A pin: egressEchoContentEq absorbs an echo that differs ONLY in 
     const diffTextBytes = JSON.stringify({ id: "r3", role: "assistant", contentType: "text", text: "a different answer", ts: 9_000, wireIndex: 12, ledgerSeq: 19 });
     assert.ok(!egressEchoContentEq(ledgerBytes, diffTextBytes),
         "a genuinely different text must not be absorbed as the same row");
+});
+
+// --- #9474 raw-wire sidecar symmetry: an anchor-less full resend echoes a
+// booked res row with the protocol's verbatim item attached (rawResponsesItem /
+// rawGoogleParts). Generation-time booking never carries one, so the echo must
+// not fault on the sidecar alone — the sidecar IS the already-modelled content
+// in protocol shape, not a content drift. ---
+
+test("#9474 pin: egressEchoContentEq ignores raw-wire sidecars (generation-time booking never carries one)", () => {
+    // The booked row (recorded at generation) has no sidecar; the client's echo
+    // of it comes back through the wire parser, which attaches the verbatim
+    // protocol item (rawResponsesItem on the responses lane, rawGoogleParts on
+    // the google lane). The leading citation tag is stripped by the comparison
+    // already (so the res/req dir attribute the kernel re-mints is invisible
+    // here — the sidecar was the ONLY byte-level asymmetry that faulted the
+    // echo, issue #9474); a genuine content change must still not be absorbed.
+    const tag = (dir: string) => `\x3cacp dir="${dir}" tokens="66" type="text"\x3em00002\x3c/acp\x3e\n`;
+    const ledgerBytes = JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: tag("res") + "the answer" });
+    const echoResponses = JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: tag("req") + "the answer", rawResponsesItem: { type: "message", id: "msg_a0", role: "assistant", content: "the answer" } });
+    assert.ok(egressEchoContentEq(ledgerBytes, echoResponses),
+        "an echo carrying the verbatim protocol item (rawResponsesItem) must be content-equal (absorbed), not faulted as an unauthorized update");
+    const echoGoogle = JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: tag("req") + "the answer", rawGoogleParts: [{ text: "the answer" }] });
+    assert.ok(egressEchoContentEq(ledgerBytes, echoGoogle),
+        "the google-lane sidecar (rawGoogleParts) must be ignored the same way");
+    // The strip must NOT swallow a genuine content change: same sidecar,
+    // different text -> not equal.
+    const drift = JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: tag("req") + "a different answer", rawResponsesItem: { type: "message", id: "msg_a0", role: "assistant", content: "the answer" } });
+    assert.ok(!egressEchoContentEq(ledgerBytes, drift),
+        "a genuinely different text must not be absorbed as the same row");
+});
+
+test("#9474: an anchor-less full resend echoes a booked res row with a raw-wire sidecar — absorbed by rid, no faulting U", () => {
+    const st = openStore();
+    const sid = "s-9474-sidecar";
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
+    recordEgressGenerationOrphan({
+        store: st,
+        sessionId: sid,
+        message: orphan(H(9), "the answer"),
+        nowMs: (now += 1_000),
+    });
+    const before = flowRows(st, sid);
+    const orphanRid = before.find((r) => r.msgid === "")!.rid;
+    const bookedBytes = (dbOf(st)
+        .prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'")
+        .get(sid, orphanRid) as { bytes: string }).bytes;
+    // The echo: the client resends the whole conversation WITHOUT an anchor
+    // (#9471 moved the anchor into the reasoning channel, so the body carries
+    // none). The responses/google parsers attach the verbatim protocol item
+    // (rawResponsesItem); the kernel re-renders the row's own citation tag with
+    // dir="req" (the default). Neither exists on the generation-time booking.
+    // armed: the U-gate is live — pre-fix this faults with "unauthorized update
+    // on ledger row rid <n>" (the echo is not absorbed, so the rid-bound upsert
+    // sees a bytes change on a frozen row).
+    const echo = M(`r${orphanRid}`, TAG(orphanRid) + "the answer", "assistant");
+    (echo as EgressSourceMsg & { rawResponsesItem?: unknown }).rawResponsesItem = { type: "message", id: "msg_a0", role: "assistant", content: "the answer" };
+    // The production lane records through the DELTA contract (recordEgressTurnDelta,
+    // #9232 — recordEgressTurnSafely); the armed U-gate is its guard, and the
+    // full-duplicate VIEW assertion does not apply to the delta seam. Mirror it.
+    recordEgressTurnDelta({
+        store: st,
+        sessionId: sid,
+        prev: st.egressStateView(sid),
+        baseSeq: st.egressStateMaxSeq(sid),
+        conversation: [M("u1", TAG(1) + "q"), echo],
+        systemText: "SYS",
+        nowMs: (now += 1_000),
+        armed: true,
+    });
+    const after = flowRows(st, sid);
+    assert.equal(after.length, before.length,
+        `the echoed res row must be absorbed by rid, not re-booked, got new rows: ${JSON.stringify(after.slice(before.length))}`);
+    const afterBytes = (dbOf(st)
+        .prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'")
+        .get(sid, orphanRid) as { bytes: string }).bytes;
+    assert.equal(afterBytes, bookedBytes, "the booked row's bytes must be untouched (KDD #10 byte fidelity)");
 });

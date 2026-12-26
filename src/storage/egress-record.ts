@@ -978,6 +978,29 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         delete rec.wireIndex;
         delete rec.ts;
         delete rec.ledgerSeq;
+        // #9474: raw-wire sidecar symmetry. Every parser attaches the
+        // protocol's original block/item verbatim to the messages it parses
+        // (the BiliMessage raw* fields, kernel/src/wire/bili-message.ts), but
+        // a row booked at GENERATION time never carries one — the server
+        // builds its own output from the core and never re-parses it. A res
+        // row echoed back by the client therefore always carries a sidecar
+        // the frozen ledger row lacks: a byte-shape asymmetry that is NOT
+        // content drift. The sidecar is the verbatim form of content the core
+        // already models (the re-emit shape for coreToX), so the echo
+        // comparison must ignore it — or the #8908 res-echo absorption never
+        // fires, the echo binds as a U op, and the armed U-gate 500s the turn
+        // on every anchor-less full resend (issue #9474: responses/google
+        // lanes, rawResponsesItem/rawGoogleParts). Recorded bytes are never
+        // touched by this — the sidecars still ride the recorded rows and the
+        // serve path (KDD #10 byte preservation is about the recorded bytes,
+        // which this comparison reads, never rewrites).
+        delete rec.rawAnthropicBlock;
+        delete rec.rawAnthropicMessage;
+        delete rec.rawOpenaiContent;
+        delete rec.rawResponsesItem;
+        delete rec.rawResponseImagePart;
+        delete rec.rawOpenaiContentParts;
+        delete rec.rawGoogleParts;
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
