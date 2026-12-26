@@ -493,6 +493,34 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     streamed.dispose();
 });
 
+test("responses bare reasoning element: the discard role-gate mirror accepts it (#9470)", async () => {
+    // The two accept-set mirrors (egress-incremental anchorElementIsServerReply
+    // + body-stream DiscardController.elementIsServerReply) must stay in
+    // lockstep: a bare {type:"reasoning"} input item has NO role — only the
+    // type gate can accept it, on either side. This pins the body-stream side
+    // (the probe side is pinned in issue9470-anchor-reasoning.test.ts).
+    const input = [
+        { role: "user", content: "SYS" },
+        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { type: "reasoning", summary: [{ type: "summary_text", text: resContent(7, "world") }] },
+        { role: "user", content: "third" },
+    ];
+    const bodyStr = JSON.stringify({ model: "test-model", input });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }), "responses");
+    assert.equal(streamed.body.discardedBody, true, "responses+header: the reasoning element arms the discard (type-gate mirror)");
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "responses", baseGate({ protocol: "responses", hasIdentity: true }));
+    assert.ok(probe !== null, "responses probe arms on the reasoning-carried anchor");
+    assert.equal(probe!.hit.anchorRid, 7);
+    // The reasoning element itself survived the slide (readable at chunk
+    // granularity); the 1MiB pad below it was discarded.
+    const v = scan.view!;
+    assert.equal(streamed.body.sliceText(v.messageSpans[2].start, v.messageSpans[2].end), bodyStr.slice(v.messageSpans[2].start, v.messageSpans[2].end), "reasoning element readable (chunk granularity)");
+    assert.throws(() => streamed.body.sliceText(v.messageSpans[1].start, v.messageSpans[1].end), DiscardedBodyError, "pad discarded");
+    streamed.dispose();
+});
+
 test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, LOUD reject on the anchored body (#9072-H1)", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },

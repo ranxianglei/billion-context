@@ -84,14 +84,19 @@ export function prependAcpTagToWire(json: Record<string, unknown>, protocol: str
 }
 
 /**
- * #9036: append the wire anchor to a non-streaming response's text content —
+ * #9036: append the wire anchor to a non-streaming response —
  * the append-side twin of prependAcpTagToWire. The anchor marks the reply's
  * LAST booked ledger row (ANY content type), so the client's echoed body gives
  * the incremental probe a fork point that tracks the ledger even when the
- * reply ends on a tool-call / reasoning part. Same defensive contract: a text
+ * reply ends on a tool-call / reasoning part. #9470: the anchor rides the
+ * REASONING channel on every wire (openai message.reasoning_content,
+ * anthropic unsigned thinking block, responses reasoning summary item,
+ * google thought part) — a text block renders as a separate visible entry
+ * interleaving with the tool calls and breaks the host's auto-fold/grouping;
+ * the reasoning channel renders folded. Same defensive contract: a carrier
  * field this codec does not recognise is a no-op (the anchor simply does not
  * ride rather than corrupting the frame). The streaming path does not use
- * this — it emits the anchor as its own text frame (core.ts round-end).
+ * this — it emits the anchor as its own reasoning frame (core.ts round-end).
  */
 export function appendAnchorToWire(json: Record<string, unknown>, protocol: string | undefined, anchor: string): boolean {
     const asArray = (v: unknown): Array<Record<string, unknown>> | undefined =>
@@ -99,28 +104,52 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
     if (protocol === "openai") {
         const message = (json.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined;
         if (!message) return false;
-        if (typeof message.content === "string") {
-            message.content = message.content + anchor;
-        } else if (message.content === null || message.content === undefined) {
-            // A tool-call-only reply carries content:null — the anchor must
-            // still ride: it marks the tool-call row the ledger just booked,
-            // and without it the next turn's probe has no fork point for this
-            // reply and 500s on the stale-anchor guard (the exact #9036
-            // failure). content:null -> string is valid on the OpenAI wire.
-            message.content = anchor;
-        } else {
-            const parts = asArray(message.content);
-            if (!parts) return false;
-            parts.push({ type: "text", text: anchor });
-        }
+        // #9470: reasoning_content — the chat wire's reasoning carrier. A
+        // tool-call-only reply carries reasoning_content:null/absent — the
+        // anchor must still ride: it marks the tool-call row the ledger just
+        // booked, and without it the next turn's probe has no fork point for
+        // this reply and 500s on the stale-anchor guard (the exact #9036
+        // failure). null/absent -> string is valid on the OpenAI wire.
+        const rc = message.reasoning_content;
+        if (typeof rc === "string") {
+            // #9470-review MAJOR-1: never merge into an EMPTY string. A booked
+            // reply whose kernel render carries reasoning_content:"" (blankEcho
+            // provenance — the kernel re-emits the key for strict-echo thinking
+            // models, which reject the key's absence, not its emptiness) would
+            // collapse into an anchor-only field; the full-parse strip walk
+            // cannot then tell "anchor-only from an absent field" from "was
+            // empty, anchor merged in" and deletes it — the echo loses
+            // reasoningPresent:true, diverges from the frozen ledger row, and
+            // the armed U-gate hard-500s the turn. Skip the append instead: an
+            // anchor-less reply degrades to the tested anchor-less full-parse
+            // path (rule-0 degradation — never a merge that corrupts the
+            // ledger). The streaming lanes are NOT affected: their booked rows
+            // never carry reasoningPresent (appendReply only runs on
+            // v.length > 0 deltas), so an empty-accumulation merge cannot
+            // diverge from a frozen row.
+            if (rc.length === 0) return false;
+            message.reasoning_content = rc + anchor;
+        } else if (rc === null || rc === undefined) {
+            message.reasoning_content = anchor;
+        } else return false;
     } else if (protocol === "anthropic") {
         const content = asArray(json.content);
         if (!content) return false;
-        content.push({ type: "text", text: anchor });
+        // #9470: an UNSIGNED thinking block (no signature — bili's own
+        // artifact, never upstream-signed bytes; KDD #10 covers signed blocks
+        // only). The kernel re-emits unsigned thinking blocks verbatim
+        // (kernel/src/wire/anthropic.ts coreToAnthropic), and the full-parse
+        // strip walk (src/marker/engine.ts) removes this block when the anchor
+        // was all it carried — "到不了模型" holds.
+        content.push({ type: "thinking", thinking: anchor });
     } else if (protocol === "responses") {
         const output = asArray(json.output);
         if (!output) return false;
-        output.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: anchor }] });
+        // #9470: a reasoning summary item — the responses wire's reasoning
+        // carrier (summary_text parts; the kernel reads them via
+        // kernel/src/wire/responses.ts reasoningText). The rs_bili-anchor_ id
+        // prefix mimics the provider rs_* form.
+        output.push({ type: "reasoning", id: `rs_bili-anchor_${Date.now()}`, summary: [{ type: "summary_text", text: anchor }] });
     } else if (protocol === "google") {
         const chunks: Record<string, unknown>[] = Array.isArray(json) ? json : [json];
         let parts: Array<Record<string, unknown>> | undefined;
@@ -130,7 +159,9 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
             if (p) parts = p;
         }
         if (!parts) return false;
-        parts.push({ text: anchor });
+        // #9470: a thought part WITHOUT thoughtSignature (bili's own artifact;
+        // signed thought parts ride byte-for-byte, KDD #10/#1960).
+        parts.push({ text: anchor, thought: true });
     } else return false;
     return true;
 }
