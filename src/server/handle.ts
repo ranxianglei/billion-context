@@ -2321,7 +2321,12 @@ async function handleRequest(
         // to a text carrier — which such clients keep — and the next resend
         // echoes it back for an incremental fork. Anchor-keeping hosts (OpenCode)
         // never trip the detector, so they stay on the folded reasoning channel.
-        if (stripDetected.detected && readLastAnchorRid(sessionId) !== undefined) {
+        // threads-continue (#9214) is EXCLUDED: a threads-continue body carries
+        // ONLY the turn's delta and NEVER an anchor by design, so it passes every
+        // gate with no anchor for a NON-stripping reason — flagging it would
+        // permanently switch a threads client to the text carrier for no benefit
+        // (and regress #9470 if such a session later does a full-history resend).
+        if (stripDetected.detected && incrHit?.threads === undefined && readLastAnchorRid(sessionId) !== undefined) {
             noteAnchorStripped(sessionId);
         }
         // Tag every downstream log line of THIS request with the session id

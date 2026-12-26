@@ -37,8 +37,10 @@ import {
     EGRESS_LAST_ANCHOR_KEY,
 } from "../src/server/egress-incremental.ts";
 import { appendAnchorToWire } from "../src/server/acp-tag-wire.ts";
+import { stripRawStage } from "../src/marker/engine.ts";
 import { _setStoreForTest, _resetStoreForTest, getStore, type SessionStore } from "../src/persist.ts";
 import { runCompressLoop, createOpenaiAdapter } from "../src/loop/index.ts";
+import { pipePluginChatWithStrip } from "../src/plugin.ts";
 import type { Session } from "../src/session.ts";
 import type { HandoffReply } from "../src/server/handoff-response.ts";
 
@@ -368,4 +370,157 @@ test("flag: the cold-start guard — a session with no booked anchor is NOT mark
         // no noteAnchorStripped call happened (handle.ts's guard skipped it)
         assert.equal(isAnchorStripped(sid), false, "a session that never booked an anchor is never marked");
     });
+});
+
+// ─── G. inbound strip: text carriers are removed WHOLE (no empty containers) ───
+// #9475 review A1: a stripped session's text carrier is a dedicated anchor-only
+// block/part/item. If the inbound strip walk left an EMPTY container behind
+// ({type:"text",text:""}), it would be invalid upstream AND diverge from the
+// frozen ledger row (the anchor is recognized, never booked). The strip must
+// remove anchor-only text carriers whole — exactly like the #9470 reasoning
+// carriers.
+
+const LT = "\x3c";
+const GT = "\x3e";
+
+test("strip: anthropic — anchor-only TEXT block removed whole; mixed text keeps prose", () => {
+    const A = renderAnchorTag(7);
+    {
+        const body = { messages: [{ role: "assistant", content: [
+            { type: "text", text: A },
+            { type: "text", text: "reply" },
+        ] }] };
+        stripRawStage(body, "anthropic");
+        assert.deepEqual(body.messages[0].content, [{ type: "text", text: "reply" }], "anchor-only text block spliced out whole");
+    }
+    {
+        const body = { messages: [{ role: "assistant", content: [
+            { type: "text", text: `reply${A}` },
+        ] }] };
+        stripRawStage(body, "anthropic");
+        assert.equal(body.messages[0].content[0].text, "reply", "anchor stripped from mixed text");
+    }
+    {
+        // look-alike rides byte-intact (strict rendered form only).
+        const look = `${LT}bili-anchor rid="7" extra="1"${GT}${LT}/bili-anchor${GT}`;
+        const body = { messages: [{ role: "assistant", content: [
+            { type: "text", text: look },
+        ] }] };
+        stripRawStage(body, "anthropic");
+        assert.equal(body.messages[0].content[0].text, look, "look-alike byte-intact");
+    }
+});
+
+test("strip: google — anchor-only text PART (no thought) removed whole", () => {
+    const A = renderAnchorTag(7);
+    {
+        const body = { contents: [{ role: "model", parts: [{ text: A }, { text: "reply" }] }] };
+        stripRawStage(body, "google");
+        assert.deepEqual(body.contents[0].parts, [{ text: "reply" }], "anchor-only text part spliced out whole");
+    }
+    {
+        const body = { contents: [{ role: "model", parts: [{ text: `reply${A}` }] }] };
+        stripRawStage(body, "google");
+        assert.equal(body.contents[0].parts[0].text, "reply", "anchor stripped from mixed text part");
+    }
+});
+
+test("strip: responses — anchor-only message ITEM removed whole", () => {
+    const A = renderAnchorTag(7);
+    {
+        const body = { input: [
+            { role: "user", content: "hello" },
+            { type: "message", id: "msg_bili-anchor_1", role: "assistant", content: [{ type: "output_text", text: A }] },
+            { role: "user", content: "tool result" },
+        ] };
+        stripRawStage(body, "responses");
+        assert.deepEqual(body.input.map((r: Record<string, unknown>) => r.type ?? r.role), ["user", "user"], "anchor-only message item spliced out whole");
+    }
+    {
+        const body = { input: [
+            { role: "assistant", type: "message", content: [{ type: "output_text", text: `reply${A}` }] },
+        ] };
+        stripRawStage(body, "responses");
+        assert.equal(body.input[0].content[0].text, "reply", "anchor stripped from mixed output_text");
+    }
+});
+
+test("strip: openai — text carrier is the content STRING; anchor stripped, no container", () => {
+    const A = renderAnchorTag(7);
+    {
+        const body = { messages: [{ role: "assistant", content: `reply${A}` }] };
+        stripRawStage(body, "openai");
+        assert.equal(body.messages[0].content, "reply", "anchor stripped from content string");
+    }
+});
+
+// ─── H. plugin-lane emission: the chat-pipe anchorFrame honours the flag ───────
+// #9475 review A4: plugin.ts's anchorFrame closure (streaming chat pipe) is the
+// plugin-lane counterpart of core.ts's loop emission. The carrier shape itself
+// is pinned by the appendAnchorToWire tests above; these tests pin the INTEGRATION
+// — that the closure actually reads reply.anchorStripped() and rides the text
+// carrier on the real pipe output for a stripped reply, and stays on reasoning
+// for an anchor-keeping reply (#9470 unchanged).
+
+function pipeSession(): Session {
+    return {
+        id: "testsess-9475", protocol: "openai", upstreamOrigin: "http://127.0.0.1:9/v1",
+        label: "test", createdAt: 0, lastUsedAt: 0, requests: 0, lastInputTokens: 0,
+        stats: {}, dirty: false,
+    } as unknown as Session;
+}
+function pipeRes(chunks: string[]) {
+    return {
+        write(b: Buffer | string) { chunks.push(typeof b === "string" ? b : b.toString("utf8")); return true; },
+        end(b?: Buffer | string) { if (b !== undefined) chunks.push(typeof b === "string" ? b : b.toString("utf8")); },
+        once() {}, destroyed: false, writableEnded: false,
+    } as unknown as import("node:http").ServerResponse;
+}
+function pipeStream(events: string[]): ReadableStream<Uint8Array> {
+    const enc = new TextEncoder();
+    let i = 0;
+    return new ReadableStream<Uint8Array>({ pull(c) { if (i < events.length) c.enqueue(enc.encode(events[i++])); else c.close(); } });
+}
+function openaiChunk(delta: Record<string, unknown>, extra: Record<string, unknown> = {}): string {
+    return `data: ${JSON.stringify({ id: "chatcmpl-1", object: "chat.completion.chunk", created: 1, model: "qwen", choices: [{ index: 0, delta, finish_reason: null }], ...extra })}\n\n`;
+}
+function anchorReply(stripped: boolean): HandoffReply {
+    return {
+        anchorTag: () => renderAnchorTag(7),
+        anchorStripped: () => stripped,
+        save: () => {}, append: () => {}, tool: () => {}, mintEarly: () => null,
+        foldEarly: () => {}, setText: () => {}, discard: () => {}, citation: () => null,
+        discarded: false,
+    } as unknown as HandoffReply;
+}
+function firstAnchorDelta(text: string): Record<string, unknown> {
+    const block = text.split("\n\n").find((b) => b.includes("bili-anchor") && b.startsWith("data:"));
+    assert.ok(block, "an anchor frame was emitted");
+    const dataLine = block.split("\n").find((l) => l.startsWith("data: "))!;
+    const parsed = JSON.parse(dataLine.slice("data: ".length)) as { choices?: Array<{ delta?: Record<string, unknown> }> };
+    return parsed.choices?.[0]?.delta ?? {};
+}
+async function runChatPipe(stripped: boolean): Promise<string> {
+    const out: string[] = [];
+    const events = [
+        openaiChunk({ role: "assistant" }),
+        openaiChunk({ content: "hello" }),
+        openaiChunk({}, { choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 5 } }),
+        "data: [DONE]\n\n",
+    ];
+    // pipePluginChatWithStrip(stream, res, protocol, session, log, refetch, upstreamOrigin, absorbInstructed, requestText, upstreamMeta, reply, ...)
+    await pipePluginChatWithStrip(pipeStream(events), pipeRes(out), "openai", pipeSession(), undefined, undefined, undefined, undefined, undefined, undefined, anchorReply(stripped));
+    return out.join("");
+}
+
+test("plugin chat pipe: a STRIPPED reply's anchor rides delta.content (text carrier)", async () => {
+    const delta = firstAnchorDelta(await runChatPipe(true));
+    assert.equal(delta.content, renderAnchorTag(7), "stripped anchor rides delta.content");
+    assert.equal(delta.reasoning_content, undefined, "stripped anchor does NOT ride reasoning_content");
+});
+
+test("plugin chat pipe: an anchor-KEEPING reply's anchor still rides delta.reasoning_content (#9470)", async () => {
+    const delta = firstAnchorDelta(await runChatPipe(false));
+    assert.equal(delta.reasoning_content, renderAnchorTag(7), "keeping anchor rides delta.reasoning_content");
+    assert.equal(delta.content, undefined, "keeping anchor does NOT ride content");
 });

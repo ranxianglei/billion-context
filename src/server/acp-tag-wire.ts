@@ -110,9 +110,11 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
         // non-empty STRING content; empty/null/array content degrades to no
         // anchor (rule-0: never merge into an empty field — an anchor-only
         // content diverges from the frozen ledger row the way the #9470
-        // MAJOR-1 reasoning_content case does). Stripped sessions are
-        // Claude-Code-family (never OpenCode), so the anchor's visibility here
-        // cannot trip the #9470 auto-fold regression.
+        // MAJOR-1 reasoning_content case does). The detector fires only for a
+        // client OBSERVED stripping the reasoning channel (see
+        // EGRESS_ANCHOR_STRIPPED_KEY): an anchor-keeping host like OpenCode
+        // echoes the reasoning anchor and never reaches this branch, so the
+        // anchor's visibility here cannot trip the #9470 auto-fold regression.
         if (stripped) {
             const c = message.content;
             if (typeof c === "string" && c.length > 0) { message.content = c + anchor; return true; }

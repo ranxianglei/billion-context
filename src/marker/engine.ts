@@ -211,6 +211,20 @@ function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
                 // explicit gate keeps a future shape change from silently
                 // wiring them into the strip walk.
                 if (part.type === "thinking" || part.type === "redacted_thinking") continue;
+                // #9475: TEXT carrier — in a stripped session the wire anchor
+                // rides a plain text block (what such clients keep on echo).
+                // An anchor-only block is spliced out whole, exactly like the
+                // #9470 reasoning carriers: a leftover empty block would be
+                // invalid upstream AND diverge from the frozen ledger row (the
+                // anchor is recognized, never booked).
+                if (part.type === "text" && typeof part.text === "string" && part.text.includes(ANCHOR_OPEN)) {
+                    const original = part.text as string;
+                    const stripped = stripAnchorOnly(original);
+                    if (stripped !== original && stripped.trim().length === 0) {
+                        rec.content.splice(pi, 1);
+                        continue;
+                    }
+                }
                 if (typeof part.text === "string") part.text = stripTextSlot(part.text, counts, { latestUserTurn });
             }
         }
@@ -288,6 +302,17 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
             // verbatim; cosmetic marker echoes inside a thought pane are
             // accepted, same verdict as the outbound walk (adapter-google).
             if (p.thought === true || p.thoughtSignature !== undefined) continue;
+            // #9475: TEXT carrier — anchor-only plain text parts (no thought)
+            // are spliced out whole, like the #9470 thought carriers, so the
+            // echo leaves no empty part upstream / in the ledger diff.
+            if (typeof p.text === "string" && p.text.includes(ANCHOR_OPEN)) {
+                const original = p.text as string;
+                const stripped = stripAnchorOnly(original);
+                if (stripped !== original && stripped.trim().length === 0) {
+                    parts.splice(pi, 1);
+                    continue;
+                }
+            }
             if (typeof p.text === "string") p.text = stripTextSlot(p.text, counts, { latestUserTurn });
         }
         // whole-content removal only under carrier strictness: every part is
@@ -332,6 +357,23 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
         if (type !== "message" && type !== undefined) continue;
         const role = typeof rec.role === "string" ? rec.role : "";
         if (role !== "user" && role !== "assistant") continue;
+        // #9475: TEXT carrier — in a stripped session the anchor rides a
+        // standalone assistant message item with a single anchor-only
+        // output_text part. Splice the ITEM out whole (the responses
+        // counterpart of the #9470 reasoning-item splice): a leftover empty
+        // message/output_text would be invalid upstream and diverge from the
+        // frozen ledger row. Single-output_text-part shape is bili's carrier;
+        // a real reply never carries a bare anchor as its whole content.
+        if (Array.isArray(rec.content) && rec.content.length === 1) {
+            const p0 = rec.content[0];
+            if (isPlainRecord(p0) && p0.type === "output_text" && typeof p0.text === "string" && p0.text.includes(ANCHOR_OPEN)) {
+                const stripped = stripAnchorOnly(p0.text);
+                if (stripped !== p0.text && stripped.trim().length === 0) {
+                    input.splice(i, 1);
+                    continue;
+                }
+            }
+        }
         const latestUserTurn = i === lastUserIdx;
         if (typeof rec.content === "string") {
             rec.content = stripTextSlot(rec.content, counts, { latestUserTurn });

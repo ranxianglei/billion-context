@@ -832,15 +832,31 @@ export const EGRESS_ANCHOR_STRIPPED_KEY = "egress:anchorStripped";
 export function isAnchorStripped(sessionId: string): boolean {
     try {
         return getStore()?.getSessionExt(sessionId, EGRESS_ANCHOR_STRIPPED_KEY) === true;
-    } catch {
+    } catch (err) {
+        // #9475 review (rule 0): a session_ext read failure must not be silent —
+        // it keeps the session on the reasoning carrier (full-parse every turn,
+        // the pre-fix behavior) with zero observability otherwise. Log so the
+        // degradation is visible; returning false keeps the reply path alive.
+        loggerLog("error", `[incr] isAnchorStripped FAILED to read ${EGRESS_ANCHOR_STRIPPED_KEY} (session=${sessionId}): ${err instanceof Error ? err.message : String(err)} — session stays on the reasoning carrier`);
         return false;
     }
 }
 
 /** #9475: flag this session as anchor-stripping (idempotent; the flag only
- *  ever turns on — a text carrier is always safe, so there is nothing to
- *  un-set). Best-effort like the #9076 anchor write: a failure merely keeps
- *  the session on the reasoning channel (full-parse fallback), never corrupts. */
+ *  ever turns on). Best-effort like the #9076 anchor write: a failure merely
+ *  keeps the session on the reasoning channel (full-parse fallback), never
+ *  corrupts.
+ *  Scope of "safe": a text carrier only helps a client that STRIPS the
+ *  reasoning channel — for an anchor-KEEPING host a text carrier would
+ *  regress #9470's auto-fold, which is exactly why the detector fires only
+ *  for an observed stripper (OpenCode echoes the reasoning anchor and never
+ *  trips it; threads-continue is excluded in handle.ts). Known limitation:
+ *  the flag is never cleared, so a session that switches clients mid-session
+ *  (stripper -> preserver), or an anchor-preserving client that drops the
+ *  anchor via its own history compaction, would keep the text carrier. A
+ *  self-heal (un-flag on observing a reasoning-carrier anchor echo) is
+ *  possible but deferred as edge-of-edge; the threads exclusion and the
+ *  cold-start guard cover the reachable false-positive paths. */
 export function noteAnchorStripped(sessionId: string): void {
     try {
         getStore()?.setSessionExt(sessionId, EGRESS_ANCHOR_STRIPPED_KEY, true);

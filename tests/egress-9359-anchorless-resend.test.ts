@@ -129,7 +129,14 @@ test("#9359: three consecutive anchor-less resends book each user row once and n
         ]);
         assert.equal(r2.status, 200, "T2 should succeed");
         const message2 = ((await r2.json()) as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message ?? {};
-        const echoed2 = message2.content ?? "";
+        // #9475: T2 is the first anchor-less resend, so the detector flags the
+        // session and T2's reply rides the anchor on the TEXT carrier
+        // (message.content). This harness simulates an ANCHOR-BLIND client (it
+        // drops bili wire artifacts), so strip the anchor back off the echo —
+        // otherwise T3 would carry an anchor and take the incremental path
+        // instead of the anchor-less full-parse this regression targets (#9359
+        // re-booked F2 at T3 via role-blind pairing).
+        const echoed2 = (message2.content ?? "").replace(/<bili-anchor rid="\d+"><\/bili-anchor>/g, "");
 
         // T3: SECOND consecutive anchor-less full resend [F1, echo1, F2, echo2, F3].
         // This is the #9359 trigger: with role-blind pairing the echoed assistant
