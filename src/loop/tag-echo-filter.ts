@@ -362,19 +362,75 @@ function orphanCloseSpans(s: string): { start: number; end: number }[] {
     return spans;
 }
 
+// #9465: a TERMINATED opening whose attribute list is a prefix of the kernel's
+// OWN tag grammar — a real tag the model echoed from context and got cut
+// mid-attribute — is not an imitation. Grammar (kernel/src/render-refs.ts
+// acpTag): slots in emission order `dir="req"|"res"`, `tokens="N"`,
+// `type="T"`, `time="yyyy-mm-dd hh:mm:ss"`; `dir` is absent in pre-#4313
+// history, `time` optional-last. The truncation states of a real echo that
+// reach the odd-quote attestation are exactly the cuts INSIDE a value — its
+// quote opened but never closed (`time="20`, `tokens="1`); a cut at a unit
+// boundary leaves the attribute list balanced and never reaches this check. A
+// slot therefore parses as either a complete unit or an opened-and-unclosed
+// value (possibly still empty: `time="`). Values follow the kernel's own
+// render formats (formatTokens emits `999`/`1.2K`/`12K`; formatTagTime emits
+// `yyyy-mm-dd hh:mm:ss`), so garbage values (`tokens="abc`) and non-kernel
+// attribute names (`text="text` — the recorded architect 01a0a0cb imitation)
+// fail the check and keep the imitation verdict; the type slot also rejects
+// `tool:`-prefixed values, which the kernel never renders (#6557's fabrication
+// marker keeps its verdict at every quote parity). A kernel prefix falls through
+// to the plain-opening verdicts: #644 (over-budget mixed tails release as
+// content) and #1720/#2023 (the tag goes, the prose stays). Production #9465:
+// an echoed user tag cut inside `time="20…` read as an imitation and swallowed
+// a 612-char reply whole — the truncated text then exploded the fold's
+// protected zone and silently no-op'd every later compress.
+const KERNEL_TAG_SLOTS = [
+    /^dir\s*=\s*"?(?:req|res|re|r)?"?/i, // optional leading slot; value may be cut empty
+    /^tokens\s*=\s*"(?:\d[\d.kK]*)?"?/i,
+    /^type\s*=\s*"(?![tT][oO][oO][lL]:)(?:[\w:.+-]*)?"?/i,
+    /^time\s*=\s*"(?:\d[\d:.\- ]*)?"?/i, // optional trailing slot
+];
+
+function isKernelTagPrefix(open: string): boolean {
+    const sp = open.search(/\s/);
+    const gt = open.lastIndexOf(">");
+    if (sp < 0 || gt <= sp) return false;
+    let s = open.slice(sp + 1, gt).trim();
+    // `dir` is optional: pre-#4313 tags start at `tokens`.
+    if (/^dir/i.test(s)) {
+        const m = KERNEL_TAG_SLOTS[0].exec(s);
+        if (m === null) return false;
+        s = s.slice(m[0].length).trim();
+    }
+    for (let i = 1; i < KERNEL_TAG_SLOTS.length; i++) {
+        if (s === "") return true; // truncated before this slot — still a prefix
+        const m = KERNEL_TAG_SLOTS[i].exec(s);
+        if (m === null) return false; // non-kernel name or garbage value
+        s = s.slice(m[0].length).trim();
+    }
+    return s === ""; // the last slot must consume the rest
+}
+
 /** The span of one wrapped-turn imitation in `s`: where it starts, and the span
  *  that has to go — its head plus, when no loose close follows, the rest of the
  *  text (the model's whole turn lives inside it, tool call included). Returns
  *  null when no opening in `s` wraps the turn. An opening wraps the turn when
  *  its attribute list carries an odd number of quotes — a value was opened and
  *  never closed — or when the list runs into a `<` at all (BROKEN_ATTRS). Every
- *  genuine opening is balanced, e.g. `tokens="1" type="text"`. */
+ *  genuine opening is balanced, e.g. `tokens="1" type="text"`. #9465: an
+ *  odd-quote opening that is a prefix of the kernel's own tag grammar is a
+ *  truncated echo of a real tag, not an imitation — it does not wrap the turn. */
 function wrappedSpan(s: string): { start: number; end: number } | null {
     const broken = BROKEN_ATTRS.exec(s);
     const open = LONE_OPEN.exec(s);
     const spans: { start: number; end: number }[] = [];
     if (broken) spans.push({ start: broken.index, end: broken.index + broken[0].length });
-    if (open && OPEN_WITH_ATTRS.test(open[0]) && ((open[0].match(/"/g) ?? []).length & 1) === 1) {
+    if (
+        open &&
+        OPEN_WITH_ATTRS.test(open[0]) &&
+        ((open[0].match(/"/g) ?? []).length & 1) === 1 &&
+        !isKernelTagPrefix(open[0]) // #9465: truncated kernel-tag echo, not an imitation
+    ) {
         spans.push({ start: open.index, end: open.index + open[0].length });
     }
     if (spans.length === 0) return null;
@@ -1498,6 +1554,26 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                         continue;
                     }
                 }
+                // #9465: a TERMINATED odd-quote opening whose attribute list is
+                // a prefix of the kernel's own tag grammar is a truncated echo of
+                // a real tag — attested by grammar, not by shape-guessing. It
+                // wraps nothing (its list terminated), so start no swallow
+                // session: drop it alone and let the tail take its own verdicts
+                // from the main loop — exactly the whole-text semantics (the
+                // opening goes, the prose stays). A swallow session would
+                // discard a short prose tail at EOF under the #644 attrs rule,
+                // where whole-text keeps it (split-invariance, #4178/#4210).
+                // The sibling shape — odd quotes, a NON-kernel attribute name
+                // (the recorded architect 01a0a0cb imitation) — falls through to
+                // the swallow below, unchanged.
+                if (
+                    !bare &&
+                    ((m[0].match(/"/g) ?? []).length & 1) === 1 &&
+                    isKernelTagPrefix(m[0])
+                ) {
+                    drop(m[0]);
+                    continue;
+                }
                 if (bare && (PAIRED.exec(buf) !== null || LONE_OPEN.exec(buf) !== null)) {
                     drop(m[0]);
                     continue;
@@ -1510,7 +1586,9 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 // which BROKEN_ATTRS catches). A wrapped span is the imitation's
                 // payload — its tool call among it — so it is discarded rather
                 // than released at the #644 budget. Every genuine opening has
-                // balanced quotes: `tokens="1" type="text"`.
+                // balanced quotes: `tokens="1" type="text"`. (#9465's truncated
+                // kernel-tag echo never gets here — the drop-alone above already
+                // took it, before any swallow session started.)
                 const wrapped = ((m[0].match(/"/g) ?? []).length & 1) === 1;
                 // #6557: a tool-typed opening frames a FABRICATED tool result,
                 // not the model's prose (see TOOL_TYPE_ATTR) — its body is
