@@ -265,15 +265,62 @@ export function checkFoldCoverage(flowRows, blockFlow) {
   // group after the last D — deciding frozen #9362 (the assertion must not
   // move before the birth-without-D verdict) and breaking the merged
   // control test in tests/gate-egress-db-assert-9327.test.ts.
+  // #9414 / rebase retirement: a D batch — often a later "rebase" batch —
+  // retires a fold block's covered rids. The proximity claim below assigns each
+  // D to the FIRST coverage group at/after its op, so a rebase D that retires an
+  // EARLIER coverage group's rids is not credited there. That leaves the earlier
+  // group "no D batch" even though its messages ARE retired — a false positive
+  // (compress-health gate: coverage group 467 = fold b19 covering rids 412/413,
+  // retired by the rebase D at op 471, which proximity-claim assigns to group
+  // 472 instead). Credit such a group when its OWN fold-birth covered rids were
+  // all retired by some D at/after the group's op. Additive — claims MORE groups,
+  // never fewer — so the #9414 canary holds: a fold whose rids are never retired
+  // (or retired only BEFORE the group) still fails. Fold-birth (block I) rids
+  // only: a U row carries the block's CUMULATIVE coverage (most already retired
+  // by earlier Ds), so it must not feed this check.
+  const retireOpByRid = new Map();
+  for (const [opSeq, removed] of removedByOp) {
+    for (const rid of removed.rids) retireOpByRid.set(rid, opSeq);
+  }
+  // effectiveMessageIds carry the canonical server-issued message id: "r<rid>"
+  // for server-issued rows (their msgid column is empty — #9013 identity=rid),
+  // or a legacy msgid. targetRids only resolves the msgid form, so parse
+  // "r<rid>" directly (guarded on the rid existing in the flow).
+  const flowRids = new Set();
+  for (const r of flowRows) if (r.row_type === "I") flowRids.add(r.rid);
+  const resolveEffId = (id) => {
+    const m = /^r(\d+)$/.exec(String(id));
+    if (m) { const rid = Number(m[1]); return flowRids.has(rid) ? [rid] : []; }
+    return targetRids([id]);
+  };
+  const foldBirthRidsByOp = new Map();
+  for (const [flowOp, rows] of blockEventsByFlow) {
+    const s = new Set();
+    for (const r of rows) {
+      if (r.row_type !== "I") continue;
+      let p;
+      try { p = JSON.parse(r.payload); } catch { continue; }
+      for (const id of (Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [])) {
+        for (const rid of resolveEffId(id)) s.add(rid);
+      }
+    }
+    if (s.size > 0) foldBirthRidsByOp.set(flowOp, s);
+  }
   const coverageGroupSeqs = [...coverageGroups].sort((a, b) => a - b);
   for (const seq of coverageGroups) {
-    if (!dRows.some((r) => {
+    const proximityClaimed = dRows.some((r) => {
       const groupSeq = coverageGroupSeqs.find((s) => s >= r.op_seq);
       return groupSeq === seq;
-    })) {
-      bad++;
-      if (badIds.length < DETAIL_CAP) badIds.push(`block group flow_op_seq ${seq}: no D batch`);
-    }
+    });
+    if (proximityClaimed) continue;
+    const covered = foldBirthRidsByOp.get(seq);
+    const rebaseRetired = !!covered && covered.size > 0 && [...covered].every((rid) => {
+      const op = retireOpByRid.get(rid);
+      return op !== undefined && op >= seq;
+    });
+    if (rebaseRetired) continue;
+    bad++;
+    if (badIds.length < DETAIL_CAP) badIds.push(`block group flow_op_seq ${seq}: no D batch`);
   }
   return {
     pass: bad === 0 && dRows.length > 0,
