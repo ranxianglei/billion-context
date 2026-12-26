@@ -102,17 +102,24 @@ test("#9359: three consecutive anchor-less resends book each user row once and n
         "x-bili-plugin-conversation": CONV,
         "x-acp-session": CONV,
     };
-    const post = (messages: Array<{ role: string; content: string }>) =>
+    const post = (messages: Array<{ role: string; content: string; reasoning_content?: string }>) =>
         fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, ...messages] }) });
 
     try {
         // T1: cold turn — books user F1 + captured reply (with anchor).
         const r1 = await post([{ role: "user", content: filler("F1") }]);
         assert.equal(r1.status, 200, "T1 should succeed");
-        const content1 = ((await r1.json()) as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content ?? "";
-        const anchorMatch = content1.match(/<bili-anchor rid="(\d+)"><\/bili-anchor>/);
-        assert.ok(anchorMatch, "T1 reply must carry a bili-anchor");
-        const echoed = content1.replace(/<bili-anchor rid="\d+"><\/bili-anchor>/g, "");
+        // #9470: the anchor rides the REASONING channel (reasoning_content).
+        const message1 = ((await r1.json()) as { choices?: Array<{ message?: { content?: string; reasoning_content?: string } }> }).choices?.[0]?.message ?? {};
+        const content1 = message1.content ?? "";
+        const reasoning1 = message1.reasoning_content ?? "";
+        const anchorMatch = reasoning1.match(/<bili-anchor rid="(\d+)"><\/bili-anchor>/);
+        assert.ok(anchorMatch, "T1 reply must carry a bili-anchor (#9470: in reasoning_content)");
+        // The anchor-blind resend: the carrier held ONLY the anchor, so a
+        // client that drops bili-internal markers drops the (then empty)
+        // field entirely — the same shape bili's own strip walk produces
+        // (empty carrier => field removed, never "").
+        const echoed = content1;
 
         // T2: first anchor-less full resend [F1, echo1, F2].
         const r2 = await post([
@@ -121,8 +128,8 @@ test("#9359: three consecutive anchor-less resends book each user row once and n
             { role: "user", content: filler("F2") },
         ]);
         assert.equal(r2.status, 200, "T2 should succeed");
-        const content2 = ((await r2.json()) as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message?.content ?? "";
-        const echoed2 = content2.replace(/<bili-anchor rid="\d+"><\/bili-anchor>/g, "");
+        const message2 = ((await r2.json()) as { choices?: Array<{ message?: { content?: string } }> }).choices?.[0]?.message ?? {};
+        const echoed2 = message2.content ?? "";
 
         // T3: SECOND consecutive anchor-less full resend [F1, echo1, F2, echo2, F3].
         // This is the #9359 trigger: with role-blind pairing the echoed assistant

@@ -297,6 +297,12 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
         // #9076: responses function_call_output / custom_tool_call_output - a
         // typed item with no role; the receipt anchor rides `output`.
         if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
+        // #9470: responses reasoning item - the #9036 wire anchor rides a bare
+        // reasoning item (no role; the summary_text carrier). A client echoes
+        // the server's own reasoning items; user quotes ride message items
+        // (role user), never bare reasoning items. Mirror: body-stream.ts
+        // DiscardController.elementIsServerReply.
+        if (el.type === "reasoning") return true;
         return false;
     } catch {
         return false;

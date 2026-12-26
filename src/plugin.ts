@@ -26,7 +26,7 @@ import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
-import { buildMessageItemSequence } from "./loop/adapter-responses.js";
+import { buildMessageItemSequence, buildReasoningItemSequence } from "./loop/adapter-responses.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
@@ -4005,29 +4005,34 @@ export async function pipePluginChatWithStrip(
         reply?.save();
     };
     // #9036 follow-up: the wire anchor frame, per protocol. Emitted exactly
-    // once per turn (the wasSaved gate at the terminal write). Anthropic gets
-    // a well-formed NEW text block at the next free index (blocksForwarded) —
-    // a bare delta at index 0 would land on an already-closed tool_use/thinking
-    // block and be dropped by strict hosts (mirrors core.ts emitText ->
-    // adapter-anthropic buildTextBlock). openai/google ride a single content
-    // frame; google omits finishReason — only the genuine held-tail flush
-    // re-stamps it (#9051 review).
+    // once per turn (the wasSaved gate at the terminal write). #9470: the
+    // anchor rides the REASONING channel on every wire — a text block renders
+    // as a separate visible entry that interleaves with the tool calls and
+    // breaks the host's auto-fold/grouping; the reasoning channel renders
+    // folded. Anthropic gets a well-formed NEW unsigned thinking block at the
+    // next free index (blocksForwarded) — a bare delta at index 0 would land
+    // on an already-closed tool_use/text block and be dropped by strict hosts
+    // (mirrors adapter-anthropic emitReasoning). openai rides a single
+    // reasoning_content delta; google a single thought part (no
+    // thoughtSignature — bili's own artifact, never signed). google omits
+    // finishReason — only the genuine held-tail flush re-stamps it (#9051
+    // review).
     const anchorFrame = (anchorTag: string): string => {
         if (protocol === "anthropic") {
             const idx = blocksForwarded;
             return `event: content_block_start\n` +
-                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: { type: "text", text: "" } })}\n\n` +
+                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: { type: "thinking", thinking: "" } })}\n\n` +
                 `event: content_block_delta\n` +
-                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: { type: "text_delta", text: anchorTag } })}\n\n` +
+                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: { type: "thinking_delta", thinking: anchorTag } })}\n\n` +
                 `event: content_block_stop\n` +
                 `data: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n`;
         }
         if (protocol === "google") {
-            const candidate = { index: 0, content: { role: "model", parts: [{ text: anchorTag }] } };
+            const candidate = { index: 0, content: { role: "model", parts: [{ text: anchorTag, thought: true }] } };
             const frame = typeof lastChunkMeta["modelVersion"] === "string" ? { modelVersion: lastChunkMeta["modelVersion"], candidates: [candidate] } : { candidates: [candidate] };
             return `data: ${JSON.stringify(frame)}\n\n`;
         }
-        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: anchorTag } }] })}\n\n`;
+        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: { reasoning_content: anchorTag } }] })}\n\n`;
     };
     const write = (s: string, terminal = false) => {
         if (reply && !firstReplyTextSeen) {
@@ -6109,13 +6114,17 @@ export async function pipePluginResponsesWithStrip(
                         if (type === "response.completed" && !replySaved) {
                             replySaved = true;
                             reply?.save();
-                            // #9054: the wire anchor rides its own message item just BEFORE
+                            // #9054: the wire anchor rides its own item just BEFORE
                             // the terminal event, so the client's incremental cut forks at the
                             // ledger's real last row whatever the reply's content type. A reply
                             // ending on a tool-call / reasoning part carries no text and no res
                             // tag, so without this anchor the next request's probe forks stale
                             // (the res tag sticks on the last TEXT row — stale-anchor 500 on
-                            // every resend). Mirrors core.ts streaming emitText(anchorTag) and
+                            // every resend). #9470: the anchor rides a REASONING item (folded
+                            // thinking pane) — a message item renders as a separate visible
+                            // entry interleaving with the tool calls and breaks the host's
+                            // auto-fold/grouping. Mirrors core.ts streaming
+                            // emitReasoning(anchorTag) and
                             // the chat pipe's synthetic tail (#9051); this responses plugin pipe
                             // was the one STREAMING emission site #9041 missed (the
                             // non-streaming pipePluginJson path carries a parallel
@@ -6127,7 +6136,7 @@ export async function pipePluginResponsesWithStrip(
                             if (!replyDropped && !reply?.discarded) {
                                 const anchorTag = reply?.anchorTag() ?? null;
                                 if (anchorTag !== null) {
-                                    await write(buildMessageItemSequence(`msg-bili-anchor-${Date.now()}`, maxOutputIndex + 1, anchorTag).toString("utf8"), false);
+                                    await write(buildReasoningItemSequence(`rs_bili-anchor_${Date.now()}`, maxOutputIndex + 1, anchorTag).toString("utf8"), false);
                                 }
                             }
                         }

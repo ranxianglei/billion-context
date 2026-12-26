@@ -503,9 +503,12 @@ function anchorFrameText(chunks: string[]): string | null {
             try {
                 const parsed = JSON.parse(line.slice(6));
                 const c0 = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+                // #9470: the anchor rides the REASONING channel — openai
+                // delta.reasoning_content, anthropic thinking_delta.thinking.
+                if (c0 && typeof c0.delta === "object" && typeof c0.delta?.reasoning_content === "string") return c0.delta.reasoning_content;
+                if (parsed.delta && typeof parsed.delta.thinking === "string") return parsed.delta.thinking;
                 if (c0 && typeof c0.delta === "object" && typeof c0.delta?.content === "string") return c0.delta.content;
                 if (parsed.delta && typeof parsed.delta.text === "string") return parsed.delta.text;
-                if (parsed.delta && typeof parsed.delta.thinking === "string") return parsed.delta.thinking;
             } catch { /* not the anchor frame */ }
         }
     }
@@ -523,19 +526,24 @@ test("wire anchor: openai emits EXACTLY one anchor frame per turn — the finish
     assert.ok(wire.indexOf("<bili-anchor") < wire.indexOf("[DONE]"), "the anchor precedes [DONE] — a frame after [DONE] is never echoed by the client");
 });
 
-test("wire anchor: anthropic emits a well-formed NEW text block at the next free index — never a bare delta on the thinking block (#9051 blocker 2)", async () => {
+test("wire anchor: anthropic emits a well-formed NEW unsigned thinking block at the next free index — never a bare delta on the model's thinking block (#9051 blocker 2, #9470)", async () => {
     const out: string[] = [];
     const res = makeRes(out);
     await pipeChat(streamOf(ANTHROPIC_THINKING_FIRST), res, "anthropic", mockReply(5));
     const wire = out.join("");
     assert.equal(anchorFrameText(out), renderAnchorTag(5), "the decoded anchor frame carries the booked rid");
-    // The block carrying the anchor must be a text block opened at index 2 (the next free index after thinking=0 + text=1), NOT the thinking block (index 0).
+    // #9470: the anchor rides the reasoning channel — its own UNSIGNED
+    // thinking block opened at index 2 (the next free index after
+    // thinking=0 + text=1), never a bare delta appended to the model's
+    // thinking block (index 0). The block lifecycle (start+delta+stop) is
+    // unchanged; only the block type moved text -> thinking.
     const anchorIdx = wire.indexOf("<bili-anchor");
     const startBefore = wire.lastIndexOf("content_block_start", anchorIdx);
     const startSlice = wire.slice(startBefore, anchorIdx);
     assert.ok(startSlice.includes('"index":2'), "the anchor block opens at the next free index (2), not index 0");
-    assert.ok(startSlice.includes('"type":"text"'), "the anchor block is a text block");
-    assert.ok(!startSlice.includes('"type":"thinking"'), "the anchor block is NOT the thinking block");
+    assert.ok(startSlice.includes('"type":"thinking"'), "the anchor block is a thinking block (#9470 reasoning channel)");
+    assert.ok(!startSlice.includes('"signature"'), "the anchor block carries NO signature — bili's own unsigned artifact, never a signed upstream block (KDD #10)");
+    assert.ok(wire.includes('"type":"thinking_delta"'), "the anchor rides a thinking_delta frame");
     assert.ok(wire.includes('"type":"content_block_stop","index":2'), "the anchor block is closed (content_block_stop at index 2) — a well-formed start+delta+stop lifecycle");
     assert.equal(wire.split("<bili-anchor").length - 1, 1, "exactly one anchor frame");
 });

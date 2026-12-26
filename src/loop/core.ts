@@ -435,7 +435,13 @@ export interface CompressLoopAdapter {
     // renders first by arrival order.
     spliceTagIntoFirstText?(tag: string, frame: Buffer): Buffer | null;
     citeTextSnapshot?(frame: Buffer): Buffer;
-    emitReasoning?(delta: string): Buffer;
+    // #9470: REQUIRED (was optional). The #9036 wire anchor rides the
+    // reasoning channel (folded thinking pane) — an adapter without this
+    // would silently drop the anchor and break the incremental fork point,
+    // so optionality is a rule-0 trap. All five adapters implement it
+    // (openai reasoning_content, anthropic thinking block, google thought
+    // part, responses reasoning summary item, commandcode reasoning-delta).
+    emitReasoning(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
     emitMarker(toolName: string, result: string): Buffer;
     emitCompletion(opts?: EmitCompletionOpts): Buffer;
@@ -1759,12 +1765,14 @@ export async function* runCompressLoop(
                 // value-start res tag never covered; the anchor lets the
                 // incremental probe fork at the real last row instead of going
                 // stale on the last text row. Nothing booked (interrupted /
-                // failed / plane off) => no anchor. The frame rides the adapter's
-                // text channel (same as the res-tag frame, emitTextFrameLive) —
-                // never through fwd(): it is a bili-rendered tag, not forwarded
-                // upstream bytes.
+                // failed / plane off) => no anchor. #9470: the frame rides the
+                // adapter's REASONING channel (emitReasoning) — a text block
+                // renders as a separate visible entry that interleaves with the
+                // tool calls and breaks the host's auto-fold/grouping; the
+                // reasoning channel renders folded. Never through fwd(): it is
+                // a bili-rendered tag, not forwarded upstream bytes.
                 const anchorTag = ctx.reply?.anchorTag() ?? null;
-                if (anchorTag !== null) yield adapter.emitText(anchorTag);
+                if (anchorTag !== null) yield adapter.emitReasoning(anchorTag);
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.
