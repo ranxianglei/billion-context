@@ -73,6 +73,7 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
 import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
+import { noteZeroOutputTurn, clearZeroOutputTurn } from "./session-self-heal.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
 import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
@@ -1740,7 +1741,7 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
  *  effectively dead (a stale v1 revision always conflicts). Kept only to make
  *  the transition explicit; drop it (and the fallback) once no v1 client can
  *  exist. */
-export function forkParentRevisionLegacy(session: Session): string {
+function forkParentRevisionLegacy(session: Session): string {
     const messages = session.pluginSnapshot;
     if (!messages) throw new Error("raw snapshot unavailable");
     const state = { ...session.state };
@@ -4099,7 +4100,18 @@ export async function pipePluginChatWithStrip(
             sawThinking,
             wire: `plugin-passthrough-${protocol}`,
         });
-        if (msg) loggerLog("warn", `${who}${msg}`);
+        // #9413: a zero-output terminal turn = the model never got the
+        // chance to act on the injected nudge — stamp it so the next
+        // self-heal evaluation holds the idle streak instead of booking an
+        // "ignored nudge" (the streak keeps its count, it just earns no
+        // credit). A healthy terminal clears the mark (covers the
+        // retry-succeeded shape).
+        if (msg) {
+            if (session) noteZeroOutputTurn(session);
+            loggerLog("warn", `${who}${msg}`);
+        } else if (session) {
+            clearZeroOutputTurn(session);
+        }
     };
     // #1368: parity with the proxy pipe's #361 detector (src/server.ts) — model
     // prose carrying tool-call-shaped XML (a call drafted as literal text) is
@@ -4931,9 +4943,13 @@ export async function pipePluginJsonlWithStrip(
             sawThinking: false,
             wire: "plugin-passthrough-commandcode",
         });
+        // #9413: zero-output stamp — see the chat-pipe twin above.
         if (msg) {
+            if (session) noteZeroOutputTurn(session);
             loggerLog("warn", msg);
             log?.(msg);
+        } else if (session) {
+            clearZeroOutputTurn(session);
         }
     };
     // Write back whatever prose the filters are still holding as synthetic
@@ -5550,7 +5566,13 @@ export async function pipePluginResponsesWithStrip(
             sawThinking: sawReasoning,
             wire: "plugin-passthrough-responses",
         });
-        if (msg) loggerLog("warn", `${who}${msg}`);
+        // #9413: zero-output stamp — see the chat-pipe twin above.
+        if (msg) {
+            if (session) noteZeroOutputTurn(session);
+            loggerLog("warn", `${who}${msg}`);
+        } else if (session) {
+            clearZeroOutputTurn(session);
+        }
     };
     // #2405(c): per-response strip total — see the chat-pipe twin above, incl.
     // the terminal/catch double-call guard.
