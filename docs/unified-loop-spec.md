@@ -84,6 +84,7 @@ Round logic (per bili-pi hygiene):
       - Else (real tool): `yield adapter.emitToolCall(...)`, increment `realCalls`.
     - After stream done: run `hideConsumedCompressCalls(ctx.session.state, coreMessages)` (per-round hygiene, skipped for textProtocol).
     - Decision: if `proxyResults.length > 0 && realCalls === 0` → re-request: rebuild body via `adapter.buildRequest(coreMessages, systemPrompt, requestBody)`, fetch new upstream, loop. Else → `yield adapter.emitCompletion(...)`, return.
+      - Mixed round (`proxyResults.length > 0 && realCalls > 0`): no re-request. The proxy calls and their results are booked into the captured reply (`ctx.reply`): proxy calls, then real calls, then proxy results. The next request rebuilt from the egress ledger therefore carries both halves of every pair. A successful compress is not booked; a failed one is.
       - Note: ALL proxy tools (including read-only acp_status/search_context) drive re-request. This differs from baseline (`hasMutatingOnly`) which only re-requested for compress/decompress. V2 re-requests for read-only tools to feed the result back to the model (fixes the tool_calls-no-body hang, commit d8a1e0d). Safety net: MAX_LOOP_ROUNDS=10 graceful completion (never the degenerate empty completion that caused 炸锅).
 2. Limit reached: `yield adapter.emitCompletion(...)` **gracefully** (NOT a degenerate empty completion). Log it. This is the key fix — never discard the turn.
 
@@ -158,7 +159,7 @@ The transient `systemPrompt` = `buildCompressSystemPrompt()` (or `buildCompressT
 6. **philosophy transient**: assert philosophy appears exactly ONCE per round in upstream body (not accumulated) — spy on fetch.
 7. **hideConsumed per round**: after a compress in round 1, round 2's upstream body must NOT contain the consumed compress tool-call/result (verify hideConsumedCompressCalls ran).
 8. **real-tool passthrough**: model calls a real tool (e.g. `bash`) → emitted to client, loop ends (no re-request).
-9. **mixed**: compress + real tool in same round → forwarded (no re-request), compress executed, marker shown. *(V2 executes compress in mixed rounds; baseline does NOT — documented difference.)*
+9. **mixed**: compress + real tool in same round → forwarded (no re-request), compress executed, marker shown. Any other proxy tool in the round (and a failed compress) is booked into the captured reply as a call/result pair. *(V2 executes compress in mixed rounds; baseline does NOT — documented difference.)*
 
 ### recordUsage semantics (reviewer P1 clarification)
 `session.stats.inputTokens` ACCUMULATES across loop rounds (`+=` per round) = total tokens consumed (billing/usage). `session.stats.lastInputTokens` OVERWRITES each round = current context size (used by nudge/compression trigger). Both behaviors are intentional and correct for their respective purposes.

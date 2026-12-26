@@ -291,6 +291,9 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         tool(key: string, toolName: string, toolCallId: string, text: string) {
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "tool-call", toolName, toolCallId, text });
         },
+        toolResult(key: string, toolName: string, toolCallId: string, text: string) {
+            put(key, { id: `reply_${key}`, role: "tool", contentType: "tool-result", toolName, toolCallId, text });
+        },
         setText(key: string, text: string) {
             put(key, { id: `reply_${key}`, role: "assistant", contentType: "text", text });
         },
