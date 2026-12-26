@@ -17,6 +17,15 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
+// #9444: the nudge observability bus is plane-agnostic, but the egress plane
+// (default-on since 3da8707ea) plus the h_ ref tripwire (e1cc05ea7) kills the
+// kernel pass for id-less wire-lane test clients, so the nudge never gets
+// judged/injected and the bus event never fires. This suite predates the
+// plane default; pin it off so the nudge path runs as the suite intends. The
+// emit regression itself (1578d3fa8 dropping emitNudgeInjected call sites) is
+// fixed separately in src/server/lane-run.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";

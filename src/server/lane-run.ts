@@ -19,6 +19,7 @@ import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
+import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
@@ -402,6 +403,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // Nudge — protocol-agnostic decision; the outbound adapter places the text.
         if (willInjectNudge && turn.nudge) {
             const useDecide = decide !== undefined && turn.nudge.tier === 1 && turn.nudge.breakdown.emergencyOverride !== 1;
+            // #9444: which injection arm fired — drives the observability event kind
+            // (fallback / directive / advisory). Re-wired after #9174 (1578d3fa8)
+            // dropped the thick lane adapters' nudgePostInject hooks without
+            // re-emitting from the spine, leaving emitNudgeInjected with zero callers.
+            let nudgeKind: "advisory" | "directive" | "fallback" | undefined;
             const render = () => {
                 const rendered = renderNudgeText(turn.nudge!, prompts, surface?.nudgeSections, outbound);
                 if (!rendered.text) return undefined;
@@ -409,6 +415,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 return withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
             };
             if (useDecide && ladderMode(session.metadata) === "fallback") {
+                nudgeKind = "fallback";
                 consumeFallback(session.metadata);
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
@@ -421,12 +428,28 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                     if (span) {
                         const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config));
                         nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
+                        nudgeKind = "directive";
                         nudgeOutcome = "injected";
                     } else { nudgeOutcome = "skipped"; log("info", "[" + sessionId + "] [acp-decide] yes but no live range left to target — skipping injection"); }
                 } else { nudgeOutcome = "vetoed"; log("info", "[" + sessionId + "] [acp-decide] tier-1 nudge arm not injected (" + (outcome.kind === "failed" ? "decision failed: " + outcome.detail : "model declined") + ") — nothing sent this round"); }
             } else {
+                nudgeKind = "advisory";
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
+            }
+            // #9444: re-emit the nudge observability bus event from the spine. The
+            // text is the exact string the outbound adapter places on the wire
+            // (lane-converters append nudgeText verbatim as the trailing user
+            // message), so the event stays byte-identical to what the model reads.
+            if (nudgeOutcome === "injected" && nudgeText !== undefined && nudgeKind !== undefined) {
+                emitNudgeInjected({
+                    sessionId,
+                    protocol: outbound,
+                    kind: nudgeKind,
+                    text: nudgeText,
+                    ts: Date.now(),
+                    ...nudgeDebugMeta(turn.nudge, renderMsgs),
+                });
             }
         } else if (emergencyPressureHeld) {
             nudgeOutcome = "gated";
