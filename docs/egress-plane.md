@@ -105,6 +105,7 @@ A verbatim `op_seq` prefix cut needs **none of the membership machinery**: the c
 | Flag | Default | Role in the egress family |
 |---|---|---|
 | `rollout.features.egressPlane` | **0 (off — opt-in per owner ruling 2026-11-24; a default-100 GA flip was proposed in this series and declined)** | THE switch (single gate `egressPlaneGateOn`, `src/knobs.ts`). Force on: `true` / `BILI_ROLLOUT_EGRESS_PLANE=1`. The entry's `percent` is intentionally inert — bucketing is unusable on the store-open path and two disagreeing gates would mix states; staged GA goes through `enabled: true` / the env var. |
+| `rollout.features.tagEchoInEgress` | **0 (off — the shape-guessing strip is retired under the plane; #9484 ruling 2026-12-26)** | The output-stream tag-echo filter's home. The plane holds exact message identities, so the filter that guesses echoed tags by SHAPE is off by default (#9465: real reply text swallowed); force on: `true` / `BILI_ROLLOUT_TAG_ECHO_IN_EGRESS=1`. Armed ⇒ acts on model replies only — req never passes a filter. Exact-grammar channels (marker lines, internal artifacts) work either way. |
 | `storage.unified` (full/shadow) | — | **Prerequisite.** SQLite lane only; the op log lives in the unified store. No unified store ⇒ the plane has nowhere to write and stays inert. |
 | `pluginLaneServerHistory` | 100 | The **pin**: server history + msgid identity. Without a pin, `egressAuthority` never arms — the plane silently idles. |
 | `pluginMsgIdIncremental` | 100 | Steady-state tail form of the pin channel (requires `pluginLaneServerHistory`). |
