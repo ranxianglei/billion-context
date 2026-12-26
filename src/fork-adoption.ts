@@ -127,8 +127,8 @@ export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): C
 
 /** #9438: adoption matches the incoming request's messages against the parent's
  *  messageRefs.byRaw. With the egress plane ON the kernel re-keys byRaw by the
- *  server row-id (r<rid>, stamped by stampEgressRids on the processTurn input),
- *  a POSITIONAL per-conversation id: the parent's r<rid> and the child's r<rid>
+ *  server row-id (r<rid>) — a POSITIONAL per-conversation id stamped on the
+ *  server request path (not here): the parent's r<rid> and the child's r<rid>
  *  name different messages, so an id-set intersection comes up empty and the
  *  child inherits no parent ref at all. The contract this file is built on (see
  *  the header and incomingCoreMessages) is a CONTENT identity — the same bytes

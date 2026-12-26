@@ -64,14 +64,12 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
         // Two markers, two outcomes (assertions below):
         //  1. metadata — deep-copied by forkEgressSnapshot, survives reload.
         //     Proves "copied at fork time (snapshot, not alias)".
-        //  2. an in-memory kstate constant (terminalStreak) — does NOT survive.
-        //     #9151 moved the bounded kernel kstate constants (terminalStreak,
-        //     nudge, stats, …) onto session_ext "kstate:constants", written only
-        //     at FOLD time; this session is never folded, so there is no
-        //     kstate:constants row and the child reloads with the default. This is
-        //     a known limitation of an egress-on fork (the egress CONTENT authority
-        //     — the op log — survives and is asserted below); not something this
-        //     test fixes.
+        //  2. an in-memory kstate constant (terminalStreak) — survives.
+        //     #9438 gave the bounded kernel kstate constants (terminalStreak,
+        //     nudge, stats, …) a durable home at EVERY unified ingest
+        //     (session_ext "kstate:constants", not just at FOLD time), so an
+        //     unfolded fork still carries the parent's constants into the
+        //     child's reload. (#9151's fold-only window is closed.)
         parent.metadata["kstateMarker"] = 7;
         parent.state.terminalStreak = 7;
         assert.equal(peekSession("parent-eg"), parent, "parent is resident in the live map");
