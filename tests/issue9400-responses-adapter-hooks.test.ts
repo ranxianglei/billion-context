@@ -20,6 +20,7 @@
 //   4. the registry covers all four wire protocols.
 import assert from "node:assert";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 
 process.env.NODE_ENV = "test";
 
@@ -61,6 +62,12 @@ test("#9400: responses adapter exposes compactionTrigger keyed on parsed.input",
     assert.equal(trigger({ input: [{ type: "message" }] }), false);
     assert.equal(trigger({ input: [] }), false);
     assert.equal(trigger({}), false);
+    // order matters: hasCompactionTrigger keys ONLY on the LAST input item
+    // (src/codex-compact.ts). A trigger that is not last must NOT trip it —
+    // the negative that a regression to some()/includes() would silently
+    // pass while changing the contract.
+    assert.equal(trigger({ input: [{ type: "compaction_trigger" }, { type: "message" }] }), false,
+        "a compaction_trigger that is not the LAST item must not trip the trigger");
 });
 
 // ---------------------------------------------------------------------------
@@ -116,4 +123,26 @@ test("#9400: spine composition — responses reports the trigger, others report 
         assert.equal(CONVERTERS[protocol].compactionTrigger?.(compactionBody) ?? false, false,
             `${protocol} must fall through to false on a responses-shaped body`);
     }
+});
+
+// ---------------------------------------------------------------------------
+// 5. spine consumption pin: the hooks must still be CONSUMED by lane-run.ts
+// ---------------------------------------------------------------------------
+
+test("#9400: lane-run.ts still consumes the adapter hooks (the gate is not a no-op)", () => {
+    // The original #9400 failure was the inverse of an adapter dropping a hook:
+    // the hooks existed but the spine never called them, so the gate read as
+    // wired while every turn was ordinary. Pin the consumption so a spine
+    // refactor cannot drop the call sites silently (precedent: regex-on-source
+    // selftest, scripts/gate/ledger/selftest-rid-reconcile.mjs).
+    const src = readFileSync(new URL("../src/server/lane-run.ts", import.meta.url), "utf8");
+    // the spine calls the adapter hook and falls back to false (the contract)
+    assert.match(src, /inA\.compactionTrigger\?\.\(parsed\)\s*\?\?\s*false/,
+        "lane-run.ts must consume inA.compactionTrigger?.(parsed) ?? false");
+    // kernelOptions is invoked, and its two outputs are forwarded with the
+    // #9397 ``?? isTitleGen`` fallback intact
+    assert.match(src, /inA\.kernelOptions\?\.\(/, "lane-run.ts must invoke inA.kernelOptions?.(...)");
+    assert.match(src, /kopts\?\.compactionTrigger/, "lane-run.ts must forward kopts?.compactionTrigger to the kernel");
+    assert.match(src, /kopts\?\.foldWarnSuppressed\s*\?\?\s*isTitleGen/,
+        "lane-run.ts must consume kopts?.foldWarnSuppressed ?? isTitleGen (#9397 fallback)");
 });
