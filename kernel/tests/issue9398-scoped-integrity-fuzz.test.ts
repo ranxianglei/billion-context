@@ -58,6 +58,7 @@ function genSession(rnd: () => number): Gen {
   let callCounter = 0;
   let summaryCounter = 0;
   const openCalls: string[] = [];
+  const dupPool: string[] = [];
   const nid = (): string => `m${counter++}`;
   for (let i = 0; i < n; i++) {
     const roll = rnd();
@@ -75,7 +76,15 @@ function genSession(rnd: () => number): Gen {
       ids.push(id);
     } else if (roll < 0.62) {
       const id = nid();
-      const callId = `tc${callCounter++}`;
+      // #9398 review: 12% of call messages reuse an earlier toolCallId so
+      // INV2's duplicate-position gating (handledPairs) gets exercised.
+      let callId: string;
+      if (dupPool.length > 0 && rnd() < 0.12) {
+        callId = dupPool[Math.floor(rnd() * dupPool.length)]!;
+      } else {
+        callId = `tc${callCounter++}`;
+        dupPool.push(callId);
+      }
       messages.push({
         id,
         role: "assistant",
@@ -167,6 +176,9 @@ describe("#9398 scoped integrity gate differential fuzz", () => {
       const gen = genSession(rnd);
       const folded = genFold(rnd, gen);
       if (rnd() < 0.15) folded.add(`stale-${seed}`);
+      // #9398 review: occasionally fold the ghost band (empty-string id) so
+      // the !cand.id guards and full-withdrawal carrying it stay pinned.
+      if (rnd() < 0.15) folded.add("");
       const invisible =
         rnd() < 0.35
           ? new Set(gen.ids.filter(() => rnd() < 0.25))

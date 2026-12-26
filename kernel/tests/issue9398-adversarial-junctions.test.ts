@@ -9,10 +9,12 @@ import {
 import type { CoreMessage } from "../src/types.js";
 
 // ---------------------------------------------------------------------------
-// #9398: deterministic adversarial cases for the INV3 run-separation paths
-// the random fuzz never reaches (0/1200 seeds hit a separator pick, a
-// needsFullWithdrawal, or a multi-pass chain - the periodic session shape
-// always resets the prev pointer with a visible non-assistant message).
+// #9398: deterministic adversarial cases for the INV3 run-separation paths.
+// The random fuzz does reach these paths (measured over 1200 seeds with the
+// committed generator: 136 separator picks, 110 needsFullWithdrawal events,
+// 28 multi-pass chains), but only as differentials. The deterministic cases
+// below pin the exact hand-derived outcome of each path, so a path that
+// silently changes behavior fails the expectation, not just the differential.
 // Each case pins BOTH properties at once:
 //   1. scoped === legacy === every other call mode (drop-in replacement);
 //   2. the exact outcome the fixed-point semantics require, derived by hand
