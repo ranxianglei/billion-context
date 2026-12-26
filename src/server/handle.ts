@@ -78,9 +78,7 @@ import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
-import { MSG_IDS_BODY_FIELD, MSGID_MODE_HEADER, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { DeltaReanchorError } from "./fastpath.js";
-import { synthesizeTopLevel } from "./fastpath-scan.js";
+import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
@@ -990,38 +988,11 @@ async function handleRequest(
             }
         } else {
         bodyText = bodyBuffer.toString("utf8");
-        // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
-        // plugin-lane resend whose conversation array the fastpath/delta lane
-        // never needs whole (byte span scan + window-only parse). The full
-        // JSON.parse costs 150-600ms here for nothing on a hit, so synthesize
-        // `parsed` from the span scan (top-level fields only; messages stays
-        // the null marker). prepareOpenai re-parses the full body exactly once
-        // if — and only if — the lanes miss. No pf header / small body /
-        // unscannable shape / any field-span parse failure = legacy parse,
-        // byte-for-byte the old behavior. materializeDeferredBody
-        // (prepare-openai) puts the array back with every OTHER field exactly
-        // as handle.ts left it. The rollout flag is part of the condition:
-        // with it off the fastpath gate in prepareOpenai can never open, so
-        // deferring would only move the same parse later.
+        // #8994: whether this request carries the pf handshake family — feeds
+        // the egress-incremental probe's pfOwned flag below (pf forced off
+        // under eg mode). The #7398 deferred-parse gate that used to consume
+        // it here was retired with the watermark fastpath engine (#9435).
         const pfProto = req.headers["x-bili-pf-count"] !== undefined || req.headers["x-bili-pf-delta"] !== undefined || req.headers["x-bili-pf-tail-ids"] !== undefined;
-        if (protocol === "openai" && wireFamily === null && pfProto && bodyBuffer.length >= 1048576 && featureEnabled("pluginFullResendWatermark") && !egressPlaneGateOn()) {
-            const scanCounts = { total: 0 };
-            const synth = synthesizeTopLevel(bodyText, scanCounts);
-            // #7857 review: deferral must not break conversation identity. With
-            // NO client conversation header, conversationSignalOpenai falls to a
-            // first-user-message fingerprint — which the synthesized body
-            // (messages = null marker) cannot produce: it would yield
-            // hashId("default"), one shared key for every such client =
-            // cross-conversation compression state. A prompt_cache_key (scanned
-            // top-level) keeps identity safe via the pck promotion below; a
-            // header or a pck is required, otherwise fall back to the legacy
-            // full parse (byte-for-byte the pre-#7398 behavior).
-            const synthPck = synth !== null && typeof (synth as { prompt_cache_key?: unknown }).prompt_cache_key === "string"
-                ? (synth as { prompt_cache_key: string }).prompt_cache_key
-                : "";
-            const identitySafe = (clientConversationHeader(req.headers) ?? "").trim() !== "" || synthPck.trim() !== "";
-            if (synth !== null && identitySafe) { parsed = synth; bodyParseDeferred = true; deferredMsgCount = scanCounts.total; }
-        }
         // #8966 egress-plane incremental-resend arm (rid-anchored). The proxy
         // channel (no plugin handshake, no envelope) re-sends the FULL
         // conversation every turn; on a 100MB-class body the legacy path below
@@ -1224,14 +1195,11 @@ async function handleRequest(
     //  index builds (each one re-converts the full history wire→core). The
     //  predicate over-approximates by design; see bodyMightCarryImages.
     const bodyMayCarryImages = protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false;
-    // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
-    // the raw body text. #4753 released it unconditionally, which silently disabled
-    // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
-    // only on the wire+flag slice where the fastpath can fire; the strict gate in
-    // prepare-openai (pluginMode + !titleGen) remains authoritative. A deferred
-    // parse keeps the text regardless: the conversation array exists nowhere
-    // else, and the gate in prepare-openai may still be closed for this request.
-    if (!(protocol === "openai" && featureEnabled("pluginFullResendWatermark") && !egressPlaneGateOn()) && !bodyParseDeferred) bodyText = undefined;
+    // The raw body text survives only while a deferred parse owns it
+    // (#8966 incremental-resend arms): the conversation array exists nowhere
+    // else until the deferred body is materialized. The #5403/#5418
+    // watermark-fastpath retention branch was retired with the engine (#9435).
+    if (!bodyParseDeferred) bodyText = undefined;
     // #903: inbound message count for the per-request cost line — messages
     // (anthropic/openai) or input (responses); null when the body has neither.
     // A deferred body carries the count the span scan measured.
@@ -3960,6 +3928,11 @@ async function handleRequest(
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
                         identity: responsesIdentity,
                         compactionForm: clientCompactionForm,
+                        // zed cloud-wire lane: tool-injection suppression is a
+                        // client-entry fact (the zed lane rides NDJSON
+                        // byte-passthrough) — published here so the spine never
+                        // reads a marker header.
+                        noToolInject: wireFamily === "zed",
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -4322,23 +4295,7 @@ async function handleRequest(
             if (guardScheme !== undefined && !resignArmable && !guardResign.enabled) {
                 clearSignedRefusal(guardScheme);
             }
-            // #5403 family delta arm: a prefix-less tail-slice body cannot be
-            // processed by the legacy path — the re-anchor is a 400 the client
-            // answers by resending THIS turn in full form (one-round
-            // convergence, the same contract as every pf miss). No pf-seq
-            // stamp; mode relearned as "full" via the header.
-            let pendingForward;
-            try {
-                pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
-            } catch (err) {
-                if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
-                    log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
-                    res.writeHead(400, { "content-type": "application/json", [MSGID_MODE_HEADER]: "full" });
-                    res.end(JSON.stringify({ error: { type: "pf_delta_reanchor", message: err.reason } }));
-                    return;
-                }
-                throw err;
-            }
+            const pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
             if (pendingForward) {
                 forwarded = true;
                 // #8100: hand the inbound body-msgid count to the egress_debug

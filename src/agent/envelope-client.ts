@@ -64,7 +64,12 @@ const ANCHOR_FORM_RE = /\x3cbili-anchor rid="\d{1,15}"\x3e\x3c\/bili-anchor\x3e/
  *  
  *  #9076: Also extracts tool_result content blocks (anthropic) and tool
  *  messages (openai) so compress receipt anchors embedded in tool results
- *  are visible to the cut-point finder. */
+ *  are visible to the cut-point finder.
+ *  
+ *  #9470: Also extracts the REASONING carriers — the wire anchor's new home
+ *  (anthropic thinking blocks, openai message.reasoning_content, responses
+ *  reasoning-item summaries, google thought parts — the last already covered
+ *  by the bare-{text} part scan). */
 function extractAllText(msg: Record<string, unknown>): string[] {
     const out: string[] = [];
     const content = msg.content;
@@ -79,6 +84,14 @@ function extractAllText(msg: Record<string, unknown>): string[] {
             if (typeof b.text === "string") {
                 const t = b.type;
                 if (t === undefined || t === "text" || t === "output_text" || t === "input_text") out.push(b.text as string);
+            }
+            // #9470: anthropic thinking block — the wire anchor's anthropic
+            // carrier (`.thinking`, never `.text`). Read-only scanning:
+            // signed blocks never legitimately carry the anchor form, and a
+            // look-alike fails ANCHOR_FORM_RE's strict match exactly like in
+            // any other slot.
+            else if (b.type === "thinking" && typeof b.thinking === "string") {
+                out.push(b.thinking as string);
             }
             // #9076: tool_result content (anthropic) - extract text from content array
             else if (b.type === "tool_result" && Array.isArray(b.content)) {
@@ -134,6 +147,25 @@ function extractAllText(msg: Record<string, unknown>): string[] {
     ) {
         out.push(msg.output as string);
     }
+    // #9470: openai message-level reasoning_content — the chat wire's
+    // reasoning carrier (the anchor's openai home).
+    if (typeof msg.reasoning_content === "string") {
+        out.push(msg.reasoning_content as string);
+    }
+    // #9470: responses reasoning item — the wire's reasoning carrier (the
+    // anchor's responses home). summary[] carries summary_text parts;
+    // content[] the reasoning_text form.
+    if (msg.type === "reasoning") {
+        for (const key of ["summary", "content"] as const) {
+            const arr = msg[key];
+            if (!Array.isArray(arr)) continue;
+            for (const part of arr) {
+                if (part !== null && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+                    out.push((part as { text: string }).text);
+                }
+            }
+        }
+    }
     return out;
 }
 
@@ -185,7 +217,12 @@ export function findLastAnchorIndex(conv: readonly unknown[], wire: WireFormat):
             // #9076: responses function_call_output / custom_tool_call_output -
             // a typed item with no role; the receipt anchor rides `output`.
             (msg.type === "function_call_output" || msg.type === "custom_tool_call_output");
-        if (!isServerReply && !isToolResult) continue;
+        // #9470: responses reasoning item — the #9036 wire anchor rides a bare
+        // reasoning item (no role); mirrors the server's
+        // anchorElementIsServerReply. A user quote rides a message item,
+        // never a bare reasoning item.
+        const isReasoningItem = msg.type === "reasoning";
+        if (!isServerReply && !isToolResult && !isReasoningItem) continue;
         for (const text of extractAllText(msg)) {
             if (ANCHOR_FORM_RE.test(text)) return i;
         }

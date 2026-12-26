@@ -273,35 +273,46 @@ test("probe: the anchor works on every wire protocol (google model role / anthro
 
 // ─── D. the JSON non-streaming append ───────────────────────────────────────
 
-test("appendAnchorToWire: openai — string content appends, null content (tool-call-only) takes the anchor", () => {
+test("appendAnchorToWire: openai — the anchor rides reasoning_content (#9470), never the text content", () => {
     const anchor = renderAnchorTag(5);
     const strJson = { choices: [{ message: { role: "assistant", content: "hi" } }] };
     assert.equal(appendAnchorToWire(strJson, "openai", anchor), true);
-    assert.equal((strJson.choices[0] as any).message.content, "hi" + anchor);
+    assert.equal((strJson.choices[0] as any).message.content, "hi", "text content untouched");
+    assert.equal((strJson.choices[0] as any).message.reasoning_content, anchor);
     // A tool-call-only reply carries content:null — the anchor must still
     // ride, or the next turn's probe has no fork point and 500s on the
-    // stale-anchor guard (the exact #9036 failure).
+    // stale-anchor guard (the exact #9036 failure). #9470: it rides
+    // reasoning_content (null/absent -> string is valid on the wire).
     const nullJson = { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] } }] };
     assert.equal(appendAnchorToWire(nullJson, "openai", anchor), true);
-    assert.equal((nullJson.choices[0] as any).message.content, anchor);
+    assert.equal((nullJson.choices[0] as any).message.content, null, "content stays null");
+    assert.equal((nullJson.choices[0] as any).message.reasoning_content, anchor);
+    // An existing reasoning_content accumulates.
+    const rcJson = { choices: [{ message: { role: "assistant", content: "hi", reasoning_content: "think" } }] };
+    assert.equal(appendAnchorToWire(rcJson, "openai", anchor), true);
+    assert.equal((rcJson.choices[0] as any).message.reasoning_content, "think" + anchor);
     const arrJson = { choices: [{ message: { role: "assistant", content: [{ type: "text", text: "hi" }] } }] };
     assert.equal(appendAnchorToWire(arrJson, "openai", anchor), true);
-    assert.deepEqual((arrJson.choices[0] as any).message.content, [{ type: "text", text: "hi" }, { type: "text", text: anchor }]);
+    assert.deepEqual((arrJson.choices[0] as any).message.content, [{ type: "text", text: "hi" }], "content array untouched");
+    assert.equal((arrJson.choices[0] as any).message.reasoning_content, anchor);
     assert.equal(appendAnchorToWire({}, "openai", anchor), false, "no choices => no-op");
 });
 
-test("appendAnchorToWire: anthropic / responses / google / unknown", () => {
+test("appendAnchorToWire: anthropic / responses / google / unknown — reasoning carriers (#9470)", () => {
     const anchor = renderAnchorTag(5);
     const anth = { content: [{ type: "text", text: "hi" }] };
     assert.equal(appendAnchorToWire(anth, "anthropic", anchor), true);
-    assert.deepEqual(anth.content, [{ type: "text", text: "hi" }, { type: "text", text: anchor }]);
+    assert.deepEqual(anth.content, [{ type: "text", text: "hi" }, { type: "thinking", thinking: anchor }], "unsigned thinking block");
     assert.equal(appendAnchorToWire({ role: "assistant" }, "anthropic", anchor), false, "no content array => no-op");
     const resp = { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "hi" }] }] };
     assert.equal(appendAnchorToWire(resp, "responses", anchor), true);
-    assert.deepEqual((resp.output as any[])[1], { type: "message", role: "assistant", content: [{ type: "output_text", text: anchor }] });
+    const item = (resp.output as any[])[1];
+    assert.equal(item.type, "reasoning");
+    assert.match(item.id, /^rs_bili-anchor_\d+$/, "provider-shaped rs_ id prefix");
+    assert.deepEqual(item.summary, [{ type: "summary_text", text: anchor }]);
     const google = { candidates: [{ content: { role: "model", parts: [{ text: "hi" }] } }] };
     assert.equal(appendAnchorToWire(google, "google", anchor), true);
-    assert.deepEqual((google.candidates[0] as any).content.parts, [{ text: "hi" }, { text: anchor }]);
+    assert.deepEqual((google.candidates[0] as any).content.parts, [{ text: "hi" }, { text: anchor, thought: true }], "unsigned thought part");
     assert.equal(appendAnchorToWire({ model: "x" }, "google", anchor), false, "no candidates => no-op");
     assert.equal(appendAnchorToWire({}, "unknown-protocol", anchor), false);
 });
@@ -578,6 +589,36 @@ test("loop wire order: a text-only round anchors before the synthesized completi
     assert.ok(anchorPos > 0);
     assert.ok(anchorPos < finishPos, "the anchor precedes the completion frame");
     assert.ok(finishPos < donePos);
+});
+
+test("loop wire channel: the anchor frame rides delta.reasoning_content — never a text delta (#9470)", async () => {
+    // #9470: the anchor moved from the text channel to the reasoning channel
+    // (OpenCode folds reasoning, so the anchor no longer interleaves with the
+    // tool-call grouping). The wire-order invariants are unchanged: after
+    // save(), before the terminal frame.
+    const calls = { save: 0, tool: [] as string[] };
+    const ctx = makeCtx("loop-anchor-9470-channel", mockReply(5, calls));
+    const out = await drainLoop(ctx, [
+        sseChunk({ role: "assistant" }, null),
+        sseChunk({ content: "hello" }, null),
+        sseChunk({}, "stop"),
+        "data: [DONE]\n\n",
+    ]);
+    assert.equal(calls.save, 1);
+    let anchorFrames = 0;
+    for (const line of out.split("\n")) {
+        if (!line.startsWith("data: ") || !line.includes("bili-anchor")) continue;
+        const parsed = JSON.parse(line.slice(6));
+        const c0 = parsed.choices?.[0];
+        assert.ok(c0, "the anchor rides a chat.completion.chunk");
+        assert.equal(c0.delta?.reasoning_content, renderAnchorTag(5), "the anchor rides delta.reasoning_content (#9470)");
+        assert.equal(c0.delta?.content, undefined, "no text delta carries the anchor");
+        anchorFrames++;
+    }
+    assert.equal(anchorFrames, 1, "exactly one anchor frame per booked round");
+    const anchorPos = out.indexOf("bili-anchor");
+    const donePos = out.indexOf("[DONE]");
+    assert.ok(anchorPos > 0 && anchorPos < donePos, "the anchor still precedes [DONE]");
 });
 
 test("loop wire order: an anchor-less reply (nothing booked) streams exactly as master", async () => {

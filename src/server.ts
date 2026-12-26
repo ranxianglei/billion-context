@@ -848,10 +848,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // Both lanes rethrow FoundationRejectError into this funnel; it
             // throws before processTurn, so the session is untouched.
             // #7574 item 5: the answer also carries x-bili-msgid-mode: full —
-            // the same contract as the msgid delta re-anchor 400 in handle.ts:
-            // a rejected identity envelope means "no pin this turn, resend in
-            // full form". Clients recover from the status alone today; the
-            // header keeps the two refusals one protocol.
+            // the same contract the msgid delta re-anchor 400 in handle.ts used
+            // to carry (that refusal was retired with the watermark fastpath,
+            // #9435): a rejected identity envelope means "no pin this turn,
+            // resend in full form". Clients recover from the status alone
+            // today; the header keeps refusals one protocol.
             if (err instanceof FoundationRejectError) {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
@@ -3699,7 +3700,7 @@ export async function runNudgeDecision(args: {
  *  preflight could not fix it, so the proxy answers with a structured error
  *  instead of forwarding a guaranteed-400 payload (wasted quota + retry
  *  storms). */
-interface PreflightFailFast {
+export interface PreflightFailFast {
     failFast: true;
     status: number;
     message: string;

@@ -350,11 +350,11 @@ test("allowlist keeps the hop/tunnel + tracing + opencode metadata headers", () 
 test("inspectProtocolHeaders tolerates pf watermark + zcode memory-attribution families", () => {
     // Positive direction of #3617: two bili-native protocol families the #8551
     // strict baseline parked as "legacy" but that are live, consumed paths:
-    //   - x-bili-pf-* : the full-resend watermark handshake (src/agent/
-    //     pf-channel.ts + src/server/fastpath.ts; gated by
-    //     rollout.features.pluginFullResendWatermark).
-    //     tests/issue7574-deferred-body-materialize.test.ts sends it on the
-    //     plugin lane and expects 200 — the guard 400'd x-bili-pf-count.
+    //   - x-bili-pf-* : the full-resend watermark handshake RESIDUE — the
+    //     server engine was retired in #9435 (its callers were already gone
+    //     with #9174), but shipped clients (src/agent/pf-channel.ts) may
+    //     still send these headers, so the guard keeps tolerating the family
+    //     instead of 400'ing it.
     //   - x-zcode-* + x-query-id : zcode memory attribution (src/session-id.ts
     //     zcodeMemoryConversation). tests/zcode-memory-isolation.test.ts sends
     //     them; the guard 400'd x-query-id / x-zcode-session-type.

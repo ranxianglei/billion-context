@@ -147,8 +147,9 @@ test("responses delta lane: probe → ledger assemble → relay CONTINUE → toW
         opts: {},
         config: {},
         upstreamOrigin: "http://127.0.0.1:1",
+        strictEchoArmed: false,
         log: LOG(),
-        responsesDelta: resolveResponsesDelta(v.reconcile, relay, v.seedCount),
+        relay: { tailDelta: resolveResponsesDelta(v.reconcile, relay, v.seedCount) },
     } as unknown as ToWireArgs);
 
     const input = wire.input as Array<{ role?: string; content?: unknown }>;
@@ -195,8 +196,9 @@ test("responses delta lane: a fold forces the next turn to re-anchor (CREATE, fu
         opts: {},
         config: {},
         upstreamOrigin: "http://127.0.0.1:1",
+        strictEchoArmed: false,
         log: LOG(),
-        responsesDelta: resolveResponsesDelta(v.reconcile, relay, v.seedCount),
+        relay: { tailDelta: resolveResponsesDelta(v.reconcile, relay, v.seedCount) },
     } as unknown as ToWireArgs);
 
     const input = wire.input as Array<{ role?: string; content?: unknown }>;
@@ -282,8 +284,9 @@ test("responses delta lane: a reconcile turn (#9301) forces CREATE even when the
         opts: {},
         config: {},
         upstreamOrigin: "http://127.0.0.1:1",
+        strictEchoArmed: false,
         log: LOG(),
-        responsesDelta: resolveResponsesDelta(v.reconcile, relay, v.seedCount),
+        relay: { tailDelta: resolveResponsesDelta(v.reconcile, relay, v.seedCount) },
     } as unknown as ToWireArgs);
 
     const input = wire.input as Array<{ role?: string; content?: unknown }>;

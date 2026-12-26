@@ -3,13 +3,13 @@
 // self-contained bytes per #7439 ruling 1) instead of the legacy re-conversion,
 // and are byte-identical to the legacy bytes by construction. Direction asserts
 // (#3617): the served sessions (text AND tool — tool rows ride the row bytes)
-// log "egress-serve: served"; the rollout-off controls never do.
+// log "served from the op-log"; the rollout-off controls never do.
 //
 // Method: one server, two sessions with IDENTICAL message sequences. Session A
 // runs with the rollouts off (control = legacy). Session B runs with
 // egressPlane on (served). The fake upstream captures every
 // request body; A[n] and B[n] must be byte-identical, and B's log must show
-// "egress-serve: served" lines scoped to the served sessions (both scenarios
+// "served from the op-log" lines scoped to the served sessions (both scenarios
 // serve now — tool rows ride the row bytes); the -A controls never do.
 
 import assert from "node:assert/strict";
@@ -165,9 +165,9 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
             const b = JSON.parse(serveB[i]);
             assert.deepEqual(b.messages, a.messages, `text turn ${i + 1}: served bytes must equal legacy bytes`);
         }
-        const textBLogs = logs.filter((l) => l.includes("egress-serve"));
-        assert.ok(textBLogs.some((l) => l.includes("egress-serve: served") && l.includes("serve-e2e-text-B")), "text session B must be served from the op-log at least on a steady turn");
-        assert.ok(!logs.some((l) => l.includes("egress-serve: served") && (l.includes("serve-e2e-text-A") || l.includes("serve-e2e-tool-A"))), "control sessions (rollouts off) must never be served");
+        const textBLogs = logs.filter((l) => l.includes("served from the op-log"));
+        assert.ok(textBLogs.some((l) => l.includes("served from the op-log") && l.includes("serve-e2e-text-B")), "text session B must be served from the op-log at least on a steady turn");
+        assert.ok(!logs.some((l) => l.includes("served from the op-log") && (l.includes("serve-e2e-text-A") || l.includes("serve-e2e-tool-A"))), "control sessions (rollouts off) must never be served");
         for (let i = 0; i < toolScript.length; i++) {
             const a = JSON.parse(ctrlAT[i]);
             const b = JSON.parse(servedT[i]);
@@ -175,7 +175,7 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
         }
         // Both directions (#3617): the tool session IS served now (the CAS
         // body carries the toolCallId/toolName sidecars) and byte-identical.
-        assert.ok(logs.some((l) => l.includes("egress-serve: served") && l.includes("serve-e2e-tool-B")), "tool session B must be served from the op-log too");
+        assert.ok(logs.some((l) => l.includes("served from the op-log") && l.includes("serve-e2e-tool-B")), "tool session B must be served from the op-log too");
     } finally {
         // Always tear the servers/store down — even when an assertion above
         // threw — or their listening sockets keep the event loop alive and this

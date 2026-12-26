@@ -33,6 +33,13 @@ import { once } from "node:events";
 const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bc-2817-incident-"));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
 
+// This suite pins CROSS-WIRE persona migration, not egress identity. The
+// egress plane (DEFAULT-ON since the 2026-12-09 ruling) derives message identity
+// from the ledger (#8949): with the store disabled here there are no refs, so
+// the fold carrier never materializes. The plane-ON side is pinned by
+// c6-egress-seq-authority / c7-switch-matrix / tests/egress-identity-required.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const { startServer } = await import("../src/server.ts");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");

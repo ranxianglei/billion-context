@@ -180,8 +180,9 @@ function messageContent(content: string | ResponseContentPart[]): string {
  *  real text part — note ≥2 image parts join into a truthy "\n" that is not
  *  text. SINGLE SOURCE OF TRUTH for the encode side (responsesToCore) and the
  *  decode-side verbatim condition (coreToResponses): the two sides must agree
- *  byte-for-byte or the raw-item round-trip silently degrades to a text-only
- *  rebuild (#187/#291). */
+ *  byte-for-byte; when they diverge the #2929 branch still re-emits the verbatim
+ *  item with only the text swapped (native id preserved), degrading to a
+ *  text-only rebuild only when no sidecar exists (#187/#291). */
 function userDisplayText(
   content: string | ResponseContentPart[],
   text: string,
@@ -910,6 +911,25 @@ export function coreToResponses(
               image_url: `data:${(message as BiliMessage).imageMediaType};base64,${(message as BiliMessage).imageBase64}`,
             },
           ],
+        });
+      else if (rawMessage)
+        // #2929: dead-bind the native item id to its message. When ACP render
+        // tags altered the text so it no longer matches the sidecar's display
+        // text, the old fallback dropped rawMessage and re-emitted a bare
+        // {role,content} — severing the native id (msg_u0/…) from the message
+        // and breaking post-fold re-request byte-stability. Mirror
+        // patchOriginalItem's message branch: keep the original item (and its
+        // id) verbatim, swap only the text. The id is read from the message's
+        // OWN rawResponsesItem sidecar (persisted in the ledger bytes column),
+        // so the binding is intrinsic to the message — no projection needed.
+        // (Single-core runs only; #3642's per-part split cores carry no
+        // sidecar, so multi-part runs of those rebuild id-less — separate gap.)
+        out.push({
+          ...rawMessage,
+          content:
+            typeof rawMessage.content === "string"
+              ? (message.text ?? "")
+              : patchTextParts(rawMessage.content, message.text ?? ""),
         });
       else
         out.push({

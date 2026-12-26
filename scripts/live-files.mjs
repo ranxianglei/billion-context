@@ -202,6 +202,14 @@ export const LIVE_FILES = [
     // PASS cases). The child binds no ports, starts no servers —
     // registered for the SPAWN_RE tripwire alone, like the #9327 row.
     "tests/gate-egress-db-assert-9361.test.ts",
+    // #9368: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (three detail-list-cap planes: dangling=25,
+    // live-rids-missing=25, msgid-mismatch=25 — each pins the 20-entry
+    // display cap + "(+N more)" marker with full counts). The child binds
+    // no ports, starts no servers — registered for the SPAWN_RE tripwire
+    // alone, like the #9327/#9361 rows.
+    "tests/gate-egress-db-assert-9368.test.ts",
     // gate eg-mode-assert e2e — spawnSync a one-shot
     // `node scripts/gate/eg-mode-assert.mjs --json` child against a mkdtemp
     // synthetic index.db (the user-enumerated eg-on invariant planes: eg<->state
@@ -210,6 +218,13 @@ export const LIVE_FILES = [
     // The child binds no ports, starts no servers — registered for the SPAWN_RE
     // tripwire alone, like the rows above.
     "tests/gate-eg-mode-assert.test.ts",
+    // #9368: gate egress-db-assert detail-cap e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against mkdtemp synthetic
+    // index.db planes (raw SQL, precedent 9327/9361); the child binds no ports,
+    // starts no servers — registered for the SPAWN_RE tripwire alone, like the
+    // rows above. Late addition: #9431 merged without this row, leaving the CI
+    // test-leg tripwire red on master; registered under #9435.
+    "tests/gate-egress-db-assert-9368.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

@@ -43,21 +43,16 @@ import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
-import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
-import { effectivePromptCacheRouting } from "../config.js";
-import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
-import { pckKeyAbated } from "../pck-probe.js";
+import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
-import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
-import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
-import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
+import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra, LaneRelayDecision } from "./lane-runtime.js";
 
 // #9376: the two decisions of the system-head seam, extracted as pure
 // functions so the contract is directly pinnable without a full lane run
@@ -112,13 +107,23 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
 
-    // Title-gen detection is per-wire (budget field differs); defaults to max_tokens <= 200.
-    const isTitleGen = inA.isTitleGen
-        ? inA.isTitleGen(parsed)
-        : (typeof parsed.max_tokens === "number" ? parsed.max_tokens : 8192) <= 200;
+    // #762/#1027: strict-echo criterion — ONE evaluation per turn, shared by the
+    // reasoning-blank gate, the decide side-body args, AND the outbound toWire
+    // (learned flag OR deepseek upstream origin OR deepseek model id). The
+    // outbound wire repair (#9436) lives inside the protocol adapters: they
+    // consume this resolved fact (handed down through ToWireArgs) — no wire
+    // shape and no protocol branch in this spine, and no second evaluation.
+    const strictEchoArmed = isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed));
 
-    const zedLane = req.headers["x-bili-zed-lane"] !== undefined;
-    const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && !zedLane;
+    // Title-gen detection is per-wire: every outbound adapter owns its budget
+    // field — the spine never defaults a wire shape.
+    const isTitleGen = inA.isTitleGen(parsed);
+
+    // Tool-injection suppression is a CLIENT-ENTRY fact (the zed lane rides
+    // NDJSON byte-passthrough; handle.ts resolves the wire family and publishes
+    // the fact as LaneArgs.noToolInject) — the spine never reads a client
+    // marker header.
+    const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
     const injectTools = shouldInject && !pluginMode;
     const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
 
@@ -136,16 +141,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
     let preparedEgressHandle: EgressPendingTurn | undefined;
-    // #9214: threads relay outbound state. Set inside the try where incrView is
-    // in scope; consumed by the toWire call after the try-catch (incrView itself
-    // is try-block-scoped). threadsReanchor gates the fold-flag clear.
-    let threadsToWire: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number } | undefined;
-    let threadsReanchor = false;
-    // #9382: responses delta relay outbound state (mirror of the threads relay).
-    // Set inside the try where incrView is in scope; consumed by the toWire call
-    // after the try-catch. responsesReanchor gates the fold-flag clear.
-    let responsesToWire: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number } | undefined;
-    let responsesReanchor = false;
+    // #9214/#9382: relay outbound plumbing — the OUTBOUND adapter decides
+    // (relayOutbound); the spine only carries the decision to the clear block
+    // and the toWire call. Set inside the try where incrView is in scope;
+    // consumed after the try-catch (incrView itself is try-block-scoped).
+    let relayDecision: LaneRelayDecision | undefined;
     let egressPendingMaxRid: number | undefined;
     ++session.stats.requests;
 
@@ -185,33 +185,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 contents = inboundConversation(parsed);
             }
         }
-        // #9214: threads relay — when the inbound assembled a threads-continue
-        // view (eg mode only; the inbound detection is plane-gated), decide the
-        // outbound thread field now (the fold-flag clear is deferred to the
-        // res-done commit, after the pending handle exists).
-        if (incrView?.threads !== undefined) {
-            const relay = resolveThreadsRelay(session, parsed);
-            if (relay !== undefined) {
-                threadsToWire = { mode: relay.mode, previousMessageId: relay.previousMessageId, tailFrom: relay.mode === "continue" ? incrView.seedCount : undefined };
-                threadsReanchor = relay.reanchored;
-            }
-        }
-        // #9382: responses delta lane — when the inbound assembled an anchored
-        // delta view for the responses protocol (ACP resend arm; eg-plane gated
-        // inbound detection means incrView is only non-undefined under egress),
-        // decide the outbound create/continue now. The content cut point is the
-        // ledger seedCount; the wire reference (previous_response_id) is the
-        // observed response id resolved inside the relay. Mirror of the threads
-        // relay above. The fold-flag clear is deferred to the res-done commit.
-        if (incrView !== undefined && incrView.threads === undefined && outbound === "responses") {
-            const relay = resolveResponsesRelay(session);
-            // #9382 review C1: a reconcile turn (#9301) forces CREATE — the full
-            // rebuild re-anchors the upstream chain root to the ledger, because the
-            // wire tail was recorded at generation time and may reference a reply
-            // the ledger has retired. See resolveResponsesDelta for the rationale.
-            responsesToWire = resolveResponsesDelta(incrView.reconcile, relay, incrView.seedCount);
-            responsesReanchor = relay.reanchored;
-        }
+        // #9214/#9382: the outbound relay decision belongs to the OUTBOUND
+        // adapter (relayOutbound) — the spine never names a relay protocol.
+        // The fold-flag clear defers to the res-done commit through the
+        // decision's commitReanchor (the pending handle carries the intent so
+        // a failed forward leaves the flag set and the retry re-CREATEs).
+        relayDecision = incrView !== undefined ? outA.relayOutbound?.({ session, parsed, view: incrView }) : undefined;
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         // #9434 "no store, no plane" (rule 0 / owner ruling #8991 — fail loud,
         // never degrade): the egress plane's identity/ref machinery (toCore's ""-id
@@ -291,7 +270,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
         const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneActive };
-        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
+        const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide });
         // #9389 review: the old producer also skipped the fold-call reconcile on
         // the PROMPT form (aa89b88^ prepare-responses.ts:631 gated it with
         // !isCompactionTrigger && !hasCompactionPrompt) — a checkpoint turn must
@@ -305,7 +284,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const foldCoveredBefore = session.stats.pendingFoldUsage === true ? coveredRealHistoryIds(session.state.blocks) : null;
         const kopts = inA.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen });
         // #9176 reasoning blanking — protocol-agnostic (config-gated kernel twin of host #651).
-        const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed))) : undefined;
+        const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, strictEchoArmed) : undefined;
         // #9176: stash the resolved config on the session so the fold booking
         // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
         // rides the fold, not the per-turn pass (runCorePipeline no longer takes it).
@@ -381,20 +360,15 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 egressRecordOk = recorded !== null;
             }
         }
-        // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
-        // res-done commit (the pending handle carries the intent so a failed
-        // forward leaves the flag set and the retry re-CREATEs the thread). No
-        // else branch: on a relay turn the record leg always defers, so a pending
-        // handle is always present; were it ever not, leaving the flag set is the
-        // safe direction — the next continue re-CREATEs instead of CONTINUEing stale.
-        if (threadsReanchor && preparedEgressHandle !== undefined) {
-            preparedEgressHandle.threadsReanchorClear = true;
-        }
-        // #9382: same deferral for the responses delta lane's fold re-anchor —
-        // the pending handle carries the intent so a failed forward leaves
-        // RESPONSES_REANCHOR_KEY set and the retry re-CREATEs.
-        if (responsesReanchor && preparedEgressHandle !== undefined) {
-            preparedEgressHandle.responsesReanchorClear = true;
+        // #9214/#9382: a fold re-anchor forces CREATE; the adapter's
+        // commitReanchor defers the flag clear to here — the res-done commit
+        // (the pending handle carries the intent so a failed forward leaves the
+        // flag set and the retry re-CREATEs instead of CONTINUEing stale). No
+        // else branch: on a relay turn the record leg always defers, so a
+        // pending handle is always present; were it ever not, leaving the flag
+        // set is the safe direction.
+        if (relayDecision !== undefined && relayDecision.reanchored && preparedEgressHandle !== undefined) {
+            relayDecision.commitReanchor?.(preparedEgressHandle);
         }
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
@@ -409,7 +383,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // ledger cannot serve is pre-existing (the threads lane shares the exact
         // same serveSource gate); this guard only stops the delta lane from making
         // it worse with an empty-input CONTINUE.
-        if (incrView !== undefined && serveSource === null) responsesToWire = undefined;
+        if (incrView !== undefined && serveSource === null && relayDecision !== undefined) relayDecision.tailDelta = undefined;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
         // Tools — outbound-protocol-specific construction.
@@ -432,7 +406,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
             } else if (useDecide) {
                 const ranges = turn.nudge.compressibleRanges ?? [];
-                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model });
+                // #9436: strictEchoArmed/log/sessionId ride along so the
+                // openai/responses adapters can apply the side-call mirror repair
+                // — the protocol detail stays in the adapters, not in this spine.
+                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model, strictEchoArmed, log, sessionId });
                 const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
@@ -502,63 +479,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
-    // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
-    // item-4 collapsed the four prepare-* lanes into this spine and reduced
-    // the gate to one unconditional strip — which silently dropped genuine
-    // client keys on the openai/responses wires (4× issue2218 e2e + gate
-    // probes F4/W7 red on master). Restored here, keyed on the OUTBOUND wire:
-    if (outbound === "openai") {
-        // Body-only relay affinity for plugin hosts (dsh): stamping writes the
-        // conversation id into prompt_cache_key. #5079 gated the stamp behind
-        // promptCache.routing (default DISABLED — most upstreams neither use
-        // nor tolerate the field): auto/enabled keep the #2645 default-on
-        // behavior with the egress 400 A/B seam as the rejection backstop;
-        // disabled never emits a bili-owned key but still forwards genuine
-        // client keys verbatim (and still honors an A/B ablation against
-        // them).
-        const pckDecision = resolveRelayAffinityPck(
-            conversationHeaderSource(req.headers)?.name,
-            parsed.prompt_cache_key,
-            a.billingUpstream,
-            upstreamOrigin,
-            effectivePromptCacheRouting(opts.promptCache),
-            sessionId,
-            modelIdOf(parsed),
-        );
-        if (pckDecision === "stamp") {
-            rebuilt.prompt_cache_key = sessionId;
-        } else if (pckDecision === "drop") {
-            delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-        }
-        // keep-client: the client's own key rides through `...parsed` untouched.
-    } else if (outbound === "responses") {
-        // Stateless codex clients: inject the identity's stable key when the
-        // upstream actually uses pck (#286: route with the origin THIS request
-        // goes to). #3813: once an egress origin+model is A/B-confirmed to
-        // reject prompt_cache_key, drop it (client-supplied or injected) so
-        // each turn stops re-paying a 400 + retry.
-        const promptCacheKey = a.identity !== undefined
-            ? resolvePromptCacheKey(
-                  typeof rebuilt.prompt_cache_key === "string" ? rebuilt.prompt_cache_key : undefined,
-                  a.identity,
-                  effectivePromptCacheRouting(opts.promptCache),
-                  upstreamOrigin,
-                  sessionId,
-              )
-            : undefined;
-        if (promptCacheKey && !rebuilt.prompt_cache_key) rebuilt.prompt_cache_key = promptCacheKey;
-        if (pckKeyAbated(a.billingUpstream, upstreamOrigin, modelIdOf(parsed))) delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-    } else {
-        // anthropic: pck is the omp plugin's identity stamp (#268), not part
-        // of the Anthropic Messages API — stripped here. google: no native
-        // pck field (#9114), and its toWire does NOT strip it either (only
-        // buildDecideSideBody does) — THIS delete is the actual pck stripper
-        // for the google wire (≡ the retired prepare-google.ts:591), not a
-        // belt-and-braces for toWire. Do not remove it: the google main path
-        // would otherwise leak the anthropic pck stamp onto the wire.
-        delete (rebuilt as Record<string, unknown>).prompt_cache_key;
-    }
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {

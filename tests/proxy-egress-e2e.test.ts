@@ -254,15 +254,15 @@ test("proxy clients under egress plane ON: idless degrades to rid-identity, code
 
         // #8804 retired the pin mechanism: with the plane on, row identity is
         // the server-issued rid and the msgid column falls empty (h_/r<rid>
-        // demote). B's teeth: the wire-native lift RUNS (its log line is the
-        // hit), the turn records under rid identity, and no lifted wire id
-        // rides the msgid column.
+        // demote). B's teeth: the turn records under rid identity and no
+        // lifted wire id rides the msgid column (the wire-native lift log line
+        // was removed by the aa89b88ac responses-shell refactor; the lift no
+        // longer stamps host identity onto the ledger, so the assertions below
+        // are the full observable contract).
         const bIds = flowMsgids(dbPath, B);
         assert.ok(bIds.length >= 1, `B: the lifted turn must record, got ${bIds.length} flow row(s)`);
         assert.ok(!bIds.includes("msg_proxyLift01"),
             `B: post-#8804 the msgid column is rid-identity only — a lifted wire id must not ride, got: ${bIds.join(",")}`);
-        assert.ok(logs.some((l) => l.includes("responses wire-native") && l.includes(B)),
-            "B: the wire-native lift must run (the lift log line is B's hit)");
 
         // C: the harvest path must RUN (a transcript id gets pinned/logged — C is
         // the only session with a transcript, so a pinned log line is C's hit) and

@@ -42,10 +42,9 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     "x-bili-passthrough",
     // OMP host owns recovery; consume this marker before provider egress.
     BILI_HOST_RECOVERY_OWNER_HEADER,
-    // #5418: watermark fastpath handshake — client→proxy watermark claim and
-    // proxy→client measured total. Pure billing-plane bookkeeping; the A/B
-    // golden (tests/issue5403-watermark-fastpath.test.ts) pins that neither
-    // ever reaches a model endpoint.
+    // #5418: watermark fastpath handshake headers — retired server-side
+    // (#9435), but a stale client may still send them; they are pure
+    // bookkeeping and must never reach a model endpoint, so strip at egress.
     "x-bili-pf-count",
     "x-bili-pf-seq",
     "x-bili-pf-tail-ids",
@@ -61,10 +60,10 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // must never see it.
     "x-bili-msg-ids",
     // zed cloud lane marker: stamped by the /completions envelope classifier in
-    // handle() so the prepare* layers can tell the zed wire apart (its response
-    // is NDJSON byte-passthrough, so the model-side compress surface is off).
-    // Pure bili-internal bookkeeping like the pf-* handshake above; the real
-    // upstream must never see it.
+    // handle() as wire-level observability of the classification. No in-repo
+    // reader remains - the lane spine receives the zed fact as a LaneArgs field
+    // (noToolInject). Pure bili-internal bookkeeping like the pf-* handshake
+    // above; the real upstream must never see it.
     "x-bili-zed-lane",
     "te",
     "trailer",

@@ -140,10 +140,14 @@ test("#9336: the non-streaming plugin-lane reply carries the wire anchor; an ech
         const r1 = await post([{ role: "user", content: filler("F1") }]);
         const body1 = await r1.text();
         assert.equal(r1.status, 200, `turn 1 -> ${r1.status}: ${body1.slice(0, 300)}`);
-        const json1 = JSON.parse(body1) as { choices?: Array<{ message?: { content?: unknown } }> };
-        const content1 = (json1.choices?.[0]?.message?.content as string) ?? "";
-        const anchorMatch = content1.match(/<bili-anchor rid="(\d+)"><\/bili-anchor>/);
-        assert.ok(anchorMatch, `the non-streaming plugin-lane reply must carry the wire anchor (#9336). content=${JSON.stringify(content1)}`);
+        const json1 = JSON.parse(body1) as { choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }> };
+        const message1 = json1.choices?.[0]?.message ?? {};
+        const content1 = (message1.content as string) ?? "";
+        // #9470: the anchor rides the REASONING channel (reasoning_content),
+        // not the text content.
+        const reasoning1 = (message1.reasoning_content as string) ?? "";
+        const anchorMatch = reasoning1.match(/<bili-anchor rid="(\d+)"><\/bili-anchor>/);
+        assert.ok(anchorMatch, `the non-streaming plugin-lane reply must carry the wire anchor (#9336). reasoning_content=${JSON.stringify(reasoning1)}`);
 
         // Turn 2: warm resend echoing the reply verbatim (anchor included) — the
         // client now has a fork point, so the turn must continue on the incremental
@@ -154,7 +158,9 @@ test("#9336: the non-streaming plugin-lane reply carries the wire anchor; an ech
             model: MODEL, max_tokens: 64_000,
             messages: [{ role: "system", content: MAIN_SYSTEM },
                 { role: "user", content: filler("F1") },
-                { role: "assistant", content: content1 },
+                // #9470: clients replay the reasoning carrier too — the
+                // anchor-echoing turn carries it verbatim.
+                { role: "assistant", content: content1, reasoning_content: reasoning1 },
                 { role: "user", content: filler("F2") }],
         });
         const r2 = await fetch(url, { method: "POST", headers, body: t2Body });

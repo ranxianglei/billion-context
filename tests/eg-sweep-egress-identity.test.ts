@@ -534,10 +534,11 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
                 }
             }
             // session_ext: pf:state (the K1 exemption) + usage:stats (the
-            // bounded usage-stats materialization) — both small
+            // bounded usage-stats materialization) + bili:state (#9413 proxy-state
+            // snapshot) + egress:lastAnchorRid (#9076 issued anchor) — all bounded
             const ext = db.prepare("SELECT key, value_json FROM session_ext WHERE session_id = 'p1'").all() as { key: string; value_json: string }[];
             for (const row of ext) {
-                assert.ok(["pf:state", "usage:stats"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
+                assert.ok(["pf:state", "usage:stats", "bili:state", "egress:lastAnchorRid"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
                 assert.ok(row.value_json.length <= 2048, `session_ext ${row.key} = ${row.value_json.length} chars must stay bounded`);
             }
             // the sessions row survived the turns (per-turn upsert, one row)

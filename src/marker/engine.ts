@@ -116,6 +116,51 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
     return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
+/** #9470: anchor-only strip for the reasoning channel. The thought channel is
+ *  never cosmetically scrubbed (KDD #10 symmetry — marker echoes inside a
+ *  thought pane are accepted); only bili's OWN control artifact (the #9036
+ *  wire anchor, which #9470 moved onto reasoning carriers) is removed, and
+ *  only from carriers bili itself mints: unsigned anthropic thinking blocks,
+ *  unsigned google thought parts, responses reasoning items, openai
+ *  message.reasoning_content. Signed carriers ride byte-for-byte and never
+ *  see this. */
+function stripAnchorOnly(text: string): string {
+    return text.replace(ANCHOR_TAG_STRIP_RE, "");
+}
+
+/** #9470: anchor-only strip for one responses reasoning item. Summary parts
+ *  ({type:"summary_text", text}) and content parts both carry text; strip the
+ *  anchor form from each, splice emptied parts. Returns true when every
+ *  carrier the item had was anchor-only (the caller then splices the whole
+ *  item out — an anchor-less empty reasoning item serves nothing). Upstream
+ *  reasoning items never carry the anchor form; a match is bili's own
+ *  artifact (or a look-alike the probe's gates already reject). */
+function stripReasoningItemAnchor(rec: Record<string, unknown>): boolean {
+    // KDD #10 symmetry: an item carrying encrypted_content holds provider
+    // signature-equivalent material — never rewrite it (mirrors the anthropic
+    // signature===undefined / google thoughtSignature===undefined gates).
+    if (typeof rec.encrypted_content === "string" && rec.encrypted_content.length > 0) return false;
+    let changed = false;
+    for (const key of ["summary", "content"] as const) {
+        const arr = rec[key];
+        if (!Array.isArray(arr)) continue;
+        for (let pi = arr.length - 1; pi >= 0; pi--) {
+            const part = arr[pi];
+            if (!isPlainRecord(part) || typeof part.text !== "string") continue;
+            const original = part.text as string;
+            const stripped = stripAnchorOnly(original);
+            if (stripped === original) continue;
+            changed = true;
+            if (stripped.trim().length === 0) arr.splice(pi, 1);
+            else part.text = stripped;
+        }
+    }
+    if (!changed) return false;
+    const summaryEmpty = !Array.isArray(rec.summary) || rec.summary.length === 0;
+    const contentEmpty = !Array.isArray(rec.content) || rec.content.length === 0;
+    return summaryEmpty && contentEmpty;
+}
+
 // anthropic / openai chat `messages` walk.
 function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
     if (!Array.isArray(messages)) return;
@@ -140,14 +185,51 @@ function stripMessagesArray(messages: unknown, counts: RawStripCounts): void {
         if (typeof rec.content === "string") {
             rec.content = stripTextSlot(rec.content, counts, { latestUserTurn });
         } else if (Array.isArray(rec.content)) {
-            for (const part of rec.content) {
+            // #9470: reverse index — an unsigned thinking block that carried
+            // ONLY the wire anchor is spliced out whole.
+            for (let pi = rec.content.length - 1; pi >= 0; pi--) {
+                const part = rec.content[pi];
                 if (!isPlainRecord(part)) continue;
+                // #9470: bili's own anchor may ride an UNSIGNED thinking
+                // block (the anchor's anthropic home). Anchor-only strip;
+                // splice the block out when the anchor was all it carried (an
+                // empty/anchor-less unsigned block is invalid upstream).
+                // SIGNED blocks ride byte-for-byte (KDD #10) — the anchor
+                // never legitimately rides them; a match there is a
+                // look-alike the probe's gates already reject.
+                if (part.type === "thinking" && part.signature === undefined && typeof part.thinking === "string") {
+                    const original = part.thinking as string;
+                    const stripped = stripAnchorOnly(original);
+                    if (stripped !== original) {
+                        if (stripped.trim().length === 0) rec.content.splice(pi, 1);
+                        else part.thinking = stripped;
+                    }
+                    continue;
+                }
                 // KDD #10 / #1882: signed thinking blocks ride byte-for-byte —
                 // their text lives in `.thinking` (never `.text`), and this
                 // explicit gate keeps a future shape change from silently
                 // wiring them into the strip walk.
                 if (part.type === "thinking" || part.type === "redacted_thinking") continue;
                 if (typeof part.text === "string") part.text = stripTextSlot(part.text, counts, { latestUserTurn });
+            }
+        }
+        // #9470: openai message-level reasoning_content — the chat wire's
+        // reasoning carrier (kernel/src/wire/openai.ts reads exactly this
+        // field). Anchor-only strip. When the anchor WAS the whole carrier,
+        // the field is REMOVED, not blanked: a leftover "" would trip the
+        // kernel's blankEcho path (reasoningPresent on the text core) and the
+        // echoed line would diff against the frozen ledger row as an
+        // unauthorized U (the #9176 reclaim exemption is fold-only). Removing
+        // the field restores the exact pre-#9470 echo shape. A carrier that
+        // was ALREADY "" is left untouched — that is the #9176 blankEcho
+        // signal, not ours to reclaim.
+        if (typeof rec.reasoning_content === "string") {
+            const original = rec.reasoning_content;
+            const stripped = stripAnchorOnly(original);
+            if (stripped !== original) {
+                if (stripped.length === 0) delete rec.reasoning_content;
+                else rec.reasoning_content = stripped;
             }
         }
         // nudge echoes: whole user message (exact tail match); an assistant
@@ -181,8 +263,25 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
         const parts = c.parts;
         if (!Array.isArray(parts)) continue;
         const latestUserTurn = i === lastUserIdx;
-        for (const p of parts) {
+        // #9470: reverse index — an unsigned thought part that carried ONLY
+        // the wire anchor is spliced out whole.
+        for (let pi = parts.length - 1; pi >= 0; pi--) {
+            const p = parts[pi];
             if (!isPlainRecord(p)) continue;
+            // #9470: bili's own anchor may ride an UNSIGNED thought part
+            // (thought:true, no thoughtSignature — the anchor's google home;
+            // upstream Gemini thought parts ALWAYS carry thoughtSignature).
+            // Anchor-only strip; splice the part out when the anchor was all
+            // it carried.
+            if (p.thought === true && p.thoughtSignature === undefined && typeof p.text === "string") {
+                const original = p.text as string;
+                const stripped = stripAnchorOnly(original);
+                if (stripped !== original) {
+                    if (stripped.trim().length === 0) parts.splice(pi, 1);
+                    else p.text = stripped;
+                }
+                continue;
+            }
             // KDD #10 / #1960: thought text is signed (thoughtSignature is
             // verified byte-for-byte on replay) — any rewrite desyncs text
             // from signature and bricks the session. Thought parts ride
@@ -221,6 +320,15 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
         const rec = input[i];
         if (!isPlainRecord(rec)) continue;
         const type = rec.type;
+        // #9470: reasoning summary items — the responses wire's reasoning
+        // carrier; the #9036 wire anchor rides them. Anchor-only strip
+        // (never a cosmetic scrub — KDD #10 symmetry); splice the item out
+        // whole when the anchor was all it carried. The reverse index makes
+        // the splice safe.
+        if (type === "reasoning") {
+            if (stripReasoningItemAnchor(rec)) input.splice(i, 1);
+            continue;
+        }
         if (type !== "message" && type !== undefined) continue;
         const role = typeof rec.role === "string" ? rec.role : "";
         if (role !== "user" && role !== "assistant") continue;

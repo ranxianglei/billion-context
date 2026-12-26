@@ -80,6 +80,9 @@ test("#9209 side body: buildDecideSideBody renders WIRE shape, not the core cast
         promptText: "decide?",
         maxTokens: 64,
         model: "claude-sonnet-4-5",
+        strictEchoArmed: false,
+        log: () => {},
+        sessionId: "9209-anthropic",
     });
     const messages = sideBody["messages"] as Array<Record<string, unknown>>;
 
@@ -131,6 +134,7 @@ test("#9209 toWire: adjacent directives are collapsed at the seam and the collap
         opts: {} as ProxyOptions,
         config: defaultConfig(100_000),
         upstreamOrigin: "http://127.0.0.1",
+        strictEchoArmed: false,
         log: cap.log,
     });
     const messages = outBody["messages"] as WireMsg[];
@@ -170,6 +174,7 @@ test("#9209 toWire: a signed thinking pair lost between inbound and outbound is 
         opts: {} as ProxyOptions,
         config: defaultConfig(100_000),
         upstreamOrigin: "http://127.0.0.1",
+        strictEchoArmed: false,
         log: cap.log,
     });
     assert.ok(
@@ -323,6 +328,9 @@ test("#9209 google side body: buildDecideSideBody renders WIRE shape, not the co
         promptText: "decide?",
         maxTokens: 64,
         model: "gemini-3-pro-preview",
+        strictEchoArmed: false,
+        log: () => {},
+        sessionId: "9209-google",
     });
     const contents = sideBody["contents"] as Array<Record<string, unknown>>;
 
@@ -375,6 +383,7 @@ test("#9209 google side body: a Claude-family target keeps the tool-result-first
     const claude = CONVERTERS.google.buildDecideSideBody!({
         parsed: body as Record<string, unknown>, core, tools: [], systemText: "sys",
         promptText: "decide?", maxTokens: 64, model: "claude-sonnet-4-5",
+        strictEchoArmed: false, log: () => {}, sessionId: "9209-google-claude",
     });
     assert.deepEqual(
         toolResultTurnKinds(claude),
@@ -385,6 +394,7 @@ test("#9209 google side body: a Claude-family target keeps the tool-result-first
     const noModel = CONVERTERS.google.buildDecideSideBody!({
         parsed: body as Record<string, unknown>, core, tools: [], systemText: "sys",
         promptText: "decide?", maxTokens: 64, model: undefined,
+        strictEchoArmed: false, log: () => {}, sessionId: "9209-google-nomodel",
     });
     assert.deepEqual(
         toolResultTurnKinds(noModel),

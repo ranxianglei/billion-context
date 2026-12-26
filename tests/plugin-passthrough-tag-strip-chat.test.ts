@@ -326,7 +326,7 @@ test("plugin JSON passthrough sends only a citation returned by the recorder (#8
     // No persisted citation is available. The pipe must not derive a tag
     // from save()'s rid or the response's text.
     let saved = 0;
-    const reply = { replace: () => {}, discard: () => {}, save: () => { saved++; return 42; }, citation: () => null } as unknown as HandoffReply;
+    const reply = { replace: () => {}, discard: () => {}, save: () => { saved++; return 42; }, citation: () => null, anchorTag: () => null } as unknown as HandoffReply;
     await pipePluginJson(streamOf([body]), res as unknown as import("node:http").ServerResponse, makeSession(), "openai", undefined, undefined, undefined, reply);
     const text = out.join("");
     const parsed = JSON.parse(text) as { choices: Array<{ message: { content: string } }> };
@@ -503,9 +503,12 @@ function anchorFrameText(chunks: string[]): string | null {
             try {
                 const parsed = JSON.parse(line.slice(6));
                 const c0 = Array.isArray(parsed.choices) ? parsed.choices[0] : undefined;
+                // #9470: the anchor rides the REASONING channel — openai
+                // delta.reasoning_content, anthropic thinking_delta.thinking.
+                if (c0 && typeof c0.delta === "object" && typeof c0.delta?.reasoning_content === "string") return c0.delta.reasoning_content;
+                if (parsed.delta && typeof parsed.delta.thinking === "string") return parsed.delta.thinking;
                 if (c0 && typeof c0.delta === "object" && typeof c0.delta?.content === "string") return c0.delta.content;
                 if (parsed.delta && typeof parsed.delta.text === "string") return parsed.delta.text;
-                if (parsed.delta && typeof parsed.delta.thinking === "string") return parsed.delta.thinking;
             } catch { /* not the anchor frame */ }
         }
     }
@@ -523,21 +526,51 @@ test("wire anchor: openai emits EXACTLY one anchor frame per turn — the finish
     assert.ok(wire.indexOf("<bili-anchor") < wire.indexOf("[DONE]"), "the anchor precedes [DONE] — a frame after [DONE] is never echoed by the client");
 });
 
-test("wire anchor: anthropic emits a well-formed NEW text block at the next free index — never a bare delta on the thinking block (#9051 blocker 2)", async () => {
+test("wire anchor: anthropic emits a well-formed NEW unsigned thinking block at the next free index — never a bare delta on the model's thinking block (#9051 blocker 2, #9470)", async () => {
     const out: string[] = [];
     const res = makeRes(out);
     await pipeChat(streamOf(ANTHROPIC_THINKING_FIRST), res, "anthropic", mockReply(5));
     const wire = out.join("");
     assert.equal(anchorFrameText(out), renderAnchorTag(5), "the decoded anchor frame carries the booked rid");
-    // The block carrying the anchor must be a text block opened at index 2 (the next free index after thinking=0 + text=1), NOT the thinking block (index 0).
+    // #9470: the anchor rides the reasoning channel — its own UNSIGNED
+    // thinking block opened at index 2 (the next free index after
+    // thinking=0 + text=1), never a bare delta appended to the model's
+    // thinking block (index 0). The block lifecycle (start+delta+stop) is
+    // unchanged; only the block type moved text -> thinking.
     const anchorIdx = wire.indexOf("<bili-anchor");
     const startBefore = wire.lastIndexOf("content_block_start", anchorIdx);
     const startSlice = wire.slice(startBefore, anchorIdx);
     assert.ok(startSlice.includes('"index":2'), "the anchor block opens at the next free index (2), not index 0");
-    assert.ok(startSlice.includes('"type":"text"'), "the anchor block is a text block");
-    assert.ok(!startSlice.includes('"type":"thinking"'), "the anchor block is NOT the thinking block");
+    assert.ok(startSlice.includes('"type":"thinking"'), "the anchor block is a thinking block (#9470 reasoning channel)");
+    assert.ok(!startSlice.includes('"signature"'), "the anchor block carries NO signature — bili's own unsigned artifact, never a signed upstream block (KDD #10)");
+    assert.ok(wire.includes('"type":"thinking_delta"'), "the anchor rides a thinking_delta frame");
     assert.ok(wire.includes('"type":"content_block_stop","index":2'), "the anchor block is closed (content_block_stop at index 2) — a well-formed start+delta+stop lifecycle");
     assert.equal(wire.split("<bili-anchor").length - 1, 1, "exactly one anchor frame");
+});
+
+test("wire anchor: google emits a single thought part with NO thoughtSignature (#9470)", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    const gframe = (parts: Array<Record<string, unknown>>, finishReason?: string): string => {
+        const candidate: Record<string, unknown> = { index: 0, content: { role: "model", parts } };
+        if (finishReason) candidate["finishReason"] = finishReason;
+        return `data: ${JSON.stringify({ modelVersion: "gemini-test", candidates: [candidate] })}\n\n`;
+    };
+    await pipeChat(streamOf([gframe([{ text: "hello" }]), gframe([], "STOP")]), res, "google", mockReply(5));
+    const wire = out.join("");
+    let anchorFrames = 0;
+    for (const line of wire.split("\n")) {
+        if (!line.startsWith("data: ") || !line.includes("<bili-anchor")) continue;
+        const parsed = JSON.parse(line.slice(6));
+        const part = parsed.candidates?.[0]?.content?.parts?.[0];
+        assert.ok(part, "the anchor rides a google candidate chunk");
+        assert.equal(part.text, renderAnchorTag(5), "the anchor text rides the part");
+        assert.equal(part.thought, true, "the part is a THOUGHT part (#9470 reasoning channel)");
+        assert.ok(!("thoughtSignature" in part), "NO thoughtSignature — bili's own artifact, never signed (KDD #10)");
+        anchorFrames++;
+    }
+    assert.equal(anchorFrames, 1, "exactly one anchor frame per turn");
+    assert.ok(wire.includes('"finishReason":"STOP"'), "the upstream finish frame still rides");
 });
 
 test("wire anchor: an anchor-less reply (nothing booked) emits no anchor frame — streams exactly as master", async () => {
