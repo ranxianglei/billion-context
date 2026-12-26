@@ -82,6 +82,7 @@ import { applyAbsorbView } from "../absorb.js";
 import { markDirty, snapshotMessages, type Session } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
+import { EgressStoreMissingError } from "../storage/egress-record.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
@@ -840,16 +841,30 @@ export function prepareResponsesCompact(
     if (codexCompactMode() !== "intercept" || !isCodexHost(req.headers) || !Array.isArray(parsed.input) || !codexCompactGatePre(session, config.modelContextLimit)) {
         return base;
     }
+    // #9434 "no store, no plane" (rule 0 — fail loud, never degrade): the forged
+    // compact's identity/ref machinery (responsesToCore egress ids, stampEgressRids,
+    // kernel assignRefs) requires the op-log store. When the gate is ON but no store
+    // is available, forging would mint "" ids that assignRefs skips, committing
+    // zero-ref state (dead compress/fold, #8082). Degrading to off-plane identity is
+    // a silent fallback that hides the misconfiguration, so per rule 0 we refuse
+    // BEFORE the forge — the #332 pass-through in the catch below is for forge-time
+    // failures, not a detectable precondition. When a store IS present this is
+    // identical to the old behavior — no change on the normal path.
+    const egressOpLog = getStore().egressOpLogStore();
+    if (egressPlaneGateOn() && egressOpLog === null) {
+        throw new EgressStoreMissingError(`[${session.id}] codex compact: egress plane gated ON but no op-log store available — refusing to forge with a broken identity model (rule 0: no silent degradation; set BILI_ROLLOUT_EGRESS_PLANE=0 to disable the plane, or provide an op-log store) (#9434)`);
+    }
+    const egressPlaneActive = egressPlaneGateOn() && egressOpLog !== null;
     // The state commit below is all-or-nothing: every non-forge path restores
     // the pre-turn state so a passthrough compact is not raced against a
     // half-applied fold.
     const prevState = session.state;
     try {
-        const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneGateOn() });
+        const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneActive });
         // The forged handoff is one-shot with no tool channel: strip absorb so
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
-        const compactConfig: Config = { ...config, absorb: undefined, egressPlaneOn: egressPlaneGateOn() };
+        const compactConfig: Config = { ...config, absorb: undefined, egressPlaneOn: egressPlaneActive };
         // #8949: codex is idless — the forged handoff must carry server-issued
         // r<rid> identity before the ARMED kernel (egressPlaneOn) sees it.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);

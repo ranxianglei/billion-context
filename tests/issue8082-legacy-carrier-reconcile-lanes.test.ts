@@ -93,6 +93,13 @@ test("#8082: a legacy fold (synthetic id) whose compress call the host resends i
     process.env.XDG_DATA_HOME = tmp;
     process.env.XDG_CONFIG_HOME = tmp;
     delete process.env.ACP_DUMP_BODY;
+    // #9434 "no store, no plane" is fail-loud: this test exercises the #8082 legacy
+    // fold-reconcile path, not the egress plane, and runs against a store-less
+    // SessionStore ({ enabled: false }). With the plane gated ON that combination is
+    // a detectable misconfiguration and now throws by design, so run the reconcile
+    // logic with the plane explicitly OFF (refs then come from the counter path,
+    // m00001..m00003, exactly as before the egress plane existed).
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
     let proxy: http.Server | undefined;
     let upstream: http.Server | undefined;

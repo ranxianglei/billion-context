@@ -74,6 +74,22 @@ export class EgressAuthorityRejectError extends Error {
     }
 }
 
+/** #9434 (rule 0 / #8991): the egress plane gate is ON but no op-log store is
+ * available (persistence disabled, sqlite sidecar missing, or a network
+ * backend). With a null store the codecs mint "" message ids that the kernel's
+ * assignRefs silently skips → empty session refs → compress/fold permanently
+ * broken, committed without any error. Refuse the turn loudly instead of
+ * degrading (rule 0). Thrown by the lane identity seam and the codex-compact
+ * forge; rethrown into the server funnel by the lane catch so the generic
+ * 502 "acp-proxy failure" — which would misattribute a deterministic config
+ * fault to upstream/transport — can never swallow it. */
+export class EgressStoreMissingError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressStoreMissingError";
+    }
+}
+
 // #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
 // (EGRESS_H_ROOT_RE) and the 400-class EgressIdentityFaultError now live in
 // egress-state.ts — the flow WRITE chokepoint throws them there (2026-12-09

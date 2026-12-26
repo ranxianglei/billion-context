@@ -170,7 +170,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStoreMissingError, isEgressRecordingFault } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
@@ -895,6 +895,23 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_flow_unreadable" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #9434 (rule 0 / #8991): the egress plane is gated ON but no op-log
+            // store is available — a deterministic server-side config fault
+            // (persistence disabled, sqlite sidecar missing, or a network
+            // backend), NOT a transient upstream/transport problem. Loud 500 with
+            // egress attribution and a non-retryable class; never the generic 502
+            // "acp-proxy failure" below, which would misattribute it and imply a
+            // retryable outage (clients would retry-loop a permanent fault).
+            if (err instanceof EgressStoreMissingError) {
+                loggerLog("error", `[egress] store-missing refusal: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "store-missing" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_store_missing" } }));
                 } else {
                     res.end();
                 }

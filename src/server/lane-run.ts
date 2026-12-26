@@ -48,7 +48,7 @@ import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSw
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
@@ -99,6 +99,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     const outA = CONVERTERS[outbound];
     const { parsed: parsedIn, req, opts, core, config, prompts, surface, log, session, pluginMode, internalFallback, nativeWindow, model, stream, visibilityMarkers, upstreamOrigin, decide, isReprepare, incrHit } = a;
     const sessionId = session.id;
+    console.error("[DBG9434-ENTRY] runLane inbound=", inbound, "outbound=", outbound, "session=", sessionId, "model=", model, "stream=", stream);
     let parsed = parsedIn as Record<string, unknown>;
 
     // #8970/#6525: read + strip the client msgid carriers before anything reaches upstream.
@@ -191,9 +192,26 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // a failed forward leaves the flag set and the retry re-CREATEs).
         relayDecision = incrView !== undefined ? outA.relayOutbound?.({ session, parsed, view: incrView }) : undefined;
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
+        // #9434 "no store, no plane" (rule 0 / owner ruling #8991 — fail loud,
+        // never degrade): the egress plane's identity/ref machinery (toCore's ""-id
+        // minting, kernel assignRefs' egress path, stampEgressRids, the record leg)
+        // all REQUIRE the op-log store. When the gate is ON but no store is available
+        // (persistence disabled, sqlite sidecar missing, or a network backend where
+        // egressOpLogStore() is null), an egress-on toCore mints "" ids that assignRefs
+        // then skips, leaving the session with zero refs and a dead compress/fold.
+        // Degrading to off-plane identity would be a silent fallback that hides the
+        // misconfiguration AND writes refs the egress ledger cannot reconcile, so per
+        // rule 0 / #8991 we refuse the turn instead. When a store IS present this is
+        // identical to egressPlaneGateOn() — no behavior change on the normal path.
+        const egressOpLog = getStore().egressOpLogStore();
+        console.error("[DBG9434] guard reached: gate=", egressPlaneGateOn(), "store=", egressOpLog === null ? "null" : "present", "session=", sessionId);
+        if (egressPlaneGateOn() && egressOpLog === null) {
+            throw new EgressStoreMissingError("[" + sessionId + "] egress plane gated ON but no op-log store available — refusing to run with a broken identity model (rule 0 / #8991: no silent degradation; set BILI_ROLLOUT_EGRESS_PLANE=0 to disable the plane, or provide an op-log store) (#9434)");
+        }
+        const egressPlaneActive = egressPlaneGateOn() && egressOpLog !== null;
         const coreOut = incrView !== undefined
             ? { msgs: incrView.core, systemText: incrView.systemText }
-            : inA.toCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
+            : inA.toCore(parsed, { egressPlaneOn: egressPlaneActive });
         let msgs = coreOut.msgs;
         clientSystem = coreOut.systemText;
         // #9275: did THIS turn's client carry a system? Captured before the
@@ -227,7 +245,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
         let egTailFrom = -1;
-        if (!isTitleGen && egressPlaneGateOn()) {
+        if (!isTitleGen && egressPlaneActive) {
             egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -251,7 +269,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !egMode;
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
-        const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() };
+        const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneActive };
         const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide });
         // #9389 review: the old producer also skipped the fold-call reconcile on
         // the PROMPT form (aa89b88^ prepare-responses.ts:631 gated it with
@@ -412,6 +430,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (preparedEgressHandle !== undefined) { clearEgressPending(preparedEgressHandle); preparedEgressHandle = undefined; }
         if (err instanceof EnvelopeRejectError) throw err;
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (err instanceof EgressStoreMissingError) throw err;
         if (err instanceof IncrementalResendError) throw err;
         if (err instanceof EgressStateCorruptError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
