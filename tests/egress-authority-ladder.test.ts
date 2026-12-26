@@ -136,6 +136,19 @@ test("egressAuthorityProbe: identity + order + sampled-byte rows (#3617 both dir
     assert.equal(egressAuthorityProbe(base, [M("m9", "fresh")], S, quiet), true, "all-fresh client rows pass");
 });
 
+test("egressAuthorityProbe: rendered acp tag on server rows is not divergence (#8316)", () => {
+    const logs: string[] = [];
+    const collect = (_level: string, msg: string) => logs.push(msg);
+    // server rows hold kernel output: the rendered tag rides ahead of the body
+    const base = [M("m1", "<acp tokens=\"2\" type=\"text\" time=\"2026-12-05T00:00:00Z\">m00001</acp>\nalpha"), M("m2", "<acp tokens=\"1\" type=\"text\" time=\"2026-12-05T00:00:01Z\">m00002</acp>\nbeta")];
+    // unchanged client resend carries the untagged body only => no divergence warn
+    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), M("m2", "beta")], S, collect), true);
+    assert.equal(logs.length, 0, "tagged server rows vs untagged identical client rows stay quiet");
+    // a real body edit under the tag still warns
+    assert.equal(egressAuthorityProbe(base, [M("m1", "alpha"), M("m2", "tampered beta")], S, collect), true);
+    assert.equal(logs.length, 1, "real divergence still logs");
+});
+
 // Server-issued identity lanes (#8514/#8716, opencodeeg 2026-12-15): tool results
 // and idless conversations are recorded with the placeholder id "" — it is NOT a
 // client-asserted identity, so several rows legitimately share it. The probe's
