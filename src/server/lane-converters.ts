@@ -643,6 +643,11 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
+            // #321 PR-C: the trigger turn schedules the rebase — relay's
+            // resetAfterSuccess branch observes the terminal SSE state and marks
+            // the boundary only on "completed". The codex-host answered path
+            // disarms this in client-entry (served locally, no upstream round).
+            resetAfterSuccess: a.isCompactionTrigger,
         };
     },
 };

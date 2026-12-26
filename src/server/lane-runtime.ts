@@ -199,6 +199,11 @@ export interface LanePreparedExtra {
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
     cacheMarks?: CacheMarksOutcome;
+    /** #321/#3270: true when this turn carries the client's compaction_trigger
+     *  item. The responses adapter reads it to arm resetAfterSuccess (the
+     *  forward path schedules the post-compaction rebase); the trigger turn
+     *  itself skips compress prompt/tool injection. */
+    isCompactionTrigger: boolean;
 }
 
 /** The wire adapter: TWO conversions (toCore in, toWire out) + minimal metadata.
