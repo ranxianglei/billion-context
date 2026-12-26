@@ -182,7 +182,13 @@ export function zcodePolicyFromEnv(env: NodeJS.ProcessEnv): ZcodeRoutePolicy {
     const raw = (env.BILI_ZCODE_ROUTE ?? "").trim().toLowerCase();
     const route = raw === "plans" || raw === "none" ? raw : "all";
     const signRaw = (env.BILI_ZCODE_SIGNING_FIXED ?? "").trim().toLowerCase();
-    return { route, directPrefixes: zcodeDirectPrefixes(env), assumeSigningFixed: signRaw === "1" || signRaw === "true" };
+    const loopRaw = (env.BILI_ZCODE_ALLOW_LOOPBACK ?? "").trim().toLowerCase();
+    return {
+        route,
+        directPrefixes: zcodeDirectPrefixes(env),
+        assumeSigningFixed: signRaw === "1" || signRaw === "true",
+        allowLoopback: loopRaw === "1" || loopRaw === "true",
+    };
 }
 
 // Read-only diagnostic for the zero-wrapped case (#1892). An empty personal
@@ -201,6 +207,10 @@ function logNoRouteNextSteps(opts: {
     const { kind, dataDir, env, origin, policy, skipped, log } = opts;
     if (skipped.length > 0 && skipped.every((s) => s.reason.includes("#1621"))) {
         log("every provider rule you defined is a v3.14+ client-signing coding-plan account (#1621); native URL-rewriting cannot compress them — use the cert-MITM path (Settings → Network: HTTP proxy + root CA path), the documented #1621 workaround (confirm it on your build/account).");
+        return;
+    }
+    if (skipped.length > 0 && skipped.every((s) => s.reason.includes("#809"))) {
+        log("every provider rule points at a loopback upstream (a local gateway/relay) — never re-proxied by default (#809). Set BILI_ZCODE_ALLOW_LOOPBACK=1 to let the native lane wrap local-relay upstreams like any other provider.");
         return;
     }
     if (skipped.length === 0) {

@@ -15,6 +15,7 @@ import {
     restoreZcodeBackup,
     routeZcodeConfig,
     unrouteZcode,
+    zcodePolicyFromEnv,
 } from "../src/zcode/native.ts";
 import { detectCurrentZcodeOrigin, zcodeStoreCandidates } from "../src/zcode/json-edit.ts";
 import { rmrf } from "./tmp-rm.ts";
@@ -434,7 +435,7 @@ test('route:"all" wraps every non-exempt provider and reports skips (#1622)', as
             dataDir: dir,
             env: {},
             log: (m) => logs.push(m),
-            policy: { route: "all", directPrefixes: ["https://api.moonshot.cn/v1"], assumeSigningFixed: false },
+            policy: { route: "all", directPrefixes: ["https://api.moonshot.cn/v1"], assumeSigningFixed: false, allowLoopback: false },
         });
         assert.ok(applied);
         assert.deepEqual(applied.wrapped, [{ id: "account:deepseek", upstream: "https://api.deepseek.com/v1" }]);
@@ -452,6 +453,14 @@ test('route:"all" wraps every non-exempt provider and reports skips (#1622)', as
     } finally {
         rmrf(dir);
     }
+});
+
+test("zcodePolicyFromEnv reads BILI_ZCODE_ALLOW_LOOPBACK (#809 opt-in)", () => {
+    assert.equal(zcodePolicyFromEnv({}).allowLoopback, false);
+    assert.equal(zcodePolicyFromEnv({ BILI_ZCODE_ALLOW_LOOPBACK: "1" }).allowLoopback, true);
+    assert.equal(zcodePolicyFromEnv({ BILI_ZCODE_ALLOW_LOOPBACK: "true" }).allowLoopback, true);
+    assert.equal(zcodePolicyFromEnv({ BILI_ZCODE_ALLOW_LOOPBACK: "0" }).allowLoopback, false);
+    assert.equal(zcodePolicyFromEnv({ BILI_ZCODE_ALLOW_LOOPBACK: "garbage" }).allowLoopback, false);
 });
 
 test('route:"all" on the legacy store wraps non-plan providers and unroute strips them (#1622)', async () => {
