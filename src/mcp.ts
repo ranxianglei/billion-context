@@ -186,7 +186,14 @@ export async function forwardTool(tool: string, args: unknown, timeoutMs: number
             if (toolCallId) body.toolCallId = toolCallId;
             res = await fetch(`${resolveProxyOrigin()}/__bili/plugin/tool`, {
                 method: "POST",
-                headers: { "content-type": "application/json" },
+                // #8657: never reuse a pooled socket for a tool call. A
+                // synchronous slow-ingest can block the proxy event loop past
+                // its keep-alive idle deadline; when the loop wakes, the
+                // server reaps that idle socket even though this POST was
+                // already written on it, surfacing as `fetch failed`. A fresh
+                // connection per (infrequent, local) tool call has no idle
+                // socket to reap mid-request.
+                headers: { "content-type": "application/json", connection: "close" },
                 body: JSON.stringify(body),
                 signal: AbortSignal.timeout(timeoutMs),
             });
