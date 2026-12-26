@@ -1,15 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
-import { once } from "node:events";
 import { createHash, createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 process.env.NODE_ENV = "test";
 // Hermetic config: point at a per-process absent file so these tests never read
-// a developer machine's real billion-context.json.
-process.env.BILI_CONFIG_FILE = path.join(tmpdir(), `issue3226-absent-${process.pid}.json`);
+// a developer machine's real billion-context.json (which could disable resign).
+process.env.BILI_CONFIG_FILE = path.join(tmpdir(), "issue3226-absent-" + process.pid + ".json");
 // Fail fast on rejected summaries so the 401 surfaces immediately (no budget burn).
 process.env.BILI_REPLAY_RETRY_MAX = "1";
 process.env.BILI_REPLAY_RETRY_BASE_MS = "0";
@@ -19,15 +17,10 @@ import {
     APIG_RESIGN_HEADER,
     APIG_RESIGN_SCHEME,
     encodeApigCredential,
-    signApigHeaders,
     type ApigCredential,
 } from "../src/apig-resign.ts";
-import { startServer } from "../src/server.ts";
-import type { ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { setLogCapture } from "../src/logger.ts";
-import { defaultConfig } from "acp-kernel";
+import { isPreflightFailFast } from "../src/server.ts";
+import { asciiConversation, installFoldTeardown, makeFoldHarness } from "./helpers/preflight-fold.ts";
 
 // #3226 (CodeArts/Huawei-APIG SDK-HMAC-SHA256): the #1884 re-sign arm covers the
 // MAIN forward, but the preflight SUMMARIZATION egress was the one body-covering
@@ -96,147 +89,81 @@ function verifySdkHmac(req: {
     return { ok: true };
 }
 
-interface UpstreamRecord {
-    method: string;
-    url: string;
-    headers: Record<string, string | string[] | undefined>;
-    body: Buffer;
-    status: number;
-    rejectReason?: string;
-}
+installFoldTeardown();
 
-// Mock upstream that VALIDATES every incoming signature with the sk it issued,
-// like the real APIG gateway. Any body/signature disagreement → 401 APIG.0301
-// (carrying the verifier's reason); a valid signature → 200 with the fixed reply.
-function startVerifyingUpstream(sk: string): Promise<{ server: http.Server; port: number; calls: UpstreamRecord[] }> {
-    const calls: UpstreamRecord[] = [];
-    const server = http.createServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on("data", (c: Buffer) => chunks.push(c));
-        req.on("end", () => {
-            const body = Buffer.concat(chunks);
+// #9437 migration: the e2e form of this test latched the session under
+// egress-plane ON, so the preflight fold gate was skipped by design (#9103) and
+// the summary egress was never exercised (the old assertion passed vacuously on
+// a payload that never crossed the window). The harness drives
+// preflightCompressIfNeeded directly on a NON-LATCHED session with a wire body
+// that genuinely crosses the 10k window, so the summarization egress actually
+// fires — and every summary request is re-signed over its OWN bytes by
+// preflightDeps.resign (#3226). The verifying upstream below is the independent
+// SDK-HMAC-SHA256 gateway: it recomputes the signature from what it ACTUALLY
+// received and 401s on any body/signature disagreement (the exact #3226 failure
+// mode: a signature computed over one body sent with another).
+test("#3226 signed lane: preflight summarization egress is re-signed over its own body (no 401 body-hash-mismatch)", async () => {
+    const calls: Array<{ status: number; rejectReason?: string; headers: Record<string, string | string[] | undefined> }> = [];
+    const h = await makeFoldHarness({
+        messages: asciiConversation(250, 12),
+        mode: "overflow",
+        protocol: "openai",
+        model: MODEL,
+        summaryText: MODEL_REPLY,
+        fixedWindow: 10_000,
+        configWindow: 10_000,
+        // Arm the #1884 re-sign tunnel with the credential marker (the loopback
+        // client never puts a usable signature on the wire; bili re-signs every
+        // self-built egress from the tunneled credential).
+        reqHeaders: {
+            [APIG_RESIGN_HEADER]: APIG_RESIGN_SCHEME,
+            [APIG_RESIGN_CREDENTIAL_HEADER]: encodeApigCredential(CRED),
+        },
+        upstreamHandler: (raw, req) => {
             const verdict = verifySdkHmac({
                 method: req.method ?? "POST",
-                url: `http://${String(req.headers["host"])}${req.url}`,
-                headers: req.headers,
-                body,
-                sk,
+                url: "http://" + String(req.headers["host"]) + (req.url ?? "/"),
+                headers: req.headers as Record<string, string | string[] | undefined>,
+                body: Buffer.from(raw, "utf8"),
+                sk: CRED.sk,
             });
-            const status = verdict.ok ? 200 : 401;
-            calls.push({ method: req.method ?? "POST", url: req.url ?? "/", headers: req.headers, body, status, rejectReason: verdict.reason });
-            res.writeHead(status, { "content-type": "application/json" });
-            res.end(verdict.ok
-                ? JSON.stringify({ id: "cmpl-3226", choices: [{ index: 0, message: { role: "assistant", content: MODEL_REPLY }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 3 } })
-                : JSON.stringify({ error: { code: "APIG.0301", message: `signature verification failed: ${verdict.reason}` } }));
-        });
+            const headers = req.headers as Record<string, string | string[] | undefined>;
+            calls.push({ status: verdict.ok ? 200 : 401, rejectReason: verdict.reason, headers });
+            if (verdict.ok) {
+                return {
+                    status: 200,
+                    contentType: "application/json",
+                    body: JSON.stringify({ id: "cmpl-3226", choices: [{ index: 0, message: { role: "assistant", content: MODEL_REPLY }, finish_reason: "stop" }], usage: { prompt_tokens: 12, completion_tokens: 3 } }),
+                };
+            }
+            return {
+                status: 401,
+                contentType: "application/json",
+                body: JSON.stringify({ error: { code: "APIG.0301", message: "signature verification failed: " + verdict.reason } }),
+            };
+        },
     });
-    return new Promise((resolve) => {
-        server.listen(0, "127.0.0.1", () => resolve({ server, port: (server.address() as { port: number }).port, calls }));
-    });
-}
-
-// Small-window proxy so a moderate payload crosses the model window and forces
-// the preflight overflow walk (mirrors the issue1993 trigger setup).
-async function startProxy(upstreamPort: number): Promise<{ proxy: http.Server; port: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    setRegistryForTest({});
-    const proxy = await startServer({
-        port: 0,
-        host: "127.0.0.1",
-        upstream: "http://127.0.0.1",
-        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { [MODEL]: { context: 10_000 } } } },
-        modelContextLimit: 10_000,
-        kernelConfig: defaultConfig(10_000),
-        compress: { injectTool: true, injectNudge: true },
-        promptCache: { routing: "auto" },
-        sessionHeader: "x-acp-session",
-        log: true,
-        debug: false,
-        passthrough: false,
-        passthroughSource: null,
-        autoUpdate: false,
-        autoRestartOnUpdate: false,
-        updateTag: "latest",
-        advisoryCheck: true,
-        releaseNotesCheck: true,
-        compat: { roles: {} },
-        streamErrorShape: "protocol",
-        mitm: { enabled: false, domains: [] },
-    } as ProxyOptions);
-    await once(proxy, "listening");
-    return { proxy, port: (proxy.address() as { port: number }).port };
-}
-
-// Over-window conversation: alternating turns, each carrying a large unique
-// marker block so the kernel has real, foldable spans (mirrors issue1993's
-// longResponsesInput, reshaped for the chat/completions wire).
-function longChatMessages(count: number): { role: string; content: string }[] {
-    const messages: { role: string; content: string }[] = [];
-    for (let i = 0; i < count; i++) {
-        messages.push({ role: i % 2 === 0 ? "user" : "assistant", content: `Message ${i} of the long conversation. ` + `MARKER_${i}_content_`.repeat(250) });
-    }
-    return messages;
-}
-
-async function closeAll(...servers: http.Server[]): Promise<void> {
-    servers.forEach((s) => { s.close(); s.closeAllConnections?.(); s.closeIdleConnections?.(); });
-    await new Promise<void>((resolve) => void Promise.allSettled(servers.map((s) => once(s, "close"))).then(() => resolve()));
-}
-
-test("#3226 signed lane: preflight summarization egress is re-signed over its own body (no 401 body-hash-mismatch)", async () => {
-    const lines: string[] = [];
-    setLogCapture((_level, msg) => { lines.push(msg); });
-    const { server: upstream, port: upstreamPort, calls } = await startVerifyingUpstream(CRED.sk);
-    const { proxy, port: proxyPort } = await startProxy(upstreamPort);
     try {
-        // The client signs its OWN (original) body — a valid signature over the
-        // ORIGINAL bytes. bili must NOT reuse it for the summary call.
-        const bodyStr = JSON.stringify({ model: MODEL, stream: false, messages: longChatMessages(12), max_tokens: 512 });
-        const clientHeaders: Record<string, string> = {
-            "content-type": "application/json",
-            "x-acp-session": "issue3226-signed",
-        };
-        signApigHeaders(clientHeaders, CRED, "POST", `http://127.0.0.1:${upstreamPort}/v1/chat/completions`, Buffer.from(bodyStr, "utf8"));
-        // Arm the #1884 re-sign tunnel with the credential marker.
-        clientHeaders[APIG_RESIGN_HEADER] = APIG_RESIGN_SCHEME;
-        clientHeaders[APIG_RESIGN_CREDENTIAL_HEADER] = encodeApigCredential(CRED);
-
-        const r = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`, {
-            method: "POST",
-            headers: clientHeaders,
-            body: bodyStr,
-        });
-        const text = await r.text();
-
-        // THE regression: pre-fix this was 502 preflight_compress_failed because
-        // the summary call rode the stale inbound signature into a 401.
-        assert.equal(r.status, 200, `signed-lane over-window turn must compress+forward, got ${r.status}: ${text.slice(0, 400)}`);
-
-        // Preflight genuinely ran (trigger line logged) AND spent at least one
-        // summarization call upstream — otherwise the test would pass trivially
-        // on a payload that never crossed the window.
-        assert.ok(
-            lines.some((l) => l.includes("preflight compressing before forward")),
-            `preflight must have been triggered, got: ${lines.filter((l) => l.includes("preflight")).slice(0, 4).join(" | ") || "(no preflight log)"}`,
-        );
-        assert.ok(calls.length >= 2, `expected a summarization call plus the forward, saw ${calls.length}: ${JSON.stringify(calls.map((c) => ({ url: c.url, status: c.status })))}`);
-
+        const outcome = await h.run();
+        // Preflight genuinely ran AND spent at least one summarization call —
+        // otherwise the test would pass trivially on a payload that never
+        // crossed the window.
+        assert.ok(calls.length >= 1, "expected at least one summarization call, got " + calls.length);
+        assert.equal(isPreflightFailFast(outcome), false, "the signed lane must compress+forward, not fail-fast (pre-fix: 502 preflight_compress_failed on a stale-signature 401)");
         // NO upstream call may have failed signature verification. Pre-fix, the
         // summary call specifically failed with the body-hash mismatch.
         const rejected = calls.filter((c) => c.status === 401);
-        assert.equal(rejected.length, 0, `every egress must carry a valid signature over its own body; 401s: ${JSON.stringify(rejected.map((c) => ({ url: c.url, reason: c.rejectReason })))}`);
+        assert.equal(rejected.length, 0, "every egress must carry a valid signature over its own body; 401s: " + JSON.stringify(rejected.map((c) => ({ status: c.status, reason: c.rejectReason }))));
         assert.ok(!calls.some((c) => c.rejectReason?.includes("payload hash")), "no body-hash-mismatch may reach the gateway");
-
         // The loopback arm markers never leak past the proxy onto the wire.
         for (const c of calls) {
             assert.equal(c.headers[APIG_RESIGN_HEADER], undefined, "arm marker stripped before egress");
             assert.equal(c.headers[APIG_RESIGN_CREDENTIAL_HEADER], undefined, "credential NEVER reaches the wire");
         }
         // Every accepted call was re-signed with the tunneled credential (not the
-        // stale inbound Access key that the client put on the original body).
+        // stale inbound Access key the client put on the original body).
         assert.ok(calls.every((c) => String(c.headers["authorization"] ?? "").includes("Access=AKTEST123")), "egress re-signed with the tunneled credential");
     } finally {
-        setLogCapture(null);
-        await closeAll(proxy, upstream);
+        await h.teardown();
     }
 });
