@@ -92,12 +92,23 @@ import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { getSession } from "../src/session.ts";
 import { DSH_CHECKPOINT_OPEN_TAG, DSH_CHECKPOINT_PREAMBLE_PREFIX } from "../src/server/dsh-compaction-guard.ts";
 import { rmrf } from "./tmp-rm.ts";
+
+// #9321: this suite runs under the DEFAULT egress plane. A disabled
+// SessionStore leaves the egress oplog unable to stamp message rids, the
+// kernel ref allocator then skips id-less rows, no <acp> refs render and
+// folds never fire — so the harness opens a real store per scenario (the
+// useStore helper below), exactly like tests/egress-*.test.ts do.
+function useStore(dir: string): SessionStore {
+    const store = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    _setStoreForTest(store);
+    return store;
+}
 
 const LT = "\x3c";
 const GT = "\x3e";
@@ -107,7 +118,7 @@ const CHAIN_PREFIX = LT + "bili-chain v=";
 const NUDGE_PREFIX = "This is an efficiency nudge";
 const IMGNOTE_PREFIX = "[Downscaled screenshots:";
 const SUM_MARKER = "[Compressed conversation section]";
-const TAG_RE = new RegExp(`^${LT}acp dir="req" tokens="[0-9]+(\\.[0-9])?K?" type="text"${GT}(m[0-9]+)${CLOSE_TAG}\n`);
+const TAG_RE = new RegExp(`^${LT}acp dir="(?:req|res)" tokens="[0-9]+(\\.[0-9])?K?" type="text"${GT}(m[0-9]+)${CLOSE_TAG}\n`);
 
 const SUM_A = "Cache-friendly plugin fold summary covering m00001..m00002 alpha";
 const SUM_B = "Cache-friendly plugin fold summary covering m00003..m00005 beta";
@@ -120,7 +131,7 @@ type Wire = "anthropic" | "openai" | "responses" | "google";
 interface Turn { role: "user" | "assistant"; text: string }
 interface Pair { args: FoldSpec; result: string; id: string }
 type CItem = Turn | { pair: Pair };
-interface FoldSpec { startId: string; endId: string; topic: string; summary: string }
+interface FoldSpec { startId: string; endId: string; topic: string; summary: string, startMarker?: string; endMarker?: string }
 
 type Unit =
     | { k: "text"; x: string }
@@ -192,7 +203,7 @@ function toolsOf(entry: Record<string, unknown>, wire: Wire): Unit[] {
             }
             if (part.functionResponse) {
                 const fr = part.functionResponse as Record<string, unknown>;
-                out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.result ?? fr.response) });
+                out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.output ?? fr.response) });
             }
         }
     }
@@ -225,7 +236,7 @@ function orderedUnits(entry: Record<string, unknown>, wire: Wire): Unit[] {
             out.push({ k: "tu", id: "", name: String(fc.name), input: norm(fc.args) });
         } else if (part.functionResponse) {
             const fr = part.functionResponse as Record<string, unknown>;
-            out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.result ?? fr.response) });
+            out.push({ k: "tr", id: "", content: norm((fr.response as Record<string, unknown>)?.output ?? fr.response) });
         }
     }
     return out;
@@ -285,6 +296,8 @@ function keyOf(u: Unit): string {
         if (u.x.includes(SUM_B)) return "SB";
         const m = u.x.match(/\b([qa][0-9]+)-marker\b/);
         if (m) return m[1]!;
+        const am = u.x.match(/\banswer-([0-9]+)/);
+        if (am) return "ans" + am[1]!;
         return "TXT:" + u.x.slice(0, 24);
     }
     if (u.k === "tu") {
@@ -365,6 +378,11 @@ function assertTagPolicy(cans: Canon[], label: string, eraBreak?: number): void 
         const refs: string[] = [];
         for (const u of c.core) {
             if (u.k !== "text") continue;
+            // #9321 egress shape: ensureUserTail appends the host tail-assurance
+            // instruction ("[bili] Earlier context was compressed above...") when the
+            // served view ends on an assistant turn — an instruction unit, not
+            // conversation content, so it carries no ref by design.
+            if (u.x.startsWith("[bili] Earlier context was compressed above.")) continue;
             const isCarrier = u.x.includes(SUM_MARKER);
             const m = u.x.match(TAG_RE);
             if (isCarrier) {
@@ -459,7 +477,13 @@ const adapters: Record<Wire, { model: string; path: string; buildBody: (items: C
             contents: items.flatMap((it): Record<string, unknown>[] => "pair" in it
                 ? [
                     { role: "model", parts: [{ functionCall: { name: "compress", args: it.pair.args } }] },
-                    { role: "user", parts: [{ functionResponse: { name: "compress", response: { result: it.pair.result } } }] },
+                    // The canonical result encoding is the single-key {output}
+                    // wrapper (kernel jsonValue / #9076 envelope-client contract):
+                    // googleToCore unwraps it to the plain receipt text, which is
+                    // what reconcilePluginFoldCallIds matches against. A foreign
+                    // wrapper key leaves the receipt JSON-wrapped, the fold never
+                    // reconciles, and the kernel anchor leaks onto the wire (#9321).
+                    { role: "user", parts: [{ functionResponse: { name: "compress", response: { output: it.pair.result } } }] },
                 ]
                 : [{ role: it.role === "user" ? "user" : "model", parts: [{ text: it.text }] }]),
             systemInstruction: { parts: [{ text: SYS }] },
@@ -489,6 +513,51 @@ interface DriveOpts {
     conv?: string;
 }
 
+// #9321: refs in served-body order (deduped, first-seen wins). Matches both
+// <acp ...>mNNNNN</acp> and <dcp-message-id ...> forms anywhere in the raw
+// body — same recognition the kernel's own renderers emit.
+// #9321: refs from the CONVERSATION region only — the system prompt cites an
+// example ref (m00175-style) that is not a conversation message; counting it
+// would shift every index resolution. Mirrors the proxy suite's conversationRefs.
+function conversationRefs(wire: Wire, body: string): string[] {
+    let p: Record<string, unknown>;
+    try { p = JSON.parse(body) as Record<string, unknown>; } catch { return []; }
+    const notInjected = (m: Record<string, unknown>): boolean => m.role !== "system" && m.role !== "developer";
+    let conversation: unknown;
+    if (wire === "google") conversation = Array.isArray(p.contents) ? p.contents.filter(notInjected) : [];
+    else if (wire === "responses") conversation = Array.isArray(p.input) ? p.input.filter(notInjected) : [];
+    else conversation = Array.isArray(p.messages) ? p.messages.filter(notInjected) : [];
+    return parseBodyRefs(JSON.stringify(conversation));
+}
+
+function parseBodyRefs(raw: string): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const re = /<(?:acp|dcp-message-id)[^>]*>\s*(m\d+)<\/(?:acp|dcp-message-id)>/g;
+    for (const m of raw.matchAll(re)) if (!seen.has(m[1]!)) { seen.add(m[1]!); out.push(m[1]!); }
+    return out;
+}
+
+// #9321: resolve fold specs by message MARKER text instead of hardcoded dense
+// refs. Under egress, refs are m<rid> and capture (res) rows interleave between
+// driver turns, so positional indices drift. Markers (qN-marker/aN-marker) are
+// stable per driver turn: scan the most recent served body for tagged units
+// whose head text carries the marker, take the refs around it.
+function convRefHeads(body: string): Array<{ ref: string; head: string }> {
+    const out: Array<{ ref: string; head: string }> = [];
+    const re = /<(?:acp|dcp-message-id)[^>]*>(m\d+)<\/(?:acp|dcp-message-id)>(?:\\n)?([^"\\]{0,60})/g;
+    for (const m of body.matchAll(re)) out.push({ ref: m[1]!, head: m[2]! });
+    return out;
+}
+function resolveSpecByMarkers(spec: FoldSpec, body: string): FoldSpec {
+    if (spec.startMarker === undefined || spec.endMarker === undefined) return spec;
+    const heads = convRefHeads(body);
+    let start = -1;
+    for (let i = 0; i < heads.length; i++) if (heads[i]!.head.includes(spec.startMarker)) { start = i; break; }
+    if (start < 0) return spec;
+    for (let j = start; j < heads.length; j++) if (heads[j]!.head.includes(spec.endMarker)) return { ...spec, startId: heads[start]!.ref, endId: heads[j]!.ref };
+    return { ...spec, startId: heads[start]!.ref };
+}
 async function driveWire(wire: Wire, steps: Step[], opts?: DriveOpts): Promise<Canon[]> {
     const adapter = adapters[wire];
     const conv = opts?.conv ?? `cfp-${wire}-${Date.now().toString(36)}`;
@@ -510,9 +579,10 @@ async function driveWire(wire: Wire, steps: Step[], opts?: DriveOpts): Promise<C
     const upstreamPort = (upstream.address() as { port: number }).port;
 
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "cfp-plugin-"));
+    let store: SessionStore | undefined;
     const prevXdg = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    store = useStore(stateDir);
     setRegistryForTest({});
     _resetPluginStateForTest();
     const proxy = await startServer({
@@ -540,14 +610,17 @@ async function driveWire(wire: Wire, steps: Step[], opts?: DriveOpts): Promise<C
             }
             for (const it of step.send ?? []) hist.push(it);
             if (step.fold) {
+                // #9321: marker-resolved refs (egress-safe): the spec's startMarker/endMarker
+                // pick the fold range from the most recent served body's tagged units;
+                const spec: FoldSpec = resolveSpecByMarkers(step.fold, captured[captured.length - 1] ?? "");
                 const r = await fetch(`http://127.0.0.1:${proxyPort}/__bili/plugin/tool`, {
                     method: "POST", headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ conversationId: conv, tool: "compress", args: { content: [step.fold] } }),
+                    body: JSON.stringify({ conversationId: conv, tool: "compress", args: { content: [spec] } }),
                 });
                 const j = (await r.json()) as { ok: boolean; result?: string; error?: string };
                 assert.ok(j.ok, `[${wire}] compress rejected: ${r.status} ${j.error ?? ""}`);
                 assert.ok(!j.result?.includes("[Compression FAILED"), `[${wire}] compression failed: ${j.result?.slice(0, 200)}`);
-                hist.push({ pair: { args: step.fold, result: j.result!, id: step.pairId ?? `${wire}_cmp` } });
+                hist.push({ pair: { args: spec, result: j.result!, id: step.pairId ?? `${wire}_cmp` } });
             }
             // #1567 hardening scenario: a contract-violating (or pruning)
             // client stops re-sending an older compress pair
@@ -576,6 +649,8 @@ async function driveWire(wire: Wire, steps: Step[], opts?: DriveOpts): Promise<C
         await once(upstream, "close");
         if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
         else process.env.XDG_STATE_HOME = prevXdg;
+        store?.closeQuietly();
+        _resetStoreForTest();
         rmrf(stateDir);
     }
     return captured.map((raw) => canon(raw, wire));
@@ -584,8 +659,8 @@ async function driveWire(wire: Wire, steps: Step[], opts?: DriveOpts): Promise<C
 const T = (i: number): Turn => ({ role: "user", text: `q${i}-marker ${i <= 2 ? headFiller : tailFiller}` });
 const A = (i: number): Turn => ({ role: "assistant", text: `a${i}-marker answer ${i <= 2 ? headFiller : tailFiller}` });
 
-const FOLD_A: FoldSpec = { startId: "m00001", endId: "m00002", topic: "CFP-TOPIC-A", summary: SUM_A };
-const FOLD_B: FoldSpec = { startId: "m00003", endId: "m00005", topic: "CFP-TOPIC-B", summary: SUM_B };
+const FOLD_A: FoldSpec = { startId: "m00001", endId: "m00002", startMarker: "q1-marker", endMarker: "a1-marker", topic: "CFP-TOPIC-A", summary: SUM_A };
+const FOLD_B: FoldSpec = { startId: "m00003", endId: "m00005", startMarker: "q2-marker", endMarker: "q3-marker", topic: "CFP-TOPIC-B", summary: SUM_B };
 
 const MAIN_STEPS: Step[] = [
     { send: [T(1), A(1), T(2), A(2)] },
@@ -623,7 +698,10 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as Wire[]) {
         // functionResponse split swallows the turn's leading text part into
         // the sanctioned shift, so only the model reply lands in `added`
         assertPrefix(cans[3]!.core, cans[4]!.core, L(4), wire === "google" ? ["a5"] : ["q5", "a5"], wire === "google");
-        assertFoldTransition(cans[4]!.core, cans[5]!.core, ["q2", "a2", "q3"], [], L(5)); // mid-history span consumed whole; no anchor — pair B rides (#1567/#3769)
+        // #9321 egress shape: capture (res) rows interleave between driver turns, so the
+        // q2..q3 span contains the answer-1 unit — cover it explicitly.
+        const hasResUnits = cans.some((c) => c.raw.includes("dir=" + String.fromCharCode(92, 34) + "res"));
+        assertFoldTransition(cans[4]!.core, cans[5]!.core, hasResUnits ? ["q2", "a2", "ans1", "q3"] : ["q2", "a2", "q3"], [], L(5)); // mid-history span consumed whole; no anchor — pair B rides (#1567/#3769)
         assertPrefix(cans[5]!.core, cans[6]!.core, L(6), wire === "google" ? ["a7"] : ["q7", "a7"], wire === "google");
         assertPrefix(cans[6]!.core, cans[7]!.core, L(7), ["q8", "a8"]);
 
@@ -650,8 +728,8 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as Wire[]) {
 }
 
 testCompat("cache-friendly plugin matrix: anthropic swallow/back-to-back geometries", async () => {
-    const FOLD_WIDE: FoldSpec = { startId: "m00001", endId: "m00004", topic: "CFP-TOPIC-WIDE", summary: "Cache-friendly plugin fold summary covering m00001..m00004 wide" };
-    const FOLD_E: FoldSpec = { startId: "m00005", endId: "m00007", topic: "CFP-TOPIC-E", summary: "Cache-friendly plugin fold summary covering m00005..m00007 gamma" };
+    const FOLD_WIDE: FoldSpec = { startId: "m00001", endId: "m00004", startMarker: "q1-marker", endMarker: "a2-marker", topic: "CFP-TOPIC-WIDE", summary: "Cache-friendly plugin fold summary covering m00001..m00004 wide" };
+    const FOLD_E: FoldSpec = { startId: "m00005", endId: "m00007", startMarker: "q3-marker", endMarker: "q4-marker", topic: "CFP-TOPIC-E", summary: "Cache-friendly plugin fold summary covering m00005..m00007 gamma" };
     const steps: Step[] = [
         { send: [T(1), A(1), T(2), A(2)] },
         { send: [T(3), A(3)] },
@@ -786,9 +864,9 @@ testCompat(`cache-friendly plugin matrix: anthropic — 3 concurrent folds: ever
     const SUM_P1 = "Prune-safe fold one summary covering m00001..m00002";
     const SUM_P2 = "Prune-safe fold two summary covering m00003..m00004";
     const SUM_P3 = "Prune-safe fold three summary covering m00005..m00006";
-    const F1: FoldSpec = { startId: "m00001", endId: "m00002", topic: "CFP-TOPIC-P1", summary: SUM_P1 };
-    const F2: FoldSpec = { startId: "m00003", endId: "m00004", topic: "CFP-TOPIC-P2", summary: SUM_P2 };
-    const F3: FoldSpec = { startId: "m00005", endId: "m00006", topic: "CFP-TOPIC-P3", summary: SUM_P3 };
+    const F1: FoldSpec = { startId: "m00001", endId: "m00002", startMarker: "q1-marker", endMarker: "a1-marker", topic: "CFP-TOPIC-P1", summary: SUM_P1 };
+    const F2: FoldSpec = { startId: "m00003", endId: "m00004", startMarker: "q2-marker", endMarker: "a2-marker", topic: "CFP-TOPIC-P2", summary: SUM_P2 };
+    const F3: FoldSpec = { startId: "m00005", endId: "m00006", startMarker: "q3-marker", endMarker: "a3-marker", topic: "CFP-TOPIC-P3", summary: SUM_P3 };
     const steps: Step[] = [
         { send: [T(1), A(1), T(2), A(2), T(3), A(3), T(4), A(4)] },
         { send: [T(5), A(5), T(6), A(6)] }, // keep fold ranges outside the protected zone (last 5 messages)
@@ -847,7 +925,7 @@ testCompat(`cache-friendly plugin matrix: anthropic — 3 concurrent folds: ever
 for (const wire of ["anthropic", "openai", "responses", "google"] as Wire[]) {
     testCompat(`cache-friendly plugin matrix: ${wire} — dsh native-compaction rebase keeps the wire clean and append-stable (#2596/#2658)`, async () => {
         const NATIVE_SUM = "Native-compaction fold summary covering m00001..m00009 nuance";
-        const NATIVE_FOLD: FoldSpec = { startId: "m00001", endId: "m00009", topic: "CFP-TOPIC-NATIVE", summary: NATIVE_SUM };
+        const NATIVE_FOLD: FoldSpec = { startId: "m00001", endId: "m00009", startMarker: "q1-marker", endMarker: "q5-marker", topic: "CFP-TOPIC-NATIVE", summary: NATIVE_SUM };
         const checkpoint: CItem = {
             role: "user",
             text: `${DSH_CHECKPOINT_PREAMBLE_PREFIX} of the conversation so far, as context for continuing. The work established the harness, drove one fold, and then dsh compacted natively. Continue the task directly from the messages that follow, without acknowledging this checkpoint.\n\n${DSH_CHECKPOINT_OPEN_TAG}\n## Primary Request and Intent\n- drive a fold, then replay the compacted view`,

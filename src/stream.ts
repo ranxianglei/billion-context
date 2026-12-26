@@ -4,6 +4,7 @@ import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
 import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { bookEgressFoldDelta } from "./server/egress-lane-io.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
@@ -2069,6 +2070,27 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         ctx.log(`[acp-proxy: ${logMsg}]`);
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
+        // #9321: wire-lane fold — the kernel state above is committed; the
+        // flow-side twin is booked by bookEgressFoldDelta, which DEFERS to this
+        // request's record leg (mid-turn booking would collide with the in-flight
+        // row stamps and go stale at the CAS baseSeq — see the helper's own
+        // comment). The plugin lane is excluded by the gate (its endpoint has no
+        // deferred batch and books immediately). The deferred path never mints a
+        // receipt anchor and never syncs carrier rids (the carrier rides the
+        // ledger; #9004 rid sync belongs to the immediate path), so there is no
+        // append here. Without the booking a mid-stream fold is invisible to the
+        // flow until the client resends the folded branch (which an envelope
+        // client never does), and the next turn's swap serves unfolded rows
+        // against folded kernel state — the #1548 upstream-cache-collapse shape
+        // the cache suites pin down.
+        if ((r.blocksCreated ?? 0) > 0 && ctx.session.metadata.compressChannel !== "plugin") {
+            bookEgressFoldDelta({
+                session: ctx.session,
+                core: ctx.core,
+                config: ctx.config,
+                log: (m) => ctx.log(`[acp-proxy: egress-fold ${m}]`),
+            });
+        }
         return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
     } catch (err) {
         ctx.log(`[acp-proxy: compress failed: ${String(err)}]`);

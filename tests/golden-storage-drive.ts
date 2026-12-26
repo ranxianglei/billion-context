@@ -20,6 +20,8 @@ import { canonicalize, sha256, sortObjectKeys } from "./golden-canonical.ts";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { THREADS_REANCHOR_KEY } from "../src/server/threads-lane.ts";
+import { RESPONSES_REANCHOR_KEY } from "../src/server/responses-delta-lane.ts";
 import { stripOneTimeAlignment } from "./corrupt-index-child.ts";
 import { flushAllSessions, _resetSessionsForTest } from "../src/session.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -129,6 +131,40 @@ interface GoldenRecord {
         deadRefs: number;
         blockContents: number;
         coveredRefSample: string[]; // effectiveMessageIds of block 1 (first 8)
+    };
+}
+
+/** #9439 eg-on corpus record: under ledger authority the persisted state IS
+ *  the egress ledger (egress-authority sessions deliberately land no
+ *  loadable sessions row), so the record carries the ledger view digest and
+ *  shape instead of the session-state pins. */
+interface EgonGoldenRecord {
+    wire: Wire;
+    turns: GoldenTurn[];
+    foldAt: number;
+    editedAt: number;
+    summaryFrom: number;
+    stateDigest: string;   // sha256 of the canonicalized ledger view (ephemera stripped)
+    sectionDigests: Record<string, string>; // viewShape / viewBytes / ledgerMeta
+    ledgerShape: {
+        rows: number;
+        maxRid: number;
+        maxSeq: number;
+        systemRows: number;
+        carriers: number;
+    };
+    // #9439 (owner): the DB-side fold contract — flow ops (D retirements,
+    // summary-carrier I), fold events, block lifecycle rows, materialized
+    // block state, and the re-anchor stamps at fold and at drive end.
+    dbShape: {
+        flowOps: { I: number; D: number; U: number };
+        carrierOps: number[];
+        dOps: { opSeq: number; rid: number | null }[];
+        foldEvents: number;
+        blockFlowOps: { I: number; D: number; U: number };
+        blockState: { pos: number; blockId: string }[];
+        stampsAtFold: { threads: unknown; responses: unknown };
+        stampsFinal: { threads: unknown; responses: unknown };
     };
 }
 
@@ -484,11 +520,27 @@ function sweepStaleScratch(): void {
 }
 sweepStaleScratch();
 
-export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: {
+interface DriveOpts {
     dumpStateTo?: string;
     storageUnified?: "shadow" | "full";
     reloadAfterEdit?: "keepFile" | "dropFile";
-} = {}): Promise<GoldenRecord> {
+}
+
+/** authority "kernel" (default): the kernel state is the rendering AND
+ *  persistence authority (plane off) — the dumb client's mid-history edit
+ *  must honestly re-enter the wire, and the persisted-state pin is the
+ *  loaded session. authority "ledger" (#9439 eg-on corpus): the egress
+ *  ledger is the authority (7439-5) — the swap serves ledger bytes at every
+ *  paired slot so a dumb client's edit CANNOT re-enter, and the
+ *  persisted-state pin is the ledger view itself. */
+// Overload order matters (#9439 review F4): the LEDGER overload must come
+// first — a non-fresh variable of type DriveOpts & { authority: "ledger" }
+// also matches the kernel overload (extra props are assignable), and would
+// silently type as GoldenRecord. Fresh literals resolve identically either
+// way; putting the ledger overload first makes the resolution total.
+export async function driveWire(wire: Wire, sessionId: string | undefined, opts: DriveOpts & { authority: "ledger" }): Promise<EgonGoldenRecord>;
+export async function driveWire(wire: Wire, sessionId?: string, opts?: DriveOpts): Promise<GoldenRecord>;
+export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: DriveOpts & { authority?: "kernel" | "ledger" } = {}): Promise<GoldenRecord | EgonGoldenRecord> {
     __goldenGuard();
     fs.mkdirSync(SCRATCH_ROOT, { recursive: true });
     const tmp = fs.mkdtempSync(path.join(SCRATCH_ROOT, `${wire}-`));
@@ -504,11 +556,27 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
     const state: JudgeState = { wire, bodies, turn: 0 };
     let folds = 0;
     let foldAt = -1;
-    const shouldFold = (body: string, turn: number): boolean =>
-        folds === 0 && turn >= MIN_FOLD_T && Buffer.byteLength(body, "utf8") > THRESHOLD;
+    // #9439 eg-on: the responses wire serves INCREMENTAL delta tails under
+    // the egress plane (#9382 wire-tail CONTINUE) — no single body ever
+    // crosses THRESHOLD, so the per-body size gate never fires. A real
+    // client accumulates context across responses, so under ledger
+    // authority the judge accounts CUMULATIVE bytes and accumulates refs
+    // (deduped, first occurrence wins) across every body it has seen.
+    // Full-body wires are unaffected in outcome: their last body already
+    // carried the full ref set, and the cumulative gate fires at the same
+    // MIN_FOLD_T turn.
+    const cum = { bytes: 0, refs: [] as string[] };
+    const seen = new Set<string>();
+    const shouldFold = (body: string, turn: number): boolean => {
+        cum.bytes += Buffer.byteLength(body, "utf8");
+        for (const r of parseRefIds(body)) if (!seen.has(r)) { seen.add(r); cum.refs.push(r); }
+        if (opts.authority === "ledger") return folds === 0 && turn >= MIN_FOLD_T && cum.bytes > THRESHOLD;
+        return folds === 0 && turn >= MIN_FOLD_T && Buffer.byteLength(body, "utf8") > THRESHOLD;
+    };
     const foldArgs = (refs: string[]): string => {
-        const start = refs[2]!;
-        const end = refs[refs.length - 6]!;
+        const use = opts.authority === "ledger" ? cum.refs : refs;
+        const start = use[2]!;
+        const end = use[use.length - 6]!;
         return JSON.stringify({
             content: [{
                 startId: start,
@@ -555,17 +623,39 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
         ops.initHistory();
         // GROW until one fold fires and settles.
         let t = 0;
+        let stampsAtFold: { threads: unknown; responses: unknown } | undefined;
         for (; t < GROW_TURNS; t++) {
             await sendTurn(t);
+            if (folds === 1 && stampsAtFold === undefined) {
+                // #9439: snapshot the moment the fold lands — the stamps are
+                // consumed by the next turn's relay decision and cleared at
+                // its res-done commit (handoff-response.ts), so the
+                // end-of-drive read alone cannot prove they were ever set.
+                stampsAtFold = {
+                    threads: store!.getSessionExt(sessionId, THREADS_REANCHOR_KEY),
+                    responses: store!.getSessionExt(sessionId, RESPONSES_REANCHOR_KEY),
+                };
+            }
             if (folds > 0 && bodies.length - foldAt > SETTLE_TURNS) break;
         }
         if (folds === 0) throw new Error(`${wire}: fold never fired within ${GROW_TURNS} turns`);
-        // EDIT: mid-history edit must honestly re-enter.
+        // EDIT: mid-history edit. Where it lands depends on who owns the
+        // wire: kernel-authority runs (default, plane off) pin the re-enter
+        // contract — the edited original must honestly reach the wire;
+        // ledger-authority runs (#9439 eg-on corpus) pin the 7439-5
+        // contract — the swap serves ledger bytes at every paired slot, so
+        // a dumb client's edit CANNOT re-enter (its resend reads as an echo
+        // of the server's conversation, egress-lane-io.ts:538), and the
+        // corpus pins the served bytes exactly.
         ops.editMidHistory();
         await sendTurn(t + 1);
         const editedAt = bodies.length - 1;
         const editedBody = bodies[editedAt]!;
-        if (!editedBody.includes(EDIT_SENTINEL)) throw new Error(`${wire}: edited original did not re-enter the wire`);
+        if (opts.authority === "ledger") {
+            if (editedBody.includes(EDIT_SENTINEL)) throw new Error(`${wire}: edited original re-entered the wire — ledger-authority leak (7439-5)`);
+        } else if (!editedBody.includes(EDIT_SENTINEL)) {
+            throw new Error(`${wire}: edited original did not re-enter the wire`);
+        }
         if (opts.reloadAfterEdit) {
             // Storage-engine proof leg (#2690 read path): restart the process's
             // storage mid-conversation. flushAllSessions mirrors the graceful
@@ -595,8 +685,101 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
         await sendTurn(t + 2);
         await sendTurn(t + 3);
         const postEdit = bodies[bodies.length - 1]!;
-        if (!postEdit.includes(SUMMARY_MARKER)) throw new Error(`${wire}: post-edit growth lost the summary carrier`);
+        if (opts.authority === "ledger") {
+            // #9439 eg-on: delta-tail wires (#9382) serve only NEW items —
+            // the carrier was served exactly once (the fold round) and later
+            // tails never re-serve it. "Summary retained" under ledger mode
+            // therefore means the carrier was served at least once across
+            // all served bodies; durable retention is pinned by the corpus
+            // (ledgerShape.carriers === 1, golden-storage-render-egon.test).
+            // Full-body wires pass the same check via their last body.
+            if (!bodies.some((b) => b.includes(SUMMARY_MARKER))) throw new Error(`${wire}: summary carrier was never served — the fold round lost it`);
+        } else if (!postEdit.includes(SUMMARY_MARKER)) throw new Error(`${wire}: post-edit growth lost the summary carrier`);
 
+        const turns = bodies.map((b, i) => {
+            const cb = canonicalBody(b);
+            return { i, sha: sha256(cb), bytes: Buffer.byteLength(b, "utf8"), shaCiteNorm: sha256(canonicalBody(citeNormBody(b))) };
+        });
+        const summaryFrom = bodies.findIndex((b) => b.includes(SUMMARY_MARKER));
+        if (opts.authority === "ledger") {
+            // #9439 eg-on corpus: under ledger authority the persisted state IS
+            // the egress ledger — egress-authority sessions deliberately land
+            // no loadable sessions row (persist.ts egressProjectionFrozen: the
+            // per-turn unified-index ingest is frozen; the identity-consolidate
+            // restart leg pins loadAsync(sid) === null), so the corpus pins the
+            // ledger view itself. ts (first-observed wall clock, #7577 D3) is
+            // ephemeral and stripped from every digest; bytes ride separately
+            // so a content-only drift localizes to viewBytes.
+            // Read BEFORE the flush: ledger writes are synchronous on the
+            // record leg (node:sqlite, record-before-serve), and flushAll
+            // CLOSES the sidecar afterwards (persist.ts flushAll:
+            // this.shadow?.close()) — reading after it would hit the closed
+            // handle. The ledger the next process reads is this same view.
+            const ust = store!.egressOpLogStore();
+            if (!ust) throw new Error(`${wire}: no unified store under ledger authority`);
+            const view = ust.egressStateView(sessionId);
+            if (view.length === 0) throw new Error(`${wire}: ledger view empty after the drive`);
+            if (view.some((r) => r.bytes.includes(EDIT_SENTINEL))) throw new Error(`${wire}: edited original reached the ledger — ledger-authority leak (7439-5)`);
+            const normLedger = (v: unknown): string =>
+                (JSON.stringify(canonicalize(sortObjectKeys(v))) ?? "null")
+                    .replace(STAMP_ATTR_RE, "").replace(STAMP_SPAN_RE, "").replace(FOLDED_AT_RE, "")
+                    .replace(/"bd":"[0-9a-f]{64}"/g, '"bd":"<BD>"')
+                    .replace(/127\.0\.0\.1:\d+/g, "127.0.0.1:<PORT>")
+                    .split(JSON.stringify(sessionId).slice(1, -1)).join("<SID>");
+            const stripTs = view.map(({ ts: _ts, ...rest }) => rest);
+            const ledgerStateDigest = sha256(normLedger(stripTs));
+            const ledgerShape = {
+                rows: view.length,
+                maxRid: ust.egressStateMaxRid(sessionId),
+                maxSeq: ust.egressStateMaxSeq(sessionId),
+                systemRows: view.filter((r) => r.rid === 0).length,
+                carriers: view.filter((r) => r.type === "acp_summary").length,
+            };
+            // #9439 (owner): pin the DB-side fold contract, not just the
+            // materialized view — the D retirements the fold wrote into
+            // egress_flow, the summary-carrier I op, the fold event in
+            // egress_usage, the block lifecycle rows, the materialized
+            // block state, and the re-anchor stamps.
+            const flowOps = ust.egressFlowOps(sessionId);
+            const usageRows = ust.egressUsageRows(sessionId);
+            const blockFlow = ust.egressBlockFlowOps(sessionId);
+            const blockStateRows = ust.egressBlockStateRows(sessionId);
+            const countByType = (rows: readonly { rowType: string }[]): { I: number; D: number; U: number } => ({
+                I: rows.filter((r) => r.rowType === "I").length,
+                D: rows.filter((r) => r.rowType === "D").length,
+                U: rows.filter((r) => r.rowType === "U").length,
+            });
+            const dbShape = {
+                flowOps: countByType(flowOps),
+                carrierOps: flowOps.filter((r) => r.rowType === "I" && r.type === "acp_summary").map((r) => r.rid as number),
+                dOps: flowOps.filter((r) => r.rowType === "D").map((r) => ({ opSeq: r.opSeq, rid: r.rid })),
+                foldEvents: usageRows.filter((r) => r.rowType === "F").length,
+                blockFlowOps: countByType(blockFlow),
+                blockState: blockStateRows.map((r) => ({ pos: r.pos, blockId: r.blockId })),
+                stampsAtFold: stampsAtFold!,
+                stampsFinal: {
+                    threads: ust.getSessionExt(sessionId, THREADS_REANCHOR_KEY),
+                    responses: ust.getSessionExt(sessionId, RESPONSES_REANCHOR_KEY),
+                },
+            };
+            if (opts.dumpStateTo) fs.writeFileSync(opts.dumpStateTo, JSON.stringify({ ledgerView: view, flowOps, blockState: blockStateRows }, null, 1));
+            return {
+                wire,
+                turns,
+                foldAt,
+                editedAt,
+                summaryFrom,
+                stateDigest: ledgerStateDigest,
+                sectionDigests: {
+                    viewShape: sha256(normLedger(stripTs.map(({ bytes: _b, ...rest }) => rest))).slice(0, 16),
+                    viewBytes: sha256(normLedger(view.map((r) => r.bytes))).slice(0, 16),
+                    ledgerMeta: sha256(normLedger({ rows: ledgerShape.rows, maxRid: ledgerShape.maxRid, maxSeq: ledgerShape.maxSeq })).slice(0, 16),
+                    dbShape: sha256(normLedger(dbShape)).slice(0, 16),
+                },
+                ledgerShape,
+                dbShape,
+            };
+        }
         // Final persisted session → digest. Take the REAL graceful-shutdown
         // path (SIGTERM → flushAllSessions) instead of polling: the debounced
         // writers otherwise race the read, and the LAST turn's state can
@@ -666,13 +849,10 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
         const active = st.blocks?.filter((b) => b.active) ?? [];
         return {
             wire,
-            turns: bodies.map((b, i) => {
-                const cb = canonicalBody(b);
-                return { i, sha: sha256(cb), bytes: Buffer.byteLength(b, "utf8"), shaCiteNorm: sha256(canonicalBody(citeNormBody(b))) };
-            }),
+            turns,
             foldAt,
             editedAt,
-            summaryFrom: bodies.findIndex((b) => b.includes(SUMMARY_MARKER)),
+            summaryFrom,
             stateDigest,
             stateDigestAligned,
             sectionDigests,

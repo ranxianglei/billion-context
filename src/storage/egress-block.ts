@@ -992,3 +992,43 @@ export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toS
         return Number((db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(toSessionId) as { c: number }).c);
     });
 }
+
+// ---------------------------------------------------------------------------
+// #9439 eg-on corpus support: structural readers for the block lifecycle
+// tables (payload/kstate_json/created_at deliberately NOT selected — the
+// readers pin CONTRACT structure, not content). Mirrors egressFlowOps in
+// egress-state.ts.
+// ---------------------------------------------------------------------------
+
+export interface EgressBlockFlowRow {
+    opSeq: number;
+    flowOpSeq: number;
+    rowType: "I" | "U" | "D";
+    blockId: string | null;
+}
+
+export function egressBlockFlowOps(db: SqliteDatabase, sessionId: string): EgressBlockFlowRow[] {
+    const rows = db
+        .prepare("SELECT op_seq, flow_op_seq, row_type, block_id FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq ASC")
+        .all(sessionId) as Array<{ op_seq: number; flow_op_seq: number; row_type: string; block_id: string | null }>;
+    return rows.map((r) => ({
+        opSeq: r.op_seq,
+        flowOpSeq: r.flow_op_seq,
+        rowType: r.row_type as EgressBlockFlowRow["rowType"],
+        blockId: r.block_id,
+    }));
+}
+
+export interface EgressBlockStateStructRow {
+    pos: number;
+    blockId: string;
+    opSeq: number;
+    flowOpSeq: number;
+}
+
+export function egressBlockStateRows(db: SqliteDatabase, sessionId: string): EgressBlockStateStructRow[] {
+    const rows = db
+        .prepare("SELECT pos, block_id, op_seq, flow_op_seq FROM egress_block_state WHERE session_id = ? ORDER BY pos ASC")
+        .all(sessionId) as Array<{ pos: number; block_id: string; op_seq: number; flow_op_seq: number }>;
+    return rows.map((r) => ({ pos: r.pos, blockId: r.block_id, opSeq: r.op_seq, flowOpSeq: r.flow_op_seq }));
+}

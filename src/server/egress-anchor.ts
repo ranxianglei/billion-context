@@ -70,6 +70,12 @@ export function renderAnchorTag(rid: number): string {
     return `${ANCHOR_OPEN} rid="${rid}">${ANCHOR_CLOSE}`;
 }
 
+/** #9076: session_ext key holding the last anchor rid the server issued.
+ *  (#9321: moved here from egress-incremental.ts so the shared fold-booking
+ *  helper can reach it without pulling egress-incremental — and its fastpath
+ *  chain — into egress-lane-io's import graph.) */
+export const EGRESS_LAST_ANCHOR_KEY = "egress:lastAnchorRid";
+
 /**
  * Scan a raw body text for every anchor in rendered form, in order.
  * String-level twin of the streaming resolver in body-stream.ts

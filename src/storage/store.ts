@@ -34,8 +34,10 @@ import {
     egressMessageHighWater,
     egressResolveForkOpSeq as egressResolveForkOpSeqInDb,
     egressConversationAtOpSeq as egressConversationAtOpSeqInDb,
+    egressFlowOps,
     EgressStateCorruptError,
     EgressFullTableLoadError,
+    type EgressFlowOpRow,
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
@@ -46,10 +48,14 @@ import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
+    egressBlockFlowOps,
+    egressBlockStateRows,
     egressBlockView,
     egressForkAtOpSeq,
+    type EgressBlockFlowRow,
     type EgressBlockOp,
     type EgressBlockSnapshot,
+    type EgressBlockStateStructRow,
 } from "./egress-block.js";
 import {
     snapL1Record,
@@ -3151,6 +3157,22 @@ export class UnifiedStore {
 
     egressUsageRows(sessionId: string): EgressUsageRow[] {
         return egressUsageRows(this.db, sessionId);
+    }
+
+    /** #9439 eg-on corpus support: structural reads of the egress tables —
+     *  the flow op log (I/D/U), the block lifecycle flow, and the
+     *  materialized block state. Read-only; payload/bytes/created_at are
+     *  never selected (the readers pin contract structure, not content). */
+    egressFlowOps(sessionId: string): EgressFlowOpRow[] {
+        return egressFlowOps(this.db, sessionId);
+    }
+
+    egressBlockFlowOps(sessionId: string): EgressBlockFlowRow[] {
+        return egressBlockFlowOps(this.db, sessionId);
+    }
+
+    egressBlockStateRows(sessionId: string): EgressBlockStateStructRow[] {
+        return egressBlockStateRows(this.db, sessionId);
     }
 
     /** The materialized stats row (session_ext "usage:stats", <=1024 chars —

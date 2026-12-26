@@ -292,6 +292,12 @@ export type Session = {
          *  the TTL lapses. In-memory only — a restart replants nothing, and a
          *  restart also drops the truncated stream it described. */
         truncatedUpstream?: { at: number; protocol: string; cause: "eof" | "read-error" };
+        /** #9321: a WIRE-LANE fold committed to session.state whose flow
+         *  booking is deferred to the request's record leg (booking mid-turn
+         *  would collide with the in-flight rid stamps the kernel published).
+         *  In-memory only: a restart drops both the stash and the un-booked
+         *  state — consistent rollback. */
+        pendingEgressFoldDelta?: import("./server/egress-lane-io.js").EgressPendingFoldDelta;
     };
     id: string;
     /** Identity / descriptive metadata. Populated on first request. */

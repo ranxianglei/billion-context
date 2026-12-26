@@ -30,7 +30,7 @@
 //   google -> "contents"   responses -> "input"
 
 import { type CoreMessage } from "acp-kernel";
-import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
+import { EGRESS_LAST_ANCHOR_KEY, scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
     googleToCore,
@@ -765,8 +765,12 @@ export class DiscardedBodyError extends Error {
     }
 }
 
-/** #9076: session_ext key holding the last anchor rid the server issued. */
-export const EGRESS_LAST_ANCHOR_KEY = "egress:lastAnchorRid";
+// #9321: the constant moved to egress-anchor.ts (the shared fold-booking
+// helper imports it from there without dragging this module — and its
+// fastpath chain — into egress-lane-io's graph). Re-exported so existing
+// importers (plugin.ts, handoff-response.ts) and this module's own readers
+// keep working unchanged.
+export { EGRESS_LAST_ANCHOR_KEY };
 
 /** #9076: read the last anchor rid the server issued (persisted by save()).
  *  Undefined when absent (a pre-fix session, or the best-effort write failed) —
