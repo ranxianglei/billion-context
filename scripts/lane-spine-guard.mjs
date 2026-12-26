@@ -9,10 +9,20 @@
 // spine CODE therefore carries zero protocol names, zero client names, zero
 // header reads and zero protocol-equality branches.
 //
-// Deliberately token-level, not AST-level: a banned name anywhere in spine code
-// (comments stripped) is a violation, so no spelling of a special case slips
-// through. Two exact-text FROZEN_ANCHORS pin the load-bearing lines; changing
-// one requires the PR-body declaration spine-approved: <reason> (the
+// Deliberately token-level, not AST-level. In spine code (comments stripped) it
+// flags: banned protocol/client/wire names (substring or whole token); header
+// access the scanner knows (index read, optional-chained index read, alias
+// binding of the headers object); equality or switch on client-fact
+// identifiers.
+//
+// HONEST LIMITS (frozen anchors + review are the backstop, not this scanner):
+// indirection a determined author could use - renamed variables, split-string
+// concatenation, Map/array lookups keyed by a protocol variable, multi-line
+// switch - is NOT catchable by token scanning; neither is a newly added
+// LaneArgs field that is itself a client judgment. Scope: this one file -
+// helper modules keep special cases out by the same rules (AGENTS.md items
+// 6-7). Two exact-text FROZEN_ANCHORS pin the load-bearing lines; changing one
+// requires the PR-body declaration spine-approved: <reason> (the
 // kernel-change precedent, AGENTS.md).
 //
 // Usage:
@@ -28,30 +38,36 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
-export const SPINE_FILE = "src/server/lane-run.ts";
+const SPINE_FILE = "src/server/lane-run.ts";
 
 // Banned case-insensitive SUBSTRINGS: an unambiguous protocol/client/wire name
 // appearing anywhere in spine code, whatever the identifier around it.
-export const FORBIDDEN_SUBSTR = [
+const FORBIDDEN_SUBSTR = [
     "openai", "anthropic", "google", "codex", "deepseek",
     "claude", "gemini", "kimi", "x-bili-",
+    "commandcode", "grok", "opencode", "zcode", "goose", "codebuddy", "mcode",
+    "qoder", "cursor", "azure", "bedrock", "vertex", "openrouter", "mistral",
+    "llama", "qwen", "glm", "zhipu", "moonshot", "minimax", "doubao",
+    "vllm", "sglang", "ollama",
 ];
 
 // Banned standalone WORDS (token equality; camelCase neighbours such as
-// dshRebased / responsesDelta are single tokens and stay allowed).
-export const FORBIDDEN_WORD = [
+// dshRebased / tailDelta are single tokens and stay allowed). "cline" lives
+// here, not in SUBSTR, because it is a substring of include/declined/exclude.
+const FORBIDDEN_WORD = [
     "responses", "zed", "dsh", "omp", "pi", "thread", "threads",
+    "responsesdelta", "cline",
 ];
 
-// Identifiers whose equality/comparison in spine code is a special-case branch.
+// Identifiers whose equality/comparison or switch in spine code is a
+// special-case branch. The client-fact idents are compared in the client
+// entry (handle.ts), never in the spine.
 const EQUALITY_IDENTS = [
     "inbound", "outbound", "protocol", "wireFamily",
     "clientFamily", "agentFamily", "equivFamily", "headerName",
+    "pluginAgent", "clientHint", "runtimeAgent", "sideAgent",
 ];
 
-// The only tolerated comparison text: the spine invariant that handle.ts passes
-// inbound === outbound (a documented header-comment fact, stripped here anyway).
-const FORBIDDEN_ALLOW = ["inbound === outbound"];
 
 // Load-bearing lines that must not change without special approval. Exact text.
 export const FROZEN_ANCHORS = [
@@ -64,6 +80,11 @@ const DQ = String.fromCharCode(34);
 const BT = String.fromCharCode(96);
 const LF = String.fromCharCode(10);
 const BS = String.fromCharCode(92);
+const TAB = String.fromCharCode(9);
+
+function isIdentChar(c) {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c === "_" || c === "$";
+}
 
 // Strip // line comments and /* */ block comments; keep string/template literals
 // verbatim (so a banned name inside a real string still counts as code). Special
@@ -119,14 +140,70 @@ export function scanSpine(code) {
     }
     for (const raw of code.split(LF)) {
         const line = raw;
-        if (FORBIDDEN_ALLOW.some((allow) => line.includes(allow))) continue;
-        // header index read: the word headers followed by optional whitespace then [
-        const hi = line.indexOf("headers");
-        if (hi !== -1) {
-            let j = hi + 7;
-            let cc = line.charCodeAt(j);
-            while (cc === 32 || cc === 9) { j++; cc = line.charCodeAt(j); }
-            if (cc === 91) add("header index read in spine code: " + line.trim().slice(0, 100));
+        // header access: EVERY occurrence of the word headers followed (after
+        // optional whitespace, optional ?.) by [ - index read, direct or chained.
+        let hFrom = 0;
+        let hIdx;
+        while ((hIdx = line.indexOf("headers", hFrom)) !== -1) {
+            const before = hIdx === 0 ? " " : line[hIdx - 1];
+            const after = hIdx + 7 < line.length ? line[hIdx + 7] : " ";
+            if (!isIdentChar(before) && !isIdentChar(after)) {
+                let j = hIdx + 7;
+                while (j < line.length && (line[j] === " " || line[j] === TAB)) j++;
+                if (line[j] === "?" && line[j + 1] === ".") {
+                    j += 2;
+                    while (j < line.length && (line[j] === " " || line[j] === TAB)) j++;
+                }
+                if (line[j] === "[") add("header index read in spine code: " + line.trim().slice(0, 100));
+            }
+            hFrom = hIdx + 7;
+        }
+        // alias binding: <assign> = <simple member expression ending in headers>
+        // - binding the headers object to a variable sets up an aliased index
+        // read; the spine passes headers through opaquely.
+        for (let k = 0; k < line.length; k++) {
+            if (line[k] !== "=") continue;
+            const prev = k === 0 ? " " : line[k - 1];
+            const next = k + 1 < line.length ? line[k + 1] : " ";
+            if (prev === "=" || prev === "!" || prev === "<" || prev === ">" || next === "=") continue;
+            let rhs = line.slice(k + 1);
+            const semi = rhs.indexOf(";");
+            if (semi !== -1) rhs = rhs.slice(0, semi);
+            const comma = rhs.indexOf(",");
+            if (comma !== -1) rhs = rhs.slice(0, comma);
+            rhs = rhs.trim();
+            if (rhs.length === 0) continue;
+            let simple = true;
+            for (const ch of rhs) {
+                if (!isIdentChar(ch) && ch !== ".") { simple = false; break; }
+            }
+            if (simple && rhs.toLowerCase().endsWith("headers")) {
+                add("headers object bound to a variable in spine code (alias for index reads) - pass it through opaquely: " + line.trim().slice(0, 100));
+                break;
+            }
+        }
+        // switch on a protocol/client identity
+        const swIdx = line.indexOf("switch");
+        if (swIdx !== -1) {
+            const swBefore = swIdx === 0 ? " " : line[swIdx - 1];
+            const swAfter = swIdx + 6 < line.length ? line[swIdx + 6] : " ";
+            if (!isIdentChar(swBefore) && !isIdentChar(swAfter)) {
+                let j = swIdx + 6;
+                while (j < line.length && (line[j] === " " || line[j] === TAB)) j++;
+                if (line[j] === "(") {
+                    j++;
+                    while (j < line.length && (line[j] === " " || line[j] === TAB)) j++;
+                    for (const ident of EQUALITY_IDENTS) {
+                        if (line.startsWith(ident, j)) {
+                            const endCh = j + ident.length < line.length ? line[j + ident.length] : " ";
+                            if (!isIdentChar(endCh)) {
+                                add("protocol/client switch in spine code: " + line.trim().slice(0, 100));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         // protocol/client equality or comparison
         for (const ident of EQUALITY_IDENTS) {
@@ -163,7 +240,10 @@ export function runChecks() {
     } catch (err) {
         return { violations: [SPINE_FILE + " missing - the lane spine must exist (AGENTS.md Lane spine hygiene)"], approved };
     }
-    const violations = scanSpine(stripComments(text)).concat(checkFrozenAnchors(text));
+    // Anchors are checked on STRIPPED text too: commenting an anchor line out
+    // must not count as the anchor being intact.
+    const stripped = stripComments(text);
+    const violations = scanSpine(stripped).concat(checkFrozenAnchors(stripped));
     return { violations, approved };
 }
 
@@ -174,7 +254,10 @@ function main() {
         console.log("lane spine clean: no protocol/client judgments, frozen anchors intact");
         return;
     }
-    for (const v of violations) console.error(report ? v : "::error::" + v);
+    for (const v of violations) {
+        if (report) { console.error(v); continue; }
+        console.error(approved ? "::warning::" + v : "::error::" + v);
+    }
     if (report) return;
     if (approved) {
         console.log("violations present but SPINE_APPROVED=1 - special approval declared in PR body");

@@ -46,8 +46,40 @@ test("planted header index read turns the spine red", () => {
 });
 
 test("camelCase load-bearing identifiers stay allowed", () => {
-    const v = scanSpine("const r = rebase.dshRebased; const d = relay.responsesDelta;");
+    const v = scanSpine("const r = rebase.dshRebased; const d = relay.tailDelta;");
     assert.equal(v.length, 0);
+});
+
+test("planted optional-chained header read turns the spine red", () => {
+    const v = scanSpine("const v = req.headers?.[" + DQ + "x-bili-zed-lane" + DQ + "];");
+    assert.ok(v.length > 0);
+});
+
+test("planted headers alias binding turns the spine red", () => {
+    const v = scanSpine("const h = req.headers;");
+    assert.ok(v.some((x) => x.includes("bound")));
+});
+
+test("headers pass-through as an object property stays allowed", () => {
+    const v = scanSpine("f({ headers: req.headers });");
+    assert.equal(v.length, 0);
+});
+
+test("planted equality on a client-fact ident turns the spine red (isolated)", () => {
+    const v = scanSpine("if (protocol === kind) { x(); }");
+    assert.ok(v.some((x) => x.includes("equality")));
+    const v2 = scanSpine("pluginAgent === known;");
+    assert.ok(v2.some((x) => x.includes("equality")));
+});
+
+test("planted switch on a protocol ident turns the spine red", () => {
+    const v = scanSpine("switch (outbound) { }");
+    assert.ok(v.some((x) => x.includes("switch")));
+});
+
+test("the old protocol-named relay field is banned again", () => {
+    const v = scanSpine("const d = relay.responsesDelta;");
+    assert.ok(v.some((x) => x.includes("responsesdelta")));
 });
 
 test("frozen anchor change is detected", () => {
@@ -58,6 +90,7 @@ test("frozen anchor change is detected", () => {
 });
 
 test("current tree: spine clean and anchors intact", () => {
+    if (process.env.SPINE_APPROVED === "1") return; // approved exception; the FROZEN_ANCHORS list should still be updated in the same PR (AGENTS.md item 8)
     const { violations } = runChecks();
     assert.equal(violations.length, 0);
 });

@@ -121,7 +121,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // Tool-injection suppression is a CLIENT-ENTRY fact (the zed lane rides
     // NDJSON byte-passthrough; handle.ts resolves the wire family and publishes
     // the fact as LaneArgs.noToolInject) — the spine never reads a client
-    // marker header (#9389: no client names in the spine).
+    // marker header.
     const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
     const injectTools = shouldInject && !pluginMode;
     const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
@@ -365,7 +365,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // ledger cannot serve is pre-existing (the threads lane shares the exact
         // same serveSource gate); this guard only stops the delta lane from making
         // it worse with an empty-input CONTINUE.
-        if (incrView !== undefined && serveSource === null && relayDecision !== undefined) relayDecision.responsesDelta = undefined;
+        if (incrView !== undefined && serveSource === null && relayDecision !== undefined) relayDecision.tailDelta = undefined;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
         // Tools — outbound-protocol-specific construction.

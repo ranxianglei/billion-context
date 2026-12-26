@@ -60,7 +60,7 @@ export interface LaneArgs {
      *  is about to be replaced by the forge, not folded into. Undefined for
      *  every ordinary turn. */
     compactionForm?: "trigger" | "prompt";
-    /** #9389: tool-injection suppression is a CLIENT-ENTRY fact (the zed lane
+    /** zed cloud-wire lane: tool-injection suppression is a CLIENT-ENTRY fact (the zed lane
      *  rides NDJSON byte-passthrough — its model-side compress surface is off):
      *  the client entry (handle.ts) resolves the wire family and publishes the
      *  fact here, so the spine never reads a client marker header. Undefined
@@ -141,7 +141,7 @@ export interface ToWireArgs {
      * untouched and names no arm; each adapter reads only its own. Undefined
      * for every non-relay turn.
      */
-    relay?: Pick<LaneRelayDecision, "threads" | "responsesDelta">;
+    relay?: Pick<LaneRelayDecision, "threads" | "tailDelta">;
 }
 
 /** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
@@ -235,7 +235,7 @@ export interface RelayOutboundArgs {
  *  the flag set and the retry re-CREATEs). */
 export interface LaneRelayDecision {
     threads?: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number };
-    responsesDelta?: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number };
+    tailDelta?: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number };
     reanchored: boolean;
     commitReanchor?: (handle: EgressPendingTurn) => void;
 }

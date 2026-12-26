@@ -578,7 +578,7 @@ const responsesAdapter: WireLaneAdapter = {
         if (args.view.threads !== undefined) return undefined;
         const relay = resolveResponsesRelay(args.session);
         return {
-            responsesDelta: resolveResponsesDelta(args.view.reconcile, relay, args.view.seedCount),
+            tailDelta: resolveResponsesDelta(args.view.reconcile, relay, args.view.seedCount),
             reanchored: relay.reanchored,
             commitReanchor: (handle) => { handle.responsesReanchorClear = true; },
         };
@@ -610,7 +610,7 @@ const responsesAdapter: WireLaneAdapter = {
         // is chained upstream, so the system context (developer message) was
         // established at CREATE and is NOT re-injected per delta (it would
         // accumulate in the chain). The ordering repair is a full-view concern;
-        // the delta is appended verbatim. Undefined responsesDelta = the existing
+        // the delta is appended verbatim. Undefined tailDelta = the existing
         // full protocol (untouched).
         // #9389 client entry: captured forged-summary sections ride the head
         // developer item (AFTER the flow-table row) on a codex turn whose
@@ -621,7 +621,7 @@ const responsesAdapter: WireLaneAdapter = {
         // carries no head at all, and the upstream chain cannot hold a digest
         // it has never seen.
         const sections = filterAbsentSummaries(readCodexHeadSections(a.session), a.core);
-        const delta = sections.length > 0 ? undefined : a.relay?.responsesDelta;
+        const delta = sections.length > 0 ? undefined : a.relay?.tailDelta;
         const isContinue = delta?.mode === "continue" && delta.tailFrom !== undefined;
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair

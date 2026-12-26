@@ -178,6 +178,11 @@ The pi sub-agent surface (`acp_delegate` tools) lives IN THIS REPO under `pi-sub
 2. **New client fact = a `LaneArgs` field.** Client-entry-specific facts are published by `src/server/handle.ts` as a `LaneArgs` field and consumed by the spine as an opaque fact. The spine never reads client marker headers or names clients.
 3. **Frozen anchors.** The `runLane` export signature and the `strictEchoArmed` line are exact-text-pinned by the guard. Changing either requires a `spine-approved: <reason>` line in the PR body (owner approval; `kernel-change` precedent).
 4. **Orchestration bugfixes are welcome.** Fixing spine logic (ordering, ladders, egress hand-off) is the intended kind of change, as long as it stays protocol-agnostic.
+5. **Relay hooks assume inbound === outbound.** `relayOutbound` lives on the outbound adapter; `handle.ts` hardwires `inbound === outbound` today. If cross-protocol routing ever lands, revisit the relay gating: a threads inbound with a non-anthropic outbound would silently lose its reanchor relay.
+6. **The guard is token-level, not airtight.** It catches banned names/tokens, header access (index read, optional-chain read, alias binding) and equality/switch on client-fact identifiers in spine CODE (comments stripped). Indirection is NOT catchable by token scanning — renamed variables, split-string concatenation, Map lookups keyed by a protocol variable, multi-line `switch` — and neither is a newly added `LaneArgs` field that is itself a client judgment. Frozen anchors + review are the backstop.
+7. **Scope is the spine file.** Helpers the spine calls are not scanned; the registry layers (`CONVERTERS`, `WIRE_CLIENTS`) name protocols by design. Keep special cases out of helper code by the same rules — review enforces what scanning cannot.
+8. **Approval semantics.** A `spine-approved: <reason>` line in the PR body (or a workflow_dispatch run — owner-fired) downgrades guard violations to warnings. An approved frozen-anchor change should still update `FROZEN_ANCHORS` in `scripts/lane-spine-guard.mjs` in the same PR, so the test job stays green without the approval env.
+
 ## 3. Development Standards
 
 ### Build Commands
