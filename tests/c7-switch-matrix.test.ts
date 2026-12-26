@@ -189,7 +189,7 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
          *  govern the rid space. direction==="req" selects client rows; the
          *  captured server replies (direction==="res") and the system row are
          *  excluded — they are not host-addressed rows. */
-        const liveIds = (sid: string): number[] => (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.direction === "req" && v.type !== "system").map((v) => v.rid);
+        const liveIds = (sid: string): number[] => (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.direction === "req" && v.type !== "system").map((v) => v.rid).filter((r): r is number => r !== undefined);
         /** Assert the live rid set EQUALS the expected rids and holds NO rid
          *  outside it — catches both lost rows and undeleted rows (e.g. a fold
          *  that failed to retire its span). */

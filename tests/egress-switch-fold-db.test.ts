@@ -164,7 +164,7 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         // NOT the host biliMsgIds (those are a legacy carrier and are no longer
         // pinned). "" msgid rows are server-side capture replies; direction "req"
         // rows are the client conversation. Track the live set by rid.
-        const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.direction === "req" && v.type !== "system").map((v) => v.rid).sort((a, b) => a - b);
+        const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.direction === "req" && v.type !== "system").map((v) => v.rid).filter((r): r is number => r !== undefined).sort((a, b) => a - b);
         const expectLive = (expected: number[], label: string): void => {
             const now = live();
             const missing = expected.filter((id) => !now.includes(id));
@@ -211,11 +211,11 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         const refs2 = refsByMarkers(lastUpstreamBody, ["long 0: ", "long 14: "]);        assert.ok(refs2.get("long 0: ") && refs2.get("long 14: "), `refs for the fold ends rendered on the upstream body`);
         const m1 = switchMark();
         await fold(refs2.get("long 0: ")!, refs2.get("long 14: ")!, "pre-switch fold", summaryText("d0..d14"));
-        const peekBlocks = (): Array<{ blockId: string; startSeq?: number; endSeq?: number }> =>
-            (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; startSeq?: number; endSeq?: number }>;
+        const peekBlocks = (): Array<{ blockId: string; coveredRanges?: Array<{ start: number; end: number }> }> =>
+            (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; coveredRanges?: Array<{ start: number; end: number }> }>;
         const envOf = (b: { coveredRanges?: Array<{ start: number; end: number }> }): [number, number] => { const cr = b.coveredRanges ?? []; return cr.length === 0 ? [-1, -1] : [Math.min(...cr.map((r) => r.start)), Math.max(...cr.map((r) => r.end))]; };
         const kf1 = peekBlocks().find((b) => envOf(b)[0] === 6 && envOf(b)[1] === 20);
-        assert.ok(kf1, `fold 1 attested [6,20] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => [b.startSeq, b.endSeq]))}) | fold resp: ${lastFoldText.slice(0, 500)} | logs: ${logs.filter((l) => /fold|compress|block|ingest|egress|ref|stamp/i.test(l)).slice(-16).join(" | ").slice(0, 2500)}`);
+        assert.ok(kf1, `fold 1 attested [6,20] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => b.coveredRanges))}) | fold resp: ${lastFoldText.slice(0, 500)} | logs: ${logs.filter((l) => /fold|compress|block|ingest|egress|ref|stamp/i.test(l)).slice(-16).join(" | ").slice(0, 2500)}`);
         console.log(`  ✓ fold 1 (pre-switch) attested [6,20]`);
 
         // ---- turn 3: THE SWITCH — anthropic wire + model B, post-fold view -
@@ -249,7 +249,7 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         assert.ok(refs3.get("short 0: ") && refs3.get("short 3: "), `refs for c0..c3 rendered on the ANTHROPIC upstream body`);
         await fold(refs3.get("short 0: ")!, refs3.get("short 3: ")!, "post-switch fold", summaryText("c0..c3"));
         const kf2 = peekBlocks().find((b) => envOf(b)[0] === 1 && envOf(b)[1] === 4);
-        assert.ok(kf2, `fold 2 (on pre-switch rows, post-switch lane) attested [1,4] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => [b.startSeq, b.endSeq]))}) | fold resp: ${lastFoldText.slice(0, 500)}`);
+        assert.ok(kf2, `fold 2 (on pre-switch rows, post-switch lane) attested [1,4] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => b.coveredRanges))}) | fold resp: ${lastFoldText.slice(0, 500)}`);
         console.log(`  ✓ fold 2 (post-switch, pre-switch rows) attested [1,4]`);
 
         // ---- turn 4: responses wire + model C, post-fold-2 view -----------
