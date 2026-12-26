@@ -1461,6 +1461,8 @@ export function probeStreamedBody(
     streamed: StreamedBody,
     protocol: WireProtocol,
     gate: IncrGate,
+    /** #9475: optional one-bit sink; see probeFromScan.opts.stripDetected. */
+    stripDetected?: { detected: boolean },
 ): IncrProbeResult | null {
     if (scan.view === null) return null;
     return probeFromScan({
@@ -1470,6 +1472,7 @@ export function probeStreamedBody(
         anchors: scan.anchors,
         body: streamed.body,
         imageProbeHit: scan.imageProbeHit,
+        stripDetected,
     });
 }
 

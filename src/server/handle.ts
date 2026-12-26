@@ -79,7 +79,7 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, readLastAnchorRid, noteAnchorStripped, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -955,6 +955,12 @@ async function handleRequest(
     // lane prepare so it can decode only the delta tail instead of the whole
     // re-sent conversation. Undefined => legacy full parse.
     let incrHit: IncrProbeHit | undefined;
+    // #9475: one-bit sink for the "passed every gate but the body carries NO
+    // anchor" signal (see probeFromScan.opts.stripDetected). Paired with
+    // readLastAnchorRid below to tell a client that STRIPS the anchor's carrier
+    // (echoes the history without it) from a cold start; a stripped session gets
+    // flagged so emission switches its anchor to a text carrier.
+    const stripDetected = { detected: false };
     if (protocol && bodyLen > 0) {
         if (streamed) {
             // #8966 direction 1/4: the streaming arm. scanStreamed ran after
@@ -967,7 +973,7 @@ async function handleRequest(
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
                     responsesCompact: false,
-                })
+                }, stripDetected)
                 : null;
             if (incrResult !== null) {
                 incrHit = incrResult.hit;
@@ -1026,6 +1032,7 @@ async function handleRequest(
                 },
                 bodyText,
                 gateOn: egressPlaneGateOn(),
+                stripDetected, // #9475
             });
             if (incrResult !== null) {
                 incrHit = incrResult.hit;
@@ -2303,6 +2310,20 @@ async function handleRequest(
             }
         }
         const sessionId = anonAffinity ? anonAffinity.sessionId : conversation;
+        // #9475: the request probe passed every gate but found NO anchor in the
+        // body. Two readings: (a) cold start — no prior turn booked an anchor,
+        // so readLastAnchorRid is undefined; or (b) the client STRIPPED the
+        // anchor's carrier on echo (e.g. Claude Code drops unsigned thinking
+        // blocks, taking the #9471 reasoning-channel anchor with it) while the
+        // server DID book one last turn. Distinguish by the ledger: a prior
+        // anchor rid on file means the client stripped it. Flag the session so
+        // the emission sites (core.ts / plugin.ts) switch THIS session's anchor
+        // to a text carrier — which such clients keep — and the next resend
+        // echoes it back for an incremental fork. Anchor-keeping hosts (OpenCode)
+        // never trip the detector, so they stay on the folded reasoning channel.
+        if (stripDetected.detected && readLastAnchorRid(sessionId) !== undefined) {
+            noteAnchorStripped(sessionId);
+        }
         // Tag every downstream log line of THIS request with the session id
         // ([sess=<id>] via AsyncLocalStorage — zero call-site changes across the
         // codebase): the web log view and plain grep can now pull process-level

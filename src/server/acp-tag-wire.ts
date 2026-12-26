@@ -98,12 +98,26 @@ export function prependAcpTagToWire(json: Record<string, unknown>, protocol: str
  * ride rather than corrupting the frame). The streaming path does not use
  * this — it emits the anchor as its own reasoning frame (core.ts round-end).
  */
-export function appendAnchorToWire(json: Record<string, unknown>, protocol: string | undefined, anchor: string): boolean {
+export function appendAnchorToWire(json: Record<string, unknown>, protocol: string | undefined, anchor: string, stripped = false): boolean {
     const asArray = (v: unknown): Array<Record<string, unknown>> | undefined =>
         Array.isArray(v) ? (v as Array<Record<string, unknown>>) : undefined;
     if (protocol === "openai") {
         const message = (json.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined;
         if (!message) return false;
+        // #9475: a stripped session rides the anchor on the TEXT carrier
+        // (message.content), which such clients keep on echo — the reasoning
+        // carrier (reasoning_content) is exactly what they drop. Only append to
+        // non-empty STRING content; empty/null/array content degrades to no
+        // anchor (rule-0: never merge into an empty field — an anchor-only
+        // content diverges from the frozen ledger row the way the #9470
+        // MAJOR-1 reasoning_content case does). Stripped sessions are
+        // Claude-Code-family (never OpenCode), so the anchor's visibility here
+        // cannot trip the #9470 auto-fold regression.
+        if (stripped) {
+            const c = message.content;
+            if (typeof c === "string" && c.length > 0) { message.content = c + anchor; return true; }
+            return false;
+        }
         // #9470: reasoning_content — the chat wire's reasoning carrier. A
         // tool-call-only reply carries reasoning_content:null/absent — the
         // anchor must still ride: it marks the tool-call row the ledger just
@@ -141,7 +155,8 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
         // (kernel/src/wire/anthropic.ts coreToAnthropic), and the full-parse
         // strip walk (src/marker/engine.ts) removes this block when the anchor
         // was all it carried — "到不了模型" holds.
-        content.push({ type: "thinking", thinking: anchor });
+        // #9475: stripped session -> TEXT block (kept on echo); anchor-keeping host -> thinking block.
+        content.push(stripped ? { type: "text", text: anchor } : { type: "thinking", thinking: anchor });
     } else if (protocol === "responses") {
         const output = asArray(json.output);
         if (!output) return false;
@@ -149,7 +164,10 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
         // carrier (summary_text parts; the kernel reads them via
         // kernel/src/wire/responses.ts reasoningText). The rs_bili-anchor_ id
         // prefix mimics the provider rs_* form.
-        output.push({ type: "reasoning", id: `rs_bili-anchor_${Date.now()}`, summary: [{ type: "summary_text", text: anchor }] });
+        // #9475: stripped session -> message item (kept on echo); anchor-keeping host -> reasoning item.
+        output.push(stripped
+            ? { type: "message", id: `msg_bili-anchor_${Date.now()}`, role: "assistant", content: [{ type: "output_text", text: anchor }] }
+            : { type: "reasoning", id: `rs_bili-anchor_${Date.now()}`, summary: [{ type: "summary_text", text: anchor }] });
     } else if (protocol === "google") {
         const chunks: Record<string, unknown>[] = Array.isArray(json) ? json : [json];
         let parts: Array<Record<string, unknown>> | undefined;
@@ -161,7 +179,8 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
         if (!parts) return false;
         // #9470: a thought part WITHOUT thoughtSignature (bili's own artifact;
         // signed thought parts ride byte-for-byte, KDD #10/#1960).
-        parts.push({ text: anchor, thought: true });
+        // #9475: stripped session -> text part WITHOUT thought (the thought part IS the reasoning channel they strip); anchor-keeping host -> thought part.
+        parts.push(stripped ? { text: anchor } : { text: anchor, thought: true });
     } else return false;
     return true;
 }

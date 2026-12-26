@@ -448,6 +448,16 @@ export function probeFromScan(opts: {
     readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
     readonly imageProbeHit: boolean;
+    /**
+     * #9475: an optional one-bit sink the caller owns. Set to true when the
+     * probe passed EVERY gate above and the body STILL carries no anchor — the
+     * precise "the client did not echo the anchor back" signal. Gate misses and
+     * malformed bodies return earlier and never touch it, so it cannot misfire.
+     * The caller pairs it with readLastAnchorRid (a prior anchor on file => the
+     * client STRIPPED it, not a cold start) and flags the session so emission
+     * switches that session's anchor to a text carrier.
+     */
+    readonly stripDetected?: { detected: boolean };
 }): IncrProbeResult | null {
     const { gate, gateOn, view, anchors, body, imageProbeHit } = opts;
     if (!gateOn) return null;
@@ -520,7 +530,17 @@ export function probeFromScan(opts: {
     // fork point is ambiguous or unusable, and the full parse would silently
     // drop a truncated conversation's ledger prefix (rule 0).
     const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
-    if (lastAnchor === null) return null;
+    if (lastAnchor === null) {
+        // #9475: every gate above passed and the body STILL carries no anchor.
+        // This is the precise "the client did not echo the anchor back" signal
+        // (gate misses / malformed bodies returned earlier, never here). The
+        // caller pairs it with readLastAnchorRid to tell a stripping client
+        // from a cold start and flags the session so emission switches that
+        // session's anchor to a text carrier. Set before the return so the
+        // one-bit signal survives the null result.
+        if (opts.stripDetected) opts.stripDetected.detected = true;
+        return null;
+    }
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
     let sameRid = 0;
@@ -608,6 +628,8 @@ export function probeIncrResend(opts: {
     readonly gate: IncrGate;
     readonly bodyText: string;
     readonly gateOn: boolean;
+    /** #9475: optional one-bit sink; see probeFromScan.opts.stripDetected. */
+    readonly stripDetected?: { detected: boolean };
 }): IncrProbeResult | null {
     const { gate, bodyText, gateOn } = opts;
     if (!gateOn) return null;
@@ -622,6 +644,7 @@ export function probeIncrResend(opts: {
         anchors: scanAnchorTags(bodyText),
         body: legacyIncrBodySource(bodyText),
         imageProbeHit: true,
+        stripDetected: opts.stripDetected,
     });
 }
 
@@ -790,6 +813,39 @@ export function readLastAnchorRid(sessionId: string): number | undefined {
         // anchor truly is stale.
         loggerLog("error", `[incr] readLastAnchorRid FAILED to read ${EGRESS_LAST_ANCHOR_KEY} (session=${sessionId}): ${err instanceof Error ? err.message : String(err)} — falling back to the ledger's last res rid (pre-fix behavior)`);
         return undefined;
+    }
+}
+
+/** #9475: session_ext key flagging a session whose client STRIPS the anchor's
+ *  carrier on echo. Set by the request probe when the body carries NO anchor
+ *  even though the server booked one last turn (readLastAnchorRid defined) —
+ *  the only reading is that the client dropped the carrier (e.g. Claude Code
+ *  strips unsigned thinking blocks, taking the #9471 reasoning-channel anchor
+ *  with it). Emission sites then ride this session's anchor on a TEXT carrier
+ *  (which such clients keep) instead of the reasoning channel, so the next
+ *  resend echoes the anchor back and the probe forks incrementally again.
+ *  Anchor-KEEPING hosts (OpenCode et al) never trip the detector, so they stay
+ *  on the folded reasoning channel (#9470) untouched. */
+export const EGRESS_ANCHOR_STRIPPED_KEY = "egress:anchorStripped";
+
+/** #9475: has this session's client been observed stripping the anchor? */
+export function isAnchorStripped(sessionId: string): boolean {
+    try {
+        return getStore()?.getSessionExt(sessionId, EGRESS_ANCHOR_STRIPPED_KEY) === true;
+    } catch {
+        return false;
+    }
+}
+
+/** #9475: flag this session as anchor-stripping (idempotent; the flag only
+ *  ever turns on — a text carrier is always safe, so there is nothing to
+ *  un-set). Best-effort like the #9076 anchor write: a failure merely keeps
+ *  the session on the reasoning channel (full-parse fallback), never corrupts. */
+export function noteAnchorStripped(sessionId: string): void {
+    try {
+        getStore()?.setSessionExt(sessionId, EGRESS_ANCHOR_STRIPPED_KEY, true);
+    } catch (err) {
+        loggerLog("error", `[incr] noteAnchorStripped FAILED (session=${sessionId}): ${err instanceof Error ? err.message : String(err)} — session stays on the reasoning carrier`);
     }
 }
 

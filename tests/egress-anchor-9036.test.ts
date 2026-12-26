@@ -523,6 +523,7 @@ function mockReply(anchorRid: number | null, calls: { save: number; tool: string
         mintEarly: () => null,
         citation: () => null,
         anchorTag: () => (anchorRid === null ? null : renderAnchorTag(anchorRid)),
+        anchorStripped: () => false,
         foldEarly() {},
         finalizeStream() {},
         save() { calls.save++; },

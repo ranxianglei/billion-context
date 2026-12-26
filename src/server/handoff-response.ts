@@ -14,7 +14,7 @@ import { THREADS_REANCHOR_KEY } from "./threads-lane.js";
 import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
-import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
+import { EGRESS_LAST_ANCHOR_KEY, isAnchorStripped } from "./egress-incremental.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -340,6 +340,16 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // (the res-tag fork fallback is retired -- rule 0, #9056).
         anchorTag(): string | null {
             return lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
+        },
+        // #9475: has THIS session's client been observed stripping the anchor's
+        // carrier on echo (the request probe flagged it after a gate-passed,
+        // anchor-less body while a prior anchor rid was on file)? Emission sites
+        // consult this to ride the anchor on a text carrier (which stripping
+        // clients keep) instead of the reasoning channel they drop. Anchor-
+        // keeping hosts never see the flag, so they keep the folded reasoning
+        // carrier (#9470). Reads the same session_ext the detector wrote.
+        anchorStripped(): boolean {
+            return isAnchorStripped(session.id);
         },
         // #8970: terminal hook for stream pipes that never run the kernel loop
         // (raw proxy passthrough / JSONL strip / reasoning guard / zed NDJSON /

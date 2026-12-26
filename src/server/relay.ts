@@ -3139,7 +3139,8 @@ async function forwardCapturedInner(
                 // discipline as the citation tag; a frame this codec does not
                 // recognise simply does not carry the anchor (no corruption).
                 const egressAnchor = reply?.anchorTag();
-                if (egressAnchor != null) appendAnchorToWire(json, prepared.protocol, egressAnchor);
+                // #9475: a stripped session rides the anchor on a text carrier (kept on echo).
+                if (egressAnchor != null) appendAnchorToWire(json, prepared.protocol, egressAnchor, reply?.anchorStripped() === true);
                 res.end(JSON.stringify(json));
             } catch (err) {
                 // #8856 (review P2-3): the owner's citation-tag assertion is a hard
