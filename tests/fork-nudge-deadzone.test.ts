@@ -17,7 +17,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,9 +31,26 @@ import { _setForTest } from "../src/registry.ts";
 import { effectiveTokenCount } from "../src/server.ts";
 
 process.env.NODE_ENV = "test";
+// #9355: the fork endpoint anchors by ledger rid and the server cuts its own
+// fresh snapshot at the resolved op_seq — the parent must accumulate an egress
+// ledger, so the egress plane rides along (same harness posture as
+// egress-fork-host-e2e / fork-error-paths).
+const SAVED_PLANE = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fork-nudge-"));
-test.after(() => rmSync(testRoot, { recursive: true, force: true }));
-const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+test.after(() => {
+    rmSync(testRoot, { recursive: true, force: true });
+    if (SAVED_PLANE === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    else process.env.BILI_ROLLOUT_EGRESS_PLANE = SAVED_PLANE;
+});
+
+async function settle(store: SessionStore, sid: string): Promise<void> {
+    const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);
+    assert.equal(await race(store.afterNextFlush(sid), 10_000), true, "first debounced flush landed");
+    assert.equal(await race(store.afterNextFlush(sid), 10_000), true, "second flush settled");
+}
 
 const SMALL_WINDOW = 30_000;
 
@@ -72,7 +88,7 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     _setForTest({});
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -109,6 +125,7 @@ async function harness() {
         const r = await fetch(`${origin}/bili/${upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "parent" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages }) });
         assert.equal(r.status, 200);
         await r.text();
+        await settle(store, "parent"); // #9355: the fork resolver reads the egress ledger — wait for the flush
     };
     const forkAt = async (parent: string, child: string, count?: number) => {
         const snapshot = await request(`/__bili/plugin/snapshot?conversationId=${parent}`);
@@ -116,10 +133,13 @@ async function harness() {
         const ordered = snapshot.body.orderedMessages as { rawId: string; ref: string; identityHash: string }[];
         const messageCount = count ?? Math.max(1, ordered.length - 1);
         assert.ok(messageCount < ordered.length, "fork must cut mid-history (not full prefix) to hit the dead-zone path");
-        const prefix = ordered.slice(0, messageCount);
-        return request("/__bili/plugin/fork", { protocolVersion: 1, parentConversationId: parent, childConversationId: child, parentRevision: snapshot.body.parentRevision as string, branchPoint: { messageCount, orderHash: hash(prefix) }, orderedMessages: prefix, idempotencyKey: `fork-${child}` });
+        // #9355: anchor by the ledger rid of the last prefix message — the
+        // server resolves it to its birth op_seq and cuts its own snapshot there.
+        const rid = (snapshot.body.orderedRids as number[])[messageCount - 1];
+        assert.ok(Number.isSafeInteger(rid) && (rid as number) >= 1, `prefix anchor must carry a ledger rid (got ${rid})`);
+        return request("/__bili/plugin/fork", { parentConversationId: parent, childConversationId: child, forkPoint: { rid }, idempotencyKey: `fork-${child}` });
     };
-    return { request, seedParent, forkAt, dir, upstreamUrl, origin, close: async () => { store.cancelAll(); proxy.close(); proxy.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.(); await Promise.all([once(proxy, "close"), once(upstream, "close")]); } };
+    return { request, seedParent, forkAt, store, dir, upstreamUrl, origin, close: async () => { store.cancelAll(); proxy.close(); proxy.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.(); await Promise.all([once(proxy, "close"), once(upstream, "close")]); } };
 }
 
 test("mid-history fork seeds the nudge sizing baseline (dsh fork dead-zone repro)", async () => {
@@ -188,10 +208,12 @@ test("the child's first wire turn sizes on the seeded baseline, not 0 (lane proo
         const r0 = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "parent" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages: seedMsgs }) });
         assert.equal(r0.status, 200);
         await r0.text();
+        await settle(h.store, "parent"); // #9355: wait for the egress ledger flush before anchoring
         const snapshot = await h.request(`/__bili/plugin/snapshot?conversationId=parent`);
-        const ordered = snapshot.body.orderedMessages as { rawId: string; ref: string; identityHash: string }[];
-        const prefix = ordered.slice(0, 4);
-        const fork = await h.request("/__bili/plugin/fork", { protocolVersion: 1, parentConversationId: "parent", childConversationId: "child", parentRevision: snapshot.body.parentRevision as string, branchPoint: { messageCount: 4, orderHash: hash(prefix) }, orderedMessages: prefix, idempotencyKey: "fork-child-lane" });
+        assert.equal(snapshot.status, 200, JSON.stringify(snapshot.body));
+        const rid = (snapshot.body.orderedRids as number[])[3];
+        assert.ok(Number.isSafeInteger(rid) && (rid as number) >= 1, `prefix anchor must carry a ledger rid (got ${rid})`);
+        const fork = await h.request("/__bili/plugin/fork", { parentConversationId: "parent", childConversationId: "child", forkPoint: { rid }, idempotencyKey: "fork-child-lane" });
         assert.equal(fork.status, 201, JSON.stringify(fork.body));
         const child = resolveConversation("child").session!;
         // Model switch onto the small window — the reporter's exact move.
