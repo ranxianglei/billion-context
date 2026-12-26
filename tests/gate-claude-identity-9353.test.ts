@@ -82,6 +82,21 @@ test("the container gate ships the identity module (Dockerfile COPY + LIVE_FILES
     "LIVE_FILES must include claude-identity.mjs (stale-image guard)");
 });
 
+test("lane R's claude carries the same identity injection (#9353 mirror)", () => {
+  // restart-lanes.mjs runs the SAME claude-code 2.0.76 behind the SAME egress
+  // identity gate whenever GATE_AGENTS_R falls back to GATE_AGENTS with claude
+  // in it (restart-lanes.mjs AGENTS fallback + entrypoint.sh GATE_AGENTS_R
+  // chain) — the identical identity-less shape 400s the whole lane there too.
+  const RL = fs.readFileSync(new URL("../scripts/gate/restart-lanes.mjs", import.meta.url), "utf8");
+  assert.match(RL, /import \{ claudeLaneIdentity \} from "\.\/claude-identity\.mjs";/);
+  assert.match(RL, /claudeIdentity = claudeLaneIdentity\(\);/);
+  assert.match(RL, /ANTHROPIC_CUSTOM_HEADERS: claudeIdentity\.customHeaders/);
+  assert.match(RL, /if \(claudeTurns === 0\) args\.push\("--session-id", claudeIdentity\.sessionId\);\s*\n\s*else args\.push\("--continue"\);/,
+    "first turn mints --session-id, later turns resume (2.0.76 rejects a duplicate --session-id)");
+  // negative: the old identity-less shape must not come back
+  assert.doesNotMatch(RL, /if \(claudeTurns > 0\) args\.push\("--continue"\);/);
+});
+
 test("the server roster + harvest join key read the exact header the lane injects", () => {
   // src/session-id.ts conversationHeaderSource — the #309 identity gate's roster.
   const ses = fs.readFileSync(new URL("../src/session-id.ts", import.meta.url), "utf8");
