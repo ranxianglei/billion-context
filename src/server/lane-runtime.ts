@@ -53,6 +53,12 @@ export interface LaneArgs {
      *  request (responses lane only — the outbound pck gate consults it for
      *  the stateless-codex injection; undefined for every other lane). */
     identity?: ConversationIdentity;
+    /** #9389: the client-compaction form detected at the client entry
+     *  (trigger/prompt), protocol-neutral: a compaction turn skips the
+     *  compaction archive and the plugin-fold reconcile because its history
+     *  is about to be replaced by the forge, not folded into. Undefined for
+     *  every ordinary turn. */
+    compactionForm?: "trigger" | "prompt";
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
@@ -170,7 +176,6 @@ interface KernelOptions {
     detectRewrite?: { shouldRun: boolean; dshWitness: boolean };
     retrievals?: boolean;
     modelForDiag?: string;
-    compactForm?: "trigger" | "prompt";
     compactionTrigger?: boolean;
     foldWarnSuppressed?: boolean;
     reasoningBlank?: { enabled: boolean; threshold: number; tail: boolean };
