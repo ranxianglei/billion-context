@@ -36,8 +36,12 @@ import { rmrf } from "./tmp-rm.ts";
 // message identity comes from the ledger (#8949), so with no store no refs are
 // minted, the ephemeral nudge never crosses its >=11-tagged-ref gate, and the
 // fold scenario cannot materialize ("scenario miss"). Pin the legacy lane so the
-// probe exercises the fold mechanism it was written for; the egress-plane side is
-// pinned by c6-egress-seq-authority / c7-switch-matrix / egress-identity-required.
+// probe exercises the fold mechanism it was written for. No egress-plane probe is
+// needed for #2929: under eg-on the outbound core bytes come from the op log
+// (byte-identical by construction), so coreToResponses — and this id dead-binding
+// — is not their source. (c6-egress-seq-authority / c7-switch-matrix /
+// egress-identity-required pin their own flows' invariants — seq/attestation,
+// op-log live set, identity plumbing — not the #2929 binding.)
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 type Item = Record<string, unknown>;
