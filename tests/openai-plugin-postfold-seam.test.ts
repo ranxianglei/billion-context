@@ -30,6 +30,17 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
+// #9442: this suite pins the DSH plugin-lane post-fold rebuild invariant
+// (pinned-head byte-stability, #2997), NOT the egress plane. The egress plane is
+// default-ON since the 2026-12-09 owner ruling, but its rid-stamping needs a live
+// egress store, and this hermetic test disables the store
+// (_setStoreForTest(enabled:false)). Under eg-on that mints zero refs, so the
+// suite's own precondition (>= 14 live refs before fold) fails with "saw 0" before
+// any fold or reconcile runs. Pin the plane OFF so the test exercises the plugin
+// lane in isolation; the eg-on failure is structural, not a regression. The #9442
+// report confirms the sibling plugin-lane suites are green with the plane off.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 type Msg = Record<string, unknown>;
 
 const SUMMARY_MARKER = "[Compressed conversation section]";
