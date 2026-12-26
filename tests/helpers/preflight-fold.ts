@@ -57,17 +57,6 @@ export function asciiConversation(repeats = 250, count = 12): CoreMessage[] {
     return msgs;
 }
 
-export function cjkConversation(chars = 2495, count = 12): CoreMessage[] {
-    const phrase = "上下文切换测试模型窗口大小";
-    const filler = phrase.repeat(208).slice(0, chars);
-    const msgs: CoreMessage[] = [];
-    for (let i = 0; i < count; i++) {
-        const role = i % 2 === 0 ? "user" : "assistant";
-        msgs.push({ id: "m" + i, role, contentType: "text", text: "M" + i + "_" + filler });
-    }
-    return msgs;
-}
-
 // INTERNAL_ONLY (#9319 harness): these types are referenced only inside this
 // helper file — test callers pass object/string literals, so they must not be
 // exported (unused-exports guard). Drop the `export` keyword per the guard fix.

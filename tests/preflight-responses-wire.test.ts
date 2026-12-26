@@ -88,9 +88,10 @@ for (const pluginMode of [false, true]) {
                 }
             }
             assert.ok(h.activeBlocks().length > 0, "the fold must commit at least one summary block");
-            // Continuation turn: the session now fits post-fold, so a second
-            // request on the SAME session must not re-trigger summarization
-            // (fold once; continuation turns ride the committed block).
+            // Continuation turn on the SAME session: the fold already committed
+            // its blocks and brought the payload under the window, so a second
+            // run must not summarize anything new — summaryCalls stays flat.
+            // Pins "fold once; continuation turns add no summaries".
             const afterFirst = h.summaryCalls();
             await h.run();
             assert.equal(h.summaryCalls(), afterFirst,

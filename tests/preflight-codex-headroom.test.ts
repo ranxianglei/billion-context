@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import path from "node:path";
+import { tmpdir } from "node:os";
 
 process.env.NODE_ENV = "test";
+// Hermetic config: the Codex health bar these tests pin comes from
+// codexCompactMode(), which reads BILI_CODEX_COMPACT first and otherwise falls
+// through to the config file. Point BILI_CONFIG_FILE at an absent per-process
+// file so a developer machine's billion-context.json (which could set
+// codexCompact:"pass" and silently disarm the bar) can never change the result.
+process.env.BILI_CONFIG_FILE = path.join(tmpdir(), "preflight-codex-headroom-absent-" + process.pid + ".json");
 
 import type { CoreMessage } from "acp-kernel";
 import { estimateCoreMessages } from "../src/preflight.ts";
@@ -110,9 +118,10 @@ test("Codex forwards hard-fitting protected recent content without relaxing it f
     assert.equal(h.summaryCalls(), 0, "no summaries of protected recent content");
     // The 0-fold must be the protected zone doing its job, NOT the health bar
     // silently failing to arm: the payload is over the 90% bar, so the trigger
-    // MUST fire and the walk MUST be entered (it then finds 0 compressible
-    // ranges and forwards). Without this, a bar regression would also show 0
-    // summaries and pass vacuously.
+    // MUST fire and preflight MUST log reaching the target (the guard below
+    // matches whichever path it takes — the walk, or the fit-forward early
+    // return for a sub-window payload). Without this, a bar regression would
+    // also show 0 summaries and pass vacuously.
     assert.ok(h.logs.some((l) => /target reached|compressing before forward|made no progress|forwarding as-is/.test(l)),
         "the health bar must arm the trigger (a bar regression must not pass as a silent 0-fold)");
     const post = outcome as Prepared;
@@ -131,6 +140,8 @@ for (const control of [
         else process.env.BILI_CODEX_COMPACT = control.env;
         try {
             const messages = asciiConversation(445, 10);
+            assert.ok(estimateCoreMessages(messages) > BAR,
+                "the control payload must sit ABOVE the 90% bar, so a 0-fold is a threshold decision (bar disarmed) and not 'the payload simply fit'");
             const { h, outcome } = await foldHeadroom({ "user-agent": control.userAgent }, messages);
             assert.equal(isPreflightFailFast(outcome), false, "fitting control request forwards without preflight");
             assert.equal(h.summaryCalls(), 0, "no bar => no headroom fold");
