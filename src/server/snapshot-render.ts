@@ -1,4 +1,5 @@
 import type { BiliMessage } from "acp-kernel/wire";
+import type * as http from "node:http";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
 import { listSessions, type Session } from "../session.js";
@@ -122,6 +123,11 @@ interface SnapshotRenderDeps {
      *  channel). This bypass only means the D-lane render below never runs;
      *  the egress plane is a different surface. */
     pluginMode?: boolean;
+    /** #4804: the checkpoint tailSig the client entry read off a WS delta
+     *  continuation's anchored stamp. When present, maybeSnapshotView splices
+     *  the transcript prefix ahead of the client tail instead of running the
+     *  normal snapshot render. Undefined for every non-WS-delta lane. */
+    anchoredTailSig?: string;
     log?: (level: string, msg: string) => void;
 }
 
@@ -131,6 +137,13 @@ function noteRender(session: Session, deps: SnapshotRenderDeps): void {
     const prior = typeof session.metadata["snapshotRenderTurns"] === "number" ? (session.metadata["snapshotRenderTurns"] as number) : 0;
     session.metadata["snapshotRenderTurns"] = prior + 1;
     if (prior === 0) deps.log?.("info", `[snapshot-render] active: outbound prefix now rendered from the unified transcript (issue #3756)`);
+}
+
+/** #4804 observability: count anchored delta renders; log once per session. */
+function noteAnchoredRender(session: Session, log?: (level: string, msg: string) => void): void {
+    const prior = typeof session.metadata["wsDeltaTurns"] === "number" ? (session.metadata["wsDeltaTurns"] as number) : 0;
+    session.metadata["wsDeltaTurns"] = prior + 1;
+    if (prior === 0) log?.("info", `[snapshot-render] anchored delta render active: transcript prefix spliced behind a delta continuation (issue #4804)`);
 }
 
 /** Post-arm degrade marker (observability only — never touches outbound bytes).
@@ -468,6 +481,24 @@ export class SnapshotAnchorFallbackError extends Error {
  *  Same-process handoff only — never serialized, never seen by other lanes. */
 export const WS_ANCHORED_REQ_PROP = Symbol.for("bili.wsAnchored");
 
+/** The payload the WS bridge stamps onto a short-circuited delta continuation:
+ *  the checkpoint's tailSig (identitySig of the last core message of the exact
+ *  body that produced the transcript rows). Same-process handoff only. */
+interface WsAnchoredPayload {
+    tailSig: string;
+}
+
+/** Read the WS bridge's anchored stamp off a request, if present. Undefined for
+ *  every lane that did not short-circuit a delta continuation (the symbol is
+ *  only ever set by the responses-WS bridge). */
+export function wsAnchoredPayload(req: http.IncomingMessage): WsAnchoredPayload | undefined {
+    const raw = (req as unknown as Record<symbol, unknown>)[WS_ANCHORED_REQ_PROP];
+    if (raw === null || typeof raw !== "object") return undefined;
+    const tailSig = (raw as { tailSig?: unknown }).tailSig;
+    if (typeof tailSig !== "string" || tailSig.length === 0) return undefined;
+    return { tailSig };
+}
+
 /**
  * #4804 anchored snapshot render. The client vouched the transcript up to its
  * LAST row by protocol assertion: the checkpoint recorded the identitySig of
@@ -506,6 +537,19 @@ export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], d
     // which is exactly when the outbound is raw client bytes (legacy I1/I2 applies).
     delete session.metadata["snapshotRenderTailStart"];
     if (deps.pluginMode) return clientMsgs; // plugin lane: D-lane render stays off (see 7439 ruling 5 note above)
+    // #4804 anchored delta render: the WS bridge short-circuited a delta
+    // continuation (sending NO transcript prefix) and stamped the checkpoint's
+    // tailSig onto the request; splice the transcript prefix ahead of the client
+    // tail here. A verification miss throws the typed fallback error — the bridge
+    // catches it and answers with a full replay. Never a guess.
+    if (deps.anchoredTailSig !== undefined) {
+        const anchored = buildAnchoredView(session, clientMsgs, deps.anchoredTailSig);
+        if (!anchored.ok) throw new SnapshotAnchorFallbackError(anchored.reason);
+        delete session.metadata["snapshotRenderDegradeReason"];
+        session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
+        noteAnchoredRender(session, deps.log);
+        return anchored.view;
+    }
     const live = featureEnabled("snapshotRender");
     const shadow = !live && shadowLaneEnabled();
     if (!live && !shadow) return clientMsgs;

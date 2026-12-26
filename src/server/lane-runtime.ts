@@ -66,6 +66,11 @@ export interface LaneArgs {
      *  fact here, so the spine never reads a client marker header. Undefined
      *  for every ordinary client. */
     noToolInject?: boolean;
+    /** #4804: the checkpoint tailSig the client entry read off a WS delta
+     *  continuation's anchored stamp (a protocol-neutral fact). When present, the
+     *  spine hands it to the snapshot renderer to splice the transcript prefix
+     *  behind the delta tail. Undefined for every ordinary request. */
+    anchoredTailSig?: string;
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
