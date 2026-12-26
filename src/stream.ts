@@ -1637,14 +1637,58 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // (wrapped) summary mass; refolds swap old summary mass for new.
         let netDelta = 0;
         let touchedBlocks = 0;
+        // #8823: receipt decomposition (disclosure only — the gate decision
+        // below still runs on the aggregate). Refolded blocks replace existing
+        // summaries; their old/new token masses explain part of a refusal the
+        // aggregate alone cannot attribute ("shorten your summary" misleads
+        // when the negative term is a refold of already-folded mass).
+        let refoldTouched = 0;
+        let refoldPrevTokens = 0;
+        let refoldDelta = 0;
+        let unattributedTouched = 0;
+        const perRangeNet: number[] = ranges.map(() => 0);
+        const perRangeTouched: number[] = ranges.map(() => 0);
+        const rangeNums = ranges.map((rg) => [refNum(rg.startRef), refNum(rg.endRef)] as const);
+        const byRawRefs = res.state.messageRefs?.byRaw ?? {};
+        const attributeRange = (b: CompressionBlock): number => {
+            const ids = b.effectiveMessageIds.length > 0 ? b.effectiveMessageIds : b.directMessageIds;
+            for (const id of ids) {
+                const ref = byRawRefs[id];
+                if (ref === undefined) continue;
+                const n = refNum(ref);
+                for (let ri = 0; ri < rangeNums.length; ri++) {
+                    const [lo, hi] = rangeNums[ri]!;
+                    if (n >= lo && n <= hi) return ri;
+                }
+            }
+            if (b.startRef !== undefined && b.endRef !== undefined) {
+                const bs = refNum(b.startRef);
+                const be = refNum(b.endRef);
+                for (let ri = 0; ri < rangeNums.length; ri++) {
+                    const [lo, hi] = rangeNums[ri]!;
+                    if (bs <= hi && lo <= be) return ri;
+                }
+            }
+            return -1;
+        };
         for (const b of res.state.blocks) {
             const prev = beforeSummaries.get(b.blockId);
             if (prev === undefined) {
                 touchedBlocks += 1;
-                netDelta += b.compressedTokens - defaultCountTokens(b.summary);
+                const d = b.compressedTokens - defaultCountTokens(b.summary);
+                netDelta += d;
+                const ri = attributeRange(b);
+                if (ri >= 0) { perRangeNet[ri]! += d; perRangeTouched[ri]! += 1; } else unattributedTouched += 1;
             } else if (prev !== b.summary) {
                 touchedBlocks += 1;
-                netDelta += defaultCountTokens(prev) - defaultCountTokens(b.summary);
+                const prevTok = defaultCountTokens(prev);
+                const d = prevTok - defaultCountTokens(b.summary);
+                netDelta += d;
+                refoldTouched += 1;
+                refoldPrevTokens += prevTok;
+                refoldDelta += d;
+                const ri = attributeRange(b);
+                if (ri >= 0) { perRangeNet[ri]! += d; perRangeTouched[ri]! += 1; } else unattributedTouched += 1;
             }
         }
         if (r.blocksCreated > 0 && touchedBlocks > 0 && netDelta <= 0) {
@@ -1661,8 +1705,29 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // "stop calling compress entirely" would wrongly kill legit folds.
             const specKey = normalizedSpecKey(ranges);
             const repeatGuard = recordCompressFailure(ctx.session, specKey);
+            // #8823: disclose the refold overlap and (mixed batches) which
+            // supplied range(s) carry the negative balance — ordinal naming,
+            // no mNNNN refs in model-visible text. Pure new-fold refusals
+            // (refoldTouched === 0, single range) keep the historical
+            // receipt byte-identical.
+            const overlapNote = refoldTouched > 0
+                ? ` Overlap: ${refoldTouched} touched block(s) replace existing summaries totalling ${refoldPrevTokens} token(s) (refold delta ${refoldDelta > 0 ? "+" : ""}${refoldDelta} token(s)${refoldDelta < 0 ? " — refolding them with a longer summary contributes to the growth" : ""}).`
+                : "";
+            let rangeNote = "";
+            if (ranges.length > 1 && unattributedTouched === 0) {
+                const negIdx: number[] = [];
+                let anyPositive = false;
+                for (let ri = 0; ri < ranges.length; ri++) {
+                    if (perRangeTouched[ri]! > 0 && perRangeNet[ri]! <= 0) negIdx.push(ri);
+                    if (perRangeTouched[ri]! > 0 && perRangeNet[ri]! > 0) anyPositive = true;
+                }
+                if (negIdx.length > 0 && anyPositive) {
+                    const ord = (n: number): string => ["1st", "2nd", "3rd"][n] ?? `${n + 1}th`;
+                    rangeNote = ` Negative-balance range(s): the ${negIdx.map((ri) => ord(ri)).join(", ")} range(s) you supplied net <= 0 token(s) while another range netted positive; the batch refuses all-or-nothing and nothing was committed.`;
+                }
+            }
             ctx.log(`[acp-proxy: compress REFUSED ${detail} — no net shrink (net delta=${netDelta} tok across ${touchedBlocks} touched block(s)); state left uncommitted, prefix cache untouched]`);
-            const receipt = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (${netDesc}). Nothing was folded: no block was created and the context prefix/cache were left untouched.${revNote} Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing.${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
+            const receipt = `[Compression refused: no net shrink — the summary you supplied is not smaller than the range it replaces (${netDesc}). Nothing was folded: no block was created and the context prefix/cache were left untouched.${revNote} Do not re-issue this same range and summary; supply a much shorter summary for the range, target a larger span so the summary shrinks it, or continue your task without compressing.${overlapNote}${rangeNote}${repeatGuard !== "" ? " " + repeatGuard : ""}]`;
             return compressResult(receipt, "refused", 0, "gate:no-net-shrink");
         }
         ctx.session.state = res.state;
