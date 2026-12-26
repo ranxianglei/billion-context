@@ -49,29 +49,25 @@ test("recoverEgressBase: healthy flow returns the current point (no degrade, no 
     }
 });
 
-test("recoverEgressBase: an unreplayable tail walks back to the newest healthy point and truncates past it", () => {
+test("recoverEgressBase: an unreplayable tail hard-fails to null (walk-back recovery removed, pending redesign)", () => {
     const H = open();
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
-        // damage the newest point so the serving read notices AND the
-        // full-history replay fails: the newest flow row (op_seq 3 = m2's
-        // I op — op_seq is the dense op page; the message number is the rid
-        // column) gets a payload that does not parse, and a stray
-        // state row without an I twin forces the read onto the rebuild path
+        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
+        recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
+        // damage the newest point so the serving read notices the corruption:
+        // the newest flow row (op_seq 3 = m2's I op) gets a payload that does
+        // not parse, and a stray state row without an I twin forces the read
+        // onto the rebuild path. The full-table-read machinery (walk back to the
+        // newest healthy point, truncate past it, re-materialize the state) was
+        // removed in d245355bf pending a redesign; recoverEgressBase now
+        // hard-fails to null so the caller latches and never serves client bytes
+        // over a log it cannot replay.
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND op_seq = 3`).run('{"x":1}', S);
         H.db.prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 9)`).run(S);
         const got = recoverEgressBase(H.store, S);
-        assert.ok(got !== null);
-        assert.equal(got.degraded, true);
-        assert.equal(got.seq, 2, "newest healthy point = before the corrupt row");
-        assert.equal(got.truncated, 1, "the corrupt row was removed from the flow; the state is re-materialized from the surviving prefix");
-        assert.equal(H.store.egressStateMaxSeq(S), 2, "flow max collapsed to the healthy point");
-        const stateIds = (H.db.prepare(`SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY pos`).all(S) as { msgid: string }[]).map((r) => r.msgid);
-        assert.deepEqual(stateIds, ["egress-system", "m1"], "the state is re-materialized clean — the ghost is gone");
-        // healthy replay still works and records can continue after recovery
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: got.view, conversation: [M("m1", TAG(1) + "alpha"), M("m3", TAG(2) + "gamma")], systemText: "sys", nowMs: 3 });
-        assert.equal(view.length, 3, "system + m1 + m3 after recovery");
+        assert.equal(got, null, "an unreplayable tail returns null — the caller hard-fails and latches; walk-back recovery was removed pending a redesign (d245355bf)");
+        // nothing is truncated — the corrupt rows stay for the operator
+        assert.equal(H.store.egressStateMaxSeq(S), 3, "nothing truncated — the corrupt rows remain for the operator");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });

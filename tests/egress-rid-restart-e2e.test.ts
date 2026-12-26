@@ -80,8 +80,14 @@ const SID = "sess-rid-restart";
 const M = (id: string, text: string, role = "user", contentType?: string) =>
     ({ id, role, text, ...(contentType ? { contentType } : {}) }) as EgressSourceMsg;
 
-/** the live stamp: what the kernel (and therefore the upstream body's
- *  tags) will carry for this exact conversation on this exact store. */
+/** the live stamp: what the record lane stamps for this exact conversation
+ *  on this exact store. #8908: rows bind BY RID ALONE — the conversation
+ *  passed here is the LOG-REBUILT (acp-tagged) core, exactly what
+ *  production's steady turns stamp (the swapped core is rebuildCoreFromLog,
+ *  egress-lane-io.ts requestCore): tagged rows keep their numbers, an
+ *  untagged fresh tail takes the next number above the frontier. Stamping
+ *  the RAW client bytes instead would (correctly) re-issue fresh rids —
+ *  production never stamps raw untagged bytes on a steady turn. */
 const stamps = (st: EgressOpLogStore, msgs: EgressSourceMsg[]): (number | undefined)[] =>
     (stampEgressRids(st, SID, msgs as unknown as BiliMessage[], undefined) as Array<{ ledgerSeq?: number }>).map((m) => m.ledgerSeq);
 
@@ -193,17 +199,22 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         );
         // the LIVE numbers: u1=m00001, a1=m00002, a1#p1=m00003 — exactly
         // the fresh-session kernel values (the stamp IS the kernel space).
-        assert.deepEqual(stamps(st1, t1), [1, 2, 3], "live stamp turn 1: first real message is m00001");
+        assert.deepEqual(stamps(st1, r1), [1, 2, 3], "live stamp turn 1 (log-rebuilt bytes): first real message is m00001");
         assert.deepEqual([m1.byRaw["u1"], m1.byRaw["a1"], m1.byRaw["a1#p1"]], ["m00001", "m00002", "m00003"], "kernel refs turn 1");
         assertNoU("turn 1");
 
-        // turn 2: the tail grows (the client is still alive here)
-        const t2 = [...t1, M("u2", "more")];
+        // turn 2: the tail grows (the client is still alive here). The
+        // conversation the lane stamps is the SWAPPED core: the existing
+        // rows are the log-rebuilt (acp-tagged) bytes r1 — they keep their
+        // numbers — and only the genuinely fresh tail (u2) is raw. Stamping
+        // the raw client bytes instead would re-issue fresh rids for the
+        // whole conversation, which production never does on a steady turn.
+        const t2 = [...r1, M("u2", "more")];
         let { rendered: r2 } = kernelTurn(st1, k1, t2);
         view = recordEgressTurn({ store: st1, sessionId: SID, prev: view, baseSeq: st1.egressStateMaxSeq(SID), conversation: r2, systemText: "SYS", nowMs: 2_000 });
         assert.deepEqual(view.map((r) => r.rid!), [0, 1, 2, 3, 4], "turn 2: u2 takes rid 4");
         assert.equal(k1.byRaw["u2"], "m00004", "kernel refs turn 2: u2 = m00004");
-        assert.deepEqual(stamps(st1, t2), [1, 2, 3, 4], "live stamp turn 2: existing rows keep their numbers, u2 = m00004");
+        assert.deepEqual(stamps(st1, r2), [1, 2, 3, 4], "live stamp turn 2 (log-rebuilt bytes): existing rows keep their numbers, u2 = m00004");
         assertNoU("turn 2");
         const renderedBytesBefore = view.map((r) => [r.rid, r.bytes] as const);
 
@@ -234,14 +245,15 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
             renderedBytesBefore,
             "server restart: the view comes back from disk, rows keep their rids and bytes",
         );
-        assert.deepEqual(stamps(st2, t2), [1, 2, 3, 4], "server restart: the LIVE stamp is byte-identical (m00001..m00004 both sides)");
-
         // the full production loop on the restarted server: resend the
-        // same conversation — the real kernel, cold-seeded, must mint
-        // NOTHING and render byte-identical tags (a byte never changes).
-        let { rendered: r2b, refs: m2 } = kernelTurn(st2, k2, t2);
+        // same conversation. The lane's swapped core is the log-rebuilt
+        // TAGGED bytes (r2) — every row, u2 included, is now existing — so
+        // the cold-seeded kernel must mint NOTHING and render byte-identical
+        // tags (a byte never changes).
+        let { rendered: r2b, refs: m2 } = kernelTurn(st2, k2, r2);
         assert.deepEqual(m2.byRaw, k1.byRaw, "server restart: the real kernel keeps every live number (no re-mint)");
         assert.deepEqual(r2b.map((m) => m.text), r2.map((m) => m.text), "server restart: the rendered bytes are byte-identical");
+        assert.deepEqual(stamps(st2, r2b), [1, 2, 3, 4], "server restart: the LIVE stamp is byte-identical (m00001..m00004 both sides)");
         view = recordEgressTurn({ store: st2, sessionId: SID, prev: st2.egressStateView(SID), baseSeq: st2.egressStateMaxSeq(SID), conversation: r2b, systemText: "SYS", nowMs: 2_500 });
         assert.deepEqual(view.map((r) => [r.rid, r.bytes] as const), renderedBytesBefore, "server restart: the record wrote ZERO changes");
         assertNoU("server restart");
@@ -251,7 +263,9 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // conversation (no pf headers), now with a fresh message at the
         // tail. The prepare layer reads `prev` from the store — exactly
         // like the lane's record call does.
-        const t3 = [...t2, M("u3", "after the client restarted")];
+        // The client resends with a fresh tail (u3). The lane stamps the
+        // swapped core r2 (tagged, existing) + the raw fresh tail u3.
+        const t3 = [...r2, M("u3", "after the client restarted")];
         let { rendered: r3 } = kernelTurn(st2, k2, t3);
         view = recordEgressTurn({
             store: st2, sessionId: SID, prev: st2.egressStateView(SID), baseSeq: st2.egressStateMaxSeq(SID),
@@ -266,9 +280,14 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // The incident's fatal combo: fold + restarted endpoints. The
         // summary takes a FRESH rid above the frontier; the retired range
         // (2..4) stays spent forever; survivors keep bytes AND numbers.
-        const t4 = [M("u1", "hello"), M("sum", "Folded the early exchange", "assistant", "acp_summary"), M("u3", "after the client restarted")];
+        // The fold conversation: survivors (u1, u3) keep their RECORDED
+        // (tagged) bytes — r3[0] and r3[4] — so they bind to their existing
+        // rids; only the summary is a fresh row. #9298: a plain upsert never
+        // retires a range — the compress-fold booking (fold:true) is the ONE
+        // view-path writer that emits D for the covered cells.
+        const t4 = [r3[0]!, M("sum", "Folded the early exchange", "assistant", "acp_summary"), r3[4]!];
         let { rendered: r4 } = kernelTurn(st2, k2, t4);
-        view = recordEgressTurn({ store: st2, sessionId: SID, prev: view, baseSeq: st2.egressStateMaxSeq(SID), conversation: r4, systemText: "SYS", nowMs: 4_000 });
+        view = recordEgressTurn({ store: st2, sessionId: SID, prev: view, baseSeq: st2.egressStateMaxSeq(SID), conversation: r4, systemText: "SYS", nowMs: 4_000, fold: true });
         const sumRow = view.find((r) => r.msgid === "sum");
         assert.ok(sumRow, "the fold recorded its summary row");
         assert.equal(sumRow!.rid!, 6, "the summary takes the next FRESH rid (frontier was 5)");
@@ -292,7 +311,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
             postFoldBytes,
             "restart AFTER compression: the folded view comes back from disk, one byte for the change",
         );
-        assert.deepEqual(stamps(st3, t4), [1, 6, 5], "post-compression stamp: u1=m00001, summary=m00006, u3=m00005 — nothing moved");
+        assert.deepEqual(stamps(st3, r4), [1, 6, 5], "post-compression stamp: u1=m00001, summary=m00006, u3=m00005 — nothing moved");
 
         // the post-fold production loop with a COLD kernel: the retired
         // part (a1#p1) is gone from the seed; nothing re-mints.
@@ -300,13 +319,16 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         assert.equal(k3.byRaw["sum"], "m00006", "post-fold cold seed keeps the summary's number");
         assert.equal(k3.byRaw["a1#p1"], undefined, "post-fold cold seed: the folded part is not addressable any more");
 
-        // and the numbering still auto-increments past the fold
-        const t5 = [...t4, M("u4", "one more")];
+        // and the numbering still auto-increments past the fold. The swapped
+        // core is the folded tagged conversation r4 (u1/sum/u3 all existing);
+        // only the fresh tail u4 is raw, taking rid 7 above the post-fold
+        // frontier 6.
+        const t5 = [...r4, M("u4", "one more")];
         let { rendered: r5 } = kernelTurn(st3, k3, t5);
         view = recordEgressTurn({ store: st3, sessionId: SID, prev: st3.egressStateView(SID), baseSeq: st3.egressStateMaxSeq(SID), conversation: r5, systemText: "SYS", nowMs: 5_000 });
         assert.deepEqual(view.map((r) => r.rid!), [0, 1, 6, 5, 7], "post-fold: u4 takes rid 7 — the retired 2/3/4 are never re-issued");
         assert.equal(k3.byRaw["u4"], "m00007", "post-fold: the real kernel numbers u4 m00007");
-        assert.deepEqual(stamps(st3, t5), [1, 6, 5, 7], "post-fold stamp: the fresh row is m00007, the survivors are untouched");
+        assert.deepEqual(stamps(st3, r5), [1, 6, 5, 7], "post-fold stamp: the fresh row is m00007, the survivors are untouched");
         assert.ok(r5.every((m) => typeof m.text === "string" && m.text.length > 0), "post-fold render: every message carried its rendered bytes");
         const last = r5[r5.length - 1].text as string;
         assert.ok(last.startsWith("<acp ") && last.includes("m00007") && last.endsWith("one more"), `post-fold render: the fresh message carries its m00007 tag (got ${JSON.stringify(last)})`);

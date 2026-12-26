@@ -103,14 +103,12 @@ test("an authority session with an unreadable log fails at once, is remembered, 
     );
     assert.equal(session.metadata["egressFlowUnreadable"], true, "the session is latched");
     assert.equal(session.metadata["egressAuthority"], undefined, "a session that never reached a healthy point is not marked as the authority");
-    const walksAfterFailure = st.walks;
-    assert.ok(walksAfterFailure > 0, "the first failure looked for a healthy point (single full-history pass, 7773)");
     const readsAfterFailure = st.reads;
+    assert.ok(readsAfterFailure > 0, "the first failure attempted to read the log before latching");
 
     // 2. the next request fails again WITHOUT touching the log
     assert.throws(() => resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true }), EgressAuthorityRejectError);
-    assert.equal(st.reads, readsAfterFailure, "no read");
-    assert.equal(st.walks, walksAfterFailure, "no walk-back");
+    assert.equal(st.reads, readsAfterFailure, "no read — the latch short-circuits before the log");
 
     // 3. the operator resets the log: the latch clears and the session bootstraps again
     st.unreadable = false;

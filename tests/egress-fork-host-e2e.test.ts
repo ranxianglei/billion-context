@@ -724,9 +724,14 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // #8887: NO model turn has run since the compress — the booking must
         // already be in the flow + block ledger.
         const flowAfter = ustore.egressStateView("p12");
+        // #9373: in plugin mode the `acp_summary` carrier is a SECOND copy of
+        // the summary (it already rides the wire on the client's compress
+        // tool-call pair), so the fold booking drops it. The #8887 invariant —
+        // the fold is booked AT COMPRESS TIME, not deferred to a later turn —
+        // is carried by the covered-cell D-run and the eg block ledger below,
+        // not by a carrier row.
         const carrier = flowAfter.find((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_"));
-        assert(carrier, "the summary carrier is booked into the flow at compress time (no turn ran)");
-        assert((carrier!.bytes ?? "").includes(SUMMARY), "the carrier row carries the summary bytes");
+        assert(!carrier, "the plugin-mode fold booking drops the redundant summary carrier (#9373)");
 
         // The covered cells (message-2/3/4) are retired; head/tail survive.
         const liveBytes = flowAfter.map((r) => r.bytes ?? "");
@@ -737,16 +742,24 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
 
         // The eg block ledger booked the block at the SAME time (atomic with the flow).
-        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        assert(ledger.some((r) => r.row_type === "I" && r.block_id === "b1"), "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string; payload?: string }>;
+        const b1 = ledger.find((r) => r.row_type === "I" && r.block_id === "b1");
+        assert(b1, "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        // #9373 dropped the redundant acp_summary carrier, so the summary must still
+        // be RETAINED by the block ledger itself (the decompress source). Pin the
+        // CONTENT, not just the block id: a retention regression that lost the
+        // summary text would otherwise stay green.
+        assert.ok(b1.payload && b1.payload.includes(SUMMARY), `the block ledger payload retains the summary content (decompress source), not just the block id — payload: ${(b1.payload ?? "").slice(0, 300)}`);
 
         // The host-observed snapshot now shows the folded conversation.
         const snapAfter = await snapshotFull(h.origin, "p12");
         assert.ok(snapAfter.orderedMessages.length < snap0.orderedMessages.length, `the snapshot shrank after the compress-time fold (${snap0.orderedMessages.length} -> ${snapAfter.orderedMessages.length})`);
-        // The summary is live in the snapshot, wrapped in the kernel's
-        // "[Compressed conversation section]" header — substring, not element
-        // equality (the carrier text is acp-tagged + headered, not bare SUMMARY).
-        assert(snapAfter.messages.some((mm) => (mm.text ?? "").includes(SUMMARY)), "the snapshot shows the fold summary live");
+        // #9373: in plugin mode the summary rides the wire on the client's
+        // compress tool-call pair, NOT an acp_summary carrier message, so the
+        // host snapshot does not render it as a message. The fold is still
+        // visible and booked at compress time: the covered cells are retired and
+        // the head/tail survive (asserted below), and the eg block ledger holds
+        // the block for decompress.
         const snapTexts = snapAfter.messages.map((mm) => bareText(mm.text ?? ""));
         assert(!snapTexts.includes(HISTORY[1]!.content), "the snapshot shows the covered cell retired");
         assert(snapTexts.includes(HISTORY[0]!.content) && snapTexts.includes(HISTORY[4]!.content), "the snapshot shows head/tail live");

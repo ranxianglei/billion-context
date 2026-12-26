@@ -143,7 +143,7 @@ test("egress-on lazy projection: envelope frozen, restart serves the canonical p
         await turn(base1, 5);
         await new Promise((r) => setTimeout(r, 250));
 
-        assert.ok(logs.some((l) => l.includes("egress-serve: served") && l.includes(SID)),
+        assert.ok(logs.some((l) => l.includes("served from the op-log") && l.includes(SID)),
             "the session must actually be served from the op-log");
         // Frozen envelope: the steady saves after the latch must NOT rewrite
         // it (a growing kernel state would grow the file on every save).
@@ -172,7 +172,7 @@ test("egress-on lazy projection: envelope frozen, restart serves the canonical p
         await new Promise((r) => setTimeout(r, 250));
         void t4;
 
-        assert.ok(logs.filter((l) => l.includes("egress-serve: served") && l.includes(SID)).length >= 2,
+        assert.ok(logs.filter((l) => l.includes("served from the op-log") && l.includes(SID)).length >= 2,
             "the restarted process must serve from the op-log too");
         const pre = JSON.parse(seenBodies[2]) as { messages: { role?: string; content?: string }[] };
         const post = JSON.parse(seenBodies[3]) as { messages: { role?: string; content?: string }[] };
