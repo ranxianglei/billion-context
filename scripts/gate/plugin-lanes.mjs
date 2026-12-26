@@ -423,7 +423,7 @@ async function setupLane(agent, recipe) {
           ),
         },
       },
-      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
+      compress: { preserveRecentTokens: 0, ...(agent === "compress-health" ? { minCompressRange: 0 } : {}), ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
       ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
