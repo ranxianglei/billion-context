@@ -423,7 +423,10 @@ async function setupLane(agent, recipe) {
           ),
         },
       },
-      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
+      // compress-health: drop the minCompressRange floor (kernel default 5000,
+      // kernel/src/config.ts) so small post-fold ranges still compress and the lane
+      // keeps booking folds under sustained pressure. Other lanes keep the prod default.
+      compress: { preserveRecentTokens: 0, ...(agent === "compress-health" ? { minCompressRange: 0 } : {}), ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
       ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
