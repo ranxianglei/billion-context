@@ -210,6 +210,13 @@ export const LIVE_FILES = [
     // The child binds no ports, starts no servers — registered for the SPAWN_RE
     // tripwire alone, like the rows above.
     "tests/gate-eg-mode-assert.test.ts",
+    // #9368: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs --min-folds` child against a
+    // mkdtemp synthetic index.db (25 live rids missing from state — FULL
+    // mismatch count + the "(+N more)" overflow marker, the #9431 truncation
+    // fix). The child binds no ports, starts no servers — registered for the
+    // SPAWN_RE tripwire alone, like the rows above.
+    "tests/gate-egress-db-assert-9368.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
