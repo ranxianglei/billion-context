@@ -30,6 +30,10 @@ const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9
 test("claudeLaneIdentity mints a v4 UUID + the exact wire header (#9353)", () => {
   const id = claudeLaneIdentity();
   assert.match(id.sessionId, UUID_V4_RE, "sessionId must be a v4 UUID (--session-id and the transcript scan both require it)");
+  // UUID_V4_RE carries /i (the transcript scanner is case-insensitive), so
+  // pin the lowercase form randomUUID() actually emits — an uppercase
+  // regression would diverge the transcript filename from the wire header.
+  assert.equal(id.sessionId, id.sessionId.toLowerCase(), "minted UUID must be lowercase (transcript filename parity)");
   assert.equal(id.customHeaders, `X-Claude-Code-Session-Id: ${id.sessionId}`);
 });
 
@@ -47,6 +51,12 @@ test("plugin-lanes imports the identity helper from the pure module", () => {
 });
 
 test("claude turn() mints --session-id on the first t1 only, resumes on the retry and after", () => {
+  // The identity header lives in cfgDir/settings.json, which the CLI reads
+  // ONLY when CLAUDE_CONFIG_DIR points there — break this pairing and the
+  // lane silently 400s again (the original #9353 bug) with tests green.
+  // Pin the ctx.env line specifically: the looser /CLAUDE_CONFIG_DIR: cfgDir/
+  // would also match the proxyEnv line and stay green when ctx.env loses it.
+  assert.match(SRC, /ctx\.env = \{ \.\.\.ctx\.baseEnv, CLAUDE_CONFIG_DIR: cfgDir,/);
   // The driver's bounded t1 retry re-calls turn(..., "t1") after a low-scoring
   // first attempt. The transcript already exists by then, and 2.0.76 rejects a
   // duplicate --session-id ("Session ID ... is already in use", exit 1 —
@@ -95,6 +105,10 @@ test("lane R's claude carries the same identity injection (#9353 mirror)", () =>
     "first turn mints --session-id, later turns resume (2.0.76 rejects a duplicate --session-id)");
   // negative: the old identity-less shape must not come back
   assert.doesNotMatch(RL, /if \(claudeTurns > 0\) args\.push\("--continue"\);/);
+  // The in-turn empty-reply retry must NOT re-pass --session-id (2.0.76
+  // exits 1 on a duplicate): it rebuilds the args and resumes with --continue.
+  assert.match(RL, /const retryArgs = agent === "claude" && args\.includes\("--session-id"\)\s*\n\s*\? \["-p", "--continue", args\[args\.length - 1\]\]\s*\n\s*: args;/);
+  assert.match(RL, /r = sh\(bin, retryArgs,/);
 });
 
 test("the server roster + harvest join key read the exact header the lane injects", () => {

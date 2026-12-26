@@ -488,7 +488,15 @@ async function runLane(agent) {
     const wantsContent = opts.expectContent !== false;
     if (r.status === 0 && wantsContent && !String(parsed.final || "").trim()) {
       console.log(`EVIDENCE [${agent}] ${tag}: empty reply despite exit 0 — retrying once`);
-      r = sh(bin, args, { cwd: path.join(laneDir, "work"), env: ctxEnv, timeout: opts.timeout ?? TMO });
+      // #9353: claude's first turn mints the identity via --session-id, and
+      // 2.0.76 exits 1 on a duplicate ("Session ID ... is already in use") —
+      // re-passing the same args would silently break this safety net for
+      // exactly the failure mode it exists for. Attempt 1 exited 0, so the
+      // transcript exists: resume with --continue instead.
+      const retryArgs = agent === "claude" && args.includes("--session-id")
+        ? ["-p", "--continue", args[args.length - 1]]
+        : args;
+      r = sh(bin, retryArgs, { cwd: path.join(laneDir, "work"), env: ctxEnv, timeout: opts.timeout ?? TMO });
       parsed = agent === "dsh" ? parseEvents(r.stdout) : { sid: null, final: r.stdout };
     }
     if (parsed.sid) sid.v = parsed.sid;
