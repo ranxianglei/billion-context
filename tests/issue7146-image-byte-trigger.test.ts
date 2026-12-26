@@ -154,7 +154,7 @@ test("#7146 original-image tool results retain their byte-heavy originals", asyn
 });
 
 for (const plugin of [false, true]) {
-    test(`#7146 real ${plugin ? "plugin" : "proxy"} request sends compressed bytes and keeps originals`, { timeout: 20_000 }, async () => {
+    test(`#7146 real ${plugin ? "plugin" : "proxy"} request forwards original image bytes and keeps them in session`, { timeout: 20_000 }, async () => {
         const fake = await startFakeUpstream("anthropic");
         _setStoreForTest(new SessionStore({ enabled: false }));
         setRegistryForTest({});
@@ -183,7 +183,11 @@ for (const plugin of [false, true]) {
             await response.text();
             const body = fake.requests[0]?.body as { messages?: Array<{ content?: Array<{ type?: string; source?: { data?: string } }> }> } | undefined;
             const forwarded = body?.messages?.flatMap(m => Array.isArray(m.content) ? m.content : []).find(c => c.type === "image");
-            assert.equal(forwarded?.source?.data, pngExpectedBase64);
+            // #9176 (ecb515381): image rescale was removed from the host egress path, so
+            // egress now forwards the ORIGINAL image bytes everywhere (the re-encoded
+            // pngExpectedBase64 is no longer produced here; moving rescale into the kernel
+            // is the planned follow-up). The forwarded bytes therefore equal the input.
+            assert.equal(forwarded?.source?.data, pngBase64);
             const remembered = peekSession(sessionId)?.transient?.pluginMessages;
             assert.ok(remembered);
             assert.ok(remembered.processed.some(m => {

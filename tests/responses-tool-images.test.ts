@@ -257,6 +257,16 @@ async function testProxy(window: number, run: (url: string, forwarded: RequestBo
 }
 
 test("a persisted partial compression block keeps its summary, correct live image and archived original on raw resends", async () => {
+    // #9443: this test replays an idless history and resolves fold ranges through
+    // a FRESH responsesToCore projection looked up in the live session's ref map.
+    // With the egress plane on, the proxy stamps r<rid> ids (store enabled) while
+    // the fresh projection mints different ids, so byRaw[...] misses and the range
+    // refs come back undefined. Pin the plane off BEFORE the store is constructed
+    // (its DDL/identity decisions read the gate) so both sides carry matching
+    // off-plane content-hash ids. The test is about persisted-block semantics,
+    // not the egress plane.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(tmpdir(), "bili-partial-block-"));
     let store = new SessionStore({ enabled: true, dir });
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -327,6 +337,8 @@ test("a persisted partial compression block keeps its summary, correct live imag
             await send(); check();
         }, store);
     } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
         await store.closeQuietlyAsync();
         rmSync(dir, { recursive: true, force: true });
     }
@@ -364,6 +376,13 @@ test("host Responses path forwards tool screenshots without false preflight, in 
 });
 
 test("host preflight includes notes for mixed and image-only tool outputs without sending base64 to the summary model", async () => {
+    // #9443: the preflight fold rescue is a non-egress-on feature; with the
+    // egress plane on and the store disabled (testProxy default), idless rows
+    // carry no referenceable id and the rescue never fires. Pin the plane off so
+    // the off-plane conversion mints content-hash ids the blind view can reference.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try {
     await testProxy(10_000, async (url, forwarded, summaries) => {
         const input = screenshotItems();
         for (let i = 0; i < 13; i++) {
@@ -385,4 +404,8 @@ test("host preflight includes notes for mixed and image-only tool outputs withou
         assert.ok(!summaryInput.includes(imageUrl.slice(22, 80)));
         assert.equal(forwarded.length, 1);
     });
+    } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
+    }
 });

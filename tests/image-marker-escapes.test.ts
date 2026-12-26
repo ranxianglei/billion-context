@@ -82,6 +82,12 @@ test("encoded data URL tokens keep the existing case-insensitive recognition", (
 test("real HTTP preparation archives the same pixels with escaped and literal data URL markers", async () => {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
+    // The egress plane (on by default) mints "" ids for idless messages when the
+    // store is unavailable, so ref-keyed image indexing misses them. This test is
+    // about data-URL marker detection + archiving, not the egress plane — pin the
+    // plane off so the off-plane conversion mints unique content-hash ids.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const upstream = http.createServer(async (request, response) => {
         for await (const _chunk of request) { /* consume the actual forwarded request */ }
         response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ id: "fixture", object: "chat.completion", model: "gpt-fixture", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } }));
@@ -105,6 +111,8 @@ test("real HTTP preparation archives the same pixels with escaped and literal da
             assert.deepEqual(readFileSync(image.path), Buffer.from(PNG, "base64"));
         }
     } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
         proxy.closeAllConnections(); upstream.closeAllConnections();
         await Promise.all([new Promise<void>(resolve => proxy.close(() => resolve())), new Promise<void>(resolve => upstream.close(() => resolve()))]);
     }
