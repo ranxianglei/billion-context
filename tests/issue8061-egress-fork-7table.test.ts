@@ -111,11 +111,11 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
         // it captured (a shared reference would leak the mutation).
         parent.metadata["kstateMarker"] = 99;
         assert.equal(child.metadata["kstateMarker"], 7, "child marker is a fork-time snapshot, not an alias (post-fork parent mutation does not leak)");
-        // (2) in-memory kstate constant: NOT persisted. #9151 keeps kstate
-        // constants in session_ext "kstate:constants" (fold-time only); an unfolded
-        // session has none, so the child reloads with the default and the
-        // in-memory terminalStreak=7 is lost.
-        assert.notEqual(child.state.terminalStreak, 7, "in-memory kstate is not persisted through an unfolded fork (#9151: kstate constants live in session_ext, written at fold time)");
+        // (2) in-memory kstate constant: PERSISTED at fork time. #9438: the
+        // bounded constants get a durable home at every unified ingest (not
+        // fold-only), so an unfolded fork still carries the parent's
+        // terminalStreak=7 into the child's reload.
+        assert.equal(child.state.terminalStreak, 7, "kstate constants persist through an unfolded fork (#9438: ingest-time session_ext write; the #9151 fold-only window is closed)");
         // and the child points back at its origin
         assert.equal(child.metadata["derivedFromSessionId"], "parent-eg", "child records its derivation");
     } finally {
