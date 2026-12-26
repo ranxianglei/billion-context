@@ -43,7 +43,7 @@ import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
-import { CONVERTERS, resolvePromptCacheKey } from "./lane-converters.js";
+import { CONVERTERS, resolvePromptCacheKey, unifyResponsesLaneState } from "./lane-converters.js";
 import { effectivePromptCacheRouting } from "../config.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import { pckKeyAbated } from "../pck-probe.js";
@@ -261,7 +261,14 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         }
         // #3756 snapshot render + #7439 live rid stamp.
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        // #8847: the render lane handing back the inbound array unchanged is the signal
+        // that renderMsgs stays positionally parallel to projection.msgs — the id-space
+        // remap at the outbound patch depends on that (captured before the stamp below).
+        const renderLaneIdle = renderMsgs === msgs;
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
+        // #8847: unify the responses-lane id space (projection h_ → kernel r<rid>) before
+        // toWire patches against it. No-op for the other lanes (laneState undefined).
+        laneState = unifyResponsesLaneState(laneState, renderMsgs, renderLaneIdle, egressSwapApplied);
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));

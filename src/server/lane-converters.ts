@@ -470,6 +470,73 @@ interface ResponsesLaneState {
     originalMessages: BiliMessage[];
 }
 
+/**
+ * #8847: remap a responses projection's id space onto the stamped (r<rid>) ids of
+ * `stampedMsgs`, which must be positionally parallel to `projection.msgs` — the kernel
+ * input after stampEgressRids. patchResponsesInput matches purely by core id, so without
+ * this the h_ projection vs r<rid> kernel messages mismatch and the patch rebuilds every
+ * item via coreToResponses (flattening content arrays, splitting multipart cores) and
+ * reorders no-coreId slots (compaction_trigger hoists from last position). With the remap
+ * the patch reuses the original wire items — the same matching path the plane-off lane
+ * already uses, so the outbound shape is stable across the egress boundary.
+ *
+ * Returns the ORIGINAL projection when nothing changed (plane off → stampedMsgs keeps the
+ * h_ ids, idMap empty), so the plane-off path is byte-identical to before.
+ */
+export function remapProjectionToIdSpace(projection: ResponsesProjection, stampedMsgs: BiliMessage[]): ResponsesProjection {
+    // #8847/#8949: on the egress plane the codec mints NO id, so every core
+    // message in the projection carries the "" (no-identity) marker while the
+    // host-stamped outbound core carries r<rid>. An id-keyed map collapses all
+    // "" entries onto the last stamped id, corrupting every layout slot onto one
+    // message. Map POSITIONALLY instead: responsesToCore pushes each item's cores
+    // onto msgs and emits the matching layout slot in the same walk, so the
+    // layout's core references are in msgs order and projection.msgs[i] <->
+    // stampedMsgs[i] are position-parallel. Requiring equal length makes that
+    // contract explicit; a length mismatch (processing inserted/folded a core)
+    // falls back to the legacy projection rather than mis-mapping.
+    if (projection.msgs.length !== stampedMsgs.length) return projection;
+    if (projection.msgs.every((m, i) => m.id === stampedMsgs[i]?.id)) return projection;
+    let pos = 0;
+    const layout = projection.layout.map((slot) => {
+        if (slot.coreIds) {
+            const coreIds = slot.coreIds.map(() => (pos < stampedMsgs.length ? stampedMsgs[pos++]!.id : ""));
+            return { ...slot, coreIds };
+        }
+        if (slot.coreId !== undefined) {
+            const coreId = pos < stampedMsgs.length ? stampedMsgs[pos++]!.id : slot.coreId;
+            return { ...slot, coreId };
+        }
+        return slot;
+    });
+    const stringInput = projection.stringInput
+        ? { ...projection.stringInput, coreId: stampedMsgs[0]?.id ?? projection.stringInput.coreId }
+        : projection.stringInput;
+    return { ...projection, msgs: stampedMsgs, layout, stringInput };
+}
+
+/**
+ * #8847: main-lane id-space unification for the outbound patch + ordering repair. The
+ * projection keeps the codec's h_ content-hash ids while the kernel (and therefore the
+ * outbound core) carries the stamped r<rid> ids; toWire's patchResponsesInput and
+ * repairResponsesAssistantOrdering both match purely by core id, so the split makes every
+ * slot miss. Remap the projection onto the stamped ids and feed the ordering repair the
+ * stamped view (same space as the kernel output) so both reuse the original wire items —
+ * the matching path the plane-off lane already uses. The remap is only valid when the
+ * render lane was idle (renderMsgs positionally parallel to projection.msgs) and there was
+ * no wholesale swap; otherwise the projection is left as-is (legacy rebuild) while the
+ * ordering repair still gets the stamped view. No-op (returns laneState unchanged) for the
+ * other lanes and for responses incremental-resend turns (no projection).
+ */
+export function unifyResponsesLaneState(laneState: unknown, renderMsgs: BiliMessage[], renderLaneIdle: boolean, wholesaleSwapApplied: boolean): unknown {
+    if (laneState === undefined) return laneState;
+    const ls = laneState as ResponsesLaneState;
+    if (ls.projection === undefined) return laneState;
+    const patchedProjection = renderLaneIdle && !wholesaleSwapApplied
+        ? remapProjectionToIdSpace(ls.projection, renderMsgs)
+        : ls.projection;
+    return { projection: patchedProjection, originalMessages: renderMsgs };
+}
+
 const responsesAdapter: WireLaneAdapter = {
     protocol: "responses",
     dialect: "function",
@@ -729,7 +796,14 @@ export function prepareResponsesCompact(
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
         const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs).messages;
-        let output = patchResponsesInput(projection, processed);
+        // #8847: remap the projection's id space onto the stamped r<rid> ids so the
+        // patch matches and reuses the forged wire items (stable shape, no rebuild).
+        // stampedMsgs is positionally parallel to projection.msgs (no envelope/swap on
+        // this forge path), so the remap is exact; plane off → no-op. The snapshot below
+        // stays on the projection (h_) ids — the patch is the only consumer needing the
+        // unified space.
+        const patchedProjection = remapProjectionToIdSpace(projection, stampedMsgs);
+        let output = patchResponsesInput(patchedProjection, processed);
         if (typeof output === "string") {
             session.state = prevState;
             return base;
