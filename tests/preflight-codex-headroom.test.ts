@@ -108,6 +108,13 @@ test("Codex forwards hard-fitting protected recent content without relaxing it f
     );
     assert.equal(isPreflightFailFast(outcome), false, "protected recent content is forwarded, not refused");
     assert.equal(h.summaryCalls(), 0, "no summaries of protected recent content");
+    // The 0-fold must be the protected zone doing its job, NOT the health bar
+    // silently failing to arm: the payload is over the 90% bar, so the trigger
+    // MUST fire and the walk MUST be entered (it then finds 0 compressible
+    // ranges and forwards). Without this, a bar regression would also show 0
+    // summaries and pass vacuously.
+    assert.ok(h.logs.some((l) => /target reached|compressing before forward|made no progress|forwarding as-is/.test(l)),
+        "the health bar must arm the trigger (a bar regression must not pass as a silent 0-fold)");
     const post = outcome as Prepared;
     assert.equal(estimateCoreMessages(post.processedMessages), estimateCoreMessages(messages), "recent content remains intact");
 });

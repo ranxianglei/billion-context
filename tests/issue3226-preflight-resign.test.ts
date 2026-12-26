@@ -149,6 +149,7 @@ test("#3226 signed lane: preflight summarization egress is re-signed over its ow
         // otherwise the test would pass trivially on a payload that never
         // crossed the window.
         assert.ok(calls.length >= 1, "expected at least one summarization call, got " + calls.length);
+        assert.ok(h.activeBlocks().length > 0, "the re-signed summary must commit a fold block, not just be dispatched");
         assert.equal(isPreflightFailFast(outcome), false, "the signed lane must compress+forward, not fail-fast (pre-fix: 502 preflight_compress_failed on a stale-signature 401)");
         // NO upstream call may have failed signature verification. Pre-fix, the
         // summary call specifically failed with the body-hash mismatch.

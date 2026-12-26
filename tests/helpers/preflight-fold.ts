@@ -42,7 +42,7 @@ export function installFoldTeardown(): void {
     });
 }
 
-export const DEFAULT_SUMMARY_TEXT =
+const DEFAULT_SUMMARY_TEXT =
     "PREFLIGHT SUMMARY: the segment covered a multi-step debugging session. " +
     "Key decisions: chose the preflight approach over lossy truncation because the payload must stay coherent. " +
     "Files touched: src/a.ts:10, src/b.ts:20. Outcome: fixed and verified by tests.";
@@ -173,6 +173,11 @@ function summaryResponse(protocol: FoldProtocol, text: string): unknown {
 }
 
 function buildRequestBody(protocol: FoldProtocol, model: string, messages: CoreMessage[]): string {
+    // NOTE: this builder only feeds prepared.body (the client's inbound wire);
+    // the mock upstream only ever sees bili-built SUMMARIZATION egress
+    // (stream:false), so the stream flag here is informational. Keep it set on
+    // every branch anyway so a future protocol can't be silently misread as a
+    // summary request (#9437 review n1).
     const simple = messages.map((m) => ({ role: m.role, content: m.text }));
     if (protocol === "responses") {
         return JSON.stringify({ model, stream: true, input: simple });
@@ -183,7 +188,7 @@ function buildRequestBody(protocol: FoldProtocol, model: string, messages: CoreM
     if (protocol === "anthropic") {
         return JSON.stringify({ model, stream: true, max_tokens: 1024, messages: messages.map((m) => ({ role: m.role, content: [{ type: "text", text: m.text }] })) });
     }
-    return JSON.stringify({ model, contents: messages.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.text }] })) });
+    return JSON.stringify({ model, stream: true, contents: messages.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.text }] })) });
 }
 
 function requestPath(protocol: FoldProtocol): string {
@@ -204,9 +209,17 @@ export async function makeFoldHarness(options: FoldHarnessOptions): Promise<Fold
 
     const prevEnv = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1"; // eg ON — the whole point of #9319
-
+    // #9437 review m4: restore the env + close the server if setup throws after
+    // the env write (listen failure / assert / config build), so eg never leaks
+    // into the rest of the process.
+    const restoreEnv = (): void => {
+        if (prevEnv === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEnv;
+    };
+    let upstream!: http.Server;
+    try {
     const summaryRequests: string[] = [];
-    const upstream = http.createServer((req, res) => {
+    upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
         req.on("end", () => {
@@ -320,8 +333,7 @@ export async function makeFoldHarness(options: FoldHarnessOptions): Promise<Fold
         await closed;
         req.destroy();
         res.destroy();
-        if (prevEnv === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
-        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEnv;
+        restoreEnv();
     };
 
     const run = async () => {
@@ -382,4 +394,12 @@ export async function makeFoldHarness(options: FoldHarnessOptions): Promise<Fold
         teardown,
         run,
     };
+    } catch (err) {
+        // Setup threw after the env write / server start: do not leak eg-on or a
+        // listening socket into the rest of the process (#9437 review m4).
+        upstream.close();
+        upstream.closeAllConnections?.();
+        restoreEnv();
+        throw err;
+    }
 }

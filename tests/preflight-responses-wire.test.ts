@@ -1,8 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
+import { once } from "node:events";
+import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
 import { responsesToCore, patchResponsesInput, type ResponseInputItem } from "acp-kernel/wire";
-import { estimateRawBodyTokens } from "../src/preflight.ts";
+import { estimateRawBodyTokens, preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 import { isPreflightFailFast, type Prepared } from "../src/server.ts";
+import { createSession } from "../src/session.ts";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { installFoldTeardown, makeFoldHarness } from "./helpers/preflight-fold.ts";
 
 // Issue #9437: egress is default-ON, so a plain e2e request latches the session
@@ -74,6 +79,13 @@ for (const pluginMode of [false, true]) {
                 }
             }
             assert.ok(h.activeBlocks().length > 0, "the fold must commit at least one summary block");
+            // Continuation turn: the session now fits post-fold, so a second
+            // request on the SAME session must not re-trigger summarization
+            // (fold once; continuation turns ride the committed block).
+            const afterFirst = h.summaryCalls();
+            await h.run();
+            assert.equal(h.summaryCalls(), afterFirst,
+                "a continuation turn on the folded session must not re-trigger summarization");
         } finally {
             await h.teardown();
         }
@@ -84,3 +96,65 @@ for (const pluginMode of [false, true]) {
 // dedicated tests/issue7537-preflight-passthrough.test.ts (doomed-payload
 // forward, measured-over-window accept, message-count gate). It is not repeated
 // here: this file's concern is the wire-projection FOLD contract above.
+
+// This test calls preflightCompress (the kernel walk) DIRECTLY, bypassing
+// preflightCompressIfNeeded's egress gate, so it is NOT eg-on dependent and runs
+// as-is under egress default-ON. It pins the wire-projection-savings / epoch-
+// confirmation interaction: while foldEpochConfirmPending is set, the walk's fit
+// judgment must follow the REAL measured wire tokens (measureWireTokens), not the
+// paused-view estimate — paused (hook reports a fitting 10K) must fold nothing,
+// real measure (15K/orig message) must fold. Restored verbatim from the
+// pre-migration file (review M1: it was dropped with no replacement coverage;
+// grep measureWireTokens tests/ had zero hits before this restore).
+test("wire projection savings remain foldable while epoch confirmation is pending", async () => {
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const core = createCore();
+    const messages: CoreMessage[] = Array.from({ length: 24 }, (_, index) => ({
+        id: `wire-message-${index}`, role: index % 2 ? "assistant" : "user", contentType: "text",
+        text: `Evidence ${index}. ` + "Retain the accepted findings and concrete constraints. ".repeat(20),
+    }));
+    const originalIds = new Set(messages.map(message => message.id));
+    const config = defaultConfig(100_000, {
+        preserveRecentMessages: 0, preserveRecentTokens: 0,
+        compress: { minCompressRange: 100, minSummaryLength: 50, maxSummaryLength: 20000 },
+    });
+    const session = createSession("wire-futility");
+    session.stats.requests = 1;
+    session.stats.lastInputTokens = 10_000;
+    session.metadata.foldEpochConfirmPending = true;
+    session.state = core.processTurn({ messages, state: session.state, config,
+        tokenCount: 200_000, renderTags: "text-only" }).state;
+    let calls = 0;
+    const upstream = http.createServer((request, response) => {
+        request.resume();
+        request.on("end", () => {
+            calls++;
+            response.writeHead(200, { "content-type": "application/json" });
+            response.end(JSON.stringify({ output_text: SUMMARY }));
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const address = upstream.address();
+    assert.ok(address && typeof address !== "string");
+    try {
+        const measureWireTokens = (view: CoreMessage[]) => view.reduce((sum, message) =>
+            sum + (originalIds.has(message.id) ? 15_000 : 100), 0);
+        const deps: PreflightDeps = {
+            core, session, config, prompts: defaultPrompts, protocol: "responses",
+            url: `http://127.0.0.1:${address.port}`, model: "fixture", headers: {},
+            measureWireTokens, log: () => {},
+        };
+        const paused = await preflightCompress({ ...deps, measureWireTokens: () => 10_000 }, messages);
+        assert.equal(paused.fitsWindow, true);
+        assert.equal(calls, 0);
+        const result = await preflightCompress(deps, messages);
+        assert.ok(calls > 0);
+        assert.ok(result.compressedRanges > 0);
+        assert.equal(result.fitsWindow, true);
+        assert.equal(result.failure, undefined);
+        assert.ok(session.state.blocks.every(block => block.summary === SUMMARY));
+    } finally {
+        upstream.close(); upstream.closeAllConnections();
+    }
+});

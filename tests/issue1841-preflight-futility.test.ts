@@ -215,13 +215,17 @@ test("#1841 B: mid-walk bail stops before summarizing ranges that cannot change 
     ];
     // Every summary comes back empty (finish_reason=length, no text) → #2832's
     // size-driven classifier keeps it on the halving path, NON-transient. The
-    // verdict is relay-dependent (a healthy relay could still fold the drawn
-    // range), so it stays the retryable 502 — unlike case A's zero-call 413.
+    // exhaustion is relay-dependent (non-deterministic), but NOTHING was committed
+    // (every drawn summary came back empty), so #3918's progressContinues is false
+    // and the 502 is TERMINAL (retryable=false) — a retry would draw the same empty
+    // summaries. (Case A's 413 is also non-retryable, but as deterministic size
+    // doom against a proven wall — a different ground.)
     const h = await foldHarness(messages, { summaryTextFor: () => "" });
     try {
         const result = await h.run();
         assert.ok(isPreflightFailFast(result), `a bailed walk must fail fast, got a forwarded Prepared`);
         assert.equal(result.status, 502, `a bailed walk must answer 502 (got ${result.status}: ${result.message})`);
+        assert.equal(result.retryable, false, "no committed progress (compressedRanges=0) → #3918 progressContinues=false → the 502 is terminal, not retryable");
         assert.match(result.message, /futile round/, `names the futility verdict (got: ${result.message})`);
         assert.ok(h.summaryCalls() >= 1, "the oldest doomed range must have been genuinely tried first");
         assert.ok(h.summaryCalls() <= 3, `only the doomed early range(s) may be drawn before the bail, got ${h.summaryCalls()} call(s) — the gate must stop the walk`);

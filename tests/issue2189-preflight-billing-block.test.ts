@@ -29,9 +29,11 @@ import { installFoldTeardown, makeFoldHarness } from "./helpers/preflight-fold.t
 // summary side-path is no longer observable through the wire. The harness drives
 // preflightCompressIfNeeded directly on a NON-LATCHED session and inspects the
 // summary requests it dispatches — which is exactly what these tests pin (the
-// shape of the summary system block and the 429 retry classification). The
-// main-lane forward carrying the client billing block unchanged is transport
-// behavior covered by the e2e suites, not by the summary side-path.
+// shape of the summary system block and the 429 retry classification). #2189's
+// fix only touched the summary side-path; the main lane is byte pass-through for
+// the inbound body, so the client billing block rides the forward unchanged. The
+// old e2e assertion that pinned that main-lane carry had no non-latching harness
+// equivalent (the harness never forwards) and is deliberately not re-pinned here.
 
 const SUMMARY_TEXT =
     "PREFLIGHT SUMMARY: the segment covered a multi-step debugging session. " +
