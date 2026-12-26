@@ -106,7 +106,7 @@ test("anchor: JSON-escaped quotes inside a string value scan like the wire form"
 
 // ─── B. the streaming resolver (fail-closed) ────────────────────────────────
 
-test("resolveLastAnchor: only the LAST candidate is inspected; malformed/short reads fail closed", () => {
+test("resolveLastAnchor: a foreign LAST candidate falls back to earlier anchors; unprovable reads fail closed", () => {
     const tag = renderAnchorTag(5);
     const bytes = Buffer.from('x'.repeat(10) + tag);
     const read = (off: number, len: number) => bytes.subarray(off, Math.min(off + len, bytes.length));
@@ -114,13 +114,13 @@ test("resolveLastAnchor: only the LAST candidate is inspected; malformed/short r
     assert.deepEqual(resolveLastAnchor([], bytes.length, read), []);
     // well-formed single anchor
     assert.deepEqual(resolveLastAnchor([10], bytes.length, read), [{ rid: 5, pos: 10 }]);
-    // only the LAST candidate matters: an earlier well-formed anchor plus a
-    // malformed last one => the malformed one wins the inspection => []
+    // #9475/F2: a foreign LAST candidate no longer masks an earlier well-formed
+    // anchor — the scan falls back to it (mirroring scanAnchorTags, which skips non-rendered matches). Unprovable reads still fail closed.
     {
         const b = Buffer.from(renderAnchorTag(3) + '<bili-anchor rid="x"></bili-anchor>');
         const read2 = (off: number, len: number) => b.subarray(off, Math.min(off + len, b.length));
-        assert.deepEqual(resolveLastAnchor([0, renderAnchorTag(3).length], b.length, read2), [],
-            "the malformed LAST candidate decides — the earlier well-formed one is never inspected");
+        assert.deepEqual(resolveLastAnchor([0, renderAnchorTag(3).length], b.length, read2), [{ rid: 3, pos: 0 }],
+            "a foreign LAST candidate (non-rendered rid) falls back to the earlier well-formed anchor");
         assert.deepEqual(resolveLastAnchor([0], b.length, read2), [{ rid: 3, pos: 0 }],
             "with only the well-formed candidate, it resolves");
     }

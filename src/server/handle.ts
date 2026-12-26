@@ -991,6 +991,23 @@ async function handleRequest(
                 } catch {
                     parsed = null;
                 }
+                // #9475/F1: a streaming anthropic threads-continue body carries
+                // ONLY the turn's delta and NO <bili-anchor> — identical to the
+                // non-streaming arm's #9214 case below. The streaming probe
+                // already returned null and tripped stripDetected, but this is
+                // NOT a stripping client: route it to the threads assembly path
+                // (sets incrHit.threads) so the noteAnchorStripped guard at the
+                // session-id site sees incrHit.threads !== undefined and does not
+                // mis-flag this session onto the text carrier (#9470 regression).
+                if (
+                    egressPlaneGateOn() &&
+                    protocol === "anthropic" && !bodyParseDeferred &&
+                    parsed !== null && isThreadsBody(parsed) &&
+                    (parsed as { thread?: { type?: string } }).thread?.type === "continue"
+                ) {
+                    const anth = parsed as AnthropicRequestBody;
+                    incrHit = threadsProbeHit(((anth.messages ?? []) as unknown[]), extractSystem(anth.system) ?? "", protocol);
+                }
             }
         } else {
         bodyText = bodyBuffer.toString("utf8");
