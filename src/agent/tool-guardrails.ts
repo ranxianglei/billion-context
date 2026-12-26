@@ -214,7 +214,7 @@ export function repetitionFingerprint(toolName: string, input: unknown): string 
     }
 }
 
-export type RepetitionAction = "none" | "warn" | "final-refuse" | "abort" | "soft-stop" | "hard-abort";
+type RepetitionAction = "none" | "warn" | "final-refuse" | "abort" | "soft-stop" | "hard-abort";
 interface RepetitionDecision {
     action: RepetitionAction;
     count: number;
@@ -325,7 +325,7 @@ function resolveRepetition(g: GuardrailOptions["repetition"]): { enabled: boolea
 // refused compress calls over 3h). Same tracker, same thresholds, same config
 // resolution as the pi lane; the CALLER owns the notice text and the terminal
 // action (this lane family has no ctx.abort() primitive to hand the guard).
-export interface IdenticalCallGuardOutcome {
+interface IdenticalCallGuardOutcome {
     /** false = let the call through ("none"/"warn" actions — "warn" means the
      *  caller should surface its own warning alongside the result). */
     block: boolean;
@@ -334,7 +334,7 @@ export interface IdenticalCallGuardOutcome {
     count: number;
 }
 
-export interface IdenticalCallGuard {
+interface IdenticalCallGuard {
     /** Count one outbound call and decide its fate. On a block the tracker is
      *  cleaned up internally (blocked calls never fire a result — the #5505
      *  pendingStarts invariant the pi lane enforces by hand). */
