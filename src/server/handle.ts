@@ -32,7 +32,8 @@ import { conflictScanEnabled, isDesignBenign, scanClientPlugins, sniffScanClient
 import { recordConflict } from "../conflict-watch.js";
 import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
-import { codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
+import { attachClientEntrySections, attachCodexPromptForge, runClientEntry } from "./client-entry.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -70,7 +71,7 @@ import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, 
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
-import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCall } from "./dsh-compaction-guard.js";
+import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCallDecisive } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
@@ -3203,7 +3204,17 @@ async function handleRequest(
         // fallback (#2193 lesson — 0.3.0 rewrote the wording and a text-only
         // guard is silently blind on every newer dsh).
         const declaredCompactHeader = dshCompactHeaderDeclared(req.headers);
-        if (protocol !== null && (isDshCompactionCall(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
+        // #9389: dsh's 0.3.0 instruction wording ("You are performing a CONTEXT
+        // CHECKPOINT COMPACTION") is BYTE-IDENTICAL to codex's built-in
+        // auto-compact template (that is where dsh copied it from), so on the
+        // Responses wire the text match alone convicted every codex prompt-form
+        // compaction — answered with the dsh 422 instead of reaching the codex
+        // forge (#2372) or forwarding. The wording is therefore not decisive
+        // there (isDshCompactionCallDecisive); a real dsh >= 0.2.x declares the
+        // call with its adapter header, and BOTH declaration branches below stay
+        // armed for every host — identity-by-declaration outranks UA guessing, so
+        // a codex-shaped UA that declares a dsh compaction is still refused.
+        if (protocol !== null && (isDshCompactionCallDecisive(protocol, parsed) || declaredDshCompaction || declaredCompactHeader)) {
             // #6880: the log must state the ACTUAL identification basis — a
             // declared compaction is recognized by declaration even when the
             // INSTRUCTION text has drifted (the exact case this declaration
@@ -3779,6 +3790,11 @@ async function handleRequest(
                 overflowWindow?: number,
                 isReprepare?: boolean,
             ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isReprepare) => {
+                // #9389 client entry: the compaction form detected for this
+                // request (trigger/prompt) — the lane spine consumes it as the
+                // protocol-neutral LaneArgs.compactionForm (skip the compaction
+                // archive + plugin-fold reconcile on a compaction turn).
+                let clientCompactionForm: "trigger" | "prompt" | undefined;
                 const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
                     // #8469: capture the declared msg ids on the first prepare and
                     // re-stamp them on every re-prepare — prepare-* deletes
@@ -3942,6 +3958,7 @@ async function handleRequest(
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
                         identity: responsesIdentity,
+                        compactionForm: clientCompactionForm,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
@@ -3962,38 +3979,30 @@ async function handleRequest(
                     if (wireFamily === "zed" && zedMeta !== undefined) p.zed = { meta: zedMeta };
                     return p;
                 };
-                // #332: codex's native remote-compaction request (trigger form)
-                // is dispatched BEFORE prepare/preflight. When it is not
-                // intercepted, preserve what codex sent except for local bili
-                // compaction markers: a preflight-compressed/rebuilt payload
-                // diverges from codex's local history, non-OpenAI backends 400 the
-                // compaction_trigger item, and folding bili's state as a side
-                // effect of handling codex's own compaction is wrong.
-                // #3686: host policy, not wire profile — declared plugin hosts are exempt.
-                const isCodexCompactTrigger =
-                    protocol === "responses" &&
-                    !responsesCompact &&
-                    isCodexHost(req.headers) &&
-                    hasCompactionTrigger((parsed as ResponsesRequestBody).input);
-                if (isCodexCompactTrigger) {
-                    const mode = codexCompactMode();
-                    const gatePre = codexCompactGatePre(session, reqConfig.modelContextLimit);
-                    if (mode === "intercept" && gatePre) prepared = await runPrepare();
-                    if (prepared) memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
-                    if (prepared?.codexForge) {
-                        return { body: prepared.body, prepared };
-                    }
-                    // runPrepare may have mutated parsed before failing to forge.
-                    // Normalize the original wire input only: fc_bili_* records
-                    // are local summaries, not valid upstream compaction items.
-                    const original = JSON.parse(bodyBuffer.toString("utf8")) as ResponsesRequestBody;
-                    const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
-                    const normalized = replaced + dropped > 0;
-                    const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : bodyBuffer;
-                    const why = mode !== "intercept" ? "BILI_CODEX_COMPACT=pass" : !gatePre ? "gate preconditions not met" : "transform/forge failed";
-                    log("info", `[${session.id}] codex compaction_trigger request not intercepted (${why}) — forwarding ${normalized ? `with bili summaries normalized (replaced=${replaced}, dropped=${dropped})` : "verbatim"} (no preflight, no rebuild, no window clamp)`);
-                    return { body: forwardBody, prepared: null };
-                }
+                // Client entry (#9389 refactor): everything the codex client
+                // protocol forces BEFORE the lane spine — echo normalization,
+                // compaction-form detection, trigger-form local forge dispatch
+                // (#332). The lane spine stays protocol-agnostic; the entry
+                // publishes the detected form for LaneArgs.compactionForm and
+                // owns the forge-answer / verbatim-forward decision.
+                const clientEntry = await runClientEntry({
+                    protocol,
+                    responsesCompact,
+                    parsed: parsed as Record<string, unknown>,
+                    bodyBuffer,
+                    req,
+                    session,
+                    config: reqConfig,
+                    log,
+                    runPrepare,
+                    onPrepared: (p) => {
+                        prepared = p;
+                        memProbe(opts.debug, log, session.id, "prepared", typeof p.body === "string" ? Buffer.byteLength(p.body) : p.body.byteLength);
+                    },
+                    onForm: (f) => { clientCompactionForm = f; },
+                });
+                if (clientEntry.kind === "answered") return { body: clientEntry.body, prepared: clientEntry.prepared };
+                if (clientEntry.kind === "forward") return { body: clientEntry.body, prepared: null };
                 // #3450: ONE wall per request — on the refold path the
                 // prepare/nudge stage must judge against the same window the
                 // preflight stage folds on. min(declared, stated): the
@@ -4010,6 +4019,21 @@ async function handleRequest(
                 }
                 prepared = await runPrepare(isReprepare);
                 memProbe(opts.debug, log, session.id, "prepared", typeof prepared.body === "string" ? Buffer.byteLength(prepared.body) : prepared.body.byteLength);
+                // #9389 client entry, point 1: the PROMPT-form forge attaches
+                // AFTER the pipeline (the gate needs the post-transform state)
+                // and BEFORE the preflight gate below, which reads
+                // prepared.codexForge to skip preflight on a forged turn (#3008).
+                if (clientCompactionForm === "prompt") {
+                    attachCodexPromptForge({
+                        session,
+                        config: reqConfig,
+                        parsed: parsed as ResponsesRequestBody,
+                        stream: (parsed as ResponsesRequestBody).stream === true,
+                        headers: req.headers,
+                        log,
+                        prepared,
+                    });
+                }
                 // #4528: prepare ran the per-turn O(messages) scan passes over
                 // the resent history; yield so UI/API requests queue-drained
                 // during it are served before the (possibly multi-round)
@@ -4193,6 +4217,12 @@ async function handleRequest(
                     }
                     prepared = outcome;
                 }
+                // #9389 client entry, point 2: the compress-loop round-2 rebuild
+                // (relay refreshFolded → pickAdapter) re-renders the same
+                // developer head — hand it the sections the steady wire got.
+                // Post-preflight on purpose: preflight may have re-folded the
+                // history between the steady prepare and this point.
+                attachClientEntrySections({ protocol, responsesCompact, headers: req.headers, prepared, session });
                 // #1266: capture the CLIENT's raw incoming wire AFTER session
                 // binding so the filename carries the session id — INCOMING↔REQ
                 // dumps pair by id for `bili acp-cache diff`. Moved from the

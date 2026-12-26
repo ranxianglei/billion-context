@@ -1,3 +1,5 @@
+import { CODEX_COMPACT_PROMPT_ANCHOR } from "../codex-compact.js";
+
 /**
  * #1729: dsh native compaction-call guard.
  *
@@ -142,12 +144,40 @@ function lastResponsesInputUserText(parsed: unknown): string | undefined {
  * pre-#2360 whitelist returned false for the responses lane before the marker
  * was ever examined. */
 export function isDshCompactionCall(protocol: string | null, parsed: unknown): boolean {
+    return dshCompactionWordingIndex(protocol, parsed) !== undefined;
+}
+
+/** Index into DSH_COMPACTION_INSTRUCTION_PREFIXES the final user message starts
+ * with (undefined = no tracked wording). */
+function dshCompactionWordingIndex(protocol: string | null, parsed: unknown): number | undefined {
     let finalUser: string | undefined;
     if (protocol === "responses") finalUser = lastResponsesInputUserText(parsed);
     else if (protocol === "openai" || protocol === "anthropic") finalUser = lastUserMessageText(protocol, parsed);
-    if (finalUser === undefined) return false;
+    if (finalUser === undefined) return undefined;
     const trimmed = finalUser.trimStart();
-    return DSH_COMPACTION_INSTRUCTION_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+    const index = DSH_COMPACTION_INSTRUCTION_PREFIXES.findIndex((prefix) => trimmed.startsWith(prefix));
+    return index < 0 ? undefined : index;
+}
+
+/** #9389: POSITION in DSH_COMPACTION_INSTRUCTION_PREFIXES of the wording that
+ *  is codex's OWN built-in template
+ * (dsh 0.3.0 copied it byte-for-byte from @openai/codex). On codex's native
+ * wire (Responses) a request whose final user message starts with this wording
+ * cannot be identified as dsh from the text alone — codex itself sends it for
+ * auto-compaction. Every real dsh (>= 0.2.x) also declares the call with its
+ * own adapter header (x-deepseek-harness-compact: 1), so the text fallback
+ * loses nothing there. The 0.2.x wording and the declaration headers stay
+ * decisive everywhere. Derived BY TEXT from the list (never a hard-coded
+ * position): reordering the prefixes cannot silently re-open the 422. */
+export const DSH_CODEX_SHARED_WORDING_INDEX = DSH_COMPACTION_INSTRUCTION_PREFIXES.findIndex((prefix) => CODEX_COMPACT_PROMPT_ANCHOR.startsWith(prefix));
+
+/** Marker-decisive test for the refusal lanes (#9389): like
+ * isDshCompactionCall, except that the codex-shared wording alone is NOT
+ * decisive on the Responses wire. */
+export function isDshCompactionCallDecisive(protocol: string | null, parsed: unknown): boolean {
+    const index = dshCompactionWordingIndex(protocol, parsed);
+    if (index === undefined) return false;
+    return !(protocol === "responses" && index === DSH_CODEX_SHARED_WORDING_INDEX);
 }
 
 /** #2709: raw-ASCII sniff of the instruction marker — the first 48 bytes of
@@ -180,7 +210,10 @@ export const DSH_COMPACTION_MARKER_SNIFFS: readonly string[] =
  * them FIRST makes the guard independent of the INSTRUCTION wording — the
  * #2193 lesson is that a reworded template goes silently blind and
  * permanently loses the substrate. The text list above remains the fallback
- * for installs that stamp no header at all. */
+ * for installs that stamp no header at all — WITH ONE EXCEPTION (#9389): the
+ * 0.3.0 entry that codex copied byte-for-byte is not decisive on codex's own
+ * Responses wire (see DSH_CODEX_SHARED_WORDING_INDEX); everything else in the
+ * list still convicts on every wire. */
 export const DSH_COMPACT_HEADER = "x-deepseek-harness-compact";
 
 /** True when the request declares itself a dsh compaction call via dsh's own
@@ -241,7 +274,10 @@ export async function detectPassthroughDshCompactionCall(
     } catch {
         return false;
     }
-    return isDshCompactionCall(protocol, parsed);
+    // #9389: same narrowing as the refusal lanes — on the Responses wire the
+    // codex-shared wording alone cannot identify dsh (codex sends that exact
+    // template), and a real dsh declares the call anyway.
+    return isDshCompactionCallDecisive(protocol, parsed);
 }
 
 // #2432: dsh compaction-basic's CHECKPOINT FRAMING — the single replacement

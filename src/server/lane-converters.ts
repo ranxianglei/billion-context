@@ -74,7 +74,11 @@ import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import { stampEgressRids } from "./egress-lane-io.js";
-import { stripBiliCompactionItems } from "../codex-compact.js";
+import { codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, stripBiliCompactionItems } from "../codex-compact.js";
+import { filterAbsentSummaries, markCodexForgeReanchor, readCodexHeadSections } from "./codex-forge.js";
+import { joinResponsesSystemSections } from "../responses-system-sections.js";
+import { applyAbsorbView } from "../absorb.js";
+import { markDirty, snapshotMessages, type Session } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
@@ -471,7 +475,7 @@ const responsesAdapter: WireLaneAdapter = {
     dialect: "function",
     imageReserveWire: "responses",
     conversationField: "input",
-    renderStrategy: () => (knobRenderNone() ? "none" : "text-plus-tool-result"),
+    renderStrategy: ({ isCompactionTrigger }) => (knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result"),
     // codex/responses sends NO max_output_tokens on a normal turn. isTitleGen must default to
     // FALSE (egressTinyBudget semantics: absent or 0 → not title-gen, src/server/egress-lane-io.ts:259),
     // else every codex turn is misread as title-gen and tool-injection + egress + stats all get skipped.
@@ -484,6 +488,20 @@ const responsesAdapter: WireLaneAdapter = {
         return typeof v === "number" && v > 0 && v <= 200;
     },
     clampPath: (parsed) => ((parsed as Record<string, unknown>).max_output_tokens !== undefined ? "max_output_tokens" : undefined),
+    // #2372/#9174: the two codex compaction forms ride the same lane as any
+    // other turn; without this the kernel treats a compaction turn as ordinary
+    // history. The compaction FORM itself is protocol-neutral — the client
+    // entry publishes it as LaneArgs.compactionForm and the spine never names
+    // a client; the adapter reports the trigger fact and the fold-warning
+    // suppression it implies.
+    compactionTrigger: (parsed) => hasCompactionTrigger((parsed as { input?: unknown }).input),
+    kernelOptions: ({ isCompactionTrigger }) => ({
+        compactionTrigger: isCompactionTrigger,
+        // The unconditional form (9397) would turn the spine's
+        // `?? isTitleGen` fallback off for EVERY other turn — title-gen lost
+        // its fold-warning suppression; undefined keeps master's behavior.
+        foldWarnSuppressed: isCompactionTrigger ? true : undefined,
+    }),
 
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }) {
         const projection = responsesToCore(parsed as ResponsesRequestBody, { egressPlaneOn: opts.egressPlaneOn });
@@ -506,7 +524,16 @@ const responsesAdapter: WireLaneAdapter = {
         // accumulate in the chain). The ordering repair is a full-view concern;
         // the delta is appended verbatim. Undefined responsesDelta = the existing
         // full protocol (untouched).
-        const delta = a.responsesDelta;
+        // #9389 client entry: captured forged-summary sections ride the head
+        // developer item (AFTER the flow-table row) on a codex turn whose
+        // history no longer echoes the forged handoff. The stash is written by
+        // the client entry on every codex responses turn (echo-suppressed);
+        // filtering against the outbound core drops any section the history
+        // already carries. Fresh sections force CREATE: a delta CONTINUE body
+        // carries no head at all, and the upstream chain cannot hold a digest
+        // it has never seen.
+        const sections = filterAbsentSummaries(readCodexHeadSections(a.session), a.core);
+        const delta = sections.length > 0 ? undefined : a.responsesDelta;
         const isContinue = delta?.mode === "continue" && delta.tailFrom !== undefined;
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
@@ -535,8 +562,19 @@ const responsesAdapter: WireLaneAdapter = {
         // time; here only the system/developer context is skipped — `tools`
         // declarations are stateless in the responses API with no
         // thread_unsupported_request equivalent, so they are kept.)
-        if (a.flowSystem.length > 0 && !isContinue) {
-            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], a.flowSystem, projection?.headRole ?? "developer");
+        // #2372 echo: the captured summary sections render INSIDE the head
+        // developer message, right after the flow-table row. Order differs from
+        // aa89b88^:prepare-responses.ts deliberately: there the digest sat
+        // BEFORE the bili prompts ([systemParts, summaries, compress prompt]),
+        // here it trails them — the flow-table row is the stable head (#9376)
+        // and a per-turn digest cannot be booked into it; outboundSystem already
+        // carries the prompts. Round 2 of the compress loop rebuilds the same
+        // bytes through the shared join.
+        // One head item, never a second developer message, and the divider comes
+        // from the shared module (#6922).
+        const headSections = [a.flowSystem, ...sections].filter((s) => s.length > 0);
+        if (headSections.length > 0 && !isContinue) {
+            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], joinResponsesSystemSections(headSections), projection?.headRole ?? "developer");
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {
@@ -627,18 +665,19 @@ export function materializeDeferredBody(parsed: OpenAIRequestBody, wireOrder: It
   return out as unknown as OpenAIRequestBody;
 }
 
-/** The /responses/compact endpoint. Codex local compaction is removed (clean-lane
- *  directive), so this is now a verbatim passthrough: strip the msgid carriers
- *  (they must never ride the wire) and a bili-forged compaction sentinel (a
- *  no-op now that nothing forges one), then forward the body unchanged. */
+/** The /responses/compact endpoint. #2372/#332: the endpoint form of codex's
+ *  native compaction — when the gate passes, run the same fold pipeline as a
+ *  normal turn and forge the compacted history as {"output": [...]}; otherwise
+ *  forward the body verbatim (still stripped of msgid carriers and of any
+ *  bili-forged compaction sentinel, neither of which may ride the wire). */
 export function prepareResponsesCompact(
     body: Buffer,
     parsed: ResponsesRequestBody,
-    session: import("../session.js").Session,
-    _req: http.IncomingMessage,
-    _core: CompressionCore,
-    _config: Config,
-    _log: (level: string, msg: string) => void,
+    session: Session,
+    req: http.IncomingMessage,
+    core: CompressionCore,
+    config: Config,
+    log: (level: string, msg: string) => void,
 ): Prepared {
     ++session.stats.requests;
     const hadMsgIdFields =
@@ -649,7 +688,7 @@ export function prepareResponsesCompact(
     const cleaned = Array.isArray(parsed.input) ? stripBiliCompactionItems(parsed.input) : parsed.input;
     const stripped = hadMsgIdFields || (Array.isArray(parsed.input) && cleaned.length !== parsed.input.length);
     const forgeBody: ResponsesRequestBody = { ...parsed, input: cleaned };
-    return {
+    const base: Prepared = {
         body: stripped ? Buffer.from(JSON.stringify(forgeBody)) : body,
         session,
         processedMessages: [],
@@ -660,6 +699,65 @@ export function prepareResponsesCompact(
         flowSystem: "",
         resetAfterSuccess: true,
     };
+    // #332: gate preconditions BEFORE the transform — when they fail the
+    // request passes through verbatim without running processTurn (no state
+    // mutation as a side effect of a compact that will not be intercepted).
+    // #3686: host policy, not wire profile — declared plugin hosts are exempt.
+    if (codexCompactMode() !== "intercept" || !isCodexHost(req.headers) || !Array.isArray(parsed.input) || !codexCompactGatePre(session, config.modelContextLimit)) {
+        return base;
+    }
+    // The state commit below is all-or-nothing: every non-forge path restores
+    // the pre-turn state so a passthrough compact is not raced against a
+    // half-applied fold.
+    const prevState = session.state;
+    try {
+        const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneGateOn() });
+        // The forged handoff is one-shot with no tool channel: strip absorb so
+        // no [ACP absorb] instruction bakes into the forged history, and run
+        // the absorb view so absorbed pairs stay hidden in it (wire parity).
+        const compactConfig: Config = { ...config, absorb: undefined, egressPlaneOn: egressPlaneGateOn() };
+        // #8949: codex is idless — the forged handoff must carry server-issued
+        // r<rid> identity before the ARMED kernel (egressPlaneOn) sees it.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
+        session.state = turn.state;
+        // Re-judge the gate on the REAL fold size (#332: pre-flight count is a
+        // lower bound; only a post-turn armed fold may answer locally).
+        if (!codexCompactGate(session, config.modelContextLimit, true)) {
+            session.state = prevState;
+            return base;
+        }
+        const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
+        const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs).messages;
+        let output = patchResponsesInput(projection, processed);
+        if (typeof output === "string") {
+            session.state = prevState;
+            return base;
+        }
+        output = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(output));
+        snapshotMessages(session, projection.msgs);
+        markDirty(session);
+        log("info", `[${session.id}] codex compact intercepted (endpoint); forged history with ${output.length} item(s), upstream not contacted`);
+        // #9389 review: the endpoint answer also rewrites the client's history
+        // without touching the upstream wire tail — force the next turn CREATE.
+        markCodexForgeReanchor(session, log);
+        return { ...base, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
+    } catch (err) {
+        // All-or-nothing: a forge that did not complete leaves no partial state.
+        session.state = prevState;
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
+        // #332 contract, NOT a rule-0 fallback: a compaction we cannot answer
+        // locally must reach upstream verbatim rather than be half-applied or
+        // crash the turn. The forge is a pure local derivation over an already
+        // validated request — if it throws, the request is still well-formed and
+        // upstream can still answer it. State rolls back above, the hard-fault
+        // case re-throws, and the failure is logged loudly here, so this is a
+        // documented pass-through, not a silent error-swallow. (9397 design,
+        // reviewed twice; same loud-log+rollback shape as markCodexForgeReanchor.)
+        log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
+        return base;
+    }
 }
 
 // — routing / identity helpers (pure; consumed by server.ts routing + tests) —

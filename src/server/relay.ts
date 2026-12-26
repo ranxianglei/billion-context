@@ -2752,7 +2752,7 @@ async function forwardCapturedInner(
             // shape is openai-completions) but speaks bare JSONL on the wire.
             const adapter = prepared.commandcode
                 ? createCommandcodeAdapter(parsedReq, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.flowSystem)
-                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive, prepared.flowSystem);
+                : pickAdapter(prepared.protocol, parsedReq, textProtocol, prepared.responsesProjection, prepared.anthropicSystem, absorbActive ? absorbToolName(loopConfig) : undefined, prepared.google, opts.streamErrorShape, prepared.anthropicCacheMarks, prepared.anthropicClientCacheControls, absorbActive, prepared.flowSystem, prepared.codexDeveloperSections);
             // #564/#2627: separator slots for the CURRENT round's body, refreshed
             // by each fold. The loop reads this through `ctx.separatorSlots` so the
             // continuity judge sees the same producer record prepare sees.

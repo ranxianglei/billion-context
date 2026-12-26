@@ -47,6 +47,8 @@ billion-context/
 │   │   ├── lane-decisions.ts     #   Single resolver for per-lane gating decisions (#3417), and the one shared nudge decision (computeNudgeDecision) the four lanes funnel into (#9174)
 │   │   ├── lane-config.ts        #   Shared lane-config helpers: protocol-agnostic config resolution for the orchestration spine (runLane) and the relay (#9174)
 │   │   ├── lane-converters.ts    #   Four-protocol wire converter registry — the conversion layer after the prepare-*/lane-adapter-* deletion (#9174)
+│   │   ├── client-entry.ts       #   Client entry layer: codex echo normalization, compaction-form detection, trigger-form local forge dispatch — the lane spine stays protocol-agnostic (#9389)
+│   │   ├── codex-forge.ts        #   Codex native-compaction forge producer: trigger/prompt/endpoint forms, echoed-item normalization, forged-summary capture and re-anchor stamp (#9389)
 │   │   ├── lane-run.ts           #   THE single protocol-agnostic lane spine: one orchestration for all four wire lanes, called from one place (handle.ts) (#9174)
 │   │   ├── lane-runtime.ts       #   Shared request-pipeline contract for the four wire lanes: what a lane adapter is and must satisfy (#9174)
 │   │   ├── pi-subagent-channel.ts #   Channel fallback for pi-subagent children missing ACP tools (#2268)
@@ -148,6 +150,7 @@ billion-context/
 │   ├── compat-roles.ts           # Wire-compat role rewrite resolution (learn-on-failure)
 │   ├── compat-drop.ts            # compat.dropFields validation
 │   ├── codex-compact.ts          # Codex compact mode intercept/pass (knob-resolved)
+│   ├── responses-system-sections.ts # Responses head developer message section joining — one separator source for the steady turn and the compress-loop round 2 (#6922/#9389)
 │   ├── codex-models.ts           # Codex bundled model-table snapshot
 │   ├── codex-models-snapshot.json # Bundled codex model table data (openai/codex main snapshot)
 │   ├── registry.ts               # models.dev context-window registry (live-first, snapshot floor)

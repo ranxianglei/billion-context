@@ -274,7 +274,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
         const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() };
         const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
-        if (pluginMode && !isTitleGen && !isCompactionTrigger) reconcilePluginFoldCallIds(session, msgs);
+        // #9389 review: the old producer also skipped the fold-call reconcile on
+        // the PROMPT form (aa89b88^ prepare-responses.ts:631 gated it with
+        // !isCompactionTrigger && !hasCompactionPrompt) — a checkpoint turn must
+        // not also fold plugin output into the history it is about to replace.
+        // The client entry publishes the form as the protocol-neutral
+        // LaneArgs.compactionForm; the spine never names a client.
+        if (pluginMode && !isTitleGen && !isCompactionTrigger && a.compactionForm === undefined) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         if (!isTitleGen) noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
@@ -294,7 +300,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: kopts?.modelForDiag ?? model, pluginMode,
-            compactForm: kopts?.compactForm, compactionTrigger: kopts?.compactionTrigger,
+            compactForm: a.compactionForm, compactionTrigger: kopts?.compactionTrigger,
             detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
             retrievals: kopts?.retrievals,
             foldWarnSuppressed: kopts?.foldWarnSuppressed ?? isTitleGen,
@@ -319,12 +325,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         sysParts = [];
         if (clientSystem) sysParts.push(clientSystem);
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        else if (!isTitleGen && renderStrategy !== "none") {
+        // #9389 review: the old prepare-responses skipped EVERY bili standing
+        // prompt on a compaction trigger turn (aa89b88^ prepare-responses.ts:780/786/806)
+        // — the host is asking for its OWN checkpoint, not for our compression
+        // instructions, and injecting them made upstream see two templates.
+        if (laneDecisions.compressSurfaceOn && !isCompactionTrigger) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        else if (!isTitleGen && !isCompactionTrigger && renderStrategy !== "none") {
             const tagsOnly = buildAcpTagsOnlyPrompt(outA.dialect, prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
         }
-        if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
+        if (!isCompactionTrigger && acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
         if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(outA.dialect));
         outboundSystem = sysParts.join("\n\n");

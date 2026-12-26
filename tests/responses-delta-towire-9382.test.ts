@@ -38,7 +38,7 @@ function baseArgs(overrides: Partial<ToWireArgs>): ToWireArgs {
         flowSystem: "",
         tools: undefined,
         parsed: {},
-        session: { id: "sess-towire" },
+        session: { id: "sess-towire", metadata: {} },
         stream: true,
         opts: {},
         config: {},
