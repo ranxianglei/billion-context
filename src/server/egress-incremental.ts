@@ -1047,8 +1047,12 @@ export function assembleIncrementalView(opts: {
         // a tail starting AFTER the fork element would drop its content from BOTH
         // seed and tail (silent loss). Start the tail AT the fork element (offset 0)
         // so the partial genuinely re-enters and re-books - making the F3 comment
-        // true. fork>issued holds here: the offset zeroes only when the fork was the
-        // chosen (dead) cut, i.e. fork>issued, so seed->tail ordering holds.
+        // true. The offset zeroes exactly when the fork's row is dead: a dead row
+        // means the element is unrepresented in the seed, so it MUST re-enter -
+        // regardless of whether the stamp sits ahead of or behind the issued
+        // anchor (in the dead fork<=issued corner the seed may already hold rows
+        // booked after the fork's wire position; re-entering is still the only
+        // non-lossy choice, and the hard-fail paths above keep that corner loud).
         // fork===undefined (tool-call-only reply, no text stamp) keeps the documented
         // F6 crash-window behavior (offset 1 - including it there risks double-booking).
         if (fork !== undefined && findRow(fork) < 0) tailStartOffset = 0;
@@ -1158,7 +1162,8 @@ export function assembleIncrementalView(opts: {
     }
 
     // F-A (reviewer A2): k MUST be the WIRE-ELEMENT offset of the first tail
-    // element (anchorIndex + 1), NOT seed.length (a CORE count). They diverge
+    // element (tailStartIdx - normally anchorIndex + 1, but the #9496 offset-0
+    // re-book starts AT the fork element), NOT seed.length (a CORE count). They diverge
     // whenever the wire carries a leading system/developer element (openai
     // hoists it to systemText but the wire ordinal still counts it) or any
     // multi-core wire element (anthropic tool_use blocks, google multi-part,
