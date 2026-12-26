@@ -794,6 +794,7 @@ export function buildCreateReanchorOps(
  *  not a client trim or a fold), which is exactly the #9298 principle: retirement is
  *  explicit and shaped by the caller's knowledge, not a positional diff. */
 export function buildReconcileOps(
+    sessionId: string,
     prev: EgressViewRow[],
     next: EgressViewRow[],
     ridHighWater: number,
@@ -820,7 +821,7 @@ export function buildReconcileOps(
     // fallback).
     const anchorPos = prev.findIndex((r) => r.rid === anchorRid);
     if (anchorPos < 0) {
-        throw new Error(`buildReconcileOps: anchor rid ${anchorRid} is not a live ledger row — cannot scope the retire`);
+        throw new EgressStateCorruptError(sessionId, `anchor rid ${anchorRid} is not a live ledger row — cannot scope the retire`);
     }
     // The orphan band = the non-system rows AFTER the anchor (the view is op_seq ASC and
     // rids rise with it, so these all carry rid > anchorRid). One D+range over
