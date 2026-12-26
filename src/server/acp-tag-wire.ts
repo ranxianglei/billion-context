@@ -1,3 +1,5 @@
+import { log as loggerLog } from "../logger.js";
+
 /** Responses URL citation offsets refer to the text on the wire. */
 export function shiftResponsesCitation(annotation: unknown, offset: number): boolean {
     if (!annotation || typeof annotation !== "object") return false;
@@ -106,18 +108,37 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
         if (!message) return false;
         // #9475: a stripped session rides the anchor on the TEXT carrier
         // (message.content), which such clients keep on echo — the reasoning
-        // carrier (reasoning_content) is exactly what they drop. Only append to
-        // non-empty STRING content; empty/null/array content degrades to no
-        // anchor (rule-0: never merge into an empty field — an anchor-only
-        // content diverges from the frozen ledger row the way the #9470
-        // MAJOR-1 reasoning_content case does). The detector fires only for a
-        // client OBSERVED stripping the reasoning channel (see
+        // carrier (reasoning_content) is exactly what they drop. The detector
+        // fires only for a client OBSERVED stripping the reasoning channel (see
         // EGRESS_ANCHOR_STRIPPED_KEY): an anchor-keeping host like OpenCode
         // echoes the reasoning anchor and never reaches this branch, so the
         // anchor's visibility here cannot trip the #9470 auto-fold regression.
         if (stripped) {
             const c = message.content;
-            if (typeof c === "string" && c.length > 0) { message.content = c + anchor; return true; }
+            // #9482 §3: the anchor rides EVERY content shape. A tool-call-only
+            // reply carries content:null/"" and MUST still get its anchor —
+            // without it the next probe has no fork point for this reply, and
+            // the old give-up fed the #9301 reconcile a bogus "delivery lost"
+            // on every text-reply -> tool-call-only turn (the reply HAD been
+            // delivered — the client echoed it; only the anchor was missing).
+            // The #9470 MAJOR-1 empty-field rule does NOT apply to CONTENT:
+            // the kernel parser builds a text row only for TRUTHY text
+            // (kernel/src/wire/openai.ts), so an anchor-only content echoes
+            // back, is stripped to "" by the full-parse walk
+            // (src/marker/engine.ts), and produces NO row — matching the
+            // booked tool-call row. reasoning_content IS different: its key
+            // presence is the row's reasoningPresent signal, so an empty-field
+            // merge there diverges from the frozen row and hard-500s (see the
+            // non-stripped branch below). An anchor-only text PART in array
+            // content is spliced whole on echo (engine.ts #9475 text-part
+            // walk), so pushing one here is symmetric too.
+            if (typeof c === "string") { message.content = c + anchor; return true; }
+            if (c === null || c === undefined) { message.content = anchor; return true; }
+            const parts = asArray(c);
+            if (parts) { parts.push({ type: "text", text: anchor }); return true; }
+            // Unexpected content shape (number/boolean/object): rule-0 — a
+            // LOUD give-up, never a silent one.
+            loggerLog("error", `[acp-tag-wire] appendAnchorToWire: openai stripped reply carries unexpected message.content shape (${typeof c}) — anchor does not ride; the next probe falls back to full parse`);
             return false;
         }
         // #9470: reasoning_content — the chat wire's reasoning carrier. A

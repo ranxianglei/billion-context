@@ -79,7 +79,7 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, readLastAnchorRid, noteAnchorStripped, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, readLastAnchorRid, noteAnchorStripped, clearAnchorStripped, isAnchorStripped, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -964,15 +964,24 @@ async function handleRequest(
     if (protocol && bodyLen > 0) {
         if (streamed) {
             // #8966 direction 1/4: the streaming arm. scanStreamed ran after
-            // protocol resolution; run the shared probe core over that scan. The
-            // gate excludes pf/plugin/count-tokens/responses-compact requests, so
-            // those gate fields are their excluded values here.
-            const incrResult = streamScan
+            // protocol resolution; run the shared probe core over that scan.
+            // #9477 review F4: the gate fields carry their REAL values —
+            // /responses/compact is excluded by the gate itself (probeFromScan
+            // returns null on gate.responsesCompact), and count-tokens bodies
+            // stay on the legacy full parse (!countTokens here, mirroring the
+            // non-streaming arm's guard) so a count request's anchor state can
+            // never arm the probe nor trip the stripper detector. pfOwned:false
+            // is the correct value, not an exclusion: pf is forced off under
+            // the eg gate (#8994 — the non-streaming arm's pfProto &&
+            // !egressPlaneGateOn() is false whenever the gate is on, and the
+            // probe only arms under that gate), so the handshake headers
+            // (computed only in the legacy arm below) cannot change this.
+            const incrResult = (!countTokens && streamScan)
                 ? probeStreamedBody(streamScan, streamed, protocol, {
                     protocol,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
-                    responsesCompact: false,
+                    responsesCompact,
                 }, stripDetected)
                 : null;
             if (incrResult !== null) {
@@ -2345,6 +2354,18 @@ async function handleRequest(
         // (and regress #9470 if such a session later does a full-history resend).
         if (stripDetected.detected && incrHit?.threads === undefined && readLastAnchorRid(sessionId) !== undefined) {
             noteAnchorStripped(sessionId);
+        }
+        // #9477 review F2 (self-heal): this request echoed a REAL anchor back
+        // (a non-threads probe HIT) — the client is demonstrably keeping the
+        // carrier. If the session was flagged (possibly a false positive: a
+        // tail-dropping keeping client — single-turn regenerate/edit, or a
+        // compaction that retired every anchored reply), clear the mark so the
+        // anchor returns to the folded reasoning channel (#9470). A mis-flag
+        // now costs at most one text-carrier turn instead of the session.
+        // Mutually exclusive with the note above: a request that trips
+        // stripDetected carries NO anchor, so it can never be a probe HIT.
+        if (incrHit !== undefined && incrHit.threads === undefined && isAnchorStripped(sessionId)) {
+            clearAnchorStripped(sessionId);
         }
         // Tag every downstream log line of THIS request with the session id
         // ([sess=<id>] via AsyncLocalStorage — zero call-site changes across the

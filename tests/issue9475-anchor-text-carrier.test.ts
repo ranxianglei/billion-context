@@ -33,6 +33,7 @@ import {
     type IncrGate,
     isAnchorStripped,
     noteAnchorStripped,
+    clearAnchorStripped,
     EGRESS_ANCHOR_STRIPPED_KEY,
     EGRESS_LAST_ANCHOR_KEY,
 } from "../src/server/egress-incremental.ts";
@@ -213,21 +214,39 @@ test("appendAnchorToWire: stripped=false keeps the #9470 reasoning carrier on ev
     assert.deepEqual(goParts, [{ text: anchor, thought: true }]);
 });
 
-// ─── C. appendAnchorToWire openai stripped: safe degradation ────────────────
+// ─── C. appendAnchorToWire openai stripped: the anchor rides EVERY content shape (#9482 §3) ───
 
-test("appendAnchorToWire: openai stripped degrades to NO anchor on empty/null/array content (never merges into an empty field)", () => {
+test("appendAnchorToWire: openai stripped rides EVERY content shape (#9482 §3 — the openai gap IS the fix)", () => {
     const anchor = renderAnchorTag(7);
-    // empty string content -> no anchor (rule-0: never merge into an empty field)
+    const contentOf = (j: Record<string, unknown>): unknown =>
+        ((j.choices as Array<Record<string, unknown>>)[0].message as Record<string, unknown>).content;
+    // non-empty string content -> append (unchanged behavior)
+    const str: Record<string, unknown> = { choices: [{ message: { content: "hi" } }] };
+    assert.equal(appendAnchorToWire(str, "openai", anchor, true), true);
+    assert.equal(contentOf(str), "hi" + anchor);
+    // empty string content -> anchor-only string (tool-call-only reply shape)
     const empty: Record<string, unknown> = { choices: [{ message: { content: "" } }] };
-    assert.equal(appendAnchorToWire(empty, "openai", anchor, true), false);
-    assert.equal(((empty.choices as Array<Record<string, unknown>>)[0].message as Record<string, unknown>).content, "");
-    // null content -> no anchor
+    assert.equal(appendAnchorToWire(empty, "openai", anchor, true), true);
+    assert.equal(contentOf(empty), anchor);
+    // null content -> anchor-only string
     const nul: Record<string, unknown> = { choices: [{ message: { content: null } }] };
-    assert.equal(appendAnchorToWire(nul, "openai", anchor, true), false);
-    // array content -> no anchor
+    assert.equal(appendAnchorToWire(nul, "openai", anchor, true), true);
+    assert.equal(contentOf(nul), anchor);
+    // message present but content missing -> anchor-only string
+    const noContent: Record<string, unknown> = { choices: [{ message: {} }] };
+    assert.equal(appendAnchorToWire(noContent, "openai", anchor, true), true);
+    assert.equal(contentOf(noContent), anchor);
+    // array content -> an anchor-only TEXT part is pushed (spliced whole on echo)
     const arr: Record<string, unknown> = { choices: [{ message: { content: [{ type: "text", text: "hi" }] } }] };
-    assert.equal(appendAnchorToWire(arr, "openai", anchor, true), false);
-    // no message -> no anchor
+    assert.equal(appendAnchorToWire(arr, "openai", anchor, true), true);
+    const parts = contentOf(arr) as Array<Record<string, unknown>>;
+    assert.equal(parts.length, 2, "the original part is untouched");
+    assert.deepEqual(parts[1], { type: "text", text: anchor });
+    // unexpected shape -> LOUD give-up (rule-0), frame byte-intact
+    const bad: Record<string, unknown> = { choices: [{ message: { content: 42 } }] };
+    assert.equal(appendAnchorToWire(bad, "openai", anchor, true), false);
+    assert.equal(contentOf(bad), 42);
+    // no message at all -> no anchor (nothing to ride on)
     const noMsg: Record<string, unknown> = { choices: [{}] };
     assert.equal(appendAnchorToWire(noMsg, "openai", anchor, true), false);
 });
@@ -355,6 +374,27 @@ test("flag: the stripped mark is per-session (a different session is unaffected)
         noteAnchorStripped(sid);
         assert.equal(isAnchorStripped(sid), true);
         assert.equal(isAnchorStripped("some-other-session"), false, "the mark does not leak across sessions");
+    });
+});
+
+test("flag self-heal (#9477 review F2): clearAnchorStripped un-flags — a mis-flag costs one turn, not the session", () => {
+    // handle.ts clears the mark when a LATER request echoes a real anchor back
+    // (a non-threads probe HIT): the client is demonstrably keeping the
+    // carrier, so the text carrier (#9470 auto-fold regression for a keeping
+    // host) is no longer warranted. The tail-drop false-positive path (a
+    // keeping client that dropped the last anchored reply: single-turn
+    // regenerate/edit) self-heals on the next anchor echo.
+    withMockStore((sid) => {
+        noteAnchorStripped(sid);
+        assert.equal(isAnchorStripped(sid), true);
+        clearAnchorStripped(sid);
+        assert.equal(isAnchorStripped(sid), false, "an echoed real anchor un-flags the session");
+        assert.equal(getStore().getSessionExt(sid, EGRESS_ANCHOR_STRIPPED_KEY), false, "stored as false (no delete in the store; isAnchorStripped tests === true)");
+        // per-session isolation: clearing one leaves another flagged
+        noteAnchorStripped(sid);
+        noteAnchorStripped("some-other-session");
+        clearAnchorStripped(sid);
+        assert.equal(isAnchorStripped("some-other-session"), true);
     });
 });
 
