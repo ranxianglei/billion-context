@@ -62,6 +62,33 @@ test("extra scalar shapes: floats, negatives, exponents, null values", () => {
     assert.equal(JSON.parse(body.slice(r.fieldSpans.get("stop")!.start, r.fieldSpans.get("stop")!.end)), null);
 });
 
+for (const [name, whitespace] of Object.entries({ space: " ", tab: "\t", newline: "\n", carriageReturn: "\r", mixed: " \r\n\t" })) {
+    test(`nested arrays accept JSON ${name} after commas and retain exact spans`, () => {
+        const body = '{"messages":[{"role":"user","content":[{"type":"text","text":"你好🔥"},'
+            + whitespace + '{"type":"text","text":"next"}]}],"stop":["end",' + whitespace + '"done"]}';
+        const parsed = JSON.parse(body);
+        const scan = scanMessagesSpans(body, "all");
+        assert.ok(scan);
+        assert.equal(scan.total, 1);
+        assert.deepEqual(scan.messageSpans.map(({ start, end }) => JSON.parse(body.slice(start, end))), parsed.messages);
+        assert.deepEqual(Object.fromEntries([...scan.fieldSpans].map(([key, { start, end }]) =>
+            [key, JSON.parse(body.slice(start, end))])), parsed);
+    });
+}
+
+for (const number of ["1e+5", "-2.5E+2", "0e+0", "1e-5", "1E5"]) {
+    test(`valid JSON number ${number} remains eligible for the structural scan`, () => {
+        const body = `{"messages":[{"role":"user","content":"hello","metadata":{"value":${number}}}],"max_completion_tokens":${number}}`;
+        const parsed = JSON.parse(body);
+        const scan = scanMessagesSpans(body, "all");
+        assert.ok(scan);
+        assert.deepEqual(scan.messageSpans.map(({ start, end }) => JSON.parse(body.slice(start, end))), parsed.messages);
+        const span = scan.fieldSpans.get("max_completion_tokens");
+        assert.ok(span);
+        assert.equal(body.slice(span.start, span.end), number);
+    });
+}
+
 test("tools array value span covers the whole nested array", () => {
     const body = '{"tools":[{"type":"function","function":{"name":"t1","parameters":{"type":"object"}}},{"type":"function","function":{"name":"t2"}}],"messages":[{"x":1}]}';
     const r = scanMessagesSpans(body, ["tools"]);
@@ -143,6 +170,10 @@ test("rejects malformed bodies (all return null, never throw)", () => {
         ["leading plus number", '{"messages":[{"a":+1}]}'],
         ["dot-leading number", '{"messages":[{"a":.5}]}'],
         ["number then dot", '{"messages":[{"a":1.}]}'],
+        ["exponent with no digits", '{"messages":[],"value":1e+}'],
+        ["double-sign exponent", '{"messages":[],"value":1e++2}'],
+        ["plus-separated numbers", '{"messages":[],"value":1+2}'],
+        ["exponent with decimal point", '{"messages":[],"value":1e+02.3}'],
         ["Infinity", '{"messages":[{"a":Infinity}]}'],
         ["NaN", '{"messages":[{"a":NaN}]}'],
         ["truncated mid object", '{"messages":[{"role":"user"}'],
