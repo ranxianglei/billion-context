@@ -29,9 +29,9 @@ import {
     stashCodexHeadSections,
 } from "./codex-forge.js";
 
-export type ClientLog = (level: string, msg: string) => void;
+type ClientLog = (level: string, msg: string) => void;
 
-export interface ClientEntryArgs {
+interface ClientEntryArgs {
     /** wire protocol label (null = unresolved). Only "responses" carries the
      *  codex native-compaction forms. */
     protocol: string | null;
@@ -61,7 +61,7 @@ export interface ClientEntryArgs {
     onForm: (form: "trigger" | "prompt" | undefined) => void;
 }
 
-export type ClientEntryOutcome =
+type ClientEntryOutcome =
     /** an ordinary turn (or a prompt-form compaction whose forge attaches
      *  after the pipeline) — continue with the normal flow. */
     | { kind: "continue"; form: "trigger" | "prompt" | undefined }
@@ -94,6 +94,14 @@ export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntry
     if (echo.replaced + echo.dropped > 0) {
         log("info", `[${session.id}] codex echo: replaced ${echo.replaced} echoed bili compaction item(s) with summary handoff message(s)${echo.dropped > 0 ? `, dropped ${echo.dropped} summary-less item(s)` : ""}`);
     }
+    // Form detection is deliberately TEXT-BASED, not host-gated: a turn whose
+    // tail user message carries the codex compaction prompt is a compaction-
+    // generation turn whoever sent it, so it skips the #3477 boundary archive and
+    // the plugin-fold reconcile (issue3477-responses-compaction-archive test4
+    // drives exactly this via a pi-plugin host). The FORGE and the summary stash
+    // below ARE host-gated (isCodexHost / buildCodexForge) — a non-codex client
+    // never receives a forged answer; it only gets the compaction-turn
+    // bookkeeping, matching master's text-matched DSH-guard behaviour.
     const form = codexCompactForm((parsed as { input?: unknown }).input);
     onForm(form);
     if (isCodexHost(req.headers)) {

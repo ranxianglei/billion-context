@@ -743,9 +743,18 @@ export function prepareResponsesCompact(
         markCodexForgeReanchor(session, log);
         return { ...base, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
     } catch (err) {
+        // All-or-nothing: a forge that did not complete leaves no partial state.
         session.state = prevState;
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #332 contract, NOT a rule-0 fallback: a compaction we cannot answer
+        // locally must reach upstream verbatim rather than be half-applied or
+        // crash the turn. The forge is a pure local derivation over an already
+        // validated request — if it throws, the request is still well-formed and
+        // upstream can still answer it. State rolls back above, the hard-fault
+        // case re-throws, and the failure is logged loudly here, so this is a
+        // documented pass-through, not a silent error-swallow. (9397 design,
+        // reviewed twice; same loud-log+rollback shape as markCodexForgeReanchor.)
         log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
         return base;
     }

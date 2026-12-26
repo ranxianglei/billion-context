@@ -97,7 +97,7 @@ export function codexForgedSummarySections(session: Session, echoReplaced: numbe
 // Prepared.codexDeveloperSections). session.metadata is the established
 // cross-module channel (lane-run.ts reasoningBlank precedent).
 
-export const CODEX_HEAD_SECTIONS_KEY = "codexHeadSections";
+const CODEX_HEAD_SECTIONS_KEY = "codexHeadSections";
 
 export function stashCodexHeadSections(session: Session, sections: string[]): void {
     session.metadata[CODEX_HEAD_SECTIONS_KEY] = sections;
