@@ -121,6 +121,17 @@ export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntry
         // form: ordinary turn, the stash above serves the adapter.
         return { kind: "continue", form };
     }
+    if (!isCodexHost(req.headers)) {
+        // A non-codex responses client that somehow carries codex's
+        // compaction_trigger vocabulary is not ours to intercept — and the
+        // forward-below fallback exists to protect CODEX's own local history,
+        // which does not apply here. Hand the turn to the ordinary pipeline
+        // exactly as master does for a non-codex host. The text-driven
+        // compactionForm still flags it a compaction turn for the #3477
+        // archive skip (issue3477 test4's host-independent rule); only the
+        // intercept / forge / fallback path is codex-host gated.
+        return { kind: "continue", form };
+    }
     // #332: codex's native remote-compaction request (trigger form) is
     // dispatched before prepare/preflight. When it is not intercepted, keep
     // what codex sent except for local bili compaction markers: a
@@ -149,9 +160,10 @@ export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntry
         });
         if (forged !== undefined) {
             prepared.codexForge = forged;
-            // #2372/#332: the trigger turn's post-compact state reset rides the
-            // same flag the endpoint passthrough uses (relay's rebase schedule).
-            prepared.resetAfterSuccess = true;
+            // No resetAfterSuccess here: the answered path is served locally
+            // (relay's codexForge branch returns before the rebase schedule),
+            // so there is no upstream round to rebase after — same reasoning
+            // as the prompt form's explicit false in attachCodexPromptForge.
             // #9389: a forge turn re-stamps RESPONSES_REANCHOR_KEY inside
             // buildCodexForge — this turn's res-done commit must NOT clear it,
             // or the next turn would CONTINUE onto the pre-compaction chain.
