@@ -5,7 +5,7 @@ import { systemToUser } from "./util.js";
 
 const responsesPartBinding = Symbol("responsesPartBinding");
 type PartBoundMessage = CoreMessage & {
-    [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; sourceId: string };
+    [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; template: BiliMessage };
 };
 
 export function responsesToolImageParts(item: unknown): ResponseContentPart[] | undefined {
@@ -35,18 +35,27 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
     // The layout supplies exact source ownership, including duplicate images.
     // Keep it on the core while it survives rendering; never guess ownership
     // later from text equality or the first image in a multipart carrier.
-    const byId = new Map(projection.msgs.map(message => [message.id, message]));
+    // #8847: on the egress plane the codec mints no ids (every row is ""), so a
+    // by-id lookup collapses a whole multipart carrier onto its last row and
+    // leaves the earlier parts unbound — they then re-emerge as insertions and
+    // the carrier splits into two wire items. The layout references carrier rows
+    // in projection.msgs order, so bind by position instead: exact for both the
+    // content-derived-id and the egress "" id spaces, no id lookup needed.
+    let cursor = 0;
     for (const slot of projection.layout) {
+        const ids = slot.coreIds ?? (slot.coreId !== undefined ? [slot.coreId] : []);
+        const slotMsgs = ids.map(() => projection.msgs[cursor++] as BiliMessage | undefined);
         const source = slot.original;
         if (source.role !== "user" || !Array.isArray(source.content)) continue;
         const parts = source.content as ResponseContentPart[];
         if (!parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) continue;
         const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
-        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
         if (ids.length !== emitted.length) continue;
-        ids.forEach((id, index) => {
-            const message = byId.get(id) as PartBoundMessage | undefined;
-            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
+        emitted.forEach((part, index) => {
+            const message = slotMsgs[index];
+            // #8847: the template is the codec message itself — id-space-agnostic,
+            // so boundProjection needs no re-key (the egress-plane id is "" here).
+            if (message) (message as PartBoundMessage)[responsesPartBinding] = { source, part, template: message };
         });
     }
     for (const message of projection.msgs) {
@@ -168,17 +177,18 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
         runs.set(binding.source, groups);
         previous = bound;
     }
-    const sources = new Map(projection.msgs.map(message => [message.id, message]));
     const replaced = new Set<string>();
     const rebound: BiliMessage[] = [];
     const layout = projection.layout.flatMap(slot => {
         const groups = runs.get(slot.original);
         if (!groups) return [slot];
-        for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
+        for (const id of slot.coreIds ?? (slot.coreId !== undefined ? [slot.coreId] : [])) replaced.add(id);
         return groups.map(group => {
             for (const message of group) {
-                const source = sources.get(message[responsesPartBinding]!.sourceId);
-                if (source) rebound.push({ ...source, id: message.id, text: message.text });
+                // #8847: the binding carries the codec message as its template, so
+                // the base structure is available in any id space (egress "" at
+                // codec time, r<rid> after the host stamp) with no re-key or lookup.
+                rebound.push({ ...message[responsesPartBinding]!.template, id: message.id, text: message.text });
             }
             const ids = group.map(message => message.id);
             return { original: boundCarrier(group), coreId: ids[0], ...(ids.length > 1 ? { coreIds: ids } : {}) };
