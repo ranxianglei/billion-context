@@ -54,6 +54,13 @@ process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-6947-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "full";
+// #9444: this suite pins the OFF-plane content-hash join (stash id == the
+// production codec's re-send derivation, invariants #2/#3). The egress plane is
+// DEFAULT-ON since the 2026-12-09 owner ruling (src/knobs.ts egressPlaneGateOn)
+// and #9271 made baseIdOfCore plane-aware, so on-plane the codec mints "" ids
+// (#8949) and this content-hash join does not hold. Opt the plane out so the
+// suite tests the off-plane identity it was written to pin.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function tmpdir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
