@@ -66,6 +66,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { gateRolloutCfg } from "./rollout-cfg.mjs";
 import { logFirstMatch, logHas, logLastMatch, logMatches, logSize, logUnknownTools, readJsonl } from "./bounded-read.mjs";
+import { claudeLaneIdentity } from "./claude-identity.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -2103,6 +2104,15 @@ export const RECIPES = {
       const port = await freePort();
       const cfgDir = path.join(ctx.laneDir, "claude-cfg");
       fs.mkdirSync(cfgDir, { recursive: true });
+      // #9353: one identity per lane run — the wire header carries it, the
+      // first turn's --session-id names the transcript with it (see
+      // claudeLaneIdentity for why both are needed). The mint flag makes the
+      // driver's bounded t1 retry RESUME the session instead of re-minting:
+      // 2.0.76 rejects a duplicate --session-id ("Session ID ... is already
+      // in use", exit 1 — verified against the pinned build), which would
+      // silently kill the retry path.
+      ctx.claudeIdentity = claudeLaneIdentity();
+      ctx.claudeSessionMinted = false;
       // plugin install bakes ANTHROPIC_BASE_URL (zone port); we override with
       // our own managed block pointing at THIS lane's manual proxy.
       fs.writeFileSync(path.join(cfgDir, "settings.json"), JSON.stringify({
@@ -2111,6 +2121,11 @@ export const RECIPES = {
           ANTHROPIC_API_KEY: "gate-local",
           ANTHROPIC_AUTH_TOKEN: "gate-local",
           DISABLE_AUTO_COMPACT: "1",
+          // #9353: the conversation identity on EVERY request (2.0.76 predates
+          // the native x-claude-code-session-id header; the egress plane is
+          // DEFAULT-ON and rejects identity-less requests — #309 identity
+          // gate — so without this the whole lane 400s before the first fold).
+          ANTHROPIC_CUSTOM_HEADERS: ctx.claudeIdentity.customHeaders,
         },
       }, null, 2));
       ctx.env = { ...ctx.baseEnv, CLAUDE_CONFIG_DIR: cfgDir, BILI_CLAUDE_NATIVE_PORT: String(port) };
@@ -2125,7 +2140,18 @@ export const RECIPES = {
     },
     async turn(ctx, prompt, sid, tag) {
       const args = ["-p"];
-      if (tag !== "t1") args.push("--continue");
+      // #9353: the FIRST t1 attempt mints the session identity (transcript
+      // <uuid>.jsonl + the same UUID on the wire); every later turn — and the
+      // driver's bounded t1 retry, which re-calls with the same tag once the
+      // transcript exists — resumes it. settings.json keeps the same UUID
+      // header on the wire, so egress_flow rows and the transcript scan stay
+      // keyed alike either way.
+      if (tag === "t1" && !ctx.claudeSessionMinted) {
+        ctx.claudeSessionMinted = true;
+        args.push("--session-id", ctx.claudeIdentity.sessionId);
+      } else {
+        args.push("--continue");
+      }
       args.push(prompt);
       const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
@@ -2243,7 +2269,11 @@ RECIPES.claudereview = {
     const first = !ctx.rvTurns;
     ctx.rvTurns = (ctx.rvTurns || 0) + 1;
     const args = ["-p"];
-    if (!first) args.push("--continue");
+    // #9353: rv1 runs fresh under the lane's --session-id identity (same
+    // UUID the wire header carries — see claudeLaneIdentity); later turns
+    // --continue.
+    if (first) args.push("--session-id", ctx.claudeIdentity.sessionId);
+    else args.push("--continue");
     args.push(prompt);
     const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
     // Rescan-until-found, same as codexreview (sid.v may come from the lane's
