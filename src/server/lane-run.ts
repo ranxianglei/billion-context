@@ -503,7 +503,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks, opts, upstreamOrigin };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks, laneState, opts, upstreamOrigin };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,
