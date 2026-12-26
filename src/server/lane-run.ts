@@ -13,11 +13,11 @@
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
-import type { BiliMessage } from "acp-kernel/wire";
+import type { BiliMessage, OpenAIMessage, ResponseInputItem } from "acp-kernel/wire";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
+import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision, warnReasoningPairs, warnResponsesReasoningPairs } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
@@ -39,7 +39,7 @@ import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } 
 import { currentCalibrationFactor } from "../util.js";
 import type { WireProtocol } from "../util.js";
 import { resolveKnownOutputCeiling } from "../server.js";
-import { isStrictReasoningEcho, modelIdOf } from "../strict-echo.js";
+import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
@@ -110,6 +110,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     const incomingMsgIds = parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
+
+    // #762/#1027: strict-echo criterion — ONE evaluation per turn, shared by the
+    // reasoning-blank gate, the decide side-body mirror, and the outbound repair
+    // (learned flag OR deepseek upstream origin OR deepseek model id).
+    const strictEchoArmed = isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed));
 
     // Title-gen detection is per-wire (budget field differs); defaults to max_tokens <= 200.
     const isTitleGen = inA.isTitleGen
@@ -287,7 +292,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const foldCoveredBefore = session.stats.pendingFoldUsage === true ? coveredRealHistoryIds(session.state.blocks) : null;
         const kopts = inA.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen });
         // #9176 reasoning blanking — protocol-agnostic (config-gated kernel twin of host #651).
-        const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed))) : undefined;
+        const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, strictEchoArmed) : undefined;
         // #9176: stash the resolved config on the session so the fold booking
         // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
         // rides the fold, not the per-turn pass (runCorePipeline no longer takes it).
@@ -414,7 +419,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
             } else if (useDecide) {
                 const ranges = turn.nudge.compressibleRanges ?? [];
-                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model });
+                let sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model });
+                // #762/#1479 mirror: the side call shares the upstream — repair the
+                // same rejection class on the side body's conversation array so the
+                // decision call cannot eat the 400 the main request just proved.
+                if (sideBody !== undefined) {
+                    if (outbound === "openai" && Array.isArray(sideBody.messages)) {
+                        sideBody.messages = normalizeStrictEchoReasoning(sideBody.messages as OpenAIMessage[], strictEchoArmed, log, sessionId);
+                    } else if (outbound === "responses" && Array.isArray(sideBody.input)) {
+                        sideBody.input = normalizeStrictEchoResponsesInput(sideBody.input as ResponseInputItem[], strictEchoArmed, log, sessionId);
+                    }
+                }
                 const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
@@ -484,6 +499,31 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
     const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
+
+    // #762/#1479/#2169: strict-echo repair — reconnect after the #9174
+    // clean-lane removal (the four prepare-* monoliths carried this; the pinning
+    // tests are tests/loop-strict-echo.test.ts,
+    // tests/loop-strict-echo-responses.test.ts, tests/reasoning-echo-400.test.ts,
+    // tests/strict-echo-model-criterion.test.ts). The kernel round-trip drops
+    // blank reasoning echoes, so a rebuild can ship assistant tool-call turns
+    // with reasoning_content ABSENT (openai wire) or tool-call runs with no
+    // reasoning item (responses wire) — strict-echo upstreams reject both with
+    // 400 ("The `reasoning_content` in the thinking mode must be passed back to
+    // the API."). Repair BEFORE the sentinel sees the array — a normalized body
+    // must not fire its own canary.
+    if (outbound === "openai") {
+        const wireMessages = rebuilt.messages;
+        if (Array.isArray(wireMessages)) {
+            rebuilt.messages = normalizeStrictEchoReasoning(wireMessages as OpenAIMessage[], strictEchoArmed, log, sessionId);
+            warnReasoningPairs(rebuilt.messages as unknown[], log, sessionId);
+        }
+    } else if (outbound === "responses") {
+        const wireInput = rebuilt.input;
+        if (Array.isArray(wireInput)) {
+            rebuilt.input = normalizeStrictEchoResponsesInput(wireInput as ResponseInputItem[], strictEchoArmed, log, sessionId);
+            warnResponsesReasoningPairs(rebuilt.input as unknown[], log, sessionId);
+        }
+    }
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine
