@@ -1725,6 +1725,24 @@ export function recordEgressFoldDelta(args: {
     // bytes never change, so no U either). Kept so both append paths stamp
     // identically if the invariant ever moves.
     if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
+    // #9414: a fold that BIRTHS blocks must RETIRE ledger rows. The block plane
+    // and the message plane ride the same write (appendEgressTurnBatch), but
+    // D-retirements come ONLY from the delta (deletedIds + absence). If the
+    // ledger births blocks the materialized view does not already hold while the
+    // delta emits no D, the new blocks' coverage does not match the rid-keyed
+    // flow — the fold's message view diverged from the ledger's normed flow and
+    // the blocks would be born WITHOUT retiring the originals (#9414: folded
+    // originals stay alive in egress_flow, the fold-delete convention broken).
+    // Fail loud (rule 0) instead of silently writing orphaned blocks.
+    if (args.blockLedger && typeof args.store.egressBlockView === "function") {
+        const storedBlocks = args.store.egressBlockView(args.sessionId);
+        const birthed = (args.blockLedger.state.blocks ?? []).filter((b) => !storedBlocks.has(b.blockId));
+        if (birthed.length > 0 && !ops.some((op) => op.type === "D")) {
+            throw new EgressInvariantFaultError(
+                `#9414: fold birthed ${birthed.length} block(s) (${birthed.slice(0, 3).map((b) => b.blockId).join(", ")}${birthed.length > 3 ? ", …" : ""}) but the delta retired no ledger rows (no D op) — the blocks' coverage does not match the rid-keyed flow. Refusing to write orphaned blocks; the fold's message view diverged from the ledger's normed flow.`,
+            );
+        }
+    }
     try {
         return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger });
     } catch (err) {
