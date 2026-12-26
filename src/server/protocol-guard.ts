@@ -160,6 +160,33 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // generic siblings.
     "x-request-id",
     "x-request-set-id",
+    // --- DSH 0.3 DeepSeek adapter attribution headers (dsh-llm-deepseek) ---
+    // DSH 0.3's DeepSeek adapter stamps these on every model request
+    // (dsh-llm-deepseek lib/index.js: x-deepseek-harness-user-id,
+    // x-deepseek-harness-session-id, x-deepseek-harness-compact). The adapter
+    // declares its own ADAPTER_HEADERS set of exactly these three names
+    // (dsh-deepseek-llm-api-extensions). On the DSH plugin lane they arrive
+    // alongside x-bili-plugin, and the egress protocol guard 400'd them
+    // ("Non-protocol header(s) rejected: x-deepseek-harness-session-id,
+    // x-deepseek-harness-user-id") in the 0.3.0-rc.2 headless smoke. Allow the
+    // exact three names (no prefix tolerance) so the real adapter passes; DSH's
+    // native lane still keys its conversation on x-bili-plugin-conversation
+    // (src/session-id.ts deliberately ignores the per-process
+    // x-deepseek-harness-session-id).
+    "x-deepseek-harness-user-id",
+    "x-deepseek-harness-session-id",
+    "x-deepseek-harness-compact",
+    // --- DSH 0.3 DeepSeek account-token auth + client identity headers ---
+    // The DSH 0.3 DeepSeek account adapter (dsh-deepseek-account
+    // resolveRequestCredential) sends x-dsh-auth-token (the account inference
+    // credential) plus x-client-platform / x-client-version on account-token
+    // model requests. They are forwarded to the DeepSeek inference origin and
+    // the egress protocol guard 400'd them ("Non-protocol header(s) rejected:
+    // x-client-platform, x-client-version, x-dsh-auth-token") — the DSH 0.3
+    // account lane dies under egress-on without them. Exact names only.
+    "x-dsh-auth-token",
+    "x-client-platform",
+    "x-client-version",
 ]);
 
 /**

@@ -391,6 +391,67 @@ test("allowlist keeps the pf watermark + zcode memory-attribution headers", () =
     }
 });
 
+test("inspectProtocolHeaders tolerates the DSH 0.3 DeepSeek adapter attribution headers", () => {
+    // DSH 0.3's DeepSeek adapter (dsh-llm-deepseek) stamps these three on every
+    // model request; the 0.3.0-rc.2 headless smoke under egress-on was 400'd
+    // with "Non-protocol header(s) rejected: x-deepseek-harness-session-id,
+    // x-deepseek-harness-user-id". They are adapter attribution, not legacy
+    // carriers, so they MUST pass.
+    const tolerated: Record<string, string> = {
+        "x-deepseek-harness-user-id": "user-123",
+        "x-deepseek-harness-session-id": "session-1",
+        "x-deepseek-harness-compact": "1",
+    };
+    assert.deepEqual(inspectProtocolHeaders(tolerated), []);
+});
+
+test("allowlist keeps the DSH 0.3 DeepSeek adapter attribution headers (exact names only)", () => {
+    const mustKeep = [
+        "x-deepseek-harness-user-id",
+        "x-deepseek-harness-session-id",
+        "x-deepseek-harness-compact",
+    ];
+    for (const h of mustKeep) {
+        assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
+    }
+    // No prefix tolerance: a sibling x-deepseek-harness-* header stays rejected.
+    assert.deepEqual(
+        inspectProtocolHeaders({ "x-deepseek-harness-other": "x" }),
+        ["x-deepseek-harness-other"],
+    );
+});
+
+test("inspectProtocolHeaders tolerates the DSH 0.3 DeepSeek account auth + identity headers", () => {
+    // DSH 0.3's DeepSeek account adapter sends the account inference credential
+    // as x-dsh-auth-token plus x-client-platform / x-client-version on
+    // account-token model requests. The egress protocol guard 400'd the real
+    // 0.3 account lane with "Non-protocol header(s) rejected:
+    // x-client-platform, x-client-version, x-dsh-auth-token". They must pass
+    // through to the inference origin (authorization-style credential header).
+    const tolerated: Record<string, string> = {
+        "x-dsh-auth-token": "account-token",
+        "x-client-platform": "desktop-win",
+        "x-client-version": "0.3.0-rc.2",
+    };
+    assert.deepEqual(inspectProtocolHeaders(tolerated), []);
+});
+
+test("allowlist keeps the DSH 0.3 DeepSeek account auth + identity headers (exact names only)", () => {
+    const mustKeep = [
+        "x-dsh-auth-token",
+        "x-client-platform",
+        "x-client-version",
+    ];
+    for (const h of mustKeep) {
+        assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
+    }
+    // No prefix tolerance: sibling x-client-* / x-dsh-* names stay rejected.
+    assert.deepEqual(
+        inspectProtocolHeaders({ "x-client-other": "x", "x-dsh-auth-other": "y" }),
+        ["x-client-other", "x-dsh-auth-other"],
+    );
+});
+
 test("inspectProtocolHeaders pf/zcode prefix tolerance does not over-widen", () => {
     // Negative direction of #3617: a header that merely CONTAINS a family name
     // but does not START with it (or is not the exact x-query-id entry) is still
