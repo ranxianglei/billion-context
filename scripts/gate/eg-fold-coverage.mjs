@@ -18,6 +18,16 @@
 // ---------------------------------------------------------------------------
 import { coverageFingerprint } from "./coverage-fingerprint.mjs";
 
+// #9368: same truncation discipline as egress-db-assert.mjs — collect up to
+// DETAIL_CAP failure entries and mark the overflow instead of silently
+// dropping everything past entry 4.
+const DETAIL_CAP = 20;
+const fmtList = (items, total, sep) => {
+  const shown = items.slice(0, DETAIL_CAP).join(sep);
+  const rest = total - Math.min(items.length, DETAIL_CAP);
+  return rest > 0 ? `${shown} …(+${rest} more)` : shown;
+};
+
 export function checkFoldCoverage(flowRows, blockFlow) {
   const flowByKey = new Map();
   const flowByElement = new Map();
@@ -182,7 +192,7 @@ export function checkFoldCoverage(flowRows, blockFlow) {
     const removed = removedByOp.get(r.op_seq);
     if (!removed) {
       bad++;
-      if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: endpoints do not resolve in replay`);
+      if (badIds.length < DETAIL_CAP) badIds.push(`D op ${r.op_seq}: endpoints do not resolve in replay`);
       continue;
     }
     const target = groupSeq === undefined ? new Set() : blockGroups.get(groupSeq) ?? new Set();
@@ -231,8 +241,8 @@ export function checkFoldCoverage(flowRows, blockFlow) {
     }
     if (outside.length > 0) {
       bad++;
-      if (badIds.length < 4) {
-        badIds.push(`D op ${r.op_seq}: rids outside target ${outside.map((x) => x.rid).slice(0, 4).join(",")}`);
+      if (badIds.length < DETAIL_CAP) {
+        badIds.push(`D op ${r.op_seq}: rids outside target ${fmtList(outside.map((x) => x.rid), outside.length, ",")}`);
       }
     }
   }
@@ -262,7 +272,7 @@ export function checkFoldCoverage(flowRows, blockFlow) {
       return groupSeq === seq;
     })) {
       bad++;
-      if (badIds.length < 4) badIds.push(`block group flow_op_seq ${seq}: no D batch`);
+      if (badIds.length < DETAIL_CAP) badIds.push(`block group flow_op_seq ${seq}: no D batch`);
     }
   }
   return {
@@ -272,6 +282,6 @@ export function checkFoldCoverage(flowRows, blockFlow) {
     note:
     bad === 0
       ? `D batches=${dRows.length} coverage groups=${coverageGroups.size} covered=${covered} flanked=${flanked} carrier=${carrierReplacements} compress=${compressExchanges} part-trim=${partTrims} residue=${residueRetirements}`
-      : badIds.join(" ; "),
+      : fmtList(badIds, bad, " ; "),
   };
 }

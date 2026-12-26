@@ -152,9 +152,19 @@ else console.error(`# note: oc-db absent — ${ocPath || "<no path>"} (${mode} m
 const bili = openRo(biliPath);
 
 const results = [];
+// #9368: same truncation discipline as egress-db-assert.mjs — detail lists
+// capped at DETAIL_CAP entries with a "(+N more)" marker; the record() note
+// cap is large enough that the marker is never eaten.
+const DETAIL_CAP = 20;
+const fmtList = (items, total, sep) => {
+  const shown = items.slice(0, DETAIL_CAP).join(sep);
+  const rest = total - Math.min(items.length, DETAIL_CAP);
+  return rest > 0 ? `${shown} …(+${rest} more)` : shown;
+};
 const record = (name, ok, note) => {
-  results.push({ name, ok, note: String(note).slice(0, 300) });
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${note ? ` — ${String(note).slice(0, 300)}` : ""}`);
+  const text = String(note).slice(0, 4000);
+  results.push({ name, ok, note: text });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${note ? ` — ${text}` : ""}`);
 };
 
 const pad5 = (n) => "m" + String(n).padStart(5, "0");
@@ -275,7 +285,7 @@ if (identity) {
   record(
     "R1 wire-native identity: lifted wire ids ride egress_flow.msgid (no h_ hash, no idless-only ledger)",
     nonSentinel.length > 0 && wireRows.length > 0 && strictWire.length > 0 && degraded.length === 0,
-    `flowRows=${nonSentinel.length} wire=${wireRows.length} knownWire=${strictWire.length} idless=${idless} degraded(h_)=${degraded.length}${degraded.length ? " [" + degraded.slice(0, 4).map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`).join(", ") + "]" : ""}${wireRows.length > 0 && strictWire.length === 0 ? " — wire ids present but NONE in the msg_/fco_/rs_/fc_ space: " + wireRows.slice(0, 4).map((r) => String(r.msgid).slice(0, 24)).join(", ") : ""}`,
+    `flowRows=${nonSentinel.length} wire=${wireRows.length} knownWire=${strictWire.length} idless=${idless} degraded(h_)=${degraded.length}${degraded.length ? " [" + fmtList(degraded.map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`), degraded.length, ", ") + "]" : ""}${wireRows.length > 0 && strictWire.length === 0 ? " — wire ids present but NONE in the msg_/fco_/rs_/fc_ space: " + fmtList(wireRows.map((r) => String(r.msgid).slice(0, 24)), wireRows.length, ", ") : ""}`,
   );
   // R1b: reconcile the lifted ids against the codex rollout JSONL host store
   // (optional --rollout). Every wire msgid on the flow must be an item id the
@@ -312,7 +322,7 @@ if (identity) {
       const rollSet = new Set(rollIds);
       const missing = wireMsgids.filter((m) => !rollSet.has(m));
       record("R1b rollout reconciliation (wire ids ⊆ rollout item ids)", missing.length === 0,
-        `wire=${wireMsgids.length} rolloutItems=${rollIds.length} missing=${missing.length}${missing.length ? " [" + missing.slice(0, 4).join(", ") + "]" : ""}`);
+        `wire=${wireMsgids.length} rolloutItems=${rollIds.length} missing=${missing.length}${missing.length ? " [" + fmtList(missing, missing.length, ", ") + "]" : ""}`);
     }
   }
 } else if (proxy) {
@@ -333,7 +343,7 @@ if (identity) {
   record(
     "R1 proxy identity discipline: plane rows carry no host msgid ('' / carriers only)",
     leaked.length === 0 && nonSentinel.length > 0,
-    `flowRows=${nonSentinel.length} hostMessages=${ocIds.length} idless=${nonSentinel.filter((r) => r.msgid === "").length} carriers=${carriers.length} leaked=${leaked.length}${leaked.length ? " [" + leaked.slice(0, 4).map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`).join(", ") + "]" : ""}`,
+    `flowRows=${nonSentinel.length} hostMessages=${ocIds.length} idless=${nonSentinel.filter((r) => r.msgid === "").length} carriers=${carriers.length} leaked=${leaked.length}${leaked.length ? " [" + fmtList(leaked.map((r) => `rid=${r.rid} msgid=${String(r.msgid).slice(0, 24)}`), leaked.length, ", ") + "]" : ""}`,
   );
 } else {
   // Post-#8804 ("row identity is the server rid") every flow row's msgid is ""
@@ -397,17 +407,19 @@ if (identity) {
     const mism = [];
     live.forEach((v, pos) => {
       const s = stateByRid.get(v.rid);
-      if (!s) { if (mism.length < 4) mism.push(`live rid ${v.rid} missing from state`); return; }
-      if (s.msgid !== v.msgid) { if (mism.length < 4) mism.push(`rid ${v.rid} msgid ${s.msgid} != flow ${v.msgid}`); return; }
-      if ((s.part_num ?? null) !== (v.part_num ?? null)) { if (mism.length < 4) mism.push(`rid ${v.rid} part_num mismatch`); return; }
-      if (s.pos !== pos) { if (mism.length < 4) mism.push(`rid ${v.rid} pos ${s.pos} != replay ${pos}`); return; }
-      if (s.op_seq !== v.op_seq) { if (mism.length < 4) mism.push(`rid ${v.rid} op_seq ${s.op_seq} != writing op ${v.op_seq}`); }
+      // #9368: collect ALL mismatches (the old length<4 cap made the
+      // mismatch= count under-report); the DISPLAY is capped instead.
+      if (!s) { mism.push(`live rid ${v.rid} missing from state`); return; }
+      if (s.msgid !== v.msgid) { mism.push(`rid ${v.rid} msgid ${s.msgid} != flow ${v.msgid}`); return; }
+      if ((s.part_num ?? null) !== (v.part_num ?? null)) { mism.push(`rid ${v.rid} part_num mismatch`); return; }
+      if (s.pos !== pos) { mism.push(`rid ${v.rid} pos ${s.pos} != replay ${pos}`); return; }
+      if (s.op_seq !== v.op_seq) { mism.push(`rid ${v.rid} op_seq ${s.op_seq} != writing op ${v.op_seq}`); }
     });
     const extra = stateRows.filter((s) => !live.some((x) => x.rid === s.rid));
     record(
       "R2 egress_state == egress_flow replay (per-row rid+msgid+part_num+pos+op_seq, folded or not)",
       !corrupt && mism.length === 0 && extra.length === 0,
-      corrupt || `D-rows=${dRows.length} live=${live.length} state=${stateRows.length} mismatch=${mism.length} extra=${extra.length}${mism.length ? ": " + mism.join("; ") : ""}`,
+      corrupt || `D-rows=${dRows.length} live=${live.length} state=${stateRows.length} mismatch=${mism.length} extra=${extra.length}${mism.length ? ": " + fmtList(mism, mism.length, "; ") : ""}`,
     );
   }
 }
@@ -472,7 +484,7 @@ if (identity) {
   record(
     "R3b block I coveredRanges join real flow rids (#9120 shape)",
     bad.length === 0,
-    bad.length === 0 ? `checked ${checked} block I row(s)${checked === 0 ? " (no folds this session — vacuous)" : ""}` : bad.slice(0, 4).join(" ; "),
+    bad.length === 0 ? `checked ${checked} block I row(s)${checked === 0 ? " (no folds this session — vacuous)" : ""}` : fmtList(bad, bad.length, " ; "),
   );
 }
 
@@ -497,7 +509,7 @@ if (identity) {
   record(
     "R4 autoincrement ids dense (flow rids from 0, op_seq from 1, no holes, no duplicate I rids)",
     ridOk && opOk,
-    `rows=${flowRows.length} rids=${rids.length} range=[${rids[0] ?? "-"}..${rids[rids.length - 1] ?? "-"}]${holes.length ? " holes: " + holes.join(", ") : ""}${dupRids.length ? ` DUPLICATE I rids: ${dupRids.slice(0, 6).join(",")}` : ""}${opGap >= 0 ? ` op_seq gap before ${opGap}` : ""}${flowRows.length === 0 ? " — NOTHING RECORDED" : ""}`,
+    `rows=${flowRows.length} rids=${rids.length} range=[${rids[0] ?? "-"}..${rids[rids.length - 1] ?? "-"}]${holes.length ? " holes: " + holes.join(", ") : ""}${dupRids.length ? ` DUPLICATE I rids: ${fmtList(dupRids, dupRids.length, ",")}` : ""}${opGap >= 0 ? ` op_seq gap before ${opGap}` : ""}${flowRows.length === 0 ? " — NOTHING RECORDED" : ""}`,
   );
 }
 
@@ -512,16 +524,19 @@ if (proxy || identity) {
   // premise: its REPLY rows are idless exactly like the proxy lane's (the lift
   // carries REQUEST ids; server replies are not host-minted).
   const idlessRows = flowI.filter((r) => !sysSentinel(r) && r.msgid === "");
+  // #9368: keep the FULL unkeyed count (the old length<6 collection cap made
+  // unkeyed= under-report); the displayed list is capped instead.
+  let unkeyedTotal = 0;
   const unkeyed = [];
   for (const r of idlessRows) {
     const j = bytesJson(r.bytes);
     const id = j ? j.id : undefined;
-    if (typeof id !== "string" || id.length === 0) { if (unkeyed.length < 6) unkeyed.push(`rid=${r.rid}`); }
+    if (typeof id !== "string" || id.length === 0) { unkeyedTotal++; if (unkeyed.length < DETAIL_CAP) unkeyed.push(`rid=${r.rid}`); }
   }
   record(
     `R5 every idless flow row carries its core id in bytes (citation-space key, ${mode})`,
-    idlessRows.length > 0 && unkeyed.length === 0,
-    `checked=${idlessRows.length} unkeyed=${unkeyed.length}${unkeyed.length ? " [" + unkeyed.join(", ") + "]" : ""}`,
+    idlessRows.length > 0 && unkeyedTotal === 0,
+    `checked=${idlessRows.length} unkeyed=${unkeyedTotal}${unkeyedTotal ? " [" + fmtList(unkeyed, unkeyedTotal, ", ") + "]" : ""}`,
   );
 } else {
   const bytesText = (b) => {
@@ -552,17 +567,19 @@ if (proxy || identity) {
     const j = bytesJson(r.bytes);
     return !!j && STAMPED_TYPES.has(typeof j.contentType === "string" ? j.contentType : "");
   });
+  // #9368: full totals via separate counters; displayed lists capped at DETAIL_CAP.
+  let missingTotal = 0, mismatchedTotal = 0;
   const missing = [];
   const mismatched = [];
   for (const r of realRows) {
     const m = tagRe.exec(bytesText(r.bytes));
-    if (!m) { if (missing.length < 6) missing.push(`rid=${r.rid}`); continue; }
-    if (m[1] !== pad5(r.rid)) { if (mismatched.length < 6) mismatched.push(`rid=${r.rid} tag=${m[1]}`); }
+    if (!m) { missingTotal++; if (missing.length < DETAIL_CAP) missing.push(`rid=${r.rid}`); continue; }
+    if (m[1] !== pad5(r.rid)) { mismatchedTotal++; if (mismatched.length < DETAIL_CAP) mismatched.push(`rid=${r.rid} tag=${m[1]}`); }
   }
   record(
     "R5 every stamped flow row carries acp tag == m+rid (pad5)",
-    realRows.length > 0 && missing.length === 0 && mismatched.length === 0,
-    `checked=${realRows.length} missingTag=${missing.length}${missing.length ? " [" + missing.join(",") + "]" : ""} wrongTag=${mismatched.length}${mismatched.length ? " [" + mismatched.join(",") + "]" : ""}`,
+    realRows.length > 0 && missingTotal === 0 && mismatchedTotal === 0,
+    `checked=${realRows.length} missingTag=${missingTotal}${missingTotal ? " [" + fmtList(missing, missingTotal, ",") + "]" : ""} wrongTag=${mismatchedTotal}${mismatchedTotal ? " [" + fmtList(mismatched, mismatchedTotal, ",") + "]" : ""}`,
   );
 }
 
@@ -624,7 +641,7 @@ if (proxy || identity) {
   const uRowsAll = flowRows.filter((r) => r.row_type === "U");
   const uSystem = uRowsAll.filter(sysSentinel);
   const uNonSystem = uRowsAll.filter((r) => !sysSentinel(r));
-  const uDetail = (rows) => rows.slice(0, 6).map((r) => `op_seq=${r.op_seq} rid=${r.rid} msgid=${String(r.msgid).slice(0, 16)}`).join(", ");
+  const uDetail = (rows) => fmtList(rows.map((r) => `op_seq=${r.op_seq} rid=${r.rid} msgid=${String(r.msgid).slice(0, 16)}`), rows.length, ", ");
   if (proxy || identity) {
     const parts = [];
     if (uNonSystem.length) parts.push(`non-system [${uDetail(uNonSystem)}] — generation/echo drift leaked into the op log`);
@@ -662,7 +679,7 @@ if (proxy || identity) {
     Boolean(debugRows) && debugRows.length > 0 && leakedHeaders.length === 0,
     debugRows === null
       ? "egress_debug table missing — plane OFF? (the table is created only when egressPlane is on)"
-      : `debug rows=${debugRows.length}${leakedHeaders.length ? ` — PLUGIN HEADERS LEAKED on ${leakedHeaders.length} row(s): ${leakedHeaders.slice(0, 2).map((r) => String(r.url).slice(0, 60)).join(" | ")}` : " — no x-bili-plugin/x-bili-env/x-bili-msg-ids header on any recorded request"}`,
+      : `debug rows=${debugRows.length}${leakedHeaders.length ? ` — PLUGIN HEADERS LEAKED on ${leakedHeaders.length} row(s): ${fmtList(leakedHeaders.map((r) => String(r.url).slice(0, 60)), leakedHeaders.length, " | ")}` : " — no x-bili-plugin/x-bili-env/x-bili-msg-ids header on any recorded request"}`,
   );
 }
 
