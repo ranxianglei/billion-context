@@ -3,7 +3,7 @@ import { openaiToCore, anthropicToCore, detectWireFormat } from "acp-kernel/wire
 import type { CoreMessage } from "acp-kernel";
 import { stripRawStage } from "../marker/engine.js";
 import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
-import { hashId } from "../util.js";
+import { hashId, normalizeAcpText as normalizeAcpTextCore } from "../util.js";
 import { ACP_NAME_ALT } from "../loop/tag-echo-filter.js";
 
 /**
@@ -363,10 +363,11 @@ export function matchForkPrefix(core: CoreMessage[], identities: ForkIdentity[])
  *  (role,text) compare mismatches at position 0 even when the child genuinely
  *  inherits the parent's prefix — adoption degrades "no prefix match" and the
  *  child never registers (404 PARENT_NOT_FOUND). Strip acp tags + trim on BOTH
- *  sides before comparing. Mirrors the server-side normalizeAcpText in
- *  src/fork-adoption.ts so the two stay in lockstep. Null text stays null. */
+ *  sides before comparing. The tag-strip core is the shared normalizeAcpText in
+ *  src/util.ts — the same one fork adoption hashes the parent's egress rows
+ *  with — so the two cannot drift. Null text stays null. */
 function normalizeAcpText(text: string | null | undefined): string | null {
-    return text == null ? null : text.replace(/<acp\b[^>]*>[\s\S]*?<\/acp>\n?/g, "").trim();
+    return text == null ? null : normalizeAcpTextCore(text);
 }
 
 /** #5509: longest prefix of `core` matching the snapshot's per-message rows by

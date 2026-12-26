@@ -2508,7 +2508,9 @@ async function handleRequest(
                 //  identity from the op log, not the content-chain map. Note a
                 //  MINIMAL anchor anyway (#9438) so resume detection works —
                 //  findResumeParent matches on depth+tailHash only — but keep
-                //  the tail-fragment detail and full per-item window out, so
+                //  the tail-fragment detail and the per-item window (trimmed to
+                //  a 16-item tail that diagnoseResumeMiss samples for divergence
+                //  reporting; resume matching never reads itemHashes) out, so
                 //  the heavy prefix-affinity blob stays out of an eg database.
                 //  Anonymous clients keep the full fingerprint (no other
                 //  identity source; availability outranks retirement).

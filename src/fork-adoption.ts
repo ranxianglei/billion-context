@@ -6,8 +6,7 @@ import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { replaceBiliCompactionItems } from "./codex-compact.js";
 import { peekSession, markDirty, reserveRefsThrough, type Session } from "./session.js";
 import { getStore } from "./persist.js";
-import { stampEgressRids } from "./server/egress-lane-io.js";
-import type { WireProtocol } from "./util.js";
+import { normalizeAcpText, type WireProtocol } from "./util.js";
 
 /**
  * Fork block-adoption (#629): when an anonymous client's history diverges in
@@ -100,7 +99,7 @@ interface ForkAdoptionPlan {
  *  in-place marking (prepareResponses's `__bili_inplace_sysdev`) is
  *  deliberately NOT replicated: marked or hoisted, those items contribute
  *  no core message either way, so the id set is identical. */
-export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown, sessionId?: string): CoreMessage[] | null {
+export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): CoreMessage[] | null {
     if (!SUPPORTED.has(protocol)) return null;
     const clone = structuredClone(parsed) as Record<string, unknown>;
     let msgs: BiliMessage[];
@@ -123,18 +122,6 @@ export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown, se
             ? openaiToCore(clone as Parameters<typeof openaiToCore>[0]).msgs
             : anthropicToCore(clone as Parameters<typeof anthropicToCore>[0]).msgs;
     }
-    // #9438: when the egress plane is ON the kernel rewrites content-hash ids
-    // (h_) to server row-ids (r<rid>) on the processTurn input (stampEgressRids,
-    // server.ts:3451 / lane-converters.ts:190), and the parent's
-    // messageRefs.byRaw is keyed in that same r<rid> space. Adoption matches
-    // incoming ids against that byRaw, so unless this path stamps them too the
-    // namespace mismatch makes the match empty (seededRefs=0 -> the child inherits
-    // no parent ref at all). stampEgressRids is a pure transform — ingressEgressRows
-    // only reads the egress view and returns re-keyed msgs, it never writes the
-    // store — so stamping here is side-effect-safe. No-op when the plane is off.
-    if (sessionId) {
-        return stampEgressRids(getStore()?.egressOpLogStore(), sessionId, msgs, undefined);
-    }
     return msgs;
 }
 
@@ -152,20 +139,7 @@ export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown, se
  *  Order-independent and stable across conversations, exactly what raw-id set
  *  semantics need. This runs outside the kernel, so the kernel's h_-on-the-plane
  *  tripwire (refs.ts #8797) is untouched. */
-/** #9438 — normalize away the rendered acp ref tag (and the newline rendering
- *  inserts after it) so a parent egress row's STORED text and the child's
- *  incoming text hash to the same content id. The egress plane persists
- *  RENDERED text (`<acp ...>ref</acp>\n<body>`); the converter sees the raw
- *  body (user rows) or a tag with no trailing newline (assistant rows). The
- *  kernel derives content ids from the converter's view, so matching a parent
- *  row to an incoming message must compare on the same normalized bytes —
- *  otherwise the "same bytes produce the same id" parity adoption depends on
- *  is broken whenever the egress plane is on. */
-function normalizeAcpText(text: string): string {
-    return text.replace(/<acp\b[^>]*>[\s\S]*?<\/acp>\n?/g, "").trim();
-}
-
-function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[]): Set<string> {
+function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[], log?: (level: string, msg: string) => void): Set<string> {
     const hashToRaw = new Map<string, string[]>();
     // Plane OFF: byRaw is already keyed by the content hash — identity map.
     for (const raw of Object.keys(parent.state.messageRefs.byRaw)) {
@@ -199,7 +173,13 @@ function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[]): Set<
             const arr = hashToRaw.get(hid) ?? [];
             arr.push(`r${rid}`);
             hashToRaw.set(hid, arr);
-        } catch { /* a row whose bytes will not parse carries no recoverable identity */ }
+        } catch (err) {
+            // Rule 0: a ledger row whose bytes will not parse is a data-integrity
+            // anomaly, not a normal skip. It carries no recoverable identity (it
+            // contributes no ref either way), but dropping it silently would hide
+            // ledger corruption — surface it so the anomaly is observable.
+            log?.("warn", `[fork-adoption] parent ${parent.id} egress row r${rid} will not parse — identity unrecoverable, row skipped: ${String(err)}`);
+        }
     }
     const ids = new Set<string>();
     for (const m of incomingMsgs) {
@@ -482,7 +462,7 @@ export async function maybeAdoptForkBlocks(args: {
         log("info", `[fork-adoption] fork parent ${parentId} not found (evicted and not persisted); starting fresh (#629)`);
         return;
     }
-    const plan = planForkAdoption(parent, adoptionIncomingIds(parent, incomingMsgs));
+    const plan = planForkAdoption(parent, adoptionIncomingIds(parent, incomingMsgs, log));
     // Link once the parent is confirmed loadable (a dangling link to a
     // vanished id would only churn the read-time walk for nothing).
     const linked = session.metadata.derivedFromSessionId === undefined;
@@ -558,7 +538,7 @@ export function maybeAdoptResume(args: {
         log("info", `[resume-inheritance] ${session.id}: ${rel} but ${protocol} has no adoption support in v1; lineage recorded, refs/blocks not inherited (#1486)`);
         return { adoptedActive: 0, seededRefs: 0 };
     }
-    const ids = adoptionIncomingIds(parent, incomingMsgs);
+    const ids = adoptionIncomingIds(parent, incomingMsgs, log);
     const plan = planForkAdoption(parent, ids, { seedAllRefs: true, includeBlocks: blocksEnabled });
     const seededRefs = Object.keys(plan.refs.byRaw).length;
     if (seededRefs === 0 && plan.adoptedActive === 0) {
