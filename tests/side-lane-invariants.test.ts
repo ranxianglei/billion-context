@@ -295,7 +295,9 @@ test("(E2) empty-persona dsh traffic rides the raw key — no persona machine, n
 test("(F) extracted protocol modules keep the side-lane boundary (#1440 P2 cut 2)", () => {
     const mod = (name: string) => readFileSync(fileURLToPath(new URL(`../src/server/${name}`, import.meta.url)), "utf8");
     const laneInternals = /\bfrom\s*["'](?:\.\.?\/)*side-request\.js["']|\bresolveSideLane\b|\bdemoteGate\b|\bSideLaneDecision\b|\bdemotedSide\b|\bsideRequestLike\b|\bSIDE_REQUEST_MAX_TOKENS\b/;
-    for (const f of ["prepare-anthropic.ts", "prepare-openai.ts", "prepare-google.ts", "prepare-responses.ts", "inject.ts"]) {
+    // The four prepare-* modules were replaced by the unified lane skeleton
+    // (e587da7bc); the boundary now lives on the lane modules themselves.
+    for (const f of ["lane-run.ts", "lane-converters.ts", "lane-runtime.ts", "inject.ts"]) {
         assert.doesNotMatch(mod(f), laneInternals, `${f} must stay decoupled from the side-lane engine`);
     }
 });

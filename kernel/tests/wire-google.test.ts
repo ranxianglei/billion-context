@@ -518,3 +518,17 @@ test("coreToGoogle: Claude-family target emits functionResponse before text (#53
     { text: "nudge" },
   ]);
 });
+
+test("#9376: googleSystemText lifts a bare-string systemInstruction (the Gemini wire carries it; a string-form client's system must reach the flow table)", () => {
+  const bare: GoogleRequestBody = {
+    contents: [{ role: "user", parts: [{ text: "q" }] }],
+    systemInstruction: "BARE-SYSTEM",
+  };
+  assert.equal(googleSystemText(bare), "BARE-SYSTEM", "the string form is lifted verbatim");
+  const obj: GoogleRequestBody = {
+    contents: [{ role: "user", parts: [{ text: "q" }] }],
+    systemInstruction: { parts: [{ text: "A" }, { text: "B" }] },
+  };
+  assert.equal(googleSystemText(obj), "A\n\nB", "the object form keeps the parts join");
+});
+

@@ -44,7 +44,6 @@ function makeAdapter(): CompressLoopAdapter {
     return createGoogleAdapter(
         { contents: [{ role: "user", parts: [{ text: "original" }] }], model: "gemini-3-pro-preview", stream: true },
         undefined,
-        undefined,
         "gemini-3-pro-preview",
     );
 }
@@ -225,8 +224,7 @@ async function drainGoogle(first: string, attempts: string[], id: string): Promi
             ctx,
             GOOGLE_BODY,
             { url: "http://mock", headers: {} },
-            createGoogleAdapter(GOOGLE_BODY, undefined, undefined, "gemini-3-pro-preview"),
-            buildCompressSystemPrompt(),
+            createGoogleAdapter(GOOGLE_BODY, undefined, "gemini-3-pro-preview"),
         )) {
             chunks.push(c);
         }

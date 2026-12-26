@@ -46,7 +46,7 @@ async function drain(
     requestBody: Record<string, unknown>,
 ): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, requestBody, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, requestBody, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -806,9 +806,13 @@ test("F6: responses buildRequest preserves instructions + additional_tools prefi
     assert.ok(projection.systemParts.includes("AGENTS_MD_RULES"), "instructions lifted into systemParts");
     assert.ok(projection.preamble.some((i) => i.type === "additional_tools"), "additional_tools captured as preamble");
 
+    // #9376: the lane assembles the head once (client instructions + compress
+    // prompt) and books it; buildRequest re-renders exactly that text — the
+    // projection's systemParts are no longer a second source.
     const systemPrompt = buildCompressSystemPrompt();
-    const adapter = createResponsesAdapter(false, projection);
-    const rebuilt = adapter.buildRequest(projection.msgs, systemPrompt, body) as Record<string, unknown>;
+    const flowSystem = "AGENTS_MD_RULES\n\n" + systemPrompt;
+    const adapter = createResponsesAdapter(false, projection, undefined, flowSystem);
+    const rebuilt = adapter.buildRequest(projection.msgs, body) as Record<string, unknown>;
     const input = rebuilt.input as Array<Record<string, unknown>>;
 
     assert.equal(!("instructions" in rebuilt), true, "top-level instructions stripped (responses_lite contract)");
@@ -817,42 +821,47 @@ test("F6: responses buildRequest preserves instructions + additional_tools prefi
     assert.equal(input[0]?.type, "additional_tools", "additional_tools stays at input[0] (preamble preserved)");
     const dev = input.find((i) => i.role === "developer");
     assert.ok(dev, "developer message present");
-    assert.ok(typeof dev?.content === "string" && dev.content.includes("AGENTS_MD_RULES"), "developer includes original instructions (systemParts) — matches round-1 prefix");
-    assert.ok(typeof dev?.content === "string" && dev.content.includes(systemPrompt), "developer includes compress prompt");
+    assert.equal(dev?.content, flowSystem, "developer IS the flow-table head verbatim — instructions + compress prompt, no re-assembly (#9376)");
 });
 
-test("F7: anthropic buildRequest preserves client system + cache_control + merges compress prompt (prefix-cache fix)", () => {
+test("F7: anthropic buildRequest renders the flow-table head and carries the client cache breakpoint (#9376)", () => {
     const clientSystem: AnthropicTextBlock[] = [{ type: "text", text: "YOU_ARE_CLAUDE", cache_control: { type: "ephemeral" } }];
+    // #9376: the lane assembles the head once (client system + compress prompt)
+    // and books it into the table; buildRequest re-renders exactly that text —
+    // no second assembly from clientSystem/systemPrompt.
     const systemPrompt = buildCompressSystemPrompt();
-    const adapter = createAnthropicAdapter({ model: "claude" }, clientSystem);
-    const rebuilt = adapter.buildRequest([], systemPrompt, { model: "claude", messages: [] }) as Record<string, unknown>;
+    const flowSystem = "YOU_ARE_CLAUDE\n\n" + systemPrompt;
+    const adapter = createAnthropicAdapter({ model: "claude" }, clientSystem, "protocol", undefined, undefined, undefined, flowSystem);
+    const rebuilt = adapter.buildRequest([], { model: "claude", messages: [] }) as Record<string, unknown>;
     const system = rebuilt.system;
-    assert.ok(Array.isArray(system), "system preserved as structured array (buildSystem keeps array form when original was array)");
-    const text = Array.isArray(system)
-        ? (system as Array<Record<string, unknown>>).map((b) => b.text as string).join("\n\n")
-        : (system as string);
-    assert.ok(text.includes("YOU_ARE_CLAUDE"), "client system text preserved (not lost in round-2) — matches round-1 prefix");
-    assert.ok(text.includes(systemPrompt), "compress prompt merged into system");
-    const hasCc = Array.isArray(system) && (system as Array<Record<string, unknown>>).some((b) => b.cache_control);
-    assert.ok(hasCc, "cache_control marker preserved on system block (Anthropic prefix-cache anchor)");
+    assert.ok(Array.isArray(system), "system is the single-block array form (buildSystem keeps array form when original was array)");
+    const blocks = system as Array<Record<string, unknown>>;
+    assert.equal(blocks.length, 1, "the flat head is ONE text block");
+    assert.equal(blocks[0]?.text, flowSystem, "the block IS the flow-table head verbatim — client text + compress prompt");
+    assert.deepEqual(blocks[0]?.cache_control, { type: "ephemeral" }, "client cache_control carried onto the block (Anthropic prefix-cache anchor)");
 });
 
-test("F7b (#1876): anthropic buildRequest keeps client system blocks byte-exact, appends prompt as trailing unmarked block", () => {
+test("F7b (#9229/#9376): a client array head collapses to ONE block carrying the FIRST client breakpoint", () => {
     const clientSystem: AnthropicTextBlock[] = [
         { type: "text", text: "x-anthropic-billing-header: attribution cc_entrypoint=cli" },
         { type: "text", text: "YOU_ARE_CLAUDE", cache_control: { type: "ephemeral" } },
         { type: "text", text: "EXTRA_CONTEXT_BLOCK" },
     ];
+    // #1876's byte-exact multi-block append was REPLACED by #9229/#9376: the
+    // table's head is ONE flat string (the lane already folded every client
+    // block's text into it), and the wire renders that — later blocks'
+    // breakpoints are not preserved ("render what the table says").
     const systemPrompt = buildCompressSystemPrompt();
-    const adapter = createAnthropicAdapter({ model: "claude" }, clientSystem);
-    const rebuilt = adapter.buildRequest([], systemPrompt, { model: "claude", messages: [] }) as Record<string, unknown>;
+    const flowSystem =
+        "x-anthropic-billing-header: attribution cc_entrypoint=cli\n\nYOU_ARE_CLAUDE\n\nEXTRA_CONTEXT_BLOCK\n\n" + systemPrompt;
+    const adapter = createAnthropicAdapter({ model: "claude" }, clientSystem, "protocol", undefined, undefined, undefined, flowSystem);
+    const rebuilt = adapter.buildRequest([], { model: "claude", messages: [] }) as Record<string, unknown>;
     const system = rebuilt.system;
-    assert.ok(Array.isArray(system), "system stays a structured array");
+    assert.ok(Array.isArray(system), "system stays the structured single-block form");
     const blocks = system as Array<Record<string, unknown>>;
-    assert.equal(blocks.length, 4, "3 client blocks + 1 appended prompt block — no merge into one block");
-    assert.deepEqual(blocks.slice(0, 3), clientSystem, "client blocks byte-exact in order, cache_control stays on its own (non-first) block");
-    assert.equal(blocks[3]?.text, systemPrompt, "appended block carries the compress prompt verbatim (no '---' separator)");
-    assert.equal(blocks[3]?.cache_control, undefined, "appended block carries no breakpoint (client-managed caching wins)");
+    assert.equal(blocks.length, 1, "ONE block — the client array is collapsed, never re-stitched (#9376)");
+    assert.equal(blocks[0]?.text, flowSystem, "the block IS the flow-table head verbatim");
+    assert.deepEqual(blocks[0]?.cache_control, { type: "ephemeral" }, "the FIRST client cache_control is carried onto the single block");
 });
 
 function byteStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {

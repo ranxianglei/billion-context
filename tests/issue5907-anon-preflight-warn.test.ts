@@ -82,7 +82,7 @@ function fixture(url: string) {
     const prepared: Prepared = {
         body: JSON.stringify({ model: "test-model", stream: true, input: turn.messages.map(m => ({ role: m.role, content: m.text })) }),
         session, processedMessages: turn.messages, originalMessages: messages,
-        protocol: "responses", stream: true, compressInjected: false, nudge: turn.nudge,
+        protocol: "responses", stream: true, compressInjected: false, flowSystem: "", nudge: turn.nudge,
     };
     const req = new http.IncomingMessage(new net.Socket());
     req.method = "POST";

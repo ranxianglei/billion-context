@@ -65,7 +65,7 @@ async function drain(
     requestOptions: { url: string; headers: Record<string, string> },
 ): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter(), SYS_PROMPT)) {
+    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter())) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

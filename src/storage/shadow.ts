@@ -1907,15 +1907,15 @@ export class UnifiedShadow {
 
     /** Fork publication is strict: clone and initial state land together, or
      * nothing lands. Unlike shadow mirrors, an error cannot mean success. */
-    createForkAsync(parentId: string, child: LegacySessionLike, forkPrefixRids?: number[] | null): Promise<boolean> {
+    createForkAsync(parentId: string, child: LegacySessionLike, forkOpSeq?: number | null): Promise<boolean> {
         const initial = planIngest(child);
         if (this.sync !== null) {
             const throughSeq = this.sync.lastLiveSeq(parentId);
-            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial, forkPrefixRids));
+            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial, forkOpSeq));
         }
         return this.enqueue(async () => {
             const throughSeq = await this.backend!.lastLiveSeq(parentId);
-            return this.backend!.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial, forkPrefixRids);
+            return this.backend!.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial, forkOpSeq);
         });
     }
 

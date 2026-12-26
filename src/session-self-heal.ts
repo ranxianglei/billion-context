@@ -74,7 +74,24 @@ type SelfHealCounters = {
 
 const counters = new WeakMap<Session, SelfHealCounters>();
 
-function selfHealOf(session: Session): SelfHealStateView | undefined {
+// #9413: the previous response ended with ZERO visible output (the
+// degenerate-turn shape: the output budget burned on thinking, no prose, no
+// tool calls — the plugin pipes stamp this when the degenerate warning
+// fires). A zero-output round never got the chance to act on the injected
+// nudge, so the next evaluation must not book it as an "ignored nudge"
+// (idle credit) — the streak HOLDS (no credit, no reset). WeakMap:
+// process-local, per session object, same lifetime discipline as counters.
+const zeroOutputRounds = new WeakMap<Session, boolean>();
+
+export function noteZeroOutputTurn(session: Session): void {
+    zeroOutputRounds.set(session, true);
+}
+
+export function clearZeroOutputTurn(session: Session): void {
+    zeroOutputRounds.delete(session);
+}
+
+export function selfHealOf(session: Session): SelfHealStateView | undefined {
     const raw = session.metadata["selfHeal"];
     if (raw === null || typeof raw !== "object") return undefined;
     const rec = raw as Record<string, unknown>;
@@ -113,6 +130,13 @@ export function pluginLaneRestore(session: Session, headerPresent: boolean, log:
 }
 
 function clearSelfHeal(session: Session): void {
+    // #9413: the clear lives in memory; the derived bili:state row catches
+    // up at the next settlement — rewritten without the record when the
+    // snapshot is non-empty, deleted when it empties (emitProxyState). A
+    // process death between the clear and the next settle leaves the record
+    // in the row for one generation; that is bounded: the restored `since`
+    // is the original one, so the #3004 wall-clock cap clears it on the
+    // first evaluation of the next generation.
     delete session.metadata["selfHeal"];
 }
 
@@ -253,7 +277,19 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         st.idleStreak = 0;
         if (inputs.nudgeActive) st.zombieStreak = 0;
     } else if (inputs.nudgeActive) {
-        st.idleStreak += 1;
+        // #9413: a zero-output previous response means the model never got
+        // the chance to act on the nudge channel — "ignored" credit
+        // requires a chance to act. The streak holds (no credit, no reset):
+        // one consumed mark per stamp, the next zero-output round re-stamps.
+        // Zombie credit is marker-based (lane liveness), which output
+        // quality cannot inform — it stays nudge-gated as before.
+        // A stamp set while the nudge was gated off survives to the next
+        // nudge-active round (this branch is the only consumption site):
+        // the residual delays the arm by exactly one round and never
+        // fabricates one (pinned by tests/issue9413-state-persist.test.ts E6).
+        const zeroOutput = zeroOutputRounds.get(session) === true;
+        if (zeroOutput) zeroOutputRounds.delete(session);
+        if (!zeroOutput) st.idleStreak += 1;
         st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
     }
 

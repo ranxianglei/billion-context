@@ -11,6 +11,7 @@ import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvar
 import { EgressConcurrentWriteError, EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { THREADS_REANCHOR_KEY } from "./threads-lane.js";
+import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
@@ -364,6 +365,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
                 // #9214: the threads fold re-anchor landed — clear the flag.
                 if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
             } catch (err) {
                 // #9021 (rule 0): a corrupt ledger point at finalize time is
                 // critical req-row history — propagate it (mirrors the save()
@@ -560,6 +562,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 });
                                 // #9214: the threads fold re-anchor landed — clear the flag.
                                 if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                                if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
                             } catch (flushErr) {
                                 // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode
                                 // failure=failure): a failed deferred REQ flush is a real

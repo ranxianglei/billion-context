@@ -81,7 +81,7 @@ MIRROR=$(jget mirror "")
 GIT_PROXY=$(jget gitProxy "")
 NPM_REG=$(jget npmRegistry "https://registry.npmjs.org")
 TURN_MS=$(jget turnTimeoutMs "300000")
-AGENTS=$(jget agents "dsh,pi,codex,opencode,claude")
+AGENTS=$(jget agents "dsh,pi,codex,opencode,claude,compress-health")
 AGENTS_R=$(jget agentsR "dsh,pi")
 SNAPBASE=$(jget snapBase "")
 LANE_SCRIPT=$(jget laneScript "")
@@ -144,6 +144,9 @@ if [ -n "$SNAP_RENDER" ]; then RUN+=(-e GATE_SNAPSHOT_RENDER="$SNAP_RENDER"); fi
 # The full default remains 36 files / 3 restart cycles; an explicit small value
 # still runs every cycle, only with fewer fresh-read files per cycle.
 if [ -n "${GATE_MARATHON_CHUNKS:-}" ]; then RUN+=(-e GATE_MARATHON_CHUNKS="$GATE_MARATHON_CHUNKS"); fi
+# GATE_COMPRESS_CHUNKS: the compress-health canary's marathon length (default 48).
+# Unset = falls back to GATE_MARATHON_CHUNKS (then 48), so a fast run bounds it too.
+if [ -n "${GATE_COMPRESS_CHUNKS:-}" ]; then RUN+=(-e GATE_COMPRESS_CHUNKS="$GATE_COMPRESS_CHUNKS"); fi
 if [ "$NETWORK" = "bridge" ]; then
   RUN+=(--add-host=host.docker.internal:host-gateway)
 else
@@ -179,7 +182,7 @@ fi
 # OLD image without a word. On failure we may reuse the existing image ONLY
 # after proving its lane scripts are byte-identical to this working tree;
 # any drift is FATAL — the gate must never run on stale lane logic.
-LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs restart-window.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs review-db-assert.mjs bounded-read.mjs coverage-fingerprint.mjs verdaccio.config.yaml"
+LIVE_FILES="entrypoint.sh docker-lanes.mjs plugin-lanes.mjs restart-lanes.mjs restart-window.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs review-db-assert.mjs eg-mode-assert.mjs eg-fold-coverage.mjs bounded-read.mjs coverage-fingerprint.mjs verdaccio.config.yaml"
 if ! docker build -q -t bili-gate . >/dev/null; then
   echo "WARN: docker build failed — verifying existing image before reuse" >&2
   stale_guard_ok=1

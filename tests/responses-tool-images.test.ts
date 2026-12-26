@@ -73,7 +73,7 @@ test("#4767: full encoding preserves one multi-image carrier instead of repeatin
         const projection = responsesToCore(body);
         assert.deepEqual(coreToResponses(projection.msgs, projection.customToolCallIds), body.input);
         for (const textProtocol of [false, true]) {
-            const request = createResponsesAdapter(textProtocol).buildRequest(projection.msgs, "", body);
+            const request = createResponsesAdapter(textProtocol).buildRequest(projection.msgs, body);
             assert.deepEqual((request.input as ResponseInputItem[]).filter((item) => item.role === "user"), body.input);
         }
     }
@@ -181,7 +181,7 @@ test("Responses rebuild patches tool text without losing images, metadata, or fo
         assert.deepEqual(patchResponsesInput(projection, updated), expected);
         assert.deepEqual(coreToResponses(updated, projection.customToolCallIds), expected);
         for (const layout of [projection, undefined]) {
-            const request = createResponsesAdapter(false, layout).buildRequest(updated, "instructions", body);
+            const request = createResponsesAdapter(false, layout).buildRequest(updated, body);
             const rebuilt = (request.input as ResponseInputItem[]).filter((item) => item.type === type);
             assert.deepEqual(rebuilt, expected);
         }

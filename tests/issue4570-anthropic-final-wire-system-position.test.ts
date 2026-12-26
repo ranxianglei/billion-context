@@ -23,7 +23,7 @@ test("#4570: a trailing client system after assistant rounds stays a legal wire 
         { id: "a1", role: "assistant", contentType: "text", text: "a1" },
         { id: "u2", role: "user", contentType: "text", text: "q2" },
         sidecar("s1", "<system-reminder>env</system-reminder>"),
-    ] as CoreMessage[], "sys", BODY) as { messages: { role: string; content: unknown }[] };
+    ] as CoreMessage[], BODY) as { messages: { role: string; content: unknown }[] };
     assert.deepEqual(VALIDATORS.anthropic(body).filter((v) => v.startsWith("WC-023")), []);
     const wire = JSON.stringify(body.messages);
     assert.ok(wire.includes("<system-reminder>env</system-reminder>"), "system text kept");
@@ -37,7 +37,7 @@ test("#4570 must-follow: a post-fold sidecar after an assistant is healed on the
         sidecar("s1", "tools updated"),
         { id: "a2", role: "assistant", contentType: "text", text: "a2" },
         { id: "u2", role: "user", contentType: "text", text: "q2" },
-    ] as CoreMessage[], "sys", BODY) as { messages: { role: string; content: unknown }[] };
+    ] as CoreMessage[], BODY) as { messages: { role: string; content: unknown }[] };
     assert.deepEqual(VALIDATORS.anthropic(body).filter((v) => v.startsWith("WC-023")), []);
     assert.ok(JSON.stringify(body.messages).includes("tools updated"));
 });
@@ -47,7 +47,7 @@ test("#4570 negative: a legal trailing system with no notes stays a system", () 
     const body = adapter.buildRequest([
         { id: "u1", role: "user", contentType: "text", text: "q1" },
         sidecar("s1", "env"),
-    ] as CoreMessage[], "sys", BODY) as { messages: { role: string; content: unknown }[] };
+    ] as CoreMessage[], BODY) as { messages: { role: string; content: unknown }[] };
     assert.equal(body.messages[body.messages.length - 1]!.role, "system");
     assert.deepEqual(VALIDATORS.anthropic(body).filter((v) => v.startsWith("WC-023")), []);
 });

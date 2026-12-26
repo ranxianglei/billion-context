@@ -92,7 +92,6 @@ test("responses wire round-2: lifecycle references stay valid and remapped ids f
             { model: "gpt-5", input: [], stream: true },
             { url: "http://mock", headers: {} },
             createResponsesAdapter(),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(chunk);
         }
@@ -177,7 +176,6 @@ test("responses wire round-2: custom_tool_call input delta/done frames are forwa
             { model: "gpt-5", input: [], stream: true },
             { url: "http://mock", headers: {} },
             createResponsesAdapter(),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(chunk);
         }

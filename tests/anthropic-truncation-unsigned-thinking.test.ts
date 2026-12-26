@@ -181,7 +181,6 @@ async function drainAnthropic(
             body,
             { url: "http://mock", headers: {} },
             createAnthropicAdapter(body),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(c);
         }

@@ -72,11 +72,10 @@ function rewriteLine(line: string, patch: Record<string, unknown>): Buffer {
 
 export function createCommandcodeAdapter(
     requestBody: Record<string, unknown>,
-    clientSystem?: string,
     absorbName?: string,
-    flowSystem?: string,
+    flowSystem: string = "",
 ): CompressLoopAdapter {
-    const base = createOpenaiAdapter(requestBody, clientSystem, absorbName, "protocol", flowSystem);
+    const base = createOpenaiAdapter(requestBody, absorbName, "protocol", flowSystem);
     return {
         ...base,
 

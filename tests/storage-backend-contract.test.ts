@@ -346,9 +346,12 @@ test("mysql lane: contract surface against MySQL 8.0", { skip: MYSQL_DSN.length 
     const cParentRows = await backend.getMessages(cpSid);
     assert.equal(cParentRows.length, 3, "parent rows landed");
     const cRefBefore = await backend.contentRefCountOfBody("c-alpha ");
+    // #9302: fork = FULL copy — the whole parent ledger is cloned. The
+    // throughSeq argument now only records the fork point; it no longer
+    // truncates the copy (the fork-point cut lives in the egress leg).
     assert.ok(await backend.cloneSessionRows(cpSid, chSid, 1), "clone ok");
     const cChildRows = await backend.getMessages(chSid);
-    assert.equal(cChildRows.length, 2, "throughSeq is inclusive");
+    assert.equal(cChildRows.length, 3, "#9302 full copy: every parent row is cloned");
     for (let i = 0; i < cChildRows.length; i++) {
         assert.equal(cChildRows[i]!.seq, cParentRows[i]!.seq, "child keeps the parent's seq values");
         assert.equal(cChildRows[i]!.msgId, cParentRows[i]!.msgId);
@@ -359,8 +362,10 @@ test("mysql lane: contract surface against MySQL 8.0", { skip: MYSQL_DSN.length 
     assert.equal(cChildRow!.parentSessionId, cpSid, "lineage recorded");
     assert.equal(cChildRow!.forkPointSeq, 1, "fork point recorded");
     assert.equal(await backend.contentRefCountOfBody("c-alpha "), cRefBefore + 1, "one refcount bump per copied row");
+    // Idempotent replay — a retried fork must not duplicate rows (the
+    // full copy stays at 3, it is not re-applied to 6).
     assert.ok(await backend.cloneSessionRows(cpSid, chSid, 1), "idempotent replay ok");
-    assert.equal((await backend.getMessages(chSid)).length, 2, "replay is a no-op");
+    assert.equal((await backend.getMessages(chSid)).length, 3, "replay is a no-op");
     assert.equal(await backend.cloneSessionRows(`sess-mysql-absent-${run}`, `${chSid}-orphan`, 5), false, "absent parent → false");
 
     // reap journal

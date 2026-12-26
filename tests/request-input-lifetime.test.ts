@@ -33,7 +33,7 @@ for (const scenario of ["success", "refold", "declined", "throwing", "rejected"]
         const body = JSON.stringify({ model: "test-model", stream: true, input: [{ role: "user", content: "Continue." }] });
         const prepared: Prepared = {
             body, session, processedMessages: messages, originalMessages: messages,
-            protocol: "responses", stream: true, compressInjected: false,
+            protocol: "responses", stream: true, compressInjected: false, flowSystem: "",
         };
         const opts: ProxyOptions = {
             host: "127.0.0.1", port: 0, upstream: url, routes: {},

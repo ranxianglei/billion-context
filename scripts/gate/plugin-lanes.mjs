@@ -112,7 +112,7 @@ function snapbaseOn() {
   return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
 }
 const MODEL_MAIN = MODEL_IDS[0];
-const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
+const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude,compress-health")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
@@ -132,6 +132,8 @@ if (AGENTS.includes("dsh-google"))
   console.log("[dsh-google] NOTE bili does NOT translate google->chat on egress — the recorder sees the google wire (:streamGenerateContent + contents/parts) exactly as dsh sent it. The lane is env-blocked unless the upstream exposes a /v1beta/models/<id>:generateContent door; the observed egress shape is recorded as the round-trip evidence (#3475 acceptance 2).");
 if (AGENTS.includes("dsh-proxy"))
   console.log("[dsh-proxy] NOTE proxy-mode contrast lane (#3475): same dsh host WITHOUT the billion-context bundle, driving the /bili/ prefix door (proxy mode, acp_summary carrier) — contrasts the native plugin lane in one script.");
+if (AGENTS.includes("compress-health"))
+  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration. This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary.");
 const TMO = Number(process.env.GATE_TURN_TIMEOUT_MS || 300_000);
 const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
@@ -1084,6 +1086,29 @@ async function runLane(agent, recipe) {
       record(agent, `egress DB rows row-for-row (>=${marathonMinFolds} folds)`, a.status === 0, lines.slice(-2).join(" | ").slice(0, 200));
     }
   }
+  // ---- generic eg-mode DB calibration (any eg-on lane, not just fold marathons) ----
+  // User-enumerated eg-on invariants (eg<->state join, post-compression summary,
+  // nudge sanity, rid/op_seq density, U audit, misc reconciliation) run against ANY
+  // recorded egress session. Complements egress-db-assert.mjs (marathon rigor) and
+  // review-db-assert.mjs (review R1..R8). SKIPs (exit 2) when the plane was never
+  // recorded for this lane. Runs after the marathon verdict, before proxy teardown.
+  if (snapbaseOn()) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const egDbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+    if (fs.existsSync(egDbFile)) {
+      const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), egDbFile, "--json", ...(recipe.marathon ? ["--fold-workload"] : [])], { encoding: "utf8", timeout: 60_000 });
+      if (egA.status !== 2) {
+        let egSummary = "unparseable verdict";
+        try {
+          const j = JSON.parse(egA.stdout);
+          const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+          const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+          egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+        } catch {}
+        record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
+      }
+    }
+  }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   activeRec.delete(agent);
@@ -1344,6 +1369,23 @@ async function runReviewLane(agent, recipe) {
     } else {
       record(agent, "review ledger verdict (R1..R8)", false,
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
+    }
+  }
+  // ---- generic eg-mode DB calibration (user-enumerated eg-on invariants) ----
+  // Same generic eg<->state reconciliation as runLane: join, post-compression
+  // summary, nudge sanity, rid/op_seq density, U audit, misc. Complements the
+  // review R1..R8 verdict above. SKIPs (exit 2) when the plane never recorded.
+  if (snapbaseOn() && biliDb && fs.existsSync(biliDb)) {
+    const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), biliDb, "--json"], { encoding: "utf8", timeout: 60_000 });
+    if (egA.status !== 2) {
+      let egSummary = "unparseable verdict";
+      try {
+        const j = JSON.parse(egA.stdout);
+        const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+        const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+        egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+      } catch {}
+      record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
     }
   }
 }
@@ -1697,6 +1739,27 @@ function codexRolloutScan(codexHome) {
   return sid ? { sid, file } : null;
 }
 
+function codexLastAgentAnswer(codexHome) {
+  // The egress plane appends the delta-lane anchor (<bili-anchor rid="N">) as a
+  // separate assistant message, so codex's --output-last-message (and
+  // task_complete.last_agent_message) is the anchor, NOT the model's answer.
+  // Recover the answer from the session transcript: the last agent_message
+  // whose text is not a bili anchor.
+  const file = newestJsonl(path.join(codexHome, "sessions"), (n) => n.startsWith("rollout-"));
+  if (!file) return null;
+  let last = null;
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o && o.type === "event_msg" && o.payload && o.payload.type === "agent_message" && typeof o.payload.message === "string") {
+        if (!/^<bili-anchor\b/.test(o.payload.message.trim())) last = o.payload.message;
+      }
+    }
+  } catch {}
+  return last;
+}
+
 function claudeTranscriptScan(cfgDir) {
   // claude-code appends projects/<encoded-cwd>/<sessionId>.jsonl — one v4 UUID
   // per session, the same id it sends as x-claude-code-session-id (the harvest
@@ -1858,7 +1921,13 @@ export const RECIPES = {
       if (tag !== "t1") args.push("resume", "--last");
       args.push(prompt);
       const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
-      const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      // The egress plane's anchor rides as a separate assistant message, so
+      // --output-last-message is the anchor, not the answer. Prefer the
+      // transcript's last non-anchor agent message; fall back to the CLI's
+      // last-message file when the transcript yields nothing.
+      const answer = codexLastAgentAnswer(path.join(ctx.laneDir, "codex-home"));
+      const lastMessage = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      const final = answer !== null && answer.trim().length > 0 ? answer : lastMessage;
       return { ok: r.status === 0 && final.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final };
     },
   },
@@ -2188,6 +2257,32 @@ RECIPES.claudereview = {
 };
 
 // ---------------------------------------------------------------------------
+// compress-health — a dedicated long-context compression canary. It reuses the
+// reliable opencode v1 host (the chat wire folds reliably on this upstream; the
+// opencode2 responses wire is env-blocked here, #3461) but runs a LONGER
+// marathon (default 48 chunks vs 36; GATE_COMPRESS_CHUNKS to tune) so the
+// session is driven well past the window and the egress plane must keep booking
+// folds under sustained pressure. Verdicts are the shared ones — egress-db-assert
+// .mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode
+// calibration — so this is the focused "does compression actually work on a long
+// context" signal for ANY host (a dsh-specific recurrence stays the dsh lane's
+// job). Chunk budget: GATE_COMPRESS_CHUNKS wins, else the gate-wide
+// GATE_MARATHON_CHUNKS, else 48. Tuning below 12 flips marathonFast (fold floor
+// drops 5->1 and the per-cycle fold assertion is skipped), weakening the canary.
+const _chRaw = process.env.GATE_COMPRESS_CHUNKS;
+const _chN = (_chRaw === undefined || _chRaw === "")
+  ? (process.env.GATE_MARATHON_CHUNKS ? Number(process.env.GATE_MARATHON_CHUNKS) : 48)
+  : Number(_chRaw);
+if (AGENTS.includes("compress-health") && _chRaw !== undefined && _chRaw !== ""
+    && (!Number.isInteger(_chN) || _chN < 1)) {
+  console.error("[compress-health] GATE_COMPRESS_CHUNKS must be a positive integer, got " + JSON.stringify(_chRaw) + " - refusing to run a canary whose compression verdicts (phase 4 + egress-db-assert + eg-mode --fold-workload) would all be skipped");
+  process.exit(2);
+}
+RECIPES["compress-health"] = {
+  ...RECIPES.opencode,
+  marathon: _chN,
+};
+
 async function main() {
   if (process.env.GATE_SKIP && process.env.GATE_SKIP.split(",").map((s) => s.trim()).includes("p")) {
     console.log("plugin-lanes: skipped (GATE_SKIP=p)");
