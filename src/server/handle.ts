@@ -52,6 +52,7 @@ import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-prov
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
 import { isThreadsBody, threadsBetaToDecline } from "./threads-lane.js";
+import { resetResponsesWireTail } from "./responses-delta-lane.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
 import { opencodeForkParent } from "../opencode-fork-lineage.js";
@@ -4380,6 +4381,30 @@ async function handleRequest(
                           return next;
                       }
                     : undefined;
+                // #9392: the upstream rejected a delta CONTINUE because the
+                // referenced response id is unknown (the upstream process
+                // restarted and lost its chain, or the id expired). Wire clients
+                // treat that error as fatal — before #9392 the only recovery was
+                // restarting bili (the in-memory wire tail died with the process).
+                // Self-heal WITHIN this request: clear the PERSISTED wire tail so
+                // the re-prepare renders CREATE (full re-upload, re-anchoring the
+                // upstream chain), then hand the new body to forward()'s resend.
+                // One attempt — a second rejection passes through verbatim. The
+                // relay gates the call on the wire body carrying a
+                // previous_response_id, so non-responses protocols never reach it.
+                const continuationRefold = pendingForward.prepared
+                    ? async (): Promise<{ body: string | Buffer; prepared: Prepared | null } | null> => {
+                          resetResponsesWireTail(session);
+                          // Same server-side re-prepare mark as the overflow hook
+                          // (#8784): the captured envelope is re-injected and the
+                          // create/replay fences stay skipped.
+                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, undefined, true));
+                          if (!next || String(next.body) === String(pendingForward.body)) return null;
+                          pendingForward.body = next.body;
+                          pendingForward.prepared = next.prepared;
+                          return next;
+                      }
+                    : undefined;
                 const releaseRequestInput = () => {
                     // #4753: refolding is finished before streaming starts. Drop
                     // the input-only bindings even if forward's wrapper retains
@@ -4393,7 +4418,7 @@ async function handleRequest(
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
                         logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
-                    }, releaseRequestInput);
+                    }, releaseRequestInput, continuationRefold);
                 } finally {
                     // Transport failures and locally forged replies can return
                     // before the upstream response boundary.

@@ -25,6 +25,7 @@ import {
 } from "../src/server/responses-delta-lane.ts";
 import { CONVERTERS } from "../src/server/lane-converters.ts";
 import { _setStoreForTest } from "../src/persist.ts";
+import type { SessionStore } from "../src/persist.ts";
 import type { ToWireArgs } from "../src/server/lane-runtime.ts";
 import type { EgressOpLogStore, EgressSourceMsg } from "../src/storage/egress-record.ts";
 import type { Session } from "../src/session.ts";
@@ -85,6 +86,21 @@ function sessionStub(): Session {
     return { id: "sess-responses-delta", metadata: {} } as unknown as Session;
 }
 
+// A key-aware session_ext store stub (#9392: the wire tail is PERSISTED via
+// session_ext, so the stub must support set/delete and read back what was
+// written; the re-anchor key returns the pending-fold flag).
+function extStore(opts: { foldFlag?: boolean } = {}): SessionStore {
+    const ext = new Map<string, unknown>();
+    return {
+        getSessionExt: (_sid: string, key: string) => {
+            if (key === RESPONSES_REANCHOR_KEY) return opts.foldFlag ? true : undefined;
+            return ext.get(key);
+        },
+        setSessionExt: (_sid: string, key: string, value: unknown) => { ext.set(key, value); },
+        deleteSessionExt: (_sid: string, key: string) => { ext.delete(key); return 1; },
+    } as unknown as SessionStore;
+}
+
 // --- the full chain ---------------------------------------------------------
 
 test("responses delta lane: probe → ledger assemble → relay CONTINUE → toWire sends ONLY the delta", () => {
@@ -108,9 +124,10 @@ test("responses delta lane: probe → ledger assemble → relay CONTINUE → toW
 
     // The server observed an upstream response id this turn (thread-tracking style).
     const session = sessionStub();
+    // No fold pending → the relay continues on the observed wire tail. The
+    // tail is persisted (#9392), so the store must be live BEFORE the record.
+    _setStoreForTest(extStore());
     recordResponsesWireTail(session, "resp_observed_42");
-    // No fold pending → the relay continues on the observed wire tail.
-    _setStoreForTest({ getSessionExt: () => undefined } as never);
     const relay: ResponsesRelayDecision = resolveResponsesRelay(session);
     assert.equal(relay.mode, "continue");
     assert.equal(relay.previousResponseId, "resp_observed_42");
@@ -159,9 +176,9 @@ test("responses delta lane: a fold forces the next turn to re-anchor (CREATE, fu
     assert.ok(v !== null);
 
     const session = sessionStub();
-    recordResponsesWireTail(session, "resp_observed_42");
     // A fold is pending → the relay re-anchors (CREATE) even though a wire tail exists.
-    _setStoreForTest({ getSessionExt: (_sid: string, key: string) => (key === RESPONSES_REANCHOR_KEY ? true : undefined) } as never);
+    _setStoreForTest(extStore({ foldFlag: true }));
+    recordResponsesWireTail(session, "resp_observed_42");
     const relay = resolveResponsesRelay(session);
     assert.equal(relay.mode, "create", "fold pending → CREATE, rebuild the continuation origin");
     assert.equal(relay.reanchored, true);
@@ -202,10 +219,10 @@ test("responses delta lane: no observed wire tail yet → CREATE (cold start, fu
     const v = assembleIncrementalView({ hit, st: mockStore(LEDGER), sessionId: "sess-responses-delta", log: LOG() });
     assert.ok(v !== null);
 
-    // Cold start: no wire tail recorded yet (e.g. after a restart — the wire
-    // reference is in-memory by design, the LEDGER rid is the durable truth).
+    // Cold start: no wire tail recorded yet (first turn of the session, or
+    // after a self-heal reset — the LEDGER rid is the durable content truth).
     const session = sessionStub();
-    _setStoreForTest({ getSessionExt: () => undefined } as never);
+    _setStoreForTest(extStore());
     const relay = resolveResponsesRelay(session);
     assert.equal(relay.mode, "create", "no wire tail → CREATE (the durable ledger seed re-anchors upstream)");
     assert.equal(relay.reanchored, false);
@@ -246,8 +263,8 @@ test("responses delta lane: a reconcile turn (#9301) forces CREATE even when the
 
     // The wire tail was recorded at generation time → the relay alone says CONTINUE.
     const session = sessionStub();
+    _setStoreForTest(extStore());
     recordResponsesWireTail(session, "resp_lost_rid3");
-    _setStoreForTest({ getSessionExt: () => undefined } as never);
     const relay = resolveResponsesRelay(session);
     assert.equal(relay.mode, "continue", "the relay alone would CONTINUE on the recorded wire tail");
 

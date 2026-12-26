@@ -9,6 +9,7 @@ import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
+import { RESPONSE_NOT_FOUND_RE } from "./server/responses-delta-lane.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
@@ -94,18 +95,17 @@ function object(value: unknown): value is JsonObject {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// x.ai's Responses WebSocket rejects a stale previous_response_id with an
-// HTTP-style envelope and no top-level type:
-//   {"error":{"message":"gRPC error: Response with id=<id> not found","type":"api_error"}}
-// OpenAI uses {type:"error", error:{code:"previous_response_not_found"}}.
-// Closing the socket on the x.ai frame hides the miss and arms emergency shrink.
-const XAI_RESPONSE_MISSING = /Response with id=\S+ not found/;
-
+// A stale previous_response_id is rejected in provider-specific shapes
+// (pinned by #9392, shared regex from responses-delta-lane):
+//   OpenAI:  {"error":{"code":"previous_response_not_found"}}
+//   x.ai WS: {"error":{"message":"gRPC error: Response with id=<id> not found","type":"api_error"}}
+//   sglang:  {"error":{"code":404,"param":"response_id","message":"Response with id '...' not found."}}
+// Closing the socket on a stale-id frame hides the miss and arms emergency shrink.
 function continuationRejected(error: JsonObject, status: unknown): boolean {
     if (error.code === "previous_response_not_found") return true;
     if (status === 400 && (error.code === undefined || error.code === "invalid_request_error")) return true;
     const message = error.message;
-    return error.type === "api_error" && typeof message === "string" && XAI_RESPONSE_MISSING.test(message);
+    return typeof message === "string" && RESPONSE_NOT_FOUND_RE.test(message);
 }
 
 function untypedErrorEnvelope(frame: unknown): { frame: JsonObject; error: JsonObject } | undefined {
