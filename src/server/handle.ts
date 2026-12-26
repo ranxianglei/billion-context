@@ -78,6 +78,7 @@ import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
 import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
+import { wsAnchoredPayload } from "./snapshot-render.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
 import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
@@ -3933,6 +3934,11 @@ async function handleRequest(
                         // byte-passthrough) — published here so the spine never
                         // reads a marker header.
                         noToolInject: wireFamily === "zed",
+                        // #4804: the WS delta-continuation bridge stamps the
+                        // checkpoint tailSig onto the request; read it here (client
+                        // entry) and publish the fact so the spine can splice the
+                        // transcript prefix behind the delta tail.
+                        anchoredTailSig: wsAnchoredPayload(req)?.tailSig,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
