@@ -202,6 +202,12 @@ export const LIVE_FILES = [
     // PASS cases). The child binds no ports, starts no servers —
     // registered for the SPAWN_RE tripwire alone, like the #9327 row.
     "tests/gate-egress-db-assert-9361.test.ts",
+    // #9368: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (25-dangling-ids / 25-missing-rid / 25-msgid-mismatch
+    // detail-cap cases). The child binds no ports, starts no servers —
+    // registered for the SPAWN_RE tripwire alone, like the #9327/#9361 rows.
+    "tests/gate-egress-db-assert-9368.test.ts",
     // gate eg-mode-assert e2e — spawnSync a one-shot
     // `node scripts/gate/eg-mode-assert.mjs --json` child against a mkdtemp
     // synthetic index.db (the user-enumerated eg-on invariant planes: eg<->state
