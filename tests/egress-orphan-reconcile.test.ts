@@ -420,3 +420,81 @@ test("#9474: an anchor-less full resend echoes a booked res row with a raw-wire 
         .get(sid, orphanRid) as { bytes: string }).bytes;
     assert.equal(afterBytes, bookedBytes, "the booked row's bytes must be untouched (KDD #10 byte fidelity)");
 });
+
+// --- #9474 (review Finding 1): the sidecar list must cover EVERY field a wire
+// parser attaches to a res row that generation-time booking never carries — not
+// just the raw* protocol items. anthropicThinking / thinkingSignature
+// (anthropic), googleThoughtSignature (google), reasoningContent /
+// reasoningPresent (openai) are re-attached by the lane parsers on echo, so an
+// anchor-less full resend faults on them exactly as it did on rawResponsesItem
+// pre-fix. The restampForJoin docstring (src/server/handoff-response.ts) already
+// names anthropic thinkingSignature an accepted byte-distinct residual. ---
+
+test("#9474 pin (review Finding 1): egressEchoContentEq ignores parser-attached markers/attestations on a booked res row", () => {
+    const tag = (dir: string) => `<acp dir="${dir}" tokens="66" type="text">m00002</acp>
+`;
+    const ledgerBytes = JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: tag("res") + "the answer" });
+    const echoWith = (extra: Record<string, unknown>) =>
+        JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: tag("req") + "the answer", ...extra });
+    // anthropic thinking-block markers (kernel/src/wire/anthropic.ts:236-237).
+    assert.ok(egressEchoContentEq(ledgerBytes, echoWith({ anthropicThinking: true })),
+        "anthropicThinking alone must not fault the echo");
+    assert.ok(egressEchoContentEq(ledgerBytes, echoWith({ anthropicThinking: true, thinkingSignature: "EqQCCnEIBxABG..." })),
+        "anthropicThinking + thinkingSignature must not fault the echo");
+    // google signed-thought attestation (kernel/src/wire/google.ts:192).
+    assert.ok(egressEchoContentEq(ledgerBytes, echoWith({ googleThoughtSignature: "CoWCAR8..." })),
+        "googleThoughtSignature alone must not fault the echo");
+    // openai reasoning second-stamp + blank-echo marker (kernel/src/wire/openai.ts:289,299).
+    assert.ok(egressEchoContentEq(ledgerBytes, echoWith({ reasoningContent: "the answer" })),
+        "reasoningContent (=== text) alone must not fault the echo");
+    assert.ok(egressEchoContentEq(ledgerBytes, echoWith({ reasoningPresent: true })),
+        "reasoningPresent alone must not fault the echo");
+    // Real content drift still faults even when an attestation is present.
+    const drift = JSON.stringify({ id: "r2", role: "assistant", contentType: "text", text: tag("req") + "a different answer", thinkingSignature: "EqQCCnEIBxABG..." });
+    assert.ok(!egressEchoContentEq(ledgerBytes, drift),
+        "a genuinely different text must not be absorbed just because a signature is present");
+});
+
+test("#9474: an anchor-less full resend echoes a booked res row with anthropic thinking markers — absorbed by rid, no faulting U (review Finding 1)", () => {
+    const st = openStore();
+    const sid = "s-9474-anthropic";
+    turn(st, sid, [M("u1", TAG(1) + "q")]);
+    recordEgressGenerationOrphan({
+        store: st,
+        sessionId: sid,
+        message: orphan(H(9), "the answer"),
+        nowMs: (now += 1_000),
+    });
+    const before = flowRows(st, sid);
+    const orphanRid = before.find((r) => r.msgid === "")!.rid;
+    const bookedBytes = (dbOf(st)
+        .prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'")
+        .get(sid, orphanRid) as { bytes: string }).bytes;
+    // The anthropic-lane parser attaches anthropicThinking + thinkingSignature to
+    // thinking/reasoning blocks (kernel/src/wire/anthropic.ts:236-237); the
+    // generation-time booking (src/server/handoff-response.ts) carries neither.
+    // Pre-fix this faults with "unauthorized update on ledger row rid <n>" — the
+    // exact production scenario for any Claude conversation with thinking blocks
+    // (KDD #10 requires byte-verbatim thinking replay) once a full resend happens.
+    const echo = M(`r${orphanRid}`, TAG(orphanRid) + "the answer", "assistant");
+    const e = echo as EgressSourceMsg & { anthropicThinking?: boolean; thinkingSignature?: string };
+    e.anthropicThinking = true;
+    e.thinkingSignature = "EqQCCnEIBxABG...";
+    recordEgressTurnDelta({
+        store: st,
+        sessionId: sid,
+        prev: st.egressStateView(sid),
+        baseSeq: st.egressStateMaxSeq(sid),
+        conversation: [M("u1", TAG(1) + "q"), echo],
+        systemText: "SYS",
+        nowMs: (now += 1_000),
+        armed: true,
+    });
+    const after = flowRows(st, sid);
+    assert.equal(after.length, before.length,
+        `the echoed res row must be absorbed by rid, not re-booked, got new rows: ${JSON.stringify(after.slice(before.length))}`);
+    const afterBytes = (dbOf(st)
+        .prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I'")
+        .get(sid, orphanRid) as { bytes: string }).bytes;
+    assert.equal(afterBytes, bookedBytes, "the booked row's bytes must be untouched (KDD #10 byte fidelity)");
+});
