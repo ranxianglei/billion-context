@@ -1316,8 +1316,7 @@ test("#2448: embed face adapts the data tables to a narrow host panel (CSS pins)
 });
 
 test("#2473: the web face keeps its canvas coupled to the color scheme", () => {
-    // The ?embed=1 face drops its opaque ground (--bg: transparent) to blend
-    // into the host panel. If the document never declares color-scheme, its
+    // If the document never declares color-scheme, its
     // default canvas stays WHITE regardless of scheme — so under DSH's dark
     // theme (prefers-color-scheme: dark) the light-scheme text (#e6edf3)
     // landed on a white ground and the overview stats went unreadable (#2473).
@@ -1334,6 +1333,22 @@ test("#2473: the web face keeps its canvas coupled to the color scheme", () => {
         mediaIdx !== -1 && declIdx < mediaIdx,
         "color-scheme sits in the base :root (before the dark @media) so both schemes inherit it",
     );
+});
+
+test("#8845: embed face keeps an opaque ground under translucent host themes", () => {
+    // The embed face used to drop its ground (--bg: transparent), assuming
+    // an opaque host surface. Under wallpaper / translucent DSH themes the
+    // host surface itself is see-through, so the wallpaper showed through
+    // the frame and the small text was unreadable on the picture. The
+    // .embed block must not override --bg (body paints the palette ground),
+    // and both host iframes carry the matching opaque palette color so
+    // nothing shows through while the frame loads either.
+    const styles = fs.readFileSync(new URL("../src/web/styles.ts", import.meta.url), "utf8");
+    const embedBlock = styles.slice(styles.indexOf("\n.embed {"), styles.indexOf("}", styles.indexOf("\n.embed {")));
+    assert.ok(!embedBlock.includes("--bg:"), "embed must not override --bg toward transparency");
+    const client = fs.readFileSync(new URL("../src/agent/dsh-native-client.ts", import.meta.url), "utf8");
+    const grounds = client.match(/background: theme === "dark" \? "#0d1117" : theme === "light" \? "#ffffff" : "transparent"/g) ?? [];
+    assert.equal(grounds.length, 2, "Context tab and settings iframes both paint the opaque palette ground");
 });
 
 test("#3100: embed pre-flight — a stale proxy build gets the restart notice instead of a 404 frame; transient failures stay pending; verdicts cache per origin", async () => {
