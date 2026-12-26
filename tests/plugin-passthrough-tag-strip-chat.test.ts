@@ -531,6 +531,7 @@ test("wire anchor: anthropic emits a well-formed NEW text block at the next free
     assert.equal(anchorFrameText(out), renderAnchorTag(5), "the decoded anchor frame carries the booked rid");
     // The block carrying the anchor must be a text block opened at index 2 (the next free index after thinking=0 + text=1), NOT the thinking block (index 0).
     const anchorIdx = wire.indexOf("<bili-anchor");
+    assert.ok(anchorIdx >= 0 && anchorIdx < wire.indexOf("message_delta"), "DSH rejects new blocks after stop_reason");
     const startBefore = wire.lastIndexOf("content_block_start", anchorIdx);
     const startSlice = wire.slice(startBefore, anchorIdx);
     assert.ok(startSlice.includes('"index":2'), "the anchor block opens at the next free index (2), not index 0");
