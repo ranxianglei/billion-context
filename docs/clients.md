@@ -59,6 +59,12 @@ Two lanes, same plugin (#941):
   `billion-context/dsh`, the profile resolved a pre-bundle copy from a stale
   package-metadata cache (#953) — re-add pinned: `dsh plugin --profile
   <name> add billion-context@latest`.
+- **Subagent sessions:** DSH child sessions whose `SessionHeader.origin` is
+  `"subagent"` are stamped by the native plugin with the existing per-request
+  `x-bili-plugin-bypass` header, so they skip compression, tool injection and
+  session binding. The top-level `dsh_*` sideband is still stripped on that
+  lane unless `passDshExtensions` is on. Fork children (`parentSession` +
+  `isSeeded`) are not subagents and keep compression.
 - **Codex WebSocket leg (#5838):** the embedded pi-ai `openai-codex` provider
   defaults to `transport: auto`, which prefers a direct WebSocket exchange —
   a successful WS round trip never calls fetch. Builds shipped before the

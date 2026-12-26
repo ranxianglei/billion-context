@@ -280,6 +280,60 @@ test("stripLegacyManagedBlock: preserves user comments when nothing meaningful r
     }
 });
 
+test("headersFor: DSH subagent sessions use the legacy bypass lane, main sessions keep compression", async () => {
+    const proxy = await startMockProxy([]);
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-subagent-bypass-"));
+    try {
+        await withEnv({
+            DSH_HOME: home,
+            BILLION_CONTEXT_PROXY: proxy.origin,
+            BILI_PROVIDER_REWRITES: undefined,
+            BILI_NATIVE_DSH: undefined,
+            BILLION_CONTEXT_PLUGIN: undefined,
+            BILI_PLUGIN_BYPASS: undefined,
+        }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            const subId = "dsh-subagent-bypass";
+            ctx.setInitiator({ session: { id: subId, header: { origin: "subagent" } } });
+            ctx.setAgentLookup(new Map([[subId, { session: { id: subId, header: { origin: "subagent" } } }]]));
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.length === 1, "manifest tool registration");
+            await _stateToolsReadyForTest();
+            const headersFor = _stateHeadersForTest();
+            assert.ok(headersFor, "headersFor installed");
+            const url = `${proxy.origin}/v1/messages`;
+
+            const subHeaders = headersFor(url);
+            assert.equal(subHeaders?.["x-bili-plugin-bypass"], "1", "subagent opts into the bypass lane");
+            assert.equal(subHeaders?.["x-bili-plugin"], undefined, "subagent does not also enter plugin mode");
+
+            // The session-store lookup is authoritative even when the ambient
+            // initiator no longer carries the header (e.g. a disposed scope).
+            ctx.setInitiator({ session: { id: subId } });
+            assert.equal(headersFor(url)?.["x-bili-plugin-bypass"], "1", "lookup path wins over a header-less initiator");
+
+            const mainId = "dsh-main-session";
+            ctx.setInitiator({ session: { id: mainId, header: { origin: "root" } } });
+            ctx.setAgentLookup(new Map([[mainId, { session: { id: mainId, header: { origin: "root" } } }]]));
+            const mainHeaders = headersFor(url);
+            assert.equal(mainHeaders?.["x-bili-plugin-bypass"], undefined, "main session keeps the compression pipeline");
+            assert.equal(mainHeaders?.["x-bili-plugin"], "dsh");
+
+            await withEnv({ BILI_PLUGIN_BYPASS: "off" }, () => {
+                ctx.setInitiator({ session: { id: subId, header: { origin: "subagent" } } });
+                ctx.setAgentLookup(new Map([[subId, { session: { id: subId, header: { origin: "subagent" } } }]]));
+                const forced = headersFor(url);
+                assert.equal(forced?.["x-bili-plugin-bypass"], undefined, "BILI_PLUGIN_BYPASS=off wins");
+                assert.equal(forced?.["x-bili-plugin"], "dsh", "forced-off subagent runs the normal pipeline");
+            });
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+    }
+});
+
 // — channel-driven installer roundtrip under a fake DSH_HOME ——————————
 
 /** Recording stand-in for the real spawn: applies the manifest effect the
@@ -680,6 +734,7 @@ function mockCtx() {
     // replayed through the same dynamic ctx.inject path production uses.
     let dshSessions: Map<string, { id: string }> | undefined = undefined;
     let dshTitleFold: ((id: string) => string | undefined) | undefined = undefined;
+    let agentLookup: Map<string, { session?: { id?: unknown; header?: { origin?: unknown } } }> | undefined = undefined;
     type HostCtx = Parameters<typeof apply>[0];
     type HostListener = Parameters<NonNullable<PluginContext["on"]>>[1];
     const listeners: Record<string, HostListener[]> = {};
@@ -706,8 +761,9 @@ function mockCtx() {
     return {
         tools: { register: (t: RegisteredTool) => tools.push(t) },
         commands: { register: (c: { name: string; handler: (invocation?: { agent?: { session?: { id?: unknown } } }) => Promise<{ kind: string; text: string }> }) => commands.push(c) },
-        agents: { currentInitiator: () => initiator },
-        setInitiator: (i: { session?: { id?: unknown; requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined } } | undefined) => (initiator = i),
+        agents: { currentInitiator: () => initiator, get: (id: string) => agentLookup?.get(id) },
+        setInitiator: (i: { session?: { id?: unknown; requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined; header?: { origin?: unknown } } } | undefined) => (initiator = i),
+        setAgentLookup: (lookup: Map<string, { session?: { id?: unknown; header?: { origin?: unknown } } }> | undefined) => (agentLookup = lookup),
         registeredTools: tools,
         registeredCommands: commands,
         on: (event: string, listener: HostListener, _options?: { global?: boolean }) => {

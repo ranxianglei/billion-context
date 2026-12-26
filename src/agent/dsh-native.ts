@@ -60,9 +60,9 @@ import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
 import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
-import { dshContextTabEnabled, dshContextTabLabel, guardrailRepetition, limitsDecodedBytes } from "../knobs.js";
+import { dshContextTabEnabled, dshContextTabLabel, guardrailRepetition, limitsDecodedBytes, pluginBypassOverride } from "../knobs.js";
 import { createIdenticalCallGuard } from "./tool-guardrails.js";
-import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
+import { BILI_PLUGIN_BYPASS_HEADER, MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
 import { INLINE_ORIGIN } from "./inline-origin.js";
 import { installInlineTransport } from "./pi-inline.js";
@@ -127,7 +127,12 @@ type AgentLike = {
         // SessionId + isSeeded on the child's SessionHeader; isSeeded gates the
         // adoption (subagent children also carry parentSession but start from
         // a fresh task context — no replay to adopt).
-        header?: { parentSession?: unknown; isSeeded?: unknown } | undefined;
+        // `origin` is the host's session provenance: subagent children set
+        // "subagent" while fork children set parentSession + isSeeded. The
+        // proxy uses the legacy bypass lane for subagent traffic so the child
+        // keeps its own provider-native history (and the host's DSH sideband
+        // stripping still applies to the bypass body).
+        header?: { parentSession?: unknown; isSeeded?: unknown; origin?: unknown } | undefined;
     } | undefined;
 };
 // #1677: DSH's command executor hands the invoking agent to the handler via the
@@ -1644,6 +1649,32 @@ function sessionIdOf(ctx: PluginContext): string | undefined {
     return attr.state === "ok" ? attr.sid : undefined;
 }
 
+/**
+ * DSH marks subagent sessions with `header.origin === "subagent"`. Their
+ * model requests must not enter the compression pipeline: the child has its
+ * own provider-native context, and the proxy's legacy bypass lane is the
+ * existing mechanism for "forward this request untouched". Prefer the session
+ * store lookup (authoritative for the sid that is actually being driven), and
+ * fall back to the ambient initiator only when the host does not expose
+ * `agents.get` or its lookup has no origin.
+ */
+function isSubagentSession(ctx: PluginContext, sid: string): boolean {
+    try {
+        const lookedUp = ctx.agents?.get?.(sid);
+        const origin = lookedUp?.session?.header?.origin;
+        if (origin !== undefined) return origin === "subagent";
+    } catch {
+        // Older/partial hosts may throw from the lookup; use the initiator.
+    }
+    try {
+        const init = ctx.agents?.currentInitiator?.();
+        if (init?.session?.id === sid) return init.session.header?.origin === "subagent";
+    } catch {
+        // Attribution is best-effort; never break a request on a lookup.
+    }
+    return false;
+}
+
 // #2399: dsh fork-child adoption. A dsh fork child (header.isSeeded === true
 // with a parentSession) replays its parent's event prefix; without adoption
 // the replay lands as a brand-new conversation and preflight refolds the whole
@@ -3090,11 +3121,20 @@ export async function apply(ctx: PluginContext): Promise<void> {
     }
 
     state.headersFor = (_url) => {
+        const attr = attributionOf(ctx);
+        if (attr.state !== "ok") {
+            maybeRetry(ctx);
+            return undefined;
+        }
+        const sid = attr.sid;
+        // DSH subagent sessions opt out of compression via the proxy's
+        // existing per-request bypass lane. Keep the operator override: an
+        // explicit BILI_PLUGIN_BYPASS=off means "never bypass", even here.
+        if (pluginBypassOverride() !== "off" && isSubagentSession(ctx, sid)) {
+            return { [BILI_PLUGIN_BYPASS_HEADER]: "1" };
+        }
         maybeRetry(ctx);
         if (!register.toolsReady) return undefined;
-        const attr = attributionOf(ctx);
-        if (attr.state !== "ok") return undefined;
-        const sid = attr.sid;
         ensureDshTitleReported(sid);
         // #2381: size this request against the model IT routes to — session
         // header first, global default only as fallback. Stamping reads ONLY

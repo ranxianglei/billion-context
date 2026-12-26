@@ -1,5 +1,6 @@
-// #920 legacy lane: requests marked x-bili-plugin-bypass are forwarded
-// VERBATIM — no wire tool injection, no nudge, no session binding — because
+// #920 legacy lane: requests marked x-bili-plugin-bypass skip compression —
+// no wire tool injection, no nudge, no session binding (the DSH top-level
+// `dsh_*` sideband is still stripped unless passDshExtensions is on) — because
 // the absorbed opencode-acp owns compression for those sessions.
 // Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
 // 2026-12-09 ruling), anonymous requests are refused (400) instead of being
@@ -118,6 +119,34 @@ describe("plugin bypass header (#920)", () => {
         const seen = JSON.parse(h!.captured[0]!.body) as { tools?: { function?: { name?: string } }[] };
         const names = (seen.tools ?? []).map((t) => t.function?.name);
         assert.ok(names.includes("compress"), `expected compress in ${JSON.stringify(names)}`);
+    });
+
+    it("bypass still strips the top-level DSH sideband unless passDshExtensions is on", { timeout: 60_000 }, async () => {
+        const prev = process.env.BILI_ROLLOUT_PASS_DSH_EXTENSIONS;
+        process.env.BILI_ROLLOUT_PASS_DSH_EXTENSIONS = "0";
+        try {
+            const body = {
+                model: "test-model",
+                stream: false,
+                messages: [{ role: "user", content: "dsh subagent", metadata: { dsh_nested: true } }],
+                dsh_session_log: { entries: [{ type: "message" }] },
+                dsh_plugin_packages: ["billion-context"],
+            };
+            const resp = await fetch(`http://127.0.0.1:${h!.proxyPort}/bili/http://127.0.0.1:${h!.upstreamPort}/v1/chat/completions`, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin-bypass": "1" },
+                body: JSON.stringify(body),
+            });
+            assert.equal(resp.status, 200);
+            assert.equal(h!.captured.length, 1);
+            const seen = JSON.parse(h!.captured[0]!.body) as Record<string, unknown>;
+            assert.equal(seen.dsh_session_log, undefined);
+            assert.equal(seen.dsh_plugin_packages, undefined);
+            assert.deepEqual(seen.messages, body.messages, "nested dsh_* stays untouched");
+        } finally {
+            if (prev === undefined) delete process.env.BILI_ROLLOUT_PASS_DSH_EXTENSIONS;
+            else process.env.BILI_ROLLOUT_PASS_DSH_EXTENSIONS = prev;
+        }
     });
 });
 

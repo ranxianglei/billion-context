@@ -136,6 +136,24 @@ export function withoutDshClientExtensions(parsed: unknown): unknown {
     return out;
 }
 
+/**
+ * Byte-level companion for the legacy bypass lane. The bypass branch runs
+ * before the normal body decode, so it only has the decoded body bytes; strip
+ * the same top-level `dsh_*` sideband the normal pipeline drops. Non-JSON
+ * bodies (and bodies with no DSH extensions) are returned unchanged.
+ */
+function withoutDshClientExtensionsRaw(body: Buffer): Buffer {
+    if (body.length === 0) return body;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(body.toString("utf8"));
+    } catch {
+        return body;
+    }
+    const stripped = withoutDshClientExtensions(parsed);
+    return stripped === parsed ? body : Buffer.from(JSON.stringify(stripped), "utf8");
+}
+
 // #5243: warn-once per model when the live codex model table is unavailable and
 // window sizing falls back to config.toml model_context_window.
 const codexConfigWindowWarned = new Set<string>();
@@ -921,16 +939,17 @@ async function handleRequest(
     // #920: legacy opencode-acp sessions bypass the whole pipeline. The thin
     // plugin stamps this header per request for sessions with acp state on
     // disk; acp owns their context in-process, so binding/injecting/compressing
-    // here would double-manage it. Raw forward, zero state touched.
+    // here would double-manage it. Raw forward, zero compression state touched.
     // #6220: BILI_PLUGIN_BYPASS overrides this decision per request —
-    //   "on"  → force bypass (every request forwarded verbatim)
+    //   "on"  → force bypass (every request skips compression; DSH sideband
+    //            stripping still applies unless passDshExtensions is on)
     //   "off" → never bypass (ignore the header)
     //   unset → current behavior (the header decides)
     const bypassOverride = pluginBypassOverride();
     const headerBypass = headerValue(req, BILI_PLUGIN_BYPASS_HEADER) === "1";
     if (bypassOverride === "on" && !bypassOverrideOnWarned) {
         bypassOverrideOnWarned = true;
-        log("warn", "BILI_PLUGIN_BYPASS=on — every inbound request is forwarded verbatim (no tool injection, no nudge, no session binding); if the in-process compressor is not loaded, traffic goes out with NO compression (#6220)");
+        log("warn", "BILI_PLUGIN_BYPASS=on — every inbound request skips compression (no tool injection, no nudge, no session binding; the DSH sideband is still stripped unless passDshExtensions is on); if the in-process compressor is not loaded, traffic goes out with NO compression (#6220)");
     }
     if (bypassOverride === "off" && headerBypass && !bypassOverrideOffWarned) {
         bypassOverrideOffWarned = true;
@@ -940,7 +959,10 @@ async function handleRequest(
     if (bypass) {
         const reason = bypassOverride === "on" ? "forced by BILI_PLUGIN_BYPASS=on" : "legacy in-process compression";
         log("debug", `bypass: ${req.method ?? "?"} ${maskUrlForLog(req.url ?? "")} — raw passthrough (${reason})`);
-        await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
+        // Bypass skips the normal pipeline below, but the DSH sideband is not
+        // compression state: keep stripping it unless the rollout says pass.
+        const bypassBody = featureEnabled("passDshExtensions") ? bodyBuffer : withoutDshClientExtensionsRaw(bodyBuffer);
+        await forward(req, res, opts, scrubBiliEnvelopeFields(scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bypassBody, log), compatDropPaths, log), log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
         return;
     }
     const countTokens = isCountTokensRequest(req.method ?? "GET", urlPath, bodyLen > 0);
