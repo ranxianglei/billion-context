@@ -25,10 +25,15 @@
 //      kernel truncation; no U when no compression; exempt U must stay scarce)
 //   7  other reconciliation (no host h_ msgids; bytes self-contained; D batch
 //      payloads well-formed; usage F rows point at real fold blocks)
+//   2b compression retires the folded messages (every fold block claimed by a
+//      D batch — the shared checkFoldCoverage logic; catches #9414)
+//   8  proxy-state metadata persisted in session_ext "bili:state" (#9413: usage
+//      anchor / self-heal survive a restart; a malformed row is corruption)
 //
 // Exit: 0 all PASS, 1 any FAIL, 2 egress plane absent (nothing to assert).
 
 import { DatabaseSync } from "node:sqlite";
+import { checkFoldCoverage } from "./eg-fold-coverage.mjs";
 
 const args = process.argv.slice(2);
 const argOf = (flag, dflt) => { const i = args.indexOf(flag); return i >= 0 && args[i + 1] ? args[i + 1] : dflt; };
@@ -57,7 +62,7 @@ const results = [];
 const record = (name, pass, detail, { skip = false } = {}) => results.push({ name, pass, detail, skip });
 const safeJson = (s) => { try { return JSON.parse(s); } catch { return null; } };
 
-const flow = db.prepare("SELECT op_seq, row_type, rid, msgid, type, direction, payload, bytes FROM egress_flow WHERE session_id=? ORDER BY op_seq ASC").all(sess);
+const flow = db.prepare("SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes FROM egress_flow WHERE session_id=? ORDER BY op_seq ASC").all(sess);
 const state = db.prepare("SELECT rid, pos, op_seq, type, direction, role, bytes FROM egress_state WHERE session_id=? ORDER BY rid ASC").all(sess);
 const blockFlow = db.prepare("SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id=? ORDER BY op_seq ASC").all(sess);
 const blockState = db.prepare("SELECT block_id, pos, op_seq, flow_op_seq, payload, kstate_json FROM egress_block_state WHERE session_id=? ORDER BY block_id ASC").all(sess);
@@ -134,6 +139,28 @@ const folds = usageF.length;
       problems.length === 0
         ? "folds=" + folds + " fold blocks=" + foldBlocks.length + " (each retains non-empty summaryText/full.text); acp_summary carrier rows=" + carriers.length + (carriers.length === 0 ? " (lane folds without flow carriers — informational)" : "")
         : problems.slice(0, 5).join(" ; "),
+    );
+  }
+}
+
+// ---- 2b. compression retires the folded messages (D batches) --------------
+// The companion to check 2: a fold must not only keep its summary, it must also
+// retire the messages it summarized — every fold block covered range has to be
+// claimed by a D batch in egress_flow (the append-only deletion record). Without
+// this, folded messages stay live in egress_state forever (the #9414 failure: a
+// burst of fold blocks recorded summaries but issued no D batches). Uses the SAME
+// logic as the marathon verdict (egress-db-assert.mjs #6, now the shared
+// checkFoldCoverage module) so both agree.
+{
+  const foldBlocks = blockFlow.filter((r) => r.row_type === "I" && r.block_id !== "b0");
+  if (foldBlocks.length === 0) {
+    record("compression retires folded messages (every fold block claimed by a D batch)", true, "VACUOUS — no fold blocks this session", { skip: true });
+  } else {
+    const cov = checkFoldCoverage(flow, blockFlow);
+    record(
+      "compression retires folded messages (every fold block claimed by a D batch)",
+      cov.pass,
+      cov.note,
     );
   }
 }
@@ -273,6 +300,52 @@ const folds = usageF.length;
     problems.length === 0
       ? "flow I=" + flowI.length + " D=" + flowD.length + " (no h_ msgids; bytes self-contained; D payloads well-formed; usage F=" + usageF.length + " -> real blocks)"
       : problems.join(" ; "),
+  );
+}
+
+// ---- 8. proxy-state metadata persisted in session_ext (bili:state) --------
+// #9413: an egress-on session's bookkeeping (usage anchor + self-heal suppression)
+// is persisted to the session_ext "bili:state" row at each settlement beat so a
+// restart restores it instead of cold-loading anchor 0 and nudging blind. The
+// incident: every restart saw anchor 0 while the live value sat at 454K. The row
+// has exactly one writer (setProxyStateSink), so a malformed row is corruption.
+// Absence is only a FAILURE on a fold workload that settled with usage (the #9413
+// regression); elsewhere it is informational (pre-#9413 sessions, or sessions that
+// never had a non-null proxy-state value, legitimately have no row).
+{
+  const usageS = usage.filter((r) => r.row_type === "S").length;
+  const raw = extMap.get("bili:state");
+  const problems = [];
+  if (raw !== undefined) {
+    const v = safeJson(raw);
+    if (!v || typeof v !== "object" || Array.isArray(v)) {
+      problems.push("bili:state is not a JSON object");
+    } else {
+      for (const k of Object.keys(v)) {
+        if (k !== "anchor" && k !== "selfHeal") problems.push("unknown field " + k);
+      }
+      const a = v.anchor;
+      if (a !== undefined && (!(a && typeof a === "object") || !Number.isInteger(a.tok) || a.tok <= 0 || (a.src !== "usage" && a.src !== "estimate" && a.src !== "overflow-arm"))) {
+        problems.push("anchor malformed (need {tok: positive int, src: usage|estimate|overflow-arm})");
+      }
+      const s = v.selfHeal;
+      if (s !== undefined && (!(s && typeof s === "object") || typeof s.detected !== "string" || typeof s.action !== "string" || !Number.isFinite(s.since))) {
+        problems.push("selfHeal malformed (need {detected: string, action: string, since: number})");
+      }
+      if (Object.keys(v).length === 0) problems.push("empty object");
+    }
+  } else if (FOLD_WORKLOAD && usageS > 0) {
+    problems.push("fold workload settled with " + usageS + " usage samples but NO bili:state row — proxy-state (usage anchor / self-heal) not persisted across restart (#9413)");
+  }
+  const summary = raw !== undefined
+    ? "bili:state present" + (problems.length === 0 ? " (well-formed)" : " (MALFORMED)")
+    : (FOLD_WORKLOAD && usageS > 0
+        ? "bili:state ABSENT under fold workload with usage"
+        : "bili:state ABSENT (informational — not a fold workload with usage)");
+  record(
+    "proxy-state metadata persisted in session_ext (bili:state)",
+    problems.length === 0,
+    problems.length === 0 ? summary : summary + " | " + problems.slice(0, 4).join(" ; "),
   );
 }
 
