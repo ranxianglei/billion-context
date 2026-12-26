@@ -61,6 +61,15 @@ if (!sess) { if (JSON_OUT) console.log(JSON.stringify({ verdict: "SKIP", reason:
 const results = [];
 const record = (name, pass, detail, { skip = false } = {}) => results.push({ name, pass, detail, skip });
 const safeJson = (s) => { try { return JSON.parse(s); } catch { return null; } };
+// #9368: detail lists capped at DETAIL_CAP entries with a "(+N more)" marker
+// instead of silently dropping everything past entry 4 (same discipline as
+// egress-db-assert.mjs).
+const DETAIL_CAP = 20;
+const fmtList = (items, total, sep) => {
+  const shown = items.slice(0, DETAIL_CAP).join(sep);
+  const rest = total - Math.min(items.length, DETAIL_CAP);
+  return rest > 0 ? `${shown} …(+${rest} more)` : shown;
+};
 
 const flow = db.prepare("SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes FROM egress_flow WHERE session_id=? ORDER BY op_seq ASC").all(sess);
 const state = db.prepare("SELECT rid, pos, op_seq, type, direction, role, bytes FROM egress_state WHERE session_id=? ORDER BY rid ASC").all(sess);
@@ -138,7 +147,7 @@ const folds = usageF.length;
       problems.length === 0,
       problems.length === 0
         ? "folds=" + folds + " fold blocks=" + foldBlocks.length + " (each retains non-empty summaryText/full.text); acp_summary carrier rows=" + carriers.length + (carriers.length === 0 ? " (lane folds without flow carriers — informational)" : "")
-        : problems.slice(0, 5).join(" ; "),
+        : fmtList(problems, problems.length, " ; "),
     );
   }
 }
@@ -208,8 +217,10 @@ const folds = usageF.length;
   const iRids = flowI.map((r) => r.rid).filter((x) => x !== null && x !== undefined);
   const uniq = [...new Set(iRids)].sort((a, b) => a - b);
   const dupRids = iRids.filter((x, i) => iRids.indexOf(x) !== i);
+  const dupUniq = [...new Set(dupRids)];
   const holes = [];
-  for (let i = 0; i < uniq.length; i++) if (uniq[i] !== i) { holes.push("expected " + i + " got " + uniq[i]); if (holes.length > 3) break; }
+  let holesTotal = 0;
+  for (let i = 0; i < uniq.length; i++) if (uniq[i] !== i) { holesTotal++; if (holes.length < DETAIL_CAP) holes.push("expected " + i + " got " + uniq[i]); }
   const ridOk = uniq.length > 0 && uniq[0] === 0 && holes.length === 0 && dupRids.length === 0 && nullRidI === 0;
   let opGap = -1;
   flow.forEach((r, i) => { if (i > 0 && r.op_seq !== flow[i - 1].op_seq + 1 && opGap < 0) opGap = r.op_seq; });
@@ -218,7 +229,7 @@ const folds = usageF.length;
     "egress_flow ids dense autoincrement (I rids dense from 0, op_seq dense from 1, no holes/dupes)",
     ridOk && opOk,
     "rows=" + flow.length + " I rids=" + uniq.length + " range=[" + (uniq[0] ?? "-") + ".." + (uniq[uniq.length - 1] ?? "-") + "]" +
-      (holes.length ? " HOLES: " + holes.join(", ") : "") + (dupRids.length ? " DUP I rids: " + [...new Set(dupRids)].slice(0, 6).join(",") : "") +
+      (holesTotal ? " HOLES: " + fmtList(holes, holesTotal, ", ") : "") + (dupRids.length ? " DUP I rids: " + fmtList(dupUniq, dupUniq.length, ",") : "") +
       (opGap >= 0 ? " op_seq gap before " + opGap : "") + (nullRidI > 0 ? " NULL-rid I rows=" + nullRidI : "") + (flow.length === 0 ? " NOTHING RECORDED" : ""),
   );
 }
@@ -241,7 +252,7 @@ const folds = usageF.length;
     const id = b && typeof b.id === "string" ? b.id : "";
     if (id && (id.startsWith("r") || /^h_/.test(id))) { idBearing++; continue; }
     other++;
-    if (otherSamples.length < 4) otherSamples.push("rid=" + u.rid + " type=" + u.type + " bytes=" + String(u.bytes || "").slice(0, 60));
+    if (otherSamples.length < DETAIL_CAP) otherSamples.push("rid=" + u.rid + " type=" + u.type + " bytes=" + String(u.bytes || "").slice(0, 60));
   }
   const problems = [];
   // The system sentinel (rid 0) is the designed cache-anchor refresh, legitimate
@@ -256,7 +267,7 @@ const folds = usageF.length;
     "U-message audit (U = cache miss; exempt categories only, scarce, none without compression)",
     problems.length === 0,
     "U rows=" + flowU.length + " [system-sentinel(rid0)=" + sysSentinel + " id-bearing=" + idBearing + " reasoning-blank=" + reasoningBlank + " unknown=" + other + "] folds=" + folds +
-      (problems.length ? " | " + problems.join(" ; ") + (otherSamples.length ? " e.g. " + otherSamples.join(" | ") : "") : ""),
+      (problems.length ? " | " + problems.join(" ; ") + (otherSamples.length ? " e.g. " + fmtList(otherSamples, other, " | ") : "") : ""),
     { skip: flow.length === 0 },
   );
 }
@@ -350,7 +361,7 @@ const folds = usageF.length;
   record(
     "proxy-state metadata persisted in session_ext (bili:state)",
     problems.length === 0,
-    problems.length === 0 ? summary : summary + " | " + problems.slice(0, 4).join(" ; "),
+    problems.length === 0 ? summary : summary + " | " + fmtList(problems, problems.length, " ; "),
   );
 }
 

@@ -74,9 +74,20 @@ try {
 }
 
 const results = [];
+// #9368: failure lists used to be capped at 3–4 entries with NO marker —
+// everything past the cap was silently dropped. Collect up to DETAIL_CAP
+// entries and append "(+N more)" when the full count is larger. The record()
+// note cap must be large enough that the marker itself is never eaten.
+const DETAIL_CAP = 20;
+const fmtList = (items, total, sep) => {
+  const shown = items.slice(0, DETAIL_CAP).join(sep);
+  const rest = total - Math.min(items.length, DETAIL_CAP);
+  return rest > 0 ? `${shown} …(+${rest} more)` : shown;
+};
 const record = (name, ok, note) => {
-  results.push({ name, ok, note: String(note).slice(0, 220) });
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${note ? ` — ${String(note).slice(0, 220)}` : ""}`);
+  const text = String(note).slice(0, 4000);
+  results.push({ name, ok, note: text });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${note ? ` — ${text}` : ""}`);
 };
 
 const flowRows = db.prepare("SELECT * FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC").all(sess);
@@ -158,7 +169,7 @@ record(
   record(
     "block I rows: coveredRanges well-formed and join real flow rids (#9120 shape)",
     bad === 0,
-    bad === 0 ? `checked ${bornBlocks.length} I rows` : badIds.slice(0, 4).join(" ; "),
+    bad === 0 ? `checked ${bornBlocks.length} I rows` : fmtList(badIds, bad, " ; "),
   );
 }
 
@@ -193,13 +204,13 @@ record(
     const ids = Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [];
     for (const id of ids) {
       checked++;
-      if (!flowParts.has(id)) { bad++; if (badIds.length < 4) badIds.push(`${r.block_id}:${id}`); }
+      if (!flowParts.has(id)) { bad++; if (badIds.length < DETAIL_CAP) badIds.push(`${r.block_id}:${id}`); }
     }
   }
   record(
     "block effectiveMessageIds all resolve to flow rows (no dangling coverage)",
     bad === 0,
-    `checked=${checked} dangling=${bad}${bad ? " " + badIds.join(",") : ""}`,
+    `checked=${checked} dangling=${bad}${bad ? " " + fmtList(badIds, bad, ",") : ""}`,
   );
 }
 
@@ -217,7 +228,7 @@ record(
   record(
     "every fold block retains non-empty summaryText and full.text",
     missing.length === 0,
-    missing.length === 0 ? `checked ${bornBlocks.filter((b) => b !== "b0").length} blocks` : missing.slice(0, 4).join(" ; "),
+    missing.length === 0 ? `checked ${bornBlocks.filter((b) => b !== "b0").length} blocks` : fmtList(missing, missing.length, " ; "),
   );
 }
 
@@ -253,7 +264,7 @@ record(
   // both a prefix-cache break and a violation of the egress op-log contract.
   const badU = flowRows.filter((r) => r.row_type === "U");
   record("no U ops at all (append-only fold workload, including system)", badU.length === 0,
-    badU.length === 0 ? "zero U rows" : `bad U: ${badU.slice(0, 3).map((r) => `rid=${r.rid} msgid=${r.msgid} op=${r.op_seq}`).join(", ")}`);
+    badU.length === 0 ? "zero U rows" : `bad U: ${fmtList(badU.map((r) => `rid=${r.rid} msgid=${r.msgid} op=${r.op_seq}`), badU.length, ", ")}`);
 }
 
 // ---- replay egress_flow -> live view, compare with egress_state -----------
@@ -292,18 +303,20 @@ record(
   const mism = [];
   live.forEach((v, pos) => {
     const s = stateByRid.get(v.rid);
-    if (!s) { if (mism.length < 4) mism.push(`live rid ${v.rid} missing from state`); return; }
-    if (s.msgid !== v.msgid) { if (mism.length < 4) mism.push(`rid ${v.rid} msgid ${s.msgid} != flow ${v.msgid}`); return; }
-    if ((s.part_num ?? null) !== (v.part_num ?? null)) { if (mism.length < 4) mism.push(`rid ${v.rid} part_num ${s.part_num} != flow ${v.part_num}`); return; }
-    if (s.pos !== pos) { if (mism.length < 4) mism.push(`rid ${v.rid} pos ${s.pos} != replay ${pos}`); return; }
-    if (s.op_seq !== v.op_seq) { if (mism.length < 4) mism.push(`rid ${v.rid} op_seq ${s.op_seq} != writing op ${v.op_seq}`); }
+    // #9368: collect ALL mismatches — the old length<4 cap made the
+    // mismatch= count under-report; the DISPLAY is capped instead.
+    if (!s) { mism.push(`live rid ${v.rid} missing from state`); return; }
+    if (s.msgid !== v.msgid) { mism.push(`rid ${v.rid} msgid ${s.msgid} != flow ${v.msgid}`); return; }
+    if ((s.part_num ?? null) !== (v.part_num ?? null)) { mism.push(`rid ${v.rid} part_num ${s.part_num} != flow ${v.part_num}`); return; }
+    if (s.pos !== pos) { mism.push(`rid ${v.rid} pos ${s.pos} != replay ${pos}`); return; }
+    if (s.op_seq !== v.op_seq) { mism.push(`rid ${v.rid} op_seq ${s.op_seq} != writing op ${v.op_seq}`); }
   });
   const extra = stateRows.filter((s) => !live.some((x) => x.rid === s.rid));
   const ok = !corrupt && mism.length === 0 && extra.length === 0;
   record(
     "egress_state == egress_flow replay (live rows + pos + write clock)",
     ok,
-    corrupt || `live=${live.length} state=${stateRows.length} mismatch=${mism.length} extra=${extra.length}${mism.length ? ": " + mism.join("; ") : ""}${!mism.length && extra.length ? ": " + extra.slice(0, 3).map((s) => `rid=${s.rid}`).join(",") : ""}`,
+    corrupt || `live=${live.length} state=${stateRows.length} mismatch=${mism.length} extra=${extra.length}${mism.length ? ": " + fmtList(mism, mism.length, "; ") : ""}${!mism.length && extra.length ? ": " + fmtList(extra.map((s) => `rid=${s.rid}`), extra.length, ",") : ""}`,
   );
 }
 
