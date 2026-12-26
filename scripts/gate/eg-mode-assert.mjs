@@ -219,7 +219,8 @@ const folds = usageF.length;
   const dupRids = iRids.filter((x, i) => iRids.indexOf(x) !== i);
   const dupUniq = [...new Set(dupRids)];
   const holes = [];
-  for (let i = 0; i < uniq.length; i++) if (uniq[i] !== i) { holes.push("expected " + i + " got " + uniq[i]); if (holes.length > 3) break; }
+  let holesTotal = 0;
+  for (let i = 0; i < uniq.length; i++) if (uniq[i] !== i) { holesTotal++; if (holes.length < DETAIL_CAP) holes.push("expected " + i + " got " + uniq[i]); }
   const ridOk = uniq.length > 0 && uniq[0] === 0 && holes.length === 0 && dupRids.length === 0 && nullRidI === 0;
   let opGap = -1;
   flow.forEach((r, i) => { if (i > 0 && r.op_seq !== flow[i - 1].op_seq + 1 && opGap < 0) opGap = r.op_seq; });
@@ -228,7 +229,7 @@ const folds = usageF.length;
     "egress_flow ids dense autoincrement (I rids dense from 0, op_seq dense from 1, no holes/dupes)",
     ridOk && opOk,
     "rows=" + flow.length + " I rids=" + uniq.length + " range=[" + (uniq[0] ?? "-") + ".." + (uniq[uniq.length - 1] ?? "-") + "]" +
-      (holes.length ? " HOLES: " + holes.join(", ") : "") + (dupRids.length ? " DUP I rids: " + fmtList(dupUniq, dupUniq.length, ",") : "") +
+      (holesTotal ? " HOLES: " + fmtList(holes, holesTotal, ", ") : "") + (dupRids.length ? " DUP I rids: " + fmtList(dupUniq, dupUniq.length, ",") : "") +
       (opGap >= 0 ? " op_seq gap before " + opGap : "") + (nullRidI > 0 ? " NULL-rid I rows=" + nullRidI : "") + (flow.length === 0 ? " NOTHING RECORDED" : ""),
   );
 }

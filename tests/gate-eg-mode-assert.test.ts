@@ -107,6 +107,36 @@ test("rid gap fails the density assertion (the check the old 1224 DB tripped)", 
   assert.equal(density.pass, false, "density should FAIL on a rid gap: " + density.detail);
 });
 
+// #9431: a rid gap larger than the display cap must still COUNT every hole and
+// MARK the truncation, not silently drop everything past the first few. The old
+// density note collected at most 4 holes (and broke the scan at 4) with no marker,
+// so a session with dozens of holes looked identical to one with four.
+test("holes beyond the display cap are counted in full and marked (+N more), not silently dropped (#9431)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-holes-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  // system sentinel rid 0, then 31 I rows at rid 100..130 → uniq=[0,100..130],
+  // 31 holes (i=1..31). The density note must show the FIRST 20 (DETAIL_CAP) and
+  // append a visible "(+11 more)" marker; the old code showed at most 4 with none.
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    for (let k = 0; k < 31; k++) {
+      const rid = 100 + k;
+      insFlow(db, 2 + k, "I", rid, "m" + rid, "text", "req", JSON.stringify({ after: k === 0 ? 0 : 99 + k }), JSON.stringify({ id: "m" + rid, role: "user" }));
+    }
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 1, "expected FAIL exit 1 for a rid gap: " + output);
+  assert.ok(json, "expected JSON verdict: " + output);
+  const density = json.checks.find((c) => c.name.includes("dense"));
+  assert.ok(density, "density assertion missing: " + output);
+  assert.equal(density.pass, false, "density should FAIL on a rid gap: " + density.detail);
+  assert.ok(density.detail.includes("HOLES:"), "density detail should list holes: " + density.detail);
+  assert.match(density.detail, /\(\+\d+ more\)/, "truncated holes must carry a visible (+N more) marker: " + density.detail);
+  const shown = (density.detail.match(/expected/g) || []).length;
+  assert.ok(shown > 4, "more than the old cap of 4 holes should be shown (got " + shown + "): " + density.detail);
+});
+
 test("DB without egress plane tables skips (eg not recorded)", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-noeg-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

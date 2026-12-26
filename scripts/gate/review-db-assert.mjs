@@ -499,8 +499,9 @@ if (identity) {
   const iRids = flowI.map((r) => r.rid).filter((x) => x !== null && x !== undefined);
   const dupRids = [...new Set(iRids.filter((x, i) => iRids.indexOf(x) !== i))];
   const holes = [];
+  let holesTotal = 0;
   for (let i = 0; i < rids.length; i++) {
-    if (rids[i] !== i) { holes.push(`expected ${i} got ${rids[i]}`); if (holes.length > 3) break; }
+    if (rids[i] !== i) { holesTotal++; if (holes.length < DETAIL_CAP) holes.push(`expected ${i} got ${rids[i]}`); }
   }
   const ridOk = rids.length > 0 && rids[0] === 0 && holes.length === 0 && dupRids.length === 0;
   let opGap = -1;
@@ -509,7 +510,7 @@ if (identity) {
   record(
     "R4 autoincrement ids dense (flow rids from 0, op_seq from 1, no holes, no duplicate I rids)",
     ridOk && opOk,
-    `rows=${flowRows.length} rids=${rids.length} range=[${rids[0] ?? "-"}..${rids[rids.length - 1] ?? "-"}]${holes.length ? " holes: " + holes.join(", ") : ""}${dupRids.length ? ` DUPLICATE I rids: ${fmtList(dupRids, dupRids.length, ",")}` : ""}${opGap >= 0 ? ` op_seq gap before ${opGap}` : ""}${flowRows.length === 0 ? " — NOTHING RECORDED" : ""}`,
+    `rows=${flowRows.length} rids=${rids.length} range=[${rids[0] ?? "-"}..${rids[rids.length - 1] ?? "-"}]${holesTotal ? " holes: " + fmtList(holes, holesTotal, ", ") : ""}${dupRids.length ? ` DUPLICATE I rids: ${fmtList(dupRids, dupRids.length, ",")}` : ""}${opGap >= 0 ? ` op_seq gap before ${opGap}` : ""}${flowRows.length === 0 ? " — NOTHING RECORDED" : ""}`,
   );
 }
 
