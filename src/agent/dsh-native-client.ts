@@ -531,6 +531,35 @@ function renderRemoteBlock(t: (key: string) => string, origin: string, errorRead
     );
 }
 
+/** #8612: the DSH desktop shell (dsh-app:) cancels every subframe
+ *  navigation that is not dsh-app://app/…, so an absolute loopback iframe
+ *  src never loads even though the fetch probe succeeds — the panel showed
+ *  a blank frame with liveEmbed "ok". Relay mode is exempt: its base is
+ *  same-origin ("" or the dsh-app entry), so the frame src stays inside
+ *  the shell allowlist. Auto-enabling the relay here would bypass the
+ *  fail-closed security.adminRelay opt-in, so the honest face is a notice
+ *  plus the open-in-browser escape hatch. */
+function desktopEmbedBlocked(origin: string | undefined): boolean {
+    if (origin === undefined || origin.length === 0) return false; // relay: same-origin frame
+    const g = globalThis as { location?: { protocol?: unknown } };
+    if (g.location?.protocol !== "dsh-app:") return false;
+    try {
+        const protocol = new URL(origin).protocol;
+        return protocol === "http:" || protocol === "https:";
+    } catch {
+        return false;
+    }
+}
+
+function renderDesktopBlock(t: (key: string) => string, origin: string, withButton: boolean): ReturnType<typeof createElement> {
+    return createElement(
+        "div",
+        { style: { display: "flex", flexDirection: "column", gap: 8, alignItems: "flex-start" } },
+        createElement("p", { style: { margin: 0, opacity: 0.7, lineHeight: 1.6 } }, t("desktop_blocked")),
+        withButton ? openWebButton(origin, t) : null,
+    );
+}
+
 /** Shared open-in-browser action — one builder for the settings-panel footer,
  *  the embedded tab row and the Context tab so the placements cannot drift
  *  (label, tooltip, target). Returns null while the origin is unknown. */
@@ -798,6 +827,7 @@ const zh: Dict = {
     "stale": "运行中的 bili 代理比已安装的配置文件旧：本页面已加载新版界面，但代理进程仍在提供旧版服务，暂时无法打开内嵌页面。若本应用已运行新版本，启动一个新会话即会自动换上新代理（也可手动结束旧代理进程立即生效）；若应用本身还是旧版本，请完全退出并重新启动 dsh。恢复前可点下方按钮直接打开 Web UI。",
     "remote_blocked": "本页面通过远程地址访问，而 bili 面板运行在服务器本机的回环地址（127.0.0.1）上——你的浏览器无法直连它（直连会指向你自己的电脑）。要远程打开面板：在服务器上编辑 ~/.config/billion-context/billion-context.json，向顶层对象加入下方字段并保存——本页会在数秒内自动生效（无需重启 dsh，刷新页面同样可以）；若你能直接访问该面板地址，也可点下方按钮在配置页开启。",
     "remote_open_config": "打开配置页",
+    "desktop_blocked": "桌面端外壳会拦截指向本机回环地址的内嵌页面，所以这里无法直接显示面板（探活成功也不代表内嵌能加载）。请点下方按钮在浏览器中打开 Web UI。",
     "tab_overview": "总览",
     "tab_sessions": "会话",
     "tab_config": "配置",
@@ -836,6 +866,7 @@ const en: Dict = {
     "stale": "The running bili proxy is older than the installed profile: this page already runs the new face, but the proxy process still serves the old build, so the embedded page cannot be opened yet. If this app itself runs the new version, starting a new session swaps in the new proxy automatically (or kill the old proxy process manually for an immediate switch); if the app itself is still on the old version, fully quit and relaunch dsh. Until then, use the button below to open the Web UI directly.",
     "remote_blocked": "This page is reached through a remote address, but the bili panel runs on the server's own loopback address (127.0.0.1) — your browser cannot reach it directly (it would point at your own machine). To open the panel remotely: edit ~/.config/billion-context/billion-context.json on the server and add the field below to the top-level object — this page picks it up within seconds (no dsh restart needed; reloading works too); if you CAN reach that panel address directly, use the button below to enable it from the config page.",
     "remote_open_config": "Open config page",
+    "desktop_blocked": "The desktop shell blocks embedded pages that point at the loopback address, so the panel cannot render here (a successful probe does not mean the embed can load). Use the button below to open the Web UI in your browser.",
     "tab_overview": "Overview",
     "tab_sessions": "Sessions",
     "tab_config": "Config",
@@ -932,7 +963,10 @@ function remoteMismatch(origin: string | undefined): boolean {
     }
     const originHost = typeof parsed.hostname === "string" ? parsed.hostname : "";
     if (!isLoopbackHost(originHost)) return false;
-    const g = globalThis as { location?: { hostname?: unknown } };
+    const g = globalThis as { location?: { hostname?: unknown; protocol?: unknown } };
+    // #8612: the desktop shell page (dsh-app://app) is local, not remote —
+    // its hostname "app" must not read as a remote page while probing.
+    if (g.location?.protocol === "dsh-app:") return false;
     const pageHost = typeof g.location?.hostname === "string" ? g.location.hostname : "";
     return pageHost.length > 0 && !isLoopbackHost(pageHost);
 }
@@ -1194,6 +1228,10 @@ export function apply(ctx: ClientContext): void {
             // Frozen proxy predates the ?embed=1 route: framing is impossible
             // on any page, including the session one.
             middle = hintP("stale");
+        } else if (liveEmbed === "ok" && desktopEmbedBlocked(origin)) {
+            // #8612: same shell block as the settings panel; the top row
+            // already carries the open-in-browser button.
+            middle = renderDesktopBlock(t, origin!, false);
         } else if (framed) {
             middle = createElement(
                 "iframe",
@@ -1330,6 +1368,11 @@ export function apply(ctx: ClientContext): void {
             middle = renderRemoteBlock(t, origin, errorBox(liveEmbedError));
         } else if (liveEmbed === "stale") {
             middle = createElement("p", { style: { margin: 0, opacity: 0.7, lineHeight: 1.6 } }, t("stale"));
+        } else if (liveEmbed === "ok" && desktopEmbedBlocked(origin)) {
+            // #8612: probe ok but the desktop shell cancels the loopback
+            // subframe navigation — explain instead of a blank frame. The
+            // footer button hides on "ok", so the notice carries its own.
+            middle = renderDesktopBlock(t, origin!, true);
         } else if (liveEmbed === "ok") {
             middle = createElement(
                 "div",
