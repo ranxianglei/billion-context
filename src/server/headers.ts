@@ -42,10 +42,9 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     "x-bili-passthrough",
     // OMP host owns recovery; consume this marker before provider egress.
     BILI_HOST_RECOVERY_OWNER_HEADER,
-    // #5418: watermark fastpath handshake — client→proxy watermark claim and
-    // proxy→client measured total. Pure billing-plane bookkeeping; the A/B
-    // golden (tests/issue5403-watermark-fastpath.test.ts) pins that neither
-    // ever reaches a model endpoint.
+    // #5418: watermark fastpath handshake headers — retired server-side
+    // (#9435), but a stale client may still send them; they are pure
+    // bookkeeping and must never reach a model endpoint, so strip at egress.
     "x-bili-pf-count",
     "x-bili-pf-seq",
     "x-bili-pf-tail-ids",

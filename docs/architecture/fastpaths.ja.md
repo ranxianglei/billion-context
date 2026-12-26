@@ -17,24 +17,24 @@
 
 ## 動作原理
 
-**ターンのシェイプ。** 各成功したレスポンスは、`x-bili-pf-seq` = メッセージ数（`fastpath-scan.ts` によって測定されるゼロアロケーションの構造的スキャン — JSON.parse なし）をスタンプする。クライアントはこれを `x-bili-pf-count` としてエコーバックし、さらに `x-bili-pf-tail-ids`（最後のアンカー以降のホスト msgid、#4491 の要素別スクリーニング）を付与する。プラグインターンのターンは、追加で `x-bili-plugin-turn` エンベロープ (#3248) を保持する。シェイプゲートがレーンを選択する: anthropic ワイヤー → 増分ダイバート; openai シェイプ → ウォーターマークレーン (#3433)。
+**ターンのシェイプ。** プラグインターンのターンは `x-bili-plugin-turn` エンベロープ (#3248) を保持する。シェイプゲートがレーンを選択する: anthropic ワイヤー → 増分ダイバート; openai シェイプ → フルリセットパース(かつてこれらを提供していた v5 ウォーターマーク高速パスは #9435 で退役し、`x-bili-pf-seq` / `x-bili-pf-count` / `x-bili-pf-tail-ids` ハンドシェイクはそれとともに消えた;`fastpath-scan.ts` は egress-incremental プローブの構造的スキャナーとして生き残る)。
 
 **① 増分プラグインターンレーン** (`threads-lane.ts`, #3248): ホスト msgid に対する差分 + ACK + リシンク; デルタのみがパースされる。anthropic ワイヤーのダイバートターンを提供する。
 
-**② v5 ウォーターマーク高速パス** (`fastpath.ts`, #5403/#5418, ロールアウト ~5% コホート): 検証済みのヒット時、パイプラインの入力は「前ターンの正規化コア（モジュールレベルの WeakMap）+ テールウィンドウ [K..T) のみに対する新規パース」になる — 完全なパース、完全な変換、および `lastMessages` の固定はスキップされる（#5403 の OOM 原因）。判定ラダー: 資格のある tail-ids リストが同行する場合（v4）、サーバー台帳からのカウントを使用し、それ以外の場合は従来のスタンプラダーを使用; 5回連続の PROVEN ミスで、1時間保持されるブレーカーが発動する（保持中もスキャン/スタンプは継続され、真実値を再教育する）。
+**② v5 ウォーターマーク高速パス — 退役済み (#9435)。** エンジン(`x-bili-pf-*` ハンドシェイクスタンプに乗る検証済みヒット・テールウィンドウパース)は削除された:呼び出し元は #9174 とともに消え、ロールアウトキーはゼロのままだった。`fastpath.ts` は `rekeyWindowCores` のみ生き残り(egress-incremental プローブのウィンドウ再キー助手);クライアントの `pf-channel.ts` 状態機械は惰性の残留。歴史的形態:検証済みヒット時、パイプラインの入力は「前ターンの正規化コア(モジュールレベルの WeakMap)+ テールウィンドウ [K..T) のみに対する新規パース」になっていた — 完全なパース、完全な変換、および `lastMessages` の固定はスキップされた(#5403 の OOM 原因)。
 
 **③ Dレーン スナップショットレンダリング** (`snapshot-render.ts`, #3756): 送信プレフィックスはサーバートランスクリプト行（行 seq = メッセージアイデンティティ）からレンダリングされる; テールはクライアントの原文のまま保持される。デシンクが発生した場合 → ターン全体をレガシーにする。
 
-**レガシー完全再送信。** 未変更の完全パースパス — すべてのシェイプのデフォルトであり、3つの高速レーンすべてのフォールバックセーフティネットである。レスポンスに真実値ヘッダーを再スタンプするため、ミスしたターンは1ラウンドで自己修復される。
+**レガシー完全再送信。** 未変更の完全パースパス — すべてのシェイプのデフォルトであり、残余高速レーンのフォールバックセーフティネットである。レスポンスに真実値ヘッダーを再スタンプするため、ミスしたターンは1ラウンドで自己修復される。
 
 ## ヒット時にスキップされるもの / 正直な境界
 
-スキップ対象: 本体全体の `JSON.parse` + `openaiToCore` (v5); `snapshotMessages` プレフィックスの再固定 (v5); デルタのみパース (増分); 行からのプレフィックス再レンダリング (Dレーン)。正直な境界: 要素数を保持したままのバイト書き換えは検出不能である（その信頼モデルの変更は人間レビューの階層、KDD §7.4）; マルチモーダルテールがキャッシュに入った時点で、その履歴はレガシーターンに留まる（KDD #15 ②）; マーカー除去カウントはシード台帳から継承される（履歴の中間は再スキャンされない）。
+スキップ対象: デルタのみパース (増分); 行からのプレフィックス再レンダリング (Dレーン)。正直な境界: 要素数を保持したままのバイト書き換えは検出不能である(その信頼モデルの変更は人間レビューの階層、KDD §7.4——そのトレードオフを担っていたレーンは #9435 で退役)。退役済み v5 レーンの他の境界はレーンとともに消えた:マルチモーダルテール劣化(KDD #15 ②)とシード台帳マーカー除去カウントの継承。
 
 ## 主要エントリ
 
-`src/server/fastpath.ts` · `src/server/fastpath-scan.ts` (構造的スキャナー) · `src/server/threads-lane.ts` (増分) · `src/server/snapshot-render.ts` (Dレーン) · `src/agent/pf-channel.ts` (クライアント状態機械) · `src/agent/incremental-client.ts` · `src/server/lane-decisions.ts` (ルーティング)
+`src/server/fastpath.ts` (再キー助手のみ) · `src/server/fastpath-scan.ts` (構造的スキャナー、egress プローブ) · `src/server/threads-lane.ts` (増分) · `src/server/snapshot-render.ts` (Dレーン) · `src/agent/pf-channel.ts` (クライアント状態機械、惰性の残留) · `src/agent/incremental-client.ts` · `src/server/lane-decisions.ts` (ルーティング)
 
 ## 関連
 
-[lanes](./lanes.md) · [pipeline](./pipeline.md) · [identity](./identity.md) · [#5643 進化: 4つすべてがスナップショットテーブル基盤に収束](https://github.com/ranxianglei/billion-context/issues/5643) · `tests/issue5403-watermark-fastpath.test.ts`
+[lanes](./lanes.md) · [pipeline](./pipeline.md) · [identity](./identity.md) · [#5643 進化: 4つすべてがスナップショットテーブル基盤に収束](https://github.com/ranxianglei/billion-context/issues/5643) · [#9435 ウォーターマーク高速パス退役](https://github.com/ranxianglei/billion-context/issues/9435)

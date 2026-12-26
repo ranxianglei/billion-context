@@ -40,7 +40,7 @@ billion-context/
 │   │   ├── attribution-status.ts #   Takeover-failure visibility from host attribution reports (#3581)
 │   │   ├── dsh-authored-compaction.ts #   Bili-authored dsh compaction: answers the summarize call locally (#3733)
 │   │   ├── dsh-session-gate-store.ts #   Server-side persistence for the DSH million-context session gate: one row per session in the unified session_ext namespace (#9180)
-│   │   ├── fastpath.ts           #   Watermark fastpath: full-resend turns decode head + tail only (#5403)
+│   │   ├── fastpath.ts           #   Window re-key helper for the egress probe; watermark fastpath retired (#9435)
 │   │   ├── fastpath-scan.ts      #   Zero-decode structural span scan of chat-completions bodies (#5403)
 │   │   ├── egress-anchor.ts      #   Egress wire anchor: <bili-anchor rid="N"> minted after the reply's LAST booked ledger row (any content type); recognised-only fork marker for the incremental probe — never enters the flow table / ledger / kernel (#9036)
 │   │   ├── egress-incremental.ts #   Egress-plane incremental resend for the anonymous proxy lane: rid anchor (the echoed res ACP tag) decodes only the turn tail, prefix seed rebuilt from the op-log ledger — all four wire protocols (#8966)

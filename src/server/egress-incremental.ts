@@ -222,7 +222,7 @@ export interface IncrProbeHit {
 
 /** The synthetic top-level body the probe hands back in place of a full
  *  parse: every scalar top-level field decoded, the conversation array set to
- *  null (the deliberately-unparsed marker, same as synthesizeTopLevel). */
+ *  null (the deliberately-unparsed marker). */
 export interface IncrProbeResult {
     readonly hit: IncrProbeHit;
     readonly synth: Record<string, unknown>;
@@ -387,8 +387,8 @@ function findElementIndex(spans: readonly RawSpan[], pos: number): number {
 }
 
 /** Decode the top-level scalar fields from a scan, leaving the conversation
- *  array as a null marker (mirrors synthesizeTopLevel, reusing the probe's
- *  scan so the body is walked once). */
+ *  array as a null marker (reusing the probe's scan so the body is walked
+ *  once). */
 function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: string): Record<string, unknown> | null {
     const out: Record<string, unknown> = {};
     for (const [key, span] of view.fieldSpans) {
@@ -904,8 +904,8 @@ export function assembleIncrementalView(opts: {
     }
 
     // F-B (reviewer A2): legacy convention — strip ACP status panels / marker
-    // artifacts from the delta tail BEFORE conversion (the pf-lane does the same,
-    // fastpath.ts:376). Without this a pasted marker report in the tail leaks to
+    // artifacts from the delta tail BEFORE conversion (the retired pf-lane did the
+    // same; its engine was removed in #9435). Without this a pasted marker report in the tail leaks to
     // the model AND is recorded into the ledger, violating the #7884
     // post-strip-ledger invariant. stripRawStage mutates the fragment array.
     const tailFrag: Record<string, unknown> = { [hit.arrayKey]: rawTailArray };
@@ -934,7 +934,8 @@ export function assembleIncrementalView(opts: {
     // openai image arrays). A wrong k shifts every tail wireIndex, and since the
     // record leg persists converted.msgs (wireIndex included), the corruption is
     // written to the ledger and re-enters the next turn's seed — self-perpetuating.
-    // Matches the pf-lane K semantics (fastpath.ts:348, K = head wire-element count).
+    // Matches the retired pf-lane's K semantics (K = head wire-element count;
+    // engine removed in #9435).
     const rekeyed = rekeyWindowCores(conv.msgs, hit.anchorIndex + 1, seed);
     return {
         core: [...seed, ...rekeyed],

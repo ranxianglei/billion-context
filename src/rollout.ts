@@ -58,24 +58,6 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // retirement = delete, but defer so this PR does not entangle the live
     // tail path). See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
     pluginIncrementalTurns: { percent: 0 },
-    // #5403/#5418 full-resend watermark fastpath: plugin-lane turns re-send
-    // the ENTIRE history each turn; on a verified hit (count watermark
-    // stamped by the previous response) the server stops re-parsing and
-    // re-materializing the identical prefix and decodes only head + new tail.
-    // Every verification miss degrades to the legacy full-parse path
-    // byte-identically. Default OFF again (owner ruling 2026-11-29, #7960:
-    // after the 2026-11-22 GA, one-shot host injections left a stale seed the
-    // 8-element head check cannot see -> orphaned tool 400s; PR #7962 fixes
-    // that shape only, and the count-preserving prefix-drift trust boundary
-    // stays unverified). Opt in per install with
-    // `rollout.features.pluginFullResendWatermark: true` (or a percent)
-    // / `BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK=1`; pinned in
-    // tests/wm-fastpath-intro-notice.test.ts.
-    // RETIRE (#8279 §8.2, deferred): C3 watermark fastpath, 0% — removal is
-    // scheduled for a follow-up PR. It SHARES pf-channel.ts with the live
-    // tail form, so deleting it here would entangle the tail path; defer.
-    // See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
-    pluginFullResendWatermark: { percent: 0 },
     // #4804 WS delta continuation: codex/opencode WebSocket clients that keep a
     // previous_response_id checkpoint stop reconstructing full history on every
     // turn — the session augments the delta with the server-committed previous
@@ -130,27 +112,6 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // `BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL=0`. Requires
     // pluginLaneServerHistory.
     pluginMsgIdIncremental: { percent: 100 },
-    // #5403 family, delta arm: the client sends body.messages as the NEW
-    // elements [stampT .. T-1] ONLY (the anchor stays in the ledger) plus
-    // x-bili-pf-count = T and x-bili-pf-tail-ids (width L+1 = anchor + the
-    // L new ids) — the server rebuilds the view from the stashed prefix
-    // cores + the small re-parsed slice. Inbound bytes drop
-    // from O(history) to O(delta). Every unsatisfiable claim is a 400
-    // re-anchor the client answers with a full-form resend (one-round
-    // convergence); flipping the key back to 0 400s every delta turn, which
-    // is the rollback path (clients converge to the full form within one
-    // turn). ON under eg-on (owner ruling 2026-11-28, regression-conservative): the
-    // delta arm is SCOPED to the egress plane - active only when the global
-    // egress gate is on; an eg-off instance 400-reanchors a delta claim so the
-    // client resends this turn in full form (no new code path touches a legacy
-    // deployment). The server handles the delta arm (direct-append) ALONGSIDE
-    // the full / incremental / tail / non-intersecting shapes; it is inert
-    // until a shim actually claims delta (x-bili-pf-delta: 1). Roll back with
-    // `BILI_ROLLOUT_PLUGIN_DELTA_RESEND=0`.
-    // RETIRE (#8279 §8.2, deferred): C4 delta arm, 100% but NO emitter (no
-    // shim sends x-bili-pf-delta) — dead code. Removal is scheduled for a
-    // follow-up PR. See docs/proposals/msgid-protocol-convergence.zh-CN.md §8.2.
-    pluginDeltaResend: { percent: 100 },
     // #7398/#7439: the egress plane — ONE switch for the whole new path.
     // ON: every lane (OpenAI/Anthropic/Responses/Google) records its
     // outbound conversation view as sparse ops (I/D/U) into the
@@ -283,14 +244,6 @@ function overrideFor(feature: string, file: RolloutFileConfig | undefined): Roll
     if (o === false) return { enabled: false };
     if (typeof o === "number" && Number.isFinite(o)) return { percent: o };
     return o && typeof o === "object" && !Array.isArray(o) ? o : {};
-}
-
-/** #5403 watermark intro notice: true when the user's file carries NO
- *  explicit override for the feature (neither shorthand nor object field —
- *  a salt/base-only entry still counts as having touched the knob), so a
- *  user who already made the call is never nagged. */
-export function featureOverrideAbsent(feature: string, file: RolloutFileConfig | undefined): boolean {
-    return Object.keys(overrideFor(feature, file)).length === 0;
 }
 
 function resolveInternal(feature: string, ctx: RolloutCtx, visited: Set<string>): RolloutDecision {
