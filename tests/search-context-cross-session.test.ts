@@ -12,6 +12,12 @@ import { _resetSessionsForTest, getSession, type Session } from "../src/session.
 import { executeSearchContext, executeSearchContextTarget } from "../src/decompress-shared.ts";
 import { rmrf } from "./tmp-rm.ts";
 
+// #9444: #9295 retired the legacy pure-JSON storage mode — storage.unified unset now means
+// pure-sqlite default, so the JSON protocol dir this cold-load test scans is no longer written.
+// Pin shadow (double-write) so the fixture store writes JSON envelopes; same pattern as #9295's
+// own baseline (tests/preload-storage-baseline.mjs).
+process.env.BILI_STORAGE_UNIFIED = "shadow";
+
 function makeSession(id: string): Session {
     return {
         id,
@@ -61,7 +67,7 @@ function paramsOf(entry: FlatTool): Record<string, unknown> {
     return entry.parameters ?? entry.input_schema ?? entry.function?.parameters ?? {};
 }
 
-test("#841 schema: BILI arrays no longer add conversation_id to search_context (#1685); #1179 range args stay on decompress", () => {
+test("#841 schema: BILI arrays no longer add conversation_id to search_context (#1685); #9228 retired decompress range args", () => {
     const cases: [readonly unknown[], readonly unknown[], "flat" | "openai"][] = [
         [BILI_ACP_TOOLS_ANTHROPIC, ACP_TOOLS_ANTHROPIC, "flat"],
         [BILI_ACP_TOOLS_OPENAI, ACP_TOOLS_OPENAI, "openai"],
@@ -83,7 +89,7 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
             const e = t as FlatTool;
             return shape === "openai" ? e.function?.name : e.name;
         };
-        // #1179: decompress gains exactly two optional range params; #1995 adds one optional imageRef param plus its exact description note; everything else stays identical
+        // #9228: decompress no longer carries range params (startId/endId retired with CCR); #1995 adds one optional imageRef param plus its exact description note; everything else stays identical
         const IMAGE_NOTE = ` Pass imageRef (an mNNNNN ref) to restore a stripped/folded image's original pixels to a file you open with the read tool; imageRef:"list" shows what is restorable.`;
         const stripRange = (e: FlatTool): FlatTool => {
             const params = paramsOf(e) as Record<string, unknown>;
@@ -100,12 +106,14 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
         const biliDec = bili.find((t) => nameOf(t) === DECOMPRESS_TOOL_NAME) as FlatTool | undefined;
         const kernelDec = kernel.find((t) => nameOf(t) === DECOMPRESS_TOOL_NAME) as FlatTool | undefined;
         assert.ok(biliDec && kernelDec, `decompress missing in ${shape} array`);
-        assert.deepEqual(stripRange(biliDec), stripRange(kernelDec), "decompress differs only by the added range params + #1995 imageRef note");
+        assert.deepEqual(stripRange(biliDec), stripRange(kernelDec), "decompress differs only by the #1995 imageRef note");
+        // #9444: #9228 removed the range params (startId/endId) from the host decompress
+        // tool (range restore retired with CCR; refusal pinned by
+        // tests/decompress-range-restore-removed.test.ts), so bili and kernel decompress
+        // schemas are now identical: no range params to assert.
         const biliProps = paramsOf(biliDec).properties as Record<string, Record<string, unknown>>;
-        assert.equal(biliProps.startId?.type, "string");
-        assert.equal(biliProps.endId?.type, "string");
-        const decRequired = paramsOf(biliDec).required as string[] | undefined;
-        assert.ok(!decRequired?.includes("startId") && !decRequired?.includes("endId"), "range args must stay optional");
+        assert.equal(biliProps.startId, undefined, "#9228: range params no longer advertised");
+        assert.equal(biliProps.endId, undefined, "#9228: range params no longer advertised");
 
         const biliRest = bili.filter((t) => t !== entry && nameOf(t) !== DECOMPRESS_TOOL_NAME);
         const kernelRest = kernel.filter((t) => t !== kernelEntry && nameOf(t) !== DECOMPRESS_TOOL_NAME);
