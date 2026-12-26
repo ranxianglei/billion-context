@@ -83,10 +83,15 @@ import { markDirty, snapshotMessages, type Session } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
+import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
+import { effectivePromptCacheRouting } from "../config.js";
+import { pckKeyAbated } from "../pck-probe.js";
+import { resolveThreadsRelay } from "./threads-lane.js";
+import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
 import { usageGradeInputBaseline, warnAnthropicThinkingPairs, warnReasoningPairs, warnResponsesReasoningPairs } from "../server.js";
 import type { Prepared } from "../server.js";
-import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
+import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, LaneRelayDecision, RelayOutboundArgs, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
 
 // ===========================================================================
 // google
@@ -129,7 +134,13 @@ const googleAdapter: WireLaneAdapter = {
         // every reachable "" state coincides with an absent instruction (a
         // client-sent system books a table row before the render).
         const systemInstruction = a.flowSystem.length > 0 ? { parts: [{ text: a.flowSystem }] } : undefined;
-        return { ...src, contents, tools: a.tools, systemInstruction };
+        const body: Record<string, unknown> = { ...src, contents, tools: a.tools, systemInstruction };
+        // The google wire's OWN pck stripper: the spine's unconditional delete
+        // (≡ the retired prepare-google.ts:591) is gone — the google wire owns
+        // this field now (#9114). Do not remove: the anthropic pck stamp (the
+        // omp plugin's identity, #268) would otherwise leak onto the wire.
+        delete body.prompt_cache_key;
+        return body;
     },
     buildTools: (a: BuildToolsArgs) => {
         const specs = [
@@ -245,6 +256,9 @@ const anthropicAdapter: WireLaneAdapter = {
     // lane used modelSurfaceOn without the !isTitleGen clause the openai/google lanes have).
     gateToolInjectOnTitleGen: false,
     renderStrategy: () => (knobRenderNone() ? "none" : "text-plus-tool-result"),
+    // The anthropic wire's budget field (the spine's former default served
+    // this wire: max_tokens, absent = 8192 → not title-gen).
+    isTitleGen: (p) => (typeof (p as { max_tokens?: unknown }).max_tokens === "number" ? (p as { max_tokens: number }).max_tokens : 8192) <= 200,
     toCore: (parsed, opts) => {
         const body = parsed as AnthropicRequestBody;
         const c = anthropicToCore(body, { egressPlaneOn: opts.egressPlaneOn });
@@ -279,7 +293,7 @@ const anthropicAdapter: WireLaneAdapter = {
         // seed prefix is already upstream and referenced by previous_message_id);
         // a create re-uploads the full view. The tail slice skips the cache marks
         // (they are computed for the full view and would misalign on the tail).
-        const threads = a.threads;
+        const threads = a.relay?.threads;
         const renderCore = threads?.mode === "continue" && threads.tailFrom !== undefined
             ? (a.core as BiliMessage[]).slice(threads.tailFrom)
             : (a.core as BiliMessage[]);
@@ -339,6 +353,21 @@ const anthropicAdapter: WireLaneAdapter = {
             }
         }
         return body;
+    },
+    // #9214: the threads relay decision is the anthropic wire's OWN (the spine
+    // never names a relay protocol): only an inbound assembled threads-continue
+    // view carries a relay; the fold-flag clear defers to the res-done commit
+    // through commitReanchor (the pending handle carries the intent so a failed
+    // forward leaves the flag set and the retry re-CREATEs).
+    relayOutbound: (args: RelayOutboundArgs): LaneRelayDecision | undefined => {
+        if (args.view.threads === undefined) return undefined;
+        const relay = resolveThreadsRelay(args.session, args.parsed);
+        if (relay === undefined) return undefined;
+        return {
+            threads: { mode: relay.mode, previousMessageId: relay.previousMessageId, tailFrom: relay.mode === "continue" ? args.view.seedCount : undefined },
+            reanchored: relay.reanchored,
+            commitReanchor: (handle) => { handle.threadsReanchorClear = true; },
+        };
     },
     buildTools: (a: BuildToolsArgs) => {
         const specs = [
@@ -406,6 +435,9 @@ const openaiAdapter: WireLaneAdapter = {
     imageReserveWire: "openai",
     conversationField: "messages",
     renderStrategy: (): RenderStrategy => (knobRenderNone() ? "none" : "text-plus-tool-result"),
+    // The openai wire's budget field (the spine's former default served this
+    // wire: max_tokens, absent = 8192 → not title-gen).
+    isTitleGen: (p) => (typeof (p as { max_tokens?: unknown }).max_tokens === "number" ? (p as { max_tokens: number }).max_tokens : 8192) <= 200,
     clampPath: (parsed) => maxTokenField(parsed as OpenAIRequestBody),
     toCore: (parsed, opts) => {
         const body = parsed as OpenAIRequestBody;
@@ -434,6 +466,30 @@ const openaiAdapter: WireLaneAdapter = {
         warnReasoningPairs(messages as unknown[], a.log, a.session.id);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
         delete body.prompt_cache_retention;
+        // #2218/#2645/#5079/#3813: prompt_cache_key policy is the openai wire's
+        // OWN (the spine never names a protocol). Body-only relay affinity for
+        // plugin hosts (dsh): stamping writes the conversation id into
+        // prompt_cache_key. #5079 gated the stamp behind promptCache.routing
+        // (default DISABLED — most upstreams neither use nor tolerate the
+        // field): auto/enabled keep the #2645 default-on behavior with the
+        // egress 400 A/B seam as the rejection backstop; disabled never emits
+        // a bili-owned key but still forwards genuine client keys verbatim
+        // (and still honors an A/B ablation against them).
+        const pckDecision = resolveRelayAffinityPck(
+            conversationHeaderSource(a.headers ?? {})?.name,
+            (a.parsed as Record<string, unknown>).prompt_cache_key,
+            a.billingUpstream,
+            a.upstreamOrigin,
+            effectivePromptCacheRouting(a.opts.promptCache),
+            a.session.id,
+            modelIdOf(a.parsed),
+        );
+        if (pckDecision === "stamp") {
+            body.prompt_cache_key = a.session.id;
+        } else if (pckDecision === "drop") {
+            delete (body as Record<string, unknown>).prompt_cache_key;
+        }
+        // keep-client: the client's own key rides through the ...src spread untouched.
         return body;
     },
     buildTools: (a: BuildToolsArgs) => {
@@ -513,6 +569,20 @@ const responsesAdapter: WireLaneAdapter = {
     // a client; the adapter reports the trigger fact and the fold-warning
     // suppression it implies.
     compactionTrigger: (parsed) => hasCompactionTrigger((parsed as { input?: unknown }).input),
+    // #9382: the responses delta-lane decision is the responses wire's OWN (the
+    // spine never names a relay protocol): any non-threads view rides the delta
+    // lane; a reconcile turn forces CREATE (review C1 — see resolveResponsesDelta).
+    // The fold-flag clear defers to the res-done commit through commitReanchor,
+    // mirroring the anthropic threads relay.
+    relayOutbound: (args: RelayOutboundArgs): LaneRelayDecision | undefined => {
+        if (args.view.threads !== undefined) return undefined;
+        const relay = resolveResponsesRelay(args.session);
+        return {
+            tailDelta: resolveResponsesDelta(args.view.reconcile, relay, args.view.seedCount),
+            reanchored: relay.reanchored,
+            commitReanchor: (handle) => { handle.responsesReanchorClear = true; },
+        };
+    },
     kernelOptions: ({ isCompactionTrigger }) => ({
         compactionTrigger: isCompactionTrigger,
         // The unconditional form (9397) would turn the spine's
@@ -540,7 +610,7 @@ const responsesAdapter: WireLaneAdapter = {
         // is chained upstream, so the system context (developer message) was
         // established at CREATE and is NOT re-injected per delta (it would
         // accumulate in the chain). The ordering repair is a full-view concern;
-        // the delta is appended verbatim. Undefined responsesDelta = the existing
+        // the delta is appended verbatim. Undefined tailDelta = the existing
         // full protocol (untouched).
         // #9389 client entry: captured forged-summary sections ride the head
         // developer item (AFTER the flow-table row) on a codex turn whose
@@ -551,7 +621,7 @@ const responsesAdapter: WireLaneAdapter = {
         // carries no head at all, and the upstream chain cannot hold a digest
         // it has never seen.
         const sections = filterAbsentSummaries(readCodexHeadSections(a.session), a.core);
-        const delta = sections.length > 0 ? undefined : a.responsesDelta;
+        const delta = sections.length > 0 ? undefined : a.relay?.tailDelta;
         const isContinue = delta?.mode === "continue" && delta.tailFrom !== undefined;
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
@@ -646,6 +716,24 @@ const responsesAdapter: WireLaneAdapter = {
         // storage is enabled.
         if (egressPlaneGateOn()) body.store = true;
         delete body.instructions;
+        // #286/#3813: prompt_cache_key policy is the responses wire's OWN (the
+        // spine never names a protocol). Stateless codex clients: inject the
+        // identity's stable key when the upstream actually uses pck (#286:
+        // route with the origin THIS request goes to). #3813: once an egress
+        // origin+model is A/B-confirmed to reject prompt_cache_key, drop it
+        // (client-supplied or injected) so each turn stops re-paying a 400 +
+        // retry.
+        const promptCacheKey = a.identity !== undefined
+            ? resolvePromptCacheKey(
+                  typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : undefined,
+                  a.identity,
+                  effectivePromptCacheRouting(a.opts.promptCache),
+                  a.upstreamOrigin,
+                  a.session.id,
+              )
+            : undefined;
+        if (promptCacheKey && !body.prompt_cache_key) body.prompt_cache_key = promptCacheKey;
+        if (pckKeyAbated(a.billingUpstream, a.upstreamOrigin, modelIdOf(a.parsed))) delete (body as Record<string, unknown>).prompt_cache_key;
         return body;
     },
 

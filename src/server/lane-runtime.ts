@@ -18,7 +18,8 @@ import type { ProxyOptions } from "../config.js";
 import type { Session } from "../session.js";
 import type { Prepared } from "../server.js";
 import type { DecideConfig } from "../nudge-decide.js";
-import type { IncrProbeHit } from "./egress-incremental.js";
+import type { IncrAssembledView, IncrProbeHit } from "./egress-incremental.js";
+import type { EgressPendingTurn } from "./egress-pending.js";
 import type { WireProtocol } from "../util.js";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import type { LaneDecisions } from "./lane-decisions.js";
@@ -59,6 +60,12 @@ export interface LaneArgs {
      *  is about to be replaced by the forge, not folded into. Undefined for
      *  every ordinary turn. */
     compactionForm?: "trigger" | "prompt";
+    /** zed cloud-wire lane: tool-injection suppression is a CLIENT-ENTRY fact (the zed lane
+     *  rides NDJSON byte-passthrough — its model-side compress surface is off):
+     *  the client entry (handle.ts) resolves the wire family and publishes the
+     *  fact here, so the spine never reads a client marker header. Undefined
+     *  for every ordinary client. */
+    noToolInject?: boolean;
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
@@ -105,6 +112,14 @@ export interface ToWireArgs {
     opts: ProxyOptions;
     config: Config;
     upstreamOrigin: string;
+    /** #2218 wire-finalization inputs: the prompt_cache_key policy lives in the
+     *  OUTBOUND adapters (the spine never names a protocol), so the adapters
+     *  need the request headers + billing upstream + identity to resolve it.
+     *  Optional so direct-toWire unit tests stay valid; the spine always
+     *  passes all three. */
+    headers?: http.IncomingHttpHeaders;
+    billingUpstream?: string;
+    identity?: ConversationIdentity;
     /** #762/#9436: the strict-echo decision, resolved ONCE per turn by the
      *  spine (lane-run) and handed down — the same resolved fact the decide
      *  side-body receives via DecideSideBodyArgs. Adapters consume it; they
@@ -120,23 +135,13 @@ export interface ToWireArgs {
      */
     laneState?: unknown;
     /**
-     * #9214: the outbound threads-relay decision for THIS turn (anthropic
-     * adapter only). When present the adapter renders the `thread` field:
-     * a `continue` references the recorded upstream tail and sends only the
-     * delta (core.slice(tailFrom)); a `create` re-uploads the full view.
-     * Undefined for every non-threads turn (the client's own `thread` field,
-     * if any, rides through `...parsed` untouched).
+     * #9214/#9382: the outbound relay decision for THIS turn, as resolved by
+     * the outbound adapter's relayOutbound hook (anthropic: threads;
+     * responses: delta lane). Opaque plumbing: the spine carries it through
+     * untouched and names no arm; each adapter reads only its own. Undefined
+     * for every non-relay turn.
      */
-    threads?: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number };
-    /**
-     * #9382: the outbound responses delta-lane decision for THIS turn
-     * (responses adapter only). When present the adapter renders the
-     * `previous_response_id` wire reference: a `continue` references the
-     * observed upstream response id and sends only the ledger-derived delta
-     * (core.slice(tailFrom)); a `create` re-uploads the full view. Undefined
-     * for every non-delta turn (the existing full protocol is untouched).
-     */
-    responsesDelta?: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number };
+    relay?: Pick<LaneRelayDecision, "threads" | "tailDelta">;
 }
 
 /** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
@@ -216,8 +221,34 @@ export interface LanePreparedExtra {
     cacheMarks?: CacheMarksOutcome;
 }
 
-/** The wire adapter: TWO conversions (toCore in, toWire out) + minimal metadata.
- *  No orchestration lives here — that is runLane's single job. */
+/** #9214/#9382: the outbound relay decision inputs (incremental-resend turns). */
+export interface RelayOutboundArgs {
+    session: Session;
+    parsed: Record<string, unknown>;
+    view: IncrAssembledView;
+}
+
+/** #9214/#9382: the outbound relay decision — resolved by the OUTBOUND adapter
+ *  (relayOutbound); the spine never names a relay protocol. commitReanchor lets
+ *  the adapter set its own fold-flag clear on the pending egress handle at the
+ *  res-done commit (the handle carries the intent so a failed forward leaves
+ *  the flag set and the retry re-CREATEs). */
+export interface LaneRelayDecision {
+    threads?: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number };
+    tailDelta?: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number };
+    reanchored: boolean;
+    commitReanchor?: (handle: EgressPendingTurn) => void;
+}
+
+/** The wire adapter = the PLUGIN surface: TWO conversions (toCore in, toWire
+ *  out) + minimal metadata + per-wire hooks. A protocol is added ONLY by
+ *  registering a new adapter in the CONVERTERS registry — the spine
+ *  (lane-run.ts) contains no protocol branch and no client branch: every
+ *  wire-specific judgment (title-gen budget, prompt_cache_key policy, relay
+ *  shaping, compaction trigger) is resolved by the adapter itself, and every
+ *  client-specific fact (zed byte-passthrough) is published by the client
+ *  entry as a LaneArgs field. No orchestration lives here — that is runLane's
+ *  single job. */
 export interface WireLaneAdapter {
     readonly protocol: WireProtocol;
     /** prompt dialect for buildAcpTagsOnlyPrompt / buildBlockOpsSystemPrompt. */
@@ -230,8 +261,11 @@ export interface WireLaneAdapter {
     renderStrategy(a: { isCompactionTrigger: boolean }): RenderStrategy;
     /** responses-only: whether this request is a compaction trigger. */
     compactionTrigger?(parsed: unknown): boolean;
-    /** title-gen detection (defaults to max_tokens<=200 when omitted). */
-    isTitleGen?(parsed: unknown): boolean;
+    /** title-gen detection — EVERY adapter owns its wire's budget field
+     *  (openai/anthropic: max_tokens<=200; google: generationConfig;
+     *  responses: max_output_tokens). Required: the spine never defaults a
+     *  wire shape. */
+    isTitleGen(parsed: unknown): boolean;
     /** whether tool injection gates on !isTitleGen (defaults true). */
     readonly gateToolInjectOnTitleGen?: boolean;
     /** output-budget clamp field (omitted = the lane never clamps, e.g. anthropic). */
@@ -241,6 +275,11 @@ export interface WireLaneAdapter {
     /** cache-control marks (anthropic only — the wire with cache_control
      *  breakpoints; the other lanes leave it undefined). */
     computeCacheMarks?(a: CacheMarksArgs): CacheMarksOutcome;
+    /** #9214/#9382: the outbound relay decision for incremental-resend turns
+     *  (anthropic: threads; responses: delta lane). The spine calls it when an
+     *  incrView exists and forwards the result to toWire; adapters that own no
+     *  relay leave it undefined. */
+    relayOutbound?(a: RelayOutboundArgs): LaneRelayDecision | undefined;
     // — the two conversions —
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }): { msgs: BiliMessage[]; systemText: string; laneState?: unknown };
     toWire(a: ToWireArgs): Record<string, unknown>;

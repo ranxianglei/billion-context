@@ -170,6 +170,19 @@ The pi sub-agent surface (`acp_delegate` tools) lives IN THIS REPO under `pi-sub
 3. **Lighter gating than `kernel/` (deliberate).** No PR-body declaration, no human-only tier: this is a fast-moving pi-lane extension surface, not load-bearing core compression. If that assessment changes, tighten HERE first (add the gate, don't improvise it).
 4. **Zero-runtime-dep contract preserved.** Its only runtime host import (`@earendil-works/pi-coding-agent`, for `CONFIG_DIR_NAME`) stays external, aliased to `src/agent/pi-host-stub.ts` in the bili bundle (#2186); its `typebox` peer is inlined by the component's OWN tsup build — no new runtime dependency ever reaches `dist/`.
 
+## Lane spine hygiene (CI-enforced)
+
+`src/server/lane-run.ts` is the ONE protocol-agnostic lane spine: one orchestration for every wire lane. Its CODE carries zero protocol names, zero client names, zero header reads and zero protocol-equality branches (CI job `lane-spine-guard`, script `scripts/lane-spine-guard.mjs`).
+
+1. **New protocol = register an adapter.** Add a `WireLaneAdapter` to the `CONVERTERS` registry (`src/server/lane-converters.ts`): inbound conversion, outbound rendering and protocol policy (cache-key policy, relay decisions, title-gen detection) all live in the adapter. The spine never branches on protocol.
+2. **New client fact = a `LaneArgs` field.** Client-entry-specific facts are published by `src/server/handle.ts` as a `LaneArgs` field and consumed by the spine as an opaque fact. The spine never reads client marker headers or names clients.
+3. **Frozen anchors.** The `runLane` export signature and the `strictEchoArmed` line are exact-text-pinned by the guard. Changing either requires a `spine-approved: <reason>` line in the PR body (owner approval; `kernel-change` precedent).
+4. **Orchestration bugfixes are welcome.** Fixing spine logic (ordering, ladders, egress hand-off) is the intended kind of change, as long as it stays protocol-agnostic.
+5. **Relay hooks assume inbound === outbound.** `relayOutbound` lives on the outbound adapter; `handle.ts` hardwires `inbound === outbound` today. If cross-protocol routing ever lands, revisit the relay gating: a threads inbound with a non-anthropic outbound would silently lose its reanchor relay.
+6. **The guard is token-level, not airtight.** It catches banned names/tokens, header access (index read, optional-chain read, alias binding) and equality/switch on client-fact identifiers in spine CODE (comments stripped). Indirection is NOT catchable by token scanning — renamed variables, split-string concatenation, Map lookups keyed by a protocol variable, multi-line `switch` — and neither is a newly added `LaneArgs` field that is itself a client judgment. Frozen anchors + review are the backstop.
+7. **Scope is the spine file.** Helpers the spine calls are not scanned; the registry layers (`CONVERTERS`, `WIRE_CLIENTS`) name protocols by design. Keep special cases out of helper code by the same rules — review enforces what scanning cannot.
+8. **Approval semantics.** A `spine-approved: <reason>` line in the PR body (or a workflow_dispatch run — owner-fired) downgrades guard violations to warnings. An approved frozen-anchor change should still update `FROZEN_ANCHORS` in `scripts/lane-spine-guard.mjs` in the same PR, so the test job stays green without the approval env.
+
 ## 3. Development Standards
 
 ### Build Commands

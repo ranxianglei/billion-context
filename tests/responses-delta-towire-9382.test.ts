@@ -7,7 +7,7 @@
 // FULL view and strips previous_response_id (the existing full protocol,
 // untouched). These pin that the delta lane renders a delta + wire reference,
 // and — critically — that the old full protocol is byte-for-byte unchanged when
-// no responsesDelta is present (issue #9382 point 4: two independent protocols).
+// no tailDelta is present (issue #9382 point 4: two independent protocols).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -63,7 +63,7 @@ test("continue renders ONLY the ledger-derived delta (core.slice(tailFrom)), not
     const body = adapter.toWire(baseArgs({
         core: CORE as never,
         flowSystem: "You are a test assistant.",
-        responsesDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 },
+        relay: { tailDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 } },
     }));
     const input = inputOf(body);
     assert.equal(input.length, 2, "delta = core.slice(2) = [m2, m3]");
@@ -78,7 +78,7 @@ test("continue references the observed upstream response id, overriding the clie
     const body = adapter.toWire(baseArgs({
         core: CORE as never,
         parsed: { model: "gpt-test", previous_response_id: "client_stale_id" },
-        responsesDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 },
+        relay: { tailDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 } },
     }));
     assert.equal(body.previous_response_id, "resp_tail");
 });
@@ -87,7 +87,7 @@ test("continue does NOT re-inject the developer/system message (the chain alread
     const body = adapter.toWire(baseArgs({
         core: CORE as never,
         flowSystem: "You are a test assistant.",
-        responsesDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 },
+        relay: { tailDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 } },
     }));
     const roles = inputOf(body).map((i) => i.role);
     assert.ok(!roles.includes("developer"), "no developer message on a delta continue");
@@ -101,7 +101,7 @@ test("no delta lane → FULL view + developer message, previous_response_id stri
         core: CORE as never,
         flowSystem: "You are a test assistant.",
         parsed: { model: "gpt-test", previous_response_id: "client_stale_id" },
-        // no responsesDelta — the existing full protocol path
+        // no tailDelta — the existing full protocol path
     }));
     const input = inputOf(body);
     // full = developer (injected) + 4 core items
@@ -121,7 +121,7 @@ test("mode:create on the delta lane also re-uploads full (no tailFrom → not a 
         core: CORE as never,
         flowSystem: "You are a test assistant.",
         parsed: { model: "gpt-test" },
-        responsesDelta: { mode: "create" },
+        relay: { tailDelta: { mode: "create" } },
     }));
     const text = dump(inputOf(body));
     assert.ok(text.includes("user message 0 PREFIX"), "create re-uploads the full view");
@@ -139,7 +139,7 @@ test("empty delta (tailCount=0) renders input:[] but still carries the wire refe
     const body = adapter.toWire(baseArgs({
         core: CORE as never,
         flowSystem: "You are a test assistant.",
-        responsesDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: CORE.length },
+        relay: { tailDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: CORE.length } },
     }));
     const input = inputOf(body);
     assert.equal(input.length, 0, "empty delta → no items past the seed");
@@ -158,7 +158,7 @@ test("delta CREATE strips a client previous_response_id even though the delta la
         core: CORE as never,
         flowSystem: "You are a test assistant.",
         parsed: { model: "gpt-test", previous_response_id: "client_stale_id" },
-        responsesDelta: { mode: "create" },
+        relay: { tailDelta: { mode: "create" } },
     }));
     assert.equal(body.previous_response_id, undefined, "delta CREATE never carries a previous_response_id");
 });
@@ -169,7 +169,7 @@ test("nudge is appended after the delta on a continue", () => {
     const body = adapter.toWire(baseArgs({
         core: CORE as never,
         nudgeText: "continue please",
-        responsesDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 },
+        relay: { tailDelta: { mode: "continue", previousResponseId: "resp_tail", tailFrom: 2 } },
     }));
     const input = inputOf(body);
     assert.equal(input.length, 3, "2 delta items + 1 nudge");
