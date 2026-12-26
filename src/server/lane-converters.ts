@@ -85,7 +85,7 @@ import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-
 import type { ConversationIdentity } from "../session-id.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
-import { effectivePromptCacheRouting } from "../config.js";
+import { effectivePromptCacheRouting, resolveCompressProtocol } from "../config.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { resolveThreadsRelay } from "./threads-lane.js";
 import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
@@ -777,6 +777,11 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
+            // #9441: the marker wire coalesces assistant text into a single delta
+            // (the compress-loop rebuild needs one complete text); native streams
+            // stay per-delta. Resolved here in the adapter from the route's declared
+            // compressProtocol so the spine never names a protocol (#9461).
+            responsesTextProtocol: FORCE_TEXT_PROTOCOL || resolveCompressProtocol(a.opts.routes, a.upstreamOrigin) === "marker",
         };
     },
 };

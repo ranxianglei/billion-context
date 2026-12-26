@@ -219,6 +219,11 @@ export interface LanePreparedExtra {
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
     cacheMarks?: CacheMarksOutcome;
+    /** #9441: opts + upstreamOrigin let the OUTBOUND adapter resolve the compress
+     *  protocol (marker vs tools) for its own text-coalescing decision, so the
+     *  spine never names a protocol (#9461 lane-spine hygiene). */
+    opts: ProxyOptions;
+    upstreamOrigin: string;
 }
 
 /** #9214/#9382: the outbound relay decision inputs (incremental-resend turns). */

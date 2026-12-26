@@ -9,6 +9,14 @@ import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startChatRelay } from "./e2e/chat-relay.ts";
 
+// #9441: this suite is egress-plane-agnostic (it pins chat-relay text
+// coalescing + compress round-trip, not the egress ledger). The egress plane
+// is ON by default but the store is disabled here, so compress refs would
+// never be stamped and the fold rejected for want of a resolvable id. Run
+// egress-agnostic so refs come from the kernel counter (the production-
+// faithful alternative is enabling the store, as zed-wire does).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 type Captured = { url: string; body: string };
 
 type ChatRelayScript = (requestIndex: number) => string[];
