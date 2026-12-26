@@ -842,6 +842,33 @@ test("probe(#9496): all four protocols fork on the last model reply", () => {
     }
 });
 
+test("probe(#9496): responses' output_text carrier is read — the real responses wire shape (NIT-1)", () => {
+    // acp-tag-wire.ts mints responses assistant items as
+    // {type:"message", role:"assistant", content:[{type:"output_text", text}]}.
+    // textCarrier must read the output_text block (not just openai's string
+    // content) so the fork's own stamp is found on the responses protocol.
+    const forkEl = { role: "assistant", content: [{ type: "output_text", text: resContentNoAnchor(2, "world") }] };
+    const body = responsesBody([userEl("responses", "hello"), forkEl, userEl("responses", "third")]);
+    const hit = anchorLostHitFrom(body, "responses");
+    assert.equal(hit.anchorIndex, 1, "fork = the assistant element");
+    assert.equal(hit.anchorLostRid, 2, "the output_text carrier's stamp names rid 2");
+});
+
+test("probe(#9496): google thought:true parts are skipped — the non-thought carrier's stamp wins (NIT-2)", () => {
+    // The wire stamper's google branch requires p.thought !== true, so the
+    // model's own stamp rides a NON-thought part. A thought part quoting an
+    // old stamp must not win; textCarrier skips thought===true parts.
+    const quoted = acpTag(indexToRef(2), 1, "assistant", undefined, "res");
+    const forkEl = { role: "model", parts: [
+        { text: "a thought part once quoted " + quoted + " verbatim", thought: true },
+        { text: resContentNoAnchor(4, "second") },
+    ] };
+    const body = googleBody([userEl("google", "hello"), forkEl, userEl("google", "third")]);
+    const hit = anchorLostHitFrom(body, "google");
+    assert.equal(hit.anchorIndex, 1, "fork = the model element");
+    assert.equal(hit.anchorLostRid, 4, "the non-thought part's stamp (rid 4), NOT the thought part's quoted rid 2");
+});
+
 test("tryAssemble(#9496): anchor-lost + NO issued anchor (lastAnchorRid undefined) -> undefined (bootstrap, not an anchor-loss)", () => {
     // The ledger never issued an anchor for this session: this is a bootstrap /
     // fresh session (or an id-reused new conversation), NOT an anchor-loss. The
