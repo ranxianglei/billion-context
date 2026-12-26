@@ -470,6 +470,15 @@ function resolveDerivedDecompress(
         if (preCompactionArchiveOf(anc)[blockId] !== undefined) {
             return toolFail(`[decompress FAILED: block ${blockId} is a pre-compaction archive in derived session ${anc.id} — its content was replaced by the client's compaction summary and is no longer reachable.]`);
         }
+        // #9444: #9228 (10b52a4dc) removed CCR range restore and added a loud
+        // refusal on the LOCAL path, but dropped this derived-path guard in the
+        // same commit — leaving range-arg requests against a parent block to be
+        // silently served as a whole-block restore. Restore the refusal so the
+        // derived path matches the local path's contract and #9228's own
+        // "refuse loudly instead of silently restoring the whole block" intent.
+        if (hasRangeArgs(args)) {
+            return toolFail(`[decompress FAILED: range restore (startId/endId) of derived-parent blocks is not supported — decompress "${blockId}" without range args (#1333)]`);
+        }
         const full = args.full === true || args.full === "true";
         const cached = blockContentSnapshot(anc.blockContents, block);
         const view = cached ? (full ? cached.full : (cached.one ?? cached.full)) : undefined;
