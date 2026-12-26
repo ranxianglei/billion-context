@@ -3960,6 +3960,10 @@ async function handleRequest(
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
                         identity: responsesIdentity,
                         compactionForm: clientCompactionForm,
+                        // #9389: tool-injection suppression is a client-entry
+                        // fact (the zed lane rides NDJSON byte-passthrough) —
+                        // published here so the spine never reads a marker header.
+                        noToolInject: wireFamily === "zed",
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the
