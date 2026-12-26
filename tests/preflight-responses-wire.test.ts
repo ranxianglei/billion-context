@@ -17,6 +17,15 @@ import { installFoldTeardown, makeFoldHarness } from "./helpers/preflight-fold.t
 // carry explicit ids — the #9380 harness pattern. The wire-projection contract
 // (opaque encrypted_content survives the fold rebuild) is asserted on the
 // rebuilt outbound body.
+//
+// Review m1 note: the original test's two #7537 forward sub-cases (a single huge
+// message body, and an oversized tool DESCRIPTION) are not re-pinned here. The
+// message-body forward is covered by the dedicated
+// tests/issue7537-preflight-passthrough.test.ts. The tool-description forward has
+// no non-latching equivalent: a tool description is wire tools-array mass, not a
+// compressible message range, so it is not a fold-geometry concern — and the
+// original e2e never reached those assertions under eg-on anyway (its fold tests
+// failed earlier on the summaries>0 contract).
 
 installFoldTeardown();
 
