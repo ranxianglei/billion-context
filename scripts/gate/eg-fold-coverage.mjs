@@ -284,27 +284,43 @@ export function checkFoldCoverage(flowRows, blockFlow) {
   }
   // effectiveMessageIds carry the canonical server-issued message id: "r<rid>"
   // for server-issued rows (their msgid column is empty — #9013 identity=rid),
-  // or a legacy msgid. targetRids only resolves the msgid form, so parse
-  // "r<rid>" directly (guarded on the rid existing in the flow).
+  // optionally with a "#p<partNum>" suffix for a split element (egress-block.ts
+  // mints "r<rid>#p<N>"; a D retires the whole element regardless, #8152), or a
+  // legacy msgid. targetRids only resolves the msgid form, so parse "r<rid>"
+  // (and "r<rid>#p<N>") directly, guarded on the rid existing in the flow.
   const flowRids = new Set();
   for (const r of flowRows) if (r.row_type === "I") flowRids.add(r.rid);
-  const resolveEffId = (id) => {
-    const m = /^r(\d+)$/.exec(String(id));
-    if (m) { const rid = Number(m[1]); return flowRids.has(rid) ? [rid] : []; }
-    return targetRids([id]);
-  };
+  // Resolve effectiveMessageIds to flow rids. r-form ids ("r<rid>", optionally
+  // with a "#p<N>" split-element suffix) must point at a rid present in the
+  // flow; a group carrying an r-form id that does NOT resolve (truncated or
+  // cross-session flow) is unverifiable — we cannot prove every covered rid was
+  // retired — so we fail closed: record it and withhold rebase credit below.
+  // That keeps the every() subset check below from silently dropping an
+  // unresolvable id (which would let a never-retired fold slip the canary).
+  // Legacy msgid-form ids keep the old targetRids lookup unchanged.
   const foldBirthRidsByOp = new Map();
+  const foldBirthUnresolved = new Set();
   for (const [flowOp, rows] of blockEventsByFlow) {
     const s = new Set();
+    let unresolved = false;
     for (const r of rows) {
       if (r.row_type !== "I") continue;
       let p;
       try { p = JSON.parse(r.payload); } catch { continue; }
       for (const id of (Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [])) {
-        for (const rid of resolveEffId(id)) s.add(rid);
+        const str = String(id);
+        if (/^r\d/.test(str)) {
+          const m = /^r(\d+)(?:#p\d+)?$/.exec(str);
+          const rid = m ? Number(m[1]) : NaN;
+          if (m && flowRids.has(rid)) s.add(rid);
+          else unresolved = true;
+        } else {
+          for (const rid of targetRids([str])) s.add(rid);
+        }
       }
     }
     if (s.size > 0) foldBirthRidsByOp.set(flowOp, s);
+    if (unresolved) foldBirthUnresolved.add(flowOp);
   }
   const coverageGroupSeqs = [...coverageGroups].sort((a, b) => a - b);
   for (const seq of coverageGroups) {
@@ -313,8 +329,18 @@ export function checkFoldCoverage(flowRows, blockFlow) {
       return groupSeq === seq;
     });
     if (proximityClaimed) continue;
-    const covered = foldBirthRidsByOp.get(seq);
-    const rebaseRetired = !!covered && covered.size > 0 && [...covered].every((rid) => {
+    // Rebase retirement: this group's fold block was born with a set of rids and
+    // EVERY one of them was retired by some D at op >= seq. This is an existence
+    // check, not a causality check — a fold retired by an unrelated later D is
+    // still credited here. That is deliberate: proximity-causality is exactly
+    // what produced the false positive, and the D-loop above still independently
+    // constrains every D batch (a deleted rid must be in-target or a designed
+    // exemption). The property this guards — "folded messages do not stay live" —
+    // holds regardless of WHICH D retired them. A fold whose rids are NEVER
+    // retired (or only retired before the group existed) still fails: the #9414
+    // canary is intact.
+    const birthRids = foldBirthRidsByOp.get(seq);
+    const rebaseRetired = !foldBirthUnresolved.has(seq) && !!birthRids && birthRids.size > 0 && [...birthRids].every((rid) => {
       const op = retireOpByRid.get(rid);
       return op !== undefined && op >= seq;
     });

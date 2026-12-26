@@ -69,3 +69,72 @@ test("a fold whose rids are NEVER retired still fails (the #9414 canary holds)",
   assert.ok(res.bad >= 1, "expected bad>=1");
   assert.match(res.note, /no D batch/, "expected 'no D batch' in note, got: " + res.note);
 });
+
+test("#p<N> split-element ids resolve: rebase retirement claims the group (false-positive fix)", () => {
+  // Split elements mint "r<rid>#p<N>" (egress-block.ts:502); a D retires the whole
+  // element regardless. b1 covers rids 2,3 via split ids; b2 at group 7 makes
+  // proximity send D@5 to group 7, so group 4 needs the #p-aware rebase credit.
+  const flowRows = [
+    iRow(1, 1, null),
+    iRow(2, 2, 1),
+    iRow(3, 3, 1),                       // sibling of rid 2 -> live [1,3,2]
+    dRow(5, 3, 2),                       // rebase D retires rids 3,2 (flanked by anchor 1)
+    iRow(6, 4, 1),
+  ];
+  const blockFlow = [
+    blockI(4, 4, "b1", ["r2#p1", "r3#p2"]),  // coverage group 4, split-element ids
+    blockI(7, 7, "b2", ["r4"]),              // coverage group 7 (proximity takes D@5)
+  ];
+  const res = checkFoldCoverage(flowRows, blockFlow);
+  assert.equal(res.pass, true, "expected pass, got bad=" + res.bad + ": " + res.note);
+  assert.equal(res.bad, 0, "expected bad=0, got: " + res.note);
+});
+
+test("#p<N> id never retired still fails (no over-claim on split elements)", () => {
+  // b1 covers rids 2 and 3 (3 via a #p id). A D retires only rid 2. r3#p1 is never
+  // retired, so the group must FAIL — the pre-fix code dropped the #p id, leaving
+  // {2}, ran every() on that subset, and wrongly PASSED (a #9414 leak).
+  const flowRows = [
+    iRow(1, 1, null),
+    iRow(2, 2, 1),
+    iRow(3, 3, 2),
+    dRow(5, 2, 2),                       // retires rid 2 only (flanked by anchor 1)
+    iRow(6, 4, 1),
+  ];
+  const blockFlow = [blockI(4, 4, "b1", ["r2", "r3#p1"])];  // coverage group 4
+  const res = checkFoldCoverage(flowRows, blockFlow);
+  assert.equal(res.pass, false, "expected FAIL (r3#p1 never retired), got pass: " + res.note);
+  assert.match(res.note, /no D batch/, "expected 'no D batch' in note, got: " + res.note);
+});
+
+test("partial retirement fails: EVERY covered rid must be retired (every, not some)", () => {
+  // b1 covers rids 2,3; a D retires only rid 2. rid 3 is never retired, so the
+  // group must FAIL. Pins every() — a some() regression would credit this.
+  const flowRows = [
+    iRow(1, 1, null),
+    iRow(2, 2, 1),
+    iRow(3, 3, 2),
+    dRow(5, 2, 2),                       // retires rid 2 only
+    iRow(6, 4, 1),
+  ];
+  const blockFlow = [blockI(4, 4, "b1", ["r2", "r3"])];  // coverage group 4
+  const res = checkFoldCoverage(flowRows, blockFlow);
+  assert.equal(res.pass, false, "expected FAIL (rid 3 never retired), got pass: " + res.note);
+  assert.match(res.note, /no D batch/, "expected 'no D batch' in note, got: " + res.note);
+});
+
+test("unresolvable r-form ids fail closed (no credit when a covered rid can't be verified)", () => {
+  // b1 covers rids 2 and 999. rid 999 is not in the flow (truncated/cross-session),
+  // so the group is unverifiable — fail closed even though rid 2 IS retired. Keeps
+  // the every() subset check from silently dropping an unresolvable id.
+  const flowRows = [
+    iRow(1, 1, null),
+    iRow(2, 2, 1),
+    dRow(5, 2, 2),                       // retires rid 2
+    iRow(6, 4, 1),
+  ];
+  const blockFlow = [blockI(4, 4, "b1", ["r2", "r999"])];  // r999 unresolvable
+  const res = checkFoldCoverage(flowRows, blockFlow);
+  assert.equal(res.pass, false, "expected FAIL (r999 unverifiable, fail closed), got pass: " + res.note);
+  assert.match(res.note, /no D batch/, "expected 'no D batch' in note, got: " + res.note);
+});
