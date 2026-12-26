@@ -63,7 +63,7 @@ export const SELF_HEAL_SUPPRESS_CAP_MS = 10 * 60 * 1000;
 
 type SelfHealAction = "degrade-to-proxy" | "suppress-nudge";
 
-export type SelfHealStateView = { detected: string; action: string; since: number };
+type SelfHealStateView = { detected: string; action: string; since: number };
 
 type SelfHealCounters = {
     /** last observed reduction fingerprint (nextBlockId:lastCompress.at) */
@@ -130,6 +130,13 @@ export function pluginLaneRestore(session: Session, headerPresent: boolean, log:
 }
 
 function clearSelfHeal(session: Session): void {
+    // #9413: the clear lives in memory; the derived bili:state row catches
+    // up at the next settlement — rewritten without the record when the
+    // snapshot is non-empty, deleted when it empties (emitProxyState). A
+    // process death between the clear and the next settle leaves the record
+    // in the row for one generation; that is bounded: the restored `since`
+    // is the original one, so the #3004 wall-clock cap clears it on the
+    // first evaluation of the next generation.
     delete session.metadata["selfHeal"];
 }
 
@@ -276,6 +283,10 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         // one consumed mark per stamp, the next zero-output round re-stamps.
         // Zombie credit is marker-based (lane liveness), which output
         // quality cannot inform — it stays nudge-gated as before.
+        // A stamp set while the nudge was gated off survives to the next
+        // nudge-active round (this branch is the only consumption site):
+        // the residual delays the arm by exactly one round and never
+        // fabricates one (pinned by tests/issue9413-state-persist.test.ts E6).
         const zeroOutput = zeroOutputRounds.get(session) === true;
         if (zeroOutput) zeroOutputRounds.delete(session);
         if (!zeroOutput) st.idleStreak += 1;

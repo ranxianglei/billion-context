@@ -87,6 +87,7 @@ import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
 import { setProxyStateSink } from "./proxy-state.js";
+import { PROXY_STATE_KEY } from "./storage/proxy-state.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
@@ -628,7 +629,15 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     // pattern, same degradation class: the live session is truth.
     setProxyStateSink((sessionId, value) => {
         const st = getStore().egressOpLogStore();
-        st?.writeProxyStateBestEffort(sessionId, value, (m) => log("warn", m));
+        if (!st) return;
+        if (value === null) {
+            // Empty snapshot: delete the row (a cleared self-heal record
+            // must not outlive the live state — #9413 review). No-op when
+            // no row exists.
+            st.deleteSessionExt(sessionId, PROXY_STATE_KEY);
+        } else {
+            st.writeProxyStateBestEffort(sessionId, value, (m) => log("warn", m));
+        }
     });
     // #2807: restore fork lineage that a restart orphaned. Every fork writes
     // metadata.derivedFromSessionId, but both adoption paths read process-local

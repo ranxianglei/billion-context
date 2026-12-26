@@ -1741,7 +1741,7 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
  *  effectively dead (a stale v1 revision always conflicts). Kept only to make
  *  the transition explicit; drop it (and the fallback) once no v1 client can
  *  exist. */
-export function forkParentRevisionLegacy(session: Session): string {
+function forkParentRevisionLegacy(session: Session): string {
     const messages = session.pluginSnapshot;
     if (!messages) throw new Error("raw snapshot unavailable");
     const state = { ...session.state };

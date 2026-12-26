@@ -268,6 +268,26 @@ test("E5: the zombie (lane-liveness) credit is untouched by zero-output stamps",
     assert.equal(heal.action, "degrade-to-proxy");
 });
 
+test("E6: a stamp survives a nudge-gated round and is consumed by the next nudge-active round (residual semantics)", () => {
+    const s = mkSession("e6");
+    noteZeroOutputTurn(s); // the stamp of an earlier zero-output terminal
+    // Gated rounds: the stamp must survive (consumption lives in the
+    // nudge-active branch) and no credit can accrue while the gate is off.
+    const gated = { ...NUDGED, nudgeActive: false };
+    for (let i = 0; i < 3; i++) evaluateSelfHealRound(s, gated, logSink);
+    // First nudge-active round: consumes the residual stamp — no credit.
+    evaluateSelfHealRound(s, NUDGED, logSink);
+    assert.ok(selfHealOf(s) === undefined, "residual stamp consumed — no credit this round");
+    // 4 clean nudge rounds: credits 1..4, below the window. Had the gated
+    // rounds (wrongly) consumed the stamp, this would be credit 5 and the
+    // arm would land one round early — that is exactly what this pins.
+    for (let i = 0; i < 4; i++) evaluateSelfHealRound(s, NUDGED, logSink);
+    assert.ok(selfHealOf(s) === undefined, "4 clean credits < window — the residual delayed the arm by exactly one round");
+    // The 5th credit arms.
+    evaluateSelfHealRound(s, NUDGED, logSink);
+    assert.ok(selfHealOf(s), "the 5th credit arms");
+});
+
 // ---------------------------------------------------------------------------
 // F: the settlement beat emits the snapshot
 // ---------------------------------------------------------------------------
@@ -277,7 +297,7 @@ function makeSettleSession(): Session {
     seq += 1;
     const s = {
         id: "i9413-f-" + seq,
-        metadata: {},
+        metadata: { egressAuthority: true },
         stats: {},
         state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, tokenSnapshot: {} },
     } as unknown as Session;
@@ -291,8 +311,8 @@ function makeSettleSession(): Session {
     return s;
 }
 
-test("F1: settleUsageReport emits the anchor through the sink; nothing-to-snapshot emits nothing", () => {
-    const captured: Array<[string, ProxyStateValue]> = [];
+test("F1: settleUsageReport emits the anchor through the sink; empty snapshot signals a delete; non-eg is silent", () => {
+    const captured: Array<[string, ProxyStateValue | null]> = [];
     setProxyStateSink((sessionId, value) => captured.push([sessionId, value]));
     try {
         const s = makeSettleSession();
@@ -302,22 +322,34 @@ test("F1: settleUsageReport emits the anchor through the sink; nothing-to-snapsh
         captured.length = 0;
         settleUsageReport(s, { total: 12000, reportedCached: 9000, protocol: "openai" });
         assert.deepEqual(captured, [[s.id, { anchor: { tok: 12000, src: "usage" } }]]);
-        // a zero-total placeholder carries no information — and a session with
-        // nothing to snapshot emits nothing (no empty-row warn spam)
+        // a zero-total placeholder carries no information; the session has
+        // nothing to snapshot, so the seam signals the row DELETE (the
+        // derived row must not outlive the state it mirrors — a cleared
+        // self-heal record must never be restored), never an empty-value write
         captured.length = 0;
         const fresh = makeSettleSession();
         settleUsageReport(fresh, { total: 0, reportedCached: null, protocol: "openai" });
-        assert.deepEqual(captured, [], "empty snapshot = silence at the seam");
-        // direct emit of an empty session stays quiet too
-        emitProxyState(makeSettleSession());
-        assert.deepEqual(captured, []);
+        assert.deepEqual(captured, [[fresh.id, null]], "empty snapshot = delete signal at the seam");
+        // direct emit of an empty session signals a delete too
+        captured.length = 0;
+        const fresh2 = makeSettleSession();
+        emitProxyState(fresh2);
+        assert.deepEqual(captured, [[fresh2.id, null]]);
+        // a non-eg session never touches the row: its stats/metadata ride the
+        // sessions row itself, so the seam stays completely silent
+        captured.length = 0;
+        const nonEg = makeSettleSession();
+        delete (nonEg.metadata as Record<string, unknown>)["egressAuthority"];
+        settleUsageReport(nonEg, { total: 10000, reportedCached: 9000, protocol: "openai" });
+        emitProxyState(nonEg);
+        assert.deepEqual(captured, [], "non-eg session: no snapshot traffic at all");
     } finally {
         setProxyStateSink(null);
     }
 });
 
-test("F2: a self-heal transition rides the NEXT settlement's snapshot (arm + emit)", () => {
-    const captured: Array<[string, ProxyStateValue]> = [];
+test("F2: a selfHeal transition rides the NEXT settlement's snapshot (arm + emit)", () => {
+    const captured: Array<[string, ProxyStateValue | null]> = [];
     setProxyStateSink((sessionId, value) => captured.push([sessionId, value]));
     try {
         const s = makeSettleSession();
@@ -327,10 +359,12 @@ test("F2: a self-heal transition rides the NEXT settlement's snapshot (arm + emi
         }
         const last = captured[captured.length - 1];
         assert.ok(last, "the armed round settled");
-        assert.equal(last[1].selfHeal?.action, "suppress-nudge");
-        assert.equal(last[1].selfHeal?.detected, "nudge-idle");
-        assert.ok(typeof last[1].selfHeal?.since === "number");
-        assert.deepEqual(last[1].anchor?.src, "usage");
+        const value = last[1];
+        assert.ok(value, "the armed round emitted a snapshot value, not a delete");
+        assert.equal(value.selfHeal?.action, "suppress-nudge");
+        assert.equal(value.selfHeal?.detected, "nudge-idle");
+        assert.ok(typeof value.selfHeal?.since === "number");
+        assert.deepEqual(value.anchor?.src, "usage");
     } finally {
         setProxyStateSink(null);
     }

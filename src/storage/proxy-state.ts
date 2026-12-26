@@ -31,9 +31,9 @@ export const PROXY_STATE_KEY = "bili:state";
  *  512 chars is generous. */
 export const PROXY_STATE_MAX_CHARS = 512;
 
-export type ProxyAnchorSrc = "usage" | "estimate" | "overflow-arm";
+type ProxyAnchorSrc = "usage" | "estimate" | "overflow-arm";
 
-export interface ProxyAnchorState {
+interface ProxyAnchorState {
     /** stats.lastInputTokens at the last settlement that carried one. */
     tok: number;
     /** stats.lastInputTokensSource — the #857 provenance; an absent source
@@ -44,7 +44,7 @@ export interface ProxyAnchorState {
 /** Structural twin of the session-self-heal record (session.metadata
  *  .selfHeal = { detected, action, since }); typed locally so the storage
  *  layer keeps no dependency on the proxy layer. */
-export interface ProxySelfHealView {
+interface ProxySelfHealView {
     detected: string;
     action: string;
     since: number;
@@ -76,7 +76,7 @@ function validSelfHeal(v: unknown): v is ProxySelfHealView {
  *  well-formed fields (unknown fields are corruption — this row has exactly
  *  one writer). Enforces the 512-char budget (throw — callers decide whether
  *  to degrade). */
-export function proxyStateJson(value: ProxyStateValue): string {
+function proxyStateJson(value: ProxyStateValue): string {
     if (value === null || typeof value !== "object" || Array.isArray(value)) fail("value must be an object");
     const keys = Object.keys(value);
     if (keys.length === 0) fail("empty value — nothing to snapshot");
