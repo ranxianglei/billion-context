@@ -465,6 +465,13 @@ async function handleRequest(
     // does before handing off. inboundBytes stays the raw wire size (pre-decode).
     const reqT0 = performance.now();
     let inboundBytes = 0;
+    // #8396: inboundBytes above is the RAW wire size (pre-decode). On compressed
+    // lanes (e.g. codex SSE zstd) that can be far below the size the admission
+    // gate and the ingest cost actually see, so a "13.9MiB" log line next to a
+    // 503 looked like a request far under the 32MiB threshold was rejected.
+    // Track the decoded size separately and print it alongside inbound when it
+    // differs (identity bodies print nothing, keeping the line unchanged).
+    let decodedBytes: number | undefined;
     // #1117: read before the body decode below — a passthrough-marked request
     // must relay its ORIGINAL bytes (content-encoding included) untouched.
     const passthroughMark = headerValue(req, BILI_PASSTHROUGH_HEADER) === "1";
@@ -751,6 +758,10 @@ async function handleRequest(
                     throw new IngestBodyTooLargeError(ingestCap, decoded.body.byteLength);
                 }
                 bodyBuffer = decoded.body;
+                // #8396: record the decoded size for the cost log (inboundBytes
+                // stays the raw wire size). Set only after every decode-side gate
+                // passed, so a rejected body never reports a decoded size.
+                decodedBytes = decoded.body.byteLength;
                 if (decoded.decoded) delete req.headers["content-encoding"];
             } catch (decErr) {
                 if (decErr instanceof DecompressedTooLargeError || decErr instanceof IngestBodyTooLargeError || decErr instanceof DecodedRequestBusyError || decodingSignal.aborted) throw decErr;
@@ -3327,7 +3338,7 @@ async function handleRequest(
                     flowSystem: "",
                     autoModeForge: { variant, body: forgeBody, contentType },
                 };
-                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
+                logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, decodedBytes);
                 await forward(req, res, opts, scrubMsgIdFields(bodyBuffer, log), amPrepared, core, reqConfig, log, route, instanceId, affinity);
                 return;
             }
@@ -3456,7 +3467,7 @@ async function handleRequest(
                 flowSystem: "",
                 sidePassthrough: true,
             };
-            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer);
+            logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, bodyBuffer, decodedBytes);
             await forward(req, res, opts, sideBody, sidePrepared, core, reqConfig, log, route, instanceId, affinity);
             return;
         }
@@ -4359,10 +4370,21 @@ async function handleRequest(
                     parsed = null;
                     affinityMessagesCache = null;
                     runPreparedPipeline = undefined;
+                    // #8396: the large-decode admission slot (#5794) exists to
+                    // bound CONCURRENT large ingest+parse work, but it was held
+                    // until handle()'s finally — i.e. through the ENTIRE streamed
+                    // upstream response — so a third long session got 503 while
+                    // two others were merely waiting on their streams. Release it
+                    // here, where the decoded input is actually dropped: the
+                    // decode/parse cost is paid, the outbound body (a separate
+                    // buffer) is what remains. release() is idempotent, so the
+                    // handle() finally stays a safe backstop for paths that never
+                    // reach forward().
+                    admission.release();
                 };
                 try {
                     await forward(req, res, opts, pendingForward.body, pendingForward.prepared, core, reqConfig, log, route, instanceId, affinity, overflowRefold, v1Meta, throttleModel, (outbound) => {
-                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound);
+                        logRequestCost(log, session.id, inboundMsgs, inboundBytes, reqT0, outbound, decodedBytes);
                     }, releaseRequestInput);
                 } finally {
                     // Transport failures and locally forged replies can return
