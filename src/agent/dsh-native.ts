@@ -164,6 +164,7 @@ type PromptAssemblyHook = (assembly: PromptAssembly, context: { agent?: AgentLik
 type CommandOutcome = { kind: "success" | "error"; text: string };
 
 export type PluginContext = {
+    get?: (name: string) => unknown;
     tools: { register: (definition: ToolDefinition) => unknown; get?: (name: string) => unknown };
     commands: { register: (command: { name: string; description: string; handler: (invocation?: CommandInvocation) => Promise<CommandOutcome> }) => unknown };
     agents: { currentInitiator?: () => AgentLike | undefined; get?: (id: string) => AgentLike | undefined };
@@ -1342,6 +1343,8 @@ type GateAttribution =
 // messages carry no ids (compaction/title shapes) captures none, and the
 // field simply stays off that turn — degradation, never a guess.
 interface LlmDispatchScope {
+    claim?: () => { folded: boolean } | undefined;
+    acp?: { folded: boolean } | undefined;
     sid: string;
     msgIds: string[] | undefined;
     // #6525: the raw host message list (pi-ai shape: {id, role, content,
@@ -1526,6 +1529,7 @@ export const _pfSlotIdsOfForTest = pfSlotIdsOf;
 function wrapScopedIterable<T>(iter: AsyncIterable<T>, scope: LlmDispatchScope): AsyncIterable<T> {
     return {
         [Symbol.asyncIterator]: () => {
+            if (scope.claim) scope.acp = scope.claim();
             const it = runLlmDispatch(scope, () => iter[Symbol.asyncIterator]());
             const run = <R>(op: () => Promise<R>): Promise<R> => runLlmDispatch(scope, op);
             return {
@@ -2441,6 +2445,9 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 // latter; each also clears inherited fetch-chain re-entry
                 // state so a new operation never looks like mid-descent
                 // re-entry (#5614).
+                const bridge = options.purpose === undefined ? ctx.get?.("biliAcpUsage") as
+                    { claim(sid: string): { folded: boolean } | undefined } | undefined : undefined;
+                if (bridge) scope.claim = () => bridge.claim(sid);
                 return runLlmDispatch(scope, () => wrapScopedIterable(next(), scope));
             });
         });
@@ -3228,6 +3235,11 @@ export async function apply(ctx: PluginContext): Promise<void> {
         incPendingAcks.set(turnId, { sid, url, messages: parsed.messages as IncrementalWireMessage[], system: "system" in parsed ? parsed.system : undefined, base, at: Date.now() });
     }
     state.onResponse = (_url, response, headers) => {
+        const dispatch = dispatchScope.getStore();
+        if (dispatch?.acp) {
+            dispatch.acp.folded = response.status === 200 && headers?.["x-bili-plugin-conversation"] === dispatch.sid
+                && response.headers.get("x-bili-folded") === "1";
+        }
         // #8187: new-Envelope ack bookkeeping — the server answers the minimal
         // envelope body with x-bili-ack "<base_rid>" on 200; the
         // shared SDK records it so the next dispatch stamps `append` with a

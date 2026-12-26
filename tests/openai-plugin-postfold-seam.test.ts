@@ -81,7 +81,7 @@ test("#2997: dsh-lane (openai-chat plugin mode) post-fold rebuild keeps the pinn
             req.on("end", () => {
                 const body = Buffer.concat(chunks).toString("utf8");
                 captured.push(body);
-                res.writeHead(200, { "content-type": "application/json" });
+                res.writeHead(200, { "content-type": "application/json", "x-bili-folded": "1" });
                 res.end(JSON.stringify({
                     id: `resp_${captured.length}`, object: "chat.completion", created: 1, model: "gpt-test",
                     choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
@@ -127,6 +127,7 @@ test("#2997: dsh-lane (openai-chat plugin mode) post-fold rebuild keeps the pinn
             hist.push(userMsg);
             const r = await fetch(chatUrl, { method: "POST", headers, body: JSON.stringify({ model: "gpt-test", stream: false, messages: [...hist] }) });
             if (!r.ok) throw new Error(`turn ${t} failed HTTP ${r.status}: ${(await r.text().catch(() => "")).slice(0, 300)}`);
+            assert.equal(r.headers.get("x-bili-folded"), t < GROW_TURNS ? null : "1", "only the proxy may attest to a folded turn " + t);
             const d = (await r.json()) as { choices?: { message?: { content?: string } }[] };
             hist.push({ role: "assistant", content: d.choices?.[0]?.message?.content ?? "ok" });
         };
