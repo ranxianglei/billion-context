@@ -35,10 +35,17 @@ process.env.BILI_SNAPSHOT_SHADOW = "0";
 // stay green too (#5402).
 process.env.BILI_MESSAGE_TIMESTAMPS = "0";
 // #9439: the egress plane is ON for THIS corpus — that is the point. The
-// plane-off corpus and its scoping rationale (#9295 legacy->full side
-// effect; eccdddc37 precedent) live in tests/golden-storage-render.test.ts;
-// this suite exists so the ledger-authority render/state has its own
-// byte-stable pin instead of being nobody's coverage.
+// drive does not read this variable itself; the PRODUCT does — session
+// arming (the ledger-authority swap this corpus pins) goes through
+// egressPlaneGateOn (src/knobs.ts), which defaults ON since the 2026-12-09
+// owner ruling. The pin is a stability anchor, not a behavior change: if
+// that default ever flips, this corpus stays reproducible instead of
+// silently switching authority mid-flight (the drive's ledger-mode edit
+// contract would then fail loudly anyway). The plane-off corpus and its
+// scoping rationale (#9295 legacy->full side effect; eccdddc37 precedent)
+// live in tests/golden-storage-render.test.ts; this suite exists so the
+// ledger-authority render/state has its own byte-stable pin instead of
+// being nobody's coverage.
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
 const GOLDEN_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden", "storage-render-egon");
