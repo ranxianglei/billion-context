@@ -946,16 +946,18 @@ test("assemble(#9496): anchor-lost on a reply with NO res tag -> cuts at the iss
     assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
 });
 
-test("assemble(#9496): dead fork stamp + LIVE issued anchor -> falls back to the issued anchor (discarded partial row re-books, no wedge)", () => {
+test("assemble(#9496): dead fork stamp + LIVE issued anchor -> falls back to the issued anchor AND the fork element re-enters the tail (content re-books, no silent drop)", () => {
     // F3: the fork's early-minted stamp names a DISCARDED partial row (deferred
     // booking failed; the client still holds the wire bytes), but the issued
     // anchor is a live prior row. Falling back to the issued anchor keeps the
     // incremental path — the partial row re-enters as new content and re-books
-    // from the body. A throw here would be a permanent 500 wedge with no self-heal.
+    // from the body (the tail now STARTS AT the fork element, offset 0, since its
+    // dead row is not in the seed - IMPORTANT-1 review round 2). A throw here would
+    // be a permanent 500 wedge with no self-heal.
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const body = openaiBody([
         { role: "user", content: "hello" },
-        { role: "assistant", content: resContentNoAnchor(99, "world") },
+        { role: "assistant", content: resContentNoAnchor(99, "discarded partial reply") },
         { role: "user", content: "third" },
     ]);
     const hit = anchorLostHitFrom(body);
@@ -963,6 +965,11 @@ test("assemble(#9496): dead fork stamp + LIVE issued anchor -> falls back to the
     const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
     assert.ok(v !== null, "a live issued anchor recovers the cut (no throw)");
     assert.equal(v.seedCount, 2, "cut fell back to the issued anchor rid 2");
+    assert.equal(v.tailCount, 2, "tail starts AT the fork element (its dead row is not in the seed)");
+    const texts = v.core.map((m) => m.text);
+    assert.ok(texts.some((t) => t.includes("discarded partial reply")), "the discarded partial content RE-ENTERS (re-books) - IMPORTANT-1, not silently dropped");
+    assert.ok(texts.some((t) => t.includes("world")), "the issued row content is in the seed");
+    assert.ok(texts.some((t) => t.includes("third")), "the new user turn is in the tail");
 });
 
 test("assemble(#9496): multipart reply [text + tool_calls] cuts at the ISSUED anchor (last booked row), tool receipt stays paired", () => {

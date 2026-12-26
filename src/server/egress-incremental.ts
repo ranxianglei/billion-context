@@ -990,6 +990,7 @@ export function assembleIncrementalView(opts: {
     // (lastAnchorRid). Cutting there tiles seed++tail with no gap. There is NO
     // staleness / #9301 reconcile on this path (guarded below): the fork IS the
     // cut, so "behind / ahead of the issued anchor" does not apply.
+    let tailStartOffset = 1; // #9496 IMPORTANT-1: the tail's wire-start adjustment - 0 when the fork element itself is unrepresented content
     if (hit.anchorLost === true) {
         // #9496 cut selection. The ISSUED anchor (lastAnchorRid) is the server's
         // own record of the reply's LAST booked row in wire order (save(),
@@ -1040,6 +1041,17 @@ export function assembleIncrementalView(opts: {
             throw new IncrementalResendError("incremental resend: anchor-lost probe has no live ledger cut rid — refusing silent full parse (#9496)");
         }
         anchorRowIdx = cutIdx;
+        // #9496 IMPORTANT-1 (review round 2): the fork's OWN stamp can name a DEAD
+        // ledger row (early-minted then discarded - the F3 fallback above cut at the
+        // issued anchor instead). Then the fork element's row is NOT in the seed, and
+        // a tail starting AFTER the fork element would drop its content from BOTH
+        // seed and tail (silent loss). Start the tail AT the fork element (offset 0)
+        // so the partial genuinely re-enters and re-books - making the F3 comment
+        // true. fork>issued holds here: the offset zeroes only when the fork was the
+        // chosen (dead) cut, i.e. fork>issued, so seed->tail ordering holds.
+        // fork===undefined (tool-call-only reply, no text stamp) keeps the documented
+        // F6 crash-window behavior (offset 1 - including it there risks double-booking).
+        if (fork !== undefined && findRow(fork) < 0) tailStartOffset = 0;
     } else {
         for (let i = 0; i < view.length; i++) {
             const r = view[i];
@@ -1109,7 +1121,8 @@ export function assembleIncrementalView(opts: {
         throw new IncrementalResendError("incremental resend: the egress ledger prefix did not rebuild into a usable seed");
     }
 
-    const tailSpans = hit.elementSpans.slice(hit.anchorIndex + 1);
+    const tailStartIdx = hit.anchorIndex + tailStartOffset;
+    const tailSpans = hit.elementSpans.slice(tailStartIdx);
     // #8994: tailSpans.length===0 = empty delta (the anchor is the last element) —
     // a valid continue/re-ask, served as the ledger seed with an empty tail. Only
     // an oversized tail is out of the engaged range.
@@ -1154,7 +1167,7 @@ export function assembleIncrementalView(opts: {
     // written to the ledger and re-enters the next turn's seed — self-perpetuating.
     // Matches the retired pf-lane's K semantics (K = head wire-element count;
     // engine removed in #9435).
-    const rekeyed = rekeyWindowCores(conv.msgs, hit.anchorIndex + 1, seed);
+    const rekeyed = rekeyWindowCores(conv.msgs, tailStartIdx, seed);
     return {
         core: [...seed, ...rekeyed],
         seed,
