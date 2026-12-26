@@ -62,6 +62,7 @@ import { getStore } from "../persist.js";
 import { log as loggerLog } from "../logger.js";
 import { EGRESS_LAST_ANCHOR_KEY, renderAnchorTag } from "./egress-anchor.js";
 import { THREADS_REANCHOR_KEY } from "./threads-lane.js";
+import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // #8921 (source-based): refToIndex maps a kernel message ref (m<ledgerSeq>)
@@ -1561,10 +1562,15 @@ export function bookEgressFoldDelta(args: {
         };
         // #9214 threads re-anchor: stamp mid-turn (ext-only flag, no rid
         // dependency) so the next threads-continue re-CREATEs.
+        // #9382: the responses delta lane re-anchors the same way — a fold
+        // retires the ledger base, so the next responses delta turn must
+        // re-CREATE (re-upload the folded view) instead of CONTINUEing a
+        // stale upstream chain.
         try {
             getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+            getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
         } catch (reanchorErr) {
-            args.log("[" + session.id + "] [plugin] threads re-anchor stamp FAILED (" + String(reanchorErr) + ") — fold succeeded; the next threads-continue decides from the recorded tail instead of a forced re-CREATE");
+            args.log("[" + session.id + "] [plugin] threads/responses re-anchor stamp FAILED (" + String(reanchorErr) + ") — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE");
         }
         // No anchorTag on the wire lane: the receipt rides the WIRE body to
         // the model, not to an envelope client; save() mints the turn's
@@ -1631,10 +1637,15 @@ export function bookEgressFoldDelta(args: {
     // costs the next continue its forced re-CREATE (it falls back to
     // the recorded tail / CREATE decision); the fold itself must never
     // die on it. Loud log, never silent (rule 0).
+    // #9382: the responses delta lane re-anchors the same way — a fold
+    // retires the ledger base, so the next responses delta turn must
+    // re-CREATE (re-upload the folded view) instead of CONTINUEing a
+    // stale upstream chain.
     try {
         getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+        getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
     } catch (reanchorErr) {
-        args.log(`[${session.id}] [plugin] threads re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next threads-continue decides from the recorded tail instead of a forced re-CREATE`);
+        args.log(`[${session.id}] [plugin] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
     }
     // #9076: the compress fold retires the ledger row the client's
     // incremental anchor points at, and the receipt below is the next
