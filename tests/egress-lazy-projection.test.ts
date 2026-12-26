@@ -106,35 +106,26 @@ test("snapPinLiveIds: a session without an op log reads the messages ledger unch
     }
 });
 
-test("snapPinLiveIds: a damaged serving copy is copied again from the log; a corrupt log degrades to the messages ledger, never throws", () => {
+test("snapPinLiveIds: a corrupt egress state propagates loudly — no silent self-heal, no messages-ledger degrade (#9072-A11, rule 0)", () => {
     const H = openStore();
     try {
         let view = recordEgressTurn({ store: H.adapter, sessionId: "s3", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
         view = recordEgressTurn({ store: H.adapter, sessionId: "s3", prev: view, conversation: [...(rebuildCoreFromLog(view) ?? [M("m1", "alpha")]), M("m2", "beta")], systemText: "sys", nowMs: 2 });
-        // A ghost state row: pos density breaks, the serving read notices.
-        const plantStateGhost = () =>
-            H.db
-                .prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 3)`)
-                .run("s3");
-        // 1. only the SERVING COPY is damaged, the log itself is intact: the
-        //    copy is rebuilt from the log and the session keeps its ids
-        //    (#7574 — it used to fall back to the stale messages ledger for
-        //    as long as the damaged row stayed).
-        plantStateGhost();
-        const healed = H.adapter.egressStateView("s3");
-        assert.deepEqual(healed.map((r) => r.msgid), ["egress-system", "m1", "m2"], "the self-healing read replays the intact log");
-        assert.deepEqual(H.store.snapPinLiveIds("s3"), ["m1", "m2"], "intact log → the copy is repaired, the ids come from the log");
-        const stateCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?").get("s3") as { c: number }).c;
-        assert.equal(stateCount, 3, "the damaged row is gone after the repair");
-        // 2. the LOG is corrupt too: the pin read falls back to the messages
-        //    ledger instead of throwing. Damage a flow I-row's payload (the
-        //    rebuild replay meets it) on top of a stray state row (which is
-        //    what sends the read onto the rebuild path).
-        H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND row_type = 'I' AND msgid = 'm1'`).run('{"x":1}', "s3");
-        plantStateGhost();
-        assert.throws(() => H.adapter.egressStateView("s3"), /corrupt|egress-state/i);
-        assert.deepEqual(H.store.snapPinLiveIds("s3"), H.store.snapMsgIdLiveIds("s3"), "corrupt op log → messages ledger (stale-but-honest, never a pin-path throw)");
-        assert.ok(dbMaxOpSeq(H.db, "s3") >= 3, "a corrupt log is left for the operator — the read does not delete anything");
+        // A ghost state row breaks the pos density, so the serving read notices.
+        // The old contract self-healed the copy from the intact log — or, when
+        // the log was corrupt too, degraded to the messages ledger and never
+        // threw. Rule 0 / #9072-A11 removed both fallbacks: the corruption
+        // propagates, and repair is a separate, deliberate operation
+        // (rebuildEgressStateFromFlow, run at fork/load), never a side effect
+        // of a serving read.
+        H.db
+            .prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 3)")
+            .run("s3");
+        assert.throws(() => H.adapter.egressStateView("s3"), /corrupt|egress-state/i, "damaged serving copy → loud-fail, no silent self-heal from the intact log");
+        assert.throws(() => H.store.snapPinLiveIds("s3"), /corrupt|egress-state/i, "the pin read propagates instead of degrading to the messages ledger");
+        // A serving read deletes nothing — the damaged row is left for the operator.
+        const ghost = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ? AND rid = 99").get("s3") as { c: number }).c;
+        assert.equal(ghost, 1, "the read leaves the damaged row in place");
     } finally {
         cleanup(H);
     }
