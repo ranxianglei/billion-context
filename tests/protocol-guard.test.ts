@@ -406,3 +406,23 @@ test("inspectProtocolHeaders pf/zcode prefix tolerance does not over-widen", () 
         ["x-bili-pfl-count", "x-query-ids", "x-zcodely-thing"],
     );
 });
+
+test("inspectProtocolHeaders tolerates the DSH DeepSeek adapter user-id attribution header", () => {
+    // DSH DeepSeek adapter (dsh-llm-deepseek) stamps x-deepseek-harness-user-id on
+    // EVERY provider request (the per-installation anonymous id). The client cannot
+    // drop it, so the egress protocol guard must tolerate it - otherwise every dsh
+    // model request 400s under egress-on (Non-protocol header(s) rejected:
+    // x-deepseek-harness-user-id).
+    assert.ok(
+        PROTOCOL_HEADER_ALLOWLIST.has("x-deepseek-harness-user-id"),
+        "x-deepseek-harness-user-id must stay allowlisted",
+    );
+    assert.deepEqual(
+        inspectProtocolHeaders({
+            "x-deepseek-harness-user-id": "2f9c6d1e-0f1a-4c3b-9d77-1a2b3c4d5e6f",
+            "x-deepseek-harness-session-id": "session-1",
+            "x-bili-plugin": "dsh",
+        }),
+        [],
+    );
+});
