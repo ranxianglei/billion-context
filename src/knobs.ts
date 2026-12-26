@@ -996,8 +996,9 @@ export function egressPlaneGateOn(): boolean {
  *  real kernel-tag echo swallowed 612 chars of prose, leaving a 16-char
  *  husk). So: plane ON ⇒ the machine is DISABLED by default; this knob is
  *  the escape hatch — env BILI_ROLLOUT_TAG_ECHO_IN_EGRESS ("0"/"false"=off,
- *  anything set = on) or rollout.features.tagEchoInEgress (true/false or
- *  {enabled}). DEFAULT is the opposite of the plane's: unset means OFF.
+ *  anything set = on) or rollout.features.tagEchoInEgress (true/false, or
+ *  {enabled: true} — an empty object stays OFF). DEFAULT is the opposite of
+ *  the plane's: unset means OFF.
  *  "Res-only" holds structurally in every mode: every application site is a
  *  model-OUTPUT stream (res adapters / output rewriters); request (req)
  *  bytes are never the filter's input — render tags on req are system-stamped
@@ -1010,7 +1011,10 @@ export function tagEchoInEgress(): boolean {
     const raw = loadConfigFile().rollout?.features?.tagEchoInEgress;
     if (raw === false) return false;
     if (raw === true) return true;
-    if (typeof raw === "object" && raw !== null) return raw.enabled !== false;
+    // review m1 (#9484): only an EXPLICIT enabled:true arms — {} /
+    // {enabled: undefined} must land on the OFF default, not silently ON
+    // the way egressPlaneGateOn's "!== false" reading would.
+    if (typeof raw === "object" && raw !== null) return raw.enabled === true;
     return false;
 }
 

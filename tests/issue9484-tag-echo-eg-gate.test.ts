@@ -94,6 +94,9 @@ test("gate: config-file tier — boolean shorthand and {enabled} object, env bea
     withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), true));
     setConfig({ rollout: { features: { tagEchoInEgress: { enabled: false } } } });
     withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), false));
+    // review m1: an empty object is NOT an opt-in — it lands on the OFF default
+    setConfig({ rollout: { features: { tagEchoInEgress: {} } } });
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => assert.equal(filter.tagEchoStripArmed(), false));
     // env tier wins over the file tier, both directions
     setConfig({ rollout: { features: { tagEchoInEgress: true } } });
     withEnv({ [PLANE]: "1", [SWITCH]: "0" }, () => assert.equal(filter.tagEchoStripArmed(), false));
@@ -129,6 +132,18 @@ test("gated factory: armed ⇒ echo processed (tag gone, stream changed)", () =>
         // gate flips the machine on; the echo tag itself must never survive.
         assert.ok(!out.includes("<acp"), "echo tag must not survive when armed");
         assert.notEqual(out, ECHO, "armed machine must actually process the echo");
+    });
+});
+
+test("gated factory: armed ⇒ forwards onDrop to the machine (review A6)", () => {
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: "1" }, () => {
+        const drops: string[] = [];
+        const f = filter.createTagEchoFilterGated((snippet: string) => drops.push(snippet));
+        f.push(ECHO);
+        f.flush();
+        assert.ok(drops.length > 0, "onDrop must fire when the armed machine drops the echo");
+        assert.equal(f.dropped(), true);
     });
 });
 

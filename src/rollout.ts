@@ -478,7 +478,15 @@ export function warnRolloutConfigProblems(): void {
         // baked-in plan), so name it like every other ignored entry.
         if (raw === true || raw === false) continue;
         if (typeof raw === "number") {
-            if (percentBp(raw) !== undefined) continue;
+            if (percentBp(raw) !== undefined) {
+                // tagEchoInEgress has no percent plan (single side-effect-free
+                // gate, review m2): a bare number would be a valid percent but
+                // do nothing — name it instead of the silent continue.
+                if (name === "tagEchoInEgress") {
+                    problems.push(`${name} (no effect: the tag-echo gate ignores bucketing — a bare number is a percent plan; use enabled: true or BILI_ROLLOUT_TAG_ECHO_IN_EGRESS=1)`);
+                }
+                continue;
+            }
             problems.push(`${name} (ignored: must be a number 0–100, got ${JSON.stringify(raw)})`);
             continue;
         }

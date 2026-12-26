@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 // Cache-leak CODE PROVER (#2138, follow-up to #2131; complements #2139): a
 // mechanism-level proof that bili NEVER rewrites stable bytes between calls —
 // i.e. that a provider with a perfect prefix cache could not miss for any

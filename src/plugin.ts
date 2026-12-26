@@ -6489,11 +6489,13 @@ export async function pipePluginJson(
         // m00885: an absorb-instructed turn may answer with a whole-field
         // tool-call emission written as prose — the raw-body probe is
         // escape-tolerant so it fires on the serialized JSON too.
-        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
         // #9484: the whole-body strip rides the same gate as the streaming
         // machine — disarmed (egress plane on, switch off) ⇒ JSON bodies ride
-        // through byte-for-byte, echo shape and all.
-        if (json && tagEchoStripArmed() && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+        // through byte-for-byte, echo shape and all. The emission probe rides
+        // the same gate (review n2): no shape scan at all when disarmed.
+        const stripArmed = tagEchoStripArmed();
+        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(text);
+        if (json && stripArmed && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in
