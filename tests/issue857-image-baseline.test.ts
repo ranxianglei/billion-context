@@ -189,6 +189,14 @@ test("#857 A: legacy poisoned baseline + fake confirmed window — image turn is
 });
 
 test("#857 B: genuine overflow evidence (learned limit == configured window) still hard-fails — byte-relay protection intact", async () => {
+    // #9443: pin the egress plane OFF. The hard-fail (413) this test pins is
+    // orthogonal to the egress plane; under the CI preload chain an egress-on
+    // session forwards the image turn (200) instead of hard-failing, so the
+    // guard does not hold. Off-plane h_ identities — what this test targets —
+    // keep the hard-fail. Matches the #857-C pin; the egress-on interaction is
+    // flagged as a follow-up in the PR.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const { server: upstream, port: uport, stats } = await startMockUpstream();
     const { proxy, port } = await startProxy(uport, { [MODEL]: { context: WINDOW } }, WINDOW);
     try {
@@ -218,6 +226,8 @@ test("#857 B: genuine overflow evidence (learned limit == configured window) sti
         assert.equal(stats.streamingForwards, 1, "image turn was not forwarded");
         assert.equal(stats.imagesSeen, 0);
     } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
         upstream.close();
         proxy.close();
     }

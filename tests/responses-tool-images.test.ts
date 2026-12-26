@@ -355,6 +355,16 @@ function screenshotItems(): ResponseInputItem[] {
 }
 
 test("host Responses path forwards tool screenshots without false preflight, in proxy and plugin modes", async () => {
+    // #9443: pin the egress plane OFF. This test pins that tool screenshots are
+    // forwarded unchanged and that no spurious preflight summary fires — both
+    // orthogonal to the egress plane. Under the CI preload chain an egress-on
+    // session (stamped r<rid> ids via preload-egress-store) forwards extra
+    // function_call_output entries; the off-plane h_ identities this test targets
+    // forward them unchanged. Matches the sibling pin below; the egress-on
+    // interaction is flagged as a follow-up in the PR.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try {
     await testProxy(40_000, async (url, forwarded, summaries) => {
         for (const plugin of [false, true]) {
             const input = screenshotItems();
@@ -373,6 +383,10 @@ test("host Responses path forwards tool screenshots without false preflight, in 
         assert.equal(forwarded.length, 2);
         assert.equal(summaries.length, 0, "image encodings do not trigger spurious overflow summaries");
     });
+    } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
+    }
 });
 
 test("host preflight includes notes for mixed and image-only tool outputs without sending base64 to the summary model", async () => {

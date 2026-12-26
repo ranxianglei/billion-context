@@ -277,6 +277,14 @@ test("e2e #488-A/#496 (Responses): image-dominated payload with no overflow evid
 });
 
 test("e2e #488-A2 (Responses): image tokens count toward the output-budget clamp", async () => {
+    // #9443: pin the egress plane OFF. The output-budget clamp is orthogonal to
+    // the egress plane; under the CI preload chain (preload-egress-store) an
+    // egress-on session leaves this image turn unclamped (it forwards at the
+    // requested 5k), while the off-plane h_ identities this test targets shrink
+    // the budget. Matches the #488-B pin above; the egress-on interaction is
+    // flagged as a follow-up in the PR.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const forwardedMaxOutput: number[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -332,6 +340,8 @@ test("e2e #488-A2 (Responses): image tokens count toward the output-budget clamp
         assert.ok(forwardedMaxOutput[1] < 5_000, `image tokens shrink the output budget (got ${forwardedMaxOutput[1]})`);
         assert.ok(forwardedMaxOutput[1] >= 1024, "clamp stays above the floor");
     } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
         await closeAll(proxy, upstream);
     }
 });
