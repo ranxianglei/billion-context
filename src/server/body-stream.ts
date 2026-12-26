@@ -484,32 +484,45 @@ export function resolveLastAnchor(
     readWindow: (off: number, len: number) => Buffer | null,
 ): AnchorTag[] | null {
     if (candidates.length === 0) return [];
-    const idx = candidates[candidates.length - 1];
-    const remaining = decBytes - idx;
-    const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
-    if (len <= 0) return null; // candidate at/past EOF — fail closed (the scanner never records these)
-    const windowLimited = remaining > TAG_RESOLVE_WINDOW;
-    const win = readWindow(idx, len);
-    if (win === null || win.length < len) return null; // discarded / short read => can't prove completeness
-    const gt = win.indexOf(0x3e, 0); // '>'
-    if (gt < 0) {
-        // No '>' in the window. Whole-remainder read => definitively not the
-        // rendered anchor form; window-limited => the attrs may extend past it.
-        if (windowLimited) return null;
-        return [];
+    // #9475/F2: scan candidates from the LAST backwards and return the first that
+    // resolves to the rendered anchor form. A candidate that is definitively NOT
+    // the rendered form — a foreign `<bili-anchor` fragment (e.g. pasted into
+    // chat after a real anchor) — falls through to the previous candidate,
+    // mirroring scanAnchorTags, which skips non-rendered matches and keeps the
+    // last real one. A candidate that cannot be proven complete (window-limited
+    // or short read) FAILS CLOSED (null) and stops the scan: rule-0 forbids
+    // guessing past an unprovable read, and the legacy full-parse path then
+    // handles the body.
+    for (let ci = candidates.length - 1; ci >= 0; ci--) {
+        const idx = candidates[ci];
+        const remaining = decBytes - idx;
+        const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
+        if (len <= 0) return null; // candidate at/past EOF — fail closed (the scanner never records these)
+        const windowLimited = remaining > TAG_RESOLVE_WINDOW;
+        const win = readWindow(idx, len);
+        if (win === null || win.length < len) return null; // discarded / short read => can't prove completeness
+        const gt = win.indexOf(0x3e, 0); // '>'
+        if (gt < 0) {
+            // No '>' in the window. Whole-remainder read => definitively not the
+            // rendered anchor form (fall through to the previous candidate);
+            // window-limited => the attrs may extend past it (fail closed).
+            if (windowLimited) return null;
+            continue;
+        }
+        if (gt - ANCHOR_OPEN_LEN > 64) continue; // rendered attrs are ~24 bytes — foreign fragment
+        const m = ANCHOR_ATTR_RE.exec(win.subarray(ANCHOR_OPEN_LEN, gt).toString("utf8"));
+        if (m === null) continue; // fully readable, not the rendered anchor form
+        const closeAt = gt + 1;
+        if (closeAt + ANCHOR_CLOSE_LEN > win.length) {
+            if (windowLimited) return null;
+            continue; // whole-remainder read: the close tag is genuinely absent
+        }
+        if (win.subarray(closeAt, closeAt + ANCHOR_CLOSE_LEN).toString("utf8") !== ANCHOR_CLOSE) continue;
+        const rid = Number(m[1]);
+        if (rid < 1 || !Number.isSafeInteger(rid)) continue;
+        return [{ rid, pos: idx }];
     }
-    if (gt - ANCHOR_OPEN_LEN > 64) return []; // rendered attrs are ~24 bytes — foreign fragment
-    const m = ANCHOR_ATTR_RE.exec(win.subarray(ANCHOR_OPEN_LEN, gt).toString("utf8"));
-    if (m === null) return []; // fully readable, not the rendered anchor form
-    const closeAt = gt + 1;
-    if (closeAt + ANCHOR_CLOSE_LEN > win.length) {
-        if (windowLimited) return null;
-        return []; // whole-remainder read: the close tag is genuinely absent
-    }
-    if (win.subarray(closeAt, closeAt + ANCHOR_CLOSE_LEN).toString("utf8") !== ANCHOR_CLOSE) return [];
-    const rid = Number(m[1]);
-    if (rid < 1 || !Number.isSafeInteger(rid)) return [];
-    return [{ rid, pos: idx }];
+    return []; // no candidate was the rendered anchor form
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,6 +1474,8 @@ export function probeStreamedBody(
     streamed: StreamedBody,
     protocol: WireProtocol,
     gate: IncrGate,
+    /** #9475: optional one-bit sink; see probeFromScan.opts.stripDetected. */
+    stripDetected?: { detected: boolean },
 ): IncrProbeResult | null {
     if (scan.view === null) return null;
     return probeFromScan({
@@ -1470,6 +1485,7 @@ export function probeStreamedBody(
         anchors: scan.anchors,
         body: streamed.body,
         imageProbeHit: scan.imageProbeHit,
+        stripDetected,
     });
 }
 

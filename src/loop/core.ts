@@ -1772,7 +1772,17 @@ export async function* runCompressLoop(
                 // reasoning channel renders folded. Never through fwd(): it is
                 // a bili-rendered tag, not forwarded upstream bytes.
                 const anchorTag = ctx.reply?.anchorTag() ?? null;
-                if (anchorTag !== null) yield adapter.emitReasoning(anchorTag);
+                if (anchorTag !== null) {
+                    // #9475: clients that drop unsigned thinking blocks (the
+                    // Claude Code family) strip the reasoning carrier on echo, so
+                    // the anchor never comes back and the probe full-parses every
+                    // turn. When the request probe flagged THIS session as
+                    // anchor-stripping, ride the anchor on a text carrier (those
+                    // clients keep text) instead; anchor-keeping hosts stay on the
+                    // folded reasoning channel (#9470).
+                    const stripped = ctx.reply?.anchorStripped() === true;
+                    yield stripped ? adapter.emitText(anchorTag) : adapter.emitReasoning(anchorTag);
+                }
                 // A passthrough round already streamed the upstream's own finish
                 // chunk + [DONE] verbatim (original id + order); re-emitting a
                 // regenerated completion would duplicate them.

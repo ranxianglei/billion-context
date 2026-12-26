@@ -79,7 +79,7 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, readLastAnchorRid, noteAnchorStripped, clearAnchorStripped, isAnchorStripped, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -955,19 +955,34 @@ async function handleRequest(
     // lane prepare so it can decode only the delta tail instead of the whole
     // re-sent conversation. Undefined => legacy full parse.
     let incrHit: IncrProbeHit | undefined;
+    // #9475: one-bit sink for the "passed every gate but the body carries NO
+    // anchor" signal (see probeFromScan.opts.stripDetected). Paired with
+    // readLastAnchorRid below to tell a client that STRIPS the anchor's carrier
+    // (echoes the history without it) from a cold start; a stripped session gets
+    // flagged so emission switches its anchor to a text carrier.
+    const stripDetected = { detected: false };
     if (protocol && bodyLen > 0) {
         if (streamed) {
             // #8966 direction 1/4: the streaming arm. scanStreamed ran after
-            // protocol resolution; run the shared probe core over that scan. The
-            // gate excludes pf/plugin/count-tokens/responses-compact requests, so
-            // those gate fields are their excluded values here.
-            const incrResult = streamScan
+            // protocol resolution; run the shared probe core over that scan.
+            // #9477 review F4: the gate fields carry their REAL values —
+            // /responses/compact is excluded by the gate itself (probeFromScan
+            // returns null on gate.responsesCompact), and count-tokens bodies
+            // stay on the legacy full parse (!countTokens here, mirroring the
+            // non-streaming arm's guard) so a count request's anchor state can
+            // never arm the probe nor trip the stripper detector. pfOwned:false
+            // is the correct value, not an exclusion: pf is forced off under
+            // the eg gate (#8994 — the non-streaming arm's pfProto &&
+            // !egressPlaneGateOn() is false whenever the gate is on, and the
+            // probe only arms under that gate), so the handshake headers
+            // (computed only in the legacy arm below) cannot change this.
+            const incrResult = (!countTokens && streamScan)
                 ? probeStreamedBody(streamScan, streamed, protocol, {
                     protocol,
                     hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
-                    responsesCompact: false,
-                })
+                    responsesCompact,
+                }, stripDetected)
                 : null;
             if (incrResult !== null) {
                 incrHit = incrResult.hit;
@@ -984,6 +999,23 @@ async function handleRequest(
                     parsed = JSON.parse(bodyText);
                 } catch {
                     parsed = null;
+                }
+                // #9475/F1: a streaming anthropic threads-continue body carries
+                // ONLY the turn's delta and NO <bili-anchor> — identical to the
+                // non-streaming arm's #9214 case below. The streaming probe
+                // already returned null and tripped stripDetected, but this is
+                // NOT a stripping client: route it to the threads assembly path
+                // (sets incrHit.threads) so the noteAnchorStripped guard at the
+                // session-id site sees incrHit.threads !== undefined and does not
+                // mis-flag this session onto the text carrier (#9470 regression).
+                if (
+                    egressPlaneGateOn() &&
+                    protocol === "anthropic" && !bodyParseDeferred &&
+                    parsed !== null && isThreadsBody(parsed) &&
+                    (parsed as { thread?: { type?: string } }).thread?.type === "continue"
+                ) {
+                    const anth = parsed as AnthropicRequestBody;
+                    incrHit = threadsProbeHit(((anth.messages ?? []) as unknown[]), extractSystem(anth.system) ?? "", protocol);
                 }
             }
         } else {
@@ -1026,6 +1058,7 @@ async function handleRequest(
                 },
                 bodyText,
                 gateOn: egressPlaneGateOn(),
+                stripDetected, // #9475
             });
             if (incrResult !== null) {
                 incrHit = incrResult.hit;
@@ -2303,6 +2336,37 @@ async function handleRequest(
             }
         }
         const sessionId = anonAffinity ? anonAffinity.sessionId : conversation;
+        // #9475: the request probe passed every gate but found NO anchor in the
+        // body. Two readings: (a) cold start — no prior turn booked an anchor,
+        // so readLastAnchorRid is undefined; or (b) the client STRIPPED the
+        // anchor's carrier on echo (e.g. Claude Code drops unsigned thinking
+        // blocks, taking the #9471 reasoning-channel anchor with it) while the
+        // server DID book one last turn. Distinguish by the ledger: a prior
+        // anchor rid on file means the client stripped it. Flag the session so
+        // the emission sites (core.ts / plugin.ts) switch THIS session's anchor
+        // to a text carrier — which such clients keep — and the next resend
+        // echoes it back for an incremental fork. Anchor-keeping hosts (OpenCode)
+        // never trip the detector, so they stay on the folded reasoning channel.
+        // threads-continue (#9214) is EXCLUDED: a threads-continue body carries
+        // ONLY the turn's delta and NEVER an anchor by design, so it passes every
+        // gate with no anchor for a NON-stripping reason — flagging it would
+        // permanently switch a threads client to the text carrier for no benefit
+        // (and regress #9470 if such a session later does a full-history resend).
+        if (stripDetected.detected && incrHit?.threads === undefined && readLastAnchorRid(sessionId) !== undefined) {
+            noteAnchorStripped(sessionId);
+        }
+        // #9477 review F2 (self-heal): this request echoed a REAL anchor back
+        // (a non-threads probe HIT) — the client is demonstrably keeping the
+        // carrier. If the session was flagged (possibly a false positive: a
+        // tail-dropping keeping client — single-turn regenerate/edit, or a
+        // compaction that retired every anchored reply), clear the mark so the
+        // anchor returns to the folded reasoning channel (#9470). A mis-flag
+        // now costs at most one text-carrier turn instead of the session.
+        // Mutually exclusive with the note above: a request that trips
+        // stripDetected carries NO anchor, so it can never be a probe HIT.
+        if (incrHit !== undefined && incrHit.threads === undefined && isAnchorStripped(sessionId)) {
+            clearAnchorStripped(sessionId);
+        }
         // Tag every downstream log line of THIS request with the session id
         // ([sess=<id>] via AsyncLocalStorage — zero call-site changes across the
         // codebase): the web log view and plain grep can now pull process-level

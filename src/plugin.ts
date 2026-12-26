@@ -4017,22 +4017,33 @@ export async function pipePluginChatWithStrip(
     // thoughtSignature — bili's own artifact, never signed). google omits
     // finishReason — only the genuine held-tail flush re-stamps it (#9051
     // review).
-    const anchorFrame = (anchorTag: string): string => {
+    const anchorFrame = (anchorTag: string, stripped: boolean): string => {
         if (protocol === "anthropic") {
             const idx = blocksForwarded;
+            // #9475: a stripped session rides the anchor on a TEXT block (kept on
+            // echo); an anchor-keeping host stays on the folded thinking block.
+            const contentBlock = stripped ? { type: "text", text: "" } : { type: "thinking", thinking: "" };
+            const contentDelta = stripped ? { type: "text_delta", text: anchorTag } : { type: "thinking_delta", thinking: anchorTag };
             return `event: content_block_start\n` +
-                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: { type: "thinking", thinking: "" } })}\n\n` +
+                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: contentBlock })}\n\n` +
                 `event: content_block_delta\n` +
-                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: { type: "thinking_delta", thinking: anchorTag } })}\n\n` +
+                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: contentDelta })}\n\n` +
                 `event: content_block_stop\n` +
                 `data: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n`;
         }
         if (protocol === "google") {
-            const candidate = { index: 0, content: { role: "model", parts: [{ text: anchorTag, thought: true }] } };
+            // #9475: the text carrier omits thought (a thought part IS the
+            // reasoning channel these clients strip); the reasoning carrier keeps
+            // thought:true.
+            const part = stripped ? { text: anchorTag } : { text: anchorTag, thought: true };
+            const candidate = { index: 0, content: { role: "model", parts: [part] } };
             const frame = typeof lastChunkMeta["modelVersion"] === "string" ? { modelVersion: lastChunkMeta["modelVersion"], candidates: [candidate] } : { candidates: [candidate] };
             return `data: ${JSON.stringify(frame)}\n\n`;
         }
-        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: { reasoning_content: anchorTag } }] })}\n\n`;
+        // #9475: the openai text carrier rides content; the reasoning carrier
+        // rides reasoning_content.
+        const openaiDelta = stripped ? { content: anchorTag } : { reasoning_content: anchorTag };
+        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: openaiDelta }] })}\n\n`;
     };
     const write = (s: string, terminal = false) => {
         if (reply && !firstReplyTextSeen) {
@@ -4071,7 +4082,9 @@ export async function pipePluginChatWithStrip(
             saveReply();
             const anchorTag = reply?.anchorTag() ?? null;
             if (anchorTag !== null && !wasSaved) {
-                s = anchorFrame(anchorTag) + s;
+                // #9475: a stripped session rides the anchor on a text carrier
+                // (kept on echo); an anchor-keeping host stays on reasoning.
+                s = anchorFrame(anchorTag, reply?.anchorStripped() === true) + s;
             }
         }
         if (res.destroyed || res.writableEnded) return;
@@ -6136,7 +6149,14 @@ export async function pipePluginResponsesWithStrip(
                             if (!replyDropped && !reply?.discarded) {
                                 const anchorTag = reply?.anchorTag() ?? null;
                                 if (anchorTag !== null) {
-                                    await write(buildReasoningItemSequence(`rs_bili-anchor_${Date.now()}`, maxOutputIndex + 1, anchorTag).toString("utf8"), false);
+                                    // #9475: a stripped session rides the anchor on a
+                                    // message item (kept on echo); an anchor-keeping host
+                                    // stays on the folded reasoning item.
+                                    const stripped = reply?.anchorStripped() === true;
+                                    const seq = stripped
+                                        ? buildMessageItemSequence(`msg_bili-anchor_${Date.now()}`, maxOutputIndex + 1, anchorTag)
+                                        : buildReasoningItemSequence(`rs_bili-anchor_${Date.now()}`, maxOutputIndex + 1, anchorTag);
+                                    await write(seq.toString("utf8"), false);
                                 }
                             }
                         }
@@ -6505,7 +6525,8 @@ export async function pipePluginJson(
         // incremental path — on affected server versions this 500s and wedges
         // the session (on master it falls back to full parse instead).
         const anchor = reply?.anchorTag();
-        if (anchor != null && appendAnchorToWire(json, protocol, anchor)) mutated = true;
+        // #9475: a stripped session rides the anchor on a text carrier (kept on echo).
+        if (anchor != null && appendAnchorToWire(json, protocol, anchor, reply?.anchorStripped() === true)) mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));

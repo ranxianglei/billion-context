@@ -467,6 +467,7 @@ function mockReply(anchorRid: number | null): HandoffReply {
         mintEarly: () => null,
         citation: () => null,
         anchorTag: () => (anchorRid === null ? null : renderAnchorTag(anchorRid)),
+        anchorStripped: () => false,
         foldEarly() {},
         finalizeStream() {},
         save() {},
