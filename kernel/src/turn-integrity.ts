@@ -164,6 +164,21 @@ export interface IntegrityPre {
    *  flag each other while different runs do. Every assistant wire item with
    *  an id has a key. */
   turnKeyById: Map<string, number>;
+  /** #9398: raw id -> first index in `messages`. The scoped gate locates
+   *  every folded id by index instead of re-scanning the history; first
+   *  occurrence wins (the kernel contract guarantees ids are unique within a
+   *  session, so duplicates cannot arise). */
+  idIndex: Map<string, number>;
+  /** #9398: grouped message id -> its group index (INV1 candidate lookup). */
+  groupByMessageId: Map<string, number>;
+  /** #9398: toolCallId -> the tool-result id answering it (first result wins,
+   *  mirroring resultIdByCallId). Inverse lookup for INV2 candidates when the
+   *  folded id is the result half of a pair. */
+  resultToCallId: Map<string, string>;
+  /** #9398: toolCallId -> positions in {@link IntegrityPre.callMessages} of
+   *  every call message carrying it, ascending. INV2 iterates its candidates
+   *  in callMessages order without re-scanning the full call list per pass. */
+  callMsgPositionsByCallId: Map<string, number[]>;
 }
 
 /** One-pass build of {@link IntegrityPre} for a message array. */
@@ -221,6 +236,30 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
       orphanRunKey = null;
     }
   }
+  // #9398: positional indexes for the scoped gate. All O(n), built once per
+  // pass; computeIntegrityWithdrawalsScoped then locates every folded id by
+  // index instead of re-scanning the history per candidate unit.
+  const idIndex = new Map<string, number>();
+  for (let i = 0; i < messages.length; i++) {
+    const id = messages[i]!.id;
+    if (id && !idIndex.has(id)) idIndex.set(id, i);
+  }
+  const groupByMessageId = new Map<string, number>();
+  groups.forEach((members, groupIndex) => {
+    for (const id of members) groupByMessageId.set(id, groupIndex);
+  });
+  const resultToCallId = new Map<string, string>();
+  for (const [callId, resultId] of resultIdByCallId) {
+    if (!resultToCallId.has(resultId)) resultToCallId.set(resultId, callId);
+  }
+  const callMsgPositionsByCallId = new Map<string, number[]>();
+  callMessages.forEach((m, pos) => {
+    const callId = typeof m.toolCallId === "string" ? m.toolCallId : undefined;
+    if (callId === undefined) return;
+    const positions = callMsgPositionsByCallId.get(callId);
+    if (positions) positions.push(pos);
+    else callMsgPositionsByCallId.set(callId, [pos]);
+  });
   return {
     reasoningIds,
     callIds,
@@ -229,6 +268,10 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
     resultIdByCallId,
     groups,
     turnKeyById,
+    idIndex,
+    groupByMessageId,
+    resultToCallId,
+    callMsgPositionsByCallId,
   };
 }
 
@@ -492,6 +535,395 @@ function pickRunSeparator(
   let systemPick: string | null = null;
   let otherPick: string | null = null;
   for (let j = from; j < to; j++) {
+    const cand = messages[j]!;
+    if (!cand.id || isSummaryMessageId(cand.id)) continue;
+    if (!remaining.has(cand.id) || alreadyPicked.has(cand.id)) continue;
+    if (isAssistantWireItem(cand)) continue; // an assistant cannot separate runs
+    if (cand.role === "user" && cand.contentType === "text") {
+      if (!userPick) userPick = cand.id;
+    } else if (cand.role === "system") {
+      if (!systemPick) systemPick = cand.id;
+    } else if (!otherPick) {
+      otherPick = cand.id;
+    }
+  }
+  return userPick ?? systemPick ?? otherPick;
+}
+
+/** #9398: visibility-skip pointers for the scoped run-separation walk.
+ *  nextPassable[i] = the smallest index >= i whose message is *passable*
+ *  (carries an id, is not a strippable summary anchor, is not covered by
+ *  invisibleIds); messages.length when none remains. prevPassable[i]
+ *  mirrors it backwards (-1 when none). Built once per (messages,
+ *  invisibleIds) pair: the pointers depend only on the message array and
+ *  the coverage set, never on the fold's own ids, so one build serves
+ *  every candidate unit of a screening pass. */
+export interface IntegrityScope {
+  nextPassable: Int32Array;
+  prevPassable: Int32Array;
+}
+
+function isPassableMessage(
+  msg: CoreMessage,
+  invisibleIds: ReadonlySet<string> | undefined,
+): boolean {
+  return (
+    !!msg.id &&
+    !isSummaryMessageId(msg.id) &&
+    (invisibleIds === undefined || !invisibleIds.has(msg.id))
+  );
+}
+
+/** #9398: build the scoped walk's visibility pointers for one
+ *  (messages, invisibleIds) pair. O(n), once per screening pass (see
+ *  IntegrityScope).
+ *
+ *  Mutation contract: the pointers snapshot invisibleIds at build time.
+ *  A caller that caches the result (ProjectionShared.integrityScopes keys
+ *  the cache on the Set identity) MUST treat the coverage Set as immutable
+ *  afterwards - mutating it in place would silently stale the cached
+ *  pointers. Every current caller passes a stable set per screening pass:
+ *  the fresh path reuses one preExistingCoverage object for the whole
+ *  pass, the merge paths pass undefined. */
+export function buildIntegrityScope(
+  messages: CoreMessage[],
+  invisibleIds?: ReadonlySet<string>,
+): IntegrityScope {
+  const n = messages.length;
+  const nextPassable = new Int32Array(n + 1);
+  nextPassable[n] = n;
+  for (let i = n - 1; i >= 0; i--) {
+    nextPassable[i] = isPassableMessage(messages[i]!, invisibleIds)
+      ? i
+      : nextPassable[i + 1]!;
+  }
+  const prevPassable = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    prevPassable[i] = isPassableMessage(messages[i]!, invisibleIds)
+      ? i
+      : i > 0
+        ? prevPassable[i - 1]!
+        : -1;
+  }
+  return { nextPassable, prevPassable };
+}
+
+/**
+ * #9398: the scoped fold-integrity gate. Same judgment, same fixed point and
+ * same outputs as {@link computeIntegrityWithdrawals}, but the per-pass work
+ * is bounded by the unit's own span instead of the whole message history —
+ * the recommendation chain screened every candidate unit with a full
+ * O(n) walk per invariant, so total cost was O(units x n x passes) and #9122
+ * (a third full scan per pass) quadrupled the constant.
+ *
+ * Exactness argument (pinned by the differential fuzz in
+ * tests/issue9398-scoped-integrity-fuzz.test.ts):
+ *
+ * - remaining only ever shrinks from foldedIds, so a turn group, call /
+ *   result pair or run junction whose every touching id is outside
+ *   foldedIds can never fire: INV1 needs a group member in remaining,
+ *   INV2 needs a pair half in remaining, and INV3 only acts on junctions
+ *   whose gap still holds a remaining id (both the separator candidates
+ *   and gapHasFoldOwned require it). Candidate sets derived once from
+ *   foldedIds therefore stay valid for every pass — and a pair whose two
+ *   halves both start folded but diverge later (one withdrawn by INV1/INV3)
+ *   is still covered, because the call half is in foldedIds from the start.
+ *
+ * - The run walk is windowed to [sL, sR]: sL = the last passable message
+ *   before the first folded index, sR = the first passable after the last.
+ *   A junction left of sL would have to span sL — sL is permanently visible
+ *   (passable, and no index <= hmin-1 is ever folded) — and the full walk
+ *   breaks such a junction at sL exactly as this walk starts fresh there.
+ *   Junctions right of sR have gaps beyond hmax, holding no folded id. So
+ *   the window loses no junction the full walk could act on, and inside it
+ *   the walk sees the same visible sequence with the same prev-chain state.
+ *
+ * - Stale folded ids (absent from messages) and summary anchors are inert
+ *   for the full walk; this version keeps them in remaining (so the
+ *   needsFullWithdrawal size check and the caller's recheck loops see
+ *   identical sets) but never locates them by index. An all-stale fold set
+ *   short-circuits to the empty result the full walk also produces.
+ */
+export function computeIntegrityWithdrawalsScoped(
+  messages: CoreMessage[],
+  foldedIds: ReadonlySet<string>,
+  pre?: IntegrityPre,
+  invisibleIds?: ReadonlySet<string>,
+  scope?: IntegrityScope,
+): IntegrityWithdrawals {
+  const built = pre ?? buildIntegrityPre(messages);
+  const holeIdx: number[] = [];
+  for (const id of foldedIds) {
+    const idx = built.idIndex.get(id);
+    if (idx !== undefined) holeIdx.push(idx);
+  }
+  if (holeIdx.length === 0) {
+    return {
+      withdrawn: new Set<string>(),
+      splitTurnCount: 0,
+      splitPairCount: 0,
+      splitRunCount: 0,
+    };
+  }
+  holeIdx.sort((a, b) => a - b);
+  const sc = scope ?? buildIntegrityScope(messages, invisibleIds);
+  const hmin = holeIdx[0]!;
+  const hmax = holeIdx[holeIdx.length - 1]!;
+  const windowStart = hmin > 0 ? sc.prevPassable[hmin - 1]! : -1;
+  const windowEnd = sc.nextPassable[Math.min(hmax + 1, messages.length)]!;
+
+  // INV1 candidates: groups holding at least one folded id, ascending —
+  // the full walk's iteration order restricted to groups that can fire.
+  const candGroupSeen = new Set<number>();
+  const candCallIds = new Set<string>();
+  for (const id of foldedIds) {
+    const g = built.groupByMessageId.get(id);
+    if (g !== undefined) candGroupSeen.add(g);
+    if (built.callIds.has(id)) {
+      const cid = built.callIdByMessageId.get(id);
+      if (cid !== undefined) candCallIds.add(cid);
+    } else {
+      const cid = built.resultToCallId.get(id);
+      if (cid !== undefined) candCallIds.add(cid);
+    }
+  }
+  const candGroups = Array.from(candGroupSeen).sort((a, b) => a - b);
+
+  // INV2 candidates: every call message carrying a candidate toolCallId, in
+  // callMessages order. Later call messages sharing a toolCallId stay in the
+  // list; handledPairs gates them exactly as in the full walk.
+  const candPos: number[] = [];
+  for (const cid of candCallIds) {
+    const ps = built.callMsgPositionsByCallId.get(cid);
+    if (ps !== undefined) candPos.push(...ps);
+  }
+  candPos.sort((a, b) => a - b);
+  const candCalls: CoreMessage[] = [];
+  let lastPos = -1;
+  for (const pos of candPos) {
+    if (pos !== lastPos) {
+      candCalls.push(built.callMessages[pos]!);
+      lastPos = pos;
+    }
+  }
+
+  const remaining = new Set(foldedIds);
+  const withdrawn = new Set<string>();
+  const handledTurns = new Set<number>();
+  const handledPairs = new Set<string>();
+  let splitRunCount = 0;
+  let changed = true;
+  while (changed) {
+    changed = false;
+
+    for (const g of candGroups) {
+      if (handledTurns.has(g)) continue;
+      const group = built.groups[g]!;
+      const foldHasReasoning = group.some(
+        (id) => remaining.has(id) && built.reasoningIds.has(id),
+      );
+      if (!foldHasReasoning) continue;
+      const keptHasCall = group.some(
+        (id) =>
+          !remaining.has(id) &&
+          built.callIds.has(id) &&
+          !invisibleIds?.has(id),
+      );
+      if (!keptHasCall) continue;
+      handledTurns.add(g);
+      for (const id of group) {
+        remaining.delete(id);
+        withdrawn.add(id);
+      }
+      changed = true;
+    }
+
+    for (const m of candCalls) {
+      const callId = built.callIdByMessageId.get(m.id);
+      if (callId === undefined || handledPairs.has(callId)) continue;
+      const resultId = built.resultIdByCallId.get(callId);
+      if (resultId === undefined) continue;
+      if (remaining.has(m.id) === remaining.has(resultId)) continue;
+      handledPairs.add(callId);
+      remaining.delete(m.id);
+      remaining.delete(resultId);
+      withdrawn.add(m.id);
+      withdrawn.add(resultId);
+      changed = true;
+    }
+
+    // INV3 (#9122): assistant-run separation, re-derived from remaining on
+    // every pass exactly as the full walk does — runs after INV1/INV2 in the
+    // same fixed order.
+    const sep = scopedRunSeparation(
+      messages,
+      remaining,
+      built,
+      sc,
+      holeIdx,
+      windowStart,
+      windowEnd,
+    );
+    if (sep.withdrawn.size > 0) {
+      for (const id of sep.withdrawn) {
+        remaining.delete(id);
+        withdrawn.add(id);
+      }
+      splitRunCount += sep.junctionCount;
+      changed = true;
+    }
+    if (sep.needsFullWithdrawal && remaining.size > 0) {
+      // Same ruling as the full walk: the fold removed the only separator
+      // and nothing it owns can take its place — withdraw the whole fold.
+      // No splitRunCount bump (there is no partial split to describe).
+      const toWithdraw = Array.from(remaining);
+      for (const id of toWithdraw) {
+        withdrawn.add(id);
+        remaining.delete(id);
+      }
+      changed = true;
+    }
+  }
+
+  return {
+    withdrawn,
+    splitTurnCount: handledTurns.size,
+    splitPairCount: handledPairs.size,
+    splitRunCount,
+  };
+}
+
+/** #9398: the windowed INV3 walk. Same junction rule, same separator
+ *  preference and same needsFullWithdrawal ruling as
+ *  {@link computeRunSeparationWithdrawals}; the differences are purely
+ *  computational:
+ *  - the walk steps over passable messages only (the scope's pointers),
+ *    starting at windowStart and stopping after windowEnd. Every junction
+ *    outside that window is a no-op in the full walk too: a junction left
+ *    of windowStart has its gap broken by the permanently visible
+ *    windowStart (no index <= hmin-1 is ever folded), and a junction right
+ *    of windowEnd either holds windowEnd inside its gap — which overwrites
+ *    prev exactly as it does here — or lies beyond hmax, holding no folded
+ *    id at all.
+ *  - both gap scans iterate the fold's own hole indices (ascending, via
+ *    binary search) instead of every message in the gap. Holes carry ids by
+ *    construction and the scans apply the full scans' skips (summary
+ *    anchors, assistant wire items for the separator), so no candidate the
+ *    full scans would have seen is lost.
+ */
+function scopedRunSeparation(
+  messages: CoreMessage[],
+  remaining: ReadonlySet<string>,
+  built: IntegrityPre,
+  sc: IntegrityScope,
+  holeIdx: number[],
+  windowStart: number,
+  windowEnd: number,
+): { withdrawn: Set<string>; junctionCount: number; needsFullWithdrawal: boolean } {
+  const withdrawn = new Set<string>();
+  let junctionCount = 0;
+  let needsFullWithdrawal = false;
+  let prev: CoreMessage | null = null;
+  let prevIndex = -1;
+  let prevKey: number | undefined;
+  let i = sc.nextPassable[windowStart >= 0 ? windowStart : 0]!;
+  while (i < messages.length) {
+    const m = messages[i]!;
+    // Folded this pass: the full walk sees through it and keeps the
+    // prev-chain, so this window does the same.
+    if (remaining.has(m.id)) {
+      i = sc.nextPassable[i + 1]!;
+      continue;
+    }
+    if (isAssistantWireItem(m)) {
+      const key = built.turnKeyById.get(m.id);
+      if (
+        prev &&
+        key !== prevKey &&
+        (runPhaseOf(m) === 0 || runPhaseOf(m) < runPhaseOf(prev))
+      ) {
+        const separator = pickRunSeparatorScoped(
+          messages,
+          prevIndex + 1,
+          i,
+          remaining,
+          withdrawn,
+          holeIdx,
+        );
+        if (separator !== null) {
+          withdrawn.add(separator);
+          junctionCount++;
+        } else if (
+          gapHasFoldOwnedScoped(
+            messages,
+            prevIndex + 1,
+            i,
+            remaining,
+            holeIdx,
+          )
+        ) {
+          // Same ruling as the full walk: the fold removed the only
+          // separator and nothing it owns can take its place.
+          needsFullWithdrawal = true;
+        }
+      }
+      prev = m;
+      prevIndex = i;
+      prevKey = key;
+    } else {
+      prev = null;
+    }
+    if (i >= windowEnd) break;
+    i = sc.nextPassable[i + 1]!;
+  }
+  return { withdrawn, junctionCount, needsFullWithdrawal };
+}
+
+/** First position in the ascending hole-index list whose value is >= target. */
+function lowerBoundIdx(holeIdx: number[], target: number): number {
+  let lo = 0;
+  let hi = holeIdx.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (holeIdx[mid]! < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Scoped gapHasFoldOwned: same ruling, holes-only scan. */
+function gapHasFoldOwnedScoped(
+  messages: CoreMessage[],
+  from: number,
+  to: number,
+  remaining: ReadonlySet<string>,
+  holeIdx: number[],
+): boolean {
+  for (let k = lowerBoundIdx(holeIdx, from); k < holeIdx.length; k++) {
+    const j = holeIdx[k]!;
+    if (j >= to) break;
+    const cand = messages[j]!;
+    if (!cand.id || isSummaryMessageId(cand.id)) continue;
+    if (remaining.has(cand.id)) return true;
+  }
+  return false;
+}
+
+/** Scoped pickRunSeparator: same preference order, holes-only scan. */
+function pickRunSeparatorScoped(
+  messages: CoreMessage[],
+  from: number,
+  to: number,
+  remaining: ReadonlySet<string>,
+  alreadyPicked: ReadonlySet<string>,
+  holeIdx: number[],
+): string | null {
+  let userPick: string | null = null;
+  let systemPick: string | null = null;
+  let otherPick: string | null = null;
+  for (let k = lowerBoundIdx(holeIdx, from); k < holeIdx.length; k++) {
+    const j = holeIdx[k]!;
+    if (j >= to) break;
     const cand = messages[j]!;
     if (!cand.id || isSummaryMessageId(cand.id)) continue;
     if (!remaining.has(cand.id) || alreadyPicked.has(cand.id)) continue;
