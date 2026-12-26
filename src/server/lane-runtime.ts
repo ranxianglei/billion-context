@@ -105,6 +105,12 @@ export interface ToWireArgs {
     opts: ProxyOptions;
     config: Config;
     upstreamOrigin: string;
+    /** #762/#9436: the strict-echo decision, resolved ONCE per turn by the
+     *  spine (lane-run) and handed down — the same resolved fact the decide
+     *  side-body receives via DecideSideBodyArgs. Adapters consume it; they
+     *  never re-derive it (single source of truth: one evaluation of
+     *  isStrictReasoningEcho per turn, not one per adapter). */
+    strictEchoArmed: boolean;
     log: (level: string, msg: string) => void;
     /**
      * Protocol-specific state produced by `toCore` and handed back to
@@ -157,6 +163,15 @@ export interface DecideSideBodyArgs {
     // #9209: the google lane's side-body render needs the target model to keep
     // Claude-family targets responses-first (see normalizeGoogleUserPartOrder).
     model: string | undefined;
+    // #762/#1479 strict-echo repair inputs (#9436 reconnect): the decide side
+    // call shares the main request's upstream, so the openai/responses builders
+    // apply the SAME conversation-array repair the outbound toWire path applies.
+    // This struct carries no session/upstreamOrigin to derive the criterion
+    // from, so the orchestrator passes the resolved fact (evaluated once per
+    // turn in lane-run) plus the log sink for the repair's diagnostic line.
+    strictEchoArmed: boolean;
+    log: (level: string, msg: string) => void;
+    sessionId: string;
 }
 
 /** Protocol-specific kernel-pass options the shared spine cannot guess. */
