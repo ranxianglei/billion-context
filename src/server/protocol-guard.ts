@@ -160,6 +160,16 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // generic siblings.
     "x-request-id",
     "x-request-set-id",
+    // --- dsh-connect-workbuddy turn-credit correlation ---
+    // The workbuddy-global provider adapter stamps a process-local correlation
+    // UUID on each model request it sends through its authenticated local shim
+    // (dsh-connect-workbuddy captureWorkBuddyCredits -> recordWorkBuddyCredit);
+    // the shim echoes the settled charge on the same id. The header has no
+    // bili consumer and is not a state carrier — it never reaches a remote
+    // upstream — but rejecting it 400s every workbuddy-global turn while the
+    // egress plane is on (2026-12-16 session-7ca0e139: turns 76/77 died with
+    // "Non-protocol header(s) rejected: x-dsh-workbuddy-credit-request").
+    "x-dsh-workbuddy-credit-request",
 ]);
 
 /**

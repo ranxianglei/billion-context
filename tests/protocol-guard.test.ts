@@ -406,3 +406,22 @@ test("inspectProtocolHeaders pf/zcode prefix tolerance does not over-widen", () 
         ["x-bili-pfl-count", "x-query-ids", "x-zcodely-thing"],
     );
 });
+
+test("inspectProtocolHeaders tolerates the dsh-connect-workbuddy credit correlation header", () => {
+    // Field repro 2026-12-16 (session-7ca0e139 turns 76/77): workbuddy-global
+    // routes through the workbuddy connector's local shim and stamps a
+    // process-local correlation UUID on the request. With the egress plane on,
+    // the guard rejected it and killed both turns with 400.
+    assert.deepEqual(inspectProtocolHeaders({ "x-dsh-workbuddy-credit-request": "3d0c2a5e-6a0e-4e57-9d0a-0f4f0f8f6a11" }), []);
+    assert.equal(PROTOCOL_HEADER_ALLOWLIST.has("x-dsh-workbuddy-credit-request"), true);
+    // Exact entry only — the tolerance does not widen to a prefix or a family.
+    assert.deepEqual(
+        inspectProtocolHeaders({
+            "x-dsh-workbuddy-credit-request": "id",
+            "x-dsh-workbuddy-credit": "x",
+            "x-dsh-workbuddy-credit-requests": "y",
+            "x-dsh-workbuddy-credit-request-extra": "z",
+        }),
+        ["x-dsh-workbuddy-credit", "x-dsh-workbuddy-credit-request-extra", "x-dsh-workbuddy-credit-requests"],
+    );
+});

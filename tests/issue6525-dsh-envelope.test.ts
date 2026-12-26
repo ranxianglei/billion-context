@@ -291,6 +291,136 @@ test("responses: byte-identical opaque items get distinct ids (-N suffix) (#IR-C
     assert.notStrictEqual(ids![1], ids![2]);
 });
 
+// Field repro (2026-12-16, fresh OPS session): an assistant entry carrying
+// text + a tool call projects to a message item PLUS a function_call item.
+// The walker stamped the owner id on both → coreAlign's duplicate floor
+// bailed the WHOLE turn to content-derived ids → the egress gate 400'd it
+// (envelope_required) on the very next request. The function_call element
+// now carries a derived unique id (owner + call ordinal, `-fcN`).
+test("responses: assistant text + function_call → fc element gets derived unique id, turn stamped", () => {
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: "hi" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "searching" }] },
+        { type: "function_call", call_id: "tc1", name: "ops_discover_tool", arguments: "{}" },
+        { type: "function_call_output", call_id: "tc1", output: "found" },
+    ]};
+    const host = [
+        user("u1", "hi"),
+        { id: "a1", role: "assistant", content: [{ type: "text", text: "searching" }, { type: "tool-call", id: "tc1", name: "ops_discover_tool" }] },
+        { id: "t1", role: "tool", toolCallId: "tc1", content: "found" },
+    ];
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "a1-fc0", "t1"]);
+});
+
+// Same field repro, second half: host plugins deliver plain-text injected
+// user items (mnemon context, ops batching notices) that are NOT framed in
+// <system-reminder> — wire-only, or durable host messages whose entry
+// carries no id. Both shapes nulled a slot and bailed the turn; both now
+// stamp a derived stable id without consuming a real candidate.
+test("responses: plain injected user item (wire-only) → derived id, turn stamped", () => {
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: "hi" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "searching" }] },
+        { type: "function_call", call_id: "tc1", name: "ops_discover_tool", arguments: "{}" },
+        { type: "function_call_output", call_id: "tc1", output: "found" },
+        { type: "message", role: "user", content: "batching notice text" },
+    ]};
+    const host = [
+        user("u1", "hi"),
+        { id: "a1", role: "assistant", content: [{ type: "text", text: "searching" }, { type: "tool-call", id: "tc1", name: "ops_discover_tool" }] },
+        { id: "t1", role: "tool", toolCallId: "tc1", content: "found" },
+    ];
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "turn must NOT degrade to undefined");
+    assert.deepStrictEqual(ids!.slice(0, 4), ["u1", "a1", "a1-fc0", "t1"]);
+    assert.match(ids![4], /^bilisrv-[0-9a-f]{24}$/);
+});
+
+test("responses: plain injected user item as id-less host message → derived id, turn stamped", () => {
+    const wire = { model: "fake-model", input: [
+        { type: "message", role: "user", content: "hi" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "searching" }] },
+        { type: "function_call", call_id: "tc1", name: "ops_discover_tool", arguments: "{}" },
+        { type: "function_call_output", call_id: "tc1", output: "found" },
+        { type: "message", role: "user", content: "batching notice text" },
+    ]};
+    const host = [
+        user("u1", "hi"),
+        { id: "a1", role: "assistant", content: [{ type: "text", text: "searching" }, { type: "tool-call", id: "tc1", name: "ops_discover_tool" }] },
+        { id: "t1", role: "tool", toolCallId: "tc1", content: "found" },
+        { role: "user", content: "batching notice text" },
+    ];
+    const ids = resolve(wire, host);
+    assert.ok(Array.isArray(ids), "turn must NOT degrade to undefined");
+    assert.deepStrictEqual(ids!.slice(0, 4), ["u1", "a1", "a1-fc0", "t1"]);
+    assert.match(ids![4], /^bilisrv-[0-9a-f]{24}$/);
+});
+
+// Field repro 2026-12-16 (subagent session-4e951896, DSH 0.3.0-rc.2): after
+// its first tool round-trip DSH appended a mid-conversation host system
+// notice ("The following replaces the earlier instructions from tools:sdk").
+// dsh-llm-pi-ai appendSharedHistory converts a non-leading host system message
+// to a user-role <system-reminder> wire element when the upstream has no
+// mid-conversation system support. resolveEnvelopeMsgIds skipped EVERY
+// system/developer host message, so the candidate pool was one short and the
+// turn bailed to no envelope and no biliMsgIds → 400 envelope_required on the
+// subagent's third request. The mid-conversation notice is now a positional
+// user candidate carrying its host id (leading sysdev run stays hoisted).
+test("openai: mid-conversation host system converted to user <system-reminder> wire → stamps host id", () => {
+    const wire = oai([
+        { role: "system", content: "S" },
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "working" },
+        { role: "user", content: "<system-reminder>\nThe following replaces the earlier instructions from tools:sdk.\n</system-reminder>" },
+    ]);
+    const host = [
+        sys("S"),
+        user("u1", "hi"),
+        asst("a1", [text("working")]),
+        { id: "s1", role: "system", content: "The following replaces the earlier instructions from tools:sdk.", timestamp: 2 },
+    ];
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "s1"]);
+});
+
+test("openai: multiple mid-conversation host system notices each occupy a wire slot; empty ones are dropped", () => {
+    const wire = oai([
+        { role: "system", content: "S" },
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "working" },
+        { role: "user", content: "<system-reminder>\nnotice one\n</system-reminder>" },
+        { role: "assistant", content: "done" },
+        { role: "user", content: "<system-reminder>\nnotice two\n</system-reminder>" },
+    ]);
+    const host = [
+        sys("S"),
+        user("u1", "hi"),
+        asst("a1", [text("working")]),
+        { id: "s1", role: "system", content: "notice one" },
+        asst("a2", [text("done")]),
+        { id: "s-empty", role: "system", content: "" }, // adapter drops empty content → no wire element, no candidate
+        { id: "s2", role: "system", content: "notice two" },
+    ];
+    assert.deepStrictEqual(resolve(wire, host), ["u1", "a1", "s1", "a2", "s2"]);
+});
+
+test("openai: mid-conversation host system still bails when the wire keeps it as a system element", () => {
+    // No role conversion happened (provider supports mid-convo system): the
+    // walker's wire-side classifier still refuses a non-leading system element.
+    const wire = oai([
+        { role: "system", content: "S" },
+        { role: "user", content: "hi" },
+        { role: "system", content: "mid notice" },
+        { role: "user", content: "bye" },
+    ]);
+    const host = [
+        sys("S"),
+        user("u1", "hi"),
+        { id: "s1", role: "system", content: "mid notice" },
+        user("u2", "bye"),
+    ];
+    assert.strictEqual(resolve(wire, host), undefined);
+});
+
 test("degenerate inputs → undefined (never throws)", () => {
     assert.strictEqual(resolve({ model: "m" }, []), undefined);
     assert.strictEqual(resolve({ model: "m", messages: [] }, [user("u1", "a")]), undefined);

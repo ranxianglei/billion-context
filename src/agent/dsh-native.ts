@@ -1068,18 +1068,28 @@ function fireGiveUp(): void {
 
 type ToolsOwner = {
     ctx: PluginContext;
+    /** Tools surface registrations land on (root ctx when available; see registrationTools). */
+    reg: PluginContext["tools"];
     closed: boolean;
     restoring: boolean;
     definitions: Map<string, ToolDefinition>;
+    /** Names whose registration this owner has confirmed (register ok or adopted). */
+    registered: Set<string>;
+    /** Disposers returned by register(), keyed by tool name so a re-register
+     * replaces the stale handle instead of accumulating one per restore. */
+    disposers: Map<string, () => void>;
 };
 let toolsOwner: ToolsOwner | undefined;
 
 function toolsAreReady(): boolean {
     const owner = toolsOwner;
     if (owner === undefined) return register.toolsReady;
+    // DSH 0.3 PTC root: ctx.tools.get(name) only resolves the program entry
+    // (run_code); registered tools surface as program bindings, so probing
+    // get() here would report a healthy registry as permanently not-ready.
+    // Presence is tracked from register() outcomes instead (see restoreTools).
     register.toolsReady = !owner.closed && owner.definitions.size > 0
-        && (owner.ctx.tools.get === undefined ? register.toolsReady
-            : [...owner.definitions.keys()].every((name) => owner.ctx.tools.get?.(name) !== undefined));
+        && owner.registered.size === owner.definitions.size;
     return register.toolsReady;
 }
 
@@ -1089,9 +1099,16 @@ function restoreTools(owner: ToolsOwner): void {
     register.toolsReady = false;
     try {
         let adopted = 0;
+        let firstError: unknown;
+        owner.registered.clear();
+        // Re-resolve the surface per restore: a service rebind since the
+        // owner began must not strand restores on a dead snapshot.
+        const reg = registrationTools(owner.ctx);
+        owner.reg = reg;
         for (const [name, definition] of owner.definitions) {
-            if (owner.ctx.tools.get?.(name) !== undefined) {
+            if (reg.get?.(name) !== undefined) {
                 adopted++;
+                owner.registered.add(name);
                 continue;
             }
             try {
@@ -1100,36 +1117,105 @@ function restoreTools(owner: ToolsOwner): void {
                 // a restart or dispose removes it and tools/change lets the next
                 // activation restore (#6702). Proxy death runs no effect — the
                 // registration survives it (#3380).
-                owner.ctx.tools.register(definition);
+                const dispose = reg.register(definition);
+                if (typeof dispose === "function") owner.disposers.set(name, dispose as () => void);
+                else owner.disposers.delete(name);
+                owner.registered.add(name);
             } catch (err) {
-                if (!errMessage(err).includes("already registered")) throw err;
+                if (!errMessage(err).includes("already registered")) {
+                    // Keep mounting the rest: one hard failure must not leave
+                    // every later tool unregistered on every retry. The first
+                    // error still fails the restore (readiness stays false).
+                    firstError ??= err;
+                    continue;
+                }
                 adopted++;
+                owner.registered.add(name);
             }
         }
         if (adopted > 0 && !regAdoptLogged) {
             regAdoptLogged = true;
             persistClientEvent(`tool registration adopted ${adopted} pre-existing registration(s) from this process — continuing`);
         }
+        if (firstError !== undefined) throw firstError;
         register.toolsReady = owner.definitions.size > 0;
-        if (!toolsAreReady()) throw new Error("bili: tool registrations did not become visible");
+        if (!toolsAreReady()) {
+            // Keep the confirmed subset: has() alone would keep this same
+            // message and contradict a partial restore (one register threw
+            // while the rest landed); name which tools are missing.
+            const missing = [...owner.definitions.keys()].filter((name) => !owner.registered.has(name));
+            throw new Error(`bili: tool registrations did not become visible: ${missing.join(", ")}`);
+        }
     } finally {
         owner.restoring = false;
     }
 }
 
+const CORDIS_ROOT = Symbol.for("cordis.root");
+
+/**
+ * Tools surface registrations must land on: the root ctx when the host
+ * exposes one (`ctx[Context.root]`, whose scopeOf is undefined, so the
+ * effect lands in the global layer and every session inherits it). A scoped
+ * ctx (agent/preset fiber) would confine the tools to that one scope — on
+ * DSH 0.3 a fresh session mints a new scope chain that never sees them.
+ * Falls back to the apply ctx on hosts without a root symbol (mock ctxs,
+ * older builds) -- same object, so adoption/lifetime semantics are unchanged.
+ */
+function registrationTools(ctx: PluginContext): PluginContext["tools"] {
+    // cordis 4.2 keys the root ctx by Symbol.for("cordis.root"); cordis 4.1
+    // (the dev/test build) used a plain `root` string property instead.
+    // Accept either shape so the lookup is not version-fragile — falling
+    // back to the scoped ctx on a host that HAS a root would silently
+    // re-confine the tools to one scope.
+    const holder = ctx as unknown as Record<symbol, unknown> & { root?: unknown };
+    const root = holder[CORDIS_ROOT] as PluginContext | undefined
+        ?? holder.root as PluginContext | undefined;
+    return root?.tools ?? ctx.tools;
+}
+
+/** Invoke held registration disposers once; the map is cleared first so a
+ * re-entrant emit cannot double-invoke. Swallows errors: teardown must not
+ * throw (the owner is closing either way). */
+function disposeRegistrations(owner: ToolsOwner): void {
+    const pending = [...owner.disposers.values()];
+    owner.disposers.clear();
+    for (const dispose of pending) {
+        try { dispose(); } catch { /* owner is closing; a failing disposer must not block teardown */ }
+    }
+}
 function beginToolsOwner(ctx: PluginContext): ToolsOwner {
     if (ctx.effect === undefined && toolsOwner?.ctx === ctx && !toolsOwner.closed) return toolsOwner;
+    // Superseding must NOT dispose the old owner's registrations: the new
+    // owner adopts them by name, and the old fiber's own effect cleanup
+    // disposes them when that fiber actually ends (tools/change then lets
+    // the active owner restore). Disposing here would delete the very
+    // definitions the new owner is about to adopt.
     if (toolsOwner !== undefined) toolsOwner.closed = true;
-    const owner: ToolsOwner = { ctx, closed: false, restoring: false, definitions: new Map() };
+    const owner: ToolsOwner = { ctx, reg: registrationTools(ctx), closed: false, restoring: false, definitions: new Map(), registered: new Set(), disposers: new Map() };
     toolsOwner = owner;
     register.toolsReady = false;
     register.pending = undefined;
     register.retryAt = 0;
     ctx.effect?.(() => () => {
         owner.closed = true;
+        disposeRegistrations(owner);
         if (toolsOwner === owner) {
             register.toolsReady = false;
             register.pending = undefined;
+        } else if (toolsOwner !== undefined && !toolsOwner.closed && toolsOwner.definitions.size > 0) {
+            // A superseded owner's teardown may have just removed
+            // registrations the active owner adopted (its registered set
+            // still claims them). Heal synchronously here instead of
+            // trusting a tools/change emit to reach the active owner's
+            // listener — readiness must never paper over a registry gap.
+            try {
+                restoreTools(toolsOwner);
+            } catch (err) {
+                register.toolsReady = false;
+                register.lastRegistrationError = errMessage(err);
+                armRecoveryTimer();
+            }
         }
     }, "bili: tool registration lifetime");
     ctx.on?.("tools/change", () => {
@@ -1483,10 +1569,32 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
     // bili-ps-N slots on the openai wire; the separate `system` field on
     // anthropic), which never aligns 1:1 to a non-leading wire element.
     const entries: Array<Record<string, unknown>> = [];
+    let leadRun = true; // leading system/developer run → hoisted, never a wire slot
     for (const m of hostMessages) {
         if (m === null || typeof m !== "object") return;
         const mm = m as Record<string, unknown>;
-        if (mm.role === "system" || mm.role === "developer") continue;
+        if (mm.role === "system" || mm.role === "developer") {
+            if (leadRun) continue;
+            // Mid-conversation host system/developer message (dsh runtime
+            // notices: "The following replaces the earlier instructions from
+            // tools:sdk", subagent mailbox instructions). dsh-llm-pi-ai
+            // appendSharedHistory converts it to a USER wire element framed
+            // as <system-reminder> when the upstream has no mid-conversation
+            // system support (openai-completions), so it IS a store message
+            // with a stable id that occupies a wire slot. Skipping every
+            // sysdev entry left the pool one short → resolveEnvelopeMsgIds
+            // bailed → no envelope and no biliMsgIds → 400 envelope_required
+            // on subagent turns after their first tool round-trip
+            // (session-4e951896, 2026-12-16: host[11]=system vs wire[11]=user).
+            // Map it to a user candidate positionally; empty content emits no
+            // wire element (appendSharedHistory drops it), so skip those.
+            const content = mm.content;
+            const empty = content == null || (typeof content === "string" && content.length === 0) || (Array.isArray(content) && content.length === 0);
+            if (empty) continue;
+            entries.push({ type: "message", id: mm.id, message: { role: "user", content: dshFpContent(content), toolCallId: mm.toolCallId } });
+            continue;
+        }
+        leadRun = false;
         entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
     }
     const wireAligned = fmt === "anthropic"
