@@ -19,7 +19,6 @@
 
 export interface RawSpan { readonly start: number; readonly end: number }
 
-
 export interface FastpathScanResult {
     /** Element count T of the top-level "messages" array. */
     readonly total: number;
