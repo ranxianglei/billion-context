@@ -14,7 +14,7 @@ import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, 
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import type { BiliMessage } from "acp-kernel/wire";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyWireMsgIdPin, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
@@ -109,6 +109,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
     // #8970/#6525: read + strip the client msgid carriers before anything reaches upstream.
     const incomingMsgIds = parsed[MSG_IDS_BODY_FIELD];
+    const incomingMsgSeqs = parsed[MSG_SEQS_BODY_FIELD];
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
 
@@ -234,15 +235,29 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         laneState = (coreOut as { laneState?: unknown }).laneState;
         originalMessages = msgs;
         // #6525/#4491/#8804: msgid pin — egress-off plugin lanes only (shared).
-        if (!egressPlaneGateOn() && pluginMode && incomingMsgIds !== undefined && featureEnabled("pluginLaneServerHistory")) {
-            const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
-            const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
-            const v = wireHit ? validateWireMsgIds(incomingMsgIds, wireG!, true) : validateMsgIds(incomingMsgIds, msgs.length, true);
-            if (v.ok) {
-                msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
-                originalMessages = msgs;
-            } else {
-                log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+        // #4316 seq stamps ride the same gate: the lane-spine refactor (1578d3fa8)
+        // dropped the ledger-seq stamping, killing churn-immune coverage on wire
+        // lanes; #9444 restores it (the kernel's coverage intervals key on ledgerSeq).
+        if (!egressPlaneGateOn() && pluginMode && (incomingMsgIds !== undefined || incomingMsgSeqs !== undefined) && featureEnabled("pluginLaneServerHistory")) {
+            if (incomingMsgIds !== undefined) {
+                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
+                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
+                const v = wireHit ? validateWireMsgIds(incomingMsgIds, wireG!, true) : validateMsgIds(incomingMsgIds, msgs.length, true);
+                if (v.ok) {
+                    msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
+                    originalMessages = msgs;
+                } else {
+                    log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+                }
+            }
+            if (incomingMsgSeqs !== undefined) {
+                const sv = validateMsgSeqs(incomingMsgSeqs, msgs.length);
+                if (sv.ok) {
+                    msgs = applyMsgSeqStamps(msgs, sv.seqs);
+                    originalMessages = msgs;
+                } else {
+                    log("warn", "[" + sessionId + "] [seq] ledger seq stamps rejected (" + sv.reason + ") — folding back to unstamped messages (#4316)");
+                }
             }
         }
         // #8312 PRE-KERNEL AUTHORITY SEAM: resolve + swap BEFORE the kernel pass.
