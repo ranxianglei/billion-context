@@ -59,6 +59,7 @@ import {
 } from "../compress-tool.js";
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
+import { isStrictReasoningEcho, modelIdOf, normalizeStrictEchoReasoning, normalizeStrictEchoResponsesInput } from "../strict-echo.js";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
 import { hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
 import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
@@ -83,7 +84,7 @@ import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
-import { usageGradeInputBaseline, warnAnthropicThinkingPairs } from "../server.js";
+import { usageGradeInputBaseline, warnAnthropicThinkingPairs, warnReasoningPairs, warnResponsesReasoningPairs } from "../server.js";
 import type { Prepared } from "../server.js";
 import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
 
@@ -419,6 +420,18 @@ const openaiAdapter: WireLaneAdapter = {
         messages = injectOpenaiSystem(messages, a.flowSystem.length > 0 ? [a.flowSystem] : []);
         if (a.nudgeText !== undefined) messages = [...messages, { role: "user", content: a.nudgeText }];
         messages = hardenOpenaiAssistantContent(messages);
+        // #762 strict-echo repair (reconnect #9436): the kernel round-trip drops
+        // blank reasoning echoes, so a rebuild can ship assistant tool-call turns
+        // with reasoning_content ABSENT — strict-echo upstreams reject that with
+        // 400 ("The `reasoning_content` in the thinking mode must be passed back
+        // to the API."). Repair BEFORE the sentinel sees the array — a normalized
+        // body must not fire its own canary. The criterion is the spine's
+        // once-per-turn resolution handed down via ToWireArgs (single source of
+        // truth — the same value the decide side-body gets; no re-derivation).
+        // Pinning tests: tests/loop-strict-echo.test.ts,
+        // tests/reasoning-echo-400.test.ts, tests/strict-echo-model-criterion.test.ts.
+        messages = normalizeStrictEchoReasoning(messages, a.strictEchoArmed, a.log, a.session.id);
+        warnReasoningPairs(messages as unknown[], a.log, a.session.id);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
         delete body.prompt_cache_retention;
         return body;
@@ -443,6 +456,11 @@ const openaiAdapter: WireLaneAdapter = {
         };
         sideBody[maxTokenField(src)] = a.maxTokens;
         delete sideBody.prompt_cache_retention;
+        // #762 mirror (reconnect #9436): the side call shares the main request's
+        // upstream — apply the same repair the main toWire path applies, on the
+        // side body's conversation array, so the decision call cannot eat the 400
+        // the main request proved.
+        sideBody.messages = normalizeStrictEchoReasoning(sideBody.messages as OpenAIMessage[], a.strictEchoArmed, a.log, a.sessionId);
         stripDecisionReasoningFields("openai", sideBody);
         return sideBody;
     },
@@ -580,6 +598,23 @@ const responsesAdapter: WireLaneAdapter = {
         if (a.nudgeText) {
             rebuiltInput = [...(rebuiltInput as ResponseInputItem[]), { type: "message", role: "user", content: a.nudgeText } as ResponseInputItem];
         }
+        // #1479/#2169 strict-echo repair — the responses-wire twin of the openai
+        // lane's #762 repair (reconnect #9436): a rebuilt tool-call run with no
+        // reasoning item (or whitespace-only reasoning text) is rejected 400 by
+        // strict-echo upstreams. Repair BEFORE the sentinel sees the array. The
+        // criterion is the spine's once-per-turn resolution handed down via
+        // ToWireArgs (single source of truth). Pinning test:
+        // tests/loop-strict-echo-responses.test.ts.
+        // The repair runs on CONTINUE tails too (ungated, unlike the sentinel
+        // below): a tail that starts mid-run still needs its leading blank echo
+        // re-inserted — necessary under tail-only validation, harmless-but-
+        // redundant under merged-chain validation, and the record leg books the
+        // pre-repair core, so no ledger pollution.
+        rebuiltInput = normalizeStrictEchoResponsesInput(rebuiltInput as ResponseInputItem[], a.strictEchoArmed, a.log, a.session.id);
+        // A delta CONTINUE tail legitimately starts mid-run (the reasoning item
+        // lives in the upstream chain seed), so an "orphan" run there is not a
+        // violation — the sentinel watches the full view only.
+        if (!isContinue) warnResponsesReasoningPairs(rebuiltInput as unknown[], a.log, a.session.id);
         const body: Record<string, unknown> = { ...src, input: rebuiltInput };
         if (a.tools !== undefined) body.tools = a.tools;
         // #9382: on a delta CONTINUE the wire reference is the observed upstream
@@ -636,6 +671,17 @@ const responsesAdapter: WireLaneAdapter = {
         const sideBody: Record<string, unknown> = { ...src, input, tools: a.tools, stream: false, max_output_tokens: a.maxTokens };
         delete sideBody.previous_response_id;
         delete sideBody.instructions;
+        // #1479 mirror (reconnect #9436): the side call shares the main request's
+        // upstream — apply the same repair the main toWire path applies, on the
+        // side body's input array. (Order vs the strip below is immaterial: the
+        // repair touches the input array, the strip only top-level knobs.)
+        sideBody.input = normalizeStrictEchoResponsesInput(sideBody.input as ResponseInputItem[], a.strictEchoArmed, a.log, a.sessionId);
+        // #9436: reconnect the #3004 strip the old prepare-responses carried — the
+        // side call rides {...parsed}, so a host top-level `reasoning` knob would
+        // burn the decision's tiny output budget on reasoning mass and kill the
+        // round with an empty verdict. google/anthropic/openai strip at :158/:375/
+        // :446; responses was missed in the #9174 rewrite.
+        stripDecisionReasoningFields("responses", sideBody);
         return sideBody;
     },
 

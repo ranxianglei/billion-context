@@ -111,6 +111,14 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     delete parsed[MSG_IDS_BODY_FIELD];
     delete parsed[MSG_SEQS_BODY_FIELD];
 
+    // #762/#1027: strict-echo criterion — ONE evaluation per turn, shared by the
+    // reasoning-blank gate, the decide side-body args, AND the outbound toWire
+    // (learned flag OR deepseek upstream origin OR deepseek model id). The
+    // outbound wire repair (#9436) lives inside the protocol adapters: they
+    // consume this resolved fact (handed down through ToWireArgs) — no wire
+    // shape and no protocol branch in this spine, and no second evaluation.
+    const strictEchoArmed = isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed));
+
     // Title-gen detection is per-wire (budget field differs); defaults to max_tokens <= 200.
     const isTitleGen = inA.isTitleGen
         ? inA.isTitleGen(parsed)
@@ -287,7 +295,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const foldCoveredBefore = session.stats.pendingFoldUsage === true ? coveredRealHistoryIds(session.state.blocks) : null;
         const kopts = inA.kernelOptions?.({ dshRebased, isCompactionTrigger, model, resolvedModel: a.resolvedModel, parsed, reasoning: a.reasoning, renderMsgs, session, upstreamOrigin, isTitleGen });
         // #9176 reasoning blanking — protocol-agnostic (config-gated kernel twin of host #651).
-        const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, isStrictReasoningEcho(session, upstreamOrigin, modelIdOf(parsed))) : undefined;
+        const reasoningBlank = a.reasoning ? computeReasoningBlankConfig(renderMsgs, a.reasoning, strictEchoArmed) : undefined;
         // #9176: stash the resolved config on the session so the fold booking
         // (plugin.ts) can enable reasoning-blank AT COMPRESS time — reclamation
         // rides the fold, not the per-turn pass (runCorePipeline no longer takes it).
@@ -414,7 +422,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
             } else if (useDecide) {
                 const ranges = turn.nudge.compressibleRanges ?? [];
-                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model });
+                // #9436: strictEchoArmed/log/sessionId ride along so the
+                // openai/responses adapters can apply the side-call mirror repair
+                // — the protocol detail stays in the adapters, not in this spine.
+                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model, strictEchoArmed, log, sessionId });
                 const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
@@ -483,7 +494,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine
