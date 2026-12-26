@@ -34,21 +34,21 @@
  * only one lost fold boundary (the message stays visible either way) — never
  * a wrong fold.
  *
- * Protection cap: a user message over TURN_ANCHOR_MAX_TOKENS is neither
- * anchor nor append — it stays foldable, so a pasted log cannot pin an
- * un-reclaimable block of context forever (#8432 point 8). The cap is a
- * kernel constant, not a config knob: it is a memory guard, in the same
- * order of magnitude as absorb.minToolTokens.
+ * No size cap: the first version kept user
+ * messages over TURN_ANCHOR_MAX_TOKENS (8000 est. tokens) foldable so a
+ * pasted log could not pin un-reclaimable context forever, but 8000 is
+ * tiny next to the fold nudge's growth threshold (its cap is 50000) —
+ * the cap blocked no real fold pressure and only stripped verbatim
+ * protection from ordinary long turn-start messages (long task
+ * descriptions, contextual prompts). Every turn-start user message is an
+ * anchor now, whatever its size; the lifecycle of that protection (turn-1
+ * anchors protected forever vs. aging out) is open design — see the
+ * turnAligned optimization issue.
  */
 
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import { virtualToolPathOf } from "./protected.js";
-import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
-
-/** Protection cap (#8432): user messages larger than this (estimated tokens)
- *  are neither anchors nor steers — they stay foldable like ordinary work. */
-export const TURN_ANCHOR_MAX_TOKENS = 8000;
 
 export interface TurnClassification {
   /** Raw ids of turn-anchor user messages (soft-zone members). */
@@ -86,11 +86,12 @@ function isInvisibleToTurns(
  * pass the real set wherever the classification gates a fold (#8434
  * Finding B): a folded assistant predecessor changes the nearest VISIBLE
  * predecessor, so an empty set can classify the first message after a fold
- * differently than the screening side did. The default estimator is the
- * production one (CJK-aware, tokenize.ts): the protection cap must be
- * judged with the same estimator on the advertise and execute sides
- * (#8434 Finding A) — chars/4 underestimates CJK mass and would advertise
- * an oversized message as foldable while the cap check rejects it.
+ * differently than the screening side did.
+ *
+ * Classification never looks at message size: the anchor size cap was
+ * removed, so no token estimator participates
+ * here and the advertise/execute sides cannot drift on size by
+ * construction (the #8434 Finding A class is gone with the cap).
  *
  * Returns empty sets when turnAligned is not enabled (zero behavior change).
  */
@@ -98,32 +99,24 @@ export function classifyTurnMessages(
   messages: CoreMessage[],
   covered: ReadonlySet<string>,
   config: Pick<Config, "turnAligned" | "messagePathOf">,
-  countTokens: (text: string) => number = defaultCountTokens,
 ): TurnClassification {
   if (config.turnAligned !== true) return EMPTY_CLASSIFICATION;
 
   const anchors = new Set<string>();
   const steers = new Set<string>();
 
-  // Precompute invisibility + token mass once (O(n)); the predecessor scan
-  // then reads the arrays instead of re-scanning the tail per message.
+  // Precompute invisibility once (O(n)); the predecessor scan then reads
+  // the array instead of re-scanning the tail per message.
   const n = messages.length;
   const invisible = new Array<boolean>(n);
-  const overCap = new Array<boolean>(n);
   for (let i = 0; i < n; i++) {
-    const msg = messages[i]!;
-    invisible[i] = isInvisibleToTurns(msg, covered, config);
-    overCap[i] =
-      msg.role === "user" &&
-      countMessageTokens(msg, countTokens) > TURN_ANCHOR_MAX_TOKENS;
+    invisible[i] = isInvisibleToTurns(messages[i]!, covered, config);
   }
 
   for (let i = 0; i < n; i++) {
     const msg = messages[i]!;
     if (msg.role !== "user") continue;
     if (invisible[i]) continue;
-    // Protection cap: over-cap user messages stay foldable (#8432 point 8).
-    if (overCap[i]) continue;
 
     // Effective predecessor = nearest message that carries turn-work signal.
     let j = i - 1;

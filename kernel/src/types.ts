@@ -648,10 +648,10 @@ export interface Config {
    *  never span it; the #3953 truncation is the apply-side backstop), and
    *  mid-turn user appends ("steers" — messages the host injects while the
    *  model is still working) are carved like protected exchanges: span-safe,
-   *  never folded, never a fold boundary. A user message over
-   *  TURN_ANCHOR_MAX_TOKENS stays foldable (protection cap: a pasted log
-   *  must not pin un-reclaimable context). Unset = byte-identical to the
-   *  pre-#8432 behavior. See turn-anchors.ts. */
+   *  never folded, never a fold boundary. Anchor protection has no size
+   *  cap: every turn-start user message is
+   *  protected whatever its size. Unset = byte-identical to the pre-#8432
+   *  behavior. See turn-anchors.ts. */
   turnAligned?: boolean;
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while

@@ -4,9 +4,8 @@
 //
 // The mode splits the user channel into turn anchors (the user message that
 // starts a turn; soft-protected, verbatim on the wire) and mid-turn appends
-// ("steers"; span-safe carve, never a fold boundary). A user message over
-// TURN_ANCHOR_MAX_TOKENS stays foldable (protection cap: a pasted log must
-// not pin un-reclaimable context).
+// ("steers"; span-safe carve, never a fold boundary). No size cap: every turn-start user message is an anchor whatever
+// its size, and classification never consults a token estimator.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { defaultConfig } from "../kernel/src/config.js";
@@ -16,16 +15,12 @@ import {
 } from "../kernel/src/recommend.js";
 import { createInitialState } from "../kernel/src/state.js";
 import { assignRefs } from "../kernel/src/refs.js";
-import {
-  classifyTurnMessages,
-  TURN_ANCHOR_MAX_TOKENS,
-} from "../kernel/src/turn-anchors.js";
+import { classifyTurnMessages } from "../kernel/src/turn-anchors.js";
 import { renderNudgeText } from "../kernel/src/nudge-text.js";
 import {
   projectUnit,
   buildProjectionShared,
 } from "../kernel/src/unit-projection.js";
-import { defaultCountTokens } from "../kernel/src/tokenize.js";
 import { applyCompressSettings } from "../src/compress-settings.ts";
 import { SUMMARY_HEADER } from "../kernel/src/prune.js";
 import type {
@@ -105,23 +100,21 @@ test("#8432 classify: chained user messages — the second is a steer, not a bou
   assert.deepEqual([...steers], ["u2"]);
 });
 
-test("#8432 classify: over-cap user messages stay foldable (neither anchor nor steer)", () => {
-  const overCap = "x".repeat(TURN_ANCHOR_MAX_TOKENS * 4 + 4); // > 8000 est. tokens
-  const atCap = "x".repeat(TURN_ANCHOR_MAX_TOKENS * 4); // == cap → still an anchor
+test("#8432 classify: oversized turn-start user messages are anchors like any other (cap removed)", () => {
+  const huge = "x".repeat(8000 * 4 + 4); // miles past the old 8000-token cap
   const msgs = [
     msg("u1", "task with a pasted log"),
     toolCall("c1", "call_1"),
-    toolResult("r1", "call_1", overCap),
+    toolResult("r1", "call_1", huge), // tool results are never classified
     msg("a1", "work", "assistant"),
-    msg("u2", overCap), // over cap after assistant → foldable
+    msg("u2", huge), // huge but turn-start (assistant predecessor) → anchor
     msg("a2", "more work", "assistant"),
-    msg("u3", atCap), // at cap → anchor
+    msg("u3", "normal user"),
   ];
   const { config } = setup(msgs, { turnAligned: true });
   const { anchors, steers } = classifyTurnMessages(msgs, new Set(), config);
-  assert.ok(!anchors.has("u2") && !steers.has("u2"), "over-cap log is neither");
-  assert.ok(anchors.has("u1"), "normal first user is an anchor");
-  assert.ok(anchors.has("u3"), "at-cap user is an anchor");
+  assert.deepEqual([...anchors].sort(), ["u1", "u2", "u3"]);
+  assert.equal(steers.size, 0);
 });
 
 test("#8432 classify: summary carriers and covered ids are invisible predecessors", () => {
@@ -239,21 +232,25 @@ test("#8432 ranges: steers surface as protected entries, anchors hard-break rang
   );
 });
 
-test("#8432 ranges: an over-cap user log stays compressible when on", () => {
-  const big = (s: string) => s.repeat(60);
+test("#8432 ranges: an oversized turn-start user log is anchor-protected when on (cap removed)", () => {
+  const big = "x".repeat(6000); // real compressible mass, past any floor
   const msgs = [
     msg("u1", "task"),
-    msg("a1", big("assistant "), "assistant"),
-    msg("u2", "x".repeat(TURN_ANCHOR_MAX_TOKENS * 4 + 4)), // pasted log, over cap
-    msg("a2", big("more assistant "), "assistant"),
+    msg("a1", big, "assistant"),
+    msg("u2", "y".repeat(8000 * 4 + 4)), // pasted log — huge, but turn-start
+    msg("a2", big, "assistant"),
   ];
   const { state, config } = setup(msgs, { turnAligned: true });
   const refs = computeProtectedRefs(msgs, state, config);
-  assert.ok(!refs.has("m00003"), "over-cap log is not zone-protected");
+  assert.ok(refs.has("m00003"), "oversized turn-start log joins the soft zone");
   const ranges = buildCompressibleRanges(msgs, state, config, refs);
   assert.ok(
-    ranges.compressible.some((r) => r.startRef <= "m00003" && r.endRef >= "m00003"),
-    "over-cap log remains foldable",
+    ranges.compressible.some((r) => r.startRef <= "m00002" && r.endRef >= "m00002"),
+    "work mass around the anchor is still offered",
+  );
+  assert.ok(
+    !ranges.compressible.some((r) => r.startRef <= "m00003" && r.endRef >= "m00003"),
+    "no compressible range spans the anchor",
   );
 });
 
@@ -294,6 +291,13 @@ function decision(overrides: Partial<NudgeDecision> = {}): NudgeDecision {
 test("#8432 nudge: all three variants carry the turn-aligned note when on", () => {
   const gentle = renderNudgeText(decision({ turnAligned: true }));
   assert.ok(gentle.text.includes(NOTE_FRAGMENT), "gentle carries the note");
+  // Cap-removal guard: the promise is absolute — the note must promise
+  // verbatim retention and carry no size-cap escape hatch.
+  assert.ok(
+    gentle.text.includes("stays verbatim on the wire"),
+    "note promises verbatim retention (no cap)",
+  );
+  assert.ok(!gentle.text.includes("8000"), "note carries no 8000-token cap clause");
 
   const emergency = renderNudgeText(
     decision({
@@ -423,7 +427,7 @@ test("#8434 regression: apply-side shared keeps a post-fold steer visible (#3236
   // production estimator (exactly what applySingleRange now passes).
   const withShared = projectUnit({
     ...baseInput,
-    shared: buildProjectionShared(msgs, state, config, defaultCountTokens),
+    shared: buildProjectionShared(msgs, state, config),
   });
   assert.equal(withShared.fatal, null);
   assert.ok(
@@ -504,7 +508,7 @@ test("#8434 regression: successive folds grow the covered set — classification
     endRef: "m00009",
     preExistingCoverage: new Set(),
     protectedMessageIds: new Set<string>(),
-    shared: buildProjectionShared(msgs, state, config, defaultCountTokens),
+    shared: buildProjectionShared(msgs, state, config),
   });
   assert.equal(proj.fatal, null);
   assert.ok(
@@ -517,39 +521,33 @@ test("#8434 regression: successive folds grow the covered set — classification
       proj.effectiveMessageIds.has("a4"),
     "fold-2 work folds",
   );
-  const shared2 = buildProjectionShared(msgs, state, config, defaultCountTokens);
+  const shared2 = buildProjectionShared(msgs, state, config);
   assert.ok(
     shared2.turnSteers?.has("u2") && shared2.turnSteers?.has("u3"),
     "the shared carve surface carries both appends",
   );
 });
 
-test("#8434 regression: the cap is judged with the production estimator — oversized CJK stays foldable", () => {
-  // defaultCountTokens scores CJK 1:1; the old chars/4 default scored the
-  // same text 4x lower — an oversized CJK append was advertised foldable by
-  // the production-side cap yet carved on apply, never reclaimable (#8434
-  // Finding A, #8432 point 8).
-  const cjk = "日".repeat(TURN_ANCHOR_MAX_TOKENS + 100); // 8100 production tokens
-  const msgs = [
+test("#8434 regression (updated for cap removal): classification is estimator-free — size never changes the verdict", () => {
+  // The cap judged message size with a token estimator (#8434 Finding A:
+  // chars/4 vs the production CJK 1:1 estimator drifted — an oversized CJK
+  // append was advertised foldable yet carved on apply). The cap was removed and the estimator left the classify
+  // signature, so size-drift is impossible by construction: an oversized
+  // message classifies purely by its predecessor, exactly like a small one.
+  const cjk = "日".repeat(8100); // >> the old 8000-token cap under any estimator
+  const steerMsgs = [
     msg("u1", "task"),
     toolCall("c1", "call_1"),
     toolResult("r1", "call_1"),
-    msg("u2", cjk), // tool-result predecessor → a steer if within cap
+    msg("u2", cjk), // tool-result predecessor → steer, size irrelevant
   ];
-  const { config } = setup(msgs, { turnAligned: true });
-  const real = classifyTurnMessages(msgs, new Set(), config); // default = production
-  assert.ok(
-    !real.anchors.has("u2") && !real.steers.has("u2"),
-    "over-cap CJK is neither anchor nor steer — stays foldable",
-  );
-  const legacy = classifyTurnMessages(
-    msgs,
-    new Set(),
-    config,
-    (text) => Math.ceil(text.length / 4),
-  );
-  assert.ok(
-    legacy.steers.has("u2"),
-    "chars/4 misjudges it as a steer (the old drift shape)",
-  );
+  const { config } = setup(steerMsgs, { turnAligned: true });
+  const s = classifyTurnMessages(steerMsgs, new Set(), config);
+  assert.ok(s.steers.has("u2") && !s.anchors.has("u2"), "oversized CJK append is a steer");
+  const anchorMsgs = [
+    msg("a1", "work", "assistant"),
+    msg("u1", cjk), // assistant predecessor → anchor, size irrelevant
+  ];
+  const a = classifyTurnMessages(anchorMsgs, new Set(), config);
+  assert.ok(a.anchors.has("u1"), "oversized CJK turn-start is an anchor");
 });

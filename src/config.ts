@@ -402,9 +402,9 @@ export type CompressSettings = {
      *  Fold boundaries align to user turns: every turn-anchor user message
      *  joins the soft-protected zone (no range may span a turn boundary, and
      *  user text stays verbatim on the wire), while mid-turn user appends
-     *  ("steers") are carved like protected exchanges. A user message larger
-     *  than the kernel cap (TURN_ANCHOR_MAX_TOKENS) stays foldable so a pasted
-     *  log cannot pin un-reclaimable context. Unset = byte-identical legacy
+     *  ("steers") are carved like protected exchanges. Anchor protection has
+     *  no size cap: every turn-start user message
+     *  is protected whatever its size. Unset = byte-identical legacy
      *  behavior. See issue #8432. */
     turnAligned?: boolean;
     /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
