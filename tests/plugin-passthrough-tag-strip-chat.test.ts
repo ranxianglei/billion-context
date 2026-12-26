@@ -326,7 +326,7 @@ test("plugin JSON passthrough sends only a citation returned by the recorder (#8
     // No persisted citation is available. The pipe must not derive a tag
     // from save()'s rid or the response's text.
     let saved = 0;
-    const reply = { replace: () => {}, discard: () => {}, save: () => { saved++; return 42; }, citation: () => null } as unknown as HandoffReply;
+    const reply = { replace: () => {}, discard: () => {}, save: () => { saved++; return 42; }, citation: () => null, anchorTag: () => null } as unknown as HandoffReply;
     await pipePluginJson(streamOf([body]), res as unknown as import("node:http").ServerResponse, makeSession(), "openai", undefined, undefined, undefined, reply);
     const text = out.join("");
     const parsed = JSON.parse(text) as { choices: Array<{ message: { content: string } }> };
