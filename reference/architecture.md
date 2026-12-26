@@ -256,6 +256,7 @@ billion-context/
 │   │   ├── omp.ts                #   omp plugin = createBiliPlugin("omp") re-export of pi factory
 │   │   ├── omp-native.ts         #   omp native bootstrap gate
 │   │   ├── dsh-native.ts         #   dsh native bootstrap gate (+ persona fingerprint, #1916)
+│   │   ├── integrate-market.ts   #   SkillPie plugin-index bootstrap helper (enable official bundle, add curated index)
 │   │   ├── dsh-acp.ts            #   dsh /acp command panel
 │   │   ├── dsh-native-client.ts  #   Poll host live-origin route until armed (#1809)
 │   │   ├── client-build-note.ts  #   Soft note when the in-process client build is newer than tested (#4545)
