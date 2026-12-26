@@ -35,18 +35,25 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
     // The layout supplies exact source ownership, including duplicate images.
     // Keep it on the core while it survives rendering; never guess ownership
     // later from text equality or the first image in a multipart carrier.
-    const byId = new Map(projection.msgs.map(message => [message.id, message]));
+    // #8847: on the egress plane the codec mints no ids (every row is ""), so a
+    // by-id lookup collapses a whole multipart carrier onto its last row and
+    // leaves the earlier parts unbound — they then re-emerge as insertions and
+    // the carrier splits into two wire items. The layout references carrier rows
+    // in projection.msgs order, so bind by position instead: exact for both the
+    // content-derived-id and the egress "" id spaces, no id lookup needed.
+    let cursor = 0;
     for (const slot of projection.layout) {
+        const ids = slot.coreIds ?? (slot.coreId !== undefined ? [slot.coreId] : []);
+        const slotMsgs = ids.map(() => projection.msgs[cursor++] as PartBoundMessage | undefined);
         const source = slot.original;
         if (source.role !== "user" || !Array.isArray(source.content)) continue;
         const parts = source.content as ResponseContentPart[];
         if (!parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) continue;
         const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
-        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
         if (ids.length !== emitted.length) continue;
-        ids.forEach((id, index) => {
-            const message = byId.get(id) as PartBoundMessage | undefined;
-            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
+        emitted.forEach((part, index) => {
+            const message = slotMsgs[index];
+            if (message) message[responsesPartBinding] = { source, part, sourceId: ids[index]! };
         });
     }
     for (const message of projection.msgs) {
@@ -153,6 +160,14 @@ function boundCarrier(messages: PartBoundMessage[]): ResponseInputItem {
 }
 
 function boundProjection(projection: ResponsesProjection, messages: CoreMessage[]): ResponsesProjection {
+    // #8847: sources below is keyed by projection.msgs[].id, which the host has
+    // remapped to the egress r<rid> space, but each part binding still carries the
+    // id space in force at codec time (""). Re-key every binding onto the message's
+    // live id so sources.get() resolves instead of missing on the stale id.
+    for (const message of messages) {
+        const liveBinding = (message as PartBoundMessage)[responsesPartBinding];
+        if (liveBinding) liveBinding.sourceId = message.id;
+    }
     const runs = new Map<ResponseInputItem, PartBoundMessage[][]>();
     let previous: PartBoundMessage | undefined;
     for (const message of messages) {
