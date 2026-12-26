@@ -387,6 +387,11 @@ function orphanCloseSpans(s: string): { start: number; end: number }[] {
 const KERNEL_TAG_SLOTS = [
     /^dir\s*=\s*"?(?:req|res|re|r)?"?/i, // optional leading slot; value may be cut empty
     /^tokens\s*=\s*"(?:\d[\d.kK]*)?"?/i,
+    // Only the `tool:` prefix is rejected (#6557's fabrication marker — the
+    // kernel never renders it). Every other word value is ACCEPTED: the kernel
+    // renders arbitrary tool names in `type` (classifyType returns toolName),
+    // so the value cannot be enumerated — leniency is the deliberate tradeoff,
+    // the `tool:` rejection is the fabrication signal.
     /^type\s*=\s*"(?![tT][oO][oO][lL]:)(?:[\w:.+-]*)?"?/i,
     /^time\s*=\s*"(?:\d[\d:.\- ]*)?"?/i, // optional trailing slot
 ];
@@ -422,16 +427,27 @@ function isKernelTagPrefix(open: string): boolean {
  *  truncated echo of a real tag, not an imitation — it does not wrap the turn. */
 function wrappedSpan(s: string): { start: number; end: number } | null {
     const broken = BROKEN_ATTRS.exec(s);
-    const open = LONE_OPEN.exec(s);
     const spans: { start: number; end: number }[] = [];
     if (broken) spans.push({ start: broken.index, end: broken.index + broken[0].length });
-    if (
-        open &&
-        OPEN_WITH_ATTRS.test(open[0]) &&
-        ((open[0].match(/"/g) ?? []).length & 1) === 1 &&
-        !isKernelTagPrefix(open[0]) // #9465: truncated kernel-tag echo, not an imitation
-    ) {
-        spans.push({ start: open.index, end: open.index + open[0].length });
+    // #9465 (review M1): scan ALL terminated openings — exempting one
+    // kernel-grammar echo must not blind the attestation to a LATER imitation
+    // opening (a kernel echo before an imitation used to leak the imitation
+    // payload as prose in whole-text while the stream swallowed it). Each
+    // opening is judged individually: balanced → genuine, skip; odd-quote
+    // kernel-grammar prefix → truncated echo, skip (stripPass's global
+    // open-stripping still removes it — tag goes, prose stays); odd-quote
+    // non-kernel → the imitation wrapper, span from here.
+    const allOpens = new RegExp(LONE_OPEN.source, "g");
+    let open: RegExpExecArray | null;
+    while ((open = allOpens.exec(s)) !== null) {
+        if (
+            OPEN_WITH_ATTRS.test(open[0]) &&
+            ((open[0].match(/"/g) ?? []).length & 1) === 1 &&
+            !isKernelTagPrefix(open[0])
+        ) {
+            spans.push({ start: open.index, end: open.index + open[0].length });
+            break; // the first imitation opening is the one that wraps the turn
+        }
     }
     if (spans.length === 0) return null;
     const first = spans.reduce((a, b) => (b.start < a.start ? b : a));

@@ -15,6 +15,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { stripAcpTags, createTagEchoFilter } from "../src/loop/tag-echo-filter.ts";
+import { acpTag } from "acp-kernel";
 
 const LT = "\x3c";
 const GT = "\x3e";
@@ -23,7 +24,7 @@ const FILLER = "the quick brown fox jumps over the lazy dog again and again. "; 
 // The production echo: a real user tag — kernel grammar, every slot valid —
 // cut inside `time="20…` and terminated by the template's own `>`. 49 chars,
 // 7 quotes (odd). What the relay sent back verbatim.
-const ECHOED_OPEN = `${LT}acp dir="req" tokens="193" type="user" time="20${GT}`;
+const ECHOED_OPEN = `${LT}acp dir="req" tokens="193" type="text" time="20${GT}`;
 const REPLY = `run reply 9 to ${LT}${ECHOED_OPEN}: ${FILLER.repeat(10)}`;
 // What the client must get: the stray `<` of the template survives, the
 // echoed tag head goes, the prose tail stays.
@@ -69,7 +70,7 @@ test("#9465: every truncation point of a full kernel tag keeps the prose tail", 
     // at a unit boundary — the untouched #644 verdicts) or an opened kernel
     // value (the #9465 exemption). Both keep the tail; whole-text and stream
     // must agree everywhere (split-invariance, #4178/#4210).
-    const FULL = `${LT}acp dir="req" tokens="1234" type="user" time="2026-12-26 17:30:00${GT}`;
+    const FULL = `${LT}acp dir="req" tokens="999" type="text" time="2026-12-26 17:30:00${GT}`;
     const TAIL = `: ${FILLER.repeat(2)}`; // 118 chars, over the #644 release budget
     for (let k = 4; k < FULL.length; k++) {
         let openK = FULL.slice(0, k);
@@ -78,6 +79,12 @@ test("#9465: every truncation point of a full kernel tag keeps the prose tail", 
         const expected = `PRE ${TAIL}`;
         assert.equal(stripAcpTags(input), expected, `whole-text at k=${k}`);
         assert.equal(runStream(input, [input.length]), expected, `stream at k=${k}`);
+        // Review minor #2: every truncation state also under chunk splits —
+        // the quote-parity/balance of a truncated value interacts with the
+        // hold/release machinery differently than the repro shape does.
+        for (const cuts of allCuts(input)) {
+            assert.equal(runStream(input, cuts), expected, `split mismatch at k=${k}, cuts=${cuts.join("+")}`);
+        }
     }
 });
 
@@ -131,4 +138,82 @@ test("#9465: balanced kernel tags keep their existing verdicts", () => {
     // exactly as before the fix.
     const paired = `${LT}acp dir="req" tokens="177" type="text">m00001${LT}/acp${GT}`;
     assert.equal(stripAcpTags(`lead ${paired} tail`), "lead  tail");
+});
+
+// Review M1 (round 1): the #9465 exemption must not blind the attestation to
+// a LATER imitation opening. Mixed shape: a truncated kernel echo, then prose,
+// then a genuine imitation (odd quotes, NON-kernel attribute name). Before the
+// scan-all fix, wrappedSpan read only the FIRST opening — the exempted echo —
+// and the imitation's payload leaked as prose in whole-text while the stream
+// swallowed it (divergence + regression vs the pre-fix swallow verdict). The
+// echo is exempted (tag goes, prose stays); the imitation still wraps the turn
+// — its payload dies in BOTH paths and they agree.
+test("#9465 review M1: a kernel echo before an imitation must not blind the attestation", () => {
+    const MIMIC_OPEN = `${LT}acp tokens="1" text="text${GT}`; // 3 quotes — odd, non-kernel
+    const input = `PRE1 ${ECHOED_OPEN} MID ${MIMIC_OPEN} ${FILLER.repeat(2)}`;
+    const expected = "PRE1  MID ";
+    assert.equal(stripAcpTags(input), expected, "whole-text");
+    assert.equal(runStream(input, [input.length]), expected, "stream");
+    for (const cuts of allCuts(input)) {
+        assert.equal(runStream(input, cuts), expected, `split mismatch at ${cuts.join("+")}`);
+    }
+});
+
+// Review M-1 (round 1): the drop-alone path exists precisely so a SHORT tail
+// (≤ SWALLOW_CAP=80) survives — an in-session exemption would discard it at
+// EOF per the #644 attrs rule. The 118-char tail above is over budget and
+// cannot tell the two implementations apart; this short-tail variant can.
+test("#9465 review M-1: a short (≤80) tail after a kernel echo survives both paths", () => {
+    const SHORT_TAIL = "short tail"; // 10 chars, well under SWALLOW_CAP=80
+    const input = `lead ${ECHOED_OPEN}${SHORT_TAIL}`;
+    const expected = `lead ${SHORT_TAIL}`;
+    assert.equal(stripAcpTags(input), expected, "whole-text");
+    assert.equal(runStream(input, [input.length]), expected, "stream");
+    for (const cuts of allCuts(input)) {
+        assert.equal(runStream(input, cuts), expected, `split mismatch at ${cuts.join("+")}`);
+    }
+});
+
+// Review N-1 (round 1): the pre-#4313 historical format — no `dir` slot —
+// is exempted too (the grammar skips the optional dir slot when absent).
+// 5 quotes (odd), every slot valid.
+test("#9465 review N-1: the dir-less historical format is exempted too", () => {
+    const NODE_DIR_OPEN = `${LT}acp tokens="193" type="text" time="20${GT}`;
+    const input = `lead ${NODE_DIR_OPEN} ${FILLER.repeat(2)}`;
+    const expected = `lead  ${FILLER.repeat(2)}`;
+    assert.equal(stripAcpTags(input), expected, "whole-text");
+    assert.equal(runStream(input, [input.length]), expected, "stream");
+});
+
+// Review nit (round 1): the exemption grammar mirrors the kernel's tag
+// renderer (kernel/src/render-refs.ts acpTag). If the kernel changes the tag
+// format (value shapes, slot order), a new-format truncated echo would
+// silently regress to whole-swallow and #9465 would come back silent. This
+// drift guard renders a REAL tag through the kernel and scans its truncation
+// points — it goes red when the two grammars fall out of sync.
+test("#9465 drift guard: kernel-rendered tags stay exempted at every truncation point", () => {
+    const RENDERED = acpTag("m00001", 999, "text", Date.parse("2026-12-26T17:30:00"), "req");
+    const openEnd = RENDERED.indexOf(GT) + 1;
+    const OPEN = RENDERED.slice(0, openEnd);
+    const TAIL = `: ${FILLER.repeat(2)}`;
+    for (let k = 4; k < OPEN.length; k++) {
+        let openK = OPEN.slice(0, k);
+        if (!openK.endsWith(GT)) openK += GT;
+        const input = `PRE ${openK}${TAIL}`;
+        const expected = `PRE ${TAIL}`;
+        assert.equal(stripAcpTags(input), expected, `whole-text at k=${k}`);
+        assert.equal(runStream(input, [input.length]), expected, `stream at k=${k}`);
+    }
+});
+
+// Review nit (round 1): an UNTERMINATED kernel-grammar opening followed by
+// `<` is the recorded imitation signature (3d2a23e84 — the attribute list
+// running into a `<`). The #9465 exemption applies only to TERMINATED
+// openings (the production echo is terminated by the template's own `>`);
+// BROKEN_ATTRS keeps its whole-swallow verdict in both paths. Pinned here so
+// the boundary is deliberate, not accidental.
+test("#9465 review nit: an unterminated kernel-grammar open before `<` stays swallowed", () => {
+    const input = `lead ${LT}acp dir="req" tokens="999< ${FILLER.repeat(2)}`;
+    assert.equal(stripAcpTags(input), "lead ", "whole-text");
+    assert.equal(runStream(input, [input.length]), "lead ", "stream");
 });
