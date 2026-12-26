@@ -1066,6 +1066,13 @@ export function noVisibleContextRefusal(
  *  summary lane (applyConfiguredCompression). */
 export function recoverEvictedView(ctx: RewriteCtx): void {
     if ((ctx.compressMessages ?? ctx.messages).length > 0) return;
+    // #9414: an egress session folds the rid-keyed normed flow, never the
+    // raw unified-store tail. peekStoredTailView returns the client's raw
+    // view (content-hash h_ ids) — folding it births blocks whose coverage
+    // orphans the folded originals. When the closure handed us an empty
+    // egress flow (fold nothing this pass), leave it empty rather than
+    // refilling it with the hash-id window.
+    if (ctx.session.metadata?.egressAuthority === true) return;
     const recovered = peekStoredTailView(ctx.session.id);
     if (recovered && recovered.length > 0) {
         ctx.compressMessages = recovered;
