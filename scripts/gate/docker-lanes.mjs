@@ -23,6 +23,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { eachLine, readTailLines } from "./bounded-read.mjs";
 
 const log = (...a) => process.stdout.write(a.join(" ") + "\n");
 const env = (k, d) => (process.env[k]?.length ? process.env[k] : d);
@@ -220,7 +221,7 @@ if (!skip.includes("x") && NEXT) {
     };
     let up = await waitUp(30000);
     if (!up) {
-      const tail = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8").split("\n").slice(-12).join("\n") : "";
+      const tail = readTailLines(logFile, 12).join("\n");
       const ex = srv._exited ? srv._exited() : null;
       log(`[Xp] ${tag} pin server not healthy after 30s (alive=${alive(srv)}${ex ? `, exited code=${ex.code} sig=${ex.sig}` : ""}, last status=${last.code} body=${JSON.stringify(last.body.slice(0, 300))})`);
       fs.writeFileSync(path.join(workdir, `lane-x-pin-status-${tag}.txt`), `code=${last.code}\n${last.body}`);
@@ -256,9 +257,24 @@ if (!skip.includes("x") && NEXT) {
   record("Xp", `pinned ${NEXT} HOLDS while registry serves ${gateVersion(2)}`, vHold.includes(NEXT) && !vHold.includes(gateVersion(2)), `version="${vHold}"`);
   const sessLog = sessionLogPath();
   if (fs.existsSync(sessLog)) fs.copyFileSync(sessLog, path.join(workdir, "lane-x-pin-session.log"));
-  const holdTxt = [fs.existsSync(holdLog) ? fs.readFileSync(holdLog, "utf8") : "", fs.existsSync(sessLog) ? fs.readFileSync(sessLog, "utf8") : ""].join("\n");
-  const holdEvidence = (/\[update\] holding[^\n]*/.exec(holdTxt) || [""])[0];
-  record("Xp", "auto-updater logged the pin hold (report, no install)", /\[update\] holding .*pinned/.test(holdTxt), holdEvidence.slice(0, 160));
+  // #30: stream both logs line-by-line instead of concatenating them whole.
+  // Both patterns are line-local (`.` and [^\n] cannot span the join
+  // newline), so first-match / pinned semantics over [holdLog, sessLog] in
+  // order are exact; early-exit once both verdicts are known.
+  let holdEvidence = "";
+  let holdPinned = false;
+  for (const f of [holdLog, sessLog]) {
+    if (!fs.existsSync(f)) continue;
+    for (const line of eachLine(f)) {
+      if (!holdEvidence) {
+        const m = /\[update\] holding[^\n]*/.exec(line);
+        if (m) holdEvidence = m[0];
+      }
+      if (!holdPinned && /\[update\] holding .*pinned/.test(line)) holdPinned = true;
+    }
+    if (holdEvidence && holdPinned) break;
+  }
+  record("Xp", "auto-updater logged the pin hold (report, no install)", holdPinned, holdEvidence.slice(0, 160));
   await stopPinServer(srv);
 
   const up = run("bili", ["update"], { env: { BILI_CONFIG_FILE: updCfg } });

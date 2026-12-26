@@ -351,13 +351,14 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as const) {
     }
 }
 
-// #3417 Step 3 structural guard: the four wire prepares must not compare
-// pluginAgent against lane names — gating flows through lane-decisions
+// #3417 Step 3 structural guard: the wire converters + runLane spine must not
+// compare pluginAgent against lane names — gating flows through lane-decisions
 // (resolveLaneDecisions). Header-evidence helpers (isCodexClient: codex sends
-// no x-bili-plugin header) are exempt by design.
-test("lane matrix: prepares carry no raw pluginAgent name comparisons (#3417)", { timeout: 60_000 }, async () => {
+// no x-bili-plugin header) are exempt by design. The four per-protocol prepares
+// were consolidated into lane-converters.ts (CONVERTERS) + lane-run.ts (runLane).
+test("lane matrix: converters carry no raw pluginAgent name comparisons (#3417)", { timeout: 60_000 }, async () => {
     const root = new URL("../src/server/", import.meta.url);
-    for (const f of ["prepare-anthropic.ts", "prepare-openai.ts", "prepare-google.ts", "prepare-responses.ts"]) {
+    for (const f of ["lane-converters.ts", "lane-run.ts"]) {
         const src = await readFile(new URL(f, root), "utf8");
         // Name-literal comparisons only (the typeof-cast feeding
         // resolveLaneDecisions is input plumbing, not a gate).
@@ -402,28 +403,3 @@ test("lane matrix: B-class sites carry no raw lane-name gates (#3482)", { timeou
     const hpSrc = await readFile(new URL("host-profiles.ts", srcRoot), "utf8");
     assert.ok(!/^import /m.test(hpSrc), "src/host-profiles.ts must stay import-free (#3482 review)");
 });
-
-// #5418/#5403 watermark fastpath gate truth table (decision function is the
-// PURE watermarkGateAllowed in lane-decisions.ts — #3617 both-directions).
-// The verdict ladder BELOW this gate (no-stamp/ahead/head-drift/breaker …) is
-// pinned row-for-row in tests/fastpath.test.ts.
-{
-    const { watermarkGateAllowed } = await import("../src/server/lane-decisions.ts");
-    const allow = {
-        featureOn: true, pluginMode: true, titleGen: false,
-        incrementalTurn: false, breakerArmed: false,
-    };
-    const rows: Array<{ name: string; input: typeof allow; want: boolean }> = [
-        { name: "all-allow → armed", input: { ...allow }, want: true },
-        { name: "feature rollout off → off", input: { ...allow, featureOn: false }, want: false },
-        { name: "proxy mode (no plugin header) → off", input: { ...allow, pluginMode: false }, want: false },
-        { name: "title-gen sidecar turn → off", input: { ...allow, titleGen: true }, want: false },
-        { name: "incremental-lane turn (marker) → off", input: { ...allow, incrementalTurn: true }, want: false },
-        { name: "breaker armed (5 verified misses) → off", input: { ...allow, breakerArmed: true }, want: false },
-    ];
-    for (const row of rows) {
-        test(`fastpath matrix ${row.name}`, () => {
-            assert.equal(watermarkGateAllowed(row.input), row.want);
-        });
-    }
-}

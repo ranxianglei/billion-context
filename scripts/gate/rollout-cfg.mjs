@@ -17,31 +17,21 @@
 // forces egressPlane=true. The egress plane has NO per-protocol cohort
 // surface (one switch for all lanes, ruling 7439), so every on-value turns
 // the whole plane on.
-// GATE_ENVELOPE (owner ruling 2026-12-05): the x_bili_env lane — forces
-// pluginEnvelope=true. It REQUIRES the egress plane (the envelope pins ids
-// into the egress op-log ledger), so it turns egressPlane on as well.
-// DEFAULTS ON whenever GATE_SNAPBASE is on — the egressplane gate exercises
-// the full egress surface, envelope included (native-lane hosts with a body
-// seam ride it; prefix lanes simply never attach it). GATE_ENVELOPE=0 keeps
-// a snapbase run on the pre-envelope egress behavior for contrast.
+//
+// (The GATE_ENVELOPE / pluginEnvelope x_bili_env lane was retired with the
+// envelope wire protocol — #8994. The plugin now rides the [anchor+delta]
+// incremental path under the egress plane alone; there is no separate
+// envelope feature flag to force.)
 // GATE_SNAPSHOT_RENDER: snapshotRender plus the msgid-plane rollouts that
 // ship with this candidate (pluginMsgIdIncremental, identityChannelHarvest).
 export function gateRolloutCfg() {
   const snap = String(process.env.GATE_SNAPBASE || "");
   const render = String(process.env.GATE_SNAPSHOT_RENDER || "");
-  const envl = String(process.env.GATE_ENVELOPE || "");
   const snapOn = !!snap && snap !== "0" && snap.toLowerCase() !== "off";
   const renderOn = !!render && render !== "0" && render.toLowerCase() !== "off";
-  // explicit on/off wins; unset inherits the egressplane lane (snapbase).
-  // Explicit 0/off must hold the envelope OFF even on a snapbase run (the
-  // pre-envelope contrast run) — only the unset case inherits snapbase.
-  const envlOn = envl === ""
-    ? snapOn
-    : !(envl === "0" || envl.toLowerCase() === "off");
-  if (!snapOn && !renderOn && !envlOn) return {};
+  if (!snapOn && !renderOn) return {};
   const features = {};
-  if (snapOn || envlOn) features.egressPlane = true;
-  if (envlOn) features.pluginEnvelope = true;
+  if (snapOn) features.egressPlane = true;
   if (renderOn)
     Object.assign(features, {
       snapshotRender: true,

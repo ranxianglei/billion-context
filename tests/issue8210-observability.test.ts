@@ -34,6 +34,10 @@ import { storageStatusWire, recordSidecarInstance, _resetStorageRuntimeStatusFor
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// #8210 ingest-failure observability, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const HERMETIC = fs.mkdtempSync(path.join(os.tmpdir(), "bili-8210-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(HERMETIC, "no-config.json");

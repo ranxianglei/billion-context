@@ -8,7 +8,6 @@ import http from "node:http";
 import { once } from "node:events";
 import { createCore, defaultConfig, type Config, type CoreMessage } from "acp-kernel";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { recordRetrieveHit, storeEffectiveCcr } from "../src/store.ts";
 import { getSession } from "../src/session.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { applyRanges } from "../src/stream.ts";
@@ -35,7 +34,7 @@ function makeMsgs(n: number): CoreMessage[] {
         id: `h_${i}`,
         role: i % 2 === 0 ? ("user" as const) : ("assistant" as const),
         contentType: "text" as const,
-        text: `\x3cacp tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(2000)}`,
+        text: `\x3cacp dir="req" tokens="2K" type="text"\x3em${pad(i + 1)}\x3c/acp\x3e\nHistorical detail ${i}. ${"x".repeat(2000)}`,
     }));
 }
 
@@ -55,9 +54,8 @@ type Folded = { core: ReturnType<typeof createCore>; config: Config; session: Re
 
 function foldBlocks(ccr: boolean): Folded {
     const core = createCore();
-    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { absorb: { enabled: true, minToolTokens: 50 }, ccr: { enabled: ccr, minToolTokens: 50 } }) as Config;
+    const config = applyCompressSettings(defaultConfig(200_000), 200_000, { absorb: { enabled: true, minToolTokens: 50 } }) as Config;
     const session = getSession(`sp-${Math.random().toString(36).slice(2)}`);
-    if (ccr) storeEffectiveCcr(session, { enabled: true, minToolTokens: 50 });
     const turn = core.processTurn({ messages: makeMsgs(40), state: session.state, config, tokenCount: 9999, renderTags: "text-only" });
     session.state = turn.state;
     const ctx = { core, config, messages: turn.messages, session, log: () => {} };
@@ -157,10 +155,6 @@ test("steering output: top fetch targets first, repeat-retrieve hint only with h
     assert.match(aware, /\n\n\[plan-aware\] top fetch targets: /);
     assert.match(aware, new RegExp(`top fetch targets: ${b5.blockId} \\[m00021\u2013m00025 · 5 msgs\\]`), "boosted block span listed first");
     assert.ok(!aware.includes("retrieved "), "no repeat hint without retrieve history");
-    recordRetrieveHit(f.session, "m00003");
-    recordRetrieveHit(f.session, "m00003");
-    const aware2 = executeSearchContext({ query: "token" }, f.core, f.session.state, undefined, planOpts(f, [])).text;
-    assert.match(aware2, new RegExp(`m00003 retrieved 2 times this session \u2014 decompress\\(\\{blockId:"${b1.blockId}",startId:"m00003",endId:"m00003"}\\)`));
 });
 
 test("whole-block restore stats feed the RETRIEVAL QUALITY line", () => {
@@ -168,25 +162,8 @@ test("whole-block restore stats feed the RETRIEVAL QUALITY line", () => {
     const b = blockByTopic(f, "token auth history");
     resolveDecompress({ blockId: b.blockId }, ctxOf(f));
     assert.equal(f.session.stats.wholeBlockRestores, 1);
-    assert.equal(f.session.stats.wholeBlockRestoresPreciseAvailable, 1, "precise path existed (CCR armed + span recorded)");
     const status = handleAcpStatus({}, ctxOf(f)).text;
-    assert.match(status, /RETRIEVAL QUALITY — whole-block restores: 1 total, 1 had a cheaper precise path available \(100%\)/);
-});
-
-test("whole-block restore without CCR: counted, precise path not credited", () => {
-    const f = foldBlocks(false);
-    const b = blockByTopic(f, "token auth history");
-    resolveDecompress({ blockId: b.blockId }, ctxOf(f));
-    assert.equal(f.session.stats.wholeBlockRestores, 1);
-    assert.equal(f.session.stats.wholeBlockRestoresPreciseAvailable ?? 0, 0);
-});
-
-test("recordRetrieveHit: per-ref counts with a bounded map", () => {
-    const s = getSession(`sp-cap-${Math.random().toString(36).slice(2)}`);
-    for (let i = 0; i < 520; i++) recordRetrieveHit(s, `m${String(i).padStart(5, "0")}`);
-    recordRetrieveHit(s, "m00000");
-    assert.ok((s.retrieveCountsByRef?.size ?? 0) <= 512, "map stays under the cap");
-    assert.equal(s.retrieveCountsByRef?.get("m00000"), 1, "FIFO-evicted ref restarts its count");
+    assert.match(status, /RETRIEVAL QUALITY — whole-block restores: 1 total/);
 });
 
 test("own-session target entry point: flag off → plain; flag on → re-ranked", () => {
@@ -303,7 +280,7 @@ async function startPlanProxy(captured: string[], planAware: boolean): Promise<{
         },
         modelContextLimit: 400_000,
         kernelConfig: defaultConfig(400_000),
-        compress: { injectTool: true, injectNudge: false, minCompressRangeChars: 1000, ccr: { enabled: true }, search: planAware ? { planAware: true } : undefined },
+        compress: { injectTool: true, injectNudge: false, minCompressRangeChars: 1000, search: planAware ? { planAware: true } : undefined },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
         log: false,

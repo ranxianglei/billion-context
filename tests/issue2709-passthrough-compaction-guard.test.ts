@@ -220,3 +220,99 @@ test("#2709: GET passthrough is untouched (method gate)", async () => {
         await h.close();
     }
 });
+
+// ---- declared-field identification on this lane (declared leads, text follows) ----
+//
+// dsh 0.3.0 rewrote the compaction INSTRUCTION — a single tracked prefix went
+// permanently blind on every 0.3.0+ install (the #2193 failure mode). The
+// DECLARED fields lead identification here: dsh's own adapter stamps
+// x-deepseek-harness-compact: 1 on purpose=compaction calls (stable 0.2.x →
+// 0.4.0), and the post-#6880 plugin stamps x-bili-plugin-purpose. The text
+// sniffs (every tracked wording) remain as the fallback for unstamped calls.
+
+test("declared x-deepseek-harness-compact header refuses even with no instruction text", async () => {
+    const before = dshPassthroughGuardStats.refusals;
+    const h = await startHarness();
+    try {
+        const body = JSON.stringify({ model: "gpt-test", messages: [{ role: "user", content: "summarize the prior conversation for the next model" }] });
+        const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-passthrough": "1", "x-deepseek-harness-compact": "1" },
+            body,
+        });
+        assert.equal(resp.status, 422);
+        assert.equal(h.captured.length, 0, "the declared call never reaches the upstream");
+        assert.equal(dshPassthroughGuardStats.refusals, before + 1);
+    } finally {
+        await h.close();
+    }
+});
+
+test("0.3.0+ rewritten instruction (unknown to a text-only guard) is refused on this lane", async () => {
+    const h = await startHarness();
+    try {
+        const instruction030 = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.";
+        const body = JSON.stringify({ model: "gpt-test", messages: [
+            { role: "user", content: "earlier work" },
+            { role: "assistant", content: "done" },
+            { role: "user", content: instruction030 },
+        ] });
+        const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-passthrough": "1" },
+            body,
+        });
+        assert.equal(resp.status, 422, "the reworded instruction is still decisive via the prefix list");
+        assert.equal(h.captured.length, 0);
+    } finally {
+        await h.close();
+    }
+});
+
+test("declared purpose WITH the plugin marker refuses (the marker is the trust gate)", async () => {
+    const h = await startHarness();
+    try {
+        const body = JSON.stringify({ model: "gpt-test", messages: [{ role: "user", content: "compress the prior conversation" }] });
+        const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-passthrough": "1", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv2709", "x-bili-plugin-purpose": "compaction" },
+            body,
+        });
+        assert.equal(resp.status, 422);
+        assert.equal(h.captured.length, 0);
+    } finally {
+        await h.close();
+    }
+});
+
+test("a declared-purpose header WITHOUT the plugin marker stays inert (trust gate)", async () => {
+    const h = await startHarness();
+    try {
+        const body = JSON.stringify({ model: "gpt-test", max_tokens: 64, messages: [{ role: "user", content: "Generate a short title" }] });
+        const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-passthrough": "1", "x-bili-plugin-purpose": "compaction" },
+            body,
+        });
+        assert.equal(resp.status, 200, "unmarked purpose is ignored (plugin.ts trust gate)");
+        assert.equal(h.captured.length, 1);
+    } finally {
+        await h.close();
+    }
+});
+
+test("a non-'1' declared header value does not declare (only the adapter's exact stamp)", async () => {
+    const h = await startHarness();
+    try {
+        const body = JSON.stringify({ model: "gpt-test", max_tokens: 64, messages: [{ role: "user", content: "keep working" }] });
+        const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-passthrough": "1", "x-deepseek-harness-compact": "0" },
+            body,
+        });
+        assert.equal(resp.status, 200);
+        assert.equal(h.captured.length, 1);
+    } finally {
+        await h.close();
+    }
+});

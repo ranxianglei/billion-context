@@ -1,0 +1,8 @@
+{
+  "name": "billion-context-release-bench",
+  "private": true,
+  "description": "billion-context 发版 benchmark harness(LME+MAB 双臂 A/B,Docker 一键跑,按版本归档报告)",
+  "dependencies": {
+    "hyparquet": "^1.34.3"
+  }
+}

@@ -295,6 +295,27 @@ export function buildIncomingImageIndex(
     }
     const msgs = coreMsgsOf(result);
     if (!msgs) return index;
+    return indexCoreImages(msgs, state, sessionId);
+}
+
+/** Index a CORE message array (already converted) by mNNNNN ref, spilling each
+ *  carried image to <stateDir>/retrieve/img/<sessionId>/ (#1995). This is the
+ *  per-message half of buildIncomingImageIndex. refreshIncomingImageIndexFromCores
+ *  calls it so the post-prepare refresh can index the SAME core projection the
+ *  kernel saw without re-converting the wire body. Id space matters: the ref
+ *  lookup is `byRaw[m.id]`, and byRaw is keyed by the ids the kernel assigned
+ *  THIS session — when a pin applied (host ids via applyMsgIdPin, plugin lane OR
+ *  wireNative lift), a fresh wire→core conversion derives content-hash ids
+ *  instead and every lookup misses. Passing prepare's own `originalMessages` (the
+ *  pinned array) keeps the two in one projection. */
+function indexCoreImages(
+    msgs: CoreMessage[],
+    state: CompressionState,
+    sessionId: string,
+): Map<string, IndexedImage[]> {
+    const index = new Map<string, IndexedImage[]>();
+    const byRaw = state?.messageRefs?.byRaw;
+    if (!byRaw) return index;
     for (const m of msgs) {
         const ref = m.id ? byRaw[m.id] : undefined;
         if (!ref) continue;
@@ -336,6 +357,32 @@ export function refreshIncomingImageIndex(
     existing: Map<string, IndexedImage[]> | undefined,
 ): Map<string, IndexedImage[]> {
     const fresh = buildIncomingImageIndex(parsed, protocol, state, sessionId);
+    return mergeImageIndexes(existing, fresh);
+}
+
+/** #2607/#8512: post-prepare refresh indexed from the CORE projection prepare
+ *  itself ran (its `originalMessages` — the pinned array when a pin applied),
+ *  not a re-conversion of the wire body. The ref lookup is `byRaw[m.id]`; when
+ *  the session pinned host ids (plugin lane or wireNative lift), a fresh
+ *  wire→core conversion derives content-hash ids and every lookup misses — the
+ *  images never spill and a fold destroys them unrecoverably (the
+ *  fold-images-archive regression). Indexing prepare's own array keeps id space
+ *  and image bytes in one projection by construction. */
+export function refreshIncomingImageIndexFromCores(
+    msgs: CoreMessage[],
+    state: CompressionState,
+    sessionId: string,
+    existing: Map<string, IndexedImage[]> | undefined,
+): Map<string, IndexedImage[]> {
+    return mergeImageIndexes(existing, indexCoreImages(msgs, state, sessionId));
+}
+
+/** Union-merge two image indexes by on-disk path (fresh entries win nothing;
+ *  a path already spilled under one ref is not re-filed under another). */
+function mergeImageIndexes(
+    existing: Map<string, IndexedImage[]> | undefined,
+    fresh: Map<string, IndexedImage[]>,
+): Map<string, IndexedImage[]> {
     if (fresh.size === 0) return existing ?? new Map();
     const merged = existing ? new Map(existing) : new Map<string, IndexedImage[]>();
     const seen = new Set<string>();

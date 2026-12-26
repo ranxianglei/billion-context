@@ -29,6 +29,11 @@ import { __resetIncrementalLaneForTests, __incrementalPtrChainForTests } from ".
  */
 
 process.env.NODE_ENV = "test";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This incremental
+// canonical-pointer suite exercises the storage tier, not the egress plane —
+// pin it OFF (eg has its own suites, tests/eg-*.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-inc-ptrs-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 

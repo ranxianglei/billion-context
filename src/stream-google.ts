@@ -3,7 +3,6 @@ import type { GooglePart } from "acp-kernel/wire";
 import type { Session } from "./session.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { executeProxyToolAsync } from "./loop/core.js";
-import { drainPendingRetrievals } from "./store.js";
 import { runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 
@@ -58,11 +57,6 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
             part.text = stripAcpTags(part.text, absorbArmed, requestText);
         }
         keptParts.push(part);
-    }
-    // #1097: non-stream has no re-request to ride — retrieval full text rides
-    // inline after the ack, same as the anthropic rewrite twin.
-    for (const injection of drainPendingRetrievals(ctx.session)) {
-        if (typeof injection.text === "string") noteParts.push(injection.text);
     }
     if (!converted) return body;
     // Gemini attaches thoughtSignature only to the first functionCall part in a

@@ -3,13 +3,13 @@
 // self-contained bytes per #7439 ruling 1) instead of the legacy re-conversion,
 // and are byte-identical to the legacy bytes by construction. Direction asserts
 // (#3617): the served sessions (text AND tool — tool rows ride the row bytes)
-// log "egress-serve: served"; the rollout-off controls never do.
+// log "served from the op-log"; the rollout-off controls never do.
 //
 // Method: one server, two sessions with IDENTICAL message sequences. Session A
 // runs with the rollouts off (control = legacy). Session B runs with
 // egressPlane on (served). The fake upstream captures every
 // request body; A[n] and B[n] must be byte-identical, and B's log must show
-// "egress-serve: served" lines scoped to the served sessions (both scenarios
+// "served from the op-log" lines scoped to the served sessions (both scenarios
 // serve now — tool rows ride the row bytes); the -A controls never do.
 
 import assert from "node:assert/strict";
@@ -36,8 +36,18 @@ function listen(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-function buildBody(history: unknown[]): string {
-    return JSON.stringify({ model: MODEL, stream: false, messages: history });
+// #8452: an egress-on session must declare host msgids or the universal gate
+// 400s the flow write. Both arms declare the SAME index-stable ids (append-only
+// history => message i keeps id i across turns) so the served-vs-legacy byte
+// comparison below stays apples-to-apples; the assertion reads `.messages`,
+// which msgid metadata does not touch.
+function buildBody(history: unknown[], sessionName: string): string {
+    return JSON.stringify({
+        model: MODEL,
+        stream: false,
+        messages: history,
+        biliMsgIds: history.map((_, i) => `${sessionName}-id-${i}`),
+    });
 }
 
 async function runSession(
@@ -54,8 +64,10 @@ async function runSession(
                 // The server only honors opts.sessionHeader ("x-acp-session");
                 // send the session NAME as its value so session.id (and every
                 // egress-serve log line) carries it for the direction asserts.
-                headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName },
-                body: buildBody(turn.messages),
+                // x-bili-plugin turns on pluginMode so the declared biliMsgIds
+                // are honored (the pin gate requires pluginMode || wireNative).
+                headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName, "x-bili-plugin": "dsh" },
+                body: buildBody(turn.messages, sessionName),
                 signal: ctrl.signal,
             });
             const t = await res.text();
@@ -79,12 +91,15 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const logs: string[] = [];
     setLogCapture((_lvl, m) => { logs.push(m); });
+    let store: SessionStore | undefined;
+    let upstream: http.Server | undefined;
+    let srv: http.Server | undefined;
     try {
         setRegistryForTest({});
-        const store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
+        store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
         _setStoreForTest(store);
         const seenBodies: string[] = [];
-        const upstream = http.createServer((req, res) => {
+        upstream = http.createServer((req, res) => {
             const chunks: Buffer[] = [];
             req.on("data", (c) => chunks.push(c));
             req.on("end", () => {
@@ -111,7 +126,7 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
             autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
             mitm: { enabled: false, domains: [] },
         };
-        const srv = await startServer(opts);
+        srv = await startServer(opts);
         await listen(srv);
         const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
 
@@ -150,9 +165,9 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
             const b = JSON.parse(serveB[i]);
             assert.deepEqual(b.messages, a.messages, `text turn ${i + 1}: served bytes must equal legacy bytes`);
         }
-        const textBLogs = logs.filter((l) => l.includes("egress-serve"));
-        assert.ok(textBLogs.some((l) => l.includes("egress-serve: served") && l.includes("serve-e2e-text-B")), "text session B must be served from the op-log at least on a steady turn");
-        assert.ok(!logs.some((l) => l.includes("egress-serve: served") && (l.includes("serve-e2e-text-A") || l.includes("serve-e2e-tool-A"))), "control sessions (rollouts off) must never be served");
+        const textBLogs = logs.filter((l) => l.includes("served from the op-log"));
+        assert.ok(textBLogs.some((l) => l.includes("served from the op-log") && l.includes("serve-e2e-text-B")), "text session B must be served from the op-log at least on a steady turn");
+        assert.ok(!logs.some((l) => l.includes("served from the op-log") && (l.includes("serve-e2e-text-A") || l.includes("serve-e2e-tool-A"))), "control sessions (rollouts off) must never be served");
         for (let i = 0; i < toolScript.length; i++) {
             const a = JSON.parse(ctrlAT[i]);
             const b = JSON.parse(servedT[i]);
@@ -160,14 +175,14 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
         }
         // Both directions (#3617): the tool session IS served now (the CAS
         // body carries the toolCallId/toolName sidecars) and byte-identical.
-        assert.ok(logs.some((l) => l.includes("egress-serve: served") && l.includes("serve-e2e-tool-B")), "tool session B must be served from the op-log too");
-
-        srv.closeAllConnections?.();
-        await new Promise((r) => srv.close(() => r(undefined)));
-        upstream.closeAllConnections?.();
-        await new Promise((r) => upstream.close(() => r(undefined)));
-        store.closeQuietly();
+        assert.ok(logs.some((l) => l.includes("served from the op-log") && l.includes("serve-e2e-tool-B")), "tool session B must be served from the op-log too");
     } finally {
+        // Always tear the servers/store down — even when an assertion above
+        // threw — or their listening sockets keep the event loop alive and this
+        // file hangs instead of reporting the failure.
+        if (srv) { const s = srv; srv.closeAllConnections?.(); await new Promise((r) => s.close(() => r(undefined))); }
+        if (upstream) { const u = upstream; upstream.closeAllConnections?.(); await new Promise((r) => u.close(() => r(undefined))); }
+        store?.closeQuietly();
         if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
         setLogCapture(null);

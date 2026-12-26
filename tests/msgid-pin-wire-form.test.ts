@@ -74,6 +74,33 @@ test("validateWireMsgIds: entry rules at parity with the per-core path (empty / 
     }
 });
 
+test("validateWireMsgIds: allowEmpty (the envelope lane, §14) lets \"\" ride; every other entry rule still holds", () => {
+    const g = wirePinGroups(splitMsgs())!;
+    // the f93c3ad94 shape: a split element mid-conversation, the id-less
+    // tool-result element riding as "" — the strict default rejected the
+    // WHOLE pin (bad-entry) and the turn degraded to content-derived h_.
+    const v = validateWireMsgIds(["h0", "h1", ""], g, true);
+    assert.equal(v.ok, true);
+    // "" repeats are fine — the empty slot skips the dup/prefix checks
+    assert.equal(validateWireMsgIds(["h0", "", ""], g, true).ok, true);
+    // non-empty entry rules are unchanged under allowEmpty
+    for (const bad of [["h0", "x".repeat(513), ""], ["h 0", "h1", ""], ["acp_summary_a", "", ""], ["h0", "h0", ""], ["h0", "h1"]]) {
+        assert.equal(validateWireMsgIds(bad, g, true).ok, false, JSON.stringify(bad));
+    }
+    // the legacy default (strict lanes) still rejects ""
+    assert.equal(validateWireMsgIds(["h0", "", "h2"], g).ok, false);
+});
+
+test("applyWireMsgIdPin: an allowEmpty \"\" element rides as \"\" (recorded under the dispatched rid)", () => {
+    const g = wirePinGroups(splitMsgs())!;
+    const v = validateWireMsgIds(["h0", "h1", ""], g, true);
+    assert.ok(v.ok);
+    // the split element keeps its host id (+ #p1 sibling); the id-less
+    // tool-result element's core stays "" — §14 records it under its rid.
+    const pinned = applyWireMsgIdPin(splitMsgs(), g, v.ids);
+    assert.deepEqual(pinned.map((m) => m.id), ["h0", "h1", "h1#p1", ""]);
+});
+
 test("applyWireMsgIdPin: head takes the host id, siblings get deterministic #pN", () => {
     const g = wirePinGroups(splitMsgs())!;
     const v = validateWireMsgIds(["h0", "h1", "h2"], g);

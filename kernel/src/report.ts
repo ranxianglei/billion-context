@@ -558,7 +558,7 @@ function renderUncompressedRanges(
     // (original, state, config) triple — share the per-pass O(n) derivations
     // instead of re-scanning the whole history per row (status refresh on a
     // long session).
-    const shared = buildProjectionShared(original, state, config);
+    const shared = buildProjectionShared(original, state, config, countTokens);
     const splitDescOf = (p: UnitProjection): string => {
       const parts: string[] = [];
       if (p.splitTurnCount > 0) parts.push(`${p.splitTurnCount} turn(s)`);

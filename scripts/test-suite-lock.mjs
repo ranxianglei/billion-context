@@ -229,12 +229,14 @@ export function listTestFiles(root = ROOT) {
 }
 
 /** The exact invocation the `test` script runs (exported: the regression test
- *  pins that both preload hooks stay wired). */
+ *  pins that all preload hooks stay wired). The egress-store preload (#8949)
+ *  loads AFTER tsx — it imports src/*.ts and needs the tsx loader registered. */
 export function realSuiteArgs() {
     return [
         "--import", "./tests/preload-storage-baseline.mjs",
         "--import", "./tests/preload-test-env.mjs",
         "--import", "tsx",
+        "--import", "./tests/preload-egress-store.mjs",
         "--test",
         ...listTestFiles(),
     ];

@@ -24,13 +24,12 @@
  *                     registerSelfDownloadedBetterSqlite3().
  *   none             — no engine: openSqliteDatabase throws and a unified/full
  *                     ask REFUSES TO START loudly (2026-10-30: no degradation in
- *                     any case; JSON-only serve = explicit BILI_STORAGE_UNIFIED=
- *                     legacy). Pre-policy contract was #2825 legacy-only degrade.
+ *                     any case; the JSON-only lane is retired, #9272). Pre-policy contract
+ *                     was #2825 legacy-only degrade.
  *
  * The invariant: engine acquisition NEVER depends on host install-time build-script
- * approval; every failure path stays durable (JSON persistence) — either by an
- * explicit JSON-only opt-out or by refusing to start at all (never a silent
- * half-mode).
+ * approval; every failure path stays durable (JSON persistence under dual-write) or
+ * refuses to start at all (never a silent half-mode).
  *
  * The interface is deliberately ~50 lines: everything above this file is
  * engine-agnostic SQL; nothing below it leaks into the store.

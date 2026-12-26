@@ -35,14 +35,14 @@ process.env.BILI_CONFIG_FILE = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "bili-ext-hermetic-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 function withMode<T>(mode: string, fn: () => T): T {
     process.env.BILI_STORAGE_UNIFIED = mode;
     try {
         return fn();
     } finally {
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
     }
 }
 
@@ -197,15 +197,15 @@ test("v3 databases migrate to v11 in place, idempotently", async () => {
     }
 });
 
-test("legacy-only instances fail fast with the 501-able message", async () => {
+test("instances without a unified store fail fast with the 501-able message", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ext-legacy-"));
     try {
-        withMode("legacy", () => {
-            const store = new SessionStore({ dir: tmp + "/sessions", enabled: true, debounceMs: 60000 });
+        withMode("full", () => {
+            const store = new SessionStore({ dir: tmp + "/sessions", enabled: false, debounceMs: 60000 });
             try {
                 assert.equal(store.replicasAvailable(), false);
-                assert.throws(() => store.setSessionExt("s", "k", 1), /legacy-only/);
-                assert.throws(() => store.setKv("ns", "k", 1), /legacy-only/);
+                assert.throws(() => store.setSessionExt("s", "k", 1), /runs without one/);
+                assert.throws(() => store.setKv("ns", "k", 1), /runs without one/);
             } finally {
                 store.closeQuietly();
             }

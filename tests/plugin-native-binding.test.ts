@@ -13,6 +13,10 @@ import { _setForTest as setRegistry } from "../src/registry.ts";
 import { _resetPluginStateForTest, recordPluginSession, resolveConversation, loadConversations, flushConversations } from "../src/plugin.ts";
 import { getSession } from "../src/session.ts";
 import { stateDir } from "../src/paths.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// plugin conversation binding / native routing, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 process.env.NODE_ENV = "test";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-parent-binding-"));

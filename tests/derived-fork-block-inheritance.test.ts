@@ -393,9 +393,6 @@ function blankSession(id: string): Session {
     return {
         id,
         metadata: {},
-        // A real session always carries a content store; supply an empty one so
-        // contentStoreOf short-circuits instead of probing the (disabled) store.
-        contentStore: { version: 1, byHash: {}, byRef: {} },
         state: { blocks: [], messageRefs: { byRaw: {}, byRef: {} }, tokenSnapshot: {}, nextBlockId: 1, nextRunId: 1 },
         blockContents: new Map(),
     } as unknown as Session;

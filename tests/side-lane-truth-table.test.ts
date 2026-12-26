@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { demoteGate, DSH_TITLE_SYSTEM_PREFIX, isDshTitleRequest, isSideRequest, resolveSideLane, SIDE_REQUEST_AGENTS, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
+import { demoteGate, DSH_TITLE_SYSTEM_PREFIX, isDshTitleRequest, isOpencodeTitleRequest, isSideRequest, OPENCODE_TITLE_SYSTEM_PREFIX, resolveSideLane, SIDE_REQUEST_AGENTS, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
 import { PLUGIN_PURPOSE_CONVERSATION, pluginAgentHeader, pluginPurposeHeader, pluginRequestAgentHeader } from "../src/plugin.ts";
 
 // #2170 measure 1: exhaustive truth-table pin for the two extracted lane
@@ -172,6 +172,35 @@ test("isSideRequest: the <=200 budget heuristic still catches rc.2 titles and mi
 test("isDshTitleRequest: non-object bodies stay closed", () => {
     assert.equal(isDshTitleRequest(null), false);
     assert.equal(isDshTitleRequest("nope"), false);
+});
+
+// #8770: opencode 2.x moved the title identity OUT of the fixed 1.x user frame
+// (OPENCODE_TITLE_FRAME_PREFIXES) and INTO the SYSTEM carrier (PROMPT_TITLE).
+// The pure-proxy lane carries no x-bili-plugin-agent header, so the carrier IS
+// the evidence — this table pins every carrier systemCarrierTexts reads plus the
+// vetoes, mirroring isDshTitleRequest above (#3149 lesson). The caller's opencode
+// User-Agent gate is the second half; this pins the shape half.
+const OC_TITLE_TEXT = `${OPENCODE_TITLE_SYSTEM_PREFIX} You output ONLY a thread title. Nothing else.`;
+const OC_TITLE_CARRIER_ROWS: [string, string, Record<string, unknown>, boolean][] = [
+    ["responses: top-level instructions", "responses", { instructions: OC_TITLE_TEXT, input: [{ role: "user", content: "hi" }] }, true],
+    ["responses: input system entry", "responses", { input: [{ role: "system", content: OC_TITLE_TEXT }] }, true],
+    ["openai: top-level system string", "openai", { system: OC_TITLE_TEXT, messages: [{ role: "user", content: "hi" }] }, true],
+    ["openai: messages system string", "openai", { messages: [{ role: "system", content: OC_TITLE_TEXT }, { role: "user", content: "hi" }] }, true],
+    ["openai: messages system parts array", "openai", { messages: [{ role: "system", content: [{ type: "text", text: OC_TITLE_TEXT }] }] }, true],
+    ["openai: developer-role carrier", "openai", { messages: [{ role: "developer", content: OC_TITLE_TEXT }] }, true],
+    ["anthropic: top-level system string", "anthropic", { system: OC_TITLE_TEXT, messages: [{ role: "user", content: "hi" }] }, true],
+    ["anthropic: top-level system text-block array", "anthropic", { system: [{ type: "text", text: OC_TITLE_TEXT }], messages: [{ role: "user", content: "hi" }] }, true],
+    ["google: systemInstruction parts", "google", { systemInstruction: { parts: [{ text: OC_TITLE_TEXT }] }, contents: [{ role: "user", parts: [{ text: "hi" }] }] }, true],
+    ["carrier head-scope: a sentence quoted deeper is NOT the title agent (#6104)", "openai", { system: `plan notes\n\n${OC_TITLE_TEXT} quoted mid-prompt`, messages: [{ role: "user", content: "hi" }] }, false],
+    ["tools veto beats the carrier (a main turn always carries tools)", "openai", { tools: [{ name: "bash" }], system: OC_TITLE_TEXT, messages: [{ role: "user", content: "hi" }] }, false],
+    ["a main prompt is not the title carrier", "openai", { system: "You are an AI agent running in OpenCode.", messages: [{ role: "user", content: "hi" }] }, false],
+    ["no system carrier at all", "openai", { messages: [{ role: "user", content: "hi" }] }, false],
+];
+
+test("isOpencodeTitleRequest: every wire's system carrier is read (opencode 2.x moved the title identity into the system carrier)", () => {
+    for (const [name, protocol, body, want] of OC_TITLE_CARRIER_ROWS) {
+        assert.equal(isOpencodeTitleRequest(protocol, body), want, name);
+    }
 });
 
 

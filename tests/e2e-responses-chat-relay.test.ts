@@ -1,3 +1,4 @@
+import * as fs from "node:fs"; import * as os from "node:os"; import * as path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -5,9 +6,19 @@ import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-record.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startChatRelay } from "./e2e/chat-relay.ts";
+
+// #9441: this suite pins chat-relay text coalescing (the marker protocol
+// folding "Hello"+" world"+"!" into one delta) and the compress round-trip.
+// It runs with the egress plane ON — the production config — backed by a real
+// op-log store, so the fail-loud #9434 guard is satisfied and no turn is
+// refused. Egress stamps a leading ACP citation tag on assistant text, so the
+// coalescing assertions strip that tag (LEADING_ACP_TAG_RE) to verify the
+// folded text itself. Egress recording is exercised in depth by the store-
+// backed suites (egress-acp-tag-8856, zed-wire #9479, egress-ledger e2e).
 
 type Captured = { url: string; body: string };
 
@@ -147,7 +158,7 @@ type Harness = {
 };
 
 async function startHarness(script: ChatRelayScript, marker: boolean): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ dir: fs.mkdtempSync(path.join(os.tmpdir(), "bili-cr-eg"), { mode: 0o700 }), enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const relay = startMockChatRelay(script, captured);
@@ -276,7 +287,7 @@ test("e2e chat relay: marker protocol coalesces text into one delta and rebuilds
         const { events } = await callResponses(h, USER_INPUT);
         const deltas = events.filter((e) => e.event === "response.output_text.delta");
         assert.equal(deltas.length, 1, `marker protocol should coalesce text into 1 delta, got ${deltas.length}`);
-        assert.equal(String(deltas[0]?.data?.delta ?? ""), "Hello world!");
+        assert.equal(String(deltas[0]?.data?.delta ?? "").replace(LEADING_ACP_TAG_RE, ""), "Hello world!");
         const added = events.find((e) => e.event === "response.output_item.added");
         assert.ok(added, "rebuilt output_item.added missing");
         const done = events.find((e) => e.event === "response.output_item.done");
@@ -419,10 +430,10 @@ test("e2e chat relay: text before tool_call keeps full text in message lifecycle
         ]);
         const deltas = events.filter((e) => e.event === "response.output_text.delta");
         assert.ok(deltas.length >= 1, "text deltas missing before tool_call");
-        assert.equal(deltas.map((d) => String(d.data?.delta ?? "")).join(""), "Thinking out loud, now calling.");
+        assert.equal(deltas.map((d) => String(d.data?.delta ?? "")).join("").replace(LEADING_ACP_TAG_RE, ""), "Thinking out loud, now calling.");
         const textDone = events.find((e) => e.event === "response.output_text.done");
         assert.ok(textDone, "output_text.done missing for text-before-tool_call message");
-        assert.equal(String(textDone!.data?.text ?? ""), "Thinking out loud, now calling.");
+        assert.equal(String(textDone!.data?.text ?? "").replace(LEADING_ACP_TAG_RE, ""), "Thinking out loud, now calling.");
         const msgDone = events.find((e) => e.event === "response.output_item.done" && String((e.data?.item as Record<string, unknown> | undefined)?.type) === "message");
         assert.ok(msgDone, "message output_item.done missing before function_call");
         const completed = events.find((e) => e.event === "response.completed");
@@ -431,7 +442,7 @@ test("e2e chat relay: text before tool_call keeps full text in message lifecycle
         const msgItem = output?.find((item) => item.type === "message");
         assert.ok(msgItem, "completed.output missing message item");
         const text = (msgItem?.content as Array<{ type: string; text?: string }> | undefined)?.find((c) => c.type === "output_text")?.text;
-        assert.equal(text, "Thinking out loud, now calling.");
+        assert.equal(String(text ?? "").replace(LEADING_ACP_TAG_RE, ""), "Thinking out loud, now calling.");
         assert.ok(output?.some((item) => item.type === "function_call" && item.name === "agents.spawn_agent"), "completed.output missing function_call item");
     } finally {
         await h.cleanup();

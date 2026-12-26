@@ -113,9 +113,18 @@ export function conversationHeaderSource(headers: Record<string, string | string
     //   would merge every gemini-cli session on a machine into one
     //   conversation.
     const pluginMarker = typeof headers["x-bili-plugin"] === "string";
+    // #9078 (F1): trust the conversation identity on the ownership marker OR the
+    // conversation-purpose sentinel. pi stamps both as soon as a sid exists, but
+    // the ownership marker is gated on tool registration (it doubles as the
+    // wire-injection-skip claim, #162) — a registration-failed pi session carries
+    // the purpose sentinel but not the marker, and must stay identifiable so its
+    // [anchor+delta] turn is not full-parsed (silent prefix loss). The purpose
+    // sentinel is an identity-trust signal ONLY here; steering/classification
+    // still requires the marker (pluginPurposeHeader, #6880).
+    const conversationTrusted = pluginMarker || headers["x-bili-plugin-purpose"] === "conversation";
     const names = ["x-bili-plugin-conversation", "x-claude-code-session-id", "x-grok-session-id", "x-grok-conv-id", "x-mavis-session-id", "agent-session-id", "x-opencode-session-id", "x-session-affinity", "x-acp-session", "x-conversation-id", "x-agent-task-id", "x-session-id", "x-opencode-session", "session-id", "session_id"];
     for (const name of names) {
-        if (name === "x-bili-plugin-conversation" && !pluginMarker) continue;
+        if (name === "x-bili-plugin-conversation" && !conversationTrusted) continue;
         const v = headers[name];
         if (typeof v === "string" && v.trim().length > 0) return { name, value: v.trim() };
     }
@@ -133,31 +142,59 @@ export function zcodeMemoryConversation(parent: string, headers: Record<string, 
     return `${parent}|aux:zcode-memory:${query}`;
 }
 
-/** #7439 worklist — Qoder side tasks (agent summary / webfetch summary / hook
- *  prompt) reuse the parent `x-session-id` and carry their task type only in the
- *  Responses body `metadata.business_type`. Give each side task its own `|aux:`
- *  lane so it does not merge into the parent conversation (same pattern as
- *  zcodeMemoryConversation above). Plain Task subagents carry no wire marker (a
- *  fresh `x-request-set-id` only) and are unfixable here. The business_type
- *  values are Qoder-specific, so applying this to any Responses-wire request is
- *  safe. */
-const QODER_SIDE_TASK_TYPES = new Set(["agent_summary", "webfetch_summary", "hook_prompt"]);
-export function qoderSideTaskConversation(parent: string, body: unknown): string | undefined {
+/** #7439 worklist — Qoder side tasks reuse the parent `x-session-id` and carry
+ *  their task type only in the Responses body `metadata.business_type`. Give
+ *  each side task its own `|aux:` lane so it does not merge into the parent
+ *  conversation (same pattern as zcodeMemoryConversation above). #8974: the
+ *  verified worker-runtime 1.1.112 also stamps every request a subagent makes
+ *  with `metadata.sub_task="agent_sub_<type>"` while keeping the parent
+ *  `x-session-id` — the old survey line `plain Task subagents carry no wire
+ *  marker` is obsolete. Those get a `|sub:` lane (the #970 claude convention)
+ *  so a subagent stops merging into the parent. The business_type and sub_task
+ *  values are Qoder-specific, so applying this to any Responses-wire request
+ *  is safe. */
+// #8974: the verified worker-runtime 1.1.112 (minified source, inspected
+// 2026-12-20) sends exactly these three business_type values. "agent_summary"
+// is dropped, not kept for older versions: no capture ever showed it as a
+// business_type — in the verified runtime it is only a task_id value.
+const QODER_SIDE_TASK_TYPES = new Set(["webfetch_summary", "hook_prompt", "prompt_suggestion"]);
+export function qoderSideTaskConversation(parent: string, body: unknown, requestSetId?: string): string | undefined {
     const metadata = (body as { metadata?: unknown } | undefined)?.metadata;
     if (typeof metadata !== "object" || metadata === null) return undefined;
     const m = metadata as Record<string, unknown>;
     const bt = m.business_type;
-    if (typeof bt !== "string" || !QODER_SIDE_TASK_TYPES.has(bt)) return undefined;
-    // Two side tasks of the SAME business_type under one parent are distinct
-    // logical conversations. Disambiguate with the per-task id from the body
-    // (same pattern as zcodeMemoryConversation's x-query-id) so GA-on (which
-    // retires the in-lane content-guessed split) does not merge them; fall back
-    // to the type-only lane when the id is absent or malformed.
-    const taskId = m.task_id;
-    if (typeof taskId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(taskId)) {
-        return `${parent}|aux:qoder-${bt}:${taskId}`;
+    if (typeof bt === "string" && QODER_SIDE_TASK_TYPES.has(bt)) {
+        // Two side tasks of the SAME business_type under one parent are distinct
+        // logical conversations. Disambiguate with the per-task id from the body
+        // (same pattern as zcodeMemoryConversation's x-query-id) so GA-on (which
+        // retires the in-lane content-guessed split) does not merge them; fall back
+        // to the type-only lane when the id is absent or malformed.
+        const taskId = m.task_id;
+        if (typeof taskId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(taskId)) {
+            return `${parent}|aux:qoder-${bt}:${taskId}`;
+        }
+        return `${parent}|aux:qoder-${bt}`;
     }
-    return `${parent}|aux:qoder-${bt}`;
+    // #8974 subagent marker: the runtime writes the agent type into
+    // metadata.sub_task as "agent_sub_<type>" (e.g. agent_sub_explore).
+    // Anything outside that marker shape is left to merge into the parent,
+    // which is the pre-#8974 behavior.
+    const subTask = m.sub_task;
+    if (typeof subTask === "string" && /^agent_sub_[A-Za-z0-9_-]{1,64}$/.test(subTask)) {
+        // Review F1: a type-only key would merge two same-type subagents of one
+        // parent (two `explore` Tasks, concurrent or sequential) into a single
+        // shared session — the #8974 bug class, sub-vs-sub. Qoder stamps every
+        // subagent execution with a fresh X-Request-Set-Id (a randomUUID minted
+        // at createForSubagent, stable across that execution's rounds — verified
+        // in worker-runtime 1.1.112), so disambiguate the lane by it. The
+        // type-only lane below covers only the absent/malformed-header case (the
+        // verified runtime always sends it for subagent executions).
+        if (typeof requestSetId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(requestSetId)) {
+            return `${parent}|sub:${subTask}:${requestSetId}`;
+        }
+        return `${parent}|sub:${subTask}`;
+    }
+    return undefined;
 }
 
 /** #1106/#1102: whether the Responses-wire instructions fingerprint should
@@ -473,6 +510,36 @@ export function preferZedThreadIdIdentity<T extends ConversationIdentity>(
 }
 
 /**
+ * kimi anthropic-lane body identity (#8982). kimi's anthropic lane sends no
+ * conversation header, but kimi stamps the session id into the body as
+ * `metadata.user_id` (cacheKey = sessionId, profileService.ts:616 →
+ * anthropic/lower.ts:414) and the role into `X-Msh-Client-Metadata`
+ * (requestMetadata.ts:112; requestMetadata:true for kimi on all three
+ * protocols). Subagents SHARE the parent's sessionId, so promoting
+ * metadata.user_id blindly would merge them into the main session — the exact
+ * pollution #8974 is fighting. Only promote it for main roles; subagents keep
+ * the content fingerprint (already distinct per task). Gated on the
+ * kimi-specific header → zero impact on any other anthropic client.
+ */
+export function kimiMetadataUserId(
+    headers: Record<string, string | string[] | undefined>,
+    body: unknown,
+): string | undefined {
+    const raw = headers["x-msh-client-metadata"] ?? headers["X-Msh-Client-Metadata"];
+    const rawStr = (Array.isArray(raw) ? raw[0] : raw) ?? "";
+    if (rawStr.length === 0) return undefined; // not kimi traffic
+    let role: unknown;
+    try {
+        role = (JSON.parse(rawStr) as { agent_role?: unknown } | null)?.agent_role;
+    } catch {
+        return undefined;
+    }
+    if (role === "subagent" || role === "tower_worker" || role === "swarm_member") return undefined;
+    const uid = (body as { metadata?: { user_id?: unknown } } | null)?.metadata?.user_id;
+    return typeof uid === "string" && uid.trim().length > 0 ? uid.trim() : undefined;
+}
+
+/**
  * Codex turn-metadata partitioning (#316 / PR-A).
  *
  * Codex (>=0.147) sends `x-codex-turn-metadata` (JSON) on every Responses
@@ -568,14 +635,27 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  *    subagent's system blocks are its agent definition ("This session is a
  *    background job…", "You are a file search specialist for…", …) — no
  *    stable positive marker exists across agent types, so the check is
- *    negative: none of the main prefixes may match.
+ *    negative: none of the main prefixes may match. Exception (#5724a): the
+ *    Claude Agent SDK / VS Code harness opens BOTH the parent's and every
+ *    subagent's system with the same "You are Claude Code… running within the
+ *    Claude Agent SDK" block (#4352 field shape, VS Code 2.1.307), so a block
+ *    carrying that tail never counts as a main prompt by itself. The main
+ *    session is still identified by its own second main-prefix block (the
+ *    parent's "You are an interactive agent…" survives; the subagent's
+ *    agent-definition block does not), so only the subagent splits.
  *
  * A request splits only when BOTH signals say subagent (header present AND
  * no main prefix in system). Failure modes degrade in the safe direction:
  * if a future Claude Code rewords its main prompts, subagents stop being
- * split (back to today's serial behavior) — the main session can never be
- * mis-split, because its prefixes are the gate and its system legitimately
- * mutates turn to turn without ever losing the prefix block.
+ * split (back to today's serial behavior). Body-injected text cannot flip
+ * the veto either: the #5724a SDK-tail exception (#8974 review F2) scans only
+ * the opening paragraph, so --append-system-prompt / output-style / injected
+ * context later in the block cannot demote a real main session. Residual: a
+ * main session whose system is ONLY the shared harness block (no second
+ * main-prefix block) and still carries agent-id headers would be mis-split;
+ * the #4352 field shape always carries the parent's second main-prefix block,
+ * so this does not arise in the pinned shape, and the reliable override if it
+ * ever does is #7439 x-claude-code-request-class=main.
  *
  * Split sessions keep per-subagent compression state (a subagent is its own
  * conversation; isolation matches the codex #316/#150 semantics) and get
@@ -585,6 +665,18 @@ export function codexTurnIdentity(headers: Record<string, string | string[] | un
  * agents, curl) are untouched.
  */
 const MAIN_SYSTEM_PREFIXES = ["You are Claude Code", "You are an interactive agent"] as const;
+
+// #5724a: system-text tail that identifies the Claude Agent SDK / VS Code
+// harness family's "You are Claude Code…" opening. NOT subagent-exclusive:
+// the retired #4352 field test pinned that VS Code 2.1.307 sends this exact
+// first block for the parent AND every subagent (only the second block
+// differs). So the tail marks the harness family, never subagent-hood by
+// itself — excluding it only stops the shared opening from counting as a main
+// prompt on its own. A main session is still identified by its own second
+// main-prefix block (the parent's "You are an interactive agent…" survives; a
+// subagent's agent-definition block carries no main prefix, so only the
+// subagent lacks a main block and splits). See claudeSubagentAgentId.
+const CLAUDE_AGENT_SDK_SYSTEM_TAIL = "running within the Claude Agent SDK";
 
 /** #7439: claude-code ≥2.1.330 sends a per-task class header
  *  `x-claude-code-request-class` (main / subagent / workflow / compaction /
@@ -624,9 +716,28 @@ export function claudeSubagentAgentId(
     const reqClass = claudeRequestClassOf(headers);
     if (reqClass === "subagent") return agentId ?? parentId;
     if (reqClass === "main") return undefined;
+    // #5724a: the shared SDK/VS Code harness opening (the tail below) is sent
+    // by the parent AND every subagent alike (#4352 field shape), so it does
+    // not count as a main prompt by itself. A main session is still identified
+    // by its own main-prefix block — the parent's second "You are an
+    // interactive agent…" block survives the veto, while a subagent's second
+    // block is its agent definition (no main prefix), so only the subagent
+    // lacks a main block and splits.
     const isMain = systemBlocks.some((block) => {
         const t = block.trimStart();
-        return MAIN_SYSTEM_PREFIXES.some((p) => t.startsWith(p));
+        if (!MAIN_SYSTEM_PREFIXES.some((p) => t.startsWith(p))) return false;
+        // Review F2: scan the SDK tail only in the OPENING paragraph (before the
+        // first blank line; the first line when the block has none). The SDK
+        // declaration is that opening line, so SDK subagents are still caught,
+        // but context injected later in the body (--append-system-prompt, an
+        // output style, injected context) can no longer flip the veto and demote
+        // a real main session into a sub lane.
+        const blank = t.indexOf("\n\n");
+        const firstNl = t.indexOf("\n");
+        const opening = blank === -1
+            ? (firstNl === -1 ? t : t.slice(0, firstNl))
+            : t.slice(0, blank);
+        return !opening.includes(CLAUDE_AGENT_SDK_SYSTEM_TAIL);
     });
     if (isMain) return undefined;
     return agentId ?? parentId;

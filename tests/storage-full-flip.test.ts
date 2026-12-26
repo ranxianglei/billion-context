@@ -7,6 +7,10 @@ import { SessionStore, effectiveFileStorageMode, _setStoreForTest } from "../src
 import type { Session } from "../src/session.ts";
 import { resolveStorageMode } from "../src/knobs.ts";
 import { storageStatusWire, _resetStorageRuntimeStatusForTest } from "../src/storage/runtime-status.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// storage full-flip drift arbitration + reap journal (#3818/#4323/#4242), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 /**
  * Storage full-flip wrap-up (#3818, absorbs #3135).
@@ -90,7 +94,7 @@ function makeSession(id?: string): Session {
         lastMessages: [],
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as unknown as Session;
 }
 
@@ -147,7 +151,8 @@ test("#3818 ① absent everywhere resolves to full (default flip)", () => {
     assert.equal(resolveStorageMode({}, undefined), "full");
     assert.equal(resolveStorageMode({}, ""), "full", "empty file value is absence, not a spelling");
     // Explicit tiers keep their meaning — the flip only moves the DEFAULT.
-    assert.equal(resolveStorageMode({ BILI_STORAGE_UNIFIED: "legacy" }, "full"), "legacy", "escape hatch intact");
+    // The retired legacy spelling refuses (#9272) — there is no escape hatch anymore.
+    assert.throws(() => resolveStorageMode({ BILI_STORAGE_UNIFIED: "legacy" }, "full"), /#9272/, "retired legacy refuses");
     assert.equal(resolveStorageMode({ BILI_STORAGE_UNIFIED: "shadow" }), "shadow", "explicit shadow still reachable");
 });
 

@@ -243,6 +243,17 @@ function headRefsOf(lane, body) {
   const msgs = lane === "ir" ? (body?.input ?? []) : (lane === "ga" ? (body?.contents ?? []) : (body?.messages ?? []));
   const nums = [];
   for (const m of msgs) {
+    if (lane === "ir") {
+      // responses wire: tool results are function_call_output items whose
+      // tagged bytes live in `output`, NOT in a content field — scanning
+      // content alone misses the whole read-result ref space (IR-CB folds=0:
+      // the stub saw only 3 message tags, picked a 14-ref range under the
+      // 5000-char floor, and the fold was rejected; the output-field refs
+      // 5..754 were the real compressible head all along).
+      const n = first(m?.content) ?? first(m?.output);
+      if (n != null) nums.push(n);
+      continue;
+    }
     const n = first(lane === "ga" ? m?.parts : m?.content);
     if (n != null) nums.push(n);
   }
@@ -265,7 +276,24 @@ function isNudgeText(s) {
 function lastUserFingerprint(lane, body) {
   let content = null;
   if (lane === "ir") {
-    for (let i = (body?.input ?? []).length - 1; i >= 0; i--) if (body.input[i]?.role === "user") { content = body.input[i]?.input_content ?? body.input[i]?.content; break; }
+    // The IR (responses) lane appends the kernel's efficiency-nudge as a
+    // role:"user" TEXT message at the tail of input, and its rendered bytes
+    // churn between requests (token attrs / tag re-render). Chasing it as the
+    // turn boundary reset the read-cadence counter every round, so the stub
+    // never reached foldEvery inside t2 — the product's OWN overflow fold then
+    // covered the head, and the stub's t5a fold was refold-blocked (folds=1 on
+    // slow machines). Empty user items (tool_result carriers) are not boundary
+    // material either. Skip both — the same rule AM/GA already apply.
+    for (let i = (body?.input ?? []).length - 1; i >= 0; i--) {
+      const it = body.input[i];
+      if (it?.role !== "user") continue;
+      const c = it?.input_content ?? it?.content;
+      const s = typeof c === "string" ? c : JSON.stringify(c ?? "");
+      if (!s.length) continue;
+      if (isNudgeText(s)) continue;
+      content = c;
+      break;
+    }
   } else if (lane === "ga") {
     // GA: tool results arrive as role:"user" contents with functionResponse
     // parts (no text) — same skip rule as AM tool_result.

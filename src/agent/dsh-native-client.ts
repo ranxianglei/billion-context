@@ -52,13 +52,15 @@
 // historical latest-session behaviour); while no session exists yet the tab
 // shows an honest hint instead of an empty frame.
 
-import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
 type Dict = Record<string, string>;
 
 type SlotOptions =
     | { name: string; id: string; order: number; label: () => string; locale: string }
-    | { name: string; key: string; locale: string };
+    | { name: string; id: string; order: number; locale: string; inject: (sessionId: string) => Record<string, unknown> }
+    | { name: string; key: string; locale: string }
+    | { name: string; key: string; locale: string; inject: (sessionId: string) => Record<string, unknown> };
 
 type ClientContext = {
     effect: (fn: () => void | (() => void), label?: string) => void;
@@ -178,6 +180,287 @@ const ensureBiliSurfaceStyle = (): void => {
     doc.head.appendChild(style);
 };
 
+// 百万上下文 (million context): per-session gate for bili's million-context
+// compression, contributed to the composer's model menu as a first-level row
+// plus its own pane. The row is a real menuitem BUTTON carrying
+// data-model-menu-pane — the host ties row and pane together by that attribute
+// and its keyboard walk only ever sees real buttons, so the pane key and the
+// row's attribute are the same literal below. State is server-owned (GET/POST
+// /bili/session-gate relative to the dsh host page origin): nothing is cached in
+// the browser, so a reload, another window, or a re-opened menu reads the same
+// truth and the pane can never show a stale switch.
+const MC_ROW_ID = "billion-context";
+const MC_PANE_KEY = "billion-context";
+const MC_ROW_ORDER = 200;
+const SESSION_GATE_PATH = "/bili/session-gate";
+const MC_GATE_ATTR = "data-bili-gate";
+const MC_ROW_ATTR = "data-bili-gate-row";
+const MC_SWITCH_ATTR = "data-bili-gate-switch";
+// Hover/focus feedback cannot ride inline styles; one attribute-scoped sheet
+// (same discipline as the Context tab surface rule above) keeps the row and
+// the switch looking like the host's own menu controls without touching
+// anybody else's nodes. Unknown host tokens fall back to neutral values.
+const MC_GATE_CSS = [
+    `[${MC_ROW_ATTR}]:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
+    `[${MC_ROW_ATTR}]:focus-visible{outline:none;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.25))}`,
+    `[${MC_SWITCH_ATTR}]:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4d6bfe);outline-offset:2px}`,
+].join("");
+const ensureGateStyle = (): void => {
+    const doc = biliSurfaceDoc();
+    if (doc === undefined || doc.querySelector(`style[${MC_GATE_ATTR}]`) !== null) return;
+    const style = doc.createElement("style");
+    style.setAttribute(MC_GATE_ATTR, "");
+    style.textContent = MC_GATE_CSS;
+    doc.head.appendChild(style);
+};
+
+// Geometry and palette mirror the host's shipped menu rows (34px cell, 8px
+// gutter, radius md) so the pair never looks bolted on beside the built-in
+// 模型 / 推理等级 rows and the Team row.
+const MC_ROW_STYLE = {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    boxSizing: "border-box",
+    width: "100%",
+    height: 34,
+    padding: "0 8px",
+    border: "none",
+    borderRadius: "var(--dsw-radius-md, 8px)",
+    background: "transparent",
+    color: "var(--dsw-alias-label-primary, inherit)",
+    fontFamily: "inherit",
+    fontSize: 13,
+    fontWeight: 400,
+    lineHeight: "20px",
+    textAlign: "start",
+    cursor: "pointer",
+};
+const MC_ROW_LABEL_STYLE = { flex: 1, minWidth: 0, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" };
+const MC_ROW_VALUE_STYLE = { flex: "none", color: "var(--dsw-alias-label-tertiary, inherit)" };
+const MC_ROW_CHEVRON_STYLE = { flex: "none", color: "var(--dsw-alias-label-tertiary, inherit)", fontSize: 12, lineHeight: "12px" };
+// The pane never sets width or position: the host supplies the MenuSurface
+// (role=group) and its width budget, this column only fills it.
+const MC_PANE_STYLE = { display: "flex", flexDirection: "column", minWidth: 0 };
+const MC_PANE_ROW_STYLE = {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 16,
+    minHeight: 34,
+    padding: "0 8px",
+    borderRadius: "var(--dsw-radius-md, 8px)",
+    color: "var(--dsw-alias-label-primary, inherit)",
+    fontSize: 13,
+    lineHeight: "20px",
+};
+const MC_PANE_LABEL_STYLE = { minWidth: 0, overflowWrap: "anywhere" };
+const MC_DESC_STYLE = { margin: 0, padding: "4px 8px", color: "var(--dsw-alias-label-tertiary, inherit)", fontSize: 12, lineHeight: "18px", overflowWrap: "anywhere" };
+const MC_ERROR_STYLE = { margin: 0, padding: "4px 8px", color: "var(--dsw-alias-label-error, #d93f0b)", fontSize: 12, lineHeight: "18px", overflowWrap: "anywhere" };
+const mcSwitchStyle = (on: boolean, dimmed: boolean): Record<string, unknown> => ({
+    position: "relative",
+    flex: "none",
+    width: 32,
+    height: 18,
+    padding: 0,
+    border: "none",
+    borderRadius: 999,
+    background: on
+        ? "var(--dsw-alias-state-business-primary, #4d6bfe)"
+        : "var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.35))",
+    cursor: dimmed ? "default" : "pointer",
+    opacity: dimmed ? 0.6 : 1,
+    transition: "background 120ms ease",
+});
+const mcKnobStyle = (on: boolean): Record<string, unknown> => ({
+    position: "absolute",
+    top: 2,
+    left: on ? 16 : 2,
+    width: 14,
+    height: 14,
+    borderRadius: "50%",
+    background: "#fff",
+    transition: "left 120ms ease",
+});
+
+/** Server-owned gate (#9180): one row per session in the server's
+ *  session_ext store ("mc:enabled"). An absent row means compression allowed
+ *  — the historical default. The switch reads/writes THIS session's flag
+ *  only; it never touches any other session. */
+type SessionGate = { sessionId: string; enabled: boolean };
+
+/** Guard-wrapped parse of the gate body — an older or foreign build answering
+ *  the route yields undefined (degraded switch), never a throw mid-render. */
+function parseSessionGate(raw: unknown): SessionGate | undefined {
+    const o = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+    if (o === null || o.ok === false) return undefined;
+    const sessionId = typeof o.sessionId === "string" && o.sessionId.length > 0 ? o.sessionId : undefined;
+    if (sessionId === undefined || typeof o.enabled !== "boolean") return undefined;
+    return { sessionId, enabled: o.enabled };
+}
+
+/** The switch reflects THIS session's row; a snapshot for any other session
+ *  (or no snapshot yet) reads as off rather than guessing. */
+function gateEnabledFor(gate: SessionGate | undefined, sessionId: string | undefined): boolean {
+    if (gate === undefined || sessionId === undefined) return false;
+    return gate.sessionId === sessionId.trim() && gate.enabled;
+}
+
+let sessionGateSnapshot: SessionGate | undefined;
+const sessionGateListeners = new Set<() => void>();
+
+function publishSessionGate(gate: SessionGate): void {
+    sessionGateSnapshot = gate;
+    for (const listener of sessionGateListeners) listener();
+}
+
+function subscribeSessionGate(listener: () => void): () => void {
+    sessionGateListeners.add(listener);
+    return () => { sessionGateListeners.delete(listener); };
+}
+
+async function readSessionGate(sessionId: string): Promise<SessionGate> {
+    const res = await fetch(`${SESSION_GATE_PATH}?sessionId=${encodeURIComponent(sessionId)}`);
+    if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
+    const gate = parseSessionGate(await res.json());
+    if (gate === undefined || gate.sessionId !== sessionId.trim()) throw new Error("unexpected session-gate body");
+    return gate;
+}
+
+async function refreshSessionGate(sessionId: string | undefined): Promise<void> {
+    if (sessionId === undefined) return;
+    try {
+        publishSessionGate(await readSessionGate(sessionId));
+    } catch {
+        // Keep the last known gate when the host route is unreachable.
+    }
+}
+
+async function writeSessionGate(sessionId: string, enabled: boolean): Promise<SessionGate> {
+    const res = await fetch(SESSION_GATE_PATH, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, enabled }),
+    });
+    if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
+    const gate = parseSessionGate(await res.json());
+    if (gate === undefined || gate.sessionId !== sessionId.trim()) throw new Error("unexpected session-gate body");
+    return gate;
+}
+
+// ---------------------------------------------------------------------------
+// Composer usage popup (#9183, split out of #8957 / c9a58270a — author
+// 星野 <lx13502812685@163.com>). The author's V2 surface: a switch + live
+// token-usage read mounted into the composer dock beside the host's own
+// usage trigger. Ported onto the per-session gate API above (#9180): every
+// gate read/write is scoped to THIS conversation's session id.
+// ---------------------------------------------------------------------------
+const USAGE_SEAT_ID = "bili-usage";
+const USAGE_SWITCH_ATTR = "data-bili-usage-switch";
+// rc.2 ships the database-icon path on the usage trigger; a future build that
+// renames it falls through to the [data-composer-stat="usage"] selector.
+const LEGACY_USAGE_ICON = ':has(svg path[d="M2 3.80371V11.7848"]):has(svg path[d="M14 3.80371V11.7848"])';
+
+interface UsageStyle { marginLeft?: string }
+interface UsageElement {
+    readonly parentElement: UsageElement | null;
+    readonly children: readonly UsageElement[];
+    readonly ownerDocument: UsageDocument;
+    type?: string;
+    checked?: boolean;
+    disabled?: boolean;
+    textContent: string;
+    style: UsageStyle;
+    matches(selector: string): boolean;
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    appendChild(child: UsageElement): UsageElement;
+    removeChild(child: UsageElement): UsageElement;
+    addEventListener(type: string, listener: () => void): void;
+    querySelector(selector: string): UsageElement | null;
+    querySelectorAll(selector: string): readonly UsageElement[];
+}
+interface UsageDocument extends UsageElement {
+    readonly body: UsageElement;
+    readonly head: UsageElement;
+    createElement(tag: string): UsageElement;
+}
+interface UsageObserverOptions { subtree?: boolean; childList?: boolean; attributes?: boolean; attributeFilter?: string[] }
+interface UsageObserver {
+    observe(target: UsageElement, options: UsageObserverOptions): void;
+    disconnect(): void;
+}
+interface UsageObserverCtor { new (cb: (records: readonly unknown[]) => void): UsageObserver }
+const usageBrowser = (): UsageDocument | undefined => (globalThis as { document?: UsageDocument }).document;
+const usageObserverCtor = (): UsageObserverCtor | undefined =>
+    (globalThis as { MutationObserver?: UsageObserverCtor }).MutationObserver;
+
+const USAGE_CSS = [
+    `[${USAGE_SWITCH_ATTR}]{appearance:none;border:0;border-radius:999px;width:30px;height:18px;position:relative;cursor:pointer;background:var(--dsw-alias-fill-tertiary,rgba(127,127,127,.45));transition:background .15s ease}`,
+    `[${USAGE_SWITCH_ATTR}]:checked{background:var(--dsw-alias-state-business-primary,#4d6bfe)}`,
+    `[${USAGE_SWITCH_ATTR}]:disabled{opacity:.5;cursor:default}`,
+    `[${USAGE_SWITCH_ATTR}]::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .15s ease}`,
+    `[${USAGE_SWITCH_ATTR}]:checked::after{transform:translateX(12px)}`,
+].join("");
+const ensureUsageStyle = (): void => {
+    const doc = usageBrowser();
+    if (doc === undefined || doc.querySelector(`style[${USAGE_SWITCH_ATTR}]`) !== null) return;
+    const style = doc.createElement("style");
+    style.setAttribute(USAGE_SWITCH_ATTR, "");
+    style.textContent = USAGE_CSS;
+    doc.head.appendChild(style);
+};
+
+function closestUsage(el: UsageElement | null, selector: string): UsageElement | null {
+    for (let cur: UsageElement | null = el; cur !== null; cur = cur.parentElement) {
+        if (cur.matches(selector)) return cur;
+    }
+    return null;
+}
+
+function usageTrigger(seat: UsageElement): UsageElement | null {
+    const dock = closestUsage(seat.parentElement, "[data-composer-dock]");
+    if (dock === null) return null;
+    return dock.querySelector(`[data-composer-stat="usage"],${LEGACY_USAGE_ICON}[data-composer-stat]`);
+}
+
+function usageRows(seat: UsageElement): readonly UsageElement[] {
+    const trigger = usageTrigger(seat);
+    if (trigger === null || trigger.getAttribute("aria-expanded") !== "true") return [];
+    const doc = usageBrowser();
+    if (doc === undefined) return [];
+    for (const dialog of doc.querySelectorAll('[role="dialog"]')) {
+        const rows = dialog.querySelectorAll("[data-session-stats-usage]");
+        if (rows.length > 0) return rows;
+    }
+    return [];
+}
+
+async function readUsageContext(sessionId: string, signal?: AbortSignal): Promise<string | undefined> {
+    if (usageBrowser() === undefined) return undefined;
+    let origin = "";
+    try {
+        const res = await fetch(ORIGIN_PATH, { signal });
+        if (res.ok) {
+            const data = await res.json() as { relay?: boolean; origin?: string | null };
+            origin = data.relay === true ? "" : (typeof data.origin === "string" ? data.origin : "");
+        }
+    } catch {
+        return undefined;
+    }
+    try {
+        const res = await fetch(`${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(sessionId)}`, { signal });
+        if (!res.ok) return undefined;
+        const data = await res.json() as { conversationId?: string; viaFallback?: boolean; contextTokens?: number; contextLimit?: number };
+        if (data.conversationId !== sessionId || data.viaFallback === true) return undefined;
+        const tokens = data.contextTokens;
+        if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
+        const limit = data.contextLimit;
+        return typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? `${tokens} / ${limit}` : `${tokens}`;
+    } catch {
+        return undefined;
+    }
+}
 type CtxStatus = {
     ok: boolean;
     phase?: string;
@@ -532,6 +815,15 @@ const zh: Dict = {
     "probe_error": "连接 bili 代理失败——最近一次探测报出的错误（可复制，便于反馈）：",
     "copy": "复制",
     "copied": "已复制",
+    "mc_row": "百万上下文",
+    "mc_title": "百万上下文",
+    "mc_state_on": "已开启",
+    "mc_state_off": "未开启",
+    "mc_desc": "关闭后本会话直连上游；默认对所有会话启用。",
+    "mc_switch_on": "开启",
+    "mc_switch_off": "关闭",
+    "mc_switch_label": "百万上下文开关",
+    "mc_failed": "更新失败：{message}",
 };
 
 const en: Dict = {
@@ -561,6 +853,15 @@ const en: Dict = {
     "probe_error": "Failed to reach the bili proxy — last probe error (copyable for reporting):",
     "copy": "Copy",
     "copied": "Copied",
+    "mc_row": "Million context",
+    "mc_title": "Million context",
+    "mc_state_on": "On",
+    "mc_state_off": "Off",
+    "mc_desc": "When off, this session talks to the upstream directly; on by default for all sessions.",
+    "mc_switch_on": "On",
+    "mc_switch_off": "Off",
+    "mc_switch_label": "Million context",
+    "mc_failed": "Update failed: {message}",
 };
 
 function readOrigin(): string | undefined {
@@ -1141,6 +1442,209 @@ export function apply(ctx: ClientContext): void {
             }),
         );
     };
+    // 百万上下文: first-level row of the composer's model menu. It only reports
+    // the current session's gate and drills into the pane — a click here never
+    // flips the gate, so a stray Enter can't change what the model sees.
+    const sessionGateRow = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
+        const own = props ?? {};
+        const sessionId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
+        const openPane = own.openPane;
+        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        useEffect(() => {
+            ensureGateStyle();
+            void refreshSessionGate(sessionId);
+        }, [sessionId]);
+        const enabled = gateEnabledFor(gate, sessionId);
+        return createElement(
+            "button",
+            {
+                type: "button",
+                role: "menuitem",
+                "data-model-menu-pane": MC_PANE_KEY,
+                [MC_ROW_ATTR]: "",
+                disabled: own.locked === true,
+                onClick: () => {
+                    if (typeof openPane !== "function") return;
+                    (openPane as (pane: { key: string; title: string }) => void)({ key: MC_PANE_KEY, title: t("mc_title") });
+                },
+                style: MC_ROW_STYLE,
+            },
+            createElement("span", { style: MC_ROW_LABEL_STYLE }, t("mc_row")),
+            createElement("span", { style: MC_ROW_VALUE_STYLE }, t(enabled ? "mc_state_on" : "mc_state_off")),
+            createElement("span", { "aria-hidden": "true", style: MC_ROW_CHEVRON_STYLE }, "\u203a"),
+        );
+    };
+    // 百万上下文 pane: ONE switch for the CURRENT session. The host hands
+    // keyboard control to this pane on drill-in, so the pane owns initial focus
+    // (the switch, on mount). Reads the gate on mount, writes it on change; a
+    // failed write keeps the previous state, stops the pending state and reports
+    // the failure through the host's toast lane.
+    const sessionGatePane = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
+        const own = props ?? {};
+        const injectedId = typeof own.sessionGateSessionId === "string" && own.sessionGateSessionId.length > 0 ? own.sessionGateSessionId : undefined;
+        const ownId = typeof own.sessionId === "string" && own.sessionId.length > 0 ? own.sessionId : undefined;
+        const sessionId = injectedId ?? ownId;
+        const reportFailure = own.reportFailure;
+        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        const [pending, setPending] = useState(false);
+        const [error, setError] = useState<string | undefined>(undefined);
+        const switchRef = useRef<{ focus?: () => void } | null>(null);
+        useLayoutEffect(() => {
+            ensureGateStyle();
+            const node = switchRef.current;
+            if (node !== null && typeof node.focus === "function") node.focus();
+            void refreshSessionGate(sessionId);
+        }, [sessionId]);
+        const enabled = gateEnabledFor(gate, sessionId);
+        const toggle = (): void => {
+            if (pending || sessionId === undefined) return;
+            const next = !enabled;
+            setPending(true);
+            setError(undefined);
+            void writeSessionGate(sessionId, next).then(
+                (value) => {
+                    setPending(false);
+                    publishSessionGate(value);
+                },
+                (err: unknown) => {
+                    setPending(false);
+                    const message = t("mc_failed").replace("{message}", describeProbeError(err, SESSION_GATE_PATH));
+                    setError(message);
+                    if (typeof reportFailure === "function") (reportFailure as (m: string) => void)(message);
+                },
+            );
+        };
+        return createElement(
+            "div",
+            { style: MC_PANE_STYLE },
+            createElement(
+                "div",
+                { style: MC_PANE_ROW_STYLE },
+                createElement("span", { style: MC_PANE_LABEL_STYLE }, t(enabled ? "mc_switch_on" : "mc_switch_off")),
+                createElement(
+                    "button",
+                    {
+                        ref: switchRef,
+                        type: "button",
+                        role: "switch",
+                        "aria-checked": enabled ? "true" : "false",
+                        "aria-label": t("mc_switch_label"),
+                        "aria-busy": pending ? "true" : undefined,
+                        [MC_SWITCH_ATTR]: "",
+                        disabled: own.locked === true,
+                        onClick: toggle,
+                        style: mcSwitchStyle(enabled, pending),
+                    },
+                    createElement("span", { "aria-hidden": "true", style: mcKnobStyle(enabled) }),
+                ),
+            ),
+            createElement("p", { style: MC_DESC_STYLE }, t("mc_desc")),
+            error === undefined ? null : createElement("p", { role: "alert", style: MC_ERROR_STYLE }, error),
+        );
+    };
+    // Composer usage seat (#9183): the per-session gate switch plus a live
+    // token-usage read, mounted into the composer dock beside the host's own
+    // usage trigger. When the host opens its usage dialog the seat moves its
+    // controls into that dialog and back out on close. The model-menu row
+    // (#9180) remains the always-reachable entry. Every gate read/write is
+    // scoped to this conversation's session id (#9180 per-session contract).
+    const usageSeat = (): ((props?: Record<string, unknown>) => unknown) => (props) => {
+        const own = props ?? {};
+        const sessionId = typeof own.biliUsageSessionId === "string" && own.biliUsageSessionId.length > 0 ? own.biliUsageSessionId : undefined;
+        const reportFailure = own.reportFailure;
+        const seatRef = useRef<UsageElement | null>(null);
+        const gate = useSyncExternalStore(subscribeSessionGate, () => sessionGateSnapshot);
+        const [pending, setPending] = useState(false);
+        const [error, setError] = useState<string | undefined>(undefined);
+        const [usage, setUsage] = useState<string | undefined>(undefined);
+        const enabled = gateEnabledFor(gate, sessionId);
+        // Live refs so the MutationObserver callback (re-created on every render)
+        // always reads current state without re-subscribing the observer.
+        const live = useRef({ sessionId, enabled, usage, pending, error });
+        live.current = { sessionId, enabled, usage, pending, error };
+        const toggle = (): void => {
+            const sid = live.current.sessionId;
+            if (pending || sid === undefined) return;
+            const next = !live.current.enabled;
+            setPending(true);
+            setError(undefined);
+            void writeSessionGate(sid, next).then(
+                (value) => { setPending(false); publishSessionGate(value); },
+                (err: unknown) => {
+                    setPending(false);
+                    const message = t("mc_failed").replace("{message}", describeProbeError(err, SESSION_GATE_PATH));
+                    setError(message);
+                    if (typeof reportFailure === "function") (reportFailure as (m: string) => void)(message);
+                },
+            );
+        };
+        const move = (): void => {
+            const seat = seatRef.current;
+            const sid = live.current.sessionId;
+            if (seat === null || sid === undefined) return;
+            const trigger = usageTrigger(seat);
+            const rows = trigger === null ? [] : usageRows(seat);
+            const open = trigger !== null && rows.length > 0;
+            const host = open ? rows[0].parentElement : seat;
+            if (host === null) return;
+            // Detach any previously mounted controls, then (re)mount into host.
+            for (const child of [...seat.children]) seat.removeChild(child);
+            if (!open) return;
+            const label = seat.ownerDocument.createElement("dt");
+            label.textContent = t("mc_row");
+            const value = seat.ownerDocument.createElement("dd");
+            const sw = seat.ownerDocument.createElement("input");
+            sw.type = "checkbox";
+            sw.setAttribute(USAGE_SWITCH_ATTR, "");
+            sw.setAttribute("role", "switch");
+            sw.setAttribute("aria-checked", live.current.enabled ? "true" : "false");
+            sw.setAttribute("aria-label", t("mc_switch_label"));
+            sw.checked = live.current.enabled;
+            sw.disabled = pending || live.current.sessionId === undefined;
+            sw.addEventListener("click", toggle);
+            value.appendChild(sw);
+            const reading = seat.ownerDocument.createElement("span");
+            reading.style.marginLeft = "6px";
+            reading.textContent = live.current.enabled ? (live.current.usage ?? "…") : t("mc_state_off");
+            value.appendChild(reading);
+            if (live.current.error !== undefined) {
+                const err = seat.ownerDocument.createElement("span");
+                err.setAttribute("role", "alert");
+                err.style.marginLeft = "6px";
+                err.textContent = live.current.error;
+                value.appendChild(err);
+            }
+            host.appendChild(label);
+            host.appendChild(value);
+        };
+        useEffect(() => {
+            ensureUsageStyle();
+            if (sessionId === undefined) return;
+            void refreshSessionGate(sessionId);
+            const Ctor = usageObserverCtor();
+            const doc = usageBrowser();
+            if (Ctor === undefined || doc === undefined) return;
+            const observer = new Ctor(() => move());
+            observer.observe(doc.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-expanded"] });
+            return () => observer.disconnect();
+            // eslint-disable-next-line react-hooks/exhaustive-deps
+        }, [sessionId]);
+        // Keep the mounted controls in sync with state (usage read, toggle).
+        useEffect(() => {
+            if (enabled && sessionId !== undefined) {
+                const ctrl = new AbortController();
+                void readUsageContext(sessionId, ctrl.signal).then((v) => { setUsage(v); }, () => { setUsage(undefined); });
+                return () => ctrl.abort();
+            }
+            setUsage(undefined);
+        }, [enabled, sessionId]);
+        useEffect(() => { move(); });
+        return createElement("span", {
+            ref: (node: UsageElement | null) => { seatRef.current = node; },
+            "data-bili-usage-seat": sessionId ?? "",
+            style: { display: "none" },
+        });
+    };
     ctx.slots.inject(
         "settings.section",
         () => ctx.slots.register({ name: "settings.section", id: "bili", order: 100, label: () => t("nav"), locale: NS }, panel(true)),
@@ -1171,5 +1675,35 @@ export function apply(ctx: ClientContext): void {
     ctx.slots.inject(
         "shell.overlay",
         () => ctx.slots.register({ name: "shell.overlay", id: "bili-upstreams", order: 100, label: () => t("upstreams_label"), locale: NS }, upstreamBanner()),
+    );
+    // 百万上下文: composer model-menu pair. The row (list slot) and the pane
+    // (keyed slot) share one key literal — the host pairs them through the
+    // row's data-model-menu-pane attribute, so an unmatched key would leave the
+    // row inert. order 200 keeps the row BELOW the shipped rows (the agent-team
+    // row ships at 0) and below any contributor that keeps the default order.
+    // Deferred injection is fail-open on hosts whose build lacks either slot.
+    ctx.slots.inject(
+        "conversation.input.model.options",
+        () => ctx.slots.register({ name: "conversation.input.model.options", id: MC_ROW_ID, order: MC_ROW_ORDER, label: () => t("mc_row"), locale: NS }, sessionGateRow()),
+    );
+    ctx.slots.inject(
+        "conversation.input.model.pane",
+        () =>
+            ctx.slots.register(
+                { name: "conversation.input.model.pane", key: MC_PANE_KEY, locale: NS, inject: (sessionId: string) => ({ sessionGateSessionId: sessionId }) },
+                sessionGatePane(),
+            ),
+    );
+    // Composer usage seat (#9183): the author's V2 surface — a per-session gate
+    // switch plus a live token-usage read mounted in the composer dock beside
+    // the host's own usage trigger. The model-menu row (#9180) remains the
+    // always-reachable entry, so the seat is the composer-dock surface only.
+    ctx.slots.inject(
+        "conversation.composer.dock",
+        () =>
+            ctx.slots.register(
+                { name: "conversation.composer.dock", id: USAGE_SEAT_ID, order: 100, locale: NS, inject: (sessionId: string) => ({ biliUsageSessionId: sessionId }) },
+                usageSeat(),
+            ),
     );
 }

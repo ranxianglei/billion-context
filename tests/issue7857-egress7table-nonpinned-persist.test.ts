@@ -4,20 +4,22 @@
 // STORAGE_DDL_V1_CORE vs _LEGACY; the gate: shadow.ts
 // `legacyTables: !egressPlaneGateOn() || BILI_TEST_FORCE_FULL_DDL`).
 //
-// A session whose egress authority is NEVER armed (a client that does not
-// pin the msgid envelope — every non-plugin and non-bili client) is
-// persisted through the legacy ingest path. Pre-fix, its first save died on
-// `no such table: messages` and the whole ingest transaction rolled back —
-// including the core `sessions` upsert — so in pure-sqlite mode the
-// metadata row (title / pluginAgent / stats) was lost permanently and
-// EVERY subsequent save re-crashed (the gate opencode "plugin lane claimed"
-// red: sessions table with 0 rows while the lane's turns all passed).
+// Since #8821 arm-all (#8854), EVERY wire lane arms the egress authority —
+// the plain (non-pinned) proxy session is no longer record-only; the op log
+// is its authority and the unified sessions row freezes at the arm point
+// (#7474 P2). The #7857 F3 bug class survives the premise change and is
+// still what this pins: a fresh egress DB must not crash the FIRST unified
+// write (`no such table: messages` used to roll back the whole ingest
+// transaction — the sessions row was lost and every later save re-crashed).
+// For a plain session the arm-point write IS that first unified write now.
 //
 // Pinned here: egress plane ON, fresh DB, two turns of a plain (non-pinned)
-// header conversation — the core row lands with metadata, no
-// no-such-table crash on any save, the second save UPDATES the row
-// (requests >= 2 — pre-fix every save rolled back), and the DB carries
-// exactly the 8 core+egress tables.
+// header conversation — the core row lands AT THE ARM POINT with its
+// metadata, no no-such-table crash on any save, BOTH turns reach the op log
+// (the authority that now holds the session — pre-fix the row was lost and
+// nothing was recoverable), and the DB carries exactly the 8 core+egress
+// tables. (stats no longer accumulate in the frozen row; the requests>=2
+// proxy is replaced by the op-log assertion.)
 
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
@@ -125,7 +127,7 @@ test("#7857 F3: a non-pinned session persists its core row on a 7-table egress D
         // to -shm) — a normal connection reads the committed WAL frames
         // through the writer's existing -shm.
         // Poll: the flush is debounced (15ms here) but the row must appear.
-        let row: { requests: number; metadata: string; title: string | null } | null = null;
+        let row: { metadata: string; title: string | null } | null = null;
         let allIds: string[] = [];
         for (let i = 0; i < 100 && row === null; i++) {
             if (!existsSync(dbPath)) {
@@ -140,17 +142,30 @@ test("#7857 F3: a non-pinned session persists its core row on a 7-table egress D
                 for (const t of ["messages", "content", "blocks", "orphan_blocks", "conversations", "refs", "dead_refs", "ccr_entries", "message_media"]) {
                     assert.ok(!tables.includes(t), `fresh egress DB must not create the legacy table ${t} (got ${tables.join(", ")})`);
                 }
-                const r = db.prepare("SELECT json_extract(stats_json, '$.requests') AS requests, metadata_json AS metadata, title FROM sessions WHERE session_id LIKE 'f3-conv%'").get() as { requests: number; metadata: string; title: string | null } | undefined;
-                if (r && (r.requests ?? 0) >= 2) row = r;
+                // The armed lane's arm-point write is the target now: the row
+                // lands with the egressAuthority latch, and the freeze (#7474
+                // P2 — op log is the authority) means no later save updates it.
+                const r = db.prepare("SELECT metadata_json AS metadata, title FROM sessions WHERE session_id LIKE 'f3-conv%'").get() as { metadata: string; title: string | null } | undefined;
+                if (r && r.metadata.includes('"egressAuthority":true')) row = r;
             } finally {
                 db.close();
             }
             if (row === null) await new Promise((res) => setTimeout(res, 100));
         }
-        assert.ok(row !== null, `the core sessions row for the non-pinned session landed with requests>=2 (sessions table: ${JSON.stringify(allIds)}; warns: ${warnLines.slice(0, 4).join(" | ")})`);
+        assert.ok(row !== null, `the core sessions row for the non-pinned session landed at the arm point with the egressAuthority latch (sessions table: ${JSON.stringify(allIds)}; warns: ${warnLines.slice(0, 4).join(" | ")})`);
         assert.ok(row.metadata.length > 0, `the metadata column landed (got ${JSON.stringify(row.metadata)})`);
         const meta = JSON.parse(row.metadata) as Record<string, unknown>;
         assert.ok(Object.keys(meta).length > 0, "metadata_json is a non-empty object");
+        assert.ok(meta.egressAuthority === true, `the arm-point latch is in the metadata (got ${JSON.stringify(meta)})`);
+        // Both turns must have reached the op log — the authority that now
+        // holds the session (the frozen sessions row is not the counter; the
+        // pre-fix bug lost the row entirely, so nothing was recoverable).
+        const dbFlow = new DatabaseSync(dbPath);
+        let flowTotal = -1;
+        try {
+            flowTotal = (dbFlow.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id LIKE 'f3-conv%'").get() as { n: number }).n;
+        } finally { dbFlow.close(); }
+        assert.ok(flowTotal >= 2, `both turns reached the op log — the authority (got ${flowTotal} egress_flow rows)`);
         assert.ok(!warnLines.some((l) => l.includes("no such table")), `no no-such-table crash on any save (saw: ${warnLines.filter((l) => l.includes("no such table")).slice(0, 3).join(" | ")})`);
         assert.ok(!warnLines.some((l) => l.includes("failed to ingest")), `no failed-to-ingest WARN on any save (saw: ${warnLines.filter((l) => l.includes("failed to ingest")).slice(0, 3).join(" | ")})`);
     } finally {

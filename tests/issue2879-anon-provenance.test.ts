@@ -7,6 +7,12 @@ import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite exercises the legacy
+// lane, so it pins the plane OFF (the plane-ON refusal surface is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #2879: pfa-* anonymous ledgers were unattributable after the fact — hashed
 // file names, ONE shared "prefix-affinity" label for every ledger, and a mint

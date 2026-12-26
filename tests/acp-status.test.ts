@@ -29,7 +29,7 @@ function makeCtx(messages: CoreMessage[]): {
         session: {
             id: "acp-status-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -37,7 +37,7 @@ function makeCtx(messages: CoreMessage[]): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: () => {},
     };
@@ -119,7 +119,7 @@ test("#389: same-turn loop — acp_status after compress in one round shows live
     globalThis.fetch = (async () => new Response(refetch, { status: 200, headers: { "content-type": "text/event-stream" } })) as typeof fetch;
     try {
         const chunks: Buffer[] = [];
-        for await (const chunk of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter(), buildCompressSystemPrompt())) {
+        for await (const chunk of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter())) {
             chunks.push(chunk);
         }
         const out = Buffer.concat(chunks).toString("utf8");

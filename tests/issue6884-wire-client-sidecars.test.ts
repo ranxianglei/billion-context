@@ -38,7 +38,7 @@ import { _resetPluginStateForTest, resolveConversation } from "../src/plugin.ts"
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
-import { isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, MCODE_TITLE_TOOL, OPENCODE_TITLE_FRAME_PREFIXES } from "../src/server/side-request.ts";
+import { isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, MCODE_TITLE_TOOL, OPENCODE_TITLE_FRAME_PREFIXES, OPENCODE_TITLE_SYSTEM_PREFIX } from "../src/server/side-request.ts";
 
 process.env.NODE_ENV = "test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-issue6884w-"));
@@ -277,4 +277,31 @@ test("isOpencodeTitleRequest: both frames, budget-less, one entry (pure predicat
     assert.equal(isOpencodeTitleRequest("openai", { tools: [{ type: "function", function: { name: "bash" } }], messages: [{ role: "user", content: OPENCODE_TITLE_FRAME_PREFIXES[0] }] }), false, "tools veto");
     assert.equal(isOpencodeTitleRequest("openai", { messages: [{ role: "user", content: OPENCODE_TITLE_FRAME_PREFIXES[0] }, { role: "assistant", content: "t" }] }), false, "history vetoes");
     assert.equal(isOpencodeTitleRequest("openai", { messages: [{ role: "user", content: "Here is a message about conversations: x" }] }), false, "near-miss text");
+});
+
+test("isOpencodeTitleRequest: opencode 2.x pins the title identity in the SYSTEM CARRIER, not a user frame (regression: #8732 proxy lane R7)", () => {
+    // opencode 2.0.20 changed the title agent's wire form: the "You are a title
+    // generator" prompt moved into the system carrier and the 1.x user frame was
+    // dropped. The old detector only matched the frame, so every title-gen call
+    // fell through to the main session and flipped the egress-system cache anchor
+    // (stray system U rows → proxy-lane R7 red). The carrier IS the identity, so
+    // the carrier path has no budget bar (unlike the 1.x frame path); the caller
+    // still gates on the opencode user-agent.
+    const TITLE_SYSTEM = OPENCODE_TITLE_SYSTEM_PREFIX + ". You output ONLY a thread title. Nothing else.";
+    // responses wire: the carrier rides the top-level `instructions`.
+    assert.equal(isOpencodeTitleRequest("responses", { instructions: TITLE_SYSTEM, input: [{ role: "user", content: "<acp>m00001</acp>\nreview task" }] }), true, "responses instructions carrier");
+    // responses wire: the carrier can also ride a role:system entry in input[].
+    assert.equal(isOpencodeTitleRequest("responses", { input: [{ role: "system", content: TITLE_SYSTEM }, { role: "user", content: "x" }] }), true, "responses input[] system entry carrier");
+    // openai/chat wire: the carrier rides the top-level `system` field.
+    assert.equal(isOpencodeTitleRequest("openai", { system: TITLE_SYSTEM, messages: [{ role: "user", content: "x" }] }), true, "openai top-level system carrier");
+    // The carrier path has NO budget bar (the 1.x frame path still does).
+    assert.equal(isOpencodeTitleRequest("openai", { max_tokens: 512, system: TITLE_SYSTEM, messages: [{ role: "user", content: "x" }] }), true, "carrier path has no budget bar");
+    // tools veto still beats the carrier.
+    assert.equal(isOpencodeTitleRequest("openai", { tools: [{ type: "function", function: { name: "bash" } }], system: TITLE_SYSTEM, messages: [{ role: "user", content: "x" }] }), false, "tools veto beats the carrier");
+    // A main-agent prompt is NOT the title carrier.
+    assert.equal(isOpencodeTitleRequest("openai", { system: "You are an AI agent running in OpenCode, a coding agent harness.", messages: [{ role: "user", content: "x" }] }), false, "main prompt is not the title carrier");
+    // head-scope: the phrase quoted DEEPER inside a carrier does not identify it (#6104).
+    assert.equal(isOpencodeTitleRequest("openai", { system: "preamble\n\nYou are a title generator quoted here", messages: [{ role: "user", content: "x" }] }), false, "mid-carrier quote is not head-scoped");
+    // trimStart: leading whitespace on the carrier is the same prompt.
+    assert.equal(isOpencodeTitleRequest("openai", { system: "   You are a title generator. x", messages: [{ role: "user", content: "x" }] }), true, "leading whitespace trimmed");
 });

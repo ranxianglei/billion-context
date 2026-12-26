@@ -23,7 +23,7 @@ import { listSessions, getSession } from "../src/session.ts";
 import { handlePluginManifest } from "../src/plugin.ts";
 import { effectiveAbsorbConfig, storeEffectiveAbsorb, isProxyToolFor } from "../src/absorb.ts";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { effectiveAbsorbBlock } from "../src/server/prepare-responses.ts";
+import { effectiveAbsorbBlock } from "../src/server/lane-config.ts";
 
 const MODEL = "test-model";
 

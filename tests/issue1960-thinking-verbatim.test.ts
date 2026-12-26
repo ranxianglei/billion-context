@@ -36,14 +36,14 @@ function makeSession(): Session {
     return {
         id: "issue1960-verbatim-test",
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
         lastSeen: Date.now(),
         blockContents: new Map(),
         inFlight: 0,
-        pendingRetrievals: [],
+
         persisted: false,
     };
 }
@@ -145,7 +145,7 @@ async function runLoop(): Promise<{ out: string; bodies: string[]; calls: number
                 return [...t.messages, ...records];
             },
         };
-        for await (const c of runCompressLoop(new Response(round1(compressArgs), { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt(config as unknown as Prompts))) {
+        for await (const c of runCompressLoop(new Response(round1(compressArgs), { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter)) {
             out += c.toString("utf8");
         }
     } finally {
@@ -196,7 +196,7 @@ test("#1960 anthropic: the client-visible stream carries the SAME verbatim think
 
 test("#1960 google: thought parts quoting a render tag reach reasoning VERBATIM with their signature", async () => {
     const gThought = `Plan: fold ${TAG} now.`;
-    const adapter = createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter({}, undefined, "gemini-3-pro-preview");
     let deltas = "";
     let signature: string | undefined;
     let rawText = "";

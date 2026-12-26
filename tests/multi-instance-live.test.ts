@@ -7,6 +7,10 @@ import { tmpdir } from "node:os";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// multi-instance persistence convergence (#394/#405/#2401), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // Two LIVE proxy instances over one sessions dir (#394 shape, end-to-end).
 //
@@ -176,7 +180,7 @@ test("two live instances over one sessions dir: serve, guard, converge (#394/#40
 
     const childEnv = (p: number): NodeJS.ProcessEnv => ({
         ...process.env,
-        // The global baseline preload pins BILI_STORAGE_UNIFIED=legacy process-wide;
+        // The global baseline preload pins BILI_STORAGE_UNIFIED=shadow process-wide;
         // spread into every child it would keep them BOTH legacy — neither would
         // open the shared index.db, and this suite exists precisely to run two
         // unifications over ONE live index.db (the fleet shape the 2026-10-30

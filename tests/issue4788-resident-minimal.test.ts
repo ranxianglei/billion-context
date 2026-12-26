@@ -42,13 +42,21 @@ process.env.BILI_CONFIG_FILE = path.join(
     mkdtempSync(path.join(tmpdir(), "bili-bc-4788-hermetic-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this resident-minimal routing suite exercises the legacy path,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 process.env.BILI_PERSIST_TAIL_TOKENS = "600";
 // Tiny cap so the D1-A warn path triggers in milliseconds. The cap only
 // gates the CALL-OUT (warn + forced discharge identity): safe drops already
 // run at every landed-save boundary regardless (item B), which is what
 // tests (a)-(d) assert behaviorally.
 process.env.BILI_SESSION_RESIDENT_HARD_MAX_BYTES = "4096";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// resident-memory minimization / narrow-read reconstruction (#4788), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function rawTail(n: number): CoreMessage[] {
     const out: CoreMessage[] = [];
@@ -254,7 +262,7 @@ test("(d) envelope-frozen routing is unchanged AND gets equivalent drops", async
         assert.equal((s.blockContents.get("bx")?.full.text as string | undefined)?.includes("frozen-era content bx"), true, "narrow read serves the freshest copy from the index");
         assert.equal(s.blockContents.size, 21, "all entries resident again after reconstruction");
     } finally {
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         store.closeQuietly();
         rmrf(dir);
     }

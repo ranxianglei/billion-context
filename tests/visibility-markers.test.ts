@@ -43,7 +43,7 @@ function makeCtx(): {
         session: {
             id: "vm-marker-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -51,7 +51,7 @@ function makeCtx(): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: () => {},
     };
@@ -82,7 +82,7 @@ async function drainRound(ctx: Parameters<typeof runCompressLoop>[1]): Promise<{
     try {
         const chunks: Buffer[] = [];
         const stream = new Response(FC_STATUS + COMPLETED, { status: 200 }).body!;
-        for await (const chunk of runCompressLoop(stream, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter(), buildCompressSystemPrompt())) {
+        for await (const chunk of runCompressLoop(stream, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter())) {
             chunks.push(chunk);
         }
         return { out: Buffer.concat(chunks).toString("utf8"), fetchCalls: n };

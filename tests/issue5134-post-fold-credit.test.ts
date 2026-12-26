@@ -53,7 +53,7 @@ function incidentSession(overrides: Partial<Session["stats"]> = {}): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
         transient: {},
     };
 }

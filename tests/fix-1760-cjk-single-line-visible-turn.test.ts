@@ -100,7 +100,7 @@ test("isOrphanMarkupText classifies a released tail by its bytes, not its origin
     assert.equal(isOrphanMarkupText("m01095\u2013m01215, m01217\u2013m01233"), false, "a comma range list is prose");
     // Markup-shaped tails stay residue (the #870 contract).
     assert.equal(isOrphanMarkupText("\x3ca"), true, "partial render-tag head");
-    assert.equal(isOrphanMarkupText('\x3cacp tokens="1" type="text"'), true, "unclosed render-tag opening");
+    assert.equal(isOrphanMarkupText('\x3cacp dir="req" tokens="1" type="text"'), true, "unclosed render-tag opening");
     assert.equal(isOrphanMarkupText("\x3c/acp t"), true, "partial render-tag close");
     assert.equal(isOrphanMarkupText("[ACP] Compressed m00120–m0300"), true, "literal marker line");
     assert.equal(isOrphanMarkupText("\u003cbili-cha"), true, "truncated internal-artifact open");

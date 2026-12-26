@@ -390,14 +390,17 @@ test("leak messages name the tree, list files (capped), and point at the escape 
     assert.doesNotMatch(warn, /BILI_TEST_LEAK_GUARD=0/, "warn-only line must not advertise a bypass for itself");
 });
 
-test("realSuiteArgs wires BOTH preloads before tsx (#5107 + #2815)", () => {
+test("realSuiteArgs wires ALL preloads — baseline+env before tsx, egress-store after (#5107 + #2815 + #8949)", () => {
     const args = lck.realSuiteArgs();
     const iBase = args.indexOf("./tests/preload-storage-baseline.mjs");
     const iEnv = args.indexOf("./tests/preload-test-env.mjs");
     const iTsx = args.indexOf("tsx");
-    assert.ok(iBase >= 0, `storage-baseline preload missing: ${JSON.stringify(args.slice(0, 6))}`);
-    assert.ok(iEnv >= 0, `hermetic data-root preload missing: ${JSON.stringify(args.slice(0, 6))}`);
+    const iEgress = args.indexOf("./tests/preload-egress-store.mjs");
+    assert.ok(iBase >= 0, `storage-baseline preload missing: ${JSON.stringify(args.slice(0, 8))}`);
+    assert.ok(iEnv >= 0, `hermetic data-root preload missing: ${JSON.stringify(args.slice(0, 8))}`);
     assert.ok(iTsx > iEnv && iTsx > iBase, "preloads must load before tsx");
+    assert.ok(iEgress >= 0, `egress-store preload missing: ${JSON.stringify(args.slice(0, 8))}`);
+    assert.ok(iEgress > iTsx, "egress-store preload imports src/*.ts — it must load after tsx registers the loader");
     assert.ok(args.includes("--test") && args[args.length - 1].endsWith(".test.ts"));
 });
 

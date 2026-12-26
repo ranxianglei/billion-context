@@ -125,7 +125,7 @@ test("unified invariant: responses reasoning_summary_text.delta rides VERBATIM",
 });
 
 test("#1960 google: signed thought-part echo rides VERBATIM once (filtering bricks the session)", async () => {
-    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, undefined, "bili_absorb", "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, "bili_absorb", "gemini-3-pro-preview");
     const events = await collect(
         adapter,
         sse({ candidates: [{ content: { role: "model", parts: [{ text: `${TAG}plan`, thought: true }] }, index: 0 }] }) +
@@ -137,7 +137,7 @@ test("#1960 google: signed thought-part echo rides VERBATIM once (filtering bric
 });
 
 test("#1881 google: an all-proxy call chunk still delivers its UNEDITED sibling text", async () => {
-    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, undefined, "bili_absorb", "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, "bili_absorb", "gemini-3-pro-preview");
     const events = await collect(
         adapter,
         sse({ candidates: [{ content: { role: "model", parts: [{ text: "plain prose" }, { functionCall: { name: "bili_absorb", args: {} } }] }, index: 0 }] }) +
@@ -176,7 +176,7 @@ test("#1881 openai: a mixed round drops a proxy-only frame but keeps its sibling
 });
 
 test("#1881 google: a terminal chunk carrying a REAL call sends its sibling prose exactly once", async () => {
-    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, undefined, "bili_absorb", "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, "bili_absorb", "gemini-3-pro-preview");
     const events = await collect(
         adapter,
         sse({ candidates: [{ content: { role: "model", parts: [{ text: "Done reading." }, { functionCall: { name: "read_file", args: { path: "x" } } }] }, index: 0, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } }),
@@ -185,7 +185,7 @@ test("#1881 google: a terminal chunk carrying a REAL call sends its sibling pros
     assert.equal((out.match(/Done reading\./g) ?? []).length, 1, `prose must not be duplicated by the finish stub, got: ${out}`);
 });
 test("#1881 google: a proxy-only finish chunk sends its sibling prose exactly once", async () => {
-    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, undefined, "bili_absorb", "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter({ model: "gemini-3-pro-preview" }, "bili_absorb", "gemini-3-pro-preview");
     const events = await collect(
         adapter,
         sse({ candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "read_file", args: {} } }] }, index: 0 }] }) +

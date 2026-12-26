@@ -73,12 +73,12 @@ const DECL_RE = /^export\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|l
 // file references them today. This list is the ONLY hole in the gate — every
 // entry must carry its reason here and stay reviewable.
 const WAIVERS = new Map([
-    // discussions/7978: the two envelope wire types are the PUBLIC SDK
-    // contract (docs/envelope-client-spec.md §2): integrators type their
-    // branch extraction against EnvEntry/EnvPayload without importing the
-    // class; consumers reference them structurally (envelope-client.test.ts,
-    // the spec, the discussion), no nominal import in src/.
-    ["src/agent/envelope-client.ts", new Set(["EnvEntry", "EnvPayload"])],
+    // discussions/7978: EnvEntry is the PUBLIC SDK contract for integrators
+    // typing their branch extraction (docs/envelope-client-spec.md §2);
+    // consumers reference it structurally, no nominal import in src/.
+    // (EnvPayload was the retired x_bili_env payload type — removed with the
+    // #8994 wire retirement, so it is no longer waived.)
+    ["src/agent/envelope-client.ts", new Set(["EnvEntry"])],
     // 4-lane envelope (2026-12-04): EnvelopeLane is the union naming the four
     // host wires and appears in the EXPORTED signatures (parseEnvelopeForLane,
     // stripEnvelopeField callers type-check against it); dropping the export
@@ -124,6 +124,30 @@ const WAIVERS = new Map([
     // consume them through applyEgressTransforms' parameter types); keep the
     // exports so the user-plugin contract stays named at its definition site.
     ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
+    // #8732 review lane: IdRun is the element-run id shape returned by the
+    // EXPORTED runsOfIds(); stage0.ts and tests/opencode2-run-seam.test.ts
+    // consume it structurally off the return value (no nominal import of IdRun
+    // itself), so the export stays for declaration emit. Remove when IdRun
+    // gains a nominal cross-file import.
+    ["src/msgid-pin.ts", new Set(["IdRun"])],
+    // #9258: ThreadsRelayDecision is the decision shape returned by the
+    // EXPORTED resolveThreadsRelay() (lane-run.ts imports it and consumes the
+    // result structurally off the return value); no nominal import of the
+    // interface itself exists in src/, so the export stays for declaration
+    // emit — same pattern as IdRun / EnvelopeLane above. Pre-existing since
+    // #9240; waived here to unblock the gate. Remove if the interface gains a
+    // nominal cross-file import.
+    ["src/server/threads-lane.ts", new Set(["ThreadsRelayDecision"])],
+    // #9355 fork-parent-revision: forkParentRevisionLegacy is the legacy v1-era
+    // fork digest. Its own doc comment (src/plugin.ts) keeps it "only to make
+    // the transition explicit; drop it (and the fallback) once no v1 client can
+    // exist" — dead-but-deliberate since the op_seq watermark fork replaced
+    // rid-membership (#9228 dropped contentStore, so the v1 digest can no longer
+    // reproduce a v1-era token). No callers. Pre-existing on master since #9355;
+    // waived here to unblock the unused-export gate (which skip-scopes the whole
+    // test matrix when red) — same intent as ThreadsRelayDecision above. Remove
+    // when the v1 fallback is deleted.
+    ["src/plugin.ts", new Set(["forkParentRevisionLegacy"])],
 ]);
 
 const findings = [];

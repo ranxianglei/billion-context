@@ -139,7 +139,7 @@ const expect = {
   A: { A1: "pass", A2: "pass", A3: "pass", A7: "collect", A9: "collect", A4: "skip", A5: "skip", A6: "skip", A8: "skip", A11: "collect" },
   B: { B1: "pass", B2: "pass", B3: "pass", B4: "skip", B5: "skip", B6: "skip", B7: "skip", B8: "pass" },
   G: { G1: "collect", G2: "collect" },
-  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H7: "skip", H8: "collect", H9: "skip" },
+  H: { H1: "pass", H2: "collect", H3: "pass", H4: "collect", H5: "skip", H6: "collect", H8: "collect", H9: "skip" },
 };
 for (const [layer, asserts] of Object.entries(expect))
   for (const [id, status] of Object.entries(asserts))
@@ -282,13 +282,6 @@ if (!h6Writer) {
   ok(h6raw.layers.H.H8.status === "collect", "H8 = collect (no legacy envelope observed, h_-only storage)", h6raw.layers.H.H8.status);
   ok(h6leg.layers.H.H8.status === "collect", "H8 = collect (h_ rows only — content-derived, no legacy envelope)", h6leg.layers.H.H8.status);
   ok(h6na.layers.H.H8.status === "collect", "H8 = collect for non-mint host too (no skip — it IS the detection)", h6na.layers.H.H8.status);
-  // H7 (NEW x_bili_env envelope) on the same storage: no envelope log lines
-  // anywhere in BILILOG → in-scope cells (IC + egress-on) collect "no
-  // x_bili_env", out-of-scope (CA = egress off) skip by design.
-  ok(h6ok.layers.H.H7.status === "collect", "H7 = collect (in scope, no x_bili_env traffic)", `${h6ok.layers.H.H7.status} ${h6ok.layers.H.H7.detail ?? ""}`);
-  ok(h6raw.layers.H.H7.status === "collect", "H7 = collect (no x_bili_env traffic)", h6raw.layers.H.H7.status);
-  ok(h6leg.layers.H.H7.status === "skip", "H7 = skip (CA cell — envelope needs the egress plane)", h6leg.layers.H.H7.status);
-  ok(h6na.layers.H.H7.status === "skip", "H7 = skip (CA cell, non-mint host)", h6na.layers.H.H7.status);
 }
 
 // ---- case 8: H8 LEGACY msgid channel — bili.log signal paths (#8117) ---------
@@ -331,60 +324,6 @@ console.log("case 8: H8 legacy msgid channel (log-signal paths):");
   // (g) GA wire → skip (content-derived by design, #6525 v1)
   const vg = runH8("dsh-GA-GA-S0-CA", path.join(tmp, "h8-f"));
   ok(vg.layers.H.H8.status === "skip", "H8 = skip (GA wire)", vg.layers.H.H8.status);
-}
-
-// ---- case 9: H7 NEW x_bili_env envelope — bili.log ladder (#8117) ------------
-// PR #7983 / discussions #7978 v5. Server-side observable surface (verified
-// against origin/master): accepted turns log "envelope: create/append/
-// minimal body spliced" (info); reanchor/replay log warns (envelope.ts);
-// the 400 FAULT bodies (malformed / gate-off drift / wrong-lane) are written
-// to the response but NOT logged as of origin/master — those ladder branches
-// are synthetic here (dormant until the owner adds the log line, #8117).
-console.log("case 9: H7 new x_bili_env envelope (log ladder):");
-{
-  const b9 = { ...baseline, perf: {} };
-  const h9Ledger = buildLedger({ recorder: readScen(recFile), bililog: biliFile, scenario: scenBase, cell: "dsh-IC-IC-S0-CB" });
-  const runH9 = (cellId, dir) =>
-    evaluate({ ledger: h9Ledger, cell: { id: cellId, s: cellId.split("-")[3], c: cellId.split("-")[4] }, baseline: b9, storageDir: dir, scenario: scenBase });
-  const EL = (lvl, s) => `2026-12-02T10:00:00.000 [${lvl}] [v=0.1.218] [sess=pfa-test] [2x2:openai] ${s}`;
-  const mkEnvLog = (name, lines) => {
-    const dir = path.join(tmp, name);
-    fs.mkdirSync(dir, { recursive: true });
-    if (lines.length) fs.writeFileSync(path.join(dir, "bili.log"), lines.join("\n") + "\n");
-    return dir;
-  };
-  // (a) accepted create → pass (H8 collects alongside). Note: overall is NOT
-  // asserted here — the log-only fixture has no session storage, so H1 (S0
-  // storage-content bit) is red by environment; case 9 isolates the H7 ladder.
-  const a = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-a", [EL("info", "envelope: create entries=5 element(s) — ids pinned positionally (#7978 v5, no h_ fallback)")]));
-  ok(a.layers.H.H7.status === "pass", "H7 = pass (envelope create accepted)", `${a.layers.H.H7.status} ${a.layers.H.H7.detail ?? ""}`);
-  ok(a.layers.H.H8.status === "collect", "H8 = collect alongside (no legacy signals in the same log)", a.layers.H.H8.status);
-  // (b) append + a reanchor recovery turn → pass (reanchor alongside accepted = normal fold recovery)
-  const b = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-b", [
-    EL("warn", "[envelope][pfa-test] anchor x_abc123 not in the live ledger (40 rows) — 400, client re-creates"),
-    EL("info", "envelope: create entries=5 element(s) — ids pinned positionally (#7978 v5, no h_ fallback)"),
-    EL("info", "envelope: append anchor=x_abc123 tail=2 element(s) — ids anchored at the tail"),
-  ]));
-  ok(b.layers.H.H7.status === "pass" && /reanchor/.test(b.layers.H.H7.detail ?? ""), "H7 = pass with reanchor recovery noted", `${b.layers.H.H7.status} ${b.layers.H.H7.detail ?? ""}`);
-  // (c) malformed → fail (wiring/version wrong; client bails to legacy lane)
-  const c9 = runH9("pi-IC-IC-S0-CB", mkEnvLog("h9-c", [EL("warn", "envelope_malformed — entry 2: msg must be an OpenAI wire message (client/server version skew)")]));
-  ok(c9.layers.H.H7.status === "fail" && /malformed/.test(c9.layers.H.H7.detail ?? ""), "H7 = fail (envelope_malformed)", `${c9.layers.H.H7.status} ${c9.layers.H.H7.detail ?? ""}`);
-  ok(c9.overall === "fail", "H7 fail sinks overall", c9.overall);
-  // (d) gate-off drift → fail (client sends the envelope where the gate is off)
-  const d9 = runH9("pi-IC-IC-S0-CB", mkEnvLog("h9-d", [EL("warn", "envelope_malformed — x_bili_env present while the egress envelope gate is off")]));
-  ok(d9.layers.H.H7.status === "fail" && /gate is off/.test(d9.layers.H.H7.detail ?? ""), "H7 = fail (gate-off config drift)", `${d9.layers.H.H7.status} ${d9.layers.H.H7.detail ?? ""}`);
-  // (e) wrong lane → fail (envelope on a non-OpenAI wire)
-  const e9 = runH9("pi-AM-AM-S0-CB", mkEnvLog("h9-e", [EL("warn", "envelope_malformed — x_bili_env is only accepted on the OpenAI lane (v1)")]));
-  ok(e9.layers.H.H7.status === "fail" && /OpenAI lane/.test(e9.layers.H.H7.detail ?? ""), "H7 = fail (wrong lane)", `${e9.layers.H.H7.status} ${e9.layers.H.H7.detail ?? ""}`);
-  // (f) reanchor only, never accepted → fail (stuck re-looping)
-  const f9 = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-f", [EL("warn", "[envelope][pfa-test] replay: all 3 append id(s) already in the ledger — 400, client re-syncs")]));
-  ok(f9.layers.H.H7.status === "fail" && /stuck/.test(f9.layers.H.H7.detail ?? ""), "H7 = fail (reanchor-only, never accepted)", `${f9.layers.H.H7.status} ${f9.layers.H.H7.detail ?? ""}`);
-  // (g) in-scope cell (IC + egress on), no envelope traffic → collect (the "which clients lack it" answer)
-  const g9 = runH9("dsh-IC-IC-S0-CB", mkEnvLog("h9-g", []));
-  ok(g9.layers.H.H7.status === "collect" && /no x_bili_env observed/.test(g9.layers.H.H7.detail ?? ""), "H7 = collect (host does not attach the envelope)", `${g9.layers.H.H7.status} ${g9.layers.H.H7.detail ?? ""}`);
-  // (h) out-of-scope cell (CA = egress off), no traffic → skip by design
-  const h9 = runH9("dsh-IC-IC-S0-CA", mkEnvLog("h9-h", []));
-  ok(h9.layers.H.H7.status === "skip", "H7 = skip (egress-off cell)", h9.layers.H.H7.status);
 }
 
 // ---- case 10: D10 output-budget wire fidelity (gate B-9) --------------------
@@ -619,26 +558,26 @@ if (!h6Writer) {
   const FLOW_DDL = "CREATE TABLE egress_block_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, block_id TEXT, flow_op_seq INTEGER, payload TEXT);";
   const STATE_DDL = "CREATE TABLE egress_block_state (session_id TEXT, block_id TEXT, pos INTEGER);";
   const MSGFLOW_DDL = "CREATE TABLE egress_flow (session_id TEXT, op_seq INTEGER);";
-  const P = (sm, ss, em, es, extra) => JSON.stringify({ startMsgid: sm, startSeq: ss, endMsgid: em, endSeq: es, active: true, ...(extra ?? {}) });
+  const P = (ranges, extra) => JSON.stringify({ coveredRanges: ranges, active: true, ...(extra ?? {}) });
   // (a) healthy plane: b1 I + U (coords identical, active flips), b2 I + U + D
   // (terminal reaped carries the same coords) → pass.
   const goodDir = path.join(tmp, "h9-good", "sessions");
   mkBlockDb(goodDir, [[FLOW_DDL, [
-    `INSERT INTO egress_block_flow VALUES ('s1', 1, 'I', 'b1', 1, '${P("a", 1, "c", 3)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 2, 'U', 'b1', 2, '${P("a", 1, "c", 3, { active: false })}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 3, 'I', 'b2', 3, '${P("e", 5, "h", 8)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 4, 'U', 'b2', 4, '${P("e", 5, "h", 8)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s1', 5, 'D', 'b2', 5, '${P("e", 5, "h", 8, { reaped: true })}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 1, 'I', 'b1', 1, '${P([{ start: 1, end: 3 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 2, 'U', 'b1', 2, '${P([{ start: 1, end: 3 }], { active: false })}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 3, 'I', 'b2', 3, '${P([{ start: 5, end: 8 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 4, 'U', 'b2', 4, '${P([{ start: 5, end: 8 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s1', 5, 'D', 'b2', 5, '${P([{ start: 5, end: 8 }], { reaped: true })}');`,
   ]]]);
   const h9good = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-good"));
   ok(h9good.layers.H.H9.status === "pass", "H9 = pass (U/D rows carry the I-row coords)", `${h9good.layers.H.H9.status} ${h9good.layers.H.H9.detail ?? ""}`);
   ok(h9good.layers.H.H9.value?.blocks === 2 && h9good.layers.H.H9.value?.uRows === 2 && h9good.layers.H.H9.value?.dRows === 1, "H9 value counts blocks/U/D", JSON.stringify(h9good.layers.H.H9.value));
-  // (b) the #8242 shape: a U whose coords collapsed to 0/0 after the fold →
+  // (b) the #8242 shape: a U whose coveredRanges collapsed to [] after the fold →
   // fail, sinks overall.
   const badDir = path.join(tmp, "h9-bad", "sessions");
   mkBlockDb(badDir, [[FLOW_DDL, [
-    `INSERT INTO egress_block_flow VALUES ('s2', 1, 'I', 'b3', 1, '${P("a", 1, "c", 3)}');`,
-    `INSERT INTO egress_block_flow VALUES ('s2', 2, 'U', 'b3', 2, '${P(null, 0, null, 0)}');`,
+    `INSERT INTO egress_block_flow VALUES ('s2', 1, 'I', 'b3', 1, '${P([{ start: 1, end: 3 }])}');`,
+    `INSERT INTO egress_block_flow VALUES ('s2', 2, 'U', 'b3', 2, '${P([])}');`,
   ]]]);
   const h9bad = runCoord("dsh-IC-IC-S0-CB", path.join(tmp, "h9-bad"));
   ok(h9bad.layers.H.H9.status === "fail" && /#8242/.test(h9bad.layers.H.H9.detail ?? ""), "H9 = fail (U moved coords off the I row)", `${h9bad.layers.H.H9.status} ${h9bad.layers.H.H9.detail ?? ""}`);
@@ -669,9 +608,9 @@ if (!h6Writer) {
   const reconDir = path.join(tmp, "h9-recon", "sessions");
   mkBlockDb(reconDir, [
     [FLOW_DDL, [
-      `INSERT INTO egress_block_flow VALUES ('s4', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`,
-      `INSERT INTO egress_block_flow VALUES ('s4', 2, 'I', 'b2', 11, '${P("e", 5, "h", 8)}');`,
-      `INSERT INTO egress_block_flow VALUES ('s4', 3, 'D', 'b2', 11, '${P("e", 5, "h", 8, { reaped: true })}');`,
+      `INSERT INTO egress_block_flow VALUES ('s4', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`,
+      `INSERT INTO egress_block_flow VALUES ('s4', 2, 'I', 'b2', 11, '${P([{ start: 5, end: 8 }])}');`,
+      `INSERT INTO egress_block_flow VALUES ('s4', 3, 'D', 'b2', 11, '${P([{ start: 5, end: 8 }], { reaped: true })}');`,
     ]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s4', 'b1', 0);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s4', 10);`, `INSERT INTO egress_flow VALUES ('s4', 11);`]],
@@ -682,7 +621,7 @@ if (!h6Writer) {
   // (h) twin mismatch: the flow shows 1 live block, the state lost it → fail.
   const twinDir = path.join(tmp, "h9-twin", "sessions");
   mkBlockDb(twinDir, [
-    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s5', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`]],
+    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s5', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`]],
     [STATE_DDL, []],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s5', 10);`]],
   ]);
@@ -692,7 +631,7 @@ if (!h6Writer) {
   // (i) orphan state row: the state holds a block the flow never wrote → fail.
   const orphDir = path.join(tmp, "h9-orph", "sessions");
   mkBlockDb(orphDir, [
-    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s6', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`]],
+    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s6', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s6', 'b1', 0);`, `INSERT INTO egress_block_state VALUES ('s6', 'bX', 1);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s6', 10);`]],
   ]);
@@ -703,8 +642,8 @@ if (!h6Writer) {
   const gapDir = path.join(tmp, "h9-gap", "sessions");
   mkBlockDb(gapDir, [
     [FLOW_DDL, [
-      `INSERT INTO egress_block_flow VALUES ('s7', 1, 'I', 'b1', 10, '${P("a", 1, "c", 3)}');`,
-      `INSERT INTO egress_block_flow VALUES ('s7', 2, 'I', 'b2', 11, '${P("e", 5, "h", 8)}');`,
+      `INSERT INTO egress_block_flow VALUES ('s7', 1, 'I', 'b1', 10, '${P([{ start: 1, end: 3 }])}');`,
+      `INSERT INTO egress_block_flow VALUES ('s7', 2, 'I', 'b2', 11, '${P([{ start: 5, end: 8 }])}');`,
     ]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s7', 'b1', 0);`, `INSERT INTO egress_block_state VALUES ('s7', 'b2', 2);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s7', 10);`, `INSERT INTO egress_flow VALUES ('s7', 11);`]],
@@ -716,7 +655,7 @@ if (!h6Writer) {
   // fold forbids) → fail.
   const wmDir = path.join(tmp, "h9-wm", "sessions");
   mkBlockDb(wmDir, [
-    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s8', 1, 'I', 'b1', 99, '${P("a", 1, "c", 3)}');`]],
+    [FLOW_DDL, [`INSERT INTO egress_block_flow VALUES ('s8', 1, 'I', 'b1', 99, '${P([{ start: 1, end: 3 }])}');`]],
     [STATE_DDL, [`INSERT INTO egress_block_state VALUES ('s8', 'b1', 0);`]],
     [MSGFLOW_DDL, [`INSERT INTO egress_flow VALUES ('s8', 10);`]],
   ]);

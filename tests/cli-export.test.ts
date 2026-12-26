@@ -14,12 +14,12 @@ function makeSession(id: string, title: string, label: string | undefined): Sess
     return {
         id,
         meta: { protocol: "responses", upstreamOrigin: "https://api.openai.com/v1", title, ...(label ? { label } : {}) },
-        stats: { requests: 12, tokensSaved: 0, inputTokens: 100, cachedTokens: 0, outputTokens: 50, cacheSamples: 1, lastInputTokens: 100, contextTokens: 99000, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 12, tokensSaved: 0, inputTokens: 100, cachedTokens: 0, outputTokens: 50, cacheSamples: 1, lastInputTokens: 100, contextTokens: 99000, compressCreditTokens: 0},
         metadata: {},
         createdAt: Date.now() - 1000,
         lastSeen: Date.now(),
         state: createInitialState(),
-        pendingRetrievals: [],
+
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
@@ -79,7 +79,7 @@ test("bili export lists sessions and renders a handoff doc with summaries and or
 test("handoff preserves the latest tool call outside request pruning and across storage reloads", async () => {
     const previous = process.env.BILI_STORAGE_UNIFIED;
     try {
-        for (const mode of ["legacy", "full"]) {
+        for (const mode of ["full"]) {
             process.env.BILI_STORAGE_UNIFIED = mode;
             const dir = mkdtempSync(path.join(tmpdir(), "bili-handoff-reply-"));
             const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });

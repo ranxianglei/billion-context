@@ -36,6 +36,10 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// #4316 seq-ledger numbering / snapshot-render D-lane, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const SUMMARY = "SEQ-LEDGER-SUMMARY-SETUP-CONTEXT-FOLDED-BY-COMPRESSION-LONG-ENOUGH-FOR-KERNEL-MIN-LENGTH-CHECK";
 
@@ -205,7 +209,7 @@ async function turn(h: Harness, label: string, messages: Array<{ role: string; c
 }
 
 function refOf(s: string): number {
-    const m = /<acp tokens="\d+" type="text"(?:\s[^<>]*)?>m(\d{5})<\/acp>/.exec(s);
+    const m = /<acp dir="req" tokens="\d+" type="text"(?:\s[^<>]*)?>m(\d{5})<\/acp>/.exec(s);
     return m ? Number(m[1]) : 0;
 }
 
@@ -235,7 +239,7 @@ test("S2: snapshot-render prefix refs equal the ledger positions (ref = indexToR
             const all = JSON.parse(body).messages as Array<{ role?: unknown; content?: unknown }>;
             return all
                 .filter((m) => m.role !== "system" && typeof m.content === "string")
-                .map((m) => (m.content as string).match(/<acp tokens="\d+" type="text"(?:\s[^<>]*)?>m\d{5}<\/acp>/)?.[0] ?? "")
+                .map((m) => (m.content as string).match(/<acp dir="req" tokens="\d+" type="text"(?:\s[^<>]*)?>m\d{5}<\/acp>/)?.[0] ?? "")
                 .filter((s) => s.length > 0);
         };
         const refs3 = refsOf(out3);

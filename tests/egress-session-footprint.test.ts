@@ -15,10 +15,10 @@ delete process.env.BILI_TEST_FORCE_FULL_DDL;
 // accounting query. Retained evidence and the other session cancel in the delta.
 function footprint(db: SqliteDatabase) {
     const payloads = {
-        sessions: ["meta_json", "stats_json", "metadata_json", "kstate_json", "tail_json", "ccr_json", "orphans_json"],
+        sessions: ["meta_json", "stats_json", "metadata_json", "kstate_json", "tail_json", "orphans_json"],
         session_ext: ["value_json"],
-        egress_state: ["bytes", "sys_in"], egress_flow: ["payload", "bytes"],
-        egress_block_state: ["payload"], egress_block_flow: ["payload", "kstate_json"],
+        egress_state: ["bytes", "sys_in", "payload"], egress_flow: ["payload", "bytes"],
+        egress_block_state: ["payload"], egress_block_flow: ["payload"],
         egress_usage: ["payload"], egress_debug: ["inc_headers"],
     };
     let rows = 0;
@@ -55,9 +55,9 @@ for (const legacyTables of [false, true]) {
                     { type: "I", rid: 2, msgid: "m1", after: 1, typeTag: "text", role: "user", tokens: 2, bytes: "hello 🌊" },
                 ], 0, 2);
                 store.egressBlockAppendOps(sessionId, [{ type: "I", blockId: "b1", snapshot: {
-                    tier: 1, startMsgid: "m1", startSeq: 1, endMsgid: "m1", endSeq: 1, supersedesBlockId: null,
+                    tier: 1, coveredRanges: [{ start: 1, end: 1 }], supersedesBlockId: null,
                     active: true, reaped: false, one: null, full: '{"text":"概要","count":1}',
-                } }], "{}", 3);
+                } }], null, 3);
                 store.egressUsageAppend(sessionId, [{ type: "M", at: 4 }]);
                 store.setSessionExt(sessionId, "note", { text: "会话" });
             }

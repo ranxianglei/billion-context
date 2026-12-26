@@ -51,6 +51,10 @@ export class ClusterCounter {
   private counts = new Map<string, number>();
 
   next(baseId: string): string {
+    // #8949: the empty base ("" = "no identity yet" on the egress plane)
+    // passes through — an ordinal suffix would fabricate a positional id the
+    // host could never map back onto the right row.
+    if (baseId === "") return "";
     const n = this.counts.get(baseId) ?? 0;
     this.counts.set(baseId, n + 1);
     return n === 0 ? baseId : `${baseId}_${n}`;

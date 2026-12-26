@@ -28,7 +28,7 @@ import { egressBlockAppend, egressBlockView, diffBlockSet, type EgressBlockSnaps
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-invariants-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const db = openSqliteDatabase(path.join(hermetic, "index.db")).db;
 migrateSchema(db);
@@ -76,7 +76,7 @@ checkMessagePlane("turn 1");
 let prevBlockFlowCount = 0;
 let blockMaxPayload = 0;
 const snap = (over: Partial<EgressBlockSnapshot> = {}): EgressBlockSnapshot => ({
-    tier: 1, startMsgid: "a", startSeq: 1, endMsgid: "c", endSeq: 3, supersedesBlockId: null, active: true, reaped: false,
+    tier: 1, coveredRanges: [{ start: 1, end: 3 }], supersedesBlockId: null, active: true, reaped: false,
     one: JSON.stringify({ text: "one" }), full: JSON.stringify({ text: "full-block-content".repeat(5) }), ...over,
 });
 function checkBlockPlane(tag: string): void {
@@ -93,7 +93,7 @@ function checkBlockPlane(tag: string): void {
 }
 
 const b1 = snap();
-const b2 = snap({ tier: 2, startMsgid: "d", startSeq: 4, endMsgid: "e", endSeq: 5 });
+const b2 = snap({ tier: 2, coveredRanges: [{ start: 4, end: 5 }] });
 blockMaxPayload = Math.max(blockMaxPayload, JSON.stringify(b1).length, JSON.stringify(b2).length);
 egressBlockAppend(db, S, [{ type: "I", blockId: "blk_a", snapshot: b1 }, { type: "I", blockId: "blk_b", snapshot: b2 }], null, 1_000);
 checkBlockPlane("block turn 1");
@@ -123,7 +123,7 @@ checkBlockPlane("block fold turn");
 assert.equal(egressBlockView(db, S).size, 0, "the reaped blocks are physically gone from the live view");
 
 // turn 3: an in-place edit of a survivor — one U, state row count unchanged
-view = egressAppendTurn(db, S, [{ type: "U", rid: 6, msgid: "e", bytes: t1[4]!.text + " (edited)", role: "user" }], 3_000, { baseSeq: 8 });
+view = egressAppendTurn(db, S, [{ type: "U", rid: 6, bytes: t1[4]!.text + " (edited)", role: "user" }], 3_000, { baseSeq: 8 });
 checkMessagePlane("edit turn");
 
 // turn 4: delete the last survivor of a fold chain — the state plane shrinks

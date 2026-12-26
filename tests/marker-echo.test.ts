@@ -13,7 +13,7 @@ import { buildCompressSystemPrompt, withMarkerIntegrityNote, withSummaryBudgetNo
 import { setLogCapture } from "../src/logger.ts";
 
 const LT = "\x3c";
-const OPEN = `${LT}acp tokens="1" type="text">m00155`;
+const OPEN = `${LT}acp dir="req" tokens="1" type="text">m00155`;
 const CLOSE = `${LT}/acp>`;
 const FORGED = "📦 [ACP] Compressed m00876–m01100 → 1 block(s), ~54134 tokens saved.";
 
@@ -33,7 +33,7 @@ function makeCtx(id: string): {
         session: {
             id,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -41,7 +41,7 @@ function makeCtx(id: string): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: () => {},
     };
@@ -98,7 +98,7 @@ function makePipeSession(protocol: string): Session {
 async function drain(stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4]): Promise<string> {
     const ctx = makeCtx("marker-echo-test");
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

@@ -22,6 +22,10 @@ import { canonicalize, sha256 } from "./golden-canonical.ts";
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the legacy/shadow storage tiers, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // #2671 hermeticity (same pin as tests/storage-unified.test.ts): a developer
 // machine may set storage.unified in the real config or export the env; pin
 // BOTH tiers so every test below controls its own mode explicitly.
@@ -29,9 +33,9 @@ process.env.BILI_CONFIG_FILE = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "bili-replicas-hermetic-")),
     "no-config.json",
 );
-// Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
-// this suite needs the explicit legacy baseline (per-test legs override it).
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+// The production default is the pure-SQLite full lane (#9214); this pin keeps
+// the suite hermetic against config-file leakage (per-test legs override it).
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 
@@ -52,7 +56,7 @@ function viewDigest(view: ReturnType<typeof loadLegacyView>): string {
         lastMessages: view.lastMessages,
         lastMessagesFolded: view.lastMessagesFolded,
         pluginSnapshot: view.pluginSnapshot,
-        contentStore: view.contentStore,
+
     })));
 }
 function loadCorpusCase(dir: string, name: string, id: string, protocol: string) {
@@ -69,9 +73,9 @@ function withShadowMode<T>(fn: () => Promise<T> | T): Promise<T> | T {
     try {
         return fn();
     } finally {
-        // Restore the hermetic legacy baseline (the header pin) — deleting the
-        // var would fall back to the shadow DEFAULT and flip later legs.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        // Restore the hermetic baseline (the header pin) — deleting the var
+        // would fall back to the production default and flip later legs.
+        process.env.BILI_STORAGE_UNIFIED = "full";
     }
 }
 
@@ -223,19 +227,28 @@ test("replicas: pinned survives deleteSession GC, unpinned is swept with it", as
     });
 });
 
-test("replicas: legacy mode fails fast (501-class), explicit delete overrides pinned", async () => {
+test("replicas: persistence-disabled store fails fast (501-class), explicit delete overrides pinned", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-replicas-"));
     try {
-        // legacy mode: no env, no config — replicas must be refused.
+        // #9272: the legacy (JSON-only) lane is retired — "no unified store"
+        // now means persistence is disabled. Replicas must still be refused,
+        // loudly, there.
         const session = loadCorpusCase(dir, "deadrefs", "corpus-deadrefs", "anthropic");
-        const legacyStore = new SessionStore({ dir, debounceMs: 1, enabled: true });
-        await legacyStore.writeNow(session);
-        legacyStore.cancelAll();
-        assert.equal(legacyStore.replicasAvailable(), false);
+
+        // A baseline store (full) writes the session to disk so the legs
+        // below have something to load and flip.
+        const writer = new SessionStore({ dir, debounceMs: 1, enabled: true });
+        await writer.writeNow(session);
+        writer.cancelAll();
+
+        // Persistence disabled => no sidecar => replicas refused.
+        const disabledStore = new SessionStore({ dir, debounceMs: 1, enabled: false });
+        assert.equal(disabledStore.replicasAvailable(), false);
         // #3931 step 3: the replica surface is async (network backends) —
         // refusals surface as rejections, not sync throws.
-        await assert.rejects(legacyStore.createReplica(session.id), /legacy-only/);
-        await assert.rejects(legacyStore.listReplicas(), /legacy-only/);
+        await assert.rejects(disabledStore.createReplica(session.id), /runs without one/);
+        await assert.rejects(disabledStore.listReplicas(), /runs without one/);
+        disabledStore.closeQuietly();
 
         // Now flip the same directory into shadow mode: organic import on
         // first write brings the session into the index, and the full API
@@ -252,7 +265,7 @@ test("replicas: legacy mode fails fast (501-class), explicit delete overrides pi
             assert.equal((await store.listReplicas()).length, 0);
             assert.equal(await store.deleteReplica(pinned.cp_id), false, "second delete: gone is gone");
         });
-        legacyStore.closeQuietly();
+        writer.closeQuietly();
     } finally {
         try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows: an ephemeral stray handle must not fail CI */ }
     }

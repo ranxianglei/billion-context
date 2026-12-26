@@ -14,7 +14,7 @@ import { _resetPckProbeForTest } from "../src/pck-probe.ts";
 import { resolveRelayAffinityPck } from "../src/session-id.ts";
 import type { ConversationIdentity } from "../src/session-id.ts";
 import { parsePromptCacheRouting } from "../src/config.ts";
-import { resolvePromptCacheKey } from "../src/server/prepare-responses.ts";
+import { resolvePromptCacheKey } from "../src/server/lane-converters.ts";
 import { PCK_NOTICE_ID, dismissedUpgradeNotices, dismissUpgradeNotice, pckNoticeActive } from "../src/pck-notice.ts";
 import type { Server } from "node:http";
 

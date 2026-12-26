@@ -32,7 +32,7 @@ test("preload redirects default XDG dirs into a per-run temp tree", () => {
         PATH: process.env.PATH ?? "",
         TMPDIR: process.env.TMPDIR ?? "",
     });
-    assert.equal(mode, "legacy");
+    assert.equal(mode, "full");
     for (const dir of [data, state, cache]) {
         assert.ok(dir, "XDG dir must be set");
         assert.ok(

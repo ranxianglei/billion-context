@@ -88,7 +88,6 @@ async function drain(retries: string[], id: string): Promise<{ out: string; fetc
             { model: "gpt-5", input: [], stream: true },
             { url: "http://mock", headers: {} },
             createResponsesAdapter(),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(chunk);
         }
@@ -162,7 +161,6 @@ async function drainOpenai(first: string, retries: string[], id: string): Promis
             { model: "deepseek-chat", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "deepseek-chat", stream: true }),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(chunk);
         }
@@ -303,7 +301,6 @@ async function drainResp(
             { model: "gpt-5", input: [], stream: true },
             { url: "http://mock", headers: {} },
             createResponsesAdapter(),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(chunk);
         }

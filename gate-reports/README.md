@@ -28,7 +28,6 @@ node cell-runner.mjs --cell dsh-IC-IC-S0-CA ...          # 分发器：按格路
 node perf-baseline.mjs --runs <dir>... [--update]        # 从已完跑构建 perf 基线（跨 run 取中位数）
 node selftest.mjs                                         # 离线自检（合成数据，不碰模型）
 node selftest-{pi,codexoc,claudeomp,s1s3,s2,s4s6,s5}.mjs  # 各宿主/场景 driver 自检（同样离线合成）
-node selftest-envelope-gate.mjs [--tarball p]             # B-3/#8117: x_bili_env 拒收面探针（起真 bili 实例+stub 上游，不碰模型）
 node selftest-dsh-extensions.mjs [--tarball p]            # B-6: dsh_* 扩展剥离/透传探针（stub 上游看转发 body，不碰模型）
 node selftest-wire-matrix.mjs [--tarball p]               # 协议转换门禁: 出站线形/GA+AM 保真/#2645 pck A/B/GA stream 腿（W8）探针；含 2 条 by-design GATE-RED（非对角出站渲染未实现，跟踪不 fail）
 node selftest-fault.mjs [--tarball p]                     # fault 容错族: 5xx 透传/退化轮重试(#732/#821)/延迟注入/#4124 overflow 免责/AM thinking 剥离重试(#5998)；stub 故障注入，不碰模型

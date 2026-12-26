@@ -59,6 +59,8 @@ ACP TAGS
 
 Addressable messages in the conversation are annotated with a <acp> tag showing its reference ID, approximate token size, and content type. These tags are system metadata. NEVER echo these history tags. Use only the ref ID (e.g. m00005), never the XML wrapper.
 
+Tags appear on many but not all messages — reasoning, tool-call arguments, and structured (image) tool results are never tagged. Every message still has a ref, assigned in conversation order, so an untagged message sits between its tagged neighbors; a turn's thinking, tool call, and its result are one unit — cite a ref on any message of the unit to reference or compress the whole unit.
+
 COMPRESSION PROTOCOL (TEXT)
 
 You manage context by emitting a special trigger in your text output. When you decide a range of conversation is genuinely consumed and should be compressed into a summary, output EXACTLY this marker (the proxy intercepts and executes it; the marker is stripped from what the user sees):

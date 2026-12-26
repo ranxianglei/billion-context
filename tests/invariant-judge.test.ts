@@ -288,8 +288,8 @@ test("PR-D closure: echo family shapes in entry vs filtered exit never flag", ()
     ["case-drift (#1731)", `${prose}\n\x3cACP tokens="2" type="text"\x3em00420\x3c/ACP\x3e`, prose],
     ["typo-drift (#673)", `${prose}\n\x3cacip tokens="1"\x3em00420\x3c/acip\x3e`, prose],
     ["bare no-attrs (#1881)", `${prose}\n\x3cacp\x3em00420\x3c/acp\x3e`, prose],
-    ["degenerate close (#2190)", `${prose}\n\x3cacp tokens="2"\x3em00420\x3c/ap\x3e`, prose],
-    ["self-closing (#2348)", `${prose}\n\x3cacp tokens="2"/\x3e`, prose],
+    ["degenerate close (#2190)", `${prose}\n\x3cacp dir="req" tokens="2"\x3em00420\x3c/ap\x3e`, prose],
+    ["self-closing (#2348)", `${prose}\n\x3cacp dir="req" tokens="2"/\x3e`, prose],
     ["mangled open (#2066)", `${prose}\n\x3cacp=1\x3em00420\x3c/acp\x3e`, `${prose}\nm00420`],
     ["forged marker line (#717)", `\u{1F52E} [ACP] compressed 3 messages (saved 1200 tokens)\n${prose}`, prose],
     ["chain carrier artifact (#1634)", `${prose}\n\x3cbili-chain "x"/>\x3c/bili-chain\x3e`, `${prose}\n\x3cbili-chain "x"/>\x3c/bili-chain\x3e`],
@@ -328,23 +328,6 @@ const ccrPlaceholder = (ref: string, kind: string, tokens: string, title?: strin
 
 const truncatedTwin = (orig: string, keepPrefixChars = 40, keepSuffixChars = 40): string =>
   `${orig.slice(0, keepPrefixChars)}\n\n...[truncated for context space] — original ~999 tokens]...\n\n${orig.slice(orig.length - keepSuffixChars)}`;
-
-test("I1 CCR-stored tool result: canonical placeholder on exit matches the client's full-text twin (#4186 G2)", () => {
-  const fullText = "total 8\n" + "Fuzz 4-0: pipeline clean, suite green, regions stable, deltas recorded. ".repeat(50);
-  const entry = [
-    mk("user", "text", "run"),
-    mk("tool", "tool-result", fullText, { toolName: "shell", toolCallId: "call_t4" }),
-    mk("assistant", "text", "done"),
-  ];
-  const exit = [
-    entry[0]!,
-    mk("tool", "tool-result", ccrPlaceholder("m00010", "shell output", "4,581", "ls mod-4"), { toolName: "shell", toolCallId: "call_t4" }),
-    entry[2]!,
-  ];
-  const v = judgeInboundOutbound(entry, exit);
-  assert.equal(v.ok, true, JSON.stringify(v.violations));
-  assert.equal(v.exempt?.ccr, 1);
-});
 
 test("NEG CCR: prose merely MENTIONING the placeholder shape is not a sanctioned substitution (#1456 strict-parser gate)", () => {
   const ph = ccrPlaceholder("m00010", "shell output", "4,581", "ls mod-4");

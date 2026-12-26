@@ -1,6 +1,12 @@
 // #2791: diagnose anonymous replays only from a unique complete history
 // prefix at the resume evidence floor. Shared openers/tails do not establish
 // identity loss. Detection never adopts or changes an identified session.
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite exercises the legacy
+// lane, so it pins the plane OFF (the plane-ON refusal surface is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";

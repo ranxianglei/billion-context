@@ -15,7 +15,7 @@ import {
 
 const enc = new TextEncoder();
 function acpTag(ref: number, tokens = "0"): string {
-    return `\x3cacp tokens="${tokens}" type="text">m${String(ref).padStart(5, "0")}\x3c/acp`;
+    return `\x3cacp dir="req" tokens="${tokens}" type="text">m${String(ref).padStart(5, "0")}\x3c/acp`;
 }
 function instanceAText(): string {
     // 265 tags, refs 2040..2304 (monotonic +1), every tokens="0" — the incident shape.
@@ -193,5 +193,5 @@ test("wrapStreamWithRunawayGuard aborts on runaway: onTrip once, clean early EOF
     assert.ok(!out.toString("utf8").includes(tail), "stream must end before the post-trip tail");
     // Every forwarded byte up to the trip point is verbatim (the first N complete tag lines).
     const forwarded = out.toString("utf8");
-    assert.match(forwarded, /^\x3cacp tokens="0" type="text">m02040\x3c\/acp$/m);
+    assert.match(forwarded, /^\x3cacp dir="req" tokens="0" type="text">m02040\x3c\/acp$/m);
 });

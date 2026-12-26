@@ -47,6 +47,10 @@ import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { resolveSnapshotShadow } from "../src/knobs.ts";
 import { classifyShadowForTest } from "../src/server/snapshot-render.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// snapshot-render shadow lane (#3756/KDD #13), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #4313: tags carry an immutable `time=` wall-clock stamp minted from Date.now()
 // on turn processing; this file asserts byte-identical upstream bodies between

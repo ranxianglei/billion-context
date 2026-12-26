@@ -17,6 +17,10 @@ import { createHash } from "node:crypto";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { getSession, peekSession, _resetSessionsForTest } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// side-request isolation / fork adoption (#8206/#388), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #388: side requests (title-gen / small utility calls) share the main session
 // key but must not touch kernel state. The proxy routes them as pure passthrough
@@ -899,7 +903,7 @@ test("e2e: side request response still gets render-tag stripping (#460 contract)
         // Side request whose stream echoes a render tag (a model echoing the
         // compressed history into a title). The strip pipes must still run for
         // side requests — kernel state untouched, response hygiene intact.
-        const tagged = `title: ${LT}acp tokens="12" type="text"${GT}m00009${LT}/acp${GT}ok`;
+        const tagged = `title: ${LT}acp dir="req" tokens="12" type="text"${GT}m00009${LT}/acp${GT}ok`;
         const sse =
             `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m1", role: "assistant", usage: { input_tokens: SIDE_INPUT_TOKENS } } })}\n\n` +
             `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: tagged } })}\n\n` +
@@ -1440,8 +1444,8 @@ test("e2e: google-lane dsh side request resolves verbatim — no kernel state, n
 // config-gated tools (absorb/rule/retrieve custom names) stay out.
 test("#5765: BILI_TOOL_NAMES covers the kernel-fixed ACP names + block ops", async () => {
     const { BILI_TOOL_NAMES } = await import("../src/server/side-request.ts");
-    const { ACP_TOOL_NAMES, BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME, RETRIEVE_TOOL_NAME } = await import("acp-kernel");
-    for (const name of [...ACP_TOOL_NAMES, ...BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME, RETRIEVE_TOOL_NAME]) {
+    const { ACP_TOOL_NAMES, BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME } = await import("acp-kernel");
+    for (const name of [...ACP_TOOL_NAMES, ...BLOCK_OP_TOOL_NAMES, ABSORB_TOOL_NAME, RULE_TOOL_NAME]) {
         assert.ok(BILI_TOOL_NAMES.has(name), `${name} must be bili-owned`);
     }
 });
@@ -1455,6 +1459,14 @@ test("#8206: side request on raw key with newer legacy fork lane skips adoption 
     const dir = mkdtempSync(join(tmpdir(), "bili-side-8206-"));
     const prevUnified = process.env.BILI_STORAGE_UNIFIED;
     process.env.BILI_STORAGE_UNIFIED = "sqlite";
+    // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+    // any self-generated h_ id fails the egress_flow write). This legacy-fork-adoption
+    // side-request isolation suite exercises the LEGACY storage tier — pin egress OFF
+    // so it runs on the tier it tests. Pre-existing red on master 9e0e7afc2 (verified:
+    // fails there too, not a regression of the server-issued-identity work), same
+    // #8452 default-on collateral class as the other pinned legacy suites.
+    const prevEgress = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const store = new SessionStore({ dir, enabled: true, debounceMs: 0 });
     _setStoreForTest(store);
 
@@ -1621,6 +1633,8 @@ test("#8206: side request on raw key with newer legacy fork lane skips adoption 
         _setStoreForTest(new SessionStore({ enabled: false }));
         if (prevUnified === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = prevUnified;
+        if (prevEgress === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgress;
         rmrf(dir);
     }
 });

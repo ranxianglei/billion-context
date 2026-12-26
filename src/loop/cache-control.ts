@@ -165,6 +165,23 @@ export function pinClientMessageMarks(
     return merged;
 }
 
+/** #8949: client cache breakpoints ride a per-message sidecar
+ *  (BiliMessage.cacheControl, set by anthropicToCore). The codec's cacheControls
+ *  map is keyed by the MINTED id, which on the egress plane collapses to "" and
+ *  never matches the stamped r<rid> -- so the map alone drops every client
+ *  breakpoint. Rebuild the id-keyed map from the sidecar against the OUTBOUND
+ *  (stamped) ids so pinning + coreToAnthropic see the client's real
+ *  breakpoints. Per-message: no key to collapse. */
+export function clientCacheControlsFromSidecars(
+    msgs: { id: string; cacheControl?: unknown }[],
+): Map<string, unknown> {
+    const controls = new Map<string, unknown>();
+    for (const m of msgs) {
+        if (m.cacheControl !== undefined) controls.set(m.id, m.cacheControl);
+    }
+    return controls;
+}
+
 export function stampAnthropicSystemCacheControl(systemOut: AnthropicRequestBody["system"], ours = true): AnthropicRequestBody["system"] {
     if (knobNoCacheControl()) return systemOut;
     if (!ours) return systemOut;

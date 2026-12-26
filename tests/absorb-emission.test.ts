@@ -23,7 +23,7 @@ import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
 
 const LT = "\x3c";
 const GT = ">";
-const TAG = (ref: string, tokens = 177) => `${LT}acp tokens="${tokens}" type="text">${ref}${LT}/acp>`;
+const TAG = (ref: string, tokens = 177) => `${LT}acp dir="req" tokens="${tokens}" type="text">${ref}${LT}/acp>`;
 
 // The production hybrid emission (opencode session ses_efe4cfcbdffe,
 // 2026-10-03): the absorb tool call written as chat-template text in the
@@ -47,8 +47,8 @@ function makeCtx(id: string): {
         session: {
             id,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
+
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -78,7 +78,7 @@ function sseFromStrings(parts: string[]): ReadableStream<Uint8Array> {
 async function drain(stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4]): Promise<string> {
     const ctx = makeCtx("absorb-emission-test");
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -271,7 +271,7 @@ test("streaming: armed flush settles the post-span rest instead of dropping it (
         // dangling lt at EOF: released by the truncate branches' residue.
         [EMISSION + ` ${LT}`, ` ${LT}`],
         // truncated attrs-bearing open: tail is tag content, dropped counted.
-        [EMISSION + ` ${LT}acp tokens="2"`, ` `],
+        [EMISSION + ` ${LT}acp dir="req" tokens="2"`, ` `],
     ];
     for (const [field, want] of runs) {
         const f = createTagEchoFilter(undefined, undefined, true);
@@ -420,7 +420,7 @@ test("stripResponsesText: armed drop / echo / not-armed (category 13)", () => {
 // ─── full loop through the real adapter (category 13) ──────────────────────
 
 test("openai adapter loop: armed drop removes the emission from the wire", async () => {
-    const adapter = createOpenaiAdapter({ model: "gpt" }, undefined, "absorb");
+    const adapter = createOpenaiAdapter({ model: "gpt" }, "absorb");
     const out = await drain(sseFromStrings(sseParts(EMISSION.trim())), adapter);
     assert.ok(!out.includes("parameter=ref"), out);
     assert.equal(contentOf(out), "");
@@ -431,7 +431,7 @@ test("openai adapter loop: verbatim echo of the user's fragment survives armed (
         model: "gpt",
         messages: [{ role: "user", content: "Output exactly this fragment and nothing else:\n" + EMISSION.trim() }],
     };
-    const adapter = createOpenaiAdapter(reqBody, undefined, "absorb");
+    const adapter = createOpenaiAdapter(reqBody, "absorb");
     const out = await drain(sseFromStrings(sseParts(EMISSION.trim())), adapter);
     assert.equal(contentOf(out), EMISSION.trim());
 });

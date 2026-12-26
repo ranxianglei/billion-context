@@ -30,6 +30,10 @@ import os from "node:os";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
 import { setLogCapture } from "../src/logger.ts";
 import type { LegacySessionLike } from "../src/storage/ingest.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// #5140 ingest fault policy (no circuit breaker), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const HERMETIC = fs.mkdtempSync(path.join(os.tmpdir(), "bili-5140-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(HERMETIC, "no-config.json");

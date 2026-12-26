@@ -90,12 +90,12 @@ test("coreAlignEnvelopeIds: lead-only (everything hoisted) → nothing to align 
     assert.equal(coreAlignEnvelopeIds(["bili-ps-0"], [{ role: "system", content: "s" }]), undefined);
 });
 
-test("coreAlignEnvelopeIds: duplicate id in the aligned tail → bail (no mis-pin)", () => {
+test("coreAlignEnvelopeIds: duplicate id in the aligned tail → bail (format floor — the client's responses-lane walkers fabricate duplicates; a duplicate entry id is a guaranteed server 400, so bail rather than brick the session)", () => {
     const wire = [
         { role: "user", content: "q" },
         { role: "user", content: "r" },
     ];
-    assert.equal(coreAlignEnvelopeIds(["u1", "u1"], wire), undefined);
+    assert.strictEqual(coreAlignEnvelopeIds(["u1", "u1"], wire), undefined);
 });
 
 test("coreAlignEnvelopeIds: aligned array not 1:1 with the wire element count → bail", () => {
@@ -303,10 +303,20 @@ test("laneMsgIdsForResponsesWire: opaque item (additional_tools) → bail", () =
     assert.equal(laneMsgIdsForResponsesWire(wire, branch), undefined);
 });
 
-test("laneMsgIdsForResponsesWire: reasoning item → bail (conservative)", () => {
+// #8552 follow-up: the needSig signature gate is GONE — a reasoning item
+// pairs positionally with the assistant entry that owns its thinking, signed
+// or not. The old bail pin false-positived on models emitting UNSIGNED
+// thinking (qwen4-35b-a3b): the legitimate turn degraded to h_ ids and the
+// #8452 egress gate rejected it. An unsigned thinking-only entry still
+// yields no candidate at all (the keepSigned projection — structural bail,
+// covered by tests/pi-msgids-8098.test.ts).
+test("laneMsgIdsForResponsesWire: reasoning item rides the positional assistant candidate (no signature gate)", () => {
     const wire = [{ type: "reasoning", summary: [{ type: "summary_text", text: "hmm" }] }];
     const branch = [{ type: "message", id: "a1", message: { role: "assistant", content: [{ type: "text", text: "hmm" }] } }];
-    assert.equal(laneMsgIdsForResponsesWire(wire, branch), undefined);
+    assert.deepEqual(laneMsgIdsForResponsesWire(wire, branch), ["a1"]);
+    // Negative direction: no assistant candidate at all → structural bail.
+    const unsignedThinkingOnly = [{ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "thinking", thinking: "t" }] } }];
+    assert.equal(laneMsgIdsForResponsesWire(wire, unsignedThinkingOnly), undefined);
 });
 
 test("coreAlignEnvelopeIds: responses 1:1 with lead system → element ids (lead dropped)", () => {
@@ -319,9 +329,9 @@ test("coreAlignEnvelopeIds: responses multi-part user splits into N cores → pe
     assert.deepEqual(coreAlignEnvelopeIds(["u0"], wire), ["u0"]);
 });
 
-test("coreAlignEnvelopeIds: responses duplicate id in the tail → bail (no mis-pin)", () => {
+test("coreAlignEnvelopeIds: responses duplicate id in the tail → bail (format floor — duplicates are a guaranteed server 400; the SERVER assigns identity on full-resend instead)", () => {
     const wire = [{ type: "message", role: "user", content: "q" }, { type: "message", role: "user", content: "r" }];
-    assert.equal(coreAlignEnvelopeIds(["u1", "u1"], wire), undefined);
+    assert.strictEqual(coreAlignEnvelopeIds(["u1", "u1"], wire), undefined);
 });
 
 test("resolveEnvelopeIds: responses full-resend pairs the branch → element-aligned host ids", () => {

@@ -55,6 +55,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { buildCorpus, CODEWORDS, gateRolloutCfg } from "./plugin-lanes.mjs";
+import { logFirstMatch, logUnknownTools, readJsonl, readLines } from "./bounded-read.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const WORK = process.env.CACHE_LANES_WORK || path.join(process.env.WORKDIR || process.cwd(), "cache-lanes");
@@ -113,11 +114,6 @@ function hashStr(s) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
   return Math.abs(h);
 }
-function readJsonl(file) {
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, "utf8").split("\n").filter(Boolean)
-    .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // MARK_RE: full deterministic codeword on a TITLE line (plugin-lanes discipline).
 const S = (i) => `S${String(i + 1).padStart(2, "0")}`;
@@ -173,7 +169,23 @@ async function runLane() {
   // decision; the proxy re-reads config only on restart (Lane P rule).
   const biliProviders = { [recUrl]: { models: Object.fromEntries(MODEL_IDS.map((m) => [m, { context: BIG_WINDOW, output: 4096 }])) } };
   const biliJson = path.join(xdgConfig, "billion-context", "billion-context.json");
-  const laneCfg = () => ({ providers: biliProviders, compress: { preserveRecentTokens: 0 }, ...gateRolloutCfg() });
+  // Ruling c83607bbb (PR #8674): the egress plane refuses ANONYMOUS requests.
+  // This lane IS the anonymous prefix-affinity lane (#309) — its pi host
+  // deliberately loads no bili plugin, so no identity header can ever exist
+  // and the lane cannot opt into the plane by sending one. Pin the ruling's
+  // own escape hatch (rollout.features.egressPlane=false) at the CONFIG tier —
+  // the env tier never reaches the lane proxies (cleanEnv strips BILI_* by
+  // design, 2026-11-16 gate run 3) — so the lane keeps measuring what it
+  // exists for: folded-steady-state cache stability. The egress-gated features
+  // gateRolloutCfg() may have forced on (msgid plane) go inert with
+  // the plane off; snapshotRender/msgid rollouts stay as the gate set them.
+  const rc = gateRolloutCfg();
+  const laneCfg = () => ({
+    providers: biliProviders,
+    compress: { preserveRecentTokens: 0 },
+    ...rc,
+    rollout: { features: { ...(rc.rollout?.features ?? {}), egressPlane: false } },
+  });
   fs.mkdirSync(path.dirname(biliJson), { recursive: true });
   fs.writeFileSync(biliJson, JSON.stringify(laneCfg(), null, 2));
   fs.writeFileSync(path.join(laneDir, "work", "corpus.md"), buildCorpus(CORPUS_TOKENS));
@@ -280,11 +292,11 @@ async function runLane() {
   };
 
   const lineCount = () => {
-    try { return fs.readFileSync(recOut, "utf8").trim().split("\n").filter(Boolean).length; }
+    try { return readLines(recOut).filter((l) => l !== "").length; }
     catch { return 0; }
   };
   const linesAfter = (from) => {
-    const all = String(fs.existsSync(recOut) ? fs.readFileSync(recOut, "utf8") : "").trim().split("\n").filter(Boolean);
+    const all = readLines(recOut).filter((l) => l !== "");
     return all.slice(from).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   };
   const reqMaxSoFar = () => readJsonl(recOut).filter((r) => r.tag === "req")
@@ -331,7 +343,7 @@ async function runLane() {
     }
     fs.writeFileSync(path.join(laneDir, "turn-t3.txt"), t3.out || "");
     record("t3 completes", t3.ok, t3.why.slice(0, 160));
-    const foldLog = /acp-compress-obs\] shrink (\d+)%/.exec(fs.existsSync(biliLog) ? fs.readFileSync(biliLog, "utf8") : "");
+    const foldLog = logFirstMatch(biliLog, /acp-compress-obs\] shrink (\d+)%/);
     record("small window fired the fold before the steady turns", afterFold > 0 && afterFold <= foldCap,
       `${afterFold} bytes forwarded under small window vs raw ${rawFiber}${foldLog ? ` (log: shrink ${foldLog[1]}%)` : ""}`);
 
@@ -399,8 +411,7 @@ async function runLane() {
     record("lane driver", false, String(e).slice(0, 400));
   }
 
-  const logTxt = fs.existsSync(biliLog) ? fs.readFileSync(biliLog, "utf8") : "";
-  const unknownTool = (logTxt.match(/unknown tool "[^"]+"/gi) || []).slice(0, 3);
+  const unknownTool = logUnknownTools(biliLog, 3);
   record("no unknown-tool loops", unknownTool.length === 0, unknownTool.join(" | "));
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   await stopProxy();

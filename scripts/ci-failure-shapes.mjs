@@ -3,7 +3,14 @@
 // without spawning the suite (same precedent as scripts/live-files.mjs, #3182);
 // the runner stays the only place these feed a process.exit.
 //
-// Five shapes, in priority order:
+// Six shapes, in priority order:
+//   'test-timeout'   — at least one entry carries failureType 'testTimeoutFailure':
+//                      the per-test bound (--test-timeout) fired, i.e. a test
+//                      hung past the cap (#7819 stopgap). Checked FIRST so a
+//                      timeout's cancelled tail (fail=0/cancelled>0 — the #3665
+//                      drain signature) can never be drained green by #4212's
+//                      DRAIN-PASS on a merge gate. NEVER retried: the hang
+//                      reproduces (#7819: same files, same shards, days apart).
 //   'swallowed'      — a top-level `not ok <file.test.ts>` whose only payload is
 //                      `error: 'test failed'`: the child DIED silently (OOM kill,
 //                      worker death, race exit under concurrency) and node --test
@@ -135,7 +142,32 @@ export function countNotOkEntries(output) {
     return { lock, timing, other };
 }
 
+// The #7819 hang shape: the per-test bound (--test-timeout) fired at least
+// once. node emits `failureType: 'testTimeoutFailure'` inside the failing
+// entry's YAML block — on 24+ the entry line is the test NAME, on 22.24.0 it
+// was the FILE (observed; newer 22.x may differ). Walking back to the
+// nearest not-ok line names the hung thing either way, and the quoting is
+// not pinned: 'x', "x" and bare all match, so a future reporter change
+// cannot silently re-open the DRAIN-PASS masking hole (review finding).
+export function extractTimeoutFailures(output) {
+    const lines = output.split(/\r?\n/);
+    const found = new Set();
+    for (let i = 0; i < lines.length; i++) {
+        if (!/failureType:\s*['"]?testTimeoutFailure\b/.test(lines[i])) continue;
+        for (let j = i - 1; j >= 0 && i - j <= 30; j--) {
+            const m = lines[j].match(/^\s*not ok \d+ - (.+?)(\s+# SKIP.*)?\s*$/);
+            if (m) {
+                found.add(m[1].trim());
+                break;
+            }
+        }
+    }
+    return [...found];
+}
+
 export function classifyPhaseFailure(output, baseToFile) {
+    const timeouts = extractTimeoutFailures(output);
+    if (timeouts.length > 0) return { kind: "test-timeout", names: timeouts, count: timeouts.length };
     const swallowed = extractSwallowedFiles(output, baseToFile);
     if (swallowed.length > 0) return { kind: "swallowed", files: swallowed };
     const counts = extractTapCounts(output);
@@ -196,7 +228,7 @@ export function extractDrainCancelledTests(output) {
         const m = lines[i].match(/^not ok \d+ - (.+?)\s*$/);
         if (!m) continue;
         const window = lines.slice(i, i + 20).join("\n");
-        if (!/failureType:\s*'cancelledByParent'/.test(window)) continue;
+        if (!/failureType:\s*['"]?cancelledByParent\b/.test(window)) continue;
         found.add(m[1].trim());
     }
     return [...found];
@@ -217,6 +249,15 @@ export function describeDrainPass(first, retry, cancelledTests, eventName) {
 }
 
 export function describeRetryOutcome(verdict) {
+    if (verdict.kind === "test-timeout") {
+        return (
+            `the retry hit the hung-test signature (${verdict.count} test(s) timed out: ` +
+            `${verdict.names.join(", ")}) -> on this code the hang is DETERMINISTIC, not a runner ` +
+            `condition (the first attempt may have shown a different shape; the timeout can surface ` +
+            `on the retry alone). #7819 stopgap: fix the named test — rerunning will burn the same ` +
+            `window again)`
+        );
+    }
     if (verdict.kind === "cancelled-drain") {
         return (
             `retry on the SAME runner reproduced the identical zero-assertion-failure drain ` +

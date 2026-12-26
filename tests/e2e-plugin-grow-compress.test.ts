@@ -38,6 +38,13 @@ process.env.XDG_STATE_HOME = path.join(xdgRoot, "state");
 process.env.XDG_CACHE_HOME = path.join(xdgRoot, "cache");
 process.env.XDG_DATA_HOME = path.join(xdgRoot, "data");
 process.env.XDG_CONFIG_HOME = path.join(xdgRoot, "config");
+// #9442: plugin-lane grow-and-compress E2E, NOT the egress plane. eg-on mints
+// refs only from the egress store's rid stamp; this hermetic suite disables the
+// store, so with the plane ON the #8991 identity gate 500s the first turn
+// (egress_store_missing) and prescribes "set BILI_ROLLOUT_EGRESS_PLANE=0". Pin the
+// plane OFF (seq-ledger-pr3.test.ts pattern) — the #9442 report notes this suite is
+// eg-off green.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");

@@ -11,7 +11,6 @@
 //     named, count-bounded exemption list — chain checkpoint / acp_summary
 //     carriers (outbound-injected, or inbound-ECHOED by stateful hosts, which
 //     match their own twin by identity), policy reasoning drops,
-//     CCR-stored tool results (canonical placeholder substitutes
 //     the client's full text, #4186), emergency-truncation twins (kernel
 //     prefix+marker+suffix clip of the same message, #4186).
 //   I2 (fold): all divergence is confined to [earliest-fold-start, end); the
@@ -50,7 +49,7 @@
 // Pure: no I/O, no mutation. `judgeInboundOutbound` never throws on well-formed
 // input; the runtime wrapper records events only and never blocks traffic.
 
-import { parseStoredPlaceholder, type CompressionState, type CoreMessage } from "acp-kernel";
+import { type CompressionState, type CoreMessage } from "acp-kernel";
 import { openaiToCore, anthropicToCore, responsesToCore, googleToCore } from "acp-kernel/wire";
 import { log as loggerLog } from "./logger.js";
 import { invariantJudgeEnabled } from "./knobs.js";
@@ -58,10 +57,15 @@ import { normalizeEchoArtifacts } from "./loop/tag-echo-filter.js";
 import { collectSeparatorManifest, SeparatorManifest, separatorProvenanceSet, type SeparatorSlot } from "./server/responses-ordering.js";
 import { isSeparatorCoreShaped, separatorCoreProvenance } from "./server/responses-separator.js";
 
-// `<acp tokens="N" type="T">ref</acp>`; angle brackets hex-escaped per KDD#2.
-// An optional leading newline is consumed too — the renderer injects the tag on
-// its own line, so leaving it behind would false-positive every re-tagged turn.
-const RENDER_TAG_RE = /\n?\x3cacp\s[^>]*\x3e[\s\S]*?\x3c\/acp\x3e/g;
+// The sanctioned-clip proof and its two regexes live in a dependency-free leaf.
+// The judge's I1 legal-diff reuses isTruncatedTwinText here; keeping the proof
+// in a leaf (it imports nothing) means any consumer can reuse it without
+// importing the judge — whose transitive closure loops back into storage/
+// (judge → loop/tag-echo-filter → codex-compact → session → persist →
+// storage/store), so a consumer→judge edge could close a runtime ESM cycle.
+// (Note: #8921's armed U-gate is now SOURCE-based — it keys on the kernel's
+// truncation latch, not on this byte-shape proof — see storage/egress-record.ts.)
+import { RENDER_TAG_RE, TRUNCATION_LINE_RE, isTruncatedTwinText } from "./truncation-twin.js";
 const CHAIN_TAG_PREFIX = "\x3cbili-chain ";
 const SUMMARY_MARKER = "[Compressed conversation section]";
 // #4401: plugin-lane folds (KDD#7/#1567) ride their summary in the client's own
@@ -101,7 +105,7 @@ export interface JudgeVerdict {
   total: number;
   violations: Violation[];
   /** Named-exemption volume consumed this request (#3842 count-bounded list). */
-  exempt?: { carrier: number; reasoning: number; ccr: number; truncate: number };
+  exempt?: { carrier: number; reasoning: number; truncate: number };
   /** Entry cells excused as fold-covered by host state (#4401). */
   covered?: number;
   /** Egress lane the verdict came from — main first-send vs loop round-2+. */
@@ -114,12 +118,12 @@ interface JudgeOptions {
   // Carriers are few per request; a wider gap than this before the next stable
   // match reads as a rewrite, not an injection. Default 4.
   maxCarrierGap?: number;
-  // #3842 named exemptions are COUNT-BOUNDED: carrier/reasoning/ccr volume
+  // #3842 named exemptions are COUNT-BOUNDED: carrier/reasoning volume
   // beyond this per request is itself a violation signal (a defect dressing up
   // as exemptions), even when every stable message matched. Default 128 — with
   // host coverage state, legitimate riding-pair volume is bounded out of the
   // ledger by 2 x |coveredIds| (see the exemption ledger below), so only
-  // unbounded carrier/reasoning/ccr volume reaches this cap.
+  // unbounded carrier/reasoning volume reaches this cap.
   maxExempt?: number;
   // #4241: when set (a finite number >= 0), THIS turn's outbound prefix was
   // server-rendered (snapshot-render lane) — the raw inbound prefix is NOT a
@@ -211,38 +215,16 @@ function isSummaryCarrier(m: CoreMessage): boolean {
   return t.includes(SUMMARY_MARKER) || m.id.startsWith("acp_summary") || isCompressReceipt(m);
 }
 
-// #4186 G2: CCR-stored tool results ride outbound as canonical placeholders
-// while the inbound twin is still the client's full text. Recognized via the
-// kernel's STRICT whole-body parser (#1456 discipline) — never a substring scan.
-function isCcrStoredResult(m: CoreMessage): boolean {
-  return m.contentType === "tool-result" && parseStoredPlaceholder(m.text ?? "") !== null;
-}
-
-// #4186 G3: emergency truncation (kernel truncateLargeToolOutputs) clips an old
-// message to prefix + marker line + suffix. Marker line shape mirrors
-// kernel/src/truncate-tools.ts:109 — the token blurb after the marker may drift,
-// the "...[truncated for context space]..." line does not. Non-global on purpose:
-// at most one marker per message (the kernel skips already-truncated text).
-const TRUNCATION_LINE_RE = /\n\.\.\.\[truncated for context space\][^\n]*\n/;
-
 function isTruncationExit(m: CoreMessage): boolean {
   return TRUNCATION_LINE_RE.test(m.text ?? "");
 }
 
-// Directional structural proof that b is the sanctioned clip of a: b must be
-// prefix(a) + marker + suffix(a), strictly shorter. A fabricated or rewritten
-// body containing the marker fails the containment check and stays flagged.
+// #4186 G3: the CoreMessage wrapper around the shared leaf proof
+// (truncation-twin.ts isTruncatedTwinText). The judge's I1 legal-diff list
+// sanctions this clip as a legal attribution diff. (#8921's armed U-gate is now
+// SOURCE-based — it keys on the kernel's truncation latch, not on this proof.)
 function isTruncatedTwin(a: CoreMessage, b: CoreMessage): boolean {
-  const bt = b.text ?? "";
-  const m = TRUNCATION_LINE_RE.exec(bt);
-  if (!m) return false;
-  const at = a.text ?? "";
-  if (!at || at.length <= bt.length) return false;
-  const strip = (s: string): string => s.replace(RENDER_TAG_RE, "").trim();
-  const pre = strip(bt.slice(0, m.index));
-  const post = strip(bt.slice(m.index + m[0].length));
-  const na = strip(at);
-  return pre.length > 0 && post.length > 0 && na.startsWith(pre) && na.endsWith(post);
+  return isTruncatedTwinText(a.text ?? "", b.text ?? "");
 }
 
 function fp(m: CoreMessage): string {
@@ -430,7 +412,6 @@ function isSanctionedLineFormStubTwin(a: CoreMessage, b: CoreMessage): boolean {
 function stableEqual(a: CoreMessage, b: CoreMessage): boolean {
   if (a.role !== b.role || a.contentType !== b.contentType) return false;
   if (a.contentType === "tool-call" && a.toolName && b.toolName && a.toolName !== b.toolName) return false;
-  if (a.contentType === "tool-result" && isCcrStoredResult(b)) return true; // #4186 G2
   if (isTruncatedTwin(a, b)) return true; // #4186 G3
   if (a.contentType === "tool-call" && isCompressToolName(a.toolName) && isCompressToolName(b.toolName)) {
     if (isSanctionedCompressTwin(a, b)) return true; // #4401/#5866 array form
@@ -724,8 +705,7 @@ export function judgeInboundOutbound(
   }
 
   // The named exemptions are COUNT-BOUNDED (#3842): the ledger is the whole
-  // outbound exempt volume (carriers + policy reasoning drops + ccr
-  // placeholders), independent of matching — a defect mass-producing exempt-
+  // outbound exempt volume (carriers + policy reasoning drops
   // looking elements surfaces even when every stable message matched.
   const carrierExempt = exit.filter(isCarrier).length;
   // #4401 review follow-up: riding compress pairs are structurally bounded by
@@ -740,14 +720,13 @@ export function judgeInboundOutbound(
   const pairCeiling = coveredIds ? 2 * coveredIds.size : 0;
   const pairExcess = Math.max(0, pairVolume - pairCeiling);
   const reasoningExempt = exit.filter(isReasoning).length;
-  const ccrExempt = exit.filter(isCcrStoredResult).length;
   const truncateExempt = exit.filter(isTruncationExit).length;
-  const exemptTotal = (carrierExempt - pairVolume) + pairExcess + reasoningExempt + ccrExempt + truncateExempt;
+  const exemptTotal = (carrierExempt - pairVolume) + pairExcess + reasoningExempt + truncateExempt;
   if (exemptTotal > maxExempt) {
     violations.push({
       kind: "exemption-overflow",
       index: -1,
-      detail: `named-exemption volume ${exemptTotal} exceeds cap ${maxExempt} (carrier=${carrierExempt} pairExcess=${pairExcess} reasoning=${reasoningExempt} ccr=${ccrExempt} truncate=${truncateExempt})`,
+      detail: `named-exemption volume ${exemptTotal} exceeds cap ${maxExempt} (carrier=${carrierExempt} pairExcess=${pairExcess} reasoning=${reasoningExempt} truncate=${truncateExempt})`,
     });
   }
 
@@ -763,7 +742,7 @@ export function judgeInboundOutbound(
     total,
     ...(covered > 0 ? { covered } : {}),
     violations,
-    exempt: { carrier: carrierExempt, reasoning: reasoningExempt, ccr: ccrExempt, truncate: truncateExempt },
+    exempt: { carrier: carrierExempt, reasoning: reasoningExempt, truncate: truncateExempt },
     ...(renderLane ? { renderLane: true } : {}),
   };
 }
@@ -860,9 +839,9 @@ function defaultSink(sessionId: string | undefined, lane: "main" | "loop"): Sink
       // #4862: label by the invariant that actually fired — an I3 pairing
       // violation on a non-folded request must not read as "I1".
       const inv = head.kind === "unpaired-tool-call" || head.kind === "unpaired-tool-result" ? 3 : v.folded ? 2 : 1;
-      loggerLog("warn", `${where} I${inv} violation: ${head.kind} @${head.index} — ${head.detail} (${v.violations.length} finding(s), matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} ccr=${v.exempt.ccr} truncate=${v.exempt.truncate}` : ``})`);
+      loggerLog("warn", `${where} I${inv} violation: ${head.kind} @${head.index} — ${head.detail} (${v.violations.length} finding(s), matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} truncate=${v.exempt.truncate}` : ``})`);
     } else {
-      loggerLog("debug", `${where} clean ${v.folded ? "fold" : "growth"} verdict: matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} ccr=${v.exempt.ccr} truncate=${v.exempt.truncate}` : ``}`);
+      loggerLog("debug", `${where} clean ${v.folded ? "fold" : "growth"} verdict: matched ${v.matched}/${v.total}${v.covered ? `, covered ${v.covered}` : ``}${v.exempt ? `, exempt carrier=${v.exempt.carrier} reasoning=${v.exempt.reasoning} truncate=${v.exempt.truncate}` : ``}`);
     }
   };
 }

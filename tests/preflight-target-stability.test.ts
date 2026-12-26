@@ -46,7 +46,7 @@ for (const mode of ["unchanged", "equivalent", "direct", "persistence", "covered
         if (previousStorage === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = previousStorage;
     });
-    process.env.BILI_STORAGE_UNIFIED = "legacy";
+    process.env.BILI_STORAGE_UNIFIED = "full";
     const dir = mkdtempSync(join(tmpdir(), "preflight-race-"));
     const writer = new SessionStore({ dir, enabled: true });
     await writer.writeNow(fresh);

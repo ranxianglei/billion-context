@@ -1,15 +1,16 @@
 import type { CoreMessage } from "acp-kernel";
 import { injectResponsesDeveloperMessage, type ResponseInputItem, type ResponsesProjection } from "acp-kernel/wire";
 import { keepResponseId as knobKeepResponseId } from "../knobs.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
+import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { createSseFramer } from "../sse-util.js";
+import { createSseFramer, sseEventData } from "../sse-util.js";
+import { prependResponsesTextTag, shiftResponsesCitation } from "../server/acp-tag-wire.js";
 import { extractResponsesTextTriggers, PROXY_TOOL_NAMES } from "../compress-tool.js";
 import type { BiliMessage } from "acp-kernel/wire";
 import type {
@@ -45,6 +46,17 @@ const LEGACY_MARKER_MESSAGE_ID_PREFIX = "marker-";
 
 function proxyMessageItemId(outputIndex: number): string {
     return `${PROXY_MESSAGE_ID_PREFIX}${Date.now()}-${outputIndex}`;
+}
+
+// #9470: reasoning-item ids bili mints. The provider form is `rs_*` (opaque
+// provider-issued ids, adapter header #242), so locally minted reasoning
+// items ride the same `rs_` prefix — the Codex backend's id validation is
+// prefix-shaped (WC-015/#2374: message ids must begin with "msg"), and an
+// upstream-shaped `rs_` prefix is the safe analogue for reasoning items.
+const PROXY_REASONING_ID_PREFIX = "rs_proxy_";
+
+function proxyReasoningItemId(outputIndex: number): string {
+    return `${PROXY_REASONING_ID_PREFIX}${Date.now()}_${outputIndex}`;
 }
 
 function isBiliMessageId(id: unknown): id is string {
@@ -99,18 +111,9 @@ export function sanitizeResponsesInputIds(input: unknown): void {
     }
 }
 
-/**
- * Responses input flattens a mixed assistant turn (text + tool calls) into
- * separate items, so the whitespace-only text deltas SGLang/vllm-class models
- * emit before tool calls land as standalone 1-2 token message items (omp
- * serializes exactly this shape). Left alone, every one gets an acp render
- * tag — a 42-token wrapper around pure whitespace — and burns a message ref
- * the model later has to reason about. Content-free by definition, so drop
- * them before projection; deterministic per request, keeping refs stable.
- */
-export function dropWhitespaceResponsesMessages(input: unknown): number {
-    if (!Array.isArray(input)) return 0;
-    let dropped = 0;
+function whitespaceDroppableIndices(input: unknown): number[] {
+    const dropped: number[] = [];
+    if (!Array.isArray(input)) return dropped;
     for (let i = input.length - 1; i >= 0; i--) {
         const rec = input[i] as Record<string, unknown>;
         if (rec === null || typeof rec !== "object") continue;
@@ -149,11 +152,51 @@ export function dropWhitespaceResponsesMessages(input: unknown): number {
         // tag wrapping a real ref over real content keeps the message alive;
         // only tag-over-nothing is droppable.
         if (text !== undefined && stripRenderTags(text).trim() === "") {
-            input.splice(i, 1);
-            dropped++;
+            dropped.push(i);
         }
     }
-    return dropped;
+    return dropped.reverse();
+}
+
+/**
+ * Responses input flattens a mixed assistant turn (text + tool calls) into
+ * separate items, so the whitespace-only text deltas SGLang/vllm-class models
+ * emit before tool calls land as standalone 1-2 token message items (omp
+ * serializes exactly this shape). Left alone, every one gets an acp render
+ * tag — a 42-token wrapper around pure whitespace — and burns a message ref
+ * the model later has to reason about. Content-free by definition, so drop
+ * them before projection; deterministic per request, keeping refs stable.
+ */
+export function dropWhitespaceResponsesMessages(input: unknown): number {
+    if (!Array.isArray(input)) return 0;
+    const dropped = whitespaceDroppableIndices(input);
+    for (let i = dropped.length - 1; i >= 0; i--) input.splice(dropped[i], 1);
+    return dropped.length;
+}
+
+/**
+ * Same decision as dropWhitespaceResponsesMessages, but reports the dropped
+ * item indices (ascending) WITHOUT mutating — callers that carry a PARALLEL
+ * per-item array (the msgid envelope, src/msgid-pin.ts) must shrink it in
+ * lockstep: the responses lane pins ids positionally, so a dropped item
+ * whose id survives desynchronizes the two arrays and the FULL-form check
+ * in runStage0 re-classifies the request as a TAIL delta — every id after
+ * the hole mis-pins and the fold anchor row loses its identity downstream.
+ */
+export function dropWhitespaceResponsesMessageIndices(input: unknown): number[] {
+    return whitespaceDroppableIndices(input);
+}
+
+/** Shrink a POSITIONAL per-item id array in lockstep with dropped items:
+ *  the responses lane pins msgids by index (src/msgid-pin.ts applyMsgIdPin),
+ *  so every dropped item index must remove exactly the id at that position —
+ *  an id array that outlives its item desynchronizes the two arrays and the
+ *  FULL-form check in runStage0 (declaredIds.length === msgs.length) then
+ *  misreads the request as a TAIL delta, mis-pinning every id after the hole.
+ *  Pure: the input array is never mutated. */
+export function shrinkParallelMsgIds(ids: readonly unknown[], droppedIdx: readonly number[]): unknown[] {
+    const drop = new Set(droppedIdx);
+    return ids.filter((_item, i) => !drop.has(i));
 }
 
 const RENDER_TAG_RE = new RegExp("\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\x3e[^\x3c]*\x3c\\/" + ACP_NAME_ALT + "\x3e|\x3c" + ACP_NAME_ALT + "\\s[^\x3e]*\\/\x3e", "g");
@@ -178,6 +221,24 @@ function rewriteRefEvent(type: string, obj: Record<string, unknown>, mapped: Map
 
 function rebuildResponsesEvent(type: string, obj: Record<string, unknown>): Buffer {
     return Buffer.from(`event: ${type}\ndata: ${JSON.stringify(obj)}\n\n`, "utf8");
+}
+
+function mapResponsesCitationFrames(frame: Buffer, edit: (obj: Record<string, unknown>) => boolean): Buffer {
+    let changed = false;
+    const output = frame.toString("utf8").replace(/[^]*?(?:\r?\n){2}/g, (event) => {
+        const data = sseEventData(event);
+        if (data === null) return event;
+        let obj: Record<string, unknown>;
+        try {
+            obj = JSON.parse(data);
+        } catch {
+            return event;
+        }
+        if (typeof obj?.type !== "string" || !edit(obj)) return event;
+        changed = true;
+        return rebuildResponsesEvent(obj.type, obj).toString("utf8");
+    });
+    return changed ? Buffer.from(output) : frame;
 }
 
 async function* iterSseEvents(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
@@ -225,7 +286,7 @@ function extractDataLine(rawEvent: string): string | null {
     return parts.length ? parts.join("\n") : null;
 }
 
-function buildMessageItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
+export function buildMessageItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
     const item = { type: "message", id: itemId, role: "assistant", content: [] as unknown[] };
     const part = { type: "output_text", text: "" };
     const doneItem = {
@@ -241,6 +302,35 @@ function buildMessageItemSequence(itemId: string, outputIndex: number, text: str
             `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", item_id: itemId, output_index: outputIndex, content_index: 0, delta: text })}\n\n`,
             `event: response.output_text.done\ndata: ${JSON.stringify({ type: "response.output_text.done", item_id: itemId, output_index: outputIndex, content_index: 0, text })}\n\n`,
             `event: response.content_part.done\ndata: ${JSON.stringify({ type: "response.content_part.done", item_id: itemId, output_index: outputIndex, content_index: 0, part: { type: "output_text", text } })}\n\n`,
+            `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: outputIndex, item: doneItem })}\n\n`,
+        ].join(""),
+        "utf8",
+    );
+}
+
+// #9470: the reasoning-channel twin of buildMessageItemSequence. The #9036
+// wire anchor rides a reasoning item (OpenCode renders reasoning items folded
+// — a text block interleaves with the tool-call grouping), so the anchor's
+// SSE sequence is the reasoning-summary lifecycle: item added (empty summary)
+// -> summary part added -> summary text delta/done -> part done -> item done
+// (whole summary carried). Same six-event shape as a message item, with the
+// reasoning item's summary carrier (summary_text parts) instead of a message
+// item's content carrier (output_text parts).
+export function buildReasoningItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
+    const item = { type: "reasoning", id: itemId, summary: [] as unknown[] };
+    const part = { type: "summary_text", text: "" };
+    const doneItem = {
+        type: "reasoning",
+        id: itemId,
+        summary: [{ type: "summary_text", text }],
+    };
+    return Buffer.from(
+        [
+            `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: outputIndex, item })}\n\n`,
+            `event: response.reasoning_summary_part.added\ndata: ${JSON.stringify({ type: "response.reasoning_summary_part.added", item_id: itemId, output_index: outputIndex, summary_index: 0, part })}\n\n`,
+            `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", item_id: itemId, output_index: outputIndex, summary_index: 0, delta: text })}\n\n`,
+            `event: response.reasoning_summary_text.done\ndata: ${JSON.stringify({ type: "response.reasoning_summary_text.done", item_id: itemId, output_index: outputIndex, summary_index: 0, text })}\n\n`,
+            `event: response.reasoning_summary_part.done\ndata: ${JSON.stringify({ type: "response.reasoning_summary_part.done", item_id: itemId, output_index: outputIndex, summary_index: 0, part: { type: "summary_text", text } })}\n\n`,
             `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: outputIndex, item: doneItem })}\n\n`,
         ].join(""),
         "utf8",
@@ -284,16 +374,23 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, notes?: string[]): CompressLoopAdapter {
+export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem: string = "", extraDeveloperSections: readonly string[] = []): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
+    let citedText: { tag: string; itemId: unknown; outputIndex: number; contentIndex: number } | undefined;
     let terminalRaw: Buffer | null = null;
     let terminalKind: string | null = null;
     // #440: response.failed with no preceding response.created is an orphan that
     // crashes strict clients (codex) — same class as the anthropic gap (#413).
     let createdForwarded = false;
     let createdRespId: string | null = null;
+    // #9382: wire response-id tracking for the responses delta lane. Each
+    // upstream `response.created` carries the server-minted response id; the
+    // last one of a turn is what the next client turn CONTINUEs from
+    // (previous_response_id). Collected ONLY from real upstream events — the
+    // ensureCreated() fallback id (resp-proxy-*) is never a valid wire tail.
+    const wireResponseIds: string[] = [];
     // m00885: the client request bytes as shipped (user messages included,
     // kernel prompt section excluded) — buildRequest runs before parseStream,
     // so the filters below can echo-check an emission-shaped span against it.
@@ -309,7 +406,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     };
 
     return {
-        buildRequest(coreMessages, systemPrompt, requestBody) {
+        buildRequest(coreMessages, requestBody) {
             shippedRequestText = JSON.stringify(requestBody);
             const customToolCallIds = new Set<string>();
             for (const m of coreMessages) {
@@ -330,14 +427,18 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 inputItems = coreToResponses(coreMessages, customToolCallIds);
             }
             inputItems = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(inputItems));
-            const devParts = projection && projection.systemParts.length > 0
-                ? [...projection.systemParts, systemPrompt]
-                : [systemPrompt];
-            const withDev = injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(devParts), projection?.headRole ?? "developer");
-            const finalInput = notes && notes.length > 0
-                ? [...withDev, ...notes.map((text) => ({ type: "message" as const, role: "user" as const, content: text }))]
-                : withDev;
-            const rebuilt: Record<string, unknown> = { ...requestBody, input: finalInput };
+            // #9229/#9376: flow-table authority — the system head renders as
+            // the single developer section the steady wire sent (byte-identical
+            // head across main and fold round, #6922 seam parity). No dynamic
+            // fallback: "" (the table's truth: no system) injects nothing.
+            // #9389: the forged summaries ride INSIDE the same head section the
+            // steady wire sent (head bytes first, digest after), so the round-2
+            // render stays byte-identical to prepare (#6922 seam parity).
+            const headSections = [flowSystem, ...extraDeveloperSections].filter((s) => s.length > 0);
+            const withDev = headSections.length > 0
+                ? injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(headSections), projection?.headRole ?? "developer")
+                : inputItems;
+            const rebuilt: Record<string, unknown> = { ...requestBody, input: withDev };
             // #1954: same as the HTTP path — warn when we strip a non-empty
             // chain ref, since a delta continuation then loses its history silently.
             if (!knobKeepResponseId()) {
@@ -349,7 +450,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             return rebuilt;
         },
 
-        async *parseStream(upstream, round) {
+        async *parseStream(upstream, round, opts) {
             const pending = new Map<string, FunctionCallBuffer>();
             // #6056: resolve a buffered ACP function_call by its event identifiers.
             // The primary key is the item id, but Copilot rotates function_call item
@@ -487,7 +588,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (type === "response.created" || type === "response.in_progress") {
                     if (type === "response.created") {
                         const resp = obj.response as Record<string, unknown> | undefined;
-                        if (resp && typeof resp.id === "string") createdRespId = resp.id;
+                        if (resp && typeof resp.id === "string") {
+                            createdRespId = resp.id;
+                            wireResponseIds.push(resp.id);
+                        }
                         if (round === 1) createdForwarded = true;
                     }
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
@@ -755,6 +859,56 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
         emitText(delta) {
             return buildMessageItemSequence(proxyMessageItemId(outputIndex), outputIndex++, delta);
         },
+        // #9470: the #9036 wire anchor rides the reasoning channel (a folded
+        // thinking pane), never a text block — see buildReasoningItemSequence.
+        emitReasoning(delta) {
+            return buildReasoningItemSequence(proxyReasoningItemId(outputIndex), outputIndex++, delta);
+        },
+        // #8920: splice the record-time acp tag into the first output_text.delta so it
+        // leads the item. Responses assembles content by output_index, so a separate
+        // emitText(tag) item would render AFTER the text (see core.ts flushOut).
+        spliceTagIntoFirstText(tag, frame) {
+            let edited = false;
+            const result = mapResponsesCitationFrames(frame, (obj) => {
+                if (edited || obj.type !== "response.output_text.delta" || typeof obj.delta !== "string" || !obj.delta) return false;
+                citedText = { tag, itemId: obj.item_id, outputIndex: Number(obj.output_index ?? 0), contentIndex: Number(obj.content_index ?? 0) };
+                obj.delta = tag + obj.delta;
+                edited = true;
+                return true;
+            });
+            return edited ? this.citeTextSnapshot!(result) : null;
+        },
+        citeTextSnapshot(frame) {
+            const anchor = citedText;
+            if (!anchor) return frame;
+            return mapResponsesCitationFrames(frame, (obj) => {
+                const cite = (part: Record<string, unknown> | undefined, id: unknown, index: number, content: number) => {
+                    const same = anchor.itemId !== undefined && id !== undefined ? anchor.itemId === id : anchor.outputIndex === index;
+                    if (!same || anchor.contentIndex !== content || typeof part?.text !== "string" || !part.text) return false;
+                    prependResponsesTextTag(part, anchor.tag);
+                    return true;
+                };
+                const citeItem = (item: Record<string, unknown> | undefined, index: number) => item?.type === "message" &&
+                    Array.isArray(item.content) && item.content.some((part, content) => part?.type === "output_text" && cite(part, item.id, index, content));
+                const index = Number(obj.output_index ?? 0);
+                const content = Number(obj.content_index ?? 0);
+                if (obj.type === "response.output_text.annotation.added") {
+                    const same = anchor.itemId !== undefined && obj.item_id !== undefined ? anchor.itemId === obj.item_id : anchor.outputIndex === index;
+                    return same && anchor.contentIndex === content && shiftResponsesCitation(obj.annotation, anchor.tag.length);
+                }
+                if (obj.type === "response.output_text.done") return cite(obj, obj.item_id, index, content);
+                if (obj.type === "response.content_part.done") {
+                    const part = obj.part as Record<string, unknown> | undefined;
+                    return part?.type === "output_text" && cite(part, obj.item_id, index, content);
+                }
+                if (obj.type === "response.output_item.done") return citeItem(obj.item as Record<string, unknown> | undefined, index);
+                if (obj.type === "response.completed") {
+                    const response = obj.response as { output?: unknown } | undefined;
+                    return Array.isArray(response?.output) && response.output.some(citeItem);
+                }
+                return false;
+            });
+        },
 
         emitToolCall(call) {
             const buf = buildFunctionCallEvents(call, `fc-proxy-${Date.now()}-${outputIndex}`, outputIndex);
@@ -829,6 +983,18 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         extractTextTriggers(text) {
             return extractResponsesTextTriggers(text);
+        },
+
+        // #9382: wire response-id tracking for the responses delta lane (mirrors
+        // the anthropic adapter's threadTailId/threadResponseIds). The proxy
+        // records the last observed upstream response id as the session wire
+        // tail; the next client turn's CONTINUE references it via
+        // previous_response_id. Only real upstream ids (see wireResponseIds).
+        threadTailId() {
+            return wireResponseIds.length > 0 ? wireResponseIds[wireResponseIds.length - 1] : undefined;
+        },
+        threadResponseIds() {
+            return [...wireResponseIds];
         },
     };
 }

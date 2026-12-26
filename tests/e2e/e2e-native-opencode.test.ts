@@ -41,6 +41,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { assertPortDead } from "../port-race.js";
 import { dataDirName } from "../../src/paths.js";
+import { DatabaseSync } from "node:sqlite";
 
 const OC_BIN = process.env.E2E_OC_BIN ?? "opencode";
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -514,41 +515,95 @@ function sessionFiles(ctx: Ctx): { file: string; parsed: SessionFile }[] {
   return out;
 }
 
-/** Whether one persisted session file carries at least one compressed block. */
-function hasPersistedBlocks(s: { parsed: SessionFile }): boolean {
-  const blocks = s.parsed.payload?.state?.blocks;
-  return (
-    blocks !== undefined &&
-    blocks !== null &&
-    Object.keys(blocks as Record<string, unknown>).length >= 1
-  );
+
+
+/**
+ * Egress-on (index-only) sessions persist to the SQLite `sessions` core table
+ * in <sessions>/index.db, NOT to a legacy JSON envelope. Returns each persisted
+ * session's id + pluginAgent binding. metadata_json is the session metadata
+ * object (pluginAgent lives there); namespace is the denormalized agent column
+ * (defaults to "proxy") and serves as a fallback binding source.
+ */
+function persistedSessions(ctx: Ctx): { sessionId: string; pluginAgent: string | undefined }[] {
+  const dbPath = path.join(ctx.xdg.data, dataDirName(), "sessions", "index.db");
+  if (!fs.existsSync(dbPath)) return [];
+  let db: InstanceType<typeof DatabaseSync> | null = null;
+  const out: { sessionId: string; pluginAgent: string | undefined }[] = [];
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db
+      .prepare("SELECT session_id, namespace, metadata_json FROM sessions")
+      .all() as { session_id?: string; namespace?: string; metadata_json?: string }[];
+    for (const row of rows) {
+      if (!row.session_id) continue;
+      let pluginAgent: string | undefined;
+      try {
+        const md = JSON.parse(row.metadata_json ?? "{}") as { pluginAgent?: unknown };
+        if (typeof md.pluginAgent === "string") pluginAgent = md.pluginAgent;
+      } catch {
+        /* corrupt metadata → fall back to namespace */
+      }
+      if (pluginAgent === undefined && row.namespace !== undefined && row.namespace !== "proxy") {
+        pluginAgent = row.namespace;
+      }
+      out.push({ sessionId: row.session_id, pluginAgent });
+    }
+  } catch {
+    /* db locked / mid-write / not created yet */
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
 }
 
 /**
- * #3269: bounded wait for the fold's blocks to land on disk. Per-turn saves
- * are debounced (~500ms) and the client exits before that window elapses, so
- * the final state lands during the proxy's graceful-shutdown flush — whose
- * duration is unbounded under CI load (signal delivery, connection drain,
- * fsync). A fixed post-SIGTERM sleep raced exactly this (same commit
- * red→green on rerun). Poll for the on-disk postcondition instead; proxy
- * death alone is NOT success — a crashed proxy dies unflushed and must fail
- * loudly with diagnostics.
+ * The durable postcondition for an egress-on (index-only) session: the fold's
+ * summary blocks land in the SQLite block ledger (<sessions>/index.db →
+ * egress_block_state), NOT in a legacy JSON envelope. The egress plane is
+ * DEFAULT-ON (knobs.ts egressPlaneGateOn, 2026-12-09 owner ruling) and
+ * egress-on sessions persist index-only, so the JSON envelope writer never
+ * carries these blocks — an envelope-based check can never observe them.
+ * #3269 still applies: per-turn saves are debounced (~500ms) and the client
+ * exits before that window, so the final state lands during the proxy's
+ * graceful-shutdown flush; poll the ledger instead of assuming a fixed sleep.
  */
+function persistedBlockCount(ctx: Ctx): number {
+  const dbPath = path.join(ctx.xdg.data, dataDirName(), "sessions", "index.db");
+  if (!fs.existsSync(dbPath)) return 0;
+  let db: InstanceType<typeof DatabaseSync> | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db
+      .prepare("SELECT COUNT(*) AS n FROM egress_block_state")
+      .get() as { n?: number | bigint } | undefined;
+    return Number(row?.n ?? 0);
+  } catch {
+    return 0; // db locked / mid-write / not created yet — keep polling
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 async function waitForPersistedBlocks(ctx: Ctx, timeoutMs: number): Promise<void> {
   const started = Date.now();
   for (;;) {
-    const sessions = sessionFiles(ctx);
-    if (sessions.some(hasPersistedBlocks)) return;
+    const n = persistedBlockCount(ctx);
+    if (n >= 1) return;
     if (Date.now() - started > timeoutMs) {
       const livePids = instanceRecords(ctx)
         .map((rec) => rec.pid)
         .filter((pid): pid is number => typeof pid === "number" && pid > 0 && pidAlive(pid));
       assert.fail(
-        `no persisted session carried compressed blocks after ${timeoutMs}ms ` +
-          `(got ${sessions.length} session file(s), live proxy pids: [${livePids.join(",")}])\n` +
-          `sessions:\n${
-            sessions.map((s) => `${path.basename(s.file)}: ${JSON.stringify(s.parsed).slice(0, 240)}`).join("\n") || "(none)"
-          }\n` +
+        `no compressed block landed in the egress block ledger after ${timeoutMs}ms ` +
+          `(egress_block_state rows: ${n}, live proxy pids: [${livePids.join(",")}])\n` +
           `bili.log tail:\n${biliLog(ctx).split("\n").slice(-30).join("\n") || "(empty)"}`,
       );
     }
@@ -643,11 +698,21 @@ if (checkOnly) {
       );
 
       await stopProxiesGracefully(ctx);
-      const sessions = sessionFiles(ctx);
-      assert.ok(sessions.length >= 1, "proxy must persist the session");
+      // egress-on (index-only) sessions persist to the SQLite `sessions` core
+      // table in <sessions>/index.db, not the legacy JSON envelope — check both.
+      const envelopeSessions = sessionFiles(ctx);
+      const indexSessions = persistedSessions(ctx);
       assert.ok(
-        sessions.every((s) => s.parsed.payload?.metadata?.pluginAgent === "opencode"),
-        `sessions must bind pluginAgent=opencode, got ${JSON.stringify(sessions.map((s) => s.parsed.payload?.metadata?.pluginAgent))}`,
+        envelopeSessions.length >= 1 || indexSessions.length >= 1,
+        "proxy must persist the session",
+      );
+      assert.ok(
+        envelopeSessions.every((s) => s.parsed.payload?.metadata?.pluginAgent === "opencode"),
+        `sessions must bind pluginAgent=opencode, got ${JSON.stringify(envelopeSessions.map((s) => s.parsed.payload?.metadata?.pluginAgent))}`,
+      );
+      assert.ok(
+        indexSessions.every((s) => s.pluginAgent === "opencode"),
+        `sessions must bind pluginAgent=opencode, got ${JSON.stringify(indexSessions.map((s) => s.pluginAgent))}`,
       );
     },
   );

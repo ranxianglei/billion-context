@@ -44,18 +44,11 @@ export function defaultConfig(
     absorb: {
       enabled: false,
       toolName: "absorb",
-      // Raised 1000 → 4000 (issue #352): lossless CCR takes over large-result
-      // handling; absorb's forced distillation only fires above the new bar.
+      // Raised 1000 → 4000 (issue #352): forced distillation only fires on
+      // the largest results.
       minToolTokens: 4000,
       contextThresholdPct: 0,
       excludeTools: [],
-    },
-    ccr: {
-      enabled: false,
-      toolName: "acp_retrieve",
-      minToolTokens: 4000,
-      excludeTools: [],
-      maxHeadChars: 96,
     },
   };
   return {
@@ -68,7 +61,6 @@ export function defaultConfig(
     absorb: overrides.absorb
       ? { ...base.absorb, ...overrides.absorb }
       : base.absorb,
-    ccr: overrides.ccr ? { ...base.ccr, ...overrides.ccr } : base.ccr,
   };
 }
 
@@ -93,6 +85,11 @@ export function validateConfig(config: Config): string[] {
     errors.push(
       "bandBaseLimit must be a positive number not below modelContextLimit (pre-reservation window for the nudge percentage bands)",
     );
+  }
+  // #8432: turn-aligned folding is an opt-in boolean mode. Absent/false = the
+  // legacy path (byte-identical); only an explicit non-boolean is a wiring bug.
+  if (config.turnAligned !== undefined && typeof config.turnAligned !== "boolean") {
+    errors.push("turnAligned must be a boolean when set (#8432 turn-aligned folding)");
   }
   if (config.nudge.minContextLimitPct > config.nudge.maxContextLimitPct) {
     errors.push(
@@ -181,23 +178,6 @@ export function validateConfig(config: Config): string[] {
         config.rules.maxRuleChars < 1)
     ) {
       errors.push("rules.maxRuleChars must be >= 1");
-    }
-  }
-  if (config.ccr) {
-    if (config.ccr.enabled && !config.ccr.toolName) {
-      errors.push("ccr.toolName must be a non-empty string when enabled");
-    }
-    if (
-      !Number.isFinite(config.ccr.minToolTokens) ||
-      config.ccr.minToolTokens < 0
-    ) {
-      errors.push("ccr.minToolTokens must be >= 0");
-    }
-    if (
-      !Number.isFinite(config.ccr.maxHeadChars) ||
-      config.ccr.maxHeadChars < 0
-    ) {
-      errors.push("ccr.maxHeadChars must be >= 0");
     }
   }
   return errors;

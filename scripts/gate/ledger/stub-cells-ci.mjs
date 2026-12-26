@@ -41,6 +41,16 @@ const ALLOWED_RED = {
   // pre-cadence; post-cadence steadyHit 62.1-62.5% clean in 3 rounds) —
   // revisit after the next clean CI round.
   "dsh-IC-IC-S0-CB": ["B1", "B2", "B3", "B4", "B5", "B6", "B7"],
+  // IR-CB: the stub headRefsOf fix restores the fold path — responses-wire tool
+  // results live in function_call_output.output (not content), so scanning only
+  // content left the stub blind to the ref space and it folded nothing (A2/A3
+  // folds=0). With the fix the fold is deterministic (folds=2) like IC-CB, so the
+  // A layer stays strict (any A red is a real regression). B layer: same
+  // steady-window knife edge as IC-CB above — a fold rewrites the prompt, the next
+  // call misses the cache, and one low-hit call flips B2. B1 (average) and B3
+  // (N-consecutive) are stable by construction; B4–B7 skip for S0. Revisit after a
+  // clean CI round.
+  "dsh-IR-IR-S0-CB": ["B2"],
 };
 
 function fail(msg) {

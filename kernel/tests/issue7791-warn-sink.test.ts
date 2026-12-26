@@ -68,9 +68,13 @@ const SHORT = mk([
 ]);
 
 // Same session, but the host's fold view is only the head (the applyView /
-// render-view split documented on ProcessTurnInput): islands clear the gate on
-// the view while every projection endpoint dies on it — units advertised then
-// zeroed. This is the shape that must still be reported.
+// render-view split documented on ProcessTurnInput). Pre-#9316 the kernel built
+// the ranges on the larger view and screened on this head, so a unit cleared the
+// gate on the view then died at the screen on the head — units advertised then
+// zeroed. #9316 builds on the applyView too, so this shape now judges the head
+// directly: its only non-recent message (u0, 3000 chars) sits below the
+// 5000-char merge gate, leaving genuinely nothing to advertise and no
+// unexplained zeroing to report.
 const LONG = mk([
   ["u0", "user", 3000], ["a1", "assistant", 3000],
   ["u2", "user", 3000], ["a3", "assistant", 3000],
@@ -90,18 +94,28 @@ test("#7791: the same short conversation stays silent on the legacy console leg"
   assert.deepEqual(consoleLines, [], "the narrowing applies to the default leg too");
 });
 
-test("#7791: units that clear the gate and then die at the screen DO warn, through the sink", () => {
+test("#7791: the scan/applyView mismatch no longer emits a spurious funnel-zero diagnostic (#9316)", () => {
   const { delivered, consoleLines } = runTurn(LONG, { withSink: true, applyView: LONG_HEAD });
-  assert.equal(delivered.length, 1, `expected exactly one diagnostic, got ${delivered.length}`);
-  assert.match(delivered[0]!, /^\[acp-kernel\] screenRecommendedUnits funnel zeroed with material present/);
-  assert.match(delivered[0]!, /merged unit\(s\) cleared the gate but died at screen/, "the line names the killing stage");
+  // Pre-#9316 the kernel BUILT on the larger scan (LONG) and SCREENED on the
+  // smaller applyView (LONG_HEAD): a unit cleared the gate on LONG, then its
+  // boundary refs died at the screen on LONG_HEAD via a silent BoundaryNotFound
+  // → the funnel-zero diagnostic fired (delivered=1). #9316 builds on the
+  // applyView too, so build and screen judge the same array. LONG_HEAD's only
+  // non-recent message (u0, 3000 chars) sits below the 5000-char merge gate, so
+  // there is genuinely nothing to advertise — and nothing unexplained to warn
+  // about. The warn-routing mechanism itself stays covered by the direct
+  // warnScreenDrop / screenRecommendedUnits cases below. Reverting the #9316 fix
+  // restores the funnel-zero line and fails this test.
+  assert.deepEqual(delivered, [], "the mismatch zeroing is now explained, not a fault");
   assert.deepEqual(consoleLines, [], "nothing reaches the process console once a sink is wired");
 });
 
-test("#7791: an unwired core keeps the legacy console.warn leg byte-identical", () => {
+test("#7791: the unwired core stays silent on the mismatch shape too (#9316)", () => {
   const { consoleLines } = runTurn(LONG, { withSink: false, applyView: LONG_HEAD });
-  assert.equal(consoleLines.length, 1, "legacy callers still see the diagnostic");
-  assert.match(consoleLines[0]!, /^\[acp-kernel\] screenRecommendedUnits funnel zeroed with material present/);
+  // Same #9316 fix on the legacy console.warn leg: build judges the applyView,
+  // the fold view has nothing compressible, and no spurious funnel-zero line is
+  // emitted. Reverting the fix restores the line and fails this test.
+  assert.deepEqual(consoleLines, [], "no spurious funnel-zero diagnostic once build judges the applyView (#9316)");
 });
 
 test("#7791: the screen-drop budget is per sink, not module-global", () => {

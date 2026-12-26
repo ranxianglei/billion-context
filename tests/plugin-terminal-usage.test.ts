@@ -15,9 +15,29 @@ import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 
 process.env.NODE_ENV = "test";
+// This suite asserts the NON-egress usage-accounting path. The egress plane is
+// ON by default (3da8707ea) and tags every response delta with an
+// `<acp dir="res" ...>mNNNNN</acp>` ref, which breaks the harness's exact frame
+// matching (readThrough(initial) never sees the untagged frame) and wedges the
+// stream until the client aborts. Pin egress OFF so the suite tests what it
+// asserts; dedicated egress coverage lives under tests/egress-*.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const root = mkdtempSync(join(tmpdir(), "bili-terminal-usage-"));
 test.after(() => rmSync(root, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = root;
+
+// A harness that wedges before it returns (e.g. the proxy stops forwarding the
+// first frame, so readThrough(initial) never settles) leaks its two listening
+// servers, and node:test's timeout cannot interrupt a suspended async fn — the
+// per-test finally never runs and the whole file hangs. Register every server
+// here and force-close them in a file-level after hook so a wedged test can
+// never keep the event loop alive.
+const spawnedServers: http.Server[] = [];
+test.after(() => {
+    for (const s of spawnedServers) {
+        try { s.closeAllConnections?.(); s.closeIdleConnections?.(); s.close(); } catch { /* best effort */ }
+    }
+});
 
 interface StatusResponse {
     sessionId: string;
@@ -71,10 +91,20 @@ async function harness(terminal: Record<string, unknown>, late = "") {
     const upstreamUrl = `http://127.0.0.1:${addr.port}`;
     const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: upstreamUrl, routes: { [upstreamUrl]: { models: { "terminal-test": { context: 400000 } } } }, modelContextLimit: 400000, kernelConfig: defaultConfig(400000), compress: { injectTool: true, injectNudge: true }, promptCache: { routing: "auto" }, sessionHeader: "x-acp-session", log: false, debug: false, passthrough: false, autoUpdate: false, mitm: { enabled: false, domains: [] } } as ProxyOptions);
     await once(proxy, "listening");
+    spawnedServers.push(upstream, proxy);
     const paddr = proxy.address();
     assert(paddr && typeof paddr === "object");
     const origin = `http://127.0.0.1:${paddr.port}`;
-    const response = await fetch(`${origin}/bili/${upstreamUrl}/v1/responses`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "terminal-usage" }, body: JSON.stringify({ model: "terminal-test", stream: true, input: [{ role: "user", content: "first original ".repeat(250) }], max_output_tokens: 1024 }) });
+    // The stub upstream holds the stream open until BOTH barriers release, so a
+    // proxy that stops forwarding a frame would wedge readThrough() forever. And
+    // because node:test's timeout cannot interrupt a suspended async fn, the
+    // finally/close below would never run and the two servers would leak — hanging
+    // the whole file. Abort the client fetch on a timer (just under the 10s test
+    // timeout) so a wedge surfaces as a fast failure that still runs cleanup.
+    const ac = new AbortController();
+    const abortTimer = setTimeout(() => ac.abort(), 9000);
+    abortTimer.unref?.();
+    const response = await fetch(`${origin}/bili/${upstreamUrl}/v1/responses`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "terminal-usage" }, body: JSON.stringify({ model: "terminal-test", stream: true, input: [{ role: "user", content: "first original ".repeat(250) }], max_output_tokens: 1024 }), signal: ac.signal });
     assert.equal(response.status, 200);
     assert(response.body);
     const reader = response.body.getReader();
@@ -107,11 +137,14 @@ async function harness(terminal: Record<string, unknown>, late = "") {
         finish: async () => { endStream.release(); await drain(); assert.equal(wire, initial + terminalFrame + late); },
         upstreamEnded: () => upstreamEnded,
         close: async () => {
+            clearTimeout(abortTimer);
             sendTerminal.release(); endStream.release();
-            await drain();
+            ac.abort();
+            await drain().catch(() => {});
             store.cancelAll();
             const closed = Promise.all([once(proxy, "close"), once(upstream, "close")]);
-            proxy.close(); proxy.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.();
+            proxy.close(); proxy.closeAllConnections?.(); proxy.closeIdleConnections?.();
+            upstream.close(); upstream.closeAllConnections?.(); upstream.closeIdleConnections?.();
             await closed;
         },
     };

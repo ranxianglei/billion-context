@@ -81,8 +81,19 @@ function startMockChatRelay(state: RelayState): http.Server {
                 state.lastDemandBytes = bytes;
                 state.sinceDemand = 0;
                 state.compressCalls++;
-                const from = refIds[2]!;
-                const to = refIds[refIds.length - 10]!;
+                // Pick a fold window with a width floor instead of blindly
+                // starting at refIds[2]: early rounds have few refs, and the
+                // kernel rejects a span smaller than compress.minCompressRange
+                // (1000 chars in this test) as "range too small to compress",
+                // which this mock counts as a failed compress tool call.
+                // Keep `to` 10 slots before the end so the window stays clear
+                // of the kernel's protected recent zone (~8 messages), and
+                // widen `from` backwards up to 4 slots to guarantee a
+                // compressible-width range whenever enough history exists.
+                const toIdx = refIds.length - 10;
+                const fromIdx = Math.max(0, toIdx - 4);
+                const from = refIds[fromIdx]!;
+                const to = refIds[toIdx]!;
                 res.write(
                     sseLine({
                         id: "g1",

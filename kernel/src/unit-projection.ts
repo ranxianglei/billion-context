@@ -22,10 +22,16 @@ import {
 import type { LatestProtected } from "./protected.js";
 import {
   buildIntegrityPre,
-  computeIntegrityWithdrawals,
+  buildIntegrityScope,
+  computeIntegrityWithdrawalsScoped,
 } from "./turn-integrity.js";
-import type { IntegrityPre } from "./turn-integrity.js";
+import type {
+  IntegrityPre,
+  IntegrityScope,
+} from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
+import { classifyTurnMessages } from "./turn-anchors.js";
+import { defaultCountTokens } from "./tokenize.js";
 import {
   adjustBoundariesForToolPairs,
   buildToolPairExtremes,
@@ -80,8 +86,10 @@ export interface UnitProjectionInput {
   warnings?: string[];
   /** #5337 option A: per-pass O(n) derivations shared by every unit screened
    *  against the SAME (messages, state, config) triple — build once with
-   *  {@link buildProjectionShared}. Omitted callers (the single-shot
-   *  apply/report paths) compute inline exactly as before. */
+   *  {@link buildProjectionShared}. #8434: screen, report AND apply all pass
+   *  it now, so the turn-aligned classification cannot drift between the
+   *  advertise and execute sides; the inline fallbacks below remain for
+   *  standalone projections only. */
   shared?: ProjectionShared;
   /** #5789 recovery ladder (internal): nested block ids kept ACTIVE even
    *  though they sit inside the span — the merge proceeds without consuming
@@ -120,6 +128,7 @@ export interface UnitProjection {
   withdrawnIds: Set<string>;
   splitTurnCount: number;
   splitPairCount: number;
+  splitRunCount: number;
   targetTier: CompressionTier;
   outputTier: CompressionTier;
   isBlockBoundary: boolean;
@@ -135,6 +144,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   let withdrawnIds = new Set<string>();
   let splitTurnCount = 0;
   let splitPairCount = 0;
+  let splitRunCount = 0;
 
   // #5337 option A: optional per-pass derivations (see buildProjectionShared).
   // Every use site below falls back to the legacy inline computation when the
@@ -519,21 +529,33 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // kept-visible and cannot strand its turn's reasoning (#564 reverse-split
     // residue, billion-context#5531). Merges already model post-fold coverage
     // through foldedRef ∪ survivingCoverage and stay untouched.
-    const initial = computeIntegrityWithdrawals(
+    const initial = integrityWithdrawals(
       input.messages,
       foldedRef,
-      shared?.integrityPre,
+      shared,
       isMerge ? undefined : input.preExistingCoverage,
     );
     splitTurnCount = initial.splitTurnCount;
     splitPairCount = initial.splitPairCount;
+    splitRunCount = initial.splitRunCount;
     if (initial.withdrawn.size > 0) {
       const splitDesc = [
         splitTurnCount > 0 ? `${splitTurnCount} turn(s)` : null,
         splitPairCount > 0 ? `${splitPairCount} tool call/result pair(s)` : null,
+        splitRunCount > 0 ? `${splitRunCount} assistant run boundary(ies)` : null,
       ]
         .filter((part): part is string => part !== null)
         .join(" and ");
+      // Cause-aware description: cite only the integrity rules this fold
+      // actually threatens (a turn/pair split vs. an assistant-run merge), so
+      // the fatal and warning never name a cause that did not trigger.
+      const turnOrPair = splitTurnCount > 0 || splitPairCount > 0;
+      const causeText = [
+        turnOrPair ? "a visible tool-call must keep its reasoning run and its results" : null,
+        splitRunCount > 0 ? "two assistant turns may never merge into one run" : null,
+      ]
+        .filter((c): c is string => c !== null)
+        .join(", and ");
       if (!isMerge) {
         withdrawnIds = initial.withdrawn;
         for (const id of initial.withdrawn) effectiveMessageIds.delete(id);
@@ -545,13 +567,13 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
               kind: "split",
               degradable: true,
               error: new Error(
-                `Range would split ${splitDesc} at the protected-zone boundary: a visible tool-call must keep its reasoning run and its results (strict providers reject a rebuilt request that lost either). Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone.`,
+                `Range would split ${splitDesc}: ${causeText} (strict providers reject a rebuilt request that breaks these). ${turnOrPair ? "Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone." : "Fold a range that keeps the two assistant turns apart instead."}`,
               ),
             },
           });
         }
         warnings.push(
-          `Withdrawn ${beforeWithdraw - filteredIds.length} message(s) from compression range to keep ${splitDesc} intact (visible tool-call would lose its reasoning run or its results).`,
+          `Withdrawn ${beforeWithdraw - filteredIds.length} message(s) from compression range to keep ${splitDesc} intact (${causeText}).`,
         );
       } else {
         const unfoldable = new Set<string>(
@@ -576,10 +598,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
           const recheck = new Set(effectiveMessageIds);
           for (const id of unfolded) recheck.delete(id);
           for (const id of survivingCoverage) recheck.add(id);
-          current = computeIntegrityWithdrawals(
+          current = integrityWithdrawals(
             input.messages,
             recheck,
-            shared?.integrityPre,
+            shared,
+            undefined,
           ).withdrawn;
         }
         if (stuck || current.size > 0) {
@@ -740,10 +763,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
               let clean = false;
               let check = new Set(checkBase);
               for (let guard = 0; guard < 8; guard++) {
-                const w = computeIntegrityWithdrawals(
+                const w = integrityWithdrawals(
                   input.messages,
                   check,
-                  shared?.integrityPre,
+                  shared,
+                  undefined,
                 ).withdrawn;
                 if (w.size === 0) {
                   clean = true;
@@ -876,6 +900,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       withdrawnIds,
       splitTurnCount,
       splitPairCount,
+      splitRunCount,
       targetTier,
       outputTier,
       isBlockBoundary,
@@ -921,8 +946,19 @@ export interface ProjectionShared {
   toolPairExtremes: Map<string, [number, number]>;
   /** Last visible user anchor (drives the #3953 truncation warning note). */
   anchorMessage: CoreMessage | undefined;
+  /** #8432 turn-aligned: raw ids of mid-turn user appends ("steers") —
+   *  carved from fold ranges like protected exchanges. Undefined when
+   *  turnAligned is off (zero cost on the default path). Immutable. */
+  turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
+  /** #9398: visibility pointers for the scoped integrity gate, cached by
+   *  invisibleIds identity (undefined = no coverage set). One build per
+   *  (messages, coverage) pair serves every candidate unit of the pass.
+   *  The cache keys on Set identity, so a coverage Set must not be mutated
+   *  in place after its first use - see the mutation contract on
+   *  buildIntegrityScope. */
+  integrityScopes: Map<ReadonlySet<string> | undefined, IntegrityScope>;
   /** Index spans [start..end] of every active block's effectiveMessageIds
    *  over `messages`, sorted by start — the clampAdjustmentAtCoverage
    *  refold-vs-drag discriminator. Rebuilding per unit is the #5337
@@ -936,6 +972,7 @@ export function buildProjectionShared(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
+  countTokens: (text: string) => number = defaultCountTokens,
 ): ProjectionShared {
   const liveCarrierIds = new Set<string>();
   for (const message of messages) {
@@ -957,6 +994,7 @@ export function buildProjectionShared(
     }
   }
   const byId = buildIndexByMessageId(messages);
+  const covered = coveredMessageIds(state);
   return {
     byId,
     liveCarrierIds,
@@ -966,10 +1004,58 @@ export function buildProjectionShared(
     baseProtectedCallIds,
     pairByCallId: buildPairMap(messages),
     toolPairExtremes: buildToolPairExtremes(messages),
-    anchorMessage: lastUserAnchor(messages, coveredMessageIds(state), config),
+    anchorMessage: lastUserAnchor(messages, covered, config),
     integrityPre: buildIntegrityPre(messages),
+    integrityScopes: new Map<
+      ReadonlySet<string> | undefined,
+      IntegrityScope
+    >(),
     blockSpans: buildBlockIndexSpans(state, byId),
+    // #8432: one classification per projection pass. Screen, report AND
+    // apply all build it here from the same real covered set + production
+    // estimator (#8434 Findings A/B); the ?? fallback in
+    // filterProtectedToolMessages is a defensive last resort only.
+    turnSteers:
+      config.turnAligned === true
+        ? classifyTurnMessages(messages, covered, config, countTokens).steers
+        : undefined,
   };
+}
+
+/** #9398: the integrity gate with the shared scope cache — the same
+ *  judgment as computeIntegrityWithdrawals (pinned by the differential
+ *  fuzz in tests/issue9398-scoped-integrity-fuzz.test.ts), but the
+ *  visibility pointers are built once per (messages, invisibleIds) pair
+ *  and the per-unit work is bounded by the unit's own span instead of the
+ *  whole history. `shared` undefined (single-unit callers) costs exactly
+ *  what the unshared path cost before. */
+function integrityWithdrawals(
+  messages: CoreMessage[],
+  foldedIds: ReadonlySet<string>,
+  shared: ProjectionShared | undefined,
+  invisibleIds: ReadonlySet<string> | undefined,
+) {
+  if (shared === undefined) {
+    return computeIntegrityWithdrawalsScoped(
+      messages,
+      foldedIds,
+      undefined,
+      invisibleIds,
+      undefined,
+    );
+  }
+  let scope = shared.integrityScopes.get(invisibleIds);
+  if (scope === undefined) {
+    scope = buildIntegrityScope(messages, invisibleIds);
+    shared.integrityScopes.set(invisibleIds, scope);
+  }
+  return computeIntegrityWithdrawalsScoped(
+    messages,
+    foldedIds,
+    shared.integrityPre,
+    invisibleIds,
+    scope,
+  );
 }
 
 /** Contiguous index span [start..end] one active block covers over the
@@ -1304,6 +1390,24 @@ function filterProtectedToolMessages(
       protectedCallIds.has(msg.toolCallId)
     ) {
       removedIds.add(id);
+    }
+  }
+
+  // #8432 turn-aligned: mid-turn appends ("steers") carve exactly like
+  // protected exchanges — span-safe, stay visible, never folded. Turn
+  // ANCHORS are NOT carved here: they are soft-zone members and the range-
+  // level #3953 truncation (protectedMessageIds) keeps them out of ranges
+  // before this gate runs. All projection passes (screen, report, apply)
+  // classify from the SAME real covered set via buildProjectionShared
+  // (#8434 Finding B — an empty covered set can disagree across a fold);
+  // the inline empty-covered fallback below is a defensive last resort for
+  // callers that bypass shared entirely.
+  if (config.turnAligned === true) {
+    const steers =
+      shared?.turnSteers ??
+      classifyTurnMessages(messages, new Set<string>(), config).steers;
+    for (const id of directMessageIds) {
+      if (steers.has(id)) removedIds.add(id);
     }
   }
 

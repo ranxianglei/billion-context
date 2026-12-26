@@ -4,8 +4,8 @@
 // 了，都用统一存储"):
 //   * primary carrier = kv rows {key → {at}} on shadow/full instances;
 //   * the legacy file (stateDir/upgrade-notices.json) stays as the read
-//     fallback until hydration completes AND as the sole carrier on legacy-
-//     only instances (no unified sidecar, e.g. BILI_ENCRYPTION_KEY opt-out);
+//     fallback until hydration completes AND as the sole carrier on instances
+//     without a unified sidecar (persistence disabled or sidecar closed);
 //   * one-time migration: the first hydration imports any file keys into the
 //     store, after which a unified instance never writes the file again (the
 //     stale copy stays on disk, inert).
@@ -21,9 +21,6 @@ import { stateDir } from "./paths.js";
 import { getStore, unifiedKvActive } from "./persist.js";
 
 export const PCK_NOTICE_ID = "pck-default-off";
-// #5403 watermark fastpath experimental-grey intro (owner ruling 2026-11-02):
-// own id so dismissal stays independent of pck's.
-export const WM_FASTPATH_INTRO_ID = "wm-fastpath-intro";
 // Owner report 2026-11-09: dsh's iot-thinking plugin fires one extra
 // compress/rewrite request after every model reply, occupying the SAME
 // session's proxy lane serially — the step keeps waiting seconds to tens of
@@ -34,7 +31,7 @@ export const IOT_INCOMPAT_NOTICE_ID = "iot-incompat";
 // so dismissal stays independent of the others.
 export const SQLITE_DEFAULT_NOTICE_ID = "storage-sqlite-default";
 
-const UPGRADE_NOTICE_IDS: ReadonlySet<string> = new Set([PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, IOT_INCOMPAT_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID]);
+const UPGRADE_NOTICE_IDS: ReadonlySet<string> = new Set([PCK_NOTICE_ID, IOT_INCOMPAT_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID]);
 // #5548 P2: local announcements dismiss as `<id>@<content-hash16>` so edited
 // content re-nags exactly once; the hash shape is the only dynamic form the
 // store accepts (raw local ids never enter it — those use instance/always).

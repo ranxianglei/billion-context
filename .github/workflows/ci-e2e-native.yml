@@ -99,10 +99,10 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Run real-pi native-lane E2E (compression + delegate notification timing)
+      - name: Run real-pi native-lane E2E (compression + delegate notification timing + #8782 restart envelope)
         env:
           E2E_PI_BIN: pi
-        run: ACP_TEST_E2E_NATIVE=1 node --import tsx --test tests/e2e/e2e-native-pi.test.ts tests/e2e/e2e-delegate-notify.test.ts
+        run: ACP_TEST_E2E_NATIVE=1 node --import tsx --test tests/e2e/e2e-native-pi.test.ts tests/e2e/e2e-delegate-notify.test.ts tests/e2e/e2e-native-pi-envelope-restart.test.ts
 
       - name: Collect E2E artifacts
         if: failure()

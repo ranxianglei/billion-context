@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -16,7 +16,7 @@ process.env.BILI_CONFIG_FILE = path.join(
     mkdtempSync(path.join(tmpdir(), "bili-billing-web-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.XDG_STATE_HOME = `${import.meta.dirname ?? "."}/.billing-web-state-${process.pid}`;
 // Isolate the disk index from the real machine corpus (same discipline as
 // tests/issue3199-overview-cold-scan.test.ts): buildOverview walks the
@@ -51,7 +51,7 @@ function seedSession(id: string, model: string | undefined): void {
 /** Display-precision rounding the panel applies at the summary boundary. */
 const r4 = (x: number): number => Math.round(x * 1e4) / 1e4;
 
-for (const mode of ["legacy", "shadow"] as const) {
+for (const mode of ["shadow"] as const) {
     test(`cached ${mode} disk summaries follow current billing prices`, async (t) => {
         resetState();
         const previousDir = process.env.BILI_SESSIONS_DIR;
@@ -118,7 +118,6 @@ for (const mode of ["legacy", "shadow"] as const) {
         assert.deepEqual(overview.moneyRates, { w: 7, r: 0.5, q: 20 });
 
         const repricedDecodes = _diskScanStatsForTest().decodedTotal;
-        if (mode === "legacy") assert.equal(repricedDecodes, decoded + 2, "only the two affected models are decoded again");
         setBillingOverrides({ "claude-bill": { input: 6, output: 20, cacheRead: 0.5, cacheWrite: 7 } });
         await buildSessionList();
         assert.equal(_diskScanStatsForTest().decodedTotal, repricedDecodes, "equal replacement prices retain the cache");
@@ -132,24 +131,6 @@ for (const mode of ["legacy", "shadow"] as const) {
         setRegistryForTest({}, { "somehost/claude-bill": { input: 8, output: 20, cache_read: 0.5 } });
         const registry = (await buildSessionList()).find((row) => row.id === "disk-estimated")!;
         assert.equal(r4(registry.costUsd!.total), 4.45, "registry reload can price a previously unpriced disk row");
-        if (mode === "legacy") {
-            // Leave the first priced file cached, then change prices while the
-            // second is being decoded. Its new summary must not inherit an old
-            // price key memoized before the asynchronous read.
-            const pricedFiles = [...decodedFiles].filter(([, id]) => id !== "disk-unrelated");
-            assert.equal(pricedFiles.length, 2);
-            const target = pricedFiles[1][0];
-            const st = statSync(target);
-            utimesSync(target, st.atime, new Date(st.mtimeMs + 1000));
-            editPriceDuringRead = true;
-            await buildSessionList();
-            assert.equal(editPriceDuringRead, false, "the changed file was actually decoded");
-            setBillingOverrides(undefined);
-            const reverted = await buildSessionList();
-            for (const row of reverted.filter((item) => item.id !== "disk-unrelated")) {
-                assert.deepEqual(row.rates, { w: 8, r: 0.5, q: 20 }, "a price rollback cannot retain a mislabelled summary");
-            }
-        }
     });
 }
 

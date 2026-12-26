@@ -11,9 +11,18 @@
 // RETIRE (#8279 §8.3, deferred): `biliMsgIds` (and the x-bili-msg-ids header,
 // pf-channel.ts) is the LEGACY carrier for the eg-on-off installs. Once the
 // envelope is the id protocol (eg-on GA), these carriers are removed and the
-// envelope's envelopePinHandoff is the sole transport. Removal is deferred
+// envelope is the sole transport. Removal is deferred
 // because deleting them now would yank identity out from under every default
 // (eg-on-off) install; see docs/proposals/msgid-protocol-convergence.zh-CN.md §8.3.
+//
+// RETIRE POINTER (#8964, 2026-12-20): the envelope_required refinement
+// (#8552, assertEnvelopeRequiredForRecord + its hasMsgIds/hasEnvelope
+// exemption) was REMOVED. A plugin/proxy turn carrying no envelope is no
+// longer 400'd ("envelope_required"); it is served through the same
+// seam/record path as every other turn. `biliMsgIds` (MSG_IDS_BODY_FIELD)
+// is still a LIVE identity carrier (incremental-lane.ts / prepare-google.ts /
+// identity-harvest.ts), but it no longer keys a 400 gate — retiring it has
+// no interaction with one.
 
 import type { BiliMessage } from "acp-kernel/wire";
 
@@ -81,11 +90,19 @@ export function elementOfCore(id: string): { element: string; ordinal: number } 
 
 type MsgIdValidation = { ok: true; ids: string[] } | { ok: false; reason: string };
 
-function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation {
+function validateIdEntries(raw: unknown[], expectedLen: number, allowEmpty = false): MsgIdValidation {
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     const seen = new Set<string>();
     for (const v of raw) {
-        if (typeof v !== "string" || v.length === 0 || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (v.length === 0) {
+            // §14 (docs/egress-plane.md:232): msgid is OPTIONAL — an entry the
+            // host never gave an id to (opencode V2 tool-result) rides as "" and
+            // the server records it under its dispatched rid. Only the envelope
+            // lane opts in (allowEmpty); the legacy stamp lanes keep rejecting "".
+            if (!allowEmpty) return { ok: false, reason: "bad-entry" };
+            continue; // empty id: no prefix/dup checks — repeats of "" are fine
+        }
         if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
         // SIBMARK is the server-side encoded-element namespace — a host id in it
         // would collide with a derived core id (see renderCoreId).
@@ -98,9 +115,64 @@ function validateIdEntries(raw: unknown[], expectedLen: number): MsgIdValidation
     return { ok: true, ids: raw as string[] };
 }
 
-export function validateMsgIds(raw: unknown, expectedLen: number): MsgIdValidation {
+export function validateMsgIds(raw: unknown, expectedLen: number, allowEmpty = false): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, expectedLen);
+    return validateIdEntries(raw, expectedLen, allowEmpty);
+}
+
+// #8732 (opencode2 native review lane): a host MESSAGE can fan out into
+// several wire items (reasoning + message + function_call×N +
+// function_call_output×M), and every item of one message carries that
+// message's id — so the id list is a RUN of adjacent equal ids per element.
+// Runs are the element signal: consecutive equal non-empty ids collapse to
+// ONE element (one ledger msgid, part rows 0..k), "" stays a per-entry
+// idless singleton (repeats never merge — an idless lane's consecutive ""
+// entries are separate elements). Uniqueness is per DISTINCT RUN; the
+// per-entry format rules are unchanged. Lanes that never emit runs are
+// byte-identical under the run rules (every run is a singleton).
+export type IdRun = { id: string; from: number; to: number };
+
+/** Collapse adjacent equal NON-EMPTY ids into runs. `from`/`to` are
+ *  inclusive positions into `ids`. "" entries are always singleton runs. */
+export function runsOfIds(ids: readonly string[]): IdRun[] {
+    const runs: IdRun[] = [];
+    for (let j = 0; j < ids.length; j++) {
+        const last = runs[runs.length - 1];
+        if (last !== undefined && ids[j] !== "" && ids[j] === last.id) last.to = j;
+        else runs.push({ id: ids[j]!, from: j, to: j });
+    }
+    return runs;
+}
+
+/** True when the id list carries at least one multi-item run (adjacent
+ *  equal non-empty ids) — the responses lane's fan-out signal. */
+export function hasIdRuns(ids: readonly string[]): boolean {
+    for (let j = 1; j < ids.length; j++) if (ids[j] !== "" && ids[j] === ids[j - 1]) return true;
+    return false;
+}
+
+/** Run-form validation (no groups): per-entry format rules + per-DISTINCT-
+ *  RUN uniqueness. Used by the responses-lane envelope parser, where the
+ *  entry list is 1:1 with wire items and adjacent repeats are meaningful. */
+export function validateRunIds(raw: unknown, allowEmpty = false): MsgIdValidation {
+    if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
+    for (const v of raw) {
+        if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (v.length === 0) {
+            if (!allowEmpty) return { ok: false, reason: "bad-entry" };
+            continue; // §14 idless sentinel: no prefix/dup checks — repeats fine
+        }
+        if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
+        if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
+        if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
+    }
+    const seen = new Set<string>();
+    for (const r of runsOfIds(raw as string[])) {
+        if (r.id === "") continue; // idless sentinel carries no identity
+        if (seen.has(r.id)) return { ok: false, reason: "duplicate" };
+        seen.add(r.id);
+    }
+    return { ok: true, ids: raw as string[] };
 }
 
 export function applyMsgIdPin(msgs: BiliMessage[], ids: string[]): BiliMessage[] {
@@ -189,23 +261,80 @@ export function wireElementIds(ledgerIds: readonly string[]): string[] {
 }
 
 /** Wire-form validation: same entry rules as the per-core path, length
- *  against the GROUP count (wire elements), not the core count. */
-export function validateWireMsgIds(raw: unknown, groups: WirePinGroups): MsgIdValidation {
+ *  against the GROUP count (wire elements), not the core count.
+ *  `allowEmpty` mirrors the per-core path's third parameter (§14: the
+ *  envelope lane rides id-less entries — opencode V2 tool-results — as "";
+ *  the legacy stamp lanes keep rejecting ""). f93c3ad94 wired the opt-in
+ *  through the per-core path and the envelope parser but missed THIS
+ *  wire-form path: a split element (an agentic assistant with
+ *  reasoning+tool_calls → 2+ cores sharing one wireIndex) carrying any ""
+ *  entry rejected the whole pin, the turn degraded to content-derived h_
+ *  ids and the egress gate 400'd it (egress_identity — the exact
+ *  degradation the stage0 §14 comment warns about, 2026-12-15 eg-profile
+ *  field repro). */
+export function validateWireMsgIds(raw: unknown, groups: WirePinGroups, allowEmpty = false, opts?: { runs?: boolean }): MsgIdValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
-    return validateIdEntries(raw, groups.size);
+    if (opts?.runs !== true) return validateIdEntries(raw, groups.size, allowEmpty);
+    // #8732 run form: length stays ITEM-granular (one entry per wire item /
+    // group), per-entry format rules apply, uniqueness applies per distinct
+    // run of adjacent equal ids.
+    if (raw.length !== groups.size) return { ok: false, reason: "length-mismatch" };
+    for (const v of raw) {
+        if (typeof v !== "string" || v.length > MAX_ID_LEN) return { ok: false, reason: "bad-entry" };
+        if (v.length === 0) {
+            if (!allowEmpty) return { ok: false, reason: "bad-entry" };
+            continue;
+        }
+        if (v.startsWith(RESERVED_PREFIX)) return { ok: false, reason: "reserved-prefix" };
+        if (v.startsWith(SIBMARK)) return { ok: false, reason: "reserved-prefix" };
+        if (/[\s\p{C}]/u.test(v)) return { ok: false, reason: "control-or-space" };
+    }
+    const seen = new Set<string>();
+    for (const r of runsOfIds(raw as string[])) {
+        if (r.id === "") continue;
+        if (seen.has(r.id)) return { ok: false, reason: "duplicate" };
+        seen.add(r.id);
+    }
+    return { ok: true, ids: raw as string[] };
 }
 
 /** Wire-form pinning: each group's head core takes the host id for its
  *  wireIndex; siblings derive `<head>#p<k>` in core order. Deterministic
  *  and lane-neutral — the same logical split pins the same ids on every
  *  lane, so a lane switch keeps the flow's ids (the op-log swap matches by
- *  id). Pinning copies — the source messages keep their derived ids. */
+ *  id). Pinning copies — the source messages keep their derived ids.
+ *
+ *  #8732: run-aware. Id position j ↔ the groups in ascending wireIndex
+ *  order (wirePinGroups guarantees contiguity). Adjacent equal non-empty
+ *  ids form ONE run = one element spanning those groups, and part ordinals
+ *  run continuously across the run's groups (a split item's siblings and
+ *  the run's later items share one message's part sequence). Without runs
+ *  every run is a singleton and this is byte-identical to the per-group pos
+ *  pin — every other lane validates without runs, so their ids never carry
+ *  adjacent repeats past this function. */
 export function applyWireMsgIdPin(msgs: BiliMessage[], groups: WirePinGroups, ids: string[]): BiliMessage[] {
+    const coreCount: number[] = [];
+    for (let j = 0; j < ids.length; j++) coreCount.push(groups.groups.get(groups.min + j)?.length ?? 0);
+    // Ordinal base per group position: 0 at the run's first group, then the
+    // running core count across the run so far.
+    const base: number[] = new Array(ids.length).fill(0);
+    let j = 0;
+    while (j < ids.length) {
+        let end = j;
+        while (end + 1 < ids.length && ids[j] !== "" && ids[end + 1] === ids[j]) end++;
+        let acc = 0;
+        for (let k = j; k <= end; k++) {
+            base[k] = acc;
+            acc += coreCount[k]!;
+        }
+        j = end + 1;
+    }
     return msgs.map((m, i) => {
         const w = m.wireIndex as number;
         const g = groups.groups.get(w)!;
         const pos = g.indexOf(i);
-        return { ...m, id: renderCoreId(ids[w - groups.min]!, pos) };
+        const gp = w - groups.min;
+        return { ...m, id: renderCoreId(ids[gp]!, (base[gp] ?? 0) + pos) };
     });
 }
 
@@ -247,20 +376,6 @@ export function incomingMsgIdsHeader(headerValue: string | string[] | undefined)
 
 type SeqValidation = { ok: true; seqs: number[] } | { ok: false; reason: string };
 
-// #5874 2×2 (brief 19544722, Part A): the SEQS half of the dual-channel
-// identity (biliLedgerSeqs, #4316 layer 3 transport). Lenient read like
-// incomingMsgIdsOf — absent/malformed → undefined → callers take exactly
-// the pre-2×2 path (the strict pin stays with validateMsgSeqs).
-export function incomingSeqsOf(body: unknown): number[] | undefined {
-    if (typeof body !== "object" || body === null) return undefined;
-    const raw = (body as Record<string, unknown>)[MSG_SEQS_BODY_FIELD];
-    if (!Array.isArray(raw) || raw.length === 0) return undefined;
-    for (const v of raw) {
-        if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) return undefined;
-    }
-    return raw as number[];
-}
-
 /** #7064 §8: the pin-mode signal the server stamps on the response — tells
  *  the client what it may send NEXT turn: "incremental" (the ledger pins the
  *  prefix; ride only x-bili-pf-tail-ids, suppress the full list) or "full"
@@ -273,7 +388,7 @@ export const MSGID_MODE_HEADER = "x-bili-msgid-mode";
  *  ACCEPTED on purpose — the branch pointers pick arbitrary row subsets
  *  (rewind/fork views), and the kernel's interval math only ever reasons
  *  about the values themselves, never their density. */
-export function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidation {
+function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     for (const v of raw) {
@@ -282,6 +397,3 @@ export function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidatio
     return { ok: true, seqs: raw as number[] };
 }
 
-export function applyMsgSeqStamps(msgs: BiliMessage[], seqs: number[]): BiliMessage[] {
-    return msgs.map((m, i) => ({ ...m, ledgerSeq: seqs[i] }));
-}

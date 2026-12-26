@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { BILI_COMPACTION_DISABLE_SERVICE, compactionDisablePatchRows, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, registerCompactionDisable, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
+import { BILI_COMPACTION_DISABLE_SERVICE, compactionDisablePatchRows, declareDshCompactionActive, detectCompactionOverlayGap, disableBasicCompaction, nativeCompactionEnabled, registerCompactionDisable, _resetDshCompactionVerdictForTest } from "../src/agent/dsh-compaction-disable.ts";
 import { writeDshAcpPatch } from "../src/launcher.ts";
 
 // #3354: the vendored dsh basic-compaction disable overlay (deshark42/
@@ -166,5 +166,77 @@ test("#3354 patch carriers agree: root bundle yml and launcher overlay carry the
     } finally {
         fs.rmSync(home, { recursive: true, force: true });
         fs.rmSync(`${home}-bili`, { recursive: true, force: true });
+    }
+});
+
+// ——— BILI_DSH_NATIVE_COMPACTION (owner-gated native /compact, split from #8957) ———
+// Default OFF keeps the historical lane: both compaction rows stand down and
+// the native manual command is unmounted. Turning the switch ON mounts the
+// command's backend (only the AUTOMATIC listener is suppressed) so the host's
+// explicit /compact summarize call can reach the provider through the guard.
+
+const NATIVE_AUTO_OFF_ROW = "- id: compaction-basic\n  config:\n    auto: false\n";
+const NATIVE_COMPACT_ROW = "- id: command-compact\n  disabled: true\n";
+
+test("nativeCompactionEnabled: default OFF, explicit off-words OFF, anything else ON", () => {
+    assert.equal(nativeCompactionEnabled({}), false, "unset is OFF");
+    assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: "" }), false, "empty is OFF");
+    assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: "  " }), false, "blank is OFF");
+    for (const off of ["0", "false", "no", "off", "FALSE", "Off", " 0 "]) {
+        assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: off }), false, JSON.stringify(off) + " is OFF");
+    }
+    for (const on of ["1", "true", "yes", "on", "TRUE", "On", "compact", " 1 "]) {
+        assert.equal(nativeCompactionEnabled({ BILI_DSH_NATIVE_COMPACTION: on }), true, JSON.stringify(on) + " is ON");
+    }
+});
+
+test("native-compaction ON: disableBasicCompaction mounts the command, suppresses only the automatic listener", () => {
+    const rows = [
+        { name: "@deepseek-ai/dsh-compaction-basic", config: { auto: true, maxTokens: 1234 } },
+        { name: "@deepseek-ai/dsh-command-compact", config: { example: "keep-me" } },
+        { name: "@deepseek-ai/dsh-other" },
+        { group: true, config: [
+            { name: "@deepseek-ai/dsh-compaction-basic" },
+            { name: "@deepseek-ai/dsh-command-compact" },
+        ] },
+    ];
+    // Explicit ON (native=true) — the #8957 contract.
+    const on = disableBasicCompaction(rows, true) as Array<Record<string, unknown>>;
+    assert.equal(on[0].disabled, undefined, "automatic backend stays mounted (only auto is suppressed)");
+    assert.deepEqual(on[0].config, { auto: false, maxTokens: 1234 }, "auto flipped false, sibling config preserved");
+    assert.deepEqual(on[1], rows[1], "the manual command row and its config survive verbatim");
+    assert.deepEqual(on[2], rows[2], "unrelated sibling untouched");
+    const inner = (on[3] as Record<string, unknown>).config as Array<Record<string, unknown>>;
+    assert.deepEqual(inner[0].config, { auto: false });
+    assert.deepEqual(inner[1], { name: "@deepseek-ai/dsh-command-compact" });
+    // Default (no native arg) with the env ON must equal the explicit ON path.
+    const saved = process.env.BILI_DSH_NATIVE_COMPACTION;
+    process.env.BILI_DSH_NATIVE_COMPACTION = "1";
+    try {
+        assert.deepEqual(disableBasicCompaction(rows), on, "env ON equals explicit ON");
+    } finally {
+        if (saved === undefined) delete process.env.BILI_DSH_NATIVE_COMPACTION;
+        else process.env.BILI_DSH_NATIVE_COMPACTION = saved;
+    }
+});
+
+test("native-compaction ON: the launcher overlay drops the command-compact row (static bundle stays env-blind)", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-native-cc-"));
+    const saved = process.env.BILI_DSH_NATIVE_COMPACTION;
+    try {
+        process.env.BILI_DSH_NATIVE_COMPACTION = "1";
+        const file = writeDshAcpPatch(home, "billion-context");
+        assert.ok(file, "overlay patch must be written");
+        const overlay = fs.readFileSync(file!, "utf8").replaceAll("\r\n", "\n");
+        assert.doesNotMatch(overlay, /- id: command-compact\b/, "env ON drops the command-compact row from the launcher overlay");
+        assert.ok(overlay.includes(NATIVE_AUTO_OFF_ROW), "the auto:false row stays (automatic compaction still suppressed)");
+        // The static bundle is env-blind: it always keeps the command down.
+        const bundle = fs.readFileSync(path.join(TESTS_DIR, "..", "dsh.bundle.patch.yml"), "utf8").replaceAll("\r\n", "\n");
+        assert.ok(bundle.includes(NATIVE_COMPACT_ROW), "static bundle keeps command-compact disabled regardless of env");
+    } finally {
+        if (saved === undefined) delete process.env.BILI_DSH_NATIVE_COMPACTION;
+        else process.env.BILI_DSH_NATIVE_COMPACTION = saved;
+        fs.rmSync(home, { recursive: true, force: true });
+        fs.rmSync(home + "-bili", { recursive: true, force: true });
     }
 });

@@ -104,11 +104,12 @@ test("pure-sqlite stance: truth table (mirrors the persist jsonWriterOff switch)
     assert.equal(storageStancePureSqlite({ BILI_STORAGE_JSON_WRITER: "on" }, undefined, "off"), false, "env jsonWriter=on beats file off");
     assert.equal(storageStancePureSqlite({ BILI_STORAGE_JSON_WRITER: "off" }, undefined, "on"), true, "env jsonWriter=off beats file on");
     // Non-full modes never qualify (the envelopes ARE the source of truth there).
-    assert.equal(storageStancePureSqlite({ BILI_STORAGE_UNIFIED: "legacy" }), false);
+    // The retired legacy spelling refuses (#9272) — it never reaches a stance.
+    assert.throws(() => storageStancePureSqlite({ BILI_STORAGE_UNIFIED: "legacy" }), /#9272/);
     assert.equal(storageStancePureSqlite({ BILI_STORAGE_UNIFIED: "shadow" }), false);
-    // Encryption blocks the sidecar (persist forces envelope-only) → not the
-    // pure-sqlite stance even if everything else says sqlite.
-    assert.equal(storageStancePureSqlite({ BILI_ENCRYPTION_KEY: "secret" }), false, "encryption keeps the envelope as sole source of truth");
+    // The encryption key is retired (#9272): it no longer forces envelope-only,
+    // so it cannot change the stance (absent unified = the pure-sqlite default).
+    assert.equal(storageStancePureSqlite({ BILI_ENCRYPTION_KEY: "secret" }), true, "key is retired — stance follows the unified selection alone");
     // Non-sqlite backends keep the envelope as the sync read path → not pure.
     assert.equal(storageStancePureSqlite({}, undefined, undefined, "mysql"), false, "network backends are never the pure-sqlite stance");
     // The escape hatch is tri-state and never implied by storage config.

@@ -1,6 +1,5 @@
 interface GateRolloutFeatures {
     egressPlane?: boolean;
-    pluginEnvelope?: boolean;
     snapshotRender?: boolean;
     pluginMsgIdIncremental?: boolean;
     identityChannelHarvest?: boolean;

@@ -86,8 +86,8 @@ process.env.BILI_CONFIG_FILE = path.join(
     "no-config.json",
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
-// this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+// this suite needs the explicit full baseline — per-test legs override it.
+process.env.BILI_STORAGE_UNIFIED = "full";
 // ci:full branch (egress family default 100): scope this suite off the egress
 // PLANE — but note what the plane ON actually breaks here (measured 2026-11-25
 // after the renumber): with the plane on, BOTH legs record to the op log, and
@@ -133,7 +133,7 @@ function recordDigest(record: Record<string, unknown>): string {
         lastMessages: record["messages"],
         lastMessagesFolded: record["messagesFolded"] === true,
         pluginSnapshot: record["pluginSnapshot"],
-        contentStore: record["forkContentStore"],
+
     })));
 }
 
@@ -170,7 +170,7 @@ function unifiedRows(store: UnifiedStore, id: string): ReturnType<typeof loadLeg
         refs: store.getRefs(id),
     };
     assert.ok(rows.session, `session row missing: ${id}`);
-    return loadLegacyView(rows, undefined, store.getStateFields(id), store.getOrphanViews(id) ?? {});
+    return loadLegacyView(rows, store.getStateFields(id), store.getOrphanViews(id) ?? {});
 }
 
 // ---------------------------------------------------------------------------
@@ -314,7 +314,7 @@ test("storage engine: load-side import guard skips a hand-aged legacy file (inde
 // ROLLBACK: full → explicit legacy → legacy file authoritative, digest exact.
 // ---------------------------------------------------------------------------
 
-test("storage engine: rollback contract — explicit legacy mode serves the identical persisted state", async () => {
+test("storage engine: full-mode reload serves the identical persisted state (rollback-to-legacy retired with #9272)", async () => {
     const dir = tmpdir("bili-engproof-rollback-");
     const prev = process.env.BILI_STORAGE_UNIFIED;
     try {
@@ -325,14 +325,14 @@ test("storage engine: rollback contract — explicit legacy mode serves the iden
         store.closeQuietly();
         assert.ok(fs.existsSync(path.join(dir, "index.db")), "full mode did not create index.db");
 
-        // Read through BOTH paths post-write and require byte-equality of the
-        // served state — rollback must change the read path, never the bytes.
+        // Reload through a SECOND store post-write and require byte-equality of the
+        // served state — the read path must never change the bytes.
         // (The load-path digest is the stable oracle: an in-memory session vs
         // a loaded one differs benignly by the storageMode stamp + one-time
         // tail normalization, identically under both paths.)
-        // #3818 flip: absent now resolves to FULL, so the legacy read path has
-        // to be spelled out explicitly (the knob's one-line escape hatch) —
-        // merely deleting the env would read unified and vacate this leg.
+        // #3818 flip: absent now resolves to FULL; the retired legacy read path
+        // is gone (#9272), so both legs are full. Merely deleting the env would
+        // read unified too, vacating the distinction this leg once made.
         const storeFull = new SessionStore({ dir, debounceMs: 1, enabled: true });
         const viaFull = storeFull.loadSync("corpus-folded", { protocol: "anthropic", upstreamOrigin: "http://127.0.0.1:8199" });
         assert.ok(viaFull, "full-mode reload returned null");
@@ -341,21 +341,21 @@ test("storage engine: rollback contract — explicit legacy mode serves the iden
         storeFull.closeQuietly();
         const digestFull = viewDigest(toLegacyLike(viaFull));
 
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         const store2 = new SessionStore({ dir, debounceMs: 1, enabled: true });
-        const legacy = store2.loadSync("corpus-folded", { protocol: "anthropic", upstreamOrigin: "http://127.0.0.1:8199" });
+        const viaReload = store2.loadSync("corpus-folded", { protocol: "anthropic", upstreamOrigin: "http://127.0.0.1:8199" });
         store2.closeQuietly();
-        assert.ok(legacy, "legacy-only reload returned null after rollback");
-        // #2960 ⑤: cross-mode equality is on the STATE proper — full mode
-        // serves the raw table tail, legacy the envelope's folded view.
+        assert.ok(viaReload, "second full-mode reload returned null");
+        // #2960 ⑤: equality is on the STATE proper — both legs read the same
+        // table tail, so the served state is identical by construction.
         // #4316 PR3/3: modulo the one-time ledger alignment (full-side cold
         // load re-homes citation numbers; legacy keeps counter numbers).
-        assert.equal(viewStateDigest(stripOneTimeAlignment(toLegacyLike(legacy))), viewStateDigest(stripOneTimeAlignment(toLegacyLike(viaFull))), "rollback: legacy-only load state digest drift vs full-mode load");
+        assert.equal(viewStateDigest(stripOneTimeAlignment(toLegacyLike(viaReload))), viewStateDigest(stripOneTimeAlignment(toLegacyLike(viaFull))), "reload state digest drift vs first full-mode load");
         assert.ok(viaFull.lastMessages && viaFull.lastMessages.length > 0, "⑤: full-mode load serves the table tail");
-        assert.ok(legacy.lastMessages && legacy.lastMessages.length > 0, "⑤: rollback keeps the envelope tail");
+        assert.ok(viaReload.lastMessages && viaReload.lastMessages.length > 0, "⑤: reload serves the table tail");
         const disk = findWrittenRecord(dir, "corpus-folded");
         assert.ok(disk, "disk record not found");
-        assert.equal(viewDigest(toLegacyLike(legacy)), recordDigest(disk), "rollback: legacy load digest != disk record");
+        assert.equal(viewDigest(toLegacyLike(viaReload)), recordDigest(disk), "reload digest != disk record");
     } finally {
         if (prev === undefined) delete process.env.BILI_STORAGE_UNIFIED;
         else process.env.BILI_STORAGE_UNIFIED = prev;
@@ -488,7 +488,7 @@ test("storage engine: CAS refcounts conserve shared content across deleteSession
                 lastMessages: [],
                 lastMessagesFolded: false,
                 pluginSnapshot: undefined,
-                contentStore: undefined,
+
             });
             store.ingestSession(planIngest(mkSession("sess-one")));
             store.ingestSession(planIngest(mkSession("sess-two")));

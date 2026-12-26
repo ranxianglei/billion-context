@@ -21,6 +21,10 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { peekSession } from "../src/session.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { validateCodexResponsesWsCreate } from "./wire-contract-fakes.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the issue 4804 WebSocket delta e2e (#4804), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 type Item = Record<string, unknown>;
 

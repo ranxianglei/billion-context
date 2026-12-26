@@ -461,7 +461,13 @@ test("buildCompressibleRanges: CJK-aware countTokens inflates Chinese pending vs
   ];
   const state = assignAll(messages);
 
-  const chars4 = buildCompressibleRanges(messages, state, config());
+  const chars4 = buildCompressibleRanges(
+    messages,
+    state,
+    config(),
+    undefined,
+    (t) => Math.ceil(t.length / 4),
+  );
   const cjk = buildCompressibleRanges(
     messages,
     state,
@@ -483,11 +489,25 @@ test("buildCompressibleRanges: CJK-aware countTokens inflates Chinese pending vs
   );
 });
 
-test("buildCompressibleRanges: default countTokens preserves chars/4 legacy behavior", () => {
+test("buildCompressibleRanges: default countTokens is the production estimator (ASCII parity, CJK-aware)", () => {
+  // #8434 F-4: the default used to be chars/4 (estimateTextTokens); it is now
+  // unified on defaultCountTokens so a caller that omits countTokens can no
+  // longer drift from the apply/screen side. ASCII content scores identically
+  // under both estimators, so the legacy parity assertion still holds; the
+  // CJK line pins the new behavior (1 tok/char, not chars/4).
   const messages = [msg("a", "x".repeat(40))];
   const state = assignAll(messages);
   const ranges = buildCompressibleRanges(messages, state, config());
   assert.equal(ranges.compressible[0]!.tokens, 10, "chars/4 of 40 chars = 10");
+
+  const cjkMessages = [msg("a", "日".repeat(40))];
+  const cjkState = assignAll(cjkMessages);
+  const cjkRanges = buildCompressibleRanges(cjkMessages, cjkState, config());
+  assert.equal(
+    cjkRanges.compressible[0]!.tokens,
+    40,
+    "CJK-aware default: 40 chars = 40 tokens (not 10)",
+  );
 });
 
 test("computeProtectedRefs: injected countTokens sizes the recent-token zone", () => {
