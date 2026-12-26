@@ -911,6 +911,23 @@ export function coreToResponses(
             },
           ],
         });
+      else if (rawMessage)
+        // #2929: dead-bind the native item id to its message. When ACP render
+        // tags altered the text so it no longer matches the sidecar's display
+        // text, the old fallback dropped rawMessage and re-emitted a bare
+        // {role,content} — severing the native id (msg_u0/…) from the message
+        // and breaking post-fold re-request byte-stability. Mirror
+        // patchOriginalItem's message branch: keep the original item (and its
+        // id) verbatim, swap only the text. The id is read from the message's
+        // OWN rawResponsesItem sidecar (persisted in the ledger bytes column),
+        // so the binding is intrinsic to the message — no projection needed.
+        out.push({
+          ...rawMessage,
+          content:
+            typeof rawMessage.content === "string"
+              ? (message.text ?? "")
+              : patchTextParts(rawMessage.content, message.text ?? ""),
+        });
       else
         out.push({
           type: "message",

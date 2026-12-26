@@ -30,6 +30,16 @@ import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
 
+// This probe pins the responses-lane FOLD byte-stability invariant (post-fold
+// re-request vs next steady turn), which is orthogonal to the egress plane.
+// It runs hermetic with the store DISABLED; under the egress plane (DEFAULT-ON)
+// message identity comes from the ledger (#8949), so with no store no refs are
+// minted, the ephemeral nudge never crosses its >=11-tagged-ref gate, and the
+// fold scenario cannot materialize ("scenario miss"). Pin the legacy lane so the
+// probe exercises the fold mechanism it was written for; the egress-plane side is
+// pinned by c6-egress-seq-authority / c7-switch-matrix / egress-identity-required.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 type Item = Record<string, unknown>;
 
 const SUMMARY_MARKER = "[Compressed conversation section]";

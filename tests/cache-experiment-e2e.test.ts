@@ -120,7 +120,7 @@ test("#8966 cache experiment: prefix cache_control across full-parse vs incremen
                 if (pathname === "/v1/messages") {
                     res.end(JSON.stringify({
                         id: "msg_test", type: "message", role: "assistant", model: MODEL,
-                        content: [{ type: "text", text: "ok" }], stop_reason: "end_turn",
+                        content: [{ type: "text", text: "A1 answer" }], stop_reason: "end_turn",
                         usage: { input_tokens: 10, output_tokens: 3 },
                     }));
                     return;

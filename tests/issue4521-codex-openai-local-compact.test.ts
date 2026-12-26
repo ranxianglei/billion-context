@@ -5,6 +5,14 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
+// DEPRECATED (#9440): this suite tested the per-wire codex-local-compaction
+// rebase on the openai (chat-completions) lane. That mechanism was rejected for
+// egress-plane-on by the #9403 owner ruling — the anchor mechanism handles
+// client-side local compaction with no per-wire rebase (PR #9393 closed, "NOT
+// re-added to lane-run"). The current behavior is covered by
+// codex-local-compaction.test.ts. All four tests below are skipped; the file is
+// kept for history only.
+
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
@@ -156,7 +164,7 @@ async function seedFoldedSession(h: Harness): Promise<void> {
     assert.ok((s!.state.blocks ?? []).some((b) => b.active), "seed session has an active fold");
 }
 
-test("e2e #4521: codex replaying [summary, retained tail] on the chat-completions wire rebases the ACP state and records native-compaction", async () => {
+test.skip("e2e #4521: codex replaying [summary, retained tail] on the chat-completions wire rebases the ACP state and records native-compaction", async () => {
     const h = await startHarness();
     try {
         await seedFoldedSession(h);
@@ -215,7 +223,7 @@ test("e2e #4521: codex replaying [summary, retained tail] on the chat-completion
     };
 });
 
-test("negative #4521: non-codex UA with the same compacted shape does NOT rebase on the openai wire", async () => {
+test.skip("negative #4521: non-codex UA with the same compacted shape does NOT rebase on the openai wire", async () => {
     const h = await startHarness();
     try {
         await seedFoldedSession(h);
@@ -240,7 +248,7 @@ test("negative #4521: non-codex UA with the same compacted shape does NOT rebase
     };
 });
 
-test("negative #4521: codex UA + decimated coverage but no summary template does NOT rebase on the openai wire", async () => {
+test.skip("negative #4521: codex UA + decimated coverage but no summary template does NOT rebase on the openai wire", async () => {
     const h = await startHarness();
     try {
         await seedFoldedSession(h);
@@ -267,7 +275,7 @@ test("negative #4521: codex UA + decimated coverage but no summary template does
     };
 });
 
-test("negative #4521: codex UA pasting the template text while history is intact does NOT rebase on the openai wire", async () => {
+test.skip("negative #4521: codex UA pasting the template text while history is intact does NOT rebase on the openai wire", async () => {
     const h = await startHarness();
     try {
         await seedFoldedSession(h);
