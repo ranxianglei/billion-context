@@ -665,13 +665,20 @@ function currentRefsSnapshot(ctx: RewriteCtx): string {
     let hiId = "";
     let loN = Infinity;
     let hiN = -1;
-    for (const ref of Object.keys(ctx.session.state.messageRefs?.byRef ?? {})) {
+    const consider = (ref: string | undefined) => {
+        if (!ref) return;
         const m = M_REF_NUM_RE.exec(ref);
-        if (!m) continue;
+        if (!m) return;
         const n = Number(m[1]);
         if (n < loN) { loN = n; loId = ref; }
         if (n > hiN) { hiN = n; hiId = ref; }
-    }
+    };
+    for (const ref of Object.keys(ctx.session.state.messageRefs?.byRef ?? {})) consider(ref);
+    // #8633: byRef can lag the refs the visible messages actually carry
+    // (byRaw), so a byRef-only frontier contradicted the compressible ranges
+    // listed in the same receipt. Visible byRaw refs extend the span.
+    const byRaw = ctx.session.state.messageRefs?.byRaw ?? {};
+    for (const message of ctx.messages) consider(byRaw[message.id]);
     if (!loId || !hiId) return "";
     const activeBlocks = ctx.session.state.blocks.filter((b) => b.active).length;
     // 2026-11-24 (session 01a2076a, qwen3.8-27b): the previous wording put the

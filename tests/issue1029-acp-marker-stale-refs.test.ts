@@ -135,3 +135,27 @@ test("#1029-①: marker-only messages degrade to a space and are never deleted (
     assert.equal((solo[0] as { content: string }).content, " ", "degraded to a space");
     assert.equal(stripAcpStatusMarkers(null), 0, "non-array input is a no-op");
 });
+
+test("#8633: snapshot frontier includes visible byRaw refs missing from byRef", () => {
+    const msgs = [
+        textMsg("raw_1", "assistant", "a".repeat(6000)),
+        textMsg("raw_2", "user", "hi"),
+        textMsg("raw_3", "assistant", "b".repeat(6000)),
+    ];
+    const ctx = makeCtx(msgs);
+    // byRef lags at m03441 while the visible messages already carry refs
+    // through m04171 via byRaw — the compressible ranges in the same receipt
+    // reach m04171, so the snapshot must not claim nothing above m03441.
+    ctx.session.state.messageRefs = {
+        byRef: { m00096: "raw_1", m03441: "raw_1" },
+        byRaw: { raw_2: "m03860", raw_3: "m04171" },
+    };
+    const out = applyRanges(
+        parseCompressInput({ content: [{ startId: "m00100", endId: "m00110", summary: SUMMARY }] }),
+        ctx,
+    ).text;
+    assert.ok(out.startsWith("[Compression FAILED"), `expected failure, got: ${out}`);
+    assert.match(out, /Refs minted so far: m00096–m04171; the newest message is m04171/);
+    assert.match(out, /NOTHING numbered above m04171 exists/);
+    assert.doesNotMatch(out, /NOTHING numbered above m03441 exists/);
+});
