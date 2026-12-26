@@ -750,16 +750,10 @@ export function migrateSchema(db: {
     const hasEgressFlow = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get();
-    if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
-    // egress_debug: fresh evidence table — no legacy shapes (created
-    // 2026-11-29, never shipped before this build). Created ONLY under
-    // the egress-plane gate (owner ruling 2026-11-30): the table exists
-    // purely to record the egress plane's wire evidence, so a gate-off
-    // install must not grow schema for a plane it never runs. Idempotent
-    // CREATE; the writer (UnifiedStore.egDebugInsert) already no-ops on
-    // any SQL failure, so a missing table can never hurt the request
-    // path.
-    if (egressPlaneGateOn()) db.exec(EG_DEBUG_DDL);
+    // #9439: the old-shape detection below runs BEFORE the pair-DDL — the DDL's
+    // pos index (#9127) fails outright on an old-shape egress_state (no pos
+    // column), so the drop + recreate must converge the tables first; the DDL is
+    // then an idempotent no-op for the recreated pair.
     // 7439 ruling (canonical message number): a dev DB created with the
     // pre-numbering row shape (log_seq primary key, no op_seq column) is
     // replaced in place — the two tables NEVER shipped in any release, so
@@ -830,6 +824,16 @@ export function migrateSchema(db: {
             db.exec(EGRESS_STATE_DDL);
         });
     }
+    if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
+    // egress_debug: fresh evidence table — no legacy shapes (created
+    // 2026-11-29, never shipped before this build). Created ONLY under
+    // the egress-plane gate (owner ruling 2026-11-30): the table exists
+    // purely to record the egress plane's wire evidence, so a gate-off
+    // install must not grow schema for a plane it never runs. Idempotent
+    // CREATE; the writer (UnifiedStore.egDebugInsert) already no-ops on
+    // any SQL failure, so a missing table can never hurt the request
+    // path.
+    if (egressPlaneGateOn()) db.exec(EG_DEBUG_DDL);
     // #9127 (streaming rewrite): the paged serving read walks egress_state in
     // pos order (keyset: WHERE session_id = ? AND pos > ? ORDER BY pos LIMIT
     // ?) — the pos index turns each page into an index range scan. PROBE-

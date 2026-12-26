@@ -55,12 +55,26 @@ function captureLogs(): { captured: Captured[]; stop: () => void } {
     return { captured, stop: () => setLogCapture(null) };
 }
 
-/** Iterative deep-nesting builder — the TEST itself must not recurse into
- *  the same overflow it probes. */
-function buildDepth(d: number): unknown {
-    let o: unknown = { leaf: 1 };
-    for (let i = 0; i < d; i++) o = { wrap: o };
-    return o;
+/** Deterministic serialization-RangeError trigger — runtime-INDEPENDENT.
+ *  The original #5627 probe nested real objects until V8's recursive
+ *  serializer overflowed the call stack (measured threshold on node 22:
+ *  between 4096 and 5000 levels). Node 25's serializer is ITERATIVE — it
+ *  happily serializes millions of levels (measured: 5M levels → a 45MB
+ *  string, no RangeError), so a depth-based trigger silently stops
+ *  triggering off node 22. A getter that throws the serializer's exact
+ *  RangeError shape reaches stringifyForStore's catch → enrich →
+ *  noteIngestFailure path identically on EVERY runtime, keeping the
+ *  forensics contract (offending message named, phase, session, frames)
+ *  under test regardless of the host serializer's recursion strategy. */
+function deepNestingTrigger(): unknown {
+    const bomb: Record<string, unknown> = {};
+    Object.defineProperty(bomb, "wrap", {
+        enumerable: true,
+        get(): never {
+            throw new RangeError("Maximum call stack size exceeded");
+        },
+    });
+    return bomb;
 }
 
 function mkLegacy(id: string, lastMessages: LegacySessionLike["lastMessages"]): LegacySessionLike {
@@ -94,9 +108,10 @@ test("#5627: a pathologically nested message names itself, phase, session and fr
     const { captured, stop } = captureLogs();
     try {
         const shadow = openShadow(dir);
-        // V8's serializer recurses: 6000 levels overflows the call stack
-        // (measured threshold on node 22: between 4096 and 5000).
-        const deep = buildDepth(6000);
+        // The trigger must be a serialization RangeError on EVERY runtime —
+        // depth-based nesting only overflows node 22's recursive serializer
+        // (see deepNestingTrigger: node 25's is iterative).
+        const deep = deepNestingTrigger();
         const legacy = mkLegacy("sess-deep", [
             { id: "h_ok", role: "user", contentType: "text", text: "hello" } as never,
             { id: "h_deep", role: "user", contentType: "text", text: "see", payload: deep } as never,
@@ -125,8 +140,8 @@ test("#5627: a second session with the SAME error gets its own warning (no globa
     const { captured, stop } = captureLogs();
     try {
         const shadow = openShadow(dir);
-        const deepA = buildDepth(6000);
-        const deepB = buildDepth(6000);
+        const deepA = deepNestingTrigger();
+        const deepB = deepNestingTrigger();
         const sessA = mkLegacy("sess-A", [{ id: "h_A", role: "user", contentType: "text", text: "see", payload: deepA } as never]);
         const sessB = mkLegacy("sess-B", [{ id: "h_B", role: "user", contentType: "text", text: "see", payload: deepB } as never]);
         shadow.record(sessA);

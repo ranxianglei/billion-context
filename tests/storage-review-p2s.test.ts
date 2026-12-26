@@ -80,6 +80,7 @@ test("S1+S2: head truncation keeps identities/seqs stable; sweep retires (not de
             { id: "id-d", text: "delta", wireIndex: 3 },
             { id: "id-e", text: "echo", wireIndex: 4 },
         ];
+        store.ingestSession(planIngest(histLike("s12", 10, msgs)), undefined, { completeLog: true });
         const seq1 = new Map(rowsOf(store, "s12").map((r) => [r.msg_id, r.seq]));
         assert.equal(seq1.size, 5);
 
