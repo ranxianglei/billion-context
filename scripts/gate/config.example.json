@@ -3,7 +3,7 @@
   "_doc_keys": "Every key except model1.baseUrl and model1.model is optional; defaults shown.",
 
   "model1": {
-    "baseUrl": "http://HOST.docker.internal:8199",
+    "baseUrl": "http://HOST.docker.internal:8000",
     "model": "model-id-on-that-upstream",
     "apiKey": ""
   },
