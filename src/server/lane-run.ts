@@ -20,7 +20,7 @@ import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { maybeSnapshotView } from "./snapshot-render.js";
+import { maybeSnapshotView, SnapshotAnchorFallbackError } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
 import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
@@ -239,7 +239,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             }
         }
         // #3756 snapshot render + #7439 live rid stamp.
-        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log, anchoredTailSig: a.anchoredTailSig });
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
@@ -415,6 +415,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (err instanceof IncrementalResendError) throw err;
         if (err instanceof EgressStateCorruptError) throw err;
         if (err instanceof EgressInvariantFaultError) throw err;
+        // #4804: the anchored-prefix seam throws this on a transcript miss so the
+        // delta-continuation bridge can 400 + full-replay. Re-throw it (never
+        // swallow) even with the egress plane off — swallowing would forward the
+        // tail-only body, silently drop the prefix (the #4804 symptom) AND skip
+        // the kernel transform for that turn.
+        if (err instanceof SnapshotAnchorFallbackError) throw err;
         if (egressPlaneGateOn()) throw err;
         log("warn", "[" + sessionId + "] kernel transform failed, forwarding unchanged: " + String(err));
         if (incrHit !== undefined && contents.length === 0) {
