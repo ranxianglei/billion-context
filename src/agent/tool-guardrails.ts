@@ -214,7 +214,7 @@ export function repetitionFingerprint(toolName: string, input: unknown): string 
     }
 }
 
-type RepetitionAction = "none" | "warn" | "final-refuse" | "abort" | "soft-stop" | "hard-abort";
+export type RepetitionAction = "none" | "warn" | "final-refuse" | "abort" | "soft-stop" | "hard-abort";
 interface RepetitionDecision {
     action: RepetitionAction;
     count: number;
@@ -316,6 +316,71 @@ function resolveRepetition(g: GuardrailOptions["repetition"]): { enabled: boolea
     const abort = Math.max(positiveInt(obj.abort, REPETITION_GUARD_DEFAULTS.abort), warn + 1);
     const recovery = (obj as { recovery?: boolean }).recovery === true;
     return { enabled: obj.enabled !== false, warn, abort, recovery };
+}
+
+// #9415: identical-call loop breaker for lanes that do NOT go through the pi
+// extension API. The DSH-native lane registers tools directly, so the
+// wireToolGuardrails tool_call/tool_result events never fire there and
+// guardrails.repetition was dead on that lane (one turn burned 655 identical
+// refused compress calls over 3h). Same tracker, same thresholds, same config
+// resolution as the pi lane; the CALLER owns the notice text and the terminal
+// action (this lane family has no ctx.abort() primitive to hand the guard).
+export interface IdenticalCallGuardOutcome {
+    /** false = let the call through ("none"/"warn" actions — "warn" means the
+     *  caller should surface its own warning alongside the result). */
+    block: boolean;
+    action: RepetitionAction;
+    /** Consecutive-identical-run count INCLUDING this call. */
+    count: number;
+}
+
+export interface IdenticalCallGuard {
+    /** Count one outbound call and decide its fate. On a block the tracker is
+     *  cleaned up internally (blocked calls never fire a result — the #5505
+     *  pendingStarts invariant the pi lane enforces by hand). */
+    note(sid: string, toolName: string, input: unknown, toolCallId?: string, now?: number): IdenticalCallGuardOutcome;
+    /** Feed an EXECUTED call back in so the next note() knows how long it took
+     *  (>=5s identical calls restart the run: long-poll evidence, #5225). */
+    complete(sid: string, toolCallId?: string | undefined, now?: number): void;
+    /** Forget the session's run (pi lane: user-input reset). */
+    reset(sid: string): void;
+    /** Drop the session's tracker entirely (pi lane: session_shutdown). */
+    dispose(sid: string): void;
+}
+
+export function createIdenticalCallGuard(opts: GuardrailOptions = {}): IdenticalCallGuard {
+    const trackers = new Map<string, RepetitionTracker>();
+    const repCfg = resolveRepetition(opts.repetition);
+    const trackerFor = (sid: string): RepetitionTracker => {
+        let tracker = trackers.get(sid);
+        if (!tracker) {
+            tracker = new RepetitionTracker(repCfg);
+            trackers.set(sid, tracker);
+        }
+        return tracker;
+    };
+    return {
+        note(sid, toolName, input, toolCallId, now) {
+            if (!repCfg.enabled) return { block: false, action: "none", count: 0 };
+            const tracker = trackerFor(sid);
+            const d = tracker.note(toolName, input, toolCallId, now);
+            if (d.action === "none" || d.action === "warn") return { block: false, action: d.action, count: d.count };
+            // Blocked: clean the pending start now — same reasoning as the pi
+            // lane, blocked calls never fire a result (0ms duration < 5s, won't
+            // reset the run).
+            tracker.complete(toolCallId, now);
+            return { block: true, action: d.action, count: d.count };
+        },
+        complete(sid, toolCallId, now) {
+            trackers.get(sid)?.complete(toolCallId, now);
+        },
+        reset(sid) {
+            trackers.get(sid)?.reset();
+        },
+        dispose(sid) {
+            trackers.delete(sid);
+        },
+    };
 }
 
 export function wireToolGuardrails(pi: ExtensionAPI, opts: GuardrailOptions = {}): void {
