@@ -79,7 +79,7 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, readLastAnchorRid, noteAnchorStripped, clearAnchorStripped, isAnchorStripped, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, readLastAnchorRid, noteAnchorStripped, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -2354,18 +2354,6 @@ async function handleRequest(
         // (and regress #9470 if such a session later does a full-history resend).
         if (stripDetected.detected && incrHit?.threads === undefined && readLastAnchorRid(sessionId) !== undefined) {
             noteAnchorStripped(sessionId);
-        }
-        // #9477 review F2 (self-heal): this request echoed a REAL anchor back
-        // (a non-threads probe HIT) — the client is demonstrably keeping the
-        // carrier. If the session was flagged (possibly a false positive: a
-        // tail-dropping keeping client — single-turn regenerate/edit, or a
-        // compaction that retired every anchored reply), clear the mark so the
-        // anchor returns to the folded reasoning channel (#9470). A mis-flag
-        // now costs at most one text-carrier turn instead of the session.
-        // Mutually exclusive with the note above: a request that trips
-        // stripDetected carries NO anchor, so it can never be a probe HIT.
-        if (incrHit !== undefined && incrHit.threads === undefined && isAnchorStripped(sessionId)) {
-            clearAnchorStripped(sessionId);
         }
         // Tag every downstream log line of THIS request with the session id
         // ([sess=<id>] via AsyncLocalStorage — zero call-site changes across the

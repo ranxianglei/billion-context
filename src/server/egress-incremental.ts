@@ -843,47 +843,38 @@ export function isAnchorStripped(sessionId: string): boolean {
 }
 
 /** #9475: flag this session as anchor-stripping (idempotent; the flag only
- *  ever turns on). Best-effort like the #9076 anchor write: a failure merely
- *  keeps the session on the reasoning channel (full-parse fallback), never
- *  corrupts.
+ *  ever turns on — see "Why no self-heal" below). Best-effort like the #9076
+ *  anchor write: a failure merely keeps the session on the reasoning channel
+ *  (full-parse fallback), never corrupts.
  *  Scope of "safe": a text carrier only helps a client that STRIPS the
  *  reasoning channel — for an anchor-KEEPING host a text carrier would
  *  regress #9470's auto-fold, which is exactly why the detector fires only
  *  for an observed stripper (OpenCode echoes the reasoning anchor and never
  *  trips it; threads-continue is excluded in handle.ts). The detector's one
- *  reachable false-positive path is a TAIL-DROP: a client that echoes the
- *  full history but drops the last anchored reply element (single-turn
- *  regenerate/edit, or a compaction that retires every anchored reply)
- *  presents "passed every gate, no anchor" exactly like a stripper — and the
- *  cold-start guard does NOT cover it (a prior turn DID book an anchor).
- *  Such a mis-flag self-heals on the NEXT request: when the probe HITS on a
- *  real echoed anchor (the client is demonstrably keeping the carrier),
- *  handle.ts calls clearAnchorStripped, bounding a mis-flag to one
- *  text-carrier turn. A session that switches stripper -> preserver mid-
- *  session recovers the same way, on its first anchor echo. Residual: a
- *  client that never echoes an anchor again stays flagged — nothing to heal
- *  from; it keeps the text carrier for the session (which costs #9470
- *  folding and buys no probe benefit either way). */
+ *  reachable false-positive path is a TAIL-DROP: a client that drops EVERY
+ *  anchored reply element (an aggressive edit/regenerate leaving no assistant
+ *  message in the body) presents "passed every gate, no anchor" exactly like
+ *  a stripper — and the cold-start guard does NOT cover it (a prior turn DID
+ *  book an anchor). ACCEPTED RESIDUAL: such a mis-flag keeps the session on
+ *  the text carrier for the rest of the session (costs #9470 folding; no
+ *  correctness impact — the anchor still forks incrementally, and the flag is
+ *  per-session, so the blast radius is one conversation).
+ *  Why no self-heal: an earlier "clear on any anchor echo" variant (PR #9477
+ *  round-2 review MAJOR) broke the TRUE stripper's steady state — a stripper
+ *  echoes ONLY text-carrier anchors (the one carrier that survives its
+ *  stripping), so clearing on that echo switched the anchor back to the
+ *  reasoning carrier, which the client strips again; the stale text anchor
+ *  then sat permanently behind the issued rid, tripping the #9301 reconcile
+ *  every turn (unbounded tail growth -> hard 500 at INCR_MAX_TAIL_ELEMENTS,
+ *  or a retired anchor row -> "not a live ledger row" hard fail). A sound
+ *  discriminator needs carrier-aware evidence (a reasoning-carrier anchor in
+ *  the echoed body); that state is not worth paying for a rare, cosmetic-only
+ *  mis-flag. */
 export function noteAnchorStripped(sessionId: string): void {
     try {
         getStore()?.setSessionExt(sessionId, EGRESS_ANCHOR_STRIPPED_KEY, true);
     } catch (err) {
         loggerLog("error", `[incr] noteAnchorStripped FAILED (session=${sessionId}): ${err instanceof Error ? err.message : String(err)} — session stays on the reasoning carrier`);
-    }
-}
-
-/** #9477 review F2 (self-heal): clear the stripped mark when a LATER request
- *  echoes a real anchor back — the client is demonstrably keeping the carrier,
- *  so the text carrier (a #9470 auto-fold regression for a keeping host) is no
- *  longer warranted. Best-effort like the write: a failure keeps the session
- *  flagged (one more text-carrier turn, never corrupts) and is logged loudly
- *  (rule 0). The store has no delete, so the value is set to false;
- *  isAnchorStripped tests === true, which false satisfies exactly like absent. */
-export function clearAnchorStripped(sessionId: string): void {
-    try {
-        getStore()?.setSessionExt(sessionId, EGRESS_ANCHOR_STRIPPED_KEY, false);
-    } catch (err) {
-        loggerLog("error", `[incr] clearAnchorStripped FAILED (session=${sessionId}): ${err instanceof Error ? err.message : String(err)} — session stays on the text carrier`);
     }
 }
 

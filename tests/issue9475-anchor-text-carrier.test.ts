@@ -33,7 +33,6 @@ import {
     type IncrGate,
     isAnchorStripped,
     noteAnchorStripped,
-    clearAnchorStripped,
     EGRESS_ANCHOR_STRIPPED_KEY,
     EGRESS_LAST_ANCHOR_KEY,
 } from "../src/server/egress-incremental.ts";
@@ -377,24 +376,22 @@ test("flag: the stripped mark is per-session (a different session is unaffected)
     });
 });
 
-test("flag self-heal (#9477 review F2): clearAnchorStripped un-flags — a mis-flag costs one turn, not the session", () => {
-    // handle.ts clears the mark when a LATER request echoes a real anchor back
-    // (a non-threads probe HIT): the client is demonstrably keeping the
-    // carrier, so the text carrier (#9470 auto-fold regression for a keeping
-    // host) is no longer warranted. The tail-drop false-positive path (a
-    // keeping client that dropped the last anchored reply: single-turn
-    // regenerate/edit) self-heals on the next anchor echo.
+test("flag: the mark only ever turns on — idempotent, never auto-cleared (#9477 round-2 MAJOR)", () => {
+    // The tail-drop false positive (a keeping client that dropped EVERY
+    // anchored reply) keeps the session on the text carrier — the accepted
+    // residual documented on noteAnchorStripped. An earlier self-heal that
+    // cleared the mark on any anchor echo broke the TRUE stripper's steady
+    // state (a stripper echoes ONLY text-carrier anchors); the flag's
+    // lifecycle is therefore exactly: absent -> true, never back.
     withMockStore((sid) => {
         noteAnchorStripped(sid);
-        assert.equal(isAnchorStripped(sid), true);
-        clearAnchorStripped(sid);
-        assert.equal(isAnchorStripped(sid), false, "an echoed real anchor un-flags the session");
-        assert.equal(getStore().getSessionExt(sid, EGRESS_ANCHOR_STRIPPED_KEY), false, "stored as false (no delete in the store; isAnchorStripped tests === true)");
-        // per-session isolation: clearing one leaves another flagged
         noteAnchorStripped(sid);
+        assert.equal(isAnchorStripped(sid), true, "idempotent re-flag");
+        assert.equal(getStore().getSessionExt(sid, EGRESS_ANCHOR_STRIPPED_KEY), true);
+        // per-session isolation: flagging one leaves another unflagged
         noteAnchorStripped("some-other-session");
-        clearAnchorStripped(sid);
-        assert.equal(isAnchorStripped("some-other-session"), true);
+        assert.equal(isAnchorStripped(sid), true);
+        assert.equal(isAnchorStripped("yet-another-session"), false);
     });
 });
 
