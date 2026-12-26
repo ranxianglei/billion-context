@@ -112,7 +112,7 @@ function snapbaseOn() {
   return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
 }
 const MODEL_MAIN = MODEL_IDS[0];
-const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
+const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude,compress-health")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
@@ -132,6 +132,8 @@ if (AGENTS.includes("dsh-google"))
   console.log("[dsh-google] NOTE bili does NOT translate google->chat on egress — the recorder sees the google wire (:streamGenerateContent + contents/parts) exactly as dsh sent it. The lane is env-blocked unless the upstream exposes a /v1beta/models/<id>:generateContent door; the observed egress shape is recorded as the round-trip evidence (#3475 acceptance 2).");
 if (AGENTS.includes("dsh-proxy"))
   console.log("[dsh-proxy] NOTE proxy-mode contrast lane (#3475): same dsh host WITHOUT the billion-context bundle, driving the /bili/ prefix door (proxy mode, acp_summary carrier) — contrasts the native plugin lane in one script.");
+if (AGENTS.includes("compress-health"))
+  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration. This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary.");
 const TMO = Number(process.env.GATE_TURN_TIMEOUT_MS || 300_000);
 const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
@@ -2255,6 +2257,32 @@ RECIPES.claudereview = {
 };
 
 // ---------------------------------------------------------------------------
+// compress-health — a dedicated long-context compression canary. It reuses the
+// reliable opencode v1 host (the chat wire folds reliably on this upstream; the
+// opencode2 responses wire is env-blocked here, #3461) but runs a LONGER
+// marathon (default 48 chunks vs 36; GATE_COMPRESS_CHUNKS to tune) so the
+// session is driven well past the window and the egress plane must keep booking
+// folds under sustained pressure. Verdicts are the shared ones — egress-db-assert
+// .mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode
+// calibration — so this is the focused "does compression actually work on a long
+// context" signal for ANY host (a dsh-specific recurrence stays the dsh lane's
+// job). Chunk budget: GATE_COMPRESS_CHUNKS wins, else the gate-wide
+// GATE_MARATHON_CHUNKS, else 48. Tuning below 12 flips marathonFast (fold floor
+// drops 5->1 and the per-cycle fold assertion is skipped), weakening the canary.
+const _chRaw = process.env.GATE_COMPRESS_CHUNKS;
+const _chN = (_chRaw === undefined || _chRaw === "")
+  ? (process.env.GATE_MARATHON_CHUNKS ? Number(process.env.GATE_MARATHON_CHUNKS) : 48)
+  : Number(_chRaw);
+if (AGENTS.includes("compress-health") && _chRaw !== undefined && _chRaw !== ""
+    && (!Number.isInteger(_chN) || _chN < 1)) {
+  console.error("[compress-health] GATE_COMPRESS_CHUNKS must be a positive integer, got " + JSON.stringify(_chRaw) + " - refusing to run a canary whose compression verdicts (phase 4 + egress-db-assert + eg-mode --fold-workload) would all be skipped");
+  process.exit(2);
+}
+RECIPES["compress-health"] = {
+  ...RECIPES.opencode,
+  marathon: _chN,
+};
+
 async function main() {
   if (process.env.GATE_SKIP && process.env.GATE_SKIP.split(",").map((s) => s.trim()).includes("p")) {
     console.log("plugin-lanes: skipped (GATE_SKIP=p)");
