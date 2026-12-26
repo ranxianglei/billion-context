@@ -170,6 +170,14 @@ The pi sub-agent surface (`acp_delegate` tools) lives IN THIS REPO under `pi-sub
 3. **Lighter gating than `kernel/` (deliberate).** No PR-body declaration, no human-only tier: this is a fast-moving pi-lane extension surface, not load-bearing core compression. If that assessment changes, tighten HERE first (add the gate, don't improvise it).
 4. **Zero-runtime-dep contract preserved.** Its only runtime host import (`@earendil-works/pi-coding-agent`, for `CONFIG_DIR_NAME`) stays external, aliased to `src/agent/pi-host-stub.ts` in the bili bundle (#2186); its `typebox` peer is inlined by the component's OWN tsup build — no new runtime dependency ever reaches `dist/`.
 
+## Lane spine hygiene (CI-enforced)
+
+`src/server/lane-run.ts` is the ONE protocol-agnostic lane spine: one orchestration for every wire lane. Its CODE carries zero protocol names, zero client names, zero header reads and zero protocol-equality branches (CI job `lane-spine-guard`, script `scripts/lane-spine-guard.mjs`).
+
+1. **New protocol = register an adapter.** Add a `WireLaneAdapter` to the `CONVERTERS` registry (`src/server/lane-converters.ts`): inbound conversion, outbound rendering and protocol policy (cache-key policy, relay decisions, title-gen detection) all live in the adapter. The spine never branches on protocol.
+2. **New client fact = a `LaneArgs` field.** Client-entry-specific facts are published by `src/server/handle.ts` as a `LaneArgs` field and consumed by the spine as an opaque fact. The spine never reads client marker headers or names clients.
+3. **Frozen anchors.** The `runLane` export signature and the `strictEchoArmed` line are exact-text-pinned by the guard. Changing either requires a `spine-approved: <reason>` line in the PR body (owner approval; `kernel-change` precedent).
+4. **Orchestration bugfixes are welcome.** Fixing spine logic (ordering, ladders, egress hand-off) is the intended kind of change, as long as it stays protocol-agnostic.
 ## 3. Development Standards
 
 ### Build Commands
