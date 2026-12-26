@@ -518,8 +518,13 @@ interface DriveOpts {
  *  ledger is the authority (7439-5) — the swap serves ledger bytes at every
  *  paired slot so a dumb client's edit CANNOT re-enter, and the
  *  persisted-state pin is the ledger view itself. */
-export async function driveWire(wire: Wire, sessionId?: string, opts?: DriveOpts): Promise<GoldenRecord>;
+// Overload order matters (#9439 review F4): the LEDGER overload must come
+// first — a non-fresh variable of type DriveOpts & { authority: "ledger" }
+// also matches the kernel overload (extra props are assignable), and would
+// silently type as GoldenRecord. Fresh literals resolve identically either
+// way; putting the ledger overload first makes the resolution total.
 export async function driveWire(wire: Wire, sessionId: string | undefined, opts: DriveOpts & { authority: "ledger" }): Promise<EgonGoldenRecord>;
+export async function driveWire(wire: Wire, sessionId?: string, opts?: DriveOpts): Promise<GoldenRecord>;
 export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: DriveOpts & { authority?: "kernel" | "ledger" } = {}): Promise<GoldenRecord | EgonGoldenRecord> {
     __goldenGuard();
     fs.mkdirSync(SCRATCH_ROOT, { recursive: true });

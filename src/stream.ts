@@ -2070,26 +2070,26 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         ctx.log(`[acp-proxy: ${logMsg}]`);
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
-        // #9321: wire-lane fold — book it into the egress flow HERE, not later.
-        // The kernel state above is committed; this is the ledger-side twin the
-        // plugin lane always ran: retire the covered flow rows, book the summary
-        // carrier (wire lane = compressChannel "proxy", so the carrier is kept —
-        // #9373), sync the carrier rids, and mint the fresh #9076 receipt anchor.
-        // Without it a mid-stream fold is invisible to the flow until the client
-        // resends the folded branch (which an envelope client never does), and
-        // the next turn's swap serves unfolded rows against folded kernel state —
-        // the #1548 upstream-cache-collapse shape the cache suites pin down.
-        // #9321: the PLUGIN lane books at its own gate (immediate booking —
-        // its endpoint has no deferred batch); this hook covers the wire
-        // lane, whose booking defers to the record leg (collision-free).
+        // #9321: wire-lane fold — the kernel state above is committed; the
+        // flow-side twin is booked by bookEgressFoldDelta, which DEFERS to this
+        // request's record leg (mid-turn booking would collide with the in-flight
+        // row stamps and go stale at the CAS baseSeq — see the helper's own
+        // comment). The plugin lane is excluded by the gate (its endpoint has no
+        // deferred batch and books immediately). The deferred path never mints a
+        // receipt anchor and never syncs carrier rids (the carrier rides the
+        // ledger; #9004 rid sync belongs to the immediate path), so there is no
+        // append here. Without the booking a mid-stream fold is invisible to the
+        // flow until the client resends the folded branch (which an envelope
+        // client never does), and the next turn's swap serves unfolded rows
+        // against folded kernel state — the #1548 upstream-cache-collapse shape
+        // the cache suites pin down.
         if ((r.blocksCreated ?? 0) > 0 && ctx.session.metadata.compressChannel !== "plugin") {
-            const booking = bookEgressFoldDelta({
+            bookEgressFoldDelta({
                 session: ctx.session,
                 core: ctx.core,
                 config: ctx.config,
                 log: (m) => ctx.log(`[acp-proxy: egress-fold ${m}]`),
             });
-            if (booking !== null && booking.anchorTag !== null) msg += `\n${booking.anchorTag}`;
         }
         return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
     } catch (err) {

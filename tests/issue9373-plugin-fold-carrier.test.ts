@@ -178,18 +178,22 @@ test("#9373 wiring tripwire: the fold booking filters through the channel stamp,
     // to consciously update this tripwire. The regexes tolerate reformatting
     // (\s* absorbs the multi-line call) — they pin the MECHANISM, not the layout.
     const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
-    const plugin = read("../src/plugin.ts");
+    // #9439 review F2: the fold-booking mechanism moved out of src/plugin.ts
+    // into the shared helper (src/server/egress-lane-io.ts, bookEgressFoldDelta)
+    // when the #9321 wire-lane booking was carried onto this branch — the
+    // tripwire follows the mechanism verbatim (same call shapes, same stamps).
+    const laneIo = read("../src/server/egress-lane-io.ts");
     const handle = read("../src/server/handle.ts");
 
     // the fold booking filters the delta's inserts through the channel helper ...
     assert.match(
-        plugin,
+        laneIo,
         /dropRedundantFoldCarriers\(\s*foldDelta\.inserted,\s*session\.metadata\.compressChannel/,
-        "handlePluginTool's fold booking must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel)",
+        "bookEgressFoldDelta's fold booking must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel) (mechanism lives in src/server/egress-lane-io.ts since the #9321 carry)",
     );
     // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier)
-    assert.match(plugin, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
-    assert.doesNotMatch(plugin, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
+    assert.match(laneIo, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
+    assert.doesNotMatch(laneIo, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
 
     // the model lane derives the channel from pluginMode and persists it onto the session
     assert.match(
