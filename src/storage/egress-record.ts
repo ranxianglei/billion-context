@@ -978,6 +978,65 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         delete rec.wireIndex;
         delete rec.ts;
         delete rec.ledgerSeq;
+        // #9474: raw-wire sidecar symmetry. Every parser attaches the
+        // protocol's original block/item verbatim to the messages it parses
+        // (the BiliMessage raw* fields, kernel/src/wire/bili-message.ts), but
+        // a row booked at GENERATION time never carries one — the server
+        // builds its own output from the core and never re-parses it. A res
+        // row echoed back by the client therefore always carries a sidecar
+        // the frozen ledger row lacks: a byte-shape asymmetry that is NOT
+        // content drift. The sidecar is the verbatim form of content the core
+        // already models (the re-emit shape for coreToX), so the echo
+        // comparison must ignore it — or the #8908 res-echo absorption never
+        // fires, the echo binds as a U op, and the armed U-gate 500s the turn
+        // on every anchor-less full resend (issue #9474: responses/google
+        // lanes, rawResponsesItem/rawGoogleParts). Recorded bytes are never
+        // touched by this — the sidecars still ride the recorded rows and the
+        // serve path (KDD #10 byte preservation is about the recorded bytes,
+        // which this comparison reads, never rewrites).
+        delete rec.rawAnthropicBlock;
+        delete rec.rawAnthropicMessage;
+        delete rec.rawOpenaiContent;
+        delete rec.rawResponsesItem;
+        delete rec.rawResponseImagePart;
+        delete rec.rawOpenaiContentParts;
+        delete rec.rawGoogleParts;
+        // #9474 (review Finding 1): the generation-vs-reparse asymmetry is
+        // not limited to the raw* sidecars. A res row booked at generation
+        // time carries only what handoff-response.ts put()/save() captures —
+        // id/role/contentType/text (+toolName/toolCallId); the capture's field
+        // pick drops the parser's reasoning metadata (restampForJoin re-stamps
+        // ONLY openai reasoningContent, itself a pure duplicate of text). But
+        // every wire parser re-attaches the FULL set on the echo it parses back
+        // (anthropic.ts:236-237 anthropicThinking/thinkingSignature;
+        // google.ts:192/223/321 googleThoughtSignature; openai.ts:289-290
+        // reasoningContent === text, :300 reasoningPresent). Four of the five
+        // (anthropicThinking, thinkingSignature, googleThoughtSignature,
+        // reasoningPresent) are therefore a genuine booked-missing/echo-present
+        // asymmetry; reasoningContent is symmetric on openai (restamp + parser)
+        // and absent elsewhere, so it is stripped only as a redundant duplicate
+        // of `text` (which is still compared byte-for-byte).
+        // The codebase already documents the consequence: acp-tag-wire.ts:122
+        // — an echo that "diverges from the frozen ledger row" makes "the
+        // armed U-gate hard-500 the turn." None of the five is message
+        // content: a signature is an encrypted attestation (row identity is
+        // the rid, #9013), reasoningContent is the reasoning text the core
+        // already carries in `text` — openai.ts stamps it === text — and the
+        // two booleans are parser flags / blank-echo provenance. Stripping
+        // them keeps genuine drift fail-visible (text / contentType / role are
+        // still compared byte-for-byte) while letting the #8908 res-echo
+        // absorption fire. Stripping the signature fields is a bounded, deliberate
+        // relaxation: a signature-only divergence is absorbed instead of faulted,
+        // but the ledger keeps the original attestation bytes (KDD #10) and the
+        // serve path re-emits the booked bytes, so nothing is corrupted — row
+        // identity is the rid (#9013), never the signature. Recorded bytes are
+        // untouched either way: the fields still ride the recorded rows; only
+        // this read-only comparison is affected.
+        delete rec.anthropicThinking;
+        delete rec.thinkingSignature;
+        delete rec.googleThoughtSignature;
+        delete rec.reasoningContent;
+        delete rec.reasoningPresent;
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
