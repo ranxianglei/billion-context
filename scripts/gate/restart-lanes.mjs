@@ -74,6 +74,7 @@ import net from "node:net";
 import path from "node:path";
 import { buildCorpus, CODEWORDS, gateRolloutCfg } from "./plugin-lanes.mjs";
 import { logFirstMatch, logMatches, logUnknownTools, readJsonl } from "./bounded-read.mjs";
+import { claudeLaneIdentity } from "./claude-identity.mjs";
 import { smallWindowForAgent } from "./restart-window.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -319,6 +320,7 @@ async function runLane(agent) {
 
   // -- host recipes (same shapes as plugin-lanes RECIPES dsh/pi) ------------
   let ctxEnv;
+  let claudeIdentity = null; // #9353: claude lane only — one identity per lane run (wire header + first-turn --session-id)
   let claudeSetWindow = null; // claude lane only: bili-side window flip + proxy restart
   let claudeProxyHandle = null; // runLane-scope mirror so teardown can reap it
   if (agent === "dsh") {
@@ -361,12 +363,19 @@ async function runLane(agent) {
     const proxyPort = await freePort();
     const cfgDir = path.join(laneDir, "claude-cfg");
     fs.mkdirSync(cfgDir, { recursive: true });
+    // #9353 (lane-R mirror of the lane-P claude fix): 2.0.76 predates the
+    // native x-claude-code-session-id header and the egress plane (DEFAULT-ON)
+    // rejects identity-less requests (#309) — without this every lane-R claude
+    // request 400s before the first fold. Same injection as plugin-lanes: one
+    // UUID per lane run, carried on every request via the settings.json env.
+    claudeIdentity = claudeLaneIdentity();
     fs.writeFileSync(path.join(cfgDir, "settings.json"), JSON.stringify({
       env: {
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${proxyPort}/bili/${recUrl}`,
         ANTHROPIC_API_KEY: "gate-local",
         ANTHROPIC_AUTH_TOKEN: "gate-local",
         DISABLE_AUTO_COMPACT: "1", // bili does the folding, not the client
+        ANTHROPIC_CUSTOM_HEADERS: claudeIdentity.customHeaders,
       },
     }, null, 2));
     ctxEnv = { ...baseEnv, CLAUDE_CONFIG_DIR: cfgDir };
@@ -444,7 +453,12 @@ async function runLane(agent) {
     } else if (agent === "claude") {
       bin = "claude";
       args = ["-p"];
-      if (claudeTurns > 0) args.push("--continue"); // first turn starts the session
+      // #9353: the first turn mints the session identity (--session-id names
+      // the transcript with the same UUID the wire header carries); later
+      // turns resume. 2.0.76 rejects a duplicate --session-id ("Session ID
+      // ... is already in use", exit 1), so only the first turn ever passes it.
+      if (claudeTurns === 0) args.push("--session-id", claudeIdentity.sessionId);
+      else args.push("--continue");
       args.push(prompt);
       claudeTurns++;
       // claude small-window preflight runs a multi-stage distillation
@@ -474,7 +488,15 @@ async function runLane(agent) {
     const wantsContent = opts.expectContent !== false;
     if (r.status === 0 && wantsContent && !String(parsed.final || "").trim()) {
       console.log(`EVIDENCE [${agent}] ${tag}: empty reply despite exit 0 — retrying once`);
-      r = sh(bin, args, { cwd: path.join(laneDir, "work"), env: ctxEnv, timeout: opts.timeout ?? TMO });
+      // #9353: claude's first turn mints the identity via --session-id, and
+      // 2.0.76 exits 1 on a duplicate ("Session ID ... is already in use") —
+      // re-passing the same args would silently break this safety net for
+      // exactly the failure mode it exists for. Attempt 1 exited 0, so the
+      // transcript exists: resume with --continue instead.
+      const retryArgs = agent === "claude" && args.includes("--session-id")
+        ? ["-p", "--continue", args[args.length - 1]]
+        : args;
+      r = sh(bin, retryArgs, { cwd: path.join(laneDir, "work"), env: ctxEnv, timeout: opts.timeout ?? TMO });
       parsed = agent === "dsh" ? parseEvents(r.stdout) : { sid: null, final: r.stdout };
     }
     if (parsed.sid) sid.v = parsed.sid;

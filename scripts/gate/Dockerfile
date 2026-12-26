@@ -74,6 +74,6 @@ ENV GATE_OC2_BIN=opencode2
 
 # gate-tools = the orchestrator + container-only lanes (COPY'd, not cloned)
 RUN mkdir -p /gate /gate-tools /work
-COPY entrypoint.sh docker-lanes.mjs plugin-lanes.mjs rollout-cfg.mjs restart-lanes.mjs restart-window.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs review-db-assert.mjs eg-mode-assert.mjs eg-fold-coverage.mjs bounded-read.mjs coverage-fingerprint.mjs verdaccio.config.yaml /gate-tools/
+COPY entrypoint.sh docker-lanes.mjs plugin-lanes.mjs rollout-cfg.mjs claude-identity.mjs restart-lanes.mjs restart-window.mjs wire-lanes.mjs cache-lanes.mjs upstream-recorder.mjs patch-gate.mjs egress-db-assert.mjs review-db-assert.mjs eg-mode-assert.mjs eg-fold-coverage.mjs bounded-read.mjs coverage-fingerprint.mjs verdaccio.config.yaml /gate-tools/
 
 ENTRYPOINT ["/bin/bash", "/gate-tools/entrypoint.sh"]
