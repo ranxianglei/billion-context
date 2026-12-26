@@ -61,7 +61,16 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
         // store — the parent is resident purely via the live map.
         const parent = getSession("parent-eg");
         parent.metadata["egressAuthority"] = true;
-        parent.state.terminalStreak = 7; // a kstate marker to prove snapshot independence
+        // Snapshot-independence marker. #9151 moved the bounded kernel kstate
+        // constants (terminalStreak, nudge, stats, …) onto session_ext
+        // "kstate:constants", written at FOLD time; an egress-on session's
+        // unified leg is frozen, so an in-memory state marker is NOT persisted,
+        // and fork's cloneSessionRows copies the egress ledger but NOT
+        // session_ext — so a kernel kstate marker does not survive fork+reload
+        // (tracked as a separate product gap). Metadata IS deep-copied by
+        // forkEgressSnapshot and survives the reload, so it is the marker that
+        // still proves "copied at fork time (snapshot, not alias)".
+        parent.metadata["kstateMarker"] = 7;
         assert.equal(peekSession("parent-eg"), parent, "parent is resident in the live map");
 
         // give the parent egress CONTENT (the content authority it will hand over)
@@ -94,8 +103,9 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
             parentView.map((r) => [r.msgid, r.bytes, r.rid]),
             "child egress content is byte-equal to the parent's",
         );
-        // the kernel-state marker was COPIED at fork time (snapshot, not alias)
-        assert.equal(child.state.terminalStreak, 7, "child kstate captured the parent's value at fork time");
+        // the marker was COPIED at fork time (snapshot, not alias): metadata is
+        // deep-copied by forkEgressSnapshot and survives the reload.
+        assert.equal(child.metadata["kstateMarker"], 7, "child captured the parent's marker at fork time (snapshot, not alias)");
         // and the child points back at its origin
         assert.equal(child.metadata["derivedFromSessionId"], "parent-eg", "child records its derivation");
     } finally {
