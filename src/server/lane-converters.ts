@@ -644,7 +644,19 @@ const responsesAdapter: WireLaneAdapter = {
             core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
         }
         // core -> responses wire input (projection rebuild, or the bare form).
-        let rebuiltInput: string | ResponseInputItem[] = projection
+        // #9438: when the egress plane is on, responsesToCore was built with
+        // egressPlaneOn=true, so deriveCanonicalMessageId returned "" for every
+        // projection message (the flow owns the ids, not the client body).
+        // patchResponsesInput then cannot match the egress-stamped core
+        // (r<rid>) against the idless projection and emits the conversation
+        // TWICE — the inserted core plus the layout slots. The doubled body
+        // scrambles the ref order the client reads back and breaks fold. Detect
+        // the idless projection and render straight from core (the flow
+        // authority) instead of patching a projection that cannot align.
+        const idlessProjection = projection != null
+            && projection.msgs.length > 0
+            && projection.msgs.every((m) => !m.id);
+        let rebuiltInput: string | ResponseInputItem[] = projection && !idlessProjection
             ? patchResponsesInput(projection, core)
             : coreToResponses(core, new Set<string>());
         if (typeof rebuiltInput === "string") {

@@ -2486,14 +2486,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined &&
-            // KDD #25 (discussions/7735): an egress-on session resolves identity
-            // from the op log + its sessions identity row, not from the
-            // content-chain map — skip the #1486 identified-client tracking for
-            // it (the 1.8 MB prefix-affinity kv blob stays out of an eg
-            // database). Anonymous clients keep writing: they have no other
-            // identity source and availability outranks retirement.
-            !(session.metadata?.["egressAuthority"] === true && egressPlaneGateOn())) {
+        } else if (clientProvided && zcodeMemory === undefined) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2511,8 +2504,17 @@ async function handleRequest(
                 //  re-anchored — its depth counts raw wire messages, not
                 //  neutral turns, so the append-only comparison would
                 //  misjudge a version migration as a shrink.
+                // KDD #25 (discussions/7735): an egress-on session resolves
+                //  identity from the op log, not the content-chain map. Note a
+                //  MINIMAL anchor anyway (#9438) so resume detection works —
+                //  findResumeParent matches on depth+tailHash only — but keep
+                //  the tail-fragment detail and full per-item window out, so
+                //  the heavy prefix-affinity blob stays out of an eg database.
+                //  Anonymous clients keep the full fingerprint (no other
+                //  identity source; availability outranks retirement).
+                const egressOnAnchor = session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
                 if (!tracked || tracked.hv !== 2 || fp.depth >= tracked.depth) {
-                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, fp.itemHashes, true, undefined, undefined, fp.normTailHash, fp.tailFrags);
+                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, egressOnAnchor ? fp.itemHashes.slice(-16) : fp.itemHashes, true, undefined, undefined, egressOnAnchor ? undefined : fp.normTailHash, egressOnAnchor ? undefined : fp.tailFrags);
                     scheduleAffinityPersist();
                 }
             }
