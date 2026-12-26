@@ -112,6 +112,22 @@ export function appendAnchorToWire(json: Record<string, unknown>, protocol: stri
         // failure). null/absent -> string is valid on the OpenAI wire.
         const rc = message.reasoning_content;
         if (typeof rc === "string") {
+            // #9470-review MAJOR-1: never merge into an EMPTY string. A booked
+            // reply whose kernel render carries reasoning_content:"" (blankEcho
+            // provenance — the kernel re-emits the key for strict-echo thinking
+            // models, which reject the key's absence, not its emptiness) would
+            // collapse into an anchor-only field; the full-parse strip walk
+            // cannot then tell "anchor-only from an absent field" from "was
+            // empty, anchor merged in" and deletes it — the echo loses
+            // reasoningPresent:true, diverges from the frozen ledger row, and
+            // the armed U-gate hard-500s the turn. Skip the append instead: an
+            // anchor-less reply degrades to the tested anchor-less full-parse
+            // path (rule-0 degradation — never a merge that corrupts the
+            // ledger). The streaming lanes are NOT affected: their booked rows
+            // never carry reasoningPresent (appendReply only runs on
+            // v.length > 0 deltas), so an empty-accumulation merge cannot
+            // diverge from a frozen row.
+            if (rc.length === 0) return false;
             message.reasoning_content = rc + anchor;
         } else if (rc === null || rc === undefined) {
             message.reasoning_content = anchor;

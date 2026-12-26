@@ -136,6 +136,10 @@ function stripAnchorOnly(text: string): string {
  *  reasoning items never carry the anchor form; a match is bili's own
  *  artifact (or a look-alike the probe's gates already reject). */
 function stripReasoningItemAnchor(rec: Record<string, unknown>): boolean {
+    // KDD #10 symmetry: an item carrying encrypted_content holds provider
+    // signature-equivalent material — never rewrite it (mirrors the anthropic
+    // signature===undefined / google thoughtSignature===undefined gates).
+    if (typeof rec.encrypted_content === "string" && rec.encrypted_content.length > 0) return false;
     let changed = false;
     for (const key of ["summary", "content"] as const) {
         const arr = rec[key];

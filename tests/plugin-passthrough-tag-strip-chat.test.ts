@@ -548,6 +548,31 @@ test("wire anchor: anthropic emits a well-formed NEW unsigned thinking block at 
     assert.equal(wire.split("<bili-anchor").length - 1, 1, "exactly one anchor frame");
 });
 
+test("wire anchor: google emits a single thought part with NO thoughtSignature (#9470)", async () => {
+    const out: string[] = [];
+    const res = makeRes(out);
+    const gframe = (parts: Array<Record<string, unknown>>, finishReason?: string): string => {
+        const candidate: Record<string, unknown> = { index: 0, content: { role: "model", parts } };
+        if (finishReason) candidate["finishReason"] = finishReason;
+        return `data: ${JSON.stringify({ modelVersion: "gemini-test", candidates: [candidate] })}\n\n`;
+    };
+    await pipeChat(streamOf([gframe([{ text: "hello" }]), gframe([], "STOP")]), res, "google", mockReply(5));
+    const wire = out.join("");
+    let anchorFrames = 0;
+    for (const line of wire.split("\n")) {
+        if (!line.startsWith("data: ") || !line.includes("<bili-anchor")) continue;
+        const parsed = JSON.parse(line.slice(6));
+        const part = parsed.candidates?.[0]?.content?.parts?.[0];
+        assert.ok(part, "the anchor rides a google candidate chunk");
+        assert.equal(part.text, renderAnchorTag(5), "the anchor text rides the part");
+        assert.equal(part.thought, true, "the part is a THOUGHT part (#9470 reasoning channel)");
+        assert.ok(!("thoughtSignature" in part), "NO thoughtSignature — bili's own artifact, never signed (KDD #10)");
+        anchorFrames++;
+    }
+    assert.equal(anchorFrames, 1, "exactly one anchor frame per turn");
+    assert.ok(wire.includes('"finishReason":"STOP"'), "the upstream finish frame still rides");
+});
+
 test("wire anchor: an anchor-less reply (nothing booked) emits no anchor frame — streams exactly as master", async () => {
     const out: string[] = [];
     const res = makeRes(out);

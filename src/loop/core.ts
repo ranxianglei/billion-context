@@ -1039,7 +1039,7 @@ export async function* runCompressLoop(
                             if (ev.raw || ev.rawHandled) {
                                 recordReplyText("reasoning", ev.delta);
                                 if (ev.raw) yield fwd(ev.raw);
-                            } else if (round > 1 && ev.delta.length > 0 && adapter.emitReasoning) {
+                            } else if (round > 1 && ev.delta.length > 0) {
                                 recordReplyText("reasoning", ev.delta);
                                 yield fwd(adapter.emitReasoning(ev.delta));
                             }

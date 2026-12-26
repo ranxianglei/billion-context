@@ -22,6 +22,7 @@ import assert from "node:assert/strict";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { probeIncrResend, type IncrGate } from "../src/server/egress-incremental.ts";
 import { stripRawStage } from "../src/marker/engine.ts";
+import { appendAnchorToWire } from "../src/server/acp-tag-wire.ts";
 import { findLastAnchorIndex, pickCutIndex } from "../src/agent/envelope-client.ts";
 import { buildReasoningItemSequence, createResponsesAdapter } from "../src/loop/adapter-responses.ts";
 
@@ -290,4 +291,38 @@ test("adapter-responses: buildReasoningItemSequence emits the six-event reasonin
     // emitReasoning is a REQUIRED interface member now (#9470 rule 0: no
     // silent anchor loss) — every adapter, responses included, has it.
     assert.equal(typeof createResponsesAdapter().emitReasoning, "function");
+});
+
+// ===================== review round 2: MAJOR-1 =====================
+
+test("appendAnchorToWire openai: refuses to merge the anchor into an EMPTY reasoning_content (#9470 review MAJOR-1)", () => {
+    const anchor = renderAnchorTag(5);
+    // A booked reply whose kernel render carries reasoning_content:"" (the
+    // blankEcho provenance — kernel/src/wire/openai.ts re-emits the key for
+    // strict-echo thinking models, which reject the key's absence, not its
+    // emptiness). Merging ""+anchor would collapse into an anchor-only field;
+    // the full-parse strip walk cannot then tell "anchor-only from an absent
+    // field" from "was empty, anchor merged in" and deletes it — the echo
+    // loses reasoningPresent:true, diverges from the frozen ledger row, and
+    // the armed U-gate hard-500s the turn. The append must SKIP instead: an
+    // anchor-less reply degrades to the tested anchor-less full-parse path
+    // (#9359) — rule-0 degradation, never a merge that corrupts the ledger.
+    const json = { choices: [{ message: { role: "assistant", content: "hi", reasoning_content: "" } }] };
+    assert.equal(appendAnchorToWire(json, "openai", anchor), false, "empty rc: the append is refused");
+    assert.equal((json.choices![0]!.message as Record<string, unknown>).reasoning_content, "", "the empty field stays byte-identical — no merge, no corruption");
+    // The full-parse strip walk leaves the untouched "" alone (nothing to
+    // strip): the echo keeps its blankEcho provenance (reasoningPresent:true)
+    // and matches the booked row — no U op, no fault.
+    const echo = { messages: [{ role: "assistant", content: "hi", reasoning_content: "" }] };
+    stripRawStage(echo, "openai");
+    assert.equal((echo.messages![0] as Record<string, unknown>).reasoning_content, "", "strip leaves the host's empty field untouched");
+    // Contrast: a NON-EMPTY rc merges — the anchor is identifiable inside
+    // text and the strip removes exactly it.
+    const j2 = { choices: [{ message: { role: "assistant", content: "hi", reasoning_content: "think" } }] };
+    assert.equal(appendAnchorToWire(j2, "openai", anchor), true);
+    assert.equal((j2.choices![0]!.message as Record<string, unknown>).reasoning_content, "think" + anchor);
+    // Contrast: null/absent rc gets a fresh field — the #9036 tool-call shape.
+    const j3 = { choices: [{ message: { role: "assistant", content: null, reasoning_content: null } }] };
+    assert.equal(appendAnchorToWire(j3, "openai", anchor), true);
+    assert.equal((j3.choices![0]!.message as Record<string, unknown>).reasoning_content, anchor);
 });
