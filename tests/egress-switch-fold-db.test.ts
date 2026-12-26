@@ -179,10 +179,11 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         for (let i = 0; i < 4; i++) short.push({ role: i % 2 ? "assistant" : "user", content: `short ${i}: ${"a".repeat(1500)}` });
         // One image rides the whole switch round. The F7 host->wire passthrough
         // canary that asserted native re-render on every wire was retired with the
-        // passthrough sidecars themselves (600393d1a, 2026-12-10) — image delivery
-        // is file-first now, so the inline-image assertions below are dropped; the
-        // image message still rides the conversation (it is just not re-rendered
-        // inline on the wire).
+        // passthrough sidecars themselves — image delivery is file-first now (see
+        // src/image-restore.ts: the model opens a host-readable path with its read
+        // tool; no per-protocol inline-image rendering), so the inline-image
+        // assertions below are dropped; the image message still rides the
+        // conversation (it is just not re-rendered inline on the wire).
         const IMG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         const long: Array<{ role: string; content: string }> = [];
         for (let i = 0; i < 30; i++) long.push({ role: i % 2 ? "assistant" : "user", content: `long ${i}: ${"x".repeat(500)} ${MARKERS.join(" ")}` });
@@ -266,10 +267,15 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         assert.equal(r4.status, 200, `second switch turn (responses, MC) -> ${r4.status}: ${r4.body.slice(0, 300)}`);
         await settle();
         // fold 2 covered c0..c3 (its block spans [1,4]); the switch turns added the
-        // two fold summaries (s1/s0) plus z1. NOTE: rid 1 (c0, the first message)
-        // is still live here even though fold 2's block spans [1,4] — the first row
-        // of a folded span is retained; flagged for review, asserted as-is.
-        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39, 41], "after turn 4 (fold 2 covered c0..c3)");
+        // two fold summaries (s1/s0) plus z1. NOTE: rid 1 (c0) is still live even
+        // though fold 2's span starts at [1] — c0 is the session's OPENING USER
+        // MESSAGE. The kernel's first-user pin (prune.ts #2733/#3642) keeps the
+        // opening message in every rendered view, and computeFoldDelta derives
+        // deletedIds as "input ids absent from the render output", so c0 is never in
+        // deletedIds: fold 2 deletes only c1..c3 (rids 2..4). This is the
+        // opening-message pin, NOT a "first row of any span" rule — fold 1 retired
+        // its own head (d0 = rid 6) because d0 is not the opening message.
+        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39, 41], "after turn 4 (fold 2 deleted c1..c3; c0 = opening message, first-user pin)");
         assert.ok(r4.body.includes("MARKERS: 12"), `markers survived onto the responses wire (${r4.body.slice(0, 120)})`);
         assert.equal(switchLines(m3).length, 1, `one [lane-switch] line for the second switch`);
 

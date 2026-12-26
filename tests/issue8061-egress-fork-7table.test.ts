@@ -61,16 +61,19 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
         // store — the parent is resident purely via the live map.
         const parent = getSession("parent-eg");
         parent.metadata["egressAuthority"] = true;
-        // Snapshot-independence marker. #9151 moved the bounded kernel kstate
-        // constants (terminalStreak, nudge, stats, …) onto session_ext
-        // "kstate:constants", written at FOLD time; an egress-on session's
-        // unified leg is frozen, so an in-memory state marker is NOT persisted,
-        // and fork's cloneSessionRows copies the egress ledger but NOT
-        // session_ext — so a kernel kstate marker does not survive fork+reload
-        // (tracked as a separate product gap). Metadata IS deep-copied by
-        // forkEgressSnapshot and survives the reload, so it is the marker that
-        // still proves "copied at fork time (snapshot, not alias)".
+        // Two markers, two outcomes (assertions below):
+        //  1. metadata — deep-copied by forkEgressSnapshot, survives reload.
+        //     Proves "copied at fork time (snapshot, not alias)".
+        //  2. an in-memory kstate constant (terminalStreak) — does NOT survive.
+        //     #9151 moved the bounded kernel kstate constants (terminalStreak,
+        //     nudge, stats, …) onto session_ext "kstate:constants", written only
+        //     at FOLD time; this session is never folded, so there is no
+        //     kstate:constants row and the child reloads with the default. This is
+        //     a known limitation of an egress-on fork (the egress CONTENT authority
+        //     — the op log — survives and is asserted below); not something this
+        //     test fixes.
         parent.metadata["kstateMarker"] = 7;
+        parent.state.terminalStreak = 7;
         assert.equal(peekSession("parent-eg"), parent, "parent is resident in the live map");
 
         // give the parent egress CONTENT (the content authority it will hand over)
@@ -103,9 +106,16 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
             parentView.map((r) => [r.msgid, r.bytes, r.rid]),
             "child egress content is byte-equal to the parent's",
         );
-        // the marker was COPIED at fork time (snapshot, not alias): metadata is
-        // deep-copied by forkEgressSnapshot and survives the reload.
-        assert.equal(child.metadata["kstateMarker"], 7, "child captured the parent's marker at fork time (snapshot, not alias)");
+        // (1) metadata marker: COPIED at fork time. Prove it is a snapshot, not an
+        // alias: mutate the parent AFTER the fork — the child must keep the value
+        // it captured (a shared reference would leak the mutation).
+        parent.metadata["kstateMarker"] = 99;
+        assert.equal(child.metadata["kstateMarker"], 7, "child marker is a fork-time snapshot, not an alias (post-fork parent mutation does not leak)");
+        // (2) in-memory kstate constant: NOT persisted. #9151 keeps kstate
+        // constants in session_ext "kstate:constants" (fold-time only); an unfolded
+        // session has none, so the child reloads with the default and the
+        // in-memory terminalStreak=7 is lost.
+        assert.notEqual(child.state.terminalStreak, 7, "in-memory kstate is not persisted through an unfolded fork (#9151: kstate constants live in session_ext, written at fold time)");
         // and the child points back at its origin
         assert.equal(child.metadata["derivedFromSessionId"], "parent-eg", "child records its derivation");
     } finally {

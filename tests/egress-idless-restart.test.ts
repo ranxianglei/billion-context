@@ -156,6 +156,7 @@ test("LEGACY idless session: restart keeps every citation number (no re-tag)", {
         const echoed = [M("r1", "hello"), M("r2", "hi there", "assistant")] as Array<BiliMessage & { ledgerSeq?: number }>;
         const stamped = stampEgressRids(st2, SID, echoed as unknown as BiliMessage[], undefined) as Array<BiliMessage & { ledgerSeq?: number }>;
         assert.deepEqual(stamped.map((m) => m.id), ["r1", "r2"], "stampEgressRids binds the echoed r<rid> (no re-mint)");
+        assert.deepEqual(stamped.map((m) => m.ledgerSeq), [1, 2], "the bound rows carry the seeded ledger positions (rid 1,2), not fresh mints");
 
         // The real kernel, cold-seeded, must keep m00001/m00002 — mint NOTHING.
         // egressPlaneOn:true also pins that r<rid> never trips the #8797 tripwire

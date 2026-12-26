@@ -742,8 +742,14 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
 
         // The eg block ledger booked the block at the SAME time (atomic with the flow).
-        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        assert(ledger.some((r) => r.row_type === "I" && r.block_id === "b1"), "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string; payload?: string }>;
+        const b1 = ledger.find((r) => r.row_type === "I" && r.block_id === "b1");
+        assert(b1, "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        // #9373 dropped the redundant acp_summary carrier, so the summary must still
+        // be RETAINED by the block ledger itself (the decompress source). Pin the
+        // CONTENT, not just the block id: a retention regression that lost the
+        // summary text would otherwise stay green.
+        assert.ok(b1.payload && b1.payload.includes(SUMMARY), `the block ledger payload retains the summary content (decompress source), not just the block id — payload: ${(b1.payload ?? "").slice(0, 300)}`);
 
         // The host-observed snapshot now shows the folded conversation.
         const snapAfter = await snapshotFull(h.origin, "p12");
