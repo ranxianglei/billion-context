@@ -850,12 +850,17 @@ export function isAnchorStripped(sessionId: string): boolean {
  *  reasoning channel — for an anchor-KEEPING host a text carrier would
  *  regress #9470's auto-fold, which is exactly why the detector fires only
  *  for an observed stripper (OpenCode echoes the reasoning anchor and never
- *  trips it; threads-continue is excluded in handle.ts). The detector's one
- *  reachable false-positive path is a TAIL-DROP: a client that drops EVERY
+ *  trips it; threads-continue is excluded in handle.ts). The detector's
+ *  confirmed false-positive path is a TAIL-DROP: a client that drops EVERY
  *  anchored reply element (an aggressive edit/regenerate leaving no assistant
  *  message in the body) presents "passed every gate, no anchor" exactly like
  *  a stripper — and the cold-start guard does NOT cover it (a prior turn DID
- *  book an anchor). ACCEPTED RESIDUAL: such a mis-flag keeps the session on
+ *  book an anchor). Any OTHER request class presenting the same signature
+ *  with a booked prior rid would land in the same residual; the documented
+ *  sidecar classes are blocked earlier by the probe's identity gate (no
+ *  conversation header AND no prompt_cache_key → the probe returns before
+ *  the anchor scan: CC title #5135 is header-less, dsh auto-review #4438
+ *  arrives unstamped). ACCEPTED RESIDUAL: such a mis-flag keeps the session on
  *  the text carrier for the rest of the session (costs #9470 folding; no
  *  correctness impact — the anchor still forks incrementally, and the flag is
  *  per-session, so the blast radius is one conversation).
