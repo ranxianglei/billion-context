@@ -75,6 +75,13 @@ import {
     type EgressUsageEvent,
     type EgressUsageRow,
 } from "./egress-usage.js";
+import {
+    PROXY_STATE_KEY,
+    readProxyState,
+    writeProxyState,
+    writeProxyStateBestEffort,
+    type ProxyStateValue,
+} from "./proxy-state.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
@@ -3130,6 +3137,8 @@ export class UnifiedStore {
             // egress_usage event stream + its materialized stats row.
             egressUsageDelete(this.db, sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, USAGE_STAT_KEY);
+            // #9413: the proxy-state snapshot row rides the same session.
+            this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, PROXY_STATE_KEY);
         });
     }
 
@@ -3158,6 +3167,21 @@ export class UnifiedStore {
         return writeUsageStatsBestEffort(this.db, sessionId, json, log);
     }
 
+    /** #9413: the proxy-state snapshot row (session_ext "bili:state",
+     *  <=512 chars — the usage anchor + self-heal record that the frozen
+     *  eg sessions row cannot carry; the live session is truth, the row is
+     *  a derived fast read re-written on every settlement). */
+    readProxyState(sessionId: string): ProxyStateValue | null {
+        return readProxyState(this.db, sessionId);
+    }
+
+    writeProxyState(sessionId: string, value: ProxyStateValue): void {
+        writeProxyState(this.db, sessionId, value);
+    }
+
+    writeProxyStateBestEffort(sessionId: string, value: ProxyStateValue, log: (msg: string) => void): boolean {
+        return writeProxyStateBestEffort(this.db, sessionId, value, log);
+    }
 
     /** #7577: EGRESS BLOCK LIFECYCLE LOG — the store surface over
      *  src/storage/egress-block.ts (dual table: materialized live block view +

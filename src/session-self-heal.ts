@@ -63,7 +63,7 @@ export const SELF_HEAL_SUPPRESS_CAP_MS = 10 * 60 * 1000;
 
 type SelfHealAction = "degrade-to-proxy" | "suppress-nudge";
 
-type SelfHealStateView = { detected: string; action: string; since: number };
+export type SelfHealStateView = { detected: string; action: string; since: number };
 
 type SelfHealCounters = {
     /** last observed reduction fingerprint (nextBlockId:lastCompress.at) */
@@ -74,7 +74,24 @@ type SelfHealCounters = {
 
 const counters = new WeakMap<Session, SelfHealCounters>();
 
-function selfHealOf(session: Session): SelfHealStateView | undefined {
+// #9413: the previous response ended with ZERO visible output (the
+// degenerate-turn shape: the output budget burned on thinking, no prose, no
+// tool calls — the plugin pipes stamp this when the degenerate warning
+// fires). A zero-output round never got the chance to act on the injected
+// nudge, so the next evaluation must not book it as an "ignored nudge"
+// (idle credit) — the streak HOLDS (no credit, no reset). WeakMap:
+// process-local, per session object, same lifetime discipline as counters.
+const zeroOutputRounds = new WeakMap<Session, boolean>();
+
+export function noteZeroOutputTurn(session: Session): void {
+    zeroOutputRounds.set(session, true);
+}
+
+export function clearZeroOutputTurn(session: Session): void {
+    zeroOutputRounds.delete(session);
+}
+
+export function selfHealOf(session: Session): SelfHealStateView | undefined {
     const raw = session.metadata["selfHeal"];
     if (raw === null || typeof raw !== "object") return undefined;
     const rec = raw as Record<string, unknown>;
@@ -253,7 +270,15 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         st.idleStreak = 0;
         if (inputs.nudgeActive) st.zombieStreak = 0;
     } else if (inputs.nudgeActive) {
-        st.idleStreak += 1;
+        // #9413: a zero-output previous response means the model never got
+        // the chance to act on the nudge channel — "ignored" credit
+        // requires a chance to act. The streak holds (no credit, no reset):
+        // one consumed mark per stamp, the next zero-output round re-stamps.
+        // Zombie credit is marker-based (lane liveness), which output
+        // quality cannot inform — it stays nudge-gated as before.
+        const zeroOutput = zeroOutputRounds.get(session) === true;
+        if (zeroOutput) zeroOutputRounds.delete(session);
+        if (!zeroOutput) st.idleStreak += 1;
         st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
     }
 

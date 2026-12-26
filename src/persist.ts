@@ -43,6 +43,7 @@ import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickChe
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
+import type { ProxyStateValue } from "./storage/proxy-state.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
@@ -1839,8 +1840,15 @@ export class SessionStore {
         // arrivals keep minting counter refs until alignment (fresh numbers,
         // no collision), exactly like pre-alignment master. Envelope-only
         // loads (no rows) skip honestly via the guard inside.
-        this.logColdLoad(id, "unified store", session, record.savedAt);
-        return this.withEgressUsageReplay(session);
+        // #9413: restore the proxy state BEFORE the cold-load log so the
+        // logged baseline is the restored one — the eg sessions row never
+        // carried the anchor (identity-only ruling), so logging first read
+        // "baseline 0 tok" on every restart while the snapshot row held the
+        // truth. logColdLoad is read-only (plus the heartbeat note), so the
+        // reorder is safe.
+        const restored = this.withEgressUsageReplay(session);
+        this.logColdLoad(id, "unified store", restored, record.savedAt);
+        return restored;
     }
 
     /** Egress usage plane (8th egress table): a cold-loaded egress-on
@@ -1854,6 +1862,11 @@ export class SessionStore {
      *  warn — the load never fails on analytics. */
     private withEgressUsageReplay(session: Session): Session {
         if (session.metadata?.["egressAuthority"] !== true) return session;
+        // #9413: restore the proxy-owned state (usage anchor + self-heal
+        // record) BEFORE the ledger guard — the anchor is needed even when
+        // the ledger replays non-empty (the envelope-ledger-wins case), and
+        // the frozen eg sessions row never carried either field.
+        this.restoreProxyState(session);
         if (!cacheLedgerIsEmpty(session)) return session;
         const st = this.egressOpLogStore();
         if (!st) return session;
@@ -1876,6 +1889,44 @@ export class SessionStore {
             this.log("warn", `[persist] egress usage replay failed for ${session.id} (${err instanceof Error ? err.message : String(err)}) — serving an empty ledger; new samples book fresh from this load`);
         }
         return session;
+    }
+
+    /** #9413: cold-load restore of the proxy-owned state from the
+     *  session_ext "bili:state" snapshot row (storage/proxy-state.ts). The
+     *  eg plane freezes the sessions row (identity-only ruling), so the
+     *  usage anchor and the self-heal record never reach disk through the
+     *  normal path — every restart cold-loaded a zero anchor (nudges graded
+     *  against 0 until the first usage report landed) and re-accumulated
+     *  the suppression window from scratch (#9413 incident: 8 generations).
+     *  Restore rules: the snapshot only fills what is MISSING (a live anchor
+     *  / a live self-heal record wins); a damaged row degrades to "no
+     *  restore" with a warn — the next settle rewrites it. */
+    private restoreProxyState(session: Session): void {
+        const st = this.egressOpLogStore();
+        if (!st) return;
+        let stored: ProxyStateValue | null;
+        try {
+            stored = st.readProxyState(session.id);
+        } catch (err) {
+            this.log("warn", `[persist] proxy-state row for ${session.id} unreadable (${err instanceof Error ? err.message : String(err)}) — starting without a restored anchor; the next settle rewrites the row (#9413)`);
+            return;
+        }
+        if (stored === null) return;
+        const restored: string[] = [];
+        if (stored.anchor !== undefined && session.stats.lastInputTokensSource === undefined && session.stats.lastInputTokens === 0) {
+            session.stats.lastInputTokens = stored.anchor.tok;
+            session.stats.lastInputTokensSource = stored.anchor.src;
+            restored.push(`anchor ${stored.anchor.tok} tok (${stored.anchor.src})`);
+        }
+        if (stored.selfHeal !== undefined && session.metadata["selfHeal"] === undefined) {
+            // Keep the original `since` — the #3004 wall-clock cap measures
+            // across generations, not per generation.
+            session.metadata["selfHeal"] = { ...stored.selfHeal };
+            restored.push(`selfHeal ${stored.selfHeal.action} (since ${new Date(stored.selfHeal.since).toISOString()})`);
+        }
+        if (restored.length > 0) {
+            this.log("info", `[persist] restored proxy state for ${session.id}: ${restored.join(", ")} (#9413)`);
+        }
     }
 
     /** #4316 PR3/3 (timing changed by #5608-D): one-time ref/ledger

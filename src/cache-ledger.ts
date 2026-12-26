@@ -23,6 +23,7 @@ import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./uti
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
+import { emitProxyState } from "./proxy-state.js";
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
@@ -2274,6 +2275,12 @@ export function settleUsageReport(
                 try { usageStatsSink(session.id, stats); } catch { /* the stream is truth — the stats row degrades, never the request */ }
             }
         }
+        // #9413: this settlement just refreshed the usage anchor (and any
+        // self-heal transition rides along) — snapshot the proxy-owned state
+        // for restart survival. Same degradation class as the stats row:
+        // the live session is truth, the derived snapshot never gates the
+        // request.
+        try { emitProxyState(session); } catch { /* the live session is truth — the snapshot row degrades, never the request */ }
         emitUsageEvents(session, usageEvents);
     }
     const capture = captures.getStore();
