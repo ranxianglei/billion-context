@@ -584,7 +584,9 @@ A fresh-install `npm audit` reports one high-severity advisory, GHSA-mrhx-c7xc-m
 
 A hard CI/runtime audit gate is deliberately deferred: it would stay red because of the jimp chain unless we add an exception, and any exception must be narrowly scoped, explained, and revisitable — never a blanket suppression. Revisit once the direct-zod bump has landed and upstream jimp is tracked.
 
-## Full-resend watermark fastpath (#5403 / #5418)
+## Full-resend watermark fastpath (#5403 / #5418) — RETIRED (#9435)
+
+> **RETIRED (issue #9435, 2026-12-26).** The server engine behind this section was deleted: its callers vanished with #9174 (the prepare-lane refactor moved the pipeline into `lane-run.ts` and never re-hung the watermark hooks), the rollout keys (`pluginFullResendWatermark` / `pluginDeltaResend`) and the test files that pinned them are gone — master CI had been red on those tests ever since. What survives: `rekeyWindowCores` in `src/server/fastpath.ts` (the egress-incremental probe's window re-key helper) and `fastpath-scan.ts` (the structural scanner, now serving the #8966 egress probe); the client `pf-channel.ts` state machine is inert residue (it never seeds without server stamps). The rest of this section is kept as the historical design record.
 
 Plugin-lane hosts (the dsh threads model and any client that re-sends the ENTIRE history plus the new tail on every request) used to pay, per turn, a full `JSON.parse` of the whole body, a full `openaiToCore` conversion, and a cross-turn pin of the resulting AST in `session.lastMessages` (`snapshotMessages`). At the #5403 scale (20k messages, ~81 MiB inbound per turn) that pair is what drove the JavaScript heap past its cap six times in two hours.
 
@@ -604,7 +606,9 @@ Honest limits: (1) once a multimodal tail (content array containing `image_url`)
 
 Measured (provenance: `tests/issue5403-watermark-fastpath.test.ts`, hermetic dual-proxy A/B on the same corpus): hit turns skip the full parse/conversion/pin entirely; resident `lastMessages` 8684 B → 1210 B (7.2×) on an 8-turn corpus including a multipart image landing turn; outbound bytes byte-identical to legacy modulo kernel `time="…"` attributes across all turns; `x-bili-pf-*` absent from every captured upstream request, both phases. Unit coverage: `tests/fastpath.test.ts` (full verdict ladder incl. breaker TTL re-arm), `tests/fastpath-scanner.test.ts` (adversarial JSON table, depth cap, surrogate pairs, 50k-element scale), `tests/lane-decisions-matrix.test.ts` (gate row matrix, both directions).
 
-## Delta resend — the tail-slice form of the watermark lane
+## Delta resend — the tail-slice form of the watermark lane — RETIRED (#9435)
+
+> **RETIRED (issue #9435, 2026-12-26).** The delta arm never had a client send-side: the `pluginDeltaResend` key sat at its default with no emitter, and `evaluateDeltaResend` is deleted along with the rest of the engine. Kept as the historical design record.
 
 The watermark fastpath above skips the server's re-processing of the re-sent prefix, but the client still UPLOADS the whole history every turn. Delta resend removes the upload: on a steady turn the client sends ONLY the new elements.
 

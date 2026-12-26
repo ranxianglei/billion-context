@@ -16,9 +16,25 @@ process.env.XDG_STATE_HOME = path.join(root, "state");
 process.env.XDG_CACHE_HOME = path.join(root, "cache");
 const annDir = path.join(root, "announcements");
 const snapshotFile = path.join(root, "cache", "billion-context", ".remote-notices-snapshot.json");
+// #9435: the merge assertions below need a SECOND active built-in (the
+// sqlite-default notice); the ambient test baseline pins
+// BILI_STORAGE_UNIFIED=shadow, which keeps it quiet — clear the inherited
+// storage knobs (same discipline as tests/notice-registry.test.ts) and empty
+// DSH_HOME so the iot-thinking probe sees no profiles.
+for (const k of [
+    "BILI_STORAGE_UNIFIED",
+    "BILI_STORAGE_JSON_WRITER",
+    "BILI_STORAGE_BACKEND",
+    "BILI_ENCRYPTION_KEY",
+    "BILI_PERSIST",
+]) {
+    delete process.env[k];
+}
+process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "remote-ann-dsh-"));
 
 const { resolveAnnouncementsUrl, parseRemoteDoc, runRemoteNoticesCheck, visibleRemoteRecords, remoteAnnouncementPayloads, remoteDismissMode, getRemoteNoticesState, _resetRemoteNoticesForTest } = await import("../src/remote-notices.ts");
 const { mergedNotices } = await import("../src/announcements.ts");
+const { SQLITE_DEFAULT_NOTICE_ID } = await import("../src/pck-notice.ts");
 
 const REC = (over: Record<string, unknown> = {}): Record<string, unknown> => Object.assign({
     id: "team-note",
@@ -195,15 +211,15 @@ test("oversized feed is bounded while STREAMING, not after full buffering", asyn
 test("merging: local shadows remote on equal id; both shadow builtins; priority orders", () => {
     _resetRemoteNoticesForTest();
     fs.rmSync(snapshotFile, { force: true });
-    const fed = [REC({ id: "wm-fastpath-intro" }), REC({ id: "urgent-thing", kind: "incident" }), REC({ id: "quiet-thing", kind: "other" })];
+    const fed = [REC({ id: SQLITE_DEFAULT_NOTICE_ID }), REC({ id: "urgent-thing", kind: "incident" }), REC({ id: "quiet-thing", kind: "other" })];
     return (async () => {
         const s = await serve((res) => res.end(doc(fed)));
         try {
             await runRemoteNoticesCheck({ remoteAnnouncementsUrl: s.url, log: () => {} }, true);
             const list = mergedNotices(process.env, remoteAnnouncementPayloads());
             const ids = list.map((n) => n.id);
-            assert.equal(ids.filter((i) => i === "wm-fastpath-intro").length, 1, "same id renders exactly once");
-            assert.ok(!list.some((n) => n.id === "wm-fastpath-intro" && n.source === "builtin"), "the BUILTIN copy is shadowed by the remote one");
+            assert.equal(ids.filter((i) => i === SQLITE_DEFAULT_NOTICE_ID).length, 1, "same id renders exactly once");
+            assert.ok(!list.some((n) => n.id === SQLITE_DEFAULT_NOTICE_ID && n.source === "builtin"), "the BUILTIN copy is shadowed by the remote one");
             assert.deepEqual(ids[0], "urgent-thing", "incident priority 90 sorts first");
             assert.ok(ids.includes("quiet-thing"), "lowest-priority entry still rendered");
             // Local shadowing: drop a local file with the remote id → remote drops out.

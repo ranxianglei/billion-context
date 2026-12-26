@@ -222,7 +222,7 @@ export interface IncrProbeHit {
 
 /** The synthetic top-level body the probe hands back in place of a full
  *  parse: every scalar top-level field decoded, the conversation array set to
- *  null (the deliberately-unparsed marker, same as synthesizeTopLevel). */
+ *  null (the deliberately-unparsed marker). */
 export interface IncrProbeResult {
     readonly hit: IncrProbeHit;
     readonly synth: Record<string, unknown>;
@@ -387,8 +387,8 @@ function findElementIndex(spans: readonly RawSpan[], pos: number): number {
 }
 
 /** Decode the top-level scalar fields from a scan, leaving the conversation
- *  array as a null marker (mirrors synthesizeTopLevel, reusing the probe's
- *  scan so the body is walked once). */
+ *  array as a null marker (reusing the probe's scan so the body is walked
+ *  once). */
 function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: string): Record<string, unknown> | null {
     const out: Record<string, unknown> = {};
     for (const [key, span] of view.fieldSpans) {

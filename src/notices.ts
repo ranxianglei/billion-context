@@ -10,9 +10,8 @@ import { effectivePromptCacheRouting, loadConfigFile } from "./config.js";
 import { fileStorageBackend, fileStorageJsonWriter, fileStorageUnified, persistEnabled, resolveJsonWriterChoice, resolveStorageMode, unifiedSelectionIsSqlite } from "./knobs.js";
 import { resolveDshHome } from "./client-config.js";
 import { dshProfileDirs } from "./dsh-channel.js";
-import { featureOverrideAbsent } from "./rollout.js";
 import { resolveBackendName } from "./storage/backend.js";
-import { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
+import { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, dismissedUpgradeNotices, pckNoticeActive } from "./pck-notice.js";
 export { SQLITE_DEFAULT_NOTICE_ID };
 
 interface NoticeEntry {
@@ -31,18 +30,6 @@ export const NOTICES: readonly NoticeEntry[] = [
         tone: "warn",
         keys: { on: "pckoff.on", desc: "pckoff.desc", hint: "pckoff.hint", dismiss: "pckoff.dismiss_btn" },
         active: () => pckNoticeActive(effectivePromptCacheRouting(loadConfigFile().promptCache)),
-    },
-    // #5403: watermark fastpath GA intro (default ON since the owner ruling
-    // 2026-11-22) — visible to every install until closed or an explicit
-    // rollout override exists (users who wrote their own percent/enabled made
-    // the call themselves).
-    {
-        id: WM_FASTPATH_INTRO_ID,
-        tone: "ok",
-        keys: { on: "wmfast.on", desc: "wmfast.desc", hint: "wmfast.hint", dismiss: "wmfast.dismiss_btn" },
-        active: () =>
-            !dismissedUpgradeNotices(process.env).has(WM_FASTPATH_INTRO_ID) &&
-            featureOverrideAbsent("pluginFullResendWatermark", loadConfigFile().rollout),
     },
     // Owner report 2026-11-09: dsh's iot-thinking plugin rewrites/hides the
     // thinking channel through a SECOND, self-issued model call after every

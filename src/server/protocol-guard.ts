@@ -188,12 +188,11 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     "anthropic-", // anthropic SDK headers: -version, -dangerous-direct-browser-access, -beta
     "x-goog-", // google SDK headers: x-goog-api-key, x-goog-api-client
     // --- bili's own protocol families (re-added: proven to belong) ---
-    // The pf full-resend watermark handshake (src/agent/pf-channel.ts +
-    // src/server/fastpath.ts): -count / -delta / -tail-ids (request) and -seq
-    // (response). The #8551 baseline parked the whole family as "legacy", but
-    // it is a live feature-gated path (rollout.features.pluginFullResendWatermark)
-    // and tests/issue7574-deferred-body-materialize.test.ts sends it on the
-    // plugin lane and expects 200 — the guard 400'd it (x-bili-pf-count rejected).
+    // The pf handshake family (src/agent/pf-channel.ts): -count / -delta /
+    // -tail-ids (request) and -seq (response). The server-side watermark
+    // engine that consumed them was retired (#9435); the allowlist entry
+    // stays so a stale client still carrying pf headers is not 400'd — with
+    // no server stamping the client loop never arms and the headers are inert.
     "x-bili-pf-",
     // Incremental-lane turn correlation id (#5658, src/agent/incremental-client.ts
     // INCREMENTAL_TURN_ID_HEADER): the native plugins (opencode-native / dsh / omp)
