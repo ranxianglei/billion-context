@@ -879,10 +879,12 @@ test("tryAssemble(#9496): anchor-lost + issued anchor -> assembles from the fork
     assert.equal(v.reconcile, false, "anchor-lost has NO staleness/reconcile — the fork IS the cut");
 });
 
-test("assemble(#9496): anchor-lost cut rid is NOT a live ledger row -> throws (divergent / different session, no silent full parse)", () => {
-    // The fork's res tag names rid 99, which the ledger never booked: this body
-    // diverges from the ledger (a different / forked session reusing the id).
-    // Rule 0: hard fail, NEVER a silent full parse.
+test("assemble(#9496): anchor-lost with NEITHER cut live -> throws (divergent / different session, no silent full parse)", () => {
+    // The fork's res tag names rid 99 AND the issued anchor names rid 50 — the
+    // ledger booked neither: this body diverges from the ledger (a different /
+    // forked session reusing the id). Rule 0: hard fail, NEVER a silent full
+    // parse. (A DEAD fork stamp with a LIVE issued anchor is NOT this case — it
+    // falls back to the issued anchor; see the recovery test below.)
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const body = openaiBody([
         { role: "user", content: "hello" },
@@ -892,9 +894,9 @@ test("assemble(#9496): anchor-lost cut rid is NOT a live ledger row -> throws (d
     const hit = anchorLostHitFrom(body);
     assert.equal(hit.anchorLostRid, 99);
     assert.throws(
-        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 }),
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 50 }),
         IncrementalResendError,
-        "a cut rid absent from the ledger is a hard fail (no silent full parse)",
+        "neither cut rid is a live ledger row -> hard fail (no silent full parse)",
     );
 });
 
@@ -915,6 +917,105 @@ test("assemble(#9496): anchor-lost on a reply with NO res tag -> cuts at the iss
     assert.ok(v !== null);
     assert.equal(v.seedCount, 2, "cut at lastAnchorRid=2");
     assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+});
+
+test("assemble(#9496): dead fork stamp + LIVE issued anchor -> falls back to the issued anchor (discarded partial row re-books, no wedge)", () => {
+    // F3: the fork's early-minted stamp names a DISCARDED partial row (deferred
+    // booking failed; the client still holds the wire bytes), but the issued
+    // anchor is a live prior row. Falling back to the issued anchor keeps the
+    // incremental path — the partial row re-enters as new content and re-books
+    // from the body. A throw here would be a permanent 500 wedge with no self-heal.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(99, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorLostRid, 99, "the fork stamp names a rid the ledger never booked");
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== null, "a live issued anchor recovers the cut (no throw)");
+    assert.equal(v.seedCount, 2, "cut fell back to the issued anchor rid 2");
+});
+
+test("assemble(#9496): multipart reply [text + tool_calls] cuts at the ISSUED anchor (last booked row), tool receipt stays paired", () => {
+    // BLOCKER-1: a [text, tool_calls] reply books TWO ledger rows; save() issues
+    // the anchor at the LAST (tool-call) row. The fork element's text carrier
+    // stamps only the text row (rid 2). Cutting there would orphan the tool-call
+    // row and leave the tail's tool receipt dangling (no leading tool call).
+    // The cut must prefer the ISSUED anchor (rid 3) so the tool-call row is in
+    // the seed and the receipt pairs with it.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(3, "a3", "assistant", "{}", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world"), tool_calls: [{ id: "callX", type: "function", function: { name: "get_weather", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "callX", content: "sunny" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorLostRid, 2, "the fork's text carrier stamps the text row (rid 2)");
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 3 });
+    assert.ok(v !== null);
+    assert.equal(v.seedCount, 3, "cut at the ISSUED anchor rid 3 (tool-call row) — NOT the text stamp rid 2");
+    assert.equal(v.tailCount, 2, "tail = [tool receipt, new user turn]");
+    assert.equal(v.reconcile, false);
+});
+
+test("probe(#9496): a res tag QUOTED in a thinking block never wins — the fork's OWN text-carrier stamp does (anthropic)", () => {
+    // F2 / IMPORTANT-2: extractResTagRid must read ONLY the element's text
+    // carrier. A res tag the model quoted inside a thinking / tool-argument
+    // block (echoing a stamp it saw in its seed context) is OLDER and must not
+    // be mis-cut. The fork's own text block stamps rid 4; the thinking block
+    // quotes rid 2. Before the fix the whole-JSON first-match scan returned 2.
+    const quoted = acpTag(indexToRef(2), 1, "assistant", undefined, "res");
+    const forkEl = {
+        role: "assistant",
+        content: [
+            { type: "thinking", thinking: "an old turn once quoted " + quoted + " verbatim" },
+            { type: "text", text: resContentNoAnchor(4, "second") },
+        ],
+    };
+    const body = anthropicBody([userEl("anthropic", "hello"), forkEl, userEl("anthropic", "third")]);
+    const hit = anchorLostHitFrom(body, "anthropic");
+    assert.equal(hit.anchorIndex, 1, "fork = the assistant element");
+    assert.equal(hit.anchorLostRid, 4, "the fork's OWN text-carrier stamp (rid 4), NOT the thinking block's quoted rid 2");
+});
+
+test("tryAssemble(#9496): anchor-lost + issued anchor + EMPTY ledger (post-reset / forked child) -> undefined (full parse, no 500 wedge)", () => {
+    // F1: egress/reset wipes the ledger; if the issued-anchor ext survived (or a
+    // forked child inherited the parent's ext), an anchor-lost probe would cut
+    // against a missing row and hard-500 every retry. An EMPTY ledger carrying
+    // an issued anchor is by definition that state — there is NO prefix to cut
+    // against, so full parse is the correct first-booking ruling (mirrors the
+    // #9006 W1 guard), NOT a silent fallback.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.equal(v, undefined, "empty ledger + issued anchor -> full parse (post-reset bootstrap), NOT a 500 wedge");
+});
+
+test("probe(#9496): the fork excludes tool-result carriers — fork = the last genuine model reply, not a receipt", () => {
+    // F4: forking on a tool-result receipt would put the model's own tool call
+    // in the excluded prefix (the model would never see its tool result and
+    // re-issue the call). The fork must be the last GENUINE model reply
+    // (assistant), never a tool / tool_result carrier.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "tool", tool_call_id: "callX", content: "sunny" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 1, "fork = the assistant model reply (index 1), NOT the tool_result carrier (index 2)");
 });
 
 // --- integration: real ledger, real body, full probe -> assemble --------------
