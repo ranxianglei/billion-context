@@ -11,6 +11,22 @@ behave and you want to know why.
 
 ## dsh (deepseek-harness)
 
+<a id="dsh-offline-recovery"></a>
+
+**Optional offline recovery: `/compress`.** If the model cannot take a turn, you can shorten an idle DSH session without calling the model or proxy. This is **not** the model's `compress` tool or `/compact`. The command permanently changes what DSH replays. Use it only when a lossy extract is preferable to the full history. It does not guarantee that the next request will fit.
+
+The default bundle and launcher do not register this command. With a profile installation that exports `billion-context/dsh-compress`, add the following entry to the profile's `cordis.patch.yml` list and reload the profile. Do not mount two providers of `/compress`. The entry targets DSH 0.3.0-rc.2, session format 4, with the commands, session store, token meter, maintenance API and image-offload projection available.
+
+```yaml
+- insert:
+    - id: bili-command-compress
+      name: billion-context/dsh-compress
+```
+
+Stop generation or wait for it to finish, then enter `/compress` alone in the affected session. The command preserves user, system and developer messages, existing checkpoints, the latest two assistant steps and at least the last four surface records. It replaces eligible older complete steps with an index of tool use, errors and quoted assistant excerpts, not a semantic summary. Tool output, arguments and reasoning are not copied into that index. It can omit old tool images from subsequent requests, keeping all user images and the latest ten tool images. Original events remain in the DSH log; where available, use `session_event_read` with the recorded DSH sequence numbers, not bili block IDs.
+
+The receipt reports host estimates, not upstream usage. Offloading images alone can leave the estimate unchanged. The log keeps attachment references; opening an original image still requires the file to be in DSH storage. If a write cannot be verified, inspect the session before retrying. The next request may rebase existing proxy state. Removing the entry stops future use; it does **not** undo saved checkpoints or image offloads.
+
 Two lanes, same plugin (#941):
 
 - **Launcher:** `bili dsh` injects the full native plugin through a

@@ -257,6 +257,9 @@ billion-context/
 │   │   ├── omp-native.ts         #   omp native bootstrap gate
 │   │   ├── dsh-native.ts         #   dsh native bootstrap gate (+ persona fingerprint, #1916)
 │   │   ├── dsh-acp.ts            #   dsh /acp command panel
+│   │   ├── dsh-compress.ts       #   Optional offline /compress: idle-session maintenance, flush and readback
+│   │   ├── dsh-compress-history.ts #  Plan local extracts and image offloads; verify the resulting DSH surface
+│   │   ├── dsh-compress-types.ts #   Structural DSH host contracts; no runtime DSH dependency
 │   │   ├── dsh-native-client.ts  #   Poll host live-origin route until armed (#1809)
 │   │   ├── client-build-note.ts  #   Soft note when the in-process client build is newer than tested (#4545)
 │   │   ├── conversation-recall.ts #   Fallback identity when host attribution context is missing (#4082)
