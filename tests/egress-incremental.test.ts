@@ -772,6 +772,151 @@ test("tryAssemble: a DISCARDED body against an EMPTY ledger -> undefined; the 40
     );
 });
 
+// --- #9496: anchor-lost -> fork on the last model reply, serve only the delta ---
+//
+// The wire anchor (<bili-anchor>) now rides the think/reasoning channel (#9471).
+// A client that strips that channel (or a protocol that encrypts it) delivers a
+// body with NO <bili-anchor> even though the server DID issue one. The probe
+// must NOT read "no anchor" as "fresh session" (issue #9496 requirement 1): it
+// forks on the LAST model-reply element and the LEDGER (lastAnchorRid) decides
+// whether this is a true anchor-loss. Once engaged, a failure throws loudly —
+// NEVER a silent full parse (rule 0 / requirement 2). The fork's OWN res tag
+// (stamped at record time) names the ledger cut rid; a reply with no res tag
+// (tool-call / reasoning, #9036) falls back to the issued lastAnchorRid.
+
+/** A server-reply element WITHOUT the <bili-anchor> wire tag — the anchor-lost
+ *  shape: the res citation tag (stamped at record time, egress-record.ts) rides
+ *  in the content, but the reply-end <bili-anchor> was stripped by the client. */
+function resContentNoAnchor(rid: number, text: string, tokens = 1): string {
+    return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text;
+}
+function resElNoAnchor(p: Proto, rid: number, text: string): unknown {
+    const tag = resContentNoAnchor(rid, text);
+    if (p === "google") return { role: "model", parts: [{ text: tag }] };
+    if (p === "anthropic") return { role: "assistant", content: [{ type: "text", text: tag }] };
+    return { role: "assistant", content: tag };
+}
+/** probe a body that must take the anchor-lost arm. */
+function anchorLostHitFrom(body: string, protocol: Proto = "openai"): IncrProbeHit {
+    const r = probeIncrResend({ gate: baseGate({ protocol }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "anchor-lost probe must hit");
+    assert.equal(r.hit.anchorLost, true, "probe must flag anchorLost");
+    return r.hit;
+}
+
+test("probe(#9496): no <bili-anchor> + a model reply -> fork on the last model reply, flag anchorLost", () => {
+    // The client stripped the think-channel anchor. The body still carries the
+    // server's res citation tag in the reply content. The probe must NOT read
+    // "no anchor" as "fresh session": it forks on the last model-reply element.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 1, "fork = the last model-reply element");
+    assert.equal(hit.anchorLostRid, 2, "the fork element's own res tag names its ledger rid");
+    assert.equal(hit.total, 3);
+    assert.equal(hit.anchorRid, -1, "the anchored-path rid is a dummy on this arm");
+});
+
+test("probe(#9496): no <bili-anchor> + NO model reply -> null (first turn / fresh session full parse)", () => {
+    // Issue #9496 requirement 1: a first turn, a context reset, or an id-reused
+    // fresh session ALL look like "no anchor" here. With no model reply to fork
+    // on, the probe returns null and the caller full-parses — the correct
+    // first-booking ruling, NOT a silent fallback and NOT a false anchor-loss.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: "third" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.equal(r, null, "no model reply -> no fork -> null (full parse)");
+});
+
+test("probe(#9496): all four protocols fork on the last model reply", () => {
+    for (const proto of ["openai", "anthropic", "google", "responses"] as const) {
+        const body = bodyFor(proto, [userEl(proto, "hello"), resElNoAnchor(proto, 2, "world"), userEl(proto, "third")]);
+        const hit = anchorLostHitFrom(body, proto);
+        assert.equal(hit.anchorIndex, 1, `${proto}: fork = last model reply`);
+        assert.equal(hit.anchorLostRid, 2, `${proto}: res tag names rid 2`);
+    }
+});
+
+test("tryAssemble(#9496): anchor-lost + NO issued anchor (lastAnchorRid undefined) -> undefined (bootstrap, not an anchor-loss)", () => {
+    // The ledger never issued an anchor for this session: this is a bootstrap /
+    // fresh session (or an id-reused new conversation), NOT an anchor-loss. The
+    // full parse is the correct first-booking ruling (return undefined).
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(
+        tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: undefined }),
+        undefined,
+        "no issued anchor -> not an anchor-loss -> full parse (bootstrap)",
+    );
+});
+
+test("tryAssemble(#9496): anchor-lost + issued anchor -> assembles from the fork, NO silent full parse", () => {
+    // The ledger DID issue an anchor (lastAnchorRid=2) but the body carries none:
+    // a TRUE anchor-loss (the client stripped the think-channel anchor). The
+    // assemble serves seed-from-ledger + decoded delta tail.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== undefined && v !== null, "a true anchor-loss assembles (no silent full parse)");
+    assert.equal(v.seedCount, 2, "seed = ledger rows up to the cut rid (system skipped)");
+    assert.equal(v.tailCount, 1);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+    assert.equal(v.reconcile, false, "anchor-lost has NO staleness/reconcile — the fork IS the cut");
+});
+
+test("assemble(#9496): anchor-lost cut rid is NOT a live ledger row -> throws (divergent / different session, no silent full parse)", () => {
+    // The fork's res tag names rid 99, which the ledger never booked: this body
+    // diverges from the ledger (a different / forked session reusing the id).
+    // Rule 0: hard fail, NEVER a silent full parse.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(99, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorLostRid, 99);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 }),
+        IncrementalResendError,
+        "a cut rid absent from the ledger is a hard fail (no silent full parse)",
+    );
+});
+
+test("assemble(#9496): anchor-lost on a reply with NO res tag -> cuts at the issued lastAnchorRid", () => {
+    // A tool-call / reasoning reply mints NO res tag (#9036), so the fork
+    // element carries none. extractResTagRid finds nothing -> the cut falls back
+    // to the last anchor the server ISSUED (lastAnchorRid=2). The seed is still
+    // the LEDGER's (authoritative), not the body fork element's text.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "tool-call reply, no res tag" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorLostRid, undefined, "no res tag -> no derived rid");
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== null);
+    assert.equal(v.seedCount, 2, "cut at lastAnchorRid=2");
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+});
+
 // --- integration: real ledger, real body, full probe -> assemble --------------
 
 interface Harness {

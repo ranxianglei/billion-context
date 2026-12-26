@@ -29,7 +29,7 @@
 //   openai -> "messages"   anthropic -> "messages"
 //   google -> "contents"   responses -> "input"
 
-import { type CoreMessage } from "acp-kernel";
+import { type CoreMessage, refToIndex } from "acp-kernel";
 import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
@@ -211,6 +211,21 @@ export interface IncrProbeHit {
      *  anthropic/responses keep their live system in their own prepare leg and
      *  ignore this. */
     readonly bodySystemText: string;
+    /** #9496: true when the body carried NO <bili-anchor> yet a model-reply
+     *  element exists to fork on AND the server ledger has already issued an
+     *  anchor for this session (checked in tryAssembleIncrView via
+     *  lastAnchorRid). The client stripped the think-channel anchor (#9471);
+     *  the fork is the LAST model-reply element (anchorIndex) and the ledger
+     *  cut is anchorLostRid (the fork's own dir="res" tag, text replies) when
+     *  readable, else the issued lastAnchorRid. anchorRid is a dummy (-1) on
+     *  this path — assemble cuts by anchorLostRid ?? lastAnchorRid, never by
+     *  anchorRid. */
+    readonly anchorLost?: boolean;
+    /** #9496: the fork element's own ledger rid, read from its dir="res" ACP
+     *  tag (readable for text replies; undefined for a tool-call / reasoning
+     *  reply, which mints no res tag — #9036). When undefined, assemble cuts
+     *  at the issued lastAnchorRid. */
+    readonly anchorLostRid?: number;
     /** #9214: Claude Code threads CONTINUE marker. A threads body carries NO
      *  <bili-anchor> (the client never echoes bili's anchor), so the anchor
      *  fields above are dummies and assembleThreadsView ignores them. The tail
@@ -307,6 +322,59 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
     } catch {
         return false;
     }
+}
+
+/** #9496: STRICT model-reply test — the element IS the protocol's server
+ *  reply role (assistant on openai/anthropic/responses, model on google).
+ *  Unlike anchorElementIsServerReply this EXCLUDES tool_result carriers
+ *  (role "user"/"tool", functionResponse parts, function_call_output items,
+ *  reasoning items): those ride the CLIENT side of the conversation, so the
+ *  anchor-lost fork must land AFTER the last genuine model reply and let the
+ *  tool receipts / new user message form the delta tail. A reply that ends on
+ *  a tool-call still carries role "assistant" (the tool_calls ride its
+ *  content), so it matches here. */
+function isModelReplyElement(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
+    try {
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
+        if (el === null || typeof el !== "object") return false;
+        return el.role === (protocol === "google" ? "model" : "assistant");
+    } catch {
+        return false;
+    }
+}
+
+/** #9496: the index of the LAST model-reply element in the body (the anchor-
+ *  lost fork point), or -1 when the body carries no server reply at all (a
+ *  first turn / a fresh session — the caller then takes the full parse, the
+ *  correct first-booking ruling, NOT a silent fallback). */
+function findLastModelReplyIndex(spans: readonly RawSpan[], body: IncrBodySource, protocol: WireProtocol): number {
+    for (let i = spans.length - 1; i >= 0; i--) {
+        if (isModelReplyElement(body, spans[i], protocol)) return i;
+    }
+    return -1;
+}
+
+/** #9496: read the fork element's OWN ledger rid from its rendered
+ *  `<acp dir="res" ...>m{R}</acp>` tag — the server stamps it at the head of
+ *  every TEXT reply's content (egress-record.ts stampedText), so the FIRST
+ *  valid res tag in the element is its own. Tool-call / reasoning replies mint
+ *  NO res tag (#9036), so this returns undefined for them and the caller cuts
+ *  at the issued lastAnchorRid instead. Handles the JSON-string-escaped
+ *  (`dir=\\"res\\"`) and bare (`dir="res"`) wire forms alike. */
+function extractResTagRid(body: IncrBodySource, span: RawSpan): number | undefined {
+    let text: string;
+    try {
+        text = body.sliceText(span.start, span.end);
+    } catch {
+        return undefined;
+    }
+    const re = /<acp dir=\\?"res\\?"[^>]*>(m\d{1,7})<\/acp>/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+        const rid = refToIndex(m[1]);
+        if (rid !== null) return rid;
+    }
+    return undefined;
 }
 
 /** Extract the CURRENT body system prompt — what the client sent THIS turn — so
@@ -520,7 +588,49 @@ export function probeFromScan(opts: {
     // fork point is ambiguous or unusable, and the full parse would silently
     // drop a truncated conversation's ledger prefix (rule 0).
     const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
-    if (lastAnchor === null) return null;
+    if (lastAnchor === null) {
+        // #9496: ANCHOR-LOST. The body carries no <bili-anchor>, but that alone
+        // is NOT "the client stripped it" (issue #9496 requirement 1: a first
+        // turn, a context reset, an id-reused fresh session, or a #9359 whole
+        // resend all look identical here). The ruling: fork on the LAST
+        // model-reply element and serve only the delta tail after it — the
+        // ledger decides whether this is a true anchor-loss. If the body has NO
+        // model reply at all (a first turn / fresh session), fork<0 -> null ->
+        // the caller full-parses, which is the correct first-booking ruling
+        // (not a silent fallback). Whether the server ever ISSUED an anchor for
+        // this session (lastAnchorRid) is checked in tryAssembleIncrView — the
+        // probe has no ledger access.
+        const forkIndex = findLastModelReplyIndex(view.messageSpans, body, gate.protocol);
+        if (forkIndex < 0) return null;
+        const forkTailCount = view.total - (forkIndex + 1);
+        if (forkTailCount > INCR_MAX_TAIL_ELEMENTS) {
+            throw new IncrementalResendError(
+                `incremental resend: anchor-lost probe — delta after the last model reply has ${forkTailCount} elements (cap ${INCR_MAX_TAIL_ELEMENTS}): booking stalled or body corrupt; refusing silent full parse (#9496)`,
+            );
+        }
+        const forkSystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
+        if (forkSystemText === null) {
+            throw new IncrementalResendError(
+                `incremental resend: anchor-lost probe — body system text not extractable for protocol ${gate.protocol}; refusing silent full parse (#9496)`,
+            );
+        }
+        return {
+            hit: {
+                anchorRid: -1, // dummy — the anchor-lost path cuts by anchorLostRid ?? lastAnchorRid
+                anchorIndex: forkIndex,
+                total: view.total,
+                arrayKey,
+                elementSpans: view.messageSpans,
+                body,
+                imageProbeHit,
+                protocol: gate.protocol,
+                bodySystemText: forkSystemText,
+                anchorLost: true,
+                anchorLostRid: extractResTagRid(body, view.messageSpans[forkIndex]),
+            },
+            synth,
+        };
+    }
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
     let sameRid = 0;
@@ -830,16 +940,40 @@ export function assembleIncrementalView(opts: {
     // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
-    for (let i = 0; i < view.length; i++) {
-        const r = view[i];
-        if (typeof r.rid === "number" && r.rid >= 1) {
-            if (r.direction === "res") lastResRid = r.rid;
-            if (r.rid === hit.anchorRid) anchorRowIdx = i;
+    // #9496 anchor-lost: the body carried NO <bili-anchor> (the client stripped
+    // the think-channel anchor, #9471) yet a model-reply element exists to fork
+    // on. The fork is the LAST model-reply element (hit.anchorIndex); the ledger
+    // cut is its rid — derivedRid (the fork's own dir="res" tag, readable for
+    // text replies) when present, else the last anchor the server ISSUED
+    // (lastAnchorRid). Cutting there tiles seed++tail with no gap. There is NO
+    // staleness / #9301 reconcile on this path (guarded below): the fork IS the
+    // cut, so "behind / ahead of the issued anchor" does not apply.
+    if (hit.anchorLost === true) {
+        const cutRid = hit.anchorLostRid ?? lastAnchorRid;
+        if (cutRid === undefined) {
+            log("error", "[incr] anchor-lost probe reached assemble with no cut rid (no derivedRid, no issued anchor) — hard fail");
+            throw new IncrementalResendError("incremental resend: anchor-lost probe has no ledger cut rid — refusing silent full parse (#9496)");
         }
-    }
-    if (anchorRowIdx < 0) {
-        log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+        for (let i = 0; i < view.length; i++) {
+            const r = view[i];
+            if (typeof r.rid === "number" && r.rid >= 1 && r.rid === cutRid) anchorRowIdx = i;
+        }
+        if (anchorRowIdx < 0) {
+            log("error", `[incr] anchor-lost cut rid ${cutRid} is not a live ledger row — hard fail`);
+            throw new IncrementalResendError(`incremental resend: anchor-lost cut rid ${cutRid} is not a live ledger row in the egress ledger — divergent or different session; refusing silent full parse (#9496)`);
+        }
+    } else {
+        for (let i = 0; i < view.length; i++) {
+            const r = view[i];
+            if (typeof r.rid === "number" && r.rid >= 1) {
+                if (r.direction === "res") lastResRid = r.rid;
+                if (r.rid === hit.anchorRid) anchorRowIdx = i;
+            }
+        }
+        if (anchorRowIdx < 0) {
+            log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
+            throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+        }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
     // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
@@ -867,7 +1001,7 @@ export function assembleIncrementalView(opts: {
     // client carries one the server never issued — forged / forked) still hard-fails.
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
-    if (lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) {
+    if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
         // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
@@ -883,7 +1017,7 @@ export function assembleIncrementalView(opts: {
         reconcile = true;
         reconcileAnchorRid = hit.anchorRid;
         log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
-    } else if (hit.anchorRid !== lastAnchoredRid) {
+    } else if (hit.anchorLost !== true && hit.anchorRid !== lastAnchoredRid) { // #9496: anchor-lost has no issued-anchor comparison
         // Ahead anchor (> the last issued), or a behind anchor with no issued anchor
         // (pre-fix session — the #9076 migration shim keeps its old hard fail). Hard
         // fail (rule 0: no silent full-parse fallback).
@@ -1094,6 +1228,19 @@ export function tryAssembleIncrView(opts: {
             throw new EgressStateCorruptError(sessionId, "threads continue against an empty ledger — the thread history bili should hold is gone; refusing a delta-only create that would truncate the upstream thread (was egress/reset called, or the egress plane enabled mid-session?)");
         }
         return assembleThreadsView({ hit: incrHit, st, sessionId, log });
+    }
+    // #9496: ANCHOR-LOST. The probe found no <bili-anchor> but a model-reply
+    // element to fork on. The LEDGER decides: if the server never issued an
+    // anchor for this session (lastAnchorRid undefined), this is NOT an
+    // anchor-loss — it is a bootstrap / fresh session (or an id-reused new
+    // conversation), and the full parse is the correct first-booking ruling
+    // (return undefined -> the caller full-parses). If the ledger HAS an issued
+    // anchor, this IS an anchor-loss (the client stripped the think-channel
+    // anchor): assemble incrementally from the fork — a failure throws loudly,
+    // NEVER a silent full parse (rule 0 / issue requirement 2).
+    if (incrHit.anchorLost === true) {
+        if (lastAnchorRid === undefined) return undefined;
+        return assembleIncrementalView({ hit: incrHit, st, sessionId, log, lastAnchorRid });
     }
     // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to
     // assemble against — a cold-start, or a forked child that inherited the

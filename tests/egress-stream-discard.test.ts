@@ -341,10 +341,20 @@ test("readable malformed anchor (close-tag mismatch) in a server-reply element: 
     assert.equal(streamed.residentBytes, streamed.decompressedBytes,
         "V_SKIP anchor never slides -> full retention");
     const scan = scanStreamed(streamed);
+    // #9496: the malformed close tag is still V_SKIP'd (never a slide target ->
+    // full retention above is unchanged), but a model-reply element IS present,
+    // so the probe now arms an ANCHOR-LOST fork at it instead of returning null.
+    // The fork comes from the model-reply scan, NOT the malformed anchor; the
+    // ledger still rules the end-to-end parse (no issued anchor ->
+    // tryAssembleIncrView returns undefined -> caller full-parses), pinned in
+    // egress-anchor-9036.test.ts.
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({}));
-    assert.equal(probe, null, "probe null (malformed close tag is not armed)");
+    assert.ok(probe !== null, "#9496: a model-reply element arms an anchor-lost fork");
+    assert.equal(probe!.hit.anchorLost, true);
+    assert.equal(probe!.hit.anchorIndex, 2, "fork at the assistant (malformed-anchor) element");
     const legacy = probeIncrResend({ gate: baseGate({}), bodyText: bodyStr, gateOn: true });
-    assert.equal(legacy, null, "legacy probe agrees (no well-formed anchor)");
+    assert.ok(legacy !== null, "legacy probe agrees (#9496 anchor-lost fork)");
+    assert.equal(legacy!.hit.anchorLost, true);
     streamed.dispose();
 });
 
