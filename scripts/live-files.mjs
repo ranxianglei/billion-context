@@ -39,7 +39,6 @@ export const LIVE_FILES = [
     "tests/opencode-native.test.ts",
     "tests/overlay-busy-lock.test.ts",
     "tests/pi-native.test.ts",
-    "tests/plugin-fork.test.ts",
     "tests/port-zone-live.test.ts",
     "tests/port-zone.test.ts",
     "tests/release-ci-gate.test.ts",
@@ -203,6 +202,14 @@ export const LIVE_FILES = [
     // PASS cases). The child binds no ports, starts no servers —
     // registered for the SPAWN_RE tripwire alone, like the #9327 row.
     "tests/gate-egress-db-assert-9361.test.ts",
+    // gate eg-mode-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/eg-mode-assert.mjs --json` child against a mkdtemp
+    // synthetic index.db (the user-enumerated eg-on invariant planes: eg<->state
+    // join, post-compression summary, nudge sanity, rid/op_seq density, U audit,
+    // misc reconciliation; raw-SQL precedent gate-egress-db-assert-9327/9361).
+    // The child binds no ports, starts no servers — registered for the SPAWN_RE
+    // tripwire alone, like the rows above.
+    "tests/gate-eg-mode-assert.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
