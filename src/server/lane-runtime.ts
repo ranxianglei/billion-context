@@ -199,6 +199,10 @@ export interface LanePreparedExtra {
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
     cacheMarks?: CacheMarksOutcome;
+    /** The inbound adapter's toCore lane state (responses: { projection,
+     *  originalMessages }), handed to buildPreparedExtra so the responses lane
+     *  can surface its ResponsesProjection on Prepared (#9443). */
+    laneState?: unknown;
 }
 
 /** The wire adapter: TWO conversions (toCore in, toWire out) + minimal metadata.

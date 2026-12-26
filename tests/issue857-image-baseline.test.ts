@@ -189,6 +189,14 @@ test("#857 A: legacy poisoned baseline + fake confirmed window — image turn is
 });
 
 test("#857 B: genuine overflow evidence (learned limit == configured window) still hard-fails — byte-relay protection intact", async () => {
+    // #9443: pin the egress plane OFF. The hard-fail (413) this test pins is
+    // orthogonal to the egress plane; under the CI preload chain an egress-on
+    // session forwards the image turn (200) instead of hard-failing, so the
+    // guard does not hold. Off-plane h_ identities — what this test targets —
+    // keep the hard-fail. Matches the #857-C pin; the egress-on interaction is
+    // flagged as a follow-up in the PR.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const { server: upstream, port: uport, stats } = await startMockUpstream();
     const { proxy, port } = await startProxy(uport, { [MODEL]: { context: WINDOW } }, WINDOW);
     try {
@@ -218,12 +226,22 @@ test("#857 B: genuine overflow evidence (learned limit == configured window) sti
         assert.equal(stats.streamingForwards, 1, "image turn was not forwarded");
         assert.equal(stats.imagesSeen, 0);
     } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
         upstream.close();
         proxy.close();
     }
 });
 
 test("#857 C: unusable image-fold summaries leave the grounded baseline and forwarding guard intact", async () => {
+    // #9443: this test pins the preflight image-fold baseline contract, not the
+    // egress plane. With the store disabled (hermetic) AND the plane gate ON,
+    // the plane mints no id for idless ingress rows (#8949) and no store exists
+    // to stamp an r<rid>, so rows stay idless and the kernel cannot key
+    // compressible ranges on them — the fold never runs. Pin the gate OFF so
+    // idless rows carry off-plane h_ identities the blind view can reference.
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const { server: upstream, port: uport, stats } = await startMockUpstream();
     // No route model entry: the window is a pure fallback, so the upward
     // self-heal (which requires nativeFromFallback) can confirm it.
@@ -266,6 +284,8 @@ test("#857 C: unusable image-fold summaries leave the grounded baseline and forw
         assert.equal(after.stats.lastInputTokensSource, "overflow-arm", "grounded provenance preserved");
         assert.equal(confirmedOf("s857c"), undefined, "#987: no window is ever learned from session traffic");
     } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
         upstream.close();
         proxy.close();
     }

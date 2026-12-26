@@ -643,6 +643,12 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
+            // #9443: surface the responses projection (computed once in toCore,
+            // carried on laneState) as Prepared.responsesProjection. server.ts
+            // reads it for measureImageReserve and responsesPreflightMeter;
+            // without it imageSavingBound returns 0 and the futility gate 413s
+            // image-bearing turns instead of attempting a bounded fold.
+            responsesProjection: (a.laneState as ResponsesLaneState | undefined)?.projection,
         };
     },
 };
