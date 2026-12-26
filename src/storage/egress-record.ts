@@ -60,7 +60,6 @@ import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
 import { isResponsesTurnSeparatorId } from "../turn-separator.js";
-import { peekResponseAnchor } from "../resid-stash.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -427,13 +426,6 @@ export interface EgressSourceMsg {
      *  structural-key match then keeps it a single row (no spurious U/I).
      *  Stripped from the recorded bytes, never serialized. */
     orphan?: boolean;
-    /** #9293: the upstream response id (resid) to stamp as this row's msgid
-     *  at record time — the responses WS delta relay's tail anchor (the
-     *  ledger-resident counterpart of Claude threads' tail). A recording hint
-     *  like orphan/direction: stripped from the recorded bytes, never
-     *  serialized. Set by the responses capture path only; res rows without it
-     *  keep the "" orphan sentinel. */
-    responseAnchor?: string;
     /** #8774: the row's SOURCE DIRECTION, decided at record time by where
      *  the row came from — never inferred from a diff afterwards: 'req' =
      *  the client sent the row (its request conversation), 'res' = the
@@ -518,12 +510,9 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || m.responseAnchor !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
-        // #9293: responseAnchor is a recording hint (the resid stamped into
-        // this row's msgid); like orphan/direction it never rides into bytes.
-        delete (record as { responseAnchor?: string }).responseAnchor;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
         // re-stamp it on every parse and rebuildAppendPrefix re-renders it
         // contiguously for the outbound wire. It is NOT message content.
@@ -610,10 +599,7 @@ export function buildEgressViewRows(
             // pass to match the echoed row back to this orphan. Non-orphans use
             // the server-issued identity mapping above (#8514): h_ ids demote to
             // "" (the server-issued rid is the identity), host ids pass through.
-            // #9293: a res row carrying a responseAnchor stamps the upstream
-            // response id (resid) as its msgid — the ledger-resident chain tail
-            // for the responses delta relay. Other orphans keep the "" sentinel.
-            msgid: m.orphan ? (m.responseAnchor ?? "") : msgid,
+            msgid: m.orphan ? "" : msgid,
             ...(serverRid !== undefined ? { rid: serverRid } : {}),
             // #9004: the carrier (acp_summary) carries its booked rid as
             // ledgerSeq — the kernel stamps block.carrierRid onto the
@@ -1839,12 +1825,7 @@ export function recordEgressGenerationOrphanEx(args: {
     beforeRid?: number;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
-    // #9293: stamp the upstream response id (resid) — peeked from the per-
-    // session stash the WS transport set when the response was observed — as
-    // this res row's msgid: the ledger-resident chain tail for the responses
-    // delta relay. rid allocation stays diffEgressView's (system-owned).
-    const anchorResid = peekResponseAnchor(args.sessionId);
-    const built = buildEgressViewRows([{ ...args.message, orphan: true, ...(anchorResid !== undefined ? { responseAnchor: anchorResid } : {}) }], undefined);
+    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
     const orphanRow = built[0];
     if (orphanRow === undefined) return null;
     // Idempotent: a retry of save() must not duplicate the row. If this exact

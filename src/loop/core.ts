@@ -27,6 +27,8 @@ import {
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "../absorb.js";
 import { effectiveRulesEnabled, executeRule } from "../rules-feature.js";
 import { executeReadOriginalImage } from "../image-rescale.js";
+import { recordThreadTail } from "../server/thread-tracking.js";
+import { recordResponsesWireTail } from "../server/responses-delta-lane.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
@@ -420,7 +422,6 @@ export interface ParseStreamOpts {
 export interface CompressLoopAdapter {
     buildRequest(
         coreMessages: CoreMessage[],
-        systemPrompt: string,
         requestBody: Record<string, unknown>,
     ): Record<string, unknown>;
     parseStream(upstream: ReadableStream<Uint8Array>, round: number, opts?: ParseStreamOpts): AsyncGenerator<ParsedStreamEvent>;
@@ -444,6 +445,11 @@ export interface CompressLoopAdapter {
     // observed on the wire — the thread tail a re-request must continue from.
     // Undefined when the protocol has no server-side thread tail.
     threadTailId?(): string | undefined;
+    // #2701: every response id observed this turn, in order (round 1's id
+    // first, then one per internal round). The relay persists them so an
+    // inbound continue targeting an id the proxy itself consumed can be
+    // rewritten to the current tail.
+    threadResponseIds?(): string[];
 }
 
 export async function executeProxyToolAsync(
@@ -550,7 +556,6 @@ export async function* runCompressLoop(
     requestBody: Record<string, unknown>,
     requestOptions: RequestOptions,
     adapter: CompressLoopAdapter,
-    systemPrompt: string,
     signal?: AbortSignal,
 ): AsyncGenerator<Buffer> {
     let replyPart = 0;
@@ -777,9 +782,9 @@ export async function* runCompressLoop(
 
     // #2701: anthropic Threads continue-turns. On these the conversation
     // lives server-side behind `thread.previous_message_id`; the request body
-    // carries only this turn's delta messages. The legacy round-2 rebuild —
-    // `adapter.buildRequest(coreMessages, ...)` re-stamping system from
-    // appendSystemText(systemPrompt, originalSystem) — is a full-history
+    // carries only this turn's delta messages. The round-2 rebuild —
+    // `adapter.buildRequest(coreMessages, ...)` re-stamping system from the
+    // flow-table head (the adapter's flowSystem) — is a full-history
     // CREATE: resent on a continue turn it (a) re-sends the client's already-
     // consumed continue target → upstream 400 "previous_message_id has
     // already been continued", and (b) writes different system/tools bytes
@@ -833,7 +838,7 @@ export async function* runCompressLoop(
             const body = await buildThreadBody(extra);
             if (body !== undefined) return body;
         }
-        return withStrictEchoRepair(adapter.buildRequest([...coreMessages, ...extra] as BiliMessage[], systemPrompt, requestBody));
+        return withStrictEchoRepair(adapter.buildRequest([...coreMessages, ...extra] as BiliMessage[], requestBody));
     };
     // The blind truncation retry re-sends roundBody byte-identical — on a
     // threads turn that re-continues the body's target. Allowed only while
@@ -1516,7 +1521,7 @@ export async function* runCompressLoop(
             }
 
             // Per-round hygiene (fixes the injection-persistence 炸锅): the
-            // philosophy systemPrompt is transient (passed fresh to buildRequest,
+            // system head is transient (carried by the adapter's flowSystem,
             // never in coreMessages), and hideConsumedCompressCalls runs each
             // round so consumed compress records cannot re-prime the model.
             if (proxyResults.length > 0) {
@@ -2005,11 +2010,35 @@ export async function* runCompressLoop(
             // A recording fault never breaks the response path; foldEarly already
             // logs the loud citation-assertion case itself.
         }
-        // #9293: anthropic Threads tail now lives in the LEDGER (res-row msgid).
-        // The adapter stashes each observed response id at message_start
-        // (adapter-anthropic.ts); the egress recording path stamps it as the res
-        // row's msgid; threads-lane resolveThreadsRelay reads the tail back from
-        // the ledger. No session.metadata tail — nothing to persist here.
+        // #2701: anthropic Threads — persist every response id observed this
+        // turn (round 1's message_start id first, then one per internal
+        // round) so an inbound continue targeting an id the PROXY itself
+        // consumed gets rewritten to the current tail (see
+        // server/thread-tracking.ts). In `finally` on purpose: an id whose
+        // stream later died mid-parse was still consumed upstream, and this
+        // runs on every exit shape including throws.
+        // #9214: record the tail on BOTH create and continue turns — the relay
+        // lane's next continue references the tail recorded here. Gating on
+        // `threadContinue` alone deadlocked the relay: a CREATE turn never
+        // recorded, so the following CONTINUE had no tail to reference and fell
+        // back to CREATE forever.
+        const threadKind = (requestBody.thread as { type?: unknown } | undefined)?.type;
+        if (threadKind === "create" || threadKind === "continue") {
+            for (const id of adapter.threadResponseIds?.() ?? []) {
+                recordThreadTail(ctx.session, id);
+            }
+        }
+        // #9382: responses delta lane — persist the wire response id(s) observed
+        // this turn so the next client turn's CONTINUE can reference the last one
+        // via previous_response_id. Mirrors the anthropic recording above; gated on
+        // protocol (the responses adapter exposes threadResponseIds only when it
+        // observed real upstream response ids). Harmless when the delta lane is
+        // inactive (eg OFF): the recorded tail is simply never read.
+        if (ctx.protocol === "responses") {
+            for (const id of adapter.threadResponseIds?.() ?? []) {
+                recordResponsesWireTail(ctx.session, id);
+            }
+        }
         if (activeClearTimer) {
             activeClearTimer();
             activeClearTimer = null;

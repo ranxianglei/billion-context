@@ -127,7 +127,6 @@ test("sig-roundtrip: round-1 thinking+signature → round-2 re-request body carr
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) {
             chunks.push(chunk);
         }
@@ -181,7 +180,6 @@ test("sig-roundtrip: signature_delta split across fragments concatenates (protoc
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) {
             // drain
         }
@@ -225,7 +223,6 @@ test("sig-roundtrip: interleaved thinking blocks each keep their own signature",
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) {
             // drain
         }

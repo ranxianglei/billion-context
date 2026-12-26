@@ -95,7 +95,7 @@ test("adapter.buildRequest: every rebuilt assistant message carries string conte
     };
     const { msgs } = openaiToCore(body);
     const adapter = createOpenaiAdapter({ model: "gpt" });
-    const req = adapter.buildRequest(msgs, "", { model: "gpt" });
+    const req = adapter.buildRequest(msgs, { model: "gpt" });
     const messages = req.messages as Array<{ role: string; content?: unknown; reasoning_content?: string }>;
     const asst = messages.filter((m) => m.role === "assistant");
     assert.equal(asst.length, 1, "reasoning-only turn not dropped");

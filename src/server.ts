@@ -86,6 +86,8 @@ import { auditStartupSummaryCredentials } from "./external-summary-credentials.j
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
+import { setProxyStateSink } from "./proxy-state.js";
+import { PROXY_STATE_KEY } from "./storage/proxy-state.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
@@ -114,7 +116,7 @@ export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEch
 import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "./loop/adapter-responses.js";
 import type { CommandcodeEnvelopeMeta } from "./commandcode-wire.js";
 import type { ZedEnvelopeMeta } from "./zed-wire.js";
-import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, codexHealthBarApplies, hasCompactionTrigger, stripBiliCompactionItems, replaceBiliCompactionItems, codexCompactGate, codexCompactGatePre, buildTriggerForgeBody, mergeForgedSummaries } from "./codex-compact.js";
+import { CODEX_COMPACT_HEALTH_RATIO, codexHealthBarApplies } from "./codex-compact.js";
 import { emitPreflightError } from "./stream-error.js";
 import { agentProviderRecipes } from "./agent-providers.js";
 import { affinityToken, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
@@ -160,7 +162,6 @@ import { connectionNamedHeaders, NO_IDENTITY_MESSAGE, stripRemoteCompactionBetaF
 import { installWebSocketBridge } from "./ws-bridge.js";
 import { codexResponsesCodec, responsesCodec } from "./responses-ws.js";
 import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
-import { DSH_COMPACTION_SHAPE_MSGS, dshCompactionRefusal, isDshCompactionCall } from "./server/dsh-compaction-guard.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, projectThinkingMass, readOutputBudget } from "./server/budget.js";
 import { pipeThrough } from "./server/stream-io.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
@@ -620,6 +621,22 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
     setEgressUsageStatsSink((sessionId, json) => {
         const st = getStore().egressOpLogStore();
         st?.writeUsageStatsBestEffort(sessionId, json, (m) => log("warn", m));
+    });
+    // #9413: the proxy-state snapshot (usage anchor + self-heal record) —
+    // the eg plane freezes the sessions row, so this session_ext row is the
+    // only restart-survival path for the proxy-owned state. Same injection
+    // pattern, same degradation class: the live session is truth.
+    setProxyStateSink((sessionId, value) => {
+        const st = getStore().egressOpLogStore();
+        if (!st) return;
+        if (value === null) {
+            // Empty snapshot: delete the row (a cleared self-heal record
+            // must not outlive the live state — #9413 review). No-op when
+            // no row exists.
+            st.deleteSessionExt(sessionId, PROXY_STATE_KEY);
+        } else {
+            st.writeProxyStateBestEffort(sessionId, value, (m) => log("warn", m));
+        }
     });
     // #2807: restore fork lineage that a restart orphaned. Every fork writes
     // metadata.derivedFromSessionId, but both adoption paths read process-local
@@ -2260,29 +2277,24 @@ export type Prepared = {
      *  must re-stamp its own breakpoint on the trigger turn or the post-fold
      *  prefix is never written to the prefix cache. */
     anthropicClientCacheControls?: Map<string, unknown>;
-    /** Original leading system/developer prefix text captured by the kernel's
-     *  openai hoist (0.0.37). The fold space no longer carries it, so every
-     *  rebuilt payload and compress-loop round must re-inject it. */
-    openaiSystemText?: string;
-    /** #9229: the flow table's system row text booked for this turn — the
-     *  assembled outbound system, rendered AS-IS to the wire. When defined,
-     *  the compress-loop round-2 rebuild renders THIS text instead of
-     *  re-assembling the head, so the main request and every fold round emit
-     *  byte-identical system elements (#6922 seam parity). Undefined = no
-     *  booked row (egress off / title-gen / record gate) => round-2 keeps the
-     *  legacy assembly. */
-    flowSystem?: string;
+    /** #9229/#9376: the ONE system head for this turn, rendered AS-IS to the
+     *  wire — the flow table's system row when the table served the turn,
+     *  else this turn's own assembled head (egress off / title-gen / record
+     *  gate). ALWAYS defined (#9376): the compress-loop round-2 rebuild
+     *  renders THIS text, so the main request and every fold round emit
+     *  byte-identical system elements (#6922 seam parity) with no dynamic
+     *  fallback. "" = the table's truth: this session has no system. */
+    flowSystem: string;
     /** The route's resolved model — read off the body on most wires, off the
      *  URL path where the body carries none (Gemini, and Anthropic-on-Vertex
      *  whose `publishers/anthropic/models/<model>:rawPredict` path is the only
      *  source). The relay's compress-loop rebuild keys its system prompt on it,
      *  so a wire without this field would rebuild against `undefined`. */
     model?: string;
-    /** Google wire: the client's own `systemInstruction` text (the kernel hoists
-     *  it out of the fold space) and the path-derived model. Both are needed to
-     *  rebuild `systemInstruction` and to synthesize chunks on every compress
-     *  loop round. */
-    google?: { system?: string; model?: string };
+    /** Google wire: the path-derived model — needed to synthesize chunks on
+     *  every compress loop round. (#9376: the system head rides flowSystem,
+     *  not this field.) */
+    google?: { model?: string };
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what
      * ACTUALLY reached the payload, not the pre-gate intent. The model-decided
@@ -2336,6 +2348,10 @@ export type Prepared = {
      *  success response was forged locally (BILI_CODEX_COMPACT=intercept +
      *  gate passed). forward() serves `body` without contacting upstream. */
     codexForge?: { kind: "endpoint" | "trigger" | "prompt"; body: string; contentType: string };
+    /** #9389: forged summary sections rendered INTO the head developer item this
+     *  turn (absent when the echo already carried them). The compress-loop
+     *  round-2 rebuild re-renders the same head, so it must receive them too. */
+    codexDeveloperSections?: string[];
     /** #1295: the request came from a declared `commandcode` endpoint — an
      *  openai-completions-shaped conversation inside the nested CLI envelope.
      *  The pipeline above ran on the UNWRAPPED flat body; forward() rewraps it
@@ -3451,6 +3467,7 @@ export function prepareCountTokens(
             protocol: "anthropic",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
@@ -3468,6 +3485,7 @@ export function prepareCountTokens(
             protocol: "anthropic",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     }
 }

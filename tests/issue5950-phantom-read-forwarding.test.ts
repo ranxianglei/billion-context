@@ -92,7 +92,6 @@ async function drainOpenai(first: string, retries: string[], id: string): Promis
             { model: "deepseek-chat", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "deepseek-chat", stream: true }),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(chunk);
         }

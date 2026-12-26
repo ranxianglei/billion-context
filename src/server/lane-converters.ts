@@ -60,7 +60,7 @@ import {
 import { egressPlaneGateOn, keepResponseId, renderNone as knobRenderNone } from "../knobs.js";
 import { stripDecisionReasoningFields } from "../nudge-decide.js";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
-import { appendSystemText, hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
+import { hardenOpenaiAssistantContent, strippedResponseIdWarning, systemToUser } from "../util.js";
 import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, computeAnthropicMessageMarks, countAnthropicSystemCacheControls, countAnthropicToolsCacheControls, pinClientMessageMarks, stampAnthropicSystemCacheControl } from "../loop/cache-control.js";
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
@@ -70,12 +70,15 @@ import {
     responsesToCoreWithToolImages as responsesToCore,
 } from "../responses-tool-output.js";
 import { repairResponsesAssistantOrdering } from "./responses-ordering.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
 import { stampEgressRids } from "./egress-lane-io.js";
-import { stripBiliCompactionItems } from "../codex-compact.js";
+import { codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, stripBiliCompactionItems } from "../codex-compact.js";
+import { filterAbsentSummaries, markCodexForgeReanchor, readCodexHeadSections } from "./codex-forge.js";
+import { joinResponsesSystemSections } from "../responses-system-sections.js";
+import { applyAbsorbView } from "../absorb.js";
+import { markDirty, snapshotMessages, type Session } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import type { ConversationIdentity } from "../session-id.js";
@@ -119,11 +122,12 @@ const googleAdapter: WireLaneAdapter = {
         let contents: GoogleContent[] = coreToGoogle(a.core as BiliMessage[], { model: a.model });
         if (a.nudgeText !== undefined) contents = appendGoogleNudge(contents, a.nudgeText, a.model);
         const src = a.parsed as GoogleRequestBody;
-        // #9229: flow-table authority — the booked system row renders as-is;
-        // the legacy path re-stitches client head + bili parts (unchanged).
-        const extraParts = a.systemParts.slice(a.clientSystem ? 1 : 0);
-        const legacyInstruction = extraParts.length > 0 ? { parts: a.systemParts.map((text) => ({ text })) } : src.systemInstruction;
-        const systemInstruction = a.flowSystem !== undefined ? { parts: [{ text: a.flowSystem }] } : legacyInstruction;
+        // #9229/#9376: flow-table authority — the system head renders as-is;
+        // "" (the table's truth: no system) renders NO instruction. The
+        // request's own instruction is never a source (#9376: no fallback) —
+        // every reachable "" state coincides with an absent instruction (a
+        // client-sent system books a table row before the render).
+        const systemInstruction = a.flowSystem.length > 0 ? { parts: [{ text: a.flowSystem }] } : undefined;
         return { ...src, contents, tools: a.tools, systemInstruction };
     },
     buildTools: (a: BuildToolsArgs) => {
@@ -155,7 +159,7 @@ const googleAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
-        google: { system: a.clientSystem, model: a.model },
+        google: { model: a.model },
         renderTags: a.renderStrategy,
     }),
 };
@@ -197,6 +201,7 @@ export function prepareGoogleCountTokens(
             protocol: "google",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
@@ -210,6 +215,7 @@ export function prepareGoogleCountTokens(
             protocol: "google",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     }
 }
@@ -300,25 +306,14 @@ const anthropicAdapter: WireLaneAdapter = {
         // [#2864] diagnostic: a signed thinking pair lost between inbound and
         // outbound is a replayable-asset violation worth one warn per episode.
         warnAnthropicThinkingPairs((src.messages ?? []) as unknown[], messages, a.log, a.session.id);
-        // #9229: flow-table authority — when the booked view carries the system
-        // row, its text IS the outbound head, rendered as-is. The table holds
-        // ONE flat string, so a client array head collapses to a single text
-        // block carrying the FIRST client cache_control (later blocks'
-        // breakpoints are not preserved — inherent to "render what the table
-        // says"). Without a booked row the legacy path applies: the client's
-        // head rides byte-exact (an array stays an array — never flattened,
-        // never mutated); bili's parts append as a trailing block.
-        let system: AnthropicRequestBody["system"];
-        if (a.flowSystem !== undefined) {
-            system = buildSystem(a.flowSystem, src.system);
-        } else {
-            const fresh = extractSystem(src.system) ?? "";
-            const head = a.clientSystem === fresh ? src.system : buildSystem(a.clientSystem, src.system);
-            const biliParts = a.systemParts.length > 0 && a.clientSystem !== "" && a.systemParts[0] === a.clientSystem
-                ? a.systemParts.slice(1)
-                : a.systemParts;
-            system = appendSystemText(biliParts.join("\n\n"), head);
-        }
+        // #9229/#9376: flow-table authority — the system head (the table's row
+        // when the table served the turn, else this turn's assembled head)
+        // renders as-is. The head is ONE flat string, so a client array head
+        // collapses to a single text block carrying the FIRST client
+        // cache_control (later blocks' breakpoints are not preserved —
+        // inherent to "render what the table says"). "" (the table's truth:
+        // no system) renders no system.
+        let system: AnthropicRequestBody["system"] = buildSystem(a.flowSystem, src.system);
         // #1637/#1876: stamp bili's fallback breakpoint — only when the client
         // does not manage its own caching (client marks win, never doubled).
         system = stampAnthropicSystemCacheControl(system, cm !== undefined && cm.marks !== undefined);
@@ -419,8 +414,9 @@ const openaiAdapter: WireLaneAdapter = {
     toWire: (a: ToWireArgs) => {
         const src = a.parsed as OpenAIRequestBody;
         let messages: OpenAIMessage[] = coreToOpenai(systemToUser(a.core as BiliMessage[], (m) => isRenderedSummaryMessage(m)));
-        // #9229: flow-table authority — the booked system row renders as-is.
-        messages = injectOpenaiSystem(messages, a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts);
+        // #9229/#9376: flow-table authority — the system head is ONE part.
+        // "" (the table's truth: no system) injects nothing.
+        messages = injectOpenaiSystem(messages, a.flowSystem.length > 0 ? [a.flowSystem] : []);
         if (a.nudgeText !== undefined) messages = [...messages, { role: "user", content: a.nudgeText }];
         messages = hardenOpenaiAssistantContent(messages);
         const body: Record<string, unknown> = { ...src, messages, tools: a.tools };
@@ -451,7 +447,6 @@ const openaiAdapter: WireLaneAdapter = {
         return sideBody;
     },
     buildPreparedExtra: (a: LanePreparedExtra) => ({
-        openaiSystemText: a.clientSystem,
         renderTags: a.renderStrategy,
         reasoningBlank: a.reasoningBlank,
     }),
@@ -480,7 +475,7 @@ const responsesAdapter: WireLaneAdapter = {
     dialect: "function",
     imageReserveWire: "responses",
     conversationField: "input",
-    renderStrategy: () => (knobRenderNone() ? "none" : "text-plus-tool-result"),
+    renderStrategy: ({ isCompactionTrigger }) => (knobRenderNone() || isCompactionTrigger ? "none" : "text-plus-tool-result"),
     // codex/responses sends NO max_output_tokens on a normal turn. isTitleGen must default to
     // FALSE (egressTinyBudget semantics: absent or 0 → not title-gen, src/server/egress-lane-io.ts:259),
     // else every codex turn is misread as title-gen and tool-injection + egress + stats all get skipped.
@@ -493,6 +488,20 @@ const responsesAdapter: WireLaneAdapter = {
         return typeof v === "number" && v > 0 && v <= 200;
     },
     clampPath: (parsed) => ((parsed as Record<string, unknown>).max_output_tokens !== undefined ? "max_output_tokens" : undefined),
+    // #2372/#9174: the two codex compaction forms ride the same lane as any
+    // other turn; without this the kernel treats a compaction turn as ordinary
+    // history. The compaction FORM itself is protocol-neutral — the client
+    // entry publishes it as LaneArgs.compactionForm and the spine never names
+    // a client; the adapter reports the trigger fact and the fold-warning
+    // suppression it implies.
+    compactionTrigger: (parsed) => hasCompactionTrigger((parsed as { input?: unknown }).input),
+    kernelOptions: ({ isCompactionTrigger }) => ({
+        compactionTrigger: isCompactionTrigger,
+        // The unconditional form (9397) would turn the spine's
+        // `?? isTitleGen` fallback off for EVERY other turn — title-gen lost
+        // its fold-warning suppression; undefined keeps master's behavior.
+        foldWarnSuppressed: isCompactionTrigger ? true : undefined,
+    }),
 
     toCore(parsed: unknown, opts: { egressPlaneOn: boolean }) {
         const projection = responsesToCore(parsed as ResponsesRequestBody, { egressPlaneOn: opts.egressPlaneOn });
@@ -507,11 +516,32 @@ const responsesAdapter: WireLaneAdapter = {
         const laneState = a.laneState as ResponsesLaneState | undefined;
         const projection = laneState?.projection;
         const src = a.parsed as Record<string, unknown>;
+        // #9382: responses delta lane — on CONTINUE, render only the
+        // ledger-derived delta (the new items past the seed) and reference the
+        // observed upstream response id (previous_response_id). The conversation
+        // is chained upstream, so the system context (developer message) was
+        // established at CREATE and is NOT re-injected per delta (it would
+        // accumulate in the chain). The ordering repair is a full-view concern;
+        // the delta is appended verbatim. Undefined responsesDelta = the existing
+        // full protocol (untouched).
+        // #9389 client entry: captured forged-summary sections ride the head
+        // developer item (AFTER the flow-table row) on a codex turn whose
+        // history no longer echoes the forged handoff. The stash is written by
+        // the client entry on every codex responses turn (echo-suppressed);
+        // filtering against the outbound core drops any section the history
+        // already carries. Fresh sections force CREATE: a delta CONTINUE body
+        // carries no head at all, and the upstream chain cannot hold a digest
+        // it has never seen.
+        const sections = filterAbsentSummaries(readCodexHeadSections(a.session), a.core);
+        const delta = sections.length > 0 ? undefined : a.responsesDelta;
+        const isContinue = delta?.mode === "continue" && delta.tailFrom !== undefined;
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
         // core, so the separators live only on the wire view).
         let core = a.core;
-        if (laneState?.originalMessages) {
+        if (isContinue) {
+            core = (a.core as BiliMessage[]).slice(delta!.tailFrom);
+        } else if (laneState?.originalMessages) {
             core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
         }
         // core -> responses wire input (projection rebuild, or the bare form).
@@ -522,13 +552,29 @@ const responsesAdapter: WireLaneAdapter = {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
         rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
-        // developer message: the assembled system parts joined responses-style
-        // and injected at the head role. #9229: the booked flow-table system
-        // row renders as-is when present.
-        const devParts = a.flowSystem !== undefined ? [a.flowSystem] : a.systemParts.filter((s) => s && s.length > 0);
-        if (devParts.length > 0) {
-            const devContent = joinResponsesSystemSections(devParts);
-            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], devContent, projection?.headRole ?? "developer");
+        // developer message: the system head injected at the head role.
+        // #9229/#9376: the flow-table system row renders as-is when the table
+        // served the turn. "" (the table's truth: no system) injects nothing.
+        // #9382: skip on a delta CONTINUE — the chained conversation already
+        // carries the system context from CREATE; re-injecting it per delta
+        // would accumulate. (Anthropic's threads lane strips BOTH `system` and
+        // `tools` on continue because the threads API fixes them at create
+        // time; here only the system/developer context is skipped — `tools`
+        // declarations are stateless in the responses API with no
+        // thread_unsupported_request equivalent, so they are kept.)
+        // #2372 echo: the captured summary sections render INSIDE the head
+        // developer message, right after the flow-table row. Order differs from
+        // aa89b88^:prepare-responses.ts deliberately: there the digest sat
+        // BEFORE the bili prompts ([systemParts, summaries, compress prompt]),
+        // here it trails them — the flow-table row is the stable head (#9376)
+        // and a per-turn digest cannot be booked into it; outboundSystem already
+        // carries the prompts. Round 2 of the compress loop rebuilds the same
+        // bytes through the shared join.
+        // One head item, never a second developer message, and the divider comes
+        // from the shared module (#6922).
+        const headSections = [a.flowSystem, ...sections].filter((s) => s.length > 0);
+        if (headSections.length > 0 && !isContinue) {
+            rebuiltInput = injectResponsesDeveloperMessage(rebuiltInput as ResponseInputItem[], joinResponsesSystemSections(headSections), projection?.headRole ?? "developer");
         }
         // nudge (decided by runLane, appended to the wire as a user turn).
         if (a.nudgeText) {
@@ -536,11 +582,34 @@ const responsesAdapter: WireLaneAdapter = {
         }
         const body: Record<string, unknown> = { ...src, input: rebuiltInput };
         if (a.tools !== undefined) body.tools = a.tools;
-        if (!keepResponseId()) {
+        // #9382: on a delta CONTINUE the wire reference is the observed upstream
+        // response id (the relay's recorded tail), overriding whatever the client
+        // sent. When the delta lane is ACTIVE the relay owns previous_response_id
+        // outright: CONTINUE carries the observed tail, CREATE means a fresh chain
+        // and must never carry one — the client's stale id (which survives the wire
+        // under ACP_KEEP_RESPONSE_ID) would nullify the relay's CREATE decision and
+        // chain onto a response the proxy just decided to abandon. So the
+        // ACP_KEEP_RESPONSE_ID knob does NOT apply to delta-lane turns; it only
+        // governs the full protocol (delta lane inactive).
+        if (delta !== undefined) {
+            if (isContinue && delta.previousResponseId !== undefined) {
+                body.previous_response_id = delta.previousResponseId;
+            } else {
+                delete body.previous_response_id;
+            }
+        } else if (!keepResponseId()) {
             const chainWarn = strippedResponseIdWarning(body.previous_response_id);
             if (chainWarn) a.log("warn", `[${a.session.id}] ${chainWarn}`);
             delete body.previous_response_id;
         }
+        // #9382: under the egress plane the responses protocol may chain via
+        // previous_response_id (the delta lane), which requires the upstream to
+        // persist the referenced response. Clients that send store=false (e.g.
+        // codex) would 404 on the chain ("Response with id ... not found").
+        // Force store=true so the response a later delta CONTINUE references is
+        // persisted. The client receives its response unchanged; only upstream
+        // storage is enabled.
+        if (egressPlaneGateOn()) body.store = true;
         delete body.instructions;
         return body;
     },
@@ -596,18 +665,19 @@ export function materializeDeferredBody(parsed: OpenAIRequestBody, wireOrder: It
   return out as unknown as OpenAIRequestBody;
 }
 
-/** The /responses/compact endpoint. Codex local compaction is removed (clean-lane
- *  directive), so this is now a verbatim passthrough: strip the msgid carriers
- *  (they must never ride the wire) and a bili-forged compaction sentinel (a
- *  no-op now that nothing forges one), then forward the body unchanged. */
+/** The /responses/compact endpoint. #2372/#332: the endpoint form of codex's
+ *  native compaction — when the gate passes, run the same fold pipeline as a
+ *  normal turn and forge the compacted history as {"output": [...]}; otherwise
+ *  forward the body verbatim (still stripped of msgid carriers and of any
+ *  bili-forged compaction sentinel, neither of which may ride the wire). */
 export function prepareResponsesCompact(
     body: Buffer,
     parsed: ResponsesRequestBody,
-    session: import("../session.js").Session,
-    _req: http.IncomingMessage,
-    _core: CompressionCore,
-    _config: Config,
-    _log: (level: string, msg: string) => void,
+    session: Session,
+    req: http.IncomingMessage,
+    core: CompressionCore,
+    config: Config,
+    log: (level: string, msg: string) => void,
 ): Prepared {
     ++session.stats.requests;
     const hadMsgIdFields =
@@ -618,7 +688,7 @@ export function prepareResponsesCompact(
     const cleaned = Array.isArray(parsed.input) ? stripBiliCompactionItems(parsed.input) : parsed.input;
     const stripped = hadMsgIdFields || (Array.isArray(parsed.input) && cleaned.length !== parsed.input.length);
     const forgeBody: ResponsesRequestBody = { ...parsed, input: cleaned };
-    return {
+    const base: Prepared = {
         body: stripped ? Buffer.from(JSON.stringify(forgeBody)) : body,
         session,
         processedMessages: [],
@@ -626,8 +696,68 @@ export function prepareResponsesCompact(
         protocol: "responses",
         stream: parsed.stream === true,
         compressInjected: false,
+        flowSystem: "",
         resetAfterSuccess: true,
     };
+    // #332: gate preconditions BEFORE the transform — when they fail the
+    // request passes through verbatim without running processTurn (no state
+    // mutation as a side effect of a compact that will not be intercepted).
+    // #3686: host policy, not wire profile — declared plugin hosts are exempt.
+    if (codexCompactMode() !== "intercept" || !isCodexHost(req.headers) || !Array.isArray(parsed.input) || !codexCompactGatePre(session, config.modelContextLimit)) {
+        return base;
+    }
+    // The state commit below is all-or-nothing: every non-forge path restores
+    // the pre-turn state so a passthrough compact is not raced against a
+    // half-applied fold.
+    const prevState = session.state;
+    try {
+        const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneGateOn() });
+        // The forged handoff is one-shot with no tool channel: strip absorb so
+        // no [ACP absorb] instruction bakes into the forged history, and run
+        // the absorb view so absorbed pairs stay hidden in it (wire parity).
+        const compactConfig: Config = { ...config, absorb: undefined, egressPlaneOn: egressPlaneGateOn() };
+        // #8949: codex is idless — the forged handoff must carry server-issued
+        // r<rid> identity before the ARMED kernel (egressPlaneOn) sees it.
+        const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
+        session.state = turn.state;
+        // Re-judge the gate on the REAL fold size (#332: pre-flight count is a
+        // lower bound; only a post-turn armed fold may answer locally).
+        if (!codexCompactGate(session, config.modelContextLimit, true)) {
+            session.state = prevState;
+            return base;
+        }
+        const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
+        const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs).messages;
+        let output = patchResponsesInput(projection, processed);
+        if (typeof output === "string") {
+            session.state = prevState;
+            return base;
+        }
+        output = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(output));
+        snapshotMessages(session, projection.msgs);
+        markDirty(session);
+        log("info", `[${session.id}] codex compact intercepted (endpoint); forged history with ${output.length} item(s), upstream not contacted`);
+        // #9389 review: the endpoint answer also rewrites the client's history
+        // without touching the upstream wire tail — force the next turn CREATE.
+        markCodexForgeReanchor(session, log);
+        return { ...base, codexForge: { kind: "endpoint", body: JSON.stringify({ output }), contentType: "application/json" } };
+    } catch (err) {
+        // All-or-nothing: a forge that did not complete leaves no partial state.
+        session.state = prevState;
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
+        // #332 contract, NOT a rule-0 fallback: a compaction we cannot answer
+        // locally must reach upstream verbatim rather than be half-applied or
+        // crash the turn. The forge is a pure local derivation over an already
+        // validated request — if it throws, the request is still well-formed and
+        // upstream can still answer it. State rolls back above, the hard-fault
+        // case re-throws, and the failure is logged loudly here, so this is a
+        // documented pass-through, not a silent error-swallow. (9397 design,
+        // reviewed twice; same loud-log+rollback shape as markCodexForgeReanchor.)
+        log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
+        return base;
+    }
 }
 
 // — routing / identity helpers (pure; consumed by server.ts routing + tests) —

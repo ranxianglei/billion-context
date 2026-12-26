@@ -1,13 +1,12 @@
 import type { CoreMessage } from "acp-kernel";
 import { buildSystem, coreToAnthropic, type AnthropicRequestBody } from "acp-kernel/wire";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
-import { appendSystemText, declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
+import { declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
 import { stampAnthropicSystemCacheControl } from "./cache-control.js";
 import { buildVisibilityMarker } from "./core.js";
 import { composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
-import { stashResponseAnchor } from "../resid-stash.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
 import type {
     CompressLoopAdapter,
@@ -132,7 +131,7 @@ function buildTextDeltaEvent(index: number, text: string): Buffer {
     );
 }
 
-export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean, flowSystem?: string, sessionId?: string): CompressLoopAdapter {
+export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean, flowSystem: string = ""): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? undefined;
     let messageId: string | undefined;
     let stopSequence: string | null = null;
@@ -142,6 +141,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
     // it (the client pairs its next continue off the id it last saw). First-
     // round-only `messageId` cannot express either.
     let threadTailId: string | undefined;
+    const threadResponseIds: string[] = [];
     let clientIndex = 0;
     let messageStartForwarded = false;
     const openBlocks: number[] = [];
@@ -262,7 +262,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
     };
 
     return {
-        buildRequest(coreMessages, systemPrompt, body) {
+        buildRequest(coreMessages, body) {
             // #1637: round-2 rebuilds apply the SAME cumulative cache_control
             // marks through the SAME kernel applier as the steady path
             // (coreToAnthropic) — a marker present on the trigger turn must be
@@ -275,15 +275,14 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             // can leave adjacent effort directives in — collapse like the
             // steady egress or the rebuild 400s where the main request passed.
             const messages = dedupeAdjacentOutputConfig(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
-            // #9229: flow-table authority — when the lane booked a system row,
-            // round-2 renders that exact text shaped like the client's original
-            // system (the same buildSystem the steady toWire uses), so main and
-            // fold round emit byte-identical system elements (#6922 F2 seam).
-            // Legacy (#1876): same append-not-merge rebuild as the steady path's
-            // injectSystem — both must emit byte-identical system (F2 seam).
-            const system = flowSystem !== undefined
-                ? buildSystem(flowSystem, originalSystem)
-                : originalSystem !== undefined ? appendSystemText(systemPrompt, originalSystem) : systemPrompt;
+            // #9229/#9376: flow-table authority — round-2 renders the SAME
+            // system head the steady wire renders (the table's row when the
+            // table served the turn, else the turn's assembled head), shaped
+            // like the client's original system via the same buildSystem the
+            // steady toWire uses, so main and fold round emit byte-identical
+            // system elements (#6922 F2 seam). No dynamic fallback: "" (the
+            // table's truth: no system) shapes to no system.
+            const system = buildSystem(flowSystem, originalSystem);
             const stamped = cacheMarks ? stampAnthropicSystemCacheControl(system) : system;
             return { ...body, system: stamped, messages };
         },
@@ -427,10 +426,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
                     if (typeof msg.id === "string" && !messageId) messageId = msg.id;
                     if (typeof msg.id === "string") {
                         threadTailId = msg.id;
-                        // #9293: thread tail now lives in the ledger (res-row msgid),
-                        // not session.metadata. Stash the observed response id so the
-                        // egress recording path stamps it as the res row's msgid.
-                        if (sessionId) stashResponseAnchor(sessionId, msg.id);
+                        if (!threadResponseIds.includes(msg.id)) threadResponseIds.push(msg.id);
                     }
                     const u = (msg.usage ?? {}) as Record<string, unknown>;
                     if (typeof u.input_tokens === "number") roundInput = u.input_tokens;
@@ -843,6 +839,9 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
         // inbound continue rewriting).
         threadTailId() {
             return threadTailId;
+        },
+        threadResponseIds() {
+            return [...threadResponseIds];
         },
 
         emitError(message) {

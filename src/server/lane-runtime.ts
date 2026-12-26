@@ -53,6 +53,12 @@ export interface LaneArgs {
      *  request (responses lane only — the outbound pck gate consults it for
      *  the stateless-codex injection; undefined for every other lane). */
     identity?: ConversationIdentity;
+    /** #9389: the client-compaction form detected at the client entry
+     *  (trigger/prompt), protocol-neutral: a compaction turn skips the
+     *  compaction archive and the plugin-fold reconcile because its history
+     *  is about to be replaced by the forge, not folded into. Undefined for
+     *  every ordinary turn. */
+    compactionForm?: "trigger" | "prompt";
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
@@ -78,20 +84,20 @@ export interface CacheMarksOutcome {
  *  the lane only places it (google merges the trailing user turn, the rest append). */
 export interface ToWireArgs {
     core: BiliMessage[];
-    /** #9229 flow-authority: the flow table's system row as booked this turn
-     *  (the outbound system text). Defined ⇒ the lane renders it as the whole
-     *  system head — the table is the authority, nothing is re-stitched.
-     *  Undefined ⇒ no booked system row (egress off / title-gen / record
-     *  gate): the lane renders its legacy client-head assembly. */
-    flowSystem?: string;
+    /** #9229/#9376 flow-authority: the ONE system head for this turn, as a
+     *  string — the flow table's system row when the table served the turn
+     *  (the lane renders it as the whole system head; the table is the
+     *  authority, nothing is re-stitched), otherwise the turn's own assembled
+     *  head (egress off / title-gen / record gate). ALWAYS defined (#9376):
+     *  no undefined ⇒ no legacy client-head assembly, no dynamic fallback.
+     *  "" means the table's truth: this session has no system. */
+    flowSystem: string;
     /** #1637/#6861: cache-control mark outcome (anthropic only). Undefined
      *  when the lane manages no marks or the kernel pass failed (the body
      *  forwards unchanged — no marks, no stamping). */
     cacheMarks?: CacheMarksOutcome;
     nudgeText: string | undefined;
     model: string | undefined;
-    clientSystem: string;
-    systemParts: string[];
     tools: unknown;
     parsed: Record<string, unknown>;
     session: Session;
@@ -116,6 +122,15 @@ export interface ToWireArgs {
      * if any, rides through `...parsed` untouched).
      */
     threads?: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number };
+    /**
+     * #9382: the outbound responses delta-lane decision for THIS turn
+     * (responses adapter only). When present the adapter renders the
+     * `previous_response_id` wire reference: a `continue` references the
+     * observed upstream response id and sends only the ledger-derived delta
+     * (core.slice(tailFrom)); a `create` re-uploads the full view. Undefined
+     * for every non-delta turn (the existing full protocol is untouched).
+     */
+    responsesDelta?: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number };
 }
 
 /** Protocol-specific tool construction (the tool OBJECTS differ per wire). */
@@ -161,7 +176,6 @@ interface KernelOptions {
     detectRewrite?: { shouldRun: boolean; dshWitness: boolean };
     retrievals?: boolean;
     modelForDiag?: string;
-    compactForm?: "trigger" | "prompt";
     compactionTrigger?: boolean;
     foldWarnSuppressed?: boolean;
     reasoningBlank?: { enabled: boolean; threshold: number; tail: boolean };

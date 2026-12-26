@@ -83,7 +83,7 @@ async function collectStream(adapter: CompressLoopAdapter, stream: ReadableStrea
 }
 
 const adapter = (): CompressLoopAdapter =>
-    createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview");
+    createGoogleAdapter({}, undefined, "gemini-3-pro-preview");
 
 const textOf = (events: ParsedStreamEvent[]): string =>
     events.filter((e) => e.kind === "text").map((e) => (e as { delta: string }).delta).join("");

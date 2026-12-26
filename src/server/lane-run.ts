@@ -51,12 +51,49 @@ import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSw
 import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { resolveThreadsRelay, THREADS_REANCHOR_KEY } from "./threads-lane.js";
+import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, EgressInvariantFaultError, EgressStateCorruptError } from "../storage/egress-record.js";
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra } from "./lane-runtime.js";
+
+// #9376: the two decisions of the system-head seam, extracted as pure
+// functions so the contract is directly pinnable without a full lane run
+// (tests/issue9376-system-head.test.ts). runLane is the only caller; the
+// behavior is identical to the inline logic this replaced.
+export function shouldBookSystemHead(input: {
+    readonly clientProvidedSystem: boolean;
+    readonly egressArmed: boolean;
+    readonly establishedHead: boolean;
+}): boolean {
+    // A payload-declared system is always booked (the pre-#9376
+    // client-provided clause). The ESTABLISH clause is armed-gated: an
+    // internal/unarmed lane never puts a lane-local head into the session's
+    // table when the table holds no head yet.
+    return input.clientProvidedSystem || (input.egressArmed && !input.establishedHead);
+}
+
+export function resolveFlowSystemFromTable(input: {
+    readonly fromTable: string | undefined;
+    readonly systemToBook: string;
+    readonly egressArmed: boolean;
+    readonly assembledHead: string;
+    readonly sessionId: string;
+}): string {
+    if (input.fromTable !== undefined) return input.fromTable;
+    if (input.systemToBook.length > 0) {
+        // The turn booked a head; the table MUST carry it (rid 0 is never
+        // retired — fold/reanchor/reconcile all carry it positionally). A
+        // missing row is an invariant fault, loud per rule 0 — never a
+        // re-rendered dynamic head beside the ledger.
+        throw new EgressInvariantFaultError(`egress-system: session ${input.sessionId} — this turn booked a system head but the flow table came back without one; refusing to re-render a dynamic head beside the ledger (#9376)`);
+    }
+    if (!input.egressArmed) return input.assembledHead;
+    // Armed and nothing booked and no row: the table's truth is "no system".
+    return "";
+}
 
 /** The single lane spine. `inbound` selects the wire->core conversion +
  *  conversation metadata; `outbound` selects the core->wire conversion +
@@ -103,12 +140,19 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // is try-block-scoped). threadsReanchor gates the fold-flag clear.
     let threadsToWire: { mode: "create" | "continue"; previousMessageId?: string; tailFrom?: number } | undefined;
     let threadsReanchor = false;
+    // #9382: responses delta relay outbound state (mirror of the threads relay).
+    // Set inside the try where incrView is in scope; consumed by the toWire call
+    // after the try-catch. responsesReanchor gates the fold-flag clear.
+    let responsesToWire: { mode: "create" | "continue"; previousResponseId?: string; tailFrom?: number } | undefined;
+    let responsesReanchor = false;
     let egressPendingMaxRid: number | undefined;
     ++session.stats.requests;
 
     let clientSystem = "";
-    let flowSystem: string | undefined;
+    let flowSystem: string;
     let outboundSystem: string | undefined;
+    let systemToBook = "";
+    let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
     let processedMessages: CoreMessage[] = [];
     let originalMessages: CoreMessage[] = [];
     let judgeBaseline: readonly CoreMessage[] | undefined;
@@ -151,6 +195,22 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 threadsToWire = { mode: relay.mode, previousMessageId: relay.previousMessageId, tailFrom: relay.mode === "continue" ? incrView.seedCount : undefined };
                 threadsReanchor = relay.reanchored;
             }
+        }
+        // #9382: responses delta lane — when the inbound assembled an anchored
+        // delta view for the responses protocol (ACP resend arm; eg-plane gated
+        // inbound detection means incrView is only non-undefined under egress),
+        // decide the outbound create/continue now. The content cut point is the
+        // ledger seedCount; the wire reference (previous_response_id) is the
+        // observed response id resolved inside the relay. Mirror of the threads
+        // relay above. The fold-flag clear is deferred to the res-done commit.
+        if (incrView !== undefined && incrView.threads === undefined && outbound === "responses") {
+            const relay = resolveResponsesRelay(session);
+            // #9382 review C1: a reconcile turn (#9301) forces CREATE — the full
+            // rebuild re-anchors the upstream chain root to the ledger, because the
+            // wire tail was recorded at generation time and may reference a reply
+            // the ledger has retired. See resolveResponsesDelta for the rationale.
+            responsesToWire = resolveResponsesDelta(incrView.reconcile, relay, incrView.seedCount);
+            responsesReanchor = relay.reanchored;
         }
         // —— INPUT CONVERSION: wire -> core (inbound adapter) ——
         const coreOut = incrView !== undefined
@@ -215,7 +275,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
         const loopConfig = { ...config, absorb: absorbActive ? absorbBlock : undefined, egressPlaneOn: egressPlaneGateOn() };
         const { dshRebased } = detectAndRebaseNativeCompaction({ session, msgs, knownRefsBefore: undefined, log, sessionId, titleGen: isTitleGen, compactsClientSide: laneDecisions.profile.compactsClientSide, checkCodex: false, codexHost: false });
-        if (pluginMode && !isTitleGen && !isCompactionTrigger) reconcilePluginFoldCallIds(session, msgs);
+        // #9389 review: the old producer also skipped the fold-call reconcile on
+        // the PROMPT form (aa89b88^ prepare-responses.ts:631 gated it with
+        // !isCompactionTrigger && !hasCompactionPrompt) — a checkpoint turn must
+        // not also fold plugin output into the history it is about to replace.
+        // The client entry publishes the form as the protocol-neutral
+        // LaneArgs.compactionForm; the spine never names a client.
+        if (pluginMode && !isTitleGen && !isCompactionTrigger && a.compactionForm === undefined) reconcilePluginFoldCallIds(session, msgs);
         const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
         const reconcileOutcome = reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStripped: markerArtifactCount(markerCounts), inboundMessageCount, storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, msgs), storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId) });
         if (!isTitleGen) noteSystemPromptFingerprint(session, clientSystem, { sessionId, log });
@@ -235,7 +301,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             knownRefsBefore, activeBefore, reconcileOutcome, foldCoveredBefore,
             laneDecisions, injectNudge: opts.compress.injectNudge, injectTool: opts.compress.injectTool,
             decide, modelForDiag: kopts?.modelForDiag ?? model, pluginMode,
-            compactForm: kopts?.compactForm, compactionTrigger: kopts?.compactionTrigger,
+            compactForm: a.compactionForm, compactionTrigger: kopts?.compactionTrigger,
             detectRewrite: kopts?.detectRewrite ?? { shouldRun: true, dshWitness: false },
             retrievals: kopts?.retrievals,
             foldWarnSuppressed: kopts?.foldWarnSuppressed ?? isTitleGen,
@@ -260,26 +326,37 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         sysParts = [];
         if (clientSystem) sysParts.push(clientSystem);
         let acpStandingPushed = false;
-        if (laneDecisions.compressSurfaceOn) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
-        else if (!isTitleGen && renderStrategy !== "none") {
+        // #9389 review: the old prepare-responses skipped EVERY bili standing
+        // prompt on a compaction trigger turn (aa89b88^ prepare-responses.ts:780/786/806)
+        // — the host is asking for its OWN checkpoint, not for our compression
+        // instructions, and injecting them made upstream see two templates.
+        if (laneDecisions.compressSurfaceOn && !isCompactionTrigger) { sysParts.push(withProjectAttribution(withMcpDialectNote(withMarkerIntegrityNote(withSummaryBudgetNote(buildCompressSystemPrompt(prompts, messageTimestampSections(conversationPromptSections(surface?.promptSections, externalSummaryEnabled(config)))), externalSummaryEnabled(config)), visibilityMarkers), laneDecisions.mcpDialect, blockOpsActive))); acpStandingPushed = true; }
+        else if (!isTitleGen && !isCompactionTrigger && renderStrategy !== "none") {
             const tagsOnly = buildAcpTagsOnlyPrompt(outA.dialect, prompts, messageTimestampSections(surface?.promptSections));
             if (tagsOnly) { sysParts.push(tagsOnly); acpStandingPushed = true; }
         }
-        if (acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
+        if (!isCompactionTrigger && acpStandingPushed && detectGenerationBoundary(session, processedMessages, log)) sysParts.push(GENERATION_BOUNDARY_NOTE);
         if (absorbActive) sysParts.push(buildAbsorbSystemPrompt(absorbToolName(loopConfig)));
         if (blockOpsActive) sysParts.push(buildBlockOpsSystemPrompt(outA.dialect));
         outboundSystem = sysParts.join("\n\n");
 
         // #8312 POST-KERNEL RECORD + SERVE-FROM-LOG. #9174 ruling: ④write → ⑤read → ③render.
-        let recorded: ReturnType<typeof recordEgressLaneTurn> = null;
         const bookedSystem = outboundSystem ?? clientSystem;
-        // #9275: book a system row ONLY when this turn's client carried a system.
-        // On an omission turn the assembled head is just the bili blocks (no
-        // client system); writing it would clobber the established head the table
-        // already holds. Skip the write — the table persists the head (the diff
-        // never retires rid 0) and the read below serves it. A client that sends a
-        // system wins outright and re-stamps sys_in with its RAW.
-        const systemToBook = clientProvidedSystem ? bookedSystem : "";
+        // #9376: the table ALWAYS holds the session's system head. Book it
+        // whenever this turn declares one (a client system wins outright and
+        // re-stamps sys_in with its RAW) OR the table holds no head yet (fresh
+        // session / bootstrap): until a declaration replaces it, the assembled
+        // head IS the session's system. On an omission turn with an established
+        // head the write is skipped — the table persists the head (the diff
+        // never retires rid 0) and the read serves it (#9275). Internal
+        // fallback lanes (#8991/#9006) never ESTABLISH — the establish clause
+        // is armed-gated. A lane whose payload DECLARES a system still books
+        // that declaration under the pre-#9376 client-provided clause: for the
+        // zombie and compression-proxy lanes that declaration IS the session's
+        // own host system, and the zcode-memory lane keys to its own per-query
+        // lane session — so no foreign head enters the session's table.
+        const establishedHead = egressAuth !== null && egressAuth.base.some((r) => r.rid === 0);
+        systemToBook = shouldBookSystemHead({ clientProvidedSystem, egressArmed, establishedHead }) ? bookedSystem : "";
         if (!isTitleGen && egressPlaneGateOn()) {
             const st = getStore().egressOpLogStore();
             if (st) {
@@ -287,16 +364,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 egressRecordOk = recorded !== null;
             }
         }
-        // #9229/#9275 flow-authority READ: the table's system row IS the outbound
-        // head — the table is the authority (owner ruling: "flow 表是啥渲染啥").
-        // On an omission turn the write leg books NO system row, so the
-        // established head persists in the table (the diff never retires rid 0)
-        // and readFlowSystem resolves that prior row — serving it is the #9275
-        // fix, not a stale resurrect. bookedSystem here is the re-injected full
-        // head (non-empty), so the read is trusted; undefined (no system row at
-        // all, e.g. a fresh session that never declared one) keeps the legacy
-        // assembly.
-        flowSystem = recorded !== null && bookedSystem.length > 0 ? readFlowSystem(recorded) : undefined;
         // #9214: a fold re-anchor forces CREATE; defer the flag clear to the
         // res-done commit (the pending handle carries the intent so a failed
         // forward leaves the flag set and the retry re-CREATEs the thread). No
@@ -306,8 +373,26 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (threadsReanchor && preparedEgressHandle !== undefined) {
             preparedEgressHandle.threadsReanchorClear = true;
         }
+        // #9382: same deferral for the responses delta lane's fold re-anchor —
+        // the pending handle carries the intent so a failed forward leaves
+        // RESPONSES_REANCHOR_KEY set and the retry re-CREATEs.
+        if (responsesReanchor && preparedEgressHandle !== undefined) {
+            preparedEgressHandle.responsesReanchorClear = true;
+        }
         const serveSource = serveFromLedger(recorded, egressSwapApplied, egressArmed);
         if (egIncremental && serveSource !== null) processedMessages = serveSource;
+        // #9382 review M1: the responses delta lane cuts processedMessages at the
+        // ledger seedCount, which is only valid when the ledger view was actually
+        // served (processedMessages = serveSource = the full seed+tail). If the
+        // ledger could NOT serve it (recorded===null / swap not applied),
+        // processedMessages is the kernel's tail-only output — slicing that at
+        // seedCount yields an empty delta (a silently dropped turn) or a
+        // tail-only "full" upload. Clear the delta intent in that case so the turn
+        // renders through the full path instead. The tail-only degradation when the
+        // ledger cannot serve is pre-existing (the threads lane shares the exact
+        // same serveSource gate); this guard only stops the delta lane from making
+        // it worse with an empty-input CONTINUE.
+        if (incrView !== undefined && serveSource === null) responsesToWire = undefined;
         // Reconciliation can retire a kernel block once the authoritative
         // flow has replaced its inputs. Match the booked summary in the
         // actual outgoing view, not a session-wide compression counter.
@@ -383,8 +468,42 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         processedMessages = [];
     }
 
+    // #9376 flow-authority READ — ONE authority per turn, no dynamic fallback
+    // (owner ruling: "flow 表是啥渲染啥"). The table's system row (rid 0) IS
+    // the outbound head:
+    //  * the table served this turn (recorded !== null — egress on, flow
+    //    healthy): render EXACTLY the table's row. A turn that booked a head
+    //    always finds it (the establish booking above; the diff never retires
+    //    rid 0) — a missing row there is an invariant fault, loud per rule 0,
+    //    never a re-rendered dynamic head beside the ledger. An omission turn
+    //    (or internal lane) that booked nothing serves the established head;
+    //    a session that never declared anything and has no blocks to speak of
+    //    gets the table's truth: "" (no system). Internal fallback lanes on a
+    //    never-established session (non-echo payload, #8991/#9006) render
+    //    their own assembled head — the pre-#9376 bytes for that corner;
+    //    they never ESTABLISH, and a payload-declared system is the session's
+    //    own host system (or keys to the lane's own session), so the session's
+    //    head stays the session's.
+    //  * no table this turn (title-gen / egress off / store absent / flow
+    //    latched-unreadable → recordCore null): the turn's own assembled
+    //    head, exactly the bytes the record leg would book. An ARMED turn on
+    //    a latched-unreadable flow never gets here — resolveEgressAuthority
+    //    already threw; a store-absent turn (legacy/network backend) records
+    //    nothing and renders the assembled head, the only head available.
+    if (recorded !== null) {
+        flowSystem = resolveFlowSystemFromTable({
+            fromTable: readFlowSystem(recorded),
+            systemToBook,
+            egressArmed,
+            assembledHead: outboundSystem ?? clientSystem,
+            sessionId,
+        });
+    } else {
+        flowSystem = outboundSystem ?? clientSystem;
+    }
+
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, clientSystem, systemParts: sysParts, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, log, laneState, threads: threadsToWire, responsesDelta: responsesToWire });
     // #2218/#2645/#5079/#3813: prompt_cache_key policy is PER-LANE. #9174
     // item-4 collapsed the four prepare-* lanes into this spine and reduced
     // the gate to one unconditional strip — which silently dropped genuine

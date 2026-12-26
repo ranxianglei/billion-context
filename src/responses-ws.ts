@@ -4,12 +4,11 @@ import type { ResponsesRequestBody } from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
 import { fetchWithTimeout, type FetchOptions } from "./fetch-util.js";
-import { limitsReceiveBytes } from "./knobs.js";
+import { egressPlaneGateOn, limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
-import { stashResponseAnchor, clearResponseAnchor } from "./server/responses-thread-anchor.js";
 import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
@@ -175,12 +174,6 @@ function comparable(item: unknown): unknown {
     if (!object(item)) return item;
     const result = { ...item };
     delete result.status;
-    // #9293: `id` (fc_*) is a transport-assigned item identifier, not content. The
-    // server's output items carry it; the client's echo of those items does not. Leaving
-    // it in makes the continuation prefix-proof fail on every turn (#9290), so the delta
-    // could never be proven. Normalize it away: the proof then compares content, matching
-    // the ledger-anchored (threads-style) resid that previous_response_id now carries.
-    delete result.id;
     if (!result.type && typeof result.role === "string") result.type = "message";
     return result;
 }
@@ -302,12 +295,6 @@ export class ResponsesWsHistory {
         if (canonical(fields) !== canonical(priorFields)) return request;
         const baseline = [...prior.request.input, ...prior.output];
         if (items.length <= baseline.length || !baseline.every((item, i) => canonical(comparable(item)) === canonical(comparable(items[i])))) return request;
-        // #9293: previous_response_id is the checkpoint's OWN response id. The in-memory
-        // checkpoint is the freshest source: the ledger anchor lags a full turn behind
-        // (the res row is minted at the first text chunk, before this turn's response
-        // completes), so reading it back here would send a stale id and make upstream
-        // drop the latest exchange. Cross-process resume is a separate concern (rebuild
-        // the checkpoint from the ledger), never a previous_response_id override.
         return { ...fields, input: items.slice(baseline.length), previous_response_id: prior.id };
     }
 
@@ -365,24 +352,11 @@ export class ResponsesWsUpstream {
     private history = new ResponsesWsHistory();
     private active?: { fail: (error: Error, reason?: string) => void };
 
-    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false, private readonly sessionId = "") {}
+    constructor(private readonly log: DiagnosticLog = () => {}, private readonly requestBytes = limitsReceiveBytes(), private readonly hopStamp?: string, private readonly forwardTransportFields = false) {}
 
     private resetHistory(reason: string): void {
         this.history.clear();
         this.log("debug", `upstream checkpoint reset reason=${reason}`);
-    }
-
-    // #9293: stash the upstream response id (resid) for the session so the
-    // egress recording path (recordEgressGenerationOrphanEx) stamps it as the
-    // res row's msgid — the persistent, ledger-resident tail of the responses
-    // delta chain (the owner-mandated record; cross-process resume would rebuild
-    // a checkpoint from it). In-memory conduit only (resid-stash.ts). The live
-    // delta's previous_response_id comes from the in-memory checkpoint, never
-    // from this stash — reading the ledger anchor back here would lag a turn.
-    private recordAnchor(completed: unknown): void {
-        if (!this.sessionId || !object(completed)) return;
-        const resid = (completed as { id?: unknown }).id;
-        if (typeof resid === "string" && resid !== "") stashResponseAnchor(this.sessionId, resid);
     }
 
     close(reason = "transport-close"): void {
@@ -393,11 +367,6 @@ export class ResponsesWsUpstream {
         else if (socket) this.resetHistory(reason);
         else this.history.clear();
         if (socket && socket.readyState < UpstreamWebSocket.CLOSING) socket.close();
-        // #9293: drop this session's stashed resid so the stash Map does not grow
-        // without bound across sessions. The live delta never reads the stash
-        // (continuation uses the in-memory checkpoint), and the next turn's
-        // response.created re-stashes, so clearing on close is self-healing.
-        if (this.sessionId) clearResponseAnchor(this.sessionId);
     }
 
     private async connect(url: string, options: FetchOptions): Promise<InstanceType<typeof UpstreamWebSocket>> {
@@ -460,7 +429,7 @@ export class ResponsesWsUpstream {
     // egress. Returns the supplier's response UNCHANGED so the relay forwards it
     // exactly like the non-WS codex lane (2xx→drainSse→WS frames, non-2xx verbatim);
     // cancellation rides the same abort signal the WS leg honors.
-    private async egressHttp(url: string, options: FetchOptions, body: JsonObject, egressTransportFields: JsonObject): Promise<Response> {
+    private async egressHttp(url: string, options: FetchOptions, body: JsonObject, egressTransportFields: JsonObject, previousResponseId?: string): Promise<Response> {
         const stamped = Object.fromEntries(new Headers(options.headers).entries());
         if (this.hopStamp !== undefined && !Object.keys(stamped).includes(BILI_HOP_HEADER)) stamped[BILI_HOP_HEADER] = this.hopStamp;
         stamped[BILI_TUNNEL_HEADER] = "1";
@@ -470,7 +439,11 @@ export class ResponsesWsUpstream {
         // plain HTTP has no such default, so force stream:true or the supplier
         // answers a single JSON body that the SSE-only sink would mislabel as an
         // error frame. (body carries no `stream` — it was stripped above.)
-        const httpBody: JsonObject = { ...body, ...egressTransportFields, stream: true };
+        // #9382: a delta-lane body carries only the delta input and relies on the
+        // upstream-stored response id to chain — re-attach previous_response_id
+        // (an upstream response id is connection-independent, so the fresh HTTP
+        // connection can still reference it). Without it the delta would dangle.
+        const httpBody: JsonObject = { ...body, ...(previousResponseId !== undefined ? { previous_response_id: previousResponseId } : {}), ...egressTransportFields, stream: true };
         const { response, clearTimer } = await fetchWithTimeout(
             url,
             { method: "POST", headers, body: JSON.stringify(httpBody), dispatcher: options.dispatcher },
@@ -486,7 +459,7 @@ export class ResponsesWsUpstream {
         if (options.method !== "POST" || !new URL(url).pathname.endsWith("/responses") || bodyText === undefined) throw new Error("Unsupported request in Responses WebSocket transport");
         const parsed: unknown = JSON.parse(bodyText);
         if (!object(parsed) || !Array.isArray(parsed.input)) throw new Error("Invalid Responses WebSocket request");
-        const { stream, stream_options: streamOptions, background: _background, previous_response_id: _previous, type: _type, ...body } = parsed;
+        const { stream, stream_options: streamOptions, background: _background, previous_response_id: wirePrevId, type: _type, ...body } = parsed;
         // #3063 wire fidelity (WC-017): the codex lane admits stream/stream_options from
         // the client and must forward them verbatim — real codex create frames always carry
         // stream:true (required field), and dropping it made chatgpt.com answer with a
@@ -510,10 +483,27 @@ export class ResponsesWsUpstream {
             if (!isHandshakeRefusal(error)) throw error;
             this.close("ws-refused-http-fallback");
             this.log("debug", "upstream egress mode=http reason=ws-handshake-refused");
-            return this.egressHttp(url, options, body, egressTransportFields);
+            return this.egressHttp(url, options, body, egressTransportFields, egressPlaneGateOn() && typeof wirePrevId === "string" ? wirePrevId : undefined);
         }
         if (this.active) throw new Error("Responses WebSocket exchange already active");
-        const request = this.history.continuation(body);
+        // #9382: when the pipeline's responses delta lane (egress mode) stamped
+        // previous_response_id onto the wire body, that body IS the finished
+        // delta request — forward it verbatim instead of recomputing a delta via
+        // the legacy byte-comparison bypass (#9290 root cause: coreToResponses
+        // rebuilds items without ids, so the prefix check never matches and the
+        // lane silently degrades to a full re-upload). The legacy path still
+        // serves egress-off / full-replay bodies byte-identically. The wire body
+        // carries the DELTA input, so the old continuation() prefix check would
+        // both fail AND mislabel the slice — skip it entirely for these.
+        // #9382 review (ACP_KEEP_RESPONSE_ID): gate on the egress plane so the
+        // delta lane never engages egress-off. Under egress-off the wire body may
+        // still carry the CLIENT's own previous_response_id (ACP_KEEP_RESPONSE_ID),
+        // and treating that as a delta-lane marker would skip continuation() and
+        // forward a stale client id — a behavior change to the full protocol this
+        // PR must not make. The delta lane only stamps previous_response_id under
+        // the egress plane, so egressPlaneGateOn() is the correct discriminator.
+        const deltaLane = egressPlaneGateOn() && typeof wirePrevId === "string";
+        const request = deltaLane ? { ...body, previous_response_id: wirePrevId } : this.history.continuation(body);
         const connection = this.connectionGeneration;
         const { input: _diagnosticInput, ...settings } = body;
         const settingsHash = cacheDiagnosticHash(canonical({ ...settings, ...egressTransportFields }));
@@ -523,7 +513,11 @@ export class ResponsesWsUpstream {
             let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
             let settled = false;
             let ended = false;
-            let retryFull = request.previous_response_id !== undefined;
+            // #9382: the delta lane's wire body carries only the delta input, so a
+            // resend-full from this body would drop the prefix — never retry-full a
+            // delta-lane request; a rejected continuation surfaces to the client,
+            // which recovers with a full replay (the delta lane then decides CREATE).
+            let retryFull = !deltaLane && request.previous_response_id !== undefined;
             let receivedEvents = 0;
             let send = 0;
             const encoder = new TextEncoder();
@@ -618,13 +612,6 @@ export class ResponsesWsUpstream {
                         })}`);
                     }
                     const completed = output.observe(frame);
-                    // #9293: response.id is first known at response.created — the first
-                    // event, before any text delta reaches the recording path. Stash it
-                    // here so the egress recorder stamps the CURRENT turn's resid onto the
-                    // res row. Stashing at response.completed instead lags a full turn: the
-                    // res row is minted at the first text chunk (before this turn completes),
-                    // so it would capture the PRIOR turn's id and poison the ledger chain.
-                    if (frame.type === "response.created" && object(frame.response)) this.recordAnchor(frame.response);
                     if (frame.type === "error" && !settled) {
                         const error = object(frame.error) ? frame.error : {};
                         if (rotateRetry && error.code === "websocket_connection_limit_reached") {
@@ -821,14 +808,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     private busy = false;
 
     constructor(private readonly context: WsBridgeContext) {
-        // #9293: the conversation id IS the ledger session id. It arrives as the codec's
-        // conversation header on the upgrade request (the same value ws-bridge stamps into
-        // the per-connection log label). Read it here so the transport can persist the
-        // upstream response id (resid) into the egress ledger and anchor the delta on it.
-        const headerName = context.codec.conversationHeader ?? "x-bili-plugin-conversation";
-        const rawSession = context.source.headers[headerName];
-        const sessionId = typeof rawSession === "string" ? rawSession : "";
-        this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true, sessionId);
+        this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true);
         context.log("info", "Responses socket connected (ACP request pipeline)");
     }
 

@@ -63,6 +63,10 @@ export type EgressPendingTurn = EgressPendingBatch & {
      *  flag (THREADS_REANCHOR_KEY) after the batch is appended — a failed
      *  forward leaves the flag set so the retry re-CREATEs the thread. */
     threadsReanchorClear?: boolean;
+    /** #9382: when set, the res-done commit clears the responses delta-lane
+     *  fold re-anchor flag (RESPONSES_REANCHOR_KEY) after the batch is appended
+     *  — a failed forward leaves the flag set so the retry re-CREATEs. */
+    responsesReanchorClear?: boolean;
 };
 
 /** Eviction cap per session: a registered-but-never-settled pending (mid-

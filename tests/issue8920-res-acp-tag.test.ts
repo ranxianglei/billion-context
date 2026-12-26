@@ -585,7 +585,7 @@ function openaiSse(text: string): ReadableStream<Uint8Array> {
 
 async function drainStream(ctx: ReturnType<typeof makeCtx>, text: string): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(openaiSse(text), ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(openaiSse(text), ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -674,7 +674,7 @@ function responsesSse(text: string): ReadableStream<Uint8Array> {
 
 async function drainWith(ctx: ReturnType<typeof makeCtx>, stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4], body: Record<string, unknown>): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -747,7 +747,7 @@ test("#8920-11: streaming — the first text frame reaches the consumer BEFORE t
     const stream = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
     const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const ctx = makeCtx("s-8920-realtime", reply);
-    const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())[Symbol.asyncIterator]();
+    const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))[Symbol.asyncIterator]();
     const chunkFrame = (delta: Record<string, unknown>, finish: string | null, usage?: Record<string, unknown>) =>
         enc.encode(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "gpt", choices: [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) })}\n\n`);
     // A race that never leaves a pending timer behind (clearTimeout on settle).

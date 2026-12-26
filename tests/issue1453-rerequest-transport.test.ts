@@ -61,7 +61,7 @@ async function drain(
     signal?: AbortSignal,
 ): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter(), SYS_PROMPT, signal)) {
+    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter(), signal)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

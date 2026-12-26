@@ -1,10 +1,10 @@
 import type { CoreMessage } from "acp-kernel";
 import { injectResponsesDeveloperMessage, type ResponseInputItem, type ResponsesProjection } from "acp-kernel/wire";
 import { keepResponseId as knobKeepResponseId } from "../knobs.js";
-import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { coreToResponsesWithToolImages as coreToResponses, patchResponsesInputWithToolImages as patchResponsesInput, mergeAdjacentConfigurationUpdates } from "../responses-tool-output.js";
 import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
+import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
@@ -334,7 +334,7 @@ function buildCompleted(responseObj: Record<string, unknown> | null): Buffer {
     );
 }
 
-export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem?: string): CompressLoopAdapter {
+export function createResponsesAdapter(textProtocol?: boolean, projection?: ResponsesProjection, absorbName?: string, flowSystem: string = "", extraDeveloperSections: readonly string[] = []): CompressLoopAdapter {
     const suppressTextLifecycle = !!textProtocol;
     let outputIndex = 0;
     let responseObj: Record<string, unknown> | null = null;
@@ -345,6 +345,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     // crashes strict clients (codex) — same class as the anthropic gap (#413).
     let createdForwarded = false;
     let createdRespId: string | null = null;
+    // #9382: wire response-id tracking for the responses delta lane. Each
+    // upstream `response.created` carries the server-minted response id; the
+    // last one of a turn is what the next client turn CONTINUEs from
+    // (previous_response_id). Collected ONLY from real upstream events — the
+    // ensureCreated() fallback id (resp-proxy-*) is never a valid wire tail.
+    const wireResponseIds: string[] = [];
     // m00885: the client request bytes as shipped (user messages included,
     // kernel prompt section excluded) — buildRequest runs before parseStream,
     // so the filters below can echo-check an emission-shaped span against it.
@@ -360,7 +366,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
     };
 
     return {
-        buildRequest(coreMessages, systemPrompt, requestBody) {
+        buildRequest(coreMessages, requestBody) {
             shippedRequestText = JSON.stringify(requestBody);
             const customToolCallIds = new Set<string>();
             for (const m of coreMessages) {
@@ -381,15 +387,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 inputItems = coreToResponses(coreMessages, customToolCallIds);
             }
             inputItems = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(inputItems));
-            // #9229: flow-table authority — a booked system row renders as the
-            // single developer section the steady wire sent (byte-identical head
-            // across main and fold round, #6922 seam parity).
-            const devParts = flowSystem !== undefined
-                ? [flowSystem]
-                : projection && projection.systemParts.length > 0
-                    ? [...projection.systemParts, systemPrompt]
-                    : [systemPrompt];
-            const withDev = injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(devParts), projection?.headRole ?? "developer");
+            // #9229/#9376: flow-table authority — the system head renders as
+            // the single developer section the steady wire sent (byte-identical
+            // head across main and fold round, #6922 seam parity). No dynamic
+            // fallback: "" (the table's truth: no system) injects nothing.
+            // #9389: the forged summaries ride INSIDE the same head section the
+            // steady wire sent (head bytes first, digest after), so the round-2
+            // render stays byte-identical to prepare (#6922 seam parity).
+            const headSections = [flowSystem, ...extraDeveloperSections].filter((s) => s.length > 0);
+            const withDev = headSections.length > 0
+                ? injectResponsesDeveloperMessage(inputItems, joinResponsesSystemSections(headSections), projection?.headRole ?? "developer")
+                : inputItems;
             const rebuilt: Record<string, unknown> = { ...requestBody, input: withDev };
             // #1954: same as the HTTP path — warn when we strip a non-empty
             // chain ref, since a delta continuation then loses its history silently.
@@ -540,7 +548,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (type === "response.created" || type === "response.in_progress") {
                     if (type === "response.created") {
                         const resp = obj.response as Record<string, unknown> | undefined;
-                        if (resp && typeof resp.id === "string") createdRespId = resp.id;
+                        if (resp && typeof resp.id === "string") {
+                            createdRespId = resp.id;
+                            wireResponseIds.push(resp.id);
+                        }
                         if (round === 1) createdForwarded = true;
                     }
                     yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
@@ -927,6 +938,18 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         extractTextTriggers(text) {
             return extractResponsesTextTriggers(text);
+        },
+
+        // #9382: wire response-id tracking for the responses delta lane (mirrors
+        // the anthropic adapter's threadTailId/threadResponseIds). The proxy
+        // records the last observed upstream response id as the session wire
+        // tail; the next client turn's CONTINUE references it via
+        // previous_response_id. Only real upstream ids (see wireResponseIds).
+        threadTailId() {
+            return wireResponseIds.length > 0 ? wireResponseIds[wireResponseIds.length - 1] : undefined;
+        },
+        threadResponseIds() {
+            return [...wireResponseIds];
         },
     };
 }

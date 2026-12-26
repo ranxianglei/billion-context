@@ -12,6 +12,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { buildTriggerForgeBody } from "../src/codex-compact.ts";
+import { BILI_SNAPSHOT_TAG_PREFIX } from "../src/server/dsh-authored-compaction.ts";
 import { noteOutboundContextEstimates } from "../src/cache-ledger.ts";
 
 // Issue #321 PR-E2: conditional interception + forgery of codex's native
@@ -660,6 +661,26 @@ test("prompt-form auto-compact passes through in pass mode (#3008)", async () =>
         assert.equal(response.status, 200);
         await response.text();
         assert.ok(await reachesUpstreamRequests(h, after + 1, 2_000), "kill-switch pass → forwarded");
+    });
+});
+
+test("a DECLARED dsh compaction outranks a codex-shaped UA: answered locally, never forwarded (#9389)", async () => {
+    await withHarness({ firstTurnTokens: 100, mode: "intercept" }, async (h) => {
+        const upstreamBefore = await setupCompressedSession(h);
+        const response = await fetch(h.url, {
+            method: "POST",
+            headers: { "content-type": "application/json", "user-agent": CODEX_UA, "x-deepseek-harness-compact": "1" },
+            body: JSON.stringify(promptFormBody(SESSION)),
+        });
+        // Identity-by-declaration outranks UA shape: with a block active the
+        // #3733 authored path answers the call locally (the codex UA never
+        // grants it a forward), and the answer is bili's own snapshot rather
+        // than the codex forge. Knob off would refuse with 422 instead.
+        assert.equal(response.status, 200);
+        const text = await response.text();
+        assert.ok(text.includes(BILI_SNAPSHOT_TAG_PREFIX), "declared compaction answered with the bili snapshot, not forwarded");
+        await new Promise((r) => setTimeout(r, 300));
+        assert.equal(h.bodies.length, upstreamBefore, "a declared dsh compaction must not reach upstream");
     });
 });
 

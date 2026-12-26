@@ -66,7 +66,7 @@ async function drain(stream: ReadableStream<Uint8Array>, adapter: Parameters<typ
     const ctx = makeCtx("tag-echo-test");
     if (textProtocol) ctx.textProtocol = true;
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

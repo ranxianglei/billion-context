@@ -52,9 +52,13 @@ const REQUEST_BODY: Record<string, unknown> = {
     max_tokens: 4096,
 };
 
-test("google buildRequest: contents + merged systemInstruction, request fields kept, host keys dropped", () => {
-    const adapter = createGoogleAdapter(REQUEST_BODY, "client system", "bili_absorb", "gemini-3-pro-preview");
-    const body = adapter.buildRequest(CORE_MESSAGES, "compress prompt", REQUEST_BODY);
+test("google buildRequest: contents + flow-table systemInstruction, request fields kept, host keys dropped (#9376)", () => {
+    // #9376: the lane books the assembled head (client system + compress
+    // prompt) into the table; buildRequest re-renders exactly that text as
+    // ONE part — no merge of clientSystem/systemPrompt.
+    const flowSystem = "client system\n\ncompress prompt";
+    const adapter = createGoogleAdapter(REQUEST_BODY, "bili_absorb", "gemini-3-pro-preview", flowSystem);
+    const body = adapter.buildRequest(CORE_MESSAGES, REQUEST_BODY);
 
     const contents = body.contents as Array<Record<string, unknown>>;
     assert.ok(Array.isArray(contents), "contents is an array");
@@ -64,8 +68,8 @@ test("google buildRequest: contents + merged systemInstruction, request fields k
     assert.match(wire, /working on it/, "assistant text reached the wire");
     assert.deepEqual(
         body.systemInstruction,
-        { parts: [{ text: "client system" }, { text: "compress prompt" }] },
-        "client system first, then the compress prompt",
+        { parts: [{ text: flowSystem }] },
+        "systemInstruction IS the flow-table head — one part, verbatim",
     );
     assert.deepEqual(body.tools, REQUEST_BODY.tools, "tools preserved");
     assert.deepEqual(body.toolConfig, REQUEST_BODY.toolConfig, "toolConfig preserved");
@@ -77,7 +81,7 @@ test("google buildRequest: contents + merged systemInstruction, request fields k
 
 test("google parseStream: SSE frames yield text, reasoning, tool_call, usage, done in order", async () => {
     const events = await collect(
-        createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"),
+        createGoogleAdapter({}, undefined, "gemini-3-pro-preview"),
         sse({ candidates: [{ content: { role: "model", parts: [{ text: "Hello " }] }, index: 0 }] }) +
             sse({
                 candidates: [{
@@ -142,7 +146,7 @@ test("google parseStream: SSE frames yield text, reasoning, tool_call, usage, do
 
 test("google parseStream: thought parts reach reasoning with their signature", async () => {
     const events = await collect(
-        createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"),
+        createGoogleAdapter({}, undefined, "gemini-3-pro-preview"),
         sse({
             candidates: [{
                 content: { role: "model", parts: [{ thought: true, text: "weighing options", thoughtSignature: "sig-thinking" }] },
@@ -171,7 +175,7 @@ test("google parseStream: a real tool call replays its verbatim part as a meta f
         }],
     });
     const events = await collect(
-        createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"),
+        createGoogleAdapter({}, undefined, "gemini-3-pro-preview"),
         callFrame + sse({ candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP", index: 0 }] }),
     );
 
@@ -196,7 +200,7 @@ test("google parseStream: a real tool call replays its verbatim part as a meta f
 test("google parseStream: an echoed render tag is stripped and the raw frame is re-serialized filtered", async () => {
     const echoed = `before \x3cacp dir="req" tokens="177" type="text">m00155\x3c/acp> after`;
     const events = await collect(
-        createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"),
+        createGoogleAdapter({}, undefined, "gemini-3-pro-preview"),
         sse({
             modelVersion: "gemini-3-pro-preview",
             candidates: [{ content: { role: "model", parts: [{ text: echoed }] }, index: 0 }],
@@ -217,7 +221,7 @@ test("google parseStream: an echoed render tag is stripped and the raw frame is 
 
 test("google parseStream: a blocked prompt ends the stream with the block reason", async () => {
     const events = await collect(
-        createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"),
+        createGoogleAdapter({}, undefined, "gemini-3-pro-preview"),
         sse({ promptFeedback: { blockReason: "SAFETY" } }),
     );
     const done = events.find((e) => e.kind === "done");
@@ -228,7 +232,7 @@ test("google parseStream: a blocked prompt ends the stream with the block reason
 
 test("google parseStream: MAX_TOKENS finishes as a truncation", async () => {
     const events = await collect(
-        createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"),
+        createGoogleAdapter({}, undefined, "gemini-3-pro-preview"),
         sse({
             candidates: [{ content: { role: "model", parts: [{ text: "half a sen" }] }, finishReason: "MAX_TOKENS", index: 0 }],
             usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 4 },
@@ -247,7 +251,7 @@ test("google parseStream: the JSON-array streaming form yields the same events",
         { candidates: [{ content: { role: "model", parts: [{ text: "array form" }] }, index: 0 }] },
         { candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP", index: 0 }] },
     ]);
-    const events = await collect(createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview"), body);
+    const events = await collect(createGoogleAdapter({}, undefined, "gemini-3-pro-preview"), body);
     const text = events.find((e) => e.kind === "text");
     assert.ok(text && text.kind === "text" && text.delta === "array form", "text came through the array form");
     const done = events.find((e) => e.kind === "done");
@@ -255,7 +259,7 @@ test("google parseStream: the JSON-array streaming form yields the same events",
 });
 
 test("google emit*: text, tool call and completion frames carry the documented shape", () => {
-    const adapter = createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter({}, undefined, "gemini-3-pro-preview");
 
     const textParts = partsOf(frameJson(adapter.emitText("delta")));
     assert.deepEqual(textParts, [{ text: "delta" }], "emitText emits one text part");
@@ -308,7 +312,7 @@ function framesOf(events: ParsedStreamEvent[]): string[] {
 // twice. The guard has to look at the WHOLE chunk, because a call that follows
 // the text part in iteration order is still a call in this chunk.
 test("google parseStream: a chunk holding text and a call does not forward its text twice", async () => {
-    const adapter = createGoogleAdapter(REQUEST_BODY, "client system", "bili_absorb", "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter(REQUEST_BODY, "bili_absorb", "gemini-3-pro-preview");
     const events = await collect(
         adapter,
         sse({ candidates: [{ content: { role: "model", parts: [{ text: "checking " }, { functionCall: { name: "read", args: { path: "src/plugin.ts" } } }] }, index: 0 }] }) +
@@ -323,7 +327,7 @@ test("google parseStream: a chunk holding text and a call does not forward its t
 // sibling call parts: settle drops a proxy call, so letting it ride along in the
 // immediate frame hands the client a proxy call that the proxy executes itself.
 test("google parseStream: an edited text frame carries no sibling proxy call", async () => {
-    const adapter = createGoogleAdapter(REQUEST_BODY, "client system", "bili_absorb", "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter(REQUEST_BODY, "bili_absorb", "gemini-3-pro-preview");
     const TAG = "\x3cacp tokens=\"1\" type=\"text\"\x3e";
     const CLOSE = "\x3c/acp\x3e";
     const events = await collect(
@@ -342,7 +346,7 @@ test("google parseStream: an edited text frame carries no sibling proxy call", a
 // a null rather than dereference it: before the guard, this threw mid-stream and
 // took the turn down with it.
 test("google parseStream: a null sibling part does not break the edited frame", async () => {
-    const adapter = createGoogleAdapter(REQUEST_BODY, "client system", "bili_absorb", "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter(REQUEST_BODY, "bili_absorb", "gemini-3-pro-preview");
     const TAG = "\x3cacp tokens=\"1\" type=\"text\"\x3e";
     const CLOSE = "\x3c/acp\x3e";
     const events = await collect(
@@ -354,7 +358,7 @@ test("google parseStream: a null sibling part does not break the edited frame", 
 });
 
 test("google parseStream: parallel [compress (signed), write_file (unsigned)] in same chunk promotes thoughtSignature onto write_file", async () => {
-    const adapter = createGoogleAdapter(REQUEST_BODY, "client system", "bili_absorb", "gemini-4-argon-medium");
+    const adapter = createGoogleAdapter(REQUEST_BODY, "bili_absorb", "gemini-4-argon-medium");
     const events = await collect(
         adapter,
         sse({
@@ -416,7 +420,7 @@ test("google parseStream: parallel [compress (signed), write_file (unsigned)] in
 });
 
 test("google parseStream: parallel [compress (signed), write_file (unsigned)] across separate chunks promotes thoughtSignature onto write_file chunk", async () => {
-    const adapter = createGoogleAdapter(REQUEST_BODY, "client system", "bili_absorb", "gemini-4-argon-medium");
+    const adapter = createGoogleAdapter(REQUEST_BODY, "bili_absorb", "gemini-4-argon-medium");
     const events = await collect(
         adapter,
         sse({
@@ -463,7 +467,7 @@ test("google parseStream: parallel [compress (signed), write_file (unsigned)] ac
 });
 
 test("google parseStream: real call with its own thoughtSignature is never overwritten by a sibling proxy call", async () => {
-    const adapter = createGoogleAdapter(REQUEST_BODY, "client system", "bili_absorb", "gemini-4-argon-medium");
+    const adapter = createGoogleAdapter(REQUEST_BODY, "bili_absorb", "gemini-4-argon-medium");
     const events = await collect(
         adapter,
         sse({
@@ -599,7 +603,7 @@ test("runCompressLoop + next-turn Google replay: mixed [compress, write_file] tu
         sse({ candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP", index: 0 }] });
 
     const reqBody: Record<string, unknown> = { contents: initialContents };
-    const adapter = createGoogleAdapter(reqBody, undefined, undefined, "gemini-4-argon-medium");
+    const adapter = createGoogleAdapter(reqBody, undefined, "gemini-4-argon-medium");
     const streamedChunks: string[] = [];
     for await (const chunk of runCompressLoop(
         new Response(upstreamSse, { status: 200 }).body!,
@@ -615,7 +619,6 @@ test("runCompressLoop + next-turn Google replay: mixed [compress, write_file] tu
         reqBody,
         { url: "http://127.0.0.1:1/v1beta/models/gemini-4-argon-medium:streamGenerateContent?alt=sse", headers: {} },
         adapter,
-        "system prompt",
     )) {
         streamedChunks.push(chunk.toString("utf8"));
     }
@@ -729,7 +732,7 @@ test("runCompressLoop Google re-request: parallel proxy-only calls [compress (si
 
     try {
         const reqBody: Record<string, unknown> = { contents: initialContents };
-        const adapter = createGoogleAdapter(reqBody, undefined, undefined, "gemini-4-argon-medium");
+        const adapter = createGoogleAdapter(reqBody, undefined, "gemini-4-argon-medium");
         for await (const _ of runCompressLoop(
             new Response(round1Sse, { status: 200 }).body!,
             {
@@ -744,7 +747,6 @@ test("runCompressLoop Google re-request: parallel proxy-only calls [compress (si
             reqBody,
             { url: "http://127.0.0.1:1/v1beta/models/gemini-4-argon-medium:streamGenerateContent?alt=sse", headers: {} },
             adapter,
-            "system prompt",
         )) {
             // drain
         }
