@@ -383,12 +383,15 @@ function orphanCloseSpans(s: string): { start: number; end: number }[] {
 // as an echo — whole-text strips the opening (#1720/#2023: the tag goes, the
 // prose stays); streaming drops it alone with NO swallow session, so no budget
 // rule ever applies and a short tail survives at EOF (split-invariance,
-// #4178/#4210). Production #9465:
+// #4178/#4210). The unclosed dir branch also accepts UNQUOTED values
+// (dir=req): the kernel always quotes, so a real echo never takes that
+// shape; the lenient direction only ever keeps prose (round-3 review note).
+// Production #9465:
 // an echoed user tag cut inside `time="20…` read as an imitation and swallowed
 // a 612-char reply whole — the truncated text then exploded the fold's
 // protected zone and silently no-op'd every later compress.
 const KERNEL_TAG_SLOTS = [
-    /^dir\s*=\s*"(?:req|res)"|^dir\s*=\s*"?(?:req|res|re|r)?/i, // optional leading slot: a CLOSED value must be exactly req|res (the kernel's own); an unclosed one may be any truncation prefix (round-2 review: reject closed garbage like dir="r)
+    /^dir\s*=\s*"(?:req|res)"|^dir\s*=\s*"?(?:req|res|re|r)?/i, // optional leading slot: a CLOSED value must be req|res (the kernel's own — the /i case-leniency is pre-existing; the kernel emits lowercase only and the lenient direction only ever keeps prose); an unclosed one may be any truncation prefix (round-2 review: reject closed garbage like dir="r")
     /^tokens\s*=\s*"(?:\d[\d.kK]*)?"?/i,
     // Only the `tool:` prefix is rejected (#6557's fabrication marker — the
     // kernel never renders it). Every other word value is ACCEPTED: the kernel

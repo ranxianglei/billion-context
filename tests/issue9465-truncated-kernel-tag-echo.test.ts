@@ -133,6 +133,28 @@ test("#9465: forged kernel-grammar names and garbage values stay imitations", ()
     assert.equal(stripAcpTags(toolTyped), "lead ");
 });
 
+// Review (round 3): a CLOSED garbage dir value is not a truncation state —
+// the grammar's unclosed-prefix branch leaves the closing quote behind, which
+// breaks the next slot. Pinned at a SHORT tail so the imitation verdict is
+// observable: the tail dies with the span instead of surviving as prose.
+test("#9465 round 3: a closed garbage dir value stays an imitation", () => {
+    const input = `PRE ${LT}acp dir="r" tokens="1>tail`;
+    assert.equal(stripAcpTags(input), "PRE ", "whole-text");
+    assert.equal(runStream(input, [input.length]), "PRE ", "stream");
+});
+
+// Review (round 3): the round-2 dir tightening has an observable effect —
+// a CURRENT-format echo (closed `dir="req"`, cut inside a later value) is
+// exempted at a SHORT tail: the opening dies as an echo, the tail survives.
+// The pre-tightening grammar consumed `dir="req` without the closing quote,
+// so the leftover quote broke the tokens slot and the echo was swallowed
+// (short tail lost). This pin goes red if the tightening is reverted.
+test("#9465 round 3: a closed genuine dir keeps a short tail — the tightening's observable effect", () => {
+    const input = `PRE ${LT}acp dir="req" tokens="1>ok`;
+    assert.equal(stripAcpTags(input), "PRE ok", "whole-text");
+    assert.equal(runStream(input, [input.length]), "PRE ok", "stream");
+});
+
 test("#9465: balanced kernel tags keep their existing verdicts", () => {
     // A complete paired tag (even quotes) — PAIRED strips the whole unit,
     // exactly as before the fix.
@@ -211,17 +233,21 @@ test("#9465 review N-1: the dir-less historical format is exempted too", () => {
 // drift guard renders a REAL tag through the kernel and scans its truncation
 // points — it goes red when the two grammars fall out of sync.
 test("#9465 drift guard: kernel-rendered tags stay exempted at every truncation point", () => {
-    const RENDERED = acpTag("m00001", 999, "text", Date.parse("2026-12-26T17:30:00"), "req");
-    const openEnd = RENDERED.indexOf(GT) + 1;
-    const OPEN = RENDERED.slice(0, openEnd);
     const TAIL = `: ${FILLER.repeat(2)}`;
-    for (let k = 4; k < OPEN.length; k++) {
-        let openK = OPEN.slice(0, k);
-        if (!openK.endsWith(GT)) openK += GT;
-        const input = `PRE ${openK}${TAIL}`;
-        const expected = `PRE ${TAIL}`;
-        assert.equal(stripAcpTags(input), expected, `whole-text at k=${k}`);
-        assert.equal(runStream(input, [input.length]), expected, `stream at k=${k}`);
+    // Review nit (round 3): scan BOTH dir renderings — the grammar accepts
+    // req|res; a kernel change to either rendering's shape must go red.
+    for (const DIR of ["req", "res"] as const) {
+        const RENDERED = acpTag("m00001", 999, "text", Date.parse("2026-12-26T17:30:00"), DIR);
+        const openEnd = RENDERED.indexOf(GT) + 1;
+        const OPEN = RENDERED.slice(0, openEnd);
+        for (let k = 4; k < OPEN.length; k++) {
+            let openK = OPEN.slice(0, k);
+            if (!openK.endsWith(GT)) openK += GT;
+            const input = `PRE ${openK}${TAIL}`;
+            const expected = `PRE ${TAIL}`;
+            assert.equal(stripAcpTags(input), expected, `whole-text dir=${DIR} at k=${k}`);
+            assert.equal(runStream(input, [input.length]), expected, `stream dir=${DIR} at k=${k}`);
+        }
     }
 });
 
