@@ -20,6 +20,8 @@ import { canonicalize, sha256, sortObjectKeys } from "./golden-canonical.ts";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { THREADS_REANCHOR_KEY } from "../src/server/threads-lane.ts";
+import { RESPONSES_REANCHOR_KEY } from "../src/server/responses-delta-lane.ts";
 import { stripOneTimeAlignment } from "./corrupt-index-child.ts";
 import { flushAllSessions, _resetSessionsForTest } from "../src/session.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -150,6 +152,19 @@ interface EgonGoldenRecord {
         maxSeq: number;
         systemRows: number;
         carriers: number;
+    };
+    // #9439 (owner): the DB-side fold contract — flow ops (D retirements,
+    // summary-carrier I), fold events, block lifecycle rows, materialized
+    // block state, and the re-anchor stamps at fold and at drive end.
+    dbShape: {
+        flowOps: { I: number; D: number; U: number };
+        carrierOps: number[];
+        dOps: { opSeq: number; rid: number | null }[];
+        foldEvents: number;
+        blockFlowOps: { I: number; D: number; U: number };
+        blockState: { pos: number; blockId: string }[];
+        stampsAtFold: { threads: unknown; responses: unknown };
+        stampsFinal: { threads: unknown; responses: unknown };
     };
 }
 
@@ -608,8 +623,19 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
         ops.initHistory();
         // GROW until one fold fires and settles.
         let t = 0;
+        let stampsAtFold: { threads: unknown; responses: unknown } | undefined;
         for (; t < GROW_TURNS; t++) {
             await sendTurn(t);
+            if (folds === 1 && stampsAtFold === undefined) {
+                // #9439: snapshot the moment the fold lands — the stamps are
+                // consumed by the next turn's relay decision and cleared at
+                // its res-done commit (handoff-response.ts), so the
+                // end-of-drive read alone cannot prove they were ever set.
+                stampsAtFold = {
+                    threads: store!.getSessionExt(sessionId, THREADS_REANCHOR_KEY),
+                    responses: store!.getSessionExt(sessionId, RESPONSES_REANCHOR_KEY),
+                };
+            }
             if (folds > 0 && bodies.length - foldAt > SETTLE_TURNS) break;
         }
         if (folds === 0) throw new Error(`${wire}: fold never fired within ${GROW_TURNS} turns`);
@@ -709,7 +735,34 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
                 systemRows: view.filter((r) => r.rid === 0).length,
                 carriers: view.filter((r) => r.type === "acp_summary").length,
             };
-            if (opts.dumpStateTo) fs.writeFileSync(opts.dumpStateTo, JSON.stringify({ ledgerView: view }, null, 1));
+            // #9439 (owner): pin the DB-side fold contract, not just the
+            // materialized view — the D retirements the fold wrote into
+            // egress_flow, the summary-carrier I op, the fold event in
+            // egress_usage, the block lifecycle rows, the materialized
+            // block state, and the re-anchor stamps.
+            const flowOps = ust.egressFlowOps(sessionId);
+            const usageRows = ust.egressUsageRows(sessionId);
+            const blockFlow = ust.egressBlockFlowOps(sessionId);
+            const blockStateRows = ust.egressBlockStateRows(sessionId);
+            const countByType = (rows: readonly { rowType: string }[]): { I: number; D: number; U: number } => ({
+                I: rows.filter((r) => r.rowType === "I").length,
+                D: rows.filter((r) => r.rowType === "D").length,
+                U: rows.filter((r) => r.rowType === "U").length,
+            });
+            const dbShape = {
+                flowOps: countByType(flowOps),
+                carrierOps: flowOps.filter((r) => r.rowType === "I" && r.type === "acp_summary").map((r) => r.rid as number),
+                dOps: flowOps.filter((r) => r.rowType === "D").map((r) => ({ opSeq: r.opSeq, rid: r.rid })),
+                foldEvents: usageRows.filter((r) => r.rowType === "F").length,
+                blockFlowOps: countByType(blockFlow),
+                blockState: blockStateRows.map((r) => ({ pos: r.pos, blockId: r.blockId })),
+                stampsAtFold: stampsAtFold!,
+                stampsFinal: {
+                    threads: ust.getSessionExt(sessionId, THREADS_REANCHOR_KEY),
+                    responses: ust.getSessionExt(sessionId, RESPONSES_REANCHOR_KEY),
+                },
+            };
+            if (opts.dumpStateTo) fs.writeFileSync(opts.dumpStateTo, JSON.stringify({ ledgerView: view, flowOps, blockState: blockStateRows }, null, 1));
             return {
                 wire,
                 turns,
@@ -721,8 +774,10 @@ export async function driveWire(wire: Wire, sessionId = `golden-${wire}`, opts: 
                     viewShape: sha256(normLedger(stripTs.map(({ bytes: _b, ...rest }) => rest))).slice(0, 16),
                     viewBytes: sha256(normLedger(view.map((r) => r.bytes))).slice(0, 16),
                     ledgerMeta: sha256(normLedger({ rows: ledgerShape.rows, maxRid: ledgerShape.maxRid, maxSeq: ledgerShape.maxSeq })).slice(0, 16),
+                    dbShape: sha256(normLedger(dbShape)).slice(0, 16),
                 },
                 ledgerShape,
+                dbShape,
             };
         }
         // Final persisted session → digest. Take the REAL graceful-shutdown

@@ -99,7 +99,8 @@
  "sectionDigests": {
   "viewShape": "2419c0f319ebfb5a",
   "viewBytes": "3d6d4437d0eaa400",
-  "ledgerMeta": "3ea9f474c0010c43"
+  "ledgerMeta": "3ea9f474c0010c43",
+  "dbShape": "1f92d619af03b2c8"
  },
  "ledgerShape": {
   "rows": 29,
@@ -107,5 +108,41 @@
   "maxSeq": 45,
   "systemRows": 1,
   "carriers": 1
+ },
+ "dbShape": {
+  "flowOps": {
+   "I": 44,
+   "D": 1,
+   "U": 0
+  },
+  "carrierOps": [
+   30
+  ],
+  "dOps": [
+   {
+    "opSeq": 28,
+    "rid": null
+   }
+  ],
+  "foldEvents": 1,
+  "blockFlowOps": {
+   "I": 1,
+   "D": 0,
+   "U": 4
+  },
+  "blockState": [
+   {
+    "pos": 0,
+    "blockId": "b1"
+   }
+  ],
+  "stampsAtFold": {
+   "threads": true,
+   "responses": true
+  },
+  "stampsFinal": {
+   "threads": true,
+   "responses": true
+  }
  }
 }

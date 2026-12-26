@@ -82,5 +82,18 @@ for (const wire of WIRES) {
         assert.ok(record.summaryFrom >= 0 && record.summaryFrom <= record.foldAt + 1, `${wire}: summary carrier must appear by the fold round-2 body`);
         assert.equal(record.ledgerShape.carriers, 1, `${wire}: exactly one summary carrier landed in the ledger`);
         assert.equal(record.ledgerShape.systemRows, 1, `${wire}: exactly one system row (sentinel rid 0)`);
+        // #9439 (owner): DB-side fold contract — the fold must have written
+        // its retirement (D op), its summary-carrier I op, and its fold
+        // event; the block lifecycle must have rows; the re-anchor stamps
+        // must be set the moment the fold lands. Final-stamp lifecycles
+        // differ per wire (the responses wire consumes its RESPONSES stamp
+        // at the next turn's res-done commit) — the corpus pins the exact
+        // per-wire values; the test only pins the invariants.
+        assert.ok(record.dbShape.flowOps.D > 0, `${wire}: fold retirement (D op) missing from egress_flow`);
+        assert.equal(record.dbShape.carrierOps.length, 1, `${wire}: exactly one summary-carrier I op in egress_flow`);
+        assert.ok(record.dbShape.foldEvents >= 1, `${wire}: no fold event (F row) in egress_usage`);
+        assert.ok(record.dbShape.blockFlowOps.I >= 1, `${wire}: block lifecycle I row missing in egress_block_flow`);
+        assert.equal(record.dbShape.stampsAtFold.threads, true, `${wire}: THREADS re-anchor stamp not set at fold`);
+        assert.equal(record.dbShape.stampsAtFold.responses, true, `${wire}: RESPONSES re-anchor stamp not set at fold`);
     });
 }

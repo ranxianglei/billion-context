@@ -1303,6 +1303,36 @@ function assertStateTwinOfFlow(db: SqliteDatabase, sessionId: string): void {
     }
 }
 
+/** #9439 eg-on corpus support: the raw flow op log (structural fields only —
+ *  payload/bytes/created_at are deliberately NOT selected; the readers pin
+ *  CONTRACT structure, not content). Row types: I birth, D retirement, U
+ *  edit (#8351 type tag mirrors the materialized row type; #8774 direction
+ *  mirrors the row's source direction; D rows of mixed ranges keep NULL). */
+export interface EgressFlowOpRow {
+    opSeq: number;
+    rowType: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    partNum: number | null;
+    type: string | null;
+    direction: string | null;
+}
+
+export function egressFlowOps(db: SqliteDatabase, sessionId: string): EgressFlowOpRow[] {
+    const rows = db
+        .prepare("SELECT op_seq, row_type, rid, msgid, part_num, type, direction FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC")
+        .all(sessionId) as Array<{ op_seq: number; row_type: string; rid: number | null; msgid: string | null; part_num: number | null; type: string | null; direction: string | null }>;
+    return rows.map((r) => ({
+        opSeq: r.op_seq,
+        rowType: r.row_type as EgressFlowOpRow["rowType"],
+        rid: r.rid,
+        msgid: r.msgid,
+        partNum: r.part_num,
+        type: r.type,
+        direction: r.direction,
+    }));
+}
+
 /** The serving read (7773): the materialized state DIRECT (ORDER BY pos,
  * no replay) plus the cheap structural twin check, in one read
  * transaction. When the check fails — the COPY is damaged — the error
