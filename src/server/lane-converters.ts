@@ -636,6 +636,12 @@ const responsesAdapter: WireLaneAdapter = {
         const sideBody: Record<string, unknown> = { ...src, input, tools: a.tools, stream: false, max_output_tokens: a.maxTokens };
         delete sideBody.previous_response_id;
         delete sideBody.instructions;
+        // #9436: reconnect the #3004 strip the old prepare-responses carried — the
+        // side call rides {...parsed}, so a host top-level `reasoning` knob would
+        // burn the decision's tiny output budget on reasoning mass and kill the
+        // round with an empty verdict. google/anthropic/openai strip at :158/:375/
+        // :446; responses was missed in the #9174 rewrite.
+        stripDecisionReasoningFields("responses", sideBody);
         return sideBody;
     },
 
