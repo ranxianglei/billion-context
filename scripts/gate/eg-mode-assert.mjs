@@ -309,9 +309,14 @@ const folds = usageF.length;
 // restart restores it instead of cold-loading anchor 0 and nudging blind. The
 // incident: every restart saw anchor 0 while the live value sat at 454K. The row
 // has exactly one writer (setProxyStateSink), so a malformed row is corruption.
-// Absence is only a FAILURE on a fold workload that settled with usage (the #9413
-// regression); elsewhere it is informational (pre-#9413 sessions, or sessions that
-// never had a non-null proxy-state value, legitimately have no row).
+// Absence is a FAILURE only on a fold workload that settled with usage; elsewhere
+// informational. ASSUMPTION: the DB comes from a build that includes the #9413
+// writer (the gate builds the candidate from master, so it always does — the sink
+// is wired at the standard server path, src/server.ts setProxyStateSink). A
+// PRE-#9413 fold-workload DB with usage would hard-fail here even though its code
+// never wrote the row — do NOT point this check at stale fixtures outside the gate.
+// Residual edge: a settle whose compress credit nets tok to 0 yields an empty
+// snapshot and no row (compress credit is per-turn, so tok>0 in practice).
 {
   const usageS = usage.filter((r) => r.row_type === "S").length;
   const raw = extMap.get("bili:state");
