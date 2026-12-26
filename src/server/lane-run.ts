@@ -23,7 +23,7 @@ import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcil
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
-import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
+import { coveredRealHistoryIds, markDirty, reconcileNativeCompactionBoundary, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, EnvelopeRejectError, ENV_ACK_HEADER } from "./envelope.js";
 import { ABSORB_TOOL_NAME, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
@@ -148,6 +148,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let egressPendingMaxRid: number | undefined;
     ++session.stats.requests;
 
+    // Consume a native-compaction boundary armed by an EARLIER request before
+    // this turn reads any compaction state. The relay terminal path arms
+    // pendingRebase when a forwarded compaction-trigger turn completes upstream;
+    // without this the rebase never lands and every later turn keeps operating on
+    // the pre-compaction blocks/refs (the test asserts the NEXT ordinary turn
+    // consumes it). detectAndRebaseNativeCompaction arms + reconciles in the same
+    // call, so a pending boundary here can only come from an earlier request.
+    if (reconcileNativeCompactionBoundary(session)) {
+        log("info", `[${sessionId}] reconciled ACP state after native compaction boundary armed by an earlier request`);
+    }
+
     let clientSystem = "";
     let flowSystem: string;
     let outboundSystem: string | undefined;
@@ -169,7 +180,16 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let cacheMarks: CacheMarksOutcome | undefined;
 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
+    // #321/#3270: the compaction-trigger detector. Declared before the try so
+    // the LanePreparedExtra assembly after the catch can read it too, and
+    // assigned as the FIRST statement in the try — before the incremental-resend
+    // arm below rewrites `parsed` into its tail-only view. The trigger flag must
+    // be read off the ORIGINAL body: once `parsed` carries only the tail, a
+    // trigger item outside the tail would be missed and the turn mis-classified
+    // as ordinary (compress tools re-injected, rebase never armed).
+    let isCompactionTrigger = false;
     try {
+        isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
         // #8966 egress-plane incremental-resend arm (rid-anchored).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
@@ -268,7 +288,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const egMode = session.metadata["egressAuthority"] === true;
-        const isCompactionTrigger = inA.compactionTrigger?.(parsed) ?? false;
         const absorbActive = absorbBlock?.enabled === true && shouldInject && !isCompactionTrigger && !egMode;
         const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, config, opts.compress.blockOps) && shouldInject && !isCompactionTrigger;
         const rulesActive = rulesEnabled(config) && shouldInject && !isCompactionTrigger && !egMode;
@@ -394,8 +413,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         if (incrView !== undefined && serveSource === null) responsesToWire = undefined;
         const serveCore = (serveSource ?? egressMessages) as BiliMessage[];
 
-        // Tools — outbound-protocol-specific construction.
-        if (injectTools) {
+        // Tools — outbound-protocol-specific construction. A compaction-trigger
+        // turn is forwarded to the upstream's OWN compaction; injecting the
+        // compress toolset here makes codex 400 on the unsupported tools (#3270).
+        if (injectTools && !isCompactionTrigger) {
             toolsOut = outA.buildTools({ tools: parsed.tools, session, absorbBlock: absorbBlock as { toolName?: string } | undefined, absorbActive, rulesActive, imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive, toolPrompts: surface?.toolPrompts, externalOn: externalSummaryEnabled(config) });
         }
 
@@ -563,7 +584,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         const ack = buildAck(sessionId, egressPendingMaxRid);
         if (ack !== undefined) responseHeaders = { [ENV_ACK_HEADER]: ack };
     }
-    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks };
+    const extra: LanePreparedExtra = { sessionId, processedMessages, originalMessages, judgeBaseline, stream, compressInjected: injectTools && !isCompactionTrigger, pluginMode, laneDecisions, renderStrategy, clientSystem, model, parsed, reasoningBlank: undefined, cacheMarks, isCompactionTrigger };
     return {
         body: JSON.stringify(rebuilt),
         parsedBody: rebuilt,
@@ -576,7 +597,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         flowSystem,
         responseExtraHeaders: responseHeaders,
         stream,
-        compressInjected: injectTools,
+        compressInjected: injectTools && !isCompactionTrigger,
         pluginMode,
         mcpDialectNote: laneDecisions.mcpDialect,
         nudge,

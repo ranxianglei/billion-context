@@ -160,10 +160,13 @@ export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntry
         });
         if (forged !== undefined) {
             prepared.codexForge = forged;
-            // No resetAfterSuccess here: the answered path is served locally
-            // (relay's codexForge branch returns before the rebase schedule),
-            // so there is no upstream round to rebase after — same reasoning
-            // as the prompt form's explicit false in attachCodexPromptForge.
+            // buildPreparedExtra arms resetAfterSuccess for every compaction-
+            // trigger turn (the forward path needs it to schedule the rebase),
+            // but the answered path is served locally — relay's codexForge
+            // branch returns before the rebase schedule — so there is no
+            // upstream round to rebase after. Disarm it, same as the prompt
+            // form's explicit false in attachCodexPromptForge.
+            prepared.resetAfterSuccess = false;
             // #9389: a forge turn re-stamps RESPONSES_REANCHOR_KEY inside
             // buildCodexForge — this turn's res-done commit must NOT clear it,
             // or the next turn would CONTINUE onto the pre-compaction chain.
