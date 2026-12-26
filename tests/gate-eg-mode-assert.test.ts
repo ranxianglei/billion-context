@@ -19,7 +19,7 @@ const SESSION = "s-egmode";
 const T0 = 1760000000000;
 
 const DDL = [
-  "CREATE TABLE egress_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, rid INTEGER, msgid TEXT, type TEXT, direction TEXT, payload TEXT, bytes TEXT, created_at INTEGER)",
+  "CREATE TABLE egress_flow (session_id TEXT, op_seq INTEGER, row_type TEXT, rid INTEGER, msgid TEXT, part_num INTEGER, type TEXT, direction TEXT, payload TEXT, bytes TEXT, created_at INTEGER)",
   "CREATE TABLE egress_state (session_id TEXT, rid INTEGER, msgid TEXT, part_num INTEGER, pos INTEGER, op_seq INTEGER, tokens INTEGER, type TEXT, direction TEXT, role TEXT, ts INTEGER, sys_in INTEGER, payload TEXT, bytes TEXT, created_at INTEGER)",
   "CREATE TABLE egress_block_flow (session_id TEXT, op_seq INTEGER, flow_op_seq INTEGER, row_type TEXT, block_id TEXT, payload TEXT, kstate_json TEXT, created_at INTEGER)",
   "CREATE TABLE egress_block_state (session_id TEXT, block_id TEXT, pos INTEGER, op_seq INTEGER, flow_op_seq INTEGER, payload TEXT, kstate_json TEXT, created_at INTEGER)",
@@ -67,7 +67,10 @@ function validSession(db: DatabaseSync) {
   insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
   insState(db, 2, "m2", 2, 3, "text", "res", "assistant", JSON.stringify({ id: "m2", role: "assistant" }));
   insState(db, 3, "m3", 3, 4, "text", "req", "user", JSON.stringify({ id: "m3", role: "user" }));
-  insBlockFlow(db, 5, "I", "b1", JSON.stringify({ coveredRanges: [{ start: 1, end: 2 }], summaryText: "fold 1 compressed 2 refs", full: JSON.stringify({ text: "full transcript b1" }), active: true }));
+  // The fold is retired by a D batch at the fold's flow op (check 2b): a fold
+  // block that keeps its summary but is never deleted is the #9414 failure.
+  insFlow(db, 5, "D", null, null, null, null, JSON.stringify({ start: 1, end: 2 }), null);
+  insBlockFlow(db, 5, "I", "b1", JSON.stringify({ effectiveMessageIds: ["m1", "m2"], coveredRanges: [{ start: 1, end: 2 }], summaryText: "fold 1 compressed 2 refs", full: JSON.stringify({ text: "full transcript b1" }), active: true }));
   insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
   insUsage(db, 2, "F", JSON.stringify({ bid: "b1", at: T0 + 2 }));
   insExt(db, "kstate:constants", JSON.stringify({ nudge: { lastPerMessageNudgeTokens: 0, absorbCount: 0 } }));
@@ -296,4 +299,110 @@ test("NULL-rid I row FAILs the density assertion (corruption, not silently filte
   const density = json?.checks.find((c) => c.name.includes("dense"));
   assert.ok(density, "density check missing: " + output);
   assert.equal(density.pass, false, "density should FAIL on a NULL-rid I row: " + density.detail);
+});
+
+// ---- compression ⇒ D (check 2b, the #9414 catch) --------------------------
+
+// A fold block that records its summary but is never retired by a D batch is the
+// #9414 failure: the folded messages stay live in egress_state forever. The
+// generic assertion must FAIL it (it shares the checkFoldCoverage module with the
+// marathon verdict, so both agree).
+test("fold block with NO D batch FAILs compression-retires (#9414)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-nod-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insFlow(db, 3, "I", 2, "m2", "text", "res", JSON.stringify({ after: 1 }), JSON.stringify({ id: "m2", role: "assistant" }));
+    insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+    insState(db, 2, "m2", 2, 3, "text", "res", "assistant", JSON.stringify({ id: "m2", role: "assistant" }));
+    insBlockFlow(db, 4, "I", "b1", JSON.stringify({ effectiveMessageIds: ["m1", "m2"], summaryText: "folded m1,m2", full: JSON.stringify({ text: "full transcript" }), active: true }));
+    insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
+    insUsage(db, 2, "F", JSON.stringify({ bid: "b1", at: T0 + 2 }));
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 1, "fold block without a D batch must FAIL: " + output);
+  const retire = json?.checks.find((c) => c.name.includes("compression retires"));
+  assert.ok(retire, "compression-retires check missing: " + output);
+  assert.equal(retire.pass, false, "compression-retires must FAIL when no D batch claims the fold: " + retire.detail);
+  assert.match(retire.detail, /no D batch/, "detail should name the unclaimed coverage group: " + retire.detail);
+});
+
+// The healthy counterpart: the fold block IS retired by a D batch at the fold's
+// flow op, so compression-retires PASSes.
+test("fold block retired by a D batch PASSes compression-retires", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-withd-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insFlow(db, 3, "I", 2, "m2", "text", "res", JSON.stringify({ after: 1 }), JSON.stringify({ id: "m2", role: "assistant" }));
+    insFlow(db, 4, "D", null, null, null, null, JSON.stringify({ start: 1, end: 2 }), null);
+    insBlockFlow(db, 4, "I", "b1", JSON.stringify({ effectiveMessageIds: ["m1", "m2"], summaryText: "folded m1,m2", full: JSON.stringify({ text: "full transcript" }), active: true }));
+    insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
+    insUsage(db, 2, "F", JSON.stringify({ bid: "b1", at: T0 + 2 }));
+  });
+  const { json, output } = runScript(dbPath);
+  const retire = json?.checks.find((c) => c.name.includes("compression retires"));
+  assert.ok(retire, "compression-retires check missing: " + output);
+  assert.equal(retire.pass, true, "compression-retires must PASS when a D batch claims the fold: " + retire.detail);
+});
+
+// ---- bili:state metadata (check 8, the #9413 catch) ------------------------
+
+test("bili:state present and well-formed PASSes", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-state-ok-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+    insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
+    insExt(db, "bili:state", JSON.stringify({ anchor: { tok: 100, src: "usage" }, selfHeal: { detected: "idle", action: "suppress", since: T0 } }));
+  });
+  const { json, output } = runScript(dbPath);
+  const meta = json?.checks.find((c) => c.name.includes("bili:state"));
+  assert.ok(meta, "bili:state check missing: " + output);
+  assert.equal(meta.pass, true, "well-formed bili:state must PASS: " + meta.detail);
+});
+
+test("bili:state malformed (bad anchor src) FAILs", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-state-bad-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+    insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
+    insExt(db, "bili:state", JSON.stringify({ anchor: { tok: 100, src: "bogus" } }));
+  });
+  const { status, json, output } = runScript(dbPath);
+  assert.equal(status, 1, "malformed bili:state must FAIL: " + output);
+  const meta = json?.checks.find((c) => c.name.includes("bili:state"));
+  assert.ok(meta, "bili:state check missing: " + output);
+  assert.equal(meta.pass, false, "malformed bili:state must FAIL: " + meta.detail);
+});
+
+test("bili:state absent under --fold-workload with usage FAILs (#9413)", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "egmode-state-absent-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "index.db");
+  buildDb(dbPath, (db) => {
+    insFlow(db, 1, "I", 0, null, "system", "req", "{}", "Compression Philosophy");
+    insFlow(db, 2, "I", 1, "m1", "text", "req", JSON.stringify({ after: null }), JSON.stringify({ id: "m1", role: "user" }));
+    insState(db, 1, "m1", 1, 2, "text", "req", "user", JSON.stringify({ id: "m1", role: "user" }));
+    insUsage(db, 1, "S", JSON.stringify({ s: { at: T0, input: 100, cached: 0, output: 10 } }));
+  });
+  const without = runScript(dbPath);
+  const metaW = without.json?.checks.find((c) => c.name.includes("bili:state"));
+  assert.ok(metaW && metaW.pass === true, "absent bili:state without --fold-workload is informational: " + without.output);
+  const withFlag = runScript(dbPath, ["--fold-workload"]);
+  assert.equal(withFlag.status, 1, "absent bili:state under fold workload with usage must FAIL: " + withFlag.output);
+  const meta = withFlag.json?.checks.find((c) => c.name.includes("bili:state"));
+  assert.ok(meta, "bili:state check missing: " + withFlag.output);
+  assert.equal(meta.pass, false, "absent bili:state under fold workload must FAIL: " + meta.detail);
 });
