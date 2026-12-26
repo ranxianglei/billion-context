@@ -228,8 +228,12 @@ os.environ.pop("BILI_CONFIG_FILE", None)
 for k in ("BILLION_CONTEXT_ATTACH", "BILLION_CONTEXT_PROXY", "BILI_NATIVE_HERMES",
           "BILLION_CONTEXT_PLUGIN", "BILI_PROVIDER_REWRITES",
           "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
-          "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "HERMES_CA_BUNDLE", "SSL_CERT_FILE"):
+          "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "HERMES_CA_BUNDLE", "SSL_CERT_FILE",
+          "BILI_MITM", "BILI_MITM_DOMAINS"):
     os.environ.pop(k, None)
+for k in ("BC_TEST_BILI_MITM", "BC_TEST_BILI_MITM_DOMAINS"):
+    if os.environ.get(k) is not None:
+        os.environ[k[len("BC_TEST_"):]] = os.environ[k]
 
 RECORDED = {"tool": [], "runtime_info": [], "watcher": [], "health": [], "status": []}
 # Deterministic cold-start control: while enabled and unreleased, the stub answers the manifest
@@ -527,6 +531,22 @@ elif SCENARIO == "spawn-env":
             out["spawn_env"] = json.load(f)
     except Exception:
         out["spawn_env"] = None
+elif SCENARIO.startswith("discover-mitm-"):
+    # #8748: billion-context.json mitm.domains (and BILI_MITM / BILI_MITM_DOMAINS) shape what a
+    # spawned hermes-lane proxy records; discovery must want that same list, not config.yaml alone.
+    install_sidecar(True)
+    cfgf = os.path.join(BASE, "bili-config.json")
+    mitm_cfg = {"domains": ["mitm.example.com"]}
+    if SCENARIO == "discover-mitm-disabled":
+        mitm_cfg["enabled"] = False
+    with open(cfgf, "w") as f:
+        json.dump({"mitm": mitm_cfg}, f)
+    os.environ["BILI_CONFIG_FILE"] = cfgf
+    rec = inst_rec(True, instance_id="hm-mitm")
+    rec["mitmDomains"] = json.loads(os.environ["BC_TEST_RECORDED_DOMAINS"])
+    write_registry("hm-mitm", rec)
+    out["want_domains"] = mod.resolve_recorded_mitm_domains(mod.mitm_domains_from_config())
+    mod.register(ctx)
 elif SCENARIO.startswith("discover-"):
     install_sidecar(SCENARIO == "discover-armed")
     write_origin(inst_rec(SCENARIO == "discover-armed"))
@@ -1305,6 +1325,7 @@ interface DriverOut {
     pre_hook_foreign?: unknown;
     pre_hook_noid?: unknown;
     id_result?: string;
+    want_domains?: string[];
     mitm_kind?: string;
     mitm_domains?: string[];
     mitm_warnings?: string[];
@@ -1744,6 +1765,29 @@ describe("python plugin runtime (subprocess)", () => {
         assert.equal(out!.instance_id, "dsh-1");
         assert.deepEqual(out!.refused, []);
     });
+
+    // #8748: a spawned hermes-lane proxy records billion-context.json mitm.domains merged with
+    // BILI_MITM_DOMAINS (resolveRecordedMitmDomains); discovery must want the same list, or every
+    // live instance — even one this hermes spawned — is refused as "mitm-domains-mismatch".
+    for (const [scenario, env, recorded, label] of [
+        ["discover-mitm-file", {}, ["mitm.example.com"], "config-file mitm.domains alone"],
+        ["discover-mitm-env", { BC_TEST_BILI_MITM_DOMAINS: "env.example.com" }, ["mitm.example.com", "env.example.com"], "file domains first, then BILI_MITM_DOMAINS"],
+        ["discover-mitm-disabled", { BC_TEST_BILI_MITM_DOMAINS: "env.example.com" }, [], "mitm.enabled=false records []"],
+        ["discover-mitm-env-off", { BC_TEST_BILI_MITM: "0" }, [], "BILI_MITM=0 records []"],
+    ] as const) {
+        test(`${scenario}: attaches to an own-lane instance recording the merged MITM whitelist — ${label} (#8748)`, () => {
+            if (!PY) {
+                console.warn("skip: no python3/python interpreter on this machine (hermes requires Python 3.11+)");
+                return;
+            }
+            const { out, err } = runDriver(scenario, { BC_HEALTH_WATCHDOG: "armed", BC_TEST_RECORDED_DOMAINS: JSON.stringify(recorded), ...env });
+            assert.ok(out, err);
+            assert.deepEqual(out!.want_domains, recorded, "discovery wants what a spawned child records");
+            assert.deepEqual(out!.refused, [], "no mitm-domains-mismatch refusal");
+            assert.equal(out!.instance_id, "hm-mitm");
+            assert.equal(out!.env_https_proxy, out!.origin, "attached instead of spawning a duplicate proxy");
+        });
+    }
 
     test("spawn-env: spawned proxies declare their lane (BILI_LAUNCHER_LANE=hermes)", () => {
         if (!PY) {
