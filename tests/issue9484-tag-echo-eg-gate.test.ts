@@ -31,6 +31,10 @@ import path from "node:path";
 //   6. non-stream exact-grammar parity (review round 2): disarmed non-stream
 //      bodies still strip literal "[ACP]" marker lines and bili internal
 //      artifacts — same content, same mode, same result as the streaming path.
+//   7. disarmed passthrough on the OTHER wired lanes (review M1): the
+//      responses-wire rewriter and the anthropic streaming adapter — each
+//      whole-body/adapter site wires the gate its own way, so each gets a
+//      smoke test (disarmed ⇒ echo rides byte-exact; armed ⇒ stripped).
 
 const root = mkdtempSync(path.join(tmpdir(), "issue9484-"));
 const cfgFile = path.join(root, "billion-context.json");
@@ -56,6 +60,7 @@ function withEnv(vars: Record<string, string | undefined>, fn: () => void): void
 
 const filter = await import("../src/loop/tag-echo-filter.js");
 const { rewriteOpenaiJsonResponse } = await import("../src/stream-openai.js");
+const { rewriteResponsesJsonResponse } = await import("../src/stream-responses.js");
 const { stripRawStage } = await import("../src/marker/engine.js");
 
 const PLANE = "BILI_ROLLOUT_EGRESS_PLANE";
@@ -244,5 +249,73 @@ test("non-stream disarmed: exact-grammar channels still strip (marker lines, bil
         // Render-tag echo: shape machine — OFF when disarmed, rides byte-for-byte.
         const out3 = rewriteOpenaiJsonResponse(fakeBody(), fakeCtx([])) as OpenaiBody;
         assert.equal(out3.choices[0].message.content, ECHO, "render-tag echo rides while the machine is disarmed");
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 7. disarmed passthrough on the other wired lanes (review M1)
+// ---------------------------------------------------------------------------
+
+test("responses wire (non-stream): disarmed ⇒ echo rides byte-exact, marker lines still strip; armed ⇒ stripped", () => {
+    type RespBody = { output: Array<{ type?: string; role?: string; content: Array<{ type?: string; text: string }> }> };
+    const bodyOf = (text: string): RespBody => ({ output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }] });
+    const textOf = (b: RespBody): string => b.output[0].content[0].text;
+    clearConfig();
+    withEnv({ [PLANE]: "1", [SWITCH]: undefined }, () => {
+        const logs: string[] = [];
+        const out = rewriteResponsesJsonResponse(bodyOf(ECHO), fakeCtx(logs)) as RespBody;
+        assert.equal(textOf(out), ECHO, "render-tag echo rides byte-exact on the responses wire while disarmed");
+        assert.deepEqual(logs, [], "disarmed pass must not claim a strip");
+        // exact-grammar channels stay active (streaming parity, test 6):
+        const out2 = rewriteResponsesJsonResponse(bodyOf("answer prose\n📦 [ACP] Compressed 123 blocks\nmore prose"), fakeCtx([])) as RespBody;
+        assert.ok(!textOf(out2).includes("[ACP]"), "marker line strips even when the machine is disarmed");
+        assert.ok(textOf(out2).includes("answer prose") && textOf(out2).includes("more prose"), "surrounding prose survives");
+    });
+    withEnv({ [PLANE]: "1", [SWITCH]: "1" }, () => {
+        const logs: string[] = [];
+        const out = rewriteResponsesJsonResponse(bodyOf(ECHO), fakeCtx(logs)) as RespBody;
+        assert.ok(!textOf(out).includes("<acp"), "armed: the shape machine strips the echo");
+        assert.ok(logs.some((l) => l.includes("[tag-echo] stripped")), "armed: the strip is logged");
+    });
+});
+
+test("anthropic adapter (streaming): disarmed ⇒ echo deltas ride byte-exact; armed ⇒ stripped", async () => {
+    const { createAnthropicAdapter } = await import("../src/loop/index.js");
+    const sseParts: string[] = [
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", usage: { input_tokens: 100 } } })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: ECHO } })}\n\n`,
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+        `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } })}\n\n`,
+        `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ];
+    const drive = async (adapter: unknown): Promise<string> => {
+        let joined = "";
+        const a = adapter as { parseStream: (b: ReadableStream<Uint8Array>, n: number) => AsyncIterable<{ kind: string; delta?: string }> };
+        for await (const ev of a.parseStream(new Response(sseParts.join(""), { status: 200 }).body!, 1)) {
+            if (ev.kind === "text" && typeof ev.delta === "string") joined += ev.delta;
+        }
+        return joined;
+    };
+    // async-safe env scoping (withEnv is sync and would restore before the await)
+    const withEnvAsync = async (vars: Record<string, string | undefined>, fn: () => Promise<void>): Promise<void> => {
+        const saved: [string, string | undefined][] = [];
+        for (const [k, v] of Object.entries(vars)) {
+            saved.push([k, process.env[k]]);
+            if (v === undefined) delete process.env[k];
+            else process.env[k] = v;
+        }
+        try { await fn(); } finally {
+            for (const [k, v] of saved) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+        }
+    };
+    clearConfig();
+    await withEnvAsync({ [PLANE]: "1", [SWITCH]: undefined }, async () => {
+        const joined = await drive(createAnthropicAdapter({ model: "test" }));
+        assert.equal(joined, ECHO, "echo deltas ride byte-exact through the anthropic adapter while disarmed");
+    });
+    await withEnvAsync({ [PLANE]: "1", [SWITCH]: "1" }, async () => {
+        const joined = await drive(createAnthropicAdapter({ model: "test" }));
+        assert.ok(!joined.includes("<acp"), "armed: the shape machine strips the echo on the adapter lane");
     });
 });
