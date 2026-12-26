@@ -263,15 +263,15 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 
 ## 15. protocol guard——egress plane 的请求 header 白名单(2026-12-10)
 
-**问题。** egress plane 一旦开启,plugin-lane 请求就应当只说 `x-bili-env` envelope 协议、别无其它。实际上 host 与中间人仍会挂上一堆在请求路径里没有任何消费者的 header:被取代的 transport / id 载体(`x-bili-msg-ids`、`x-bili-pf-*` watermark 握手、`x-bili-plugin-turn` 增量标记、`x-bili-turn-id`、`x-bili-msgid-mode`),以及 bili 从不读取的 tracing / host 噪声(`b3`、`traceparent`、`tracestate`、opencode 的 `x-opencode-client` / `x-opencode-project`……)。它们此前被静默容忍,于是没有任何力量把它们清出去。
+**问题。** egress plane 一旦开启,plugin-lane 请求就必须留在 plugin-lane header 面上。实际上 host 与中间人仍会挂上一堆在请求路径里没有任何消费者的 header:被取代的 transport / id 载体(`x-bili-msg-ids`、`x-bili-plugin-turn` 增量标记、`x-bili-msgid-mode`),以及 bili 从不读取的 tracing / host 噪声(`b3`、`traceparent`、`tracestate`、opencode 的 `x-opencode-client` / `x-opencode-project`……)。它们此前被静默容忍,于是没有任何力量把它们清出去。
 
-**guard(`src/server/protocol-guard.ts`)。** 一份严格**白名单**,不是黑名单。当 egress plane 开启、且请求以 plugin lane 自报家门(带 `x-bili-plugin`)时,任何不在 `PROTOCOL_HEADER_ALLOWLIST` 上的请求 header 都以 **400** 拒绝,并点名违规 header。意图明确:让非协议流量响亮地失败(并把 CI 弄红),从而那些没用的 header 被**退役**,而不是被永久容忍。白名单以一份基线出厂——标准 HTTP 管道、`x-bili-plugin-*` lane 戳、客户端提供的会话身份阶梯、以及少数几个其它被消费的 lane header——之后每证明一个 header 属于协议,就一个个放进来。
+**guard(`src/server/protocol-guard.ts`)。** 一份严格**白名单**,不是黑名单。当 egress plane 开启、且请求以 plugin lane 自报家门(带 `x-bili-plugin`)时,任何不在 `PROTOCOL_HEADER_ALLOWLIST` 上的请求 header 都以 **400** 拒绝,并点名违规 header。意图明确:让非协议流量响亮地失败(并把 CI 弄红),从而那些没用的 header 被**退役**,而不是被永久容忍。白名单以一份基线出厂——标准 HTTP 管道、`x-bili-plugin-*` lane 戳、客户端提供的会话身份阶梯、以及少数几个其它被消费的 lane header——之后每证明一个 header 属于协议,就一个个放进来。原生车道的 `x-bili-host-recovery-owner`(由 `relay.ts` 消费)与 `x-bili-turn-id`(逐请求关联与 direct-send guard,由 `headers.ts` 在出站前剥除)是活跃账本 header,不是 legacy 载体。
 
 **范围。** guard 只对 egress-on 下的 plugin-lane 流量触发。管理 / admin 端点在 guard 运行前已由 `handleAdminRoute` 应答,增量 lane 分流在 `handleRequest` 前就消费了 `x-bili-plugin-turn`,所以二者都到不了 guard。非 plugin 流量与 egress-off 部署不受影响。检查只看 header、在读 body 前运行,所以违规请求无需解析工作即被拒。
 
 **暂不在范围内。** body 侧断言——egress-on 下 plugin-lane 请求必须真的带 `x_bili_env` envelope(而非 legacy `biliMsgIds` body)——另行跟踪;本 guard 是 header 面这一半。仍在 envelope 轮上 stamp legacy 载体的 host(如 opencode V2 那个惰性的 `x-bili-msg-ids`)会在这里被拒,必须去掉那个 stamp;这正是预期的退役压力。
 
-**测试。** `tests/protocol-guard.test.ts`(owner 的真实 opencode title-sidecar header 集被点名恰好四个注入垃圾名;每个 legacy `x-bili-*` 载体都被拒;全 on-protocol 集合通过;大小写不敏感;guard 只对 plugin-lane + egress-on 生效;被消费的身份 / plugin 面保持在白名单上)。
+**测试。** `tests/protocol-guard.test.ts`(owner 的真实 opencode title-sidecar header 集被点名恰好四个注入垃圾名;每个 legacy `x-bili-*` 载体都被拒;全 on-protocol 集合通过;大小写不敏感;guard 只对 plugin-lane + egress-on 生效;被消费的身份 / plugin 面与原生 host-recovery / turn-id 账本保持在白名单上)。
 
 ## 16. 身份要求——plane 开启时匿名请求被拒绝(2026-12-14)
 

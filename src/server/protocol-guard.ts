@@ -123,6 +123,10 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // "x-bili-hop, x-bili-tunnel" rejected) — they are bili protocol, must pass.
     "x-bili-hop",
     "x-bili-tunnel",
+    // --- native-lane bookkeeping (stripped before egress: src/server/headers.ts) ---
+    // The bundled omp lane stamps this itself: rejecting it 400s every omp turn
+    // of a default (egress-on) install.
+    "x-bili-host-recovery-owner", // omp owns truncation recovery (read by src/server/relay.ts)
     // --- distributed-tracing metadata (W3C trace-context / B3) ---
     // Injected by client runtimes (opencode et al.) that carry tracing SDKs.
     // bili has no consumer for them, but they are unavoidable on every real

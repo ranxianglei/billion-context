@@ -25,6 +25,8 @@
 import { strict as assert } from "node:assert";
 import test from "node:test";
 
+import { _headersForTest, ompIncrementalBeforeSend } from "../src/agent/omp-native.ts";
+import { opencodeV1EnvelopeBeforeSend } from "../src/agent/opencode-native.ts";
 import {
     PROTOCOL_HEADER_ALLOWLIST,
     inspectProtocolHeaders,
@@ -144,6 +146,7 @@ test("allowlist keeps the consumed identity + plugin surfaces", () => {
         "x-bili-plugin",
         "x-bili-plugin-conversation",
         "x-bili-plugin-agent",
+        "x-bili-host-recovery-owner",
         "x-session-id",
         "x-session-affinity",
         "x-opencode-session",
@@ -405,4 +408,26 @@ test("inspectProtocolHeaders pf/zcode prefix tolerance does not over-widen", () 
         }),
         ["x-bili-pfl-count", "x-query-ids", "x-zcodely-thing"],
     );
+});
+
+test("the bundled omp and opencode V1 lanes pass with the headers they really send", async () => {
+    // Taken from the lanes instead of listed here: a header a lane starts to
+    // stamp without a matching allowlist entry has to fail this test.
+    const url = "http://127.0.0.1:1/bili/https://api.example.com/v1/chat/completions";
+    const lanes = [
+        { beforeSend: ompIncrementalBeforeSend, headers: _headersForTest(url), identity: { prompt_cache_key: "sess-omp" } },
+        { beforeSend: opencodeV1EnvelopeBeforeSend, headers: { "x-bili-plugin": "opencode", "x-bili-plugin-conversation": "sess-opencode" }, identity: {} },
+    ];
+    for (const lane of lanes) {
+        const init: RequestInit = {
+            method: "POST",
+            headers: { "content-type": "application/json", ...lane.headers },
+            body: JSON.stringify({ model: "test-model", messages: [{ role: "user", content: "hi" }], ...lane.identity }),
+        };
+        await lane.beforeSend(url, init);
+        const sent = Object.fromEntries(new Headers(init.headers));
+        assert.ok(sent["x-bili-turn-id"], "the lane converted the turn");
+        delete sent["x-bili-plugin-turn"]; // the marker divert in handle() consumes it before the guard runs
+        assert.deepEqual(inspectProtocolHeaders(sent), [], `${sent["x-bili-plugin"]} lane`);
+    }
 });
