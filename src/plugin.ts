@@ -2917,15 +2917,30 @@ export async function handlePluginTool(
                     // never fold against the processed outbound view, which on the
                     // Responses wire carries synthetic acp_turn_sep_* separators).
                     const egressSource = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
-                    if (session.metadata.egressAuthority === true && (!egressSource || egressSource.length === 0)) {
-                        // #9052: the raw window's pre-record hash-id rows carry no rid —
-                        // they stay unstamped, so any range spanning them stays unattested.
-                        // Make the degradation visible instead of silent (rule 0).
-                        deps.log("warn", `[${session.id}] [plugin] egress flow unavailable for the compress window — falling back to the raw plugin window; pre-record hash-id rows stay unstamped and ranges spanning them stay unattested`);
+                    if (session.metadata.egressAuthority === true) {
+                        // #9414: an egress session folds the rid-keyed normed flow,
+                        // NEVER the raw plugin window. The raw window (mem.original)
+                        // carries pre-record content-hash (h_) ids that never match
+                        // the rid-keyed flow, so folding it births blocks whose
+                        // coverage orphans the folded originals — the #9414
+                        // corruption. When the flow is empty there is nothing
+                        // canonical to fold: fold NOTHING this pass rather than
+                        // silently degrading to the hash-id window (rule 0 — no
+                        // silent fallback). The h_ block-coverage check
+                        // (egress-block.ts buildEgressBlockSnapshots) and the
+                        // birthed-without-D guard (egress-record.ts
+                        // recordEgressFoldDelta) are the write-boundary backstops.
+                        if (!egressSource || egressSource.length === 0) {
+                            deps.log("warn", `[${session.id}] [plugin] egress flow empty for an egress session — folding nothing this pass (#9414: no raw-window fallback; the h_ block-coverage guard is the backstop)`);
+                            return [];
+                        }
+                        // #9052: the egress flow has each row's STRUCTURED rid baked
+                        // at source (stampFlowNumbers), so it comes back numbered.
+                        return egressSource;
                     }
-                    const src = egressSource && egressSource.length > 0
-                        ? egressSource
-                        : (mem && mem.original.length > 0 ? mem.original : undefined);
+                    // Non-egress sessions keep the raw window (#2627 split: never
+                    // fold against the processed outbound view).
+                    const src = mem && mem.original.length > 0 ? mem.original : undefined;
                     if (!src || src.length === 0) return undefined;
                     // #9052: the egress flow has each row's STRUCTURED rid baked
                     // at source (stampFlowNumbers), so it comes back numbered.

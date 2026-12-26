@@ -66,7 +66,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { EGRESS_SYSTEM_MSGID, EgressStateCorruptError, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
@@ -219,6 +219,29 @@ export function buildEgressBlockSnapshots(
 ): Map<string, EgressBlockSnapshot> {
     const out = new Map<string, EgressBlockSnapshot>();
     for (const b of ledger.state.blocks) {
+        // #9414: a block's coverage addresses the rid-keyed flow (r<rid>) —
+        // the egress plane's identity. A kernel content-hash id (h_) in block
+        // coverage means this fold ran against the raw plugin window (hash
+        // ids), not the normed flow: such blocks match no flow row, retire
+        // nothing, and orphan the folded originals (#9414). The flow-side h_
+        // defenses (the echo-stream check in egress-record, the I-op msgid
+        // check in egress-state) never see block coverage — enforce the
+        // identity HERE, the block-write chokepoint both computeFoldBlockPlan
+        // (fold) and ledgerEgressBlocks (turn pickup) ride through. Loud
+        // (rule 0): the whole write is rejected, nothing is recorded.
+        for (const ids of [b.effectiveMessageIds, b.directMessageIds]) {
+            if (!Array.isArray(ids)) continue;
+            for (const id of ids) {
+                if (typeof id !== "string") continue;
+                const hashAt = id.indexOf("#");
+                const base = hashAt === -1 ? id : id.slice(0, hashAt);
+                if (EGRESS_H_ROOT_RE.test(base)) {
+                    throw new EgressIdentityFaultError(
+                        `#9414: block ${b.blockId} coverage carries a content-hash id (${id}) — an h_ id is a fingerprint, not an identity; the egress plane's identity is the server-issued r<rid>. This fold ran against the raw plugin window, not the normed flow, so its blocks would retire nothing and orphan the folded originals. The write is rejected; nothing is recorded.`,
+                    );
+                }
+            }
+        }
         const c = ledger.blockContents.get(b.blockId);
         const carried = prev?.get(b.blockId);
         // #8312 (phenomenon 1, owner-approved fix): when the live blockContents

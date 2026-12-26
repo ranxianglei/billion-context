@@ -28,7 +28,8 @@ import type { CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressFoldDelta, EgressInvariantFaultError } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressFoldDelta, EgressInvariantFaultError, EgressIdentityFaultError } from "../src/storage/egress-record.ts";
+import { buildEgressBlockSnapshots } from "../src/storage/egress-block.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressTruncationRids, reasoningBlankRidsFromRefs } from "../src/server/egress-lane-io.ts";
@@ -98,11 +99,14 @@ test("#9414 positive control: a fold whose coverage matches the rid flow still e
         // egressOpLogSource is intact). The guard must stay silent and the D
         // batch must land.
         const state = createInitialState();
-        state.messageRefs = foldSrc.reduce((acc, m, i) => {
-            acc.byRaw[m.id] = `m${String(i + 1).padStart(5, "0")}`;
-            acc.byRef[`m${String(i + 1).padStart(5, "0")}`] = m.id;
-            return acc;
-        }, { byRaw: {} as Record<string, string>, byRef: {} as Record<string, string>, nextIndex: 21 } as never);
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        foldSrc.forEach((m, i) => {
+            const ref = `m${String(i + 1).padStart(5, "0")}`;
+            byRaw[m.id] = ref;
+            byRef[ref] = m.id;
+        });
+        state.messageRefs = { byRaw, byRef };
         const res = kernel.applyCompression({
             messages: foldSrc as never,
             state,
@@ -195,11 +199,14 @@ test("#9414 guard: a refold whose blocks are all already stored stays silent (gu
         // First fold: coverage matches the rid flow → births blocks AND lands a D
         // batch. After this write those blocks live in the materialized store.
         const state = createInitialState();
-        state.messageRefs = foldSrc.reduce((acc, m, i) => {
-            acc.byRaw[m.id] = `m${String(i + 1).padStart(5, "0")}`;
-            acc.byRef[`m${String(i + 1).padStart(5, "0")}`] = m.id;
-            return acc;
-        }, { byRaw: {} as Record<string, string>, byRef: {} as Record<string, string>, nextIndex: 21 } as never);
+        const byRaw: Record<string, string> = {};
+        const byRef: Record<string, string> = {};
+        foldSrc.forEach((m, i) => {
+            const ref = `m${String(i + 1).padStart(5, "0")}`;
+            byRaw[m.id] = ref;
+            byRef[ref] = m.id;
+        });
+        state.messageRefs = { byRaw, byRef };
         const res = kernel.applyCompression({
             messages: foldSrc as never,
             state,
@@ -235,6 +242,82 @@ test("#9414 guard: a refold whose blocks are all already stored stays silent (gu
                 blockLedger: { state: res.state, blockContents: new Map() },
             });
         }, "refold of stored blocks with an empty delta must not trip the #9414 guard");
+    } finally {
+        await store.closeQuietly();
+    }
+});
+
+test("#9414 h_ check: buildEgressBlockSnapshots rejects a block whose coverage carries a content-hash id (the block-write chokepoint)", () => {
+    // The block plane and message plane ride the same write. A block's coverage
+    // addresses the rid-keyed flow (r<rid>); a kernel content-hash (h_) id in
+    // effectiveMessageIds/directMessageIds means the fold ran against the raw
+    // plugin window, so the block matches no flow row and would orphan the
+    // folded originals. The chokepoint both write paths ride through
+    // (computeFoldBlockPlan / ledgerEgressBlocks) must reject it loudly.
+    const ledger = {
+        state: {
+            blocks: [{
+                blockId: "b9414h",
+                effectiveMessageIds: ["h_0123456789abcdef"],
+                directMessageIds: ["h_0123456789abcdef_1"],
+            }],
+        },
+        blockContents: new Map(),
+    } as never;
+    assert.throws(
+        () => buildEgressBlockSnapshots(ledger),
+        (err: unknown) => err instanceof EgressIdentityFaultError && /#9414/.test(err.message),
+        "h_-coverage block must be rejected at the block-write chokepoint (EgressIdentityFaultError)",
+    );
+    // A non-hash (rid) coverage is accepted — the check is specifically h_.
+    const okLedger = {
+        state: {
+            blocks: [{ blockId: "b9414ok", effectiveMessageIds: ["r1", "r2"], directMessageIds: ["r1"] }],
+        },
+        blockContents: new Map(),
+    } as never;
+    assert.doesNotThrow(() => buildEgressBlockSnapshots(okLedger), "rid coverage is accepted");
+});
+
+test("#9414 h_ check end-to-end: a fold whose ledger births an h_-coverage block is rejected and writes nothing (even when the delta retires rows)", async () => {
+    const sid = "sess-9414-h-e2e";
+    const { dir, store, ustore, foldSrc } = await setupRidFlow(sid);
+    try {
+        // The delta retires r1/r2 (a D op exists → the birthed-without-D guard
+        // stays silent), but the ledger's block coverage is an h_ id. The
+        // block-write chokepoint must reject the whole write loudly.
+        const hashBlock = {
+            blockId: "b9414h",
+            effectiveMessageIds: ["h_0123456789abcdef"],
+            directMessageIds: ["h_0123456789abcdef_1"],
+        };
+        const blockLedger = { state: { blocks: [hashBlock] }, blockContents: new Map() } as never;
+
+        const dbvBefore = openSqliteDatabase(join(dir, "index.db")).db;
+        const flowBefore = (dbvBefore.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n;
+
+        assert.throws(
+            () =>
+                recordEgressFoldDelta({
+                    store: ustore(),
+                    sessionId: sid,
+                    foldSrc: foldSrc as never,
+                    deletedIds: ["r1", "r2"],
+                    inserted: [],
+                    updated: [],
+                    systemText: "sys",
+                    nowMs: 6_000_000,
+                    blockLedger,
+                }),
+            (err: unknown) => err instanceof EgressIdentityFaultError && /#9414/.test(err.message),
+            "h_-coverage fold must be rejected by the #9414 block-identity check (EgressIdentityFaultError)",
+        );
+
+        const dbv = openSqliteDatabase(join(dir, "index.db")).db;
+        const blocks = dbv.prepare("SELECT block_id FROM egress_block_state WHERE session_id = ?").all(sid);
+        assert.equal(blocks.length, 0, "no h_-coverage block written");
+        const flowAfter = (dbv.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n;
+        assert.equal(flowAfter, flowBefore, "the rejected fold wrote no flow rows");
     } finally {
         await store.closeQuietly();
     }
