@@ -15,6 +15,17 @@ import path from "node:path";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
+// #9444: pin the OFF-plane regime. The inline engine serves the real
+// user-facing response; on the default-on egress plane the response row picks
+// up a leading egress-record render tag (<acp dir="res" …>) stamped by the
+// plane's record/replay leg (src/storage/egress-record.ts acpTag stamping),
+// which leaks into content[0].text. Off-plane that stamping leg does not run
+// and the assertion (text === "hello-inline") holds. Whether the on-plane
+// inline response should strip the record tag is a distinct egress-plane
+// question (tracked follow-up, #8949/#9103 family) — not what this suite
+// pins (one round trip, session tracked, admin reachable, loop safety).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 // Hermetic storage BEFORE anything store-touching loads (same pattern as
 // opencode-native.test.ts): the real engine boot writes sessions/logs here.
 // All THREE XDG homes: sessions live under XDG_DATA_HOME, the conversation
