@@ -223,10 +223,14 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // SAME transaction as the latest flow row, so its clock must match the
         // LATEST block_flow row — not the fold's first row.
         const blockFlowRows = dbv.prepare(
-            `SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq`,
-        ).all(sid) as { op_seq: number; flow_op_seq: number }[];
+            `SELECT op_seq, flow_op_seq, row_type FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq`,
+        ).all(sid) as { op_seq: number; flow_op_seq: number; row_type: string }[];
         const ptrRow = blockFlowRows[0]!;
         const latestBlockRow = blockFlowRows[blockFlowRows.length - 1]!;
+        // pin the exact shape so the "latest row" compare below can't pass on a
+        // spurious extra row: the fold's I, then the one-time carrierRid write-back U.
+        assert.equal(blockFlowRows.length, 2, "the fold's I plus the one-time carrierRid write-back U (#9004/#9514)");
+        assert.deepEqual(blockFlowRows.map((r) => r.row_type), ["I", "U"], "I books the block, U records the carrierRid write-back");
         assert.equal(ptrRow.op_seq, 1, "the block table numbers itself from op 1");
         assert.ok(ptrRow.flow_op_seq <= ustore()!.egressStateMaxSeq(sid), "pointer within the flow's span");
         const statePtr = dbv.prepare(`SELECT op_seq, flow_op_seq FROM egress_block_state WHERE session_id = ?`).get(sid) as { op_seq: number; flow_op_seq: number };
