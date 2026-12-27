@@ -25,6 +25,7 @@ import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
+import type { CompressResultRecord } from "./compress-result.js";
 import {
     egressBlockLedgerFor,
     egressTruncationRids,
@@ -158,6 +159,12 @@ export function bookEgressCompressFold(args: {
     core: CompressionCore;
     /** The compress receipt text; the fresh anchor tag is appended here (#9076). */
     receiptText: string;
+    /** #9570: the fold's machine-readable outcome record — stamped on the
+     *  blocks this fold births (EgressBlockSnapshot.compressResult), so
+     *  success/failure is a payload read, never a receipt-text match. Absent
+     *  on callers that don't track the outcome (the record leg); blocks born
+     *  without it simply carry no record. */
+    compressResult?: CompressResultRecord;
 }): string {
     const { session, core } = args;
     let receiptText = args.receiptText;
@@ -169,7 +176,7 @@ export function bookEgressCompressFold(args: {
         // stamp implies a flow). The fold stays committed but UNBOOKED, so make
         // the skip visible instead of silent (rule 0); the receipt returns
         // unchanged.
-        loggerLog("warn", `[${session.id}] [egress-fold] compress fold created blocks but the egress flow is empty/unavailable — fold committed but NOT booked into the op-log (#9501)`);
+        loggerLog("warn", `[${session.id}] [egress-fold] compress fold created blocks but the egress flow is empty/unavailable — fold committed but NOT booked into the op-log (#9501). The block plane carries NO verdict for this fold; session_ext["compress:last-result"] still records the attempt — reconcile the two planes if they disagree (#9570)`);
         return receiptText;
     }
     // #9052: foldSrc comes from egressOpLogSource, which bakes the
@@ -260,7 +267,7 @@ export function bookEgressCompressFold(args: {
         updated: foldDelta.updated,
         systemText,
         nowMs: Date.now(),
-        blockLedger: egressBlockLedgerFor(session),
+        blockLedger: egressBlockLedgerFor(session, args.compressResult),
         // #8921: a clipped row's U is server-side rendering,
         // exempt by provenance (the latch's rids), never by
         // bytes.

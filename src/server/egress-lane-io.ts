@@ -52,6 +52,7 @@
 
 import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
+import type { CompressResultRecord } from "../compress-result.js";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
@@ -293,9 +294,9 @@ export function egressTinyBudget(parsed: unknown): boolean {
  *  the permissive diff), not here. The cold-load read path rebuilds blocks for
  *  ANY session with flow rows (shadow.ts egressOn = latch || egressStateMaxSeq
  *  > 0) — it simply found an empty ledger before. */
-export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput | undefined {
+export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord): EgressBlockLedgerInput | undefined {
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
-        ? { state: session.state, blockContents: session.blockContents }
+        ? { state: session.state, blockContents: session.blockContents, compressResultStamp }
         : undefined;
 }
 
