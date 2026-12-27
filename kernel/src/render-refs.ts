@@ -1,6 +1,7 @@
 import type { CoreMessage, CompressionState, MessageRefMap } from "./types.js";
 import { refForRaw, BLOCKED_REF } from "./refs.js";
 import { thinkingTokenValue } from "./tokenize.js";
+import { isSummaryMessageId } from "./prune.js";
 import type { PipelineNode, PipelineContext, NodeIO } from "./pipeline.js";
 
 /**
@@ -134,6 +135,14 @@ function renderMessage(
       "\\n?",
   );
   const cleanText = (message.text || "").replace(ownTagRe, "");
+
+  // #9321: summary carriers are NEVER ref-tagged on the wire. The kernel's
+  // own anchor (prune renderSummary) renders bare in every mode; an egress
+  // replayed carrier row carries the record-side stamp tag in its stored
+  // bytes, and serving that tag while the fold turn's round-2 body had none
+  // diverges the next turn at the anchor = the #1548 cache-collapse shape.
+  // Strip the message's own stamp and render the bare summary instead.
+  if (isSummaryMessageId(message.id)) return { ...message, text: cleanText };
 
   // Snapshot mode: token count is fixed at first render (stable prefix cache).
   // Live mode (snapshot = null): recompute every render — legacy behavior.
