@@ -266,6 +266,12 @@ export interface WireLaneAdapter {
     /** the wire's conversation field — runLane derives the inbound conversation,
      *  the message count, and the egress tail key from it. */
     readonly conversationField: "messages" | "contents" | "input";
+    /** #9527: whether this wire declares biliMsgIds in RUN form (#8732 —
+     *  adjacent equal wire ids share one declared entry; uniqueness is per
+     *  distinct run). responses-only; the other lanes leave it undefined
+     *  (ITEM-granular form). Protocol policy lives in the adapter — the
+     *  spine passes it through as data and never branches on it. */
+    readonly msgidRunForm?: boolean;
     /** renderTags strategy handed to the kernel. */
     renderStrategy(a: { isCompactionTrigger: boolean }): RenderStrategy;
     /** responses-only: whether this request is a compaction trigger. */

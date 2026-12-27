@@ -319,8 +319,9 @@ function checkR3Identity(
 // #9527: the R3 identity gate — the red gate of the old runStage0 (B1's 400
 // control channel). It lives HERE (the snapshot module, where the R3 policy
 // already lives) and NOT in the lane spine: the spine must stay
-// protocol-agnostic (lane-spine-guard), and the wire-form verdict below keys
-// on the lane label as DATA. The lane-spine refactor (aa89b88ac, #9174)
+// protocol-agnostic (lane-spine-guard), and the wire-form policy arrives
+// from the inbound adapter (msgidRunForm) — the gate never names a protocol.
+// The lane-spine refactor (aa89b88ac, #9174)
 // dropped the runStage0 call that carried it and #9212 then deleted the
 // machinery as "dead" — taking the B1 400 control channel (#5874) with it.
 // This is the faithful successor: two-form rule (#7064 §8), breaker +
@@ -333,9 +334,14 @@ function checkR3Identity(
 // kernel side effect (the caller runs the kernel pass after the gate).
 interface R3GateInput {
     sessionId: string;
-    /** Wire lane label — log prefix + wire-form selection only, passed
-     *  through as data; the spine makes no protocol judgment. */
-    lane: string;
+    /** Log label only — the spine passes the inbound adapter's `protocol`
+     *  field as data. NEVER branch on it: the wire-form policy arrives as
+     *  `msgidRunForm` (adapter-owned, #9527). */
+    wireLabel: string;
+    /** #8732 run-form policy from the inbound adapter (responses: true —
+     *  adjacent equal wire ids share one declared entry; every other lane
+     *  undefined → ITEM-granular form). */
+    msgidRunForm?: boolean;
     /** The converted array for this turn. */
     msgs: BiliMessage[];
     /** The raw declared biliMsgIds field value (whatever shape it had). */
@@ -355,7 +361,7 @@ interface R3GateResult {
 }
 
 export function runR3Gate(opts: R3GateInput): R3GateResult {
-    const { sessionId, lane, incomingMsgIds, convBound: convBoundHint, log } = opts;
+    const { sessionId, wireLabel, msgidRunForm, incomingMsgIds, convBound: convBoundHint, log } = opts;
     const msgs = opts.msgs;
     let pinned: BiliMessage[] | null = null;
     const declaredIds = Array.isArray(incomingMsgIds) ? (incomingMsgIds as string[]) : null;
@@ -382,7 +388,7 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
     })();
     let armed = declared && !r3FaultTracker.isLatched(sessionId) && !persistedLatch;
     if (declared && !armed) {
-        log("debug", "[" + sessionId + "] [2x2:" + lane + "] sid is R3-latched — legacy path this turn");
+        log("debug", "[" + sessionId + "] [2x2:" + wireLabel + "] sid is R3-latched — legacy path this turn");
     }
     // #7064 D2: conversation-bound sids never take the R3 fault path — the
     // host conversation identity IS the identity and the cursor is
@@ -400,7 +406,7 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
         if (latched) {
             armed = false;
             try { getStore()?.snapR3Latch(sessionId); } catch { /* the in-memory latch already fires; persistence is best-effort */ }
-            log("error", "[" + sessionId + "] [2x2:" + lane + "] R3 identity fault ×" + r3FaultTracker.strikeCap + " in window (" + reason + ") — sid latched to the legacy path (persisted)");
+            log("error", "[" + sessionId + "] [2x2:" + wireLabel + "] R3 identity fault ×" + r3FaultTracker.strikeCap + " in window (" + reason + ") — sid latched to the legacy path (persisted)");
         } else {
             // The pre-latch strikes are otherwise SILENT — the 400 funnel
             // (server.ts) does not log — so surface the progress toward the
@@ -408,7 +414,7 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
             // miscounting host BEFORE its sid latches to the legacy path for
             // good.
             const strike = r3FaultTracker.strikes(sessionId);
-            log("warn", "[" + sessionId + "] [2x2:" + lane + "] R3 identity fault — strike " + strike + "/" + r3FaultTracker.strikeCap + " in window (" + reason + ") — 400 sent; the sid latches to the legacy path after " + (r3FaultTracker.strikeCap - strike) + " more");
+            log("warn", "[" + sessionId + "] [2x2:" + wireLabel + "] R3 identity fault — strike " + strike + "/" + r3FaultTracker.strikeCap + " in window (" + reason + ") — 400 sent; the sid latches to the legacy path after " + (r3FaultTracker.strikeCap - strike) + " more");
             throw new FoundationRejectError(`inbound msgid envelope failed validation (${reason})`);
         }
     };
@@ -437,21 +443,21 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
             // those.
             const v = validateMsgIds(bodyTail, bodyTail.length);
             if (v.ok) {
-                log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire tail form on an empty ledger — nothing to anchor against: the turn runs without the pin, the response asks for the full list (#7574)");
+                log("warn", "[" + sessionId + "] [msgid] " + wireLabel + "-wire tail form on an empty ledger — nothing to anchor against: the turn runs without the pin, the response asks for the full list (#7574)");
             } else if (armed) {
                 if (convBound()) {
-                    log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
+                    log("warn", "[" + sessionId + "] [msgid] " + wireLabel + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
                 } else if (!checkR3Identity(true, msgs.length, bodyTail)) {
                     r3Fault(v.reason);
                 } else {
-                    log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+                    log("warn", "[" + sessionId + "] [msgid] " + wireLabel + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
                 }
             }
         } else {
             // The incremental tail pin (tryIncrementalPin) is retired
             // (#9212): a tail on a live ledger degrades (drift class, never
             // a fault — D1).
-            log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire tail form on a live ledger — the incremental tail pin is retired (#9212); content-derived ids this turn");
+            log("warn", "[" + sessionId + "] [msgid] " + wireLabel + "-wire tail form on a live ledger — the incremental tail pin is retired (#9212); content-derived ids this turn");
         }
     } else {
         // FULL form: per-core (len === core count) or wire (len === group
@@ -460,13 +466,13 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
         const hasRuns = hasIdRuns(declaredIds);
         const wireHit = wireG !== null && (declaredIds.length !== msgs.length || hasRuns);
         const v = wireHit
-            ? validateWireMsgIds(declaredIds, wireG!, true, { runs: lane === "responses" })
+            ? validateWireMsgIds(declaredIds, wireG!, true, { runs: msgidRunForm === true })
             : validateMsgIds(declaredIds, msgs.length, true);
         if (v.ok) {
             pinned = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
         } else if (armed) {
             if (convBound()) {
-                log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
+                log("warn", "[" + sessionId + "] [msgid] " + wireLabel + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
             } else if (!checkR3Identity(true, msgs.length, declaredIds)) {
                 // R3 (#5874): a cohort host that DECLARED the dual-channel
                 // but did not collect every element → hard 400 BEFORE any
@@ -476,10 +482,10 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
                 // session on a misbehaving host).
                 r3Fault(v.reason);
             } else {
-                log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+                log("warn", "[" + sessionId + "] [msgid] " + wireLabel + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
             }
         } else {
-            log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+            log("warn", "[" + sessionId + "] [msgid] " + wireLabel + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
         }
     }
     return { pinned };

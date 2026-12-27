@@ -247,7 +247,11 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // FoundationRejectError carries zero kernel side effects.
                 const s0 = runR3Gate({
                     sessionId,
-                    lane: inbound,
+                    // #9527: the wire label + wire-form policy are DATA from
+                    // the inbound adapter (lane-run standard: the spine never
+                    // branches on a protocol name — runR3Gate consumes them).
+                    wireLabel: inA.protocol,
+                    msgidRunForm: inA.msgidRunForm,
                     msgs,
                     incomingMsgIds,
                     // Identity consolidation (discussions/7591): egress-on
