@@ -226,6 +226,11 @@ test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE ca
     (config2 as { preserveRecentMessages?: number }).preserveRecentMessages = 2;
     const foldSrc2 = egressOpLogSource(session);
     assert.ok(foldSrc2 && foldSrc2.length > 0, "foldSrc2 replayed from the op-log");
+    // Unconditional pin (review B2): b1's membership in fold-2's input is what
+    // keeps the D-run from retiring it by absence — pin it directly, not only
+    // transitively via the survival assertion below.
+    assert.ok(foldSrc2.some((m) => m.id === "acp_summary_b1"),
+        "fold-2's replay input carries carrier b1");
     const res2 = kernel.applyCompression({
         messages: foldSrc2 as never,
         state: session.state,
@@ -240,8 +245,12 @@ test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE ca
     const view2 = st.egressStateView(sid);
     const carrier2 = view2.find((r) => r.msgid === "acp_summary_b2");
     assert.ok(carrier2 && typeof carrier2.rid === "number", "carrier b2 booked");
-    assert.ok(carrier2.rid > (carrier1.rid as number),
-        `carrier2 rid ${carrier2.rid} must sit ABOVE carrier1 rid ${carrier1.rid} — fold-1's carrier is in BOTH frontiers (store + byRaw), so the second booking can never re-issue it`);
+    // Exact pin (review B2): both frontiers read 14 at booking 2 (the store
+    // caught up when fold 1's carrier was recorded), so the deterministic
+    // value is carrier1 + 1 — matching tests 1/2's exactly-above discipline
+    // and catching a future off-by-one that skips numbers while staying monotone.
+    assert.equal(carrier2.rid, (carrier1.rid as number) + 1,
+        `carrier2 must land exactly above carrier1 (store + byRaw frontiers both at ${carrier1.rid} at booking 2)`);
     // Both bindings intact (#9004 record-time binding).
     assert.equal(session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(carrier1.rid as number));
     assert.equal(session.state.messageRefs.byRaw["acp_summary_b2"], indexToRef(carrier2.rid as number));
