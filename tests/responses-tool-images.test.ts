@@ -258,6 +258,15 @@ async function testProxy(window: number, run: (url: string, forwarded: RequestBo
 }
 
 test("a persisted partial compression block keeps its summary, correct live image and archived original on raw resends", async () => {
+    // #9443: the fold below is built from a fresh `responsesToCore` projection (content-hash
+    // ids) and its range refs are resolved through `session.state.messageRefs.byRaw`. With the
+    // egress plane ON (default), the proxy stamps session messages as r<rid>, so the fresh
+    // projection's h_ ids never match the session's r<rid> keys and the range can't resolve
+    // (blocksCreated=0). The semantics under test — a persisted partial block keeping its
+    // summary, live image and archived original across resends — are gate-agnostic, so pin the
+    // plane OFF to put both sides in the h_ id space (test isolation, same pattern as #488-B).
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(tmpdir(), "bili-partial-block-"));
     let store = new SessionStore({ enabled: true, dir });
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -328,6 +337,8 @@ test("a persisted partial compression block keeps its summary, correct live imag
             await send(); check();
         }, store);
     } finally {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
         await store.closeQuietlyAsync();
         rmSync(dir, { recursive: true, force: true });
     }
