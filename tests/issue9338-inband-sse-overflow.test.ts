@@ -641,6 +641,7 @@ async function runDirectForward(
         protocol: spec.protocol,
         stream: true,
         compressInjected: false,
+        flowSystem: "",
     };
     const po: ProxyOptions = {
         host: "127.0.0.1", port: 0, upstream: url, routes: {},
