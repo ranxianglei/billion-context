@@ -45,6 +45,17 @@ import {
 } from "./session.js";
 import { log as loggerLog } from "./logger.js";
 
+/** #1567: legacy callers without a native tool-call id get a synthetic id.
+ *  Their resent compress pair is recognized by range as a summary carrier.
+ *  Hosted HERE (not plugin.ts) because the #9570 booking guard below needs
+ *  it to tell forged ids apart from real wire ids, and plugin.ts imports this
+ *  module — the reverse import would be the cycle this module's header rules
+ *  out. Re-exported from plugin.ts for the callers that imported it there. */
+export const PLUGIN_FOLD_CALLID_PREFIX = "plugin_";
+export function isPluginFoldCallId(callId: string | undefined): boolean {
+    return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
+}
+
 /** #7658 wiring 2: the egress op-log snapshot source. An egress-on
  *  session's unified leg is frozen, so once the in-memory raw snapshot is
  *  gone (dropOverCap under BILI_PUBLIC_SNAPSHOT_CAP_BYTES, or a cold
@@ -312,9 +323,14 @@ export function bookEgressCompressFold(args: {
     // echo dedup (binding by the WIRE id) would silently miss it and birth a
     // duplicate. Such folds keep the pre-#9570 behavior: no receipt booked.
     // Decoupling the wire id from the display marker is a separate change.
-    const syntheticMarkerId = typeof args.toolCallId === "string"
-        && args.toolCallId.startsWith(EXTERNAL_SUMMARY_CALL_ID_PREFIX);
-    const receiptId = typeof args.toolCallId === "string" && args.toolCallId.length > 0 && !syntheticMarkerId
+    // The SAME family covers the plugin channel's #1567 legacy forge: when
+    // the host supplies no native tool-call id, plugin.ts mints
+    // `plugin_<ts36>` (PLUGIN_FOLD_CALLID_PREFIX) — also no wire identity
+    // (the echo carries the host's real tool_use id), so those folds keep the
+    // pre-#9570 behavior too.
+    const syntheticCallId = typeof args.toolCallId === "string"
+        && (args.toolCallId.startsWith(EXTERNAL_SUMMARY_CALL_ID_PREFIX) || isPluginFoldCallId(args.toolCallId));
+    const receiptId = typeof args.toolCallId === "string" && args.toolCallId.length > 0 && !syntheticCallId
         ? `bili_compress_receipt_${args.toolCallId}`
         : undefined;
     const preFoldView = receiptId === undefined ? [] : foldStore.egressStateView(session.id);

@@ -12,9 +12,9 @@ import { EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egr
 import { EgressFullTableLoadError, EgressStateCorruptError } from "./storage/egress-state.js";
 import { stampFlowNumbers } from "./server/egress-lane-io.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
-import { egressOpLogSource } from "./egress-fold-booking.js";
+import { egressOpLogSource, PLUGIN_FOLD_CALLID_PREFIX, isPluginFoldCallId } from "./egress-fold-booking.js";
 export { egressOpLogSource };
-export { dropRedundantFoldCarriers } from "./egress-fold-booking.js";
+export { dropRedundantFoldCarriers, isPluginFoldCallId } from "./egress-fold-booking.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
@@ -182,15 +182,11 @@ export const PLUGIN_PURPOSE_CONVERSATION = "conversation";
 
 const PLUGIN_PROTOCOL_VERSION = 1;
 
-/** #1567: legacy callers without a native tool-call id get a synthetic id.
- *  Their resent compress pair is recognized by range as a summary carrier. */
-const PLUGIN_FOLD_CALLID_PREFIX = "plugin_";
-export function isPluginFoldCallId(callId: string | undefined): boolean {
-    return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
-}
-
 // #9373 dropRedundantFoldCarriers moved to ./egress-fold-booking.ts (#9501
-// chokepoint); re-exported near the imports for callers that imported it here.
+// chokepoint); #1567 PLUGIN_FOLD_CALLID_PREFIX / isPluginFoldCallId moved
+// there too (#9570: the booking guard needs them, and this module imports
+// the other way — no cycle). Both re-exported near the imports for callers
+// that imported them here.
 
 // #7497: line-format compress args header — "m00150–m0220 optional topic" per
 // the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry

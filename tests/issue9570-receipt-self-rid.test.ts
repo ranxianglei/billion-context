@@ -341,6 +341,33 @@ test("#9570 synthetic marker id (external-summary / preflight external-fold): th
     assert.ok(receiptText.includes("<bili-anchor rid="), "the returned receipt still carries an anchor");
 });
 
+test("#9570 plugin-forged legacy call id (plugin_<ts36>): the receipt is NOT booked — same non-wire-identity family as the synthetic markers", { timeout: 60_000 }, () => {
+    // The plugin channel (#1567) mints `plugin_<ts36>` when the host supplies
+    // no native tool-call id (plugin.ts). It is NOT a wire identity either:
+    // the echo carries the host's real tool_use id, so an echo-dedup binding
+    // by the forged id would never match and would birth a duplicate
+    // tool_result. The booking guard skips those too — the fold keeps the
+    // pre-#9570 behavior (carrier booked, no receipt row).
+    const { st, sid, config, session } = setup();
+    const preView = st.egressStateView(sid);
+    const lastPreRid = Math.max(...preView.map((r) => r.rid ?? 0));
+
+    const receiptText = bookEgressCompressFold({
+        session,
+        config,
+        core: kernel,
+        receiptText: RECEIPT,
+        toolCallId: "plugin_m1abc2def3",
+    });
+
+    const view = st.egressStateView(sid);
+    assert.ok(!view.some((r) => typeof r.msgid === "string" && r.msgid.startsWith("bili_compress_receipt_")),
+        "no receipt row was booked under a plugin-forged call id");
+    assert.ok(view.some((r) => r.type === "acp_summary"), "the fold delta still booked");
+    assert.equal(readLastAnchorRid(sid), lastPreRid, "the anchor names the last live row (pre-#9570 behavior)");
+    assert.ok(receiptText.includes("<bili-anchor rid="), "the returned receipt still carries an anchor");
+});
+
 test("#9570 echo dedup: the client's echoed receipt binds back onto the booked row by toolCallId — no duplicate tool_result", { timeout: 60_000 }, () => {
     // Without this binding the echo (carrying the host's own part id, never
     // the booked msgid) would flow to the diff as a NEW row → a duplicate
