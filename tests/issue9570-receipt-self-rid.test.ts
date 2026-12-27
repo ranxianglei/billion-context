@@ -313,6 +313,34 @@ test("#9570 no toolCallId (internal folds): the receipt is NOT booked and nothin
     assert.ok(receiptText.includes("<bili-anchor rid="), "the returned receipt still carries an anchor");
 });
 
+test("#9570 synthetic marker id (external-summary / preflight external-fold): the receipt is NOT booked — a synthetic id is not a wire identity", { timeout: 60_000 }, () => {
+    // The external-summary chain (external-summary-compress.ts:150) and the
+    // preflight external-fold path (preflight.ts:2729) overwrite compressCallId
+    // with a synthetic display-only marker id (external-summary-<uuid>). The
+    // booking guard must refuse those: a receipt booked under a synthetic id
+    // would be a tool_result matching NO tool_use on the wire (strict upstream
+    // pair validation 400s), and the echo dedup (binding by the WIRE id) would
+    // miss it and birth a duplicate. These folds keep the pre-#9570 behavior.
+    const { st, sid, config, session } = setup();
+    const preView = st.egressStateView(sid);
+    const lastPreRid = Math.max(...preView.map((r) => r.rid ?? 0));
+
+    const receiptText = bookEgressCompressFold({
+        session,
+        config,
+        core: kernel,
+        receiptText: RECEIPT,
+        toolCallId: "external-summary-550e8400-e29b-41d4-a716-446655440000",
+    });
+
+    const view = st.egressStateView(sid);
+    assert.ok(!view.some((r) => typeof r.msgid === "string" && r.msgid.startsWith("bili_compress_receipt_")),
+        "no receipt row was booked under a synthetic marker id");
+    assert.ok(view.some((r) => r.type === "acp_summary"), "the fold delta still booked");
+    assert.equal(readLastAnchorRid(sid), lastPreRid, "the anchor names the last live row (pre-#9570 behavior)");
+    assert.ok(receiptText.includes("<bili-anchor rid="), "the returned receipt still carries an anchor");
+});
+
 test("#9570 echo dedup: the client's echoed receipt binds back onto the booked row by toolCallId — no duplicate tool_result", { timeout: 60_000 }, () => {
     // Without this binding the echo (carrying the host's own part id, never
     // the booked msgid) would flow to the diff as a NEW row → a duplicate

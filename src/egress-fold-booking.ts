@@ -20,6 +20,7 @@
  * plugin handler share one implementation with no import cycle.
  */
 import { type CompressionCore, type Config, type CoreMessage, highestUsedIndex } from "acp-kernel";
+import { EXTERNAL_SUMMARY_CALL_ID_PREFIX } from "./external-summary-marker.js";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID, buildFoldDeltaOps, recordEgressFoldDelta } from "./storage/egress-record.js";
@@ -170,7 +171,9 @@ export function bookEgressCompressFold(args: {
      *  anchor block below names the receipt ITSELF. Optional: internal folds
      *  (preflight tier-distill, external summaries without a wire id) carry no
      *  wire call id and keep the pre-#9570 behavior (receipt handed back, not
-     *  booked) — never fabricate an identity (rule 0). */
+     *  booked) — never fabricate an identity (rule 0). Synthetic marker ids
+     *  (`external-summary-<uuid>`) are NOT wire identities and are also not
+     *  booked — see the receiptId guard below. */
     toolCallId?: string;
 }): string {
     const { session, core } = args;
@@ -297,7 +300,21 @@ export function bookEgressCompressFold(args: {
     // the retirement rule narrows (issue #9583), the un-echoed tool-call
     // survives the dry-run and receipt booking activates with ZERO follow-up
     // edits here.
-    const receiptId = typeof args.toolCallId === "string" && args.toolCallId.length > 0
+    // The receipt's identity must be the tool's REAL WIRE toolCallId — that is
+    // what the client echoes back and what the echo-dedup binding keys on. The
+    // external-summary chain (external-summary-compress.ts:150) and the
+    // preflight external-fold path (preflight.ts:2729) OVERWRITE compressCallId
+    // with a synthetic display-only marker id (`external-summary-<uuid>` —
+    // external-summary-marker.ts: "The kernel never parses compressCallId —
+    // this prefix is display-only metadata"). Booking under a synthetic id
+    // would put a tool_result in the ledger whose toolCallId matches NO
+    // tool_use on the wire (strict upstream pair validation 400s), and the
+    // echo dedup (binding by the WIRE id) would silently miss it and birth a
+    // duplicate. Such folds keep the pre-#9570 behavior: no receipt booked.
+    // Decoupling the wire id from the display marker is a separate change.
+    const syntheticMarkerId = typeof args.toolCallId === "string"
+        && args.toolCallId.startsWith(EXTERNAL_SUMMARY_CALL_ID_PREFIX);
+    const receiptId = typeof args.toolCallId === "string" && args.toolCallId.length > 0 && !syntheticMarkerId
         ? `bili_compress_receipt_${args.toolCallId}`
         : undefined;
     const preFoldView = receiptId === undefined ? [] : foldStore.egressStateView(session.id);
