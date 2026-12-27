@@ -1002,7 +1002,7 @@ test("assemble(#9496): dead fork stamp + LIVE issued anchor -> falls back to the
     assert.ok(v !== null, "a live issued anchor recovers the cut (no throw)");
     assert.equal(v.seedCount, 2, "cut fell back to the issued anchor rid 2");
     assert.equal(v.tailCount, 2, "tail starts AT the fork element (its dead row is not in the seed)");
-    const texts = v.core.map((m) => m.text);
+    const texts = v.core.map((m) => m.text ?? "");
     assert.ok(texts.some((t) => t.includes("discarded partial reply")), "the discarded partial content RE-ENTERS (re-books) - IMPORTANT-1, not silently dropped");
     assert.ok(texts.some((t) => t.includes("world")), "the issued row content is in the seed");
     assert.ok(texts.some((t) => t.includes("third")), "the new user turn is in the tail");
