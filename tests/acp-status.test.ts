@@ -119,7 +119,7 @@ test("#389: same-turn loop — acp_status after compress in one round shows live
     globalThis.fetch = (async () => new Response(refetch, { status: 200, headers: { "content-type": "text/event-stream" } })) as typeof fetch;
     try {
         const chunks: Buffer[] = [];
-        for await (const chunk of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter(), buildCompressSystemPrompt())) {
+        for await (const chunk of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter())) {
             chunks.push(chunk);
         }
         const out = Buffer.concat(chunks).toString("utf8");

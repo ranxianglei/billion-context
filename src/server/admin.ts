@@ -23,6 +23,7 @@ import { getUpdateVisibility, updateBannerPayload } from "../update-notes.js";
 import { clearPinAction, installVersionAction, pinCurrentAction, triggerManualCheck, updateActionsAvailable, updateStateSnapshot } from "./update-actions.js";
 import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
+import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
 import { readSessionGateFlag, validGateSessionId, writeSessionGateFlag } from "./dsh-session-gate-store.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
@@ -793,6 +794,19 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             // no rows" is what the lane reads as "was reset".
             const hadLog = store.egressStateMaxSeq(parsed.sessionId) > 0;
             store.deleteEgressOps(parsed.sessionId);
+            // #9496: the issued-anchor ext (egress:lastAnchorRid) names a ledger
+            // row this reset just wiped. Leaving it set wedges stripping clients
+            // into a permanent 500 loop (anchor-lost probe -> stale cut rid ->
+            // hard fail on every retry — the reset contract "the next turn starts
+            // fresh from what the client sends" is violated). A reset genuinely
+            // invalidates the anchor: clear it so the next turn re-bootstraps.
+            // The empty-ledger guard in tryAssembleIncrView is the backstop if
+            // this delete ever fails.
+            try {
+                getStore()?.deleteSessionExt(parsed.sessionId, EGRESS_LAST_ANCHOR_KEY);
+            } catch (extErr) {
+                log("error", "[admin] egress/reset: failed to clear " + EGRESS_LAST_ANCHOR_KEY + " for session=" + parsed.sessionId.slice(0, 12) + "…: " + (extErr instanceof Error ? extErr.message : String(extErr)) + " — the empty-ledger guard in tryAssembleIncrView remains the backstop");
+            }
             const live = peekSession(parsed.sessionId);
             if (live) {
                 delete live.metadata["egressFlowUnreadable"];

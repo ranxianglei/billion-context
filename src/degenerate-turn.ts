@@ -9,6 +9,15 @@ import type { TagEchoFilterStats } from "./loop/tag-echo-filter.js";
 // rare and equally confusing to an agentic client, so it warns too. Callers
 // gate on their wire's own state (reason seen, tool calls emitted, thinking
 // presence) and feed the filter's lifetime text accounting.
+//
+// #9413 known gap: the plugin passthrough pipes (src/plugin.ts) stamp
+// zero-output terminal turns (session-self-heal.ts noteZeroOutputTurn) so
+// self-heal never counts a round the model never got to act on. The loop
+// adapters calling this module are pure stream parsers with no session
+// reference, so proxy-lane degenerate rounds still count toward the
+// nudge-idle streak — deliberate: threading a session through the adapter
+// API is a separate refactor, and the nudge-idle suppression that matters
+// fires on the plugin lanes.
 interface TurnOutcome {
     /** Wire-native reason observed (stop_reason / finish_reason / status), if any. */
     reason: string | undefined;

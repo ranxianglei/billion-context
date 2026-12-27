@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -12,6 +18,7 @@ import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persi
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { LEADING_ACP_TAG_RE } from "../src/storage/egress-record.ts";
 import { HANDOFF_REPLY_MAX_BYTES } from "../src/server/handoff-response.ts";
+import { ANCHOR_TAG_STRIP_RE } from "../src/server/egress-anchor.ts";
 
 const model = "gpt-test";
 const echo = "\x3cacp tokens=\"3\" type=\"text\"\x3em99999\x3c/acp\x3e";
@@ -63,7 +70,18 @@ const cases = [
 ] as const;
 
 // Parse the provider wire independently of the server's capture/serialization.
+// #9336/#9036/#9041: the wire now carries a trailing <bili-anchor rid="N">
+// fork-point marker — its own frame in SSE, appended to the content in JSON.
+// This test asserts citation/prose persistence, NOT the anchor (which has its
+// own coverage: issue9336-nonstream-anchor, issue9041-client-anchor,
+// egress-anchor-9036). Strip it at this single extraction point: an anchor-only
+// SSE frame becomes "" and the .filter(Boolean) at the read() call site drops
+// it, restoring the exact pre-anchor frame sequence the assertions below expect.
 function visible(wire: string, frame: Record<string, unknown>): string[] {
+    return visibleRaw(wire, frame).map((s) => s.replace(ANCHOR_TAG_STRIP_RE, ""));
+}
+
+function visibleRaw(wire: string, frame: Record<string, unknown>): string[] {
     switch (wire) {
         case "openai": {
             const ch = (frame.choices as { delta?: { content?: string }; message?: { content?: string } }[])?.[0];
@@ -81,8 +99,12 @@ function visible(wire: string, frame: Record<string, unknown>): string[] {
             if (typeof frame.delta === "string") return [frame.delta];
             if (typeof frame.text === "string") return [frame.text];
             if (frame.part) return [(frame.part as { text: string }).text];
-            if (frame.item) return (frame.item as typeof item).content.map((p) => p.text);
-            return ((frame.response ?? frame) as typeof response).output?.flatMap((i) => i.content.map((p) => p.text)) ?? [];
+            // #9470: the reply-end wire anchor now rides a reasoning item (a
+            // summary carrier), not a message item (a content carrier). Reasoning
+            // items carry no `content`, so guard the access — they hold the anchor
+            // (stripped by `visible` above), never citation prose.
+            if (frame.item) return ((frame.item as { content?: { text: string }[] }).content ?? []).map((p) => p.text);
+            return ((frame.response ?? frame) as { output?: { content?: { text: string }[] }[] }).output?.flatMap((i) => (i.content ?? []).map((p) => p.text)) ?? [];
         }
     }
 }

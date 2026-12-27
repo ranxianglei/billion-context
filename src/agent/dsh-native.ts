@@ -60,7 +60,8 @@ import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
 import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
-import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
+import { dshContextTabEnabled, dshContextTabLabel, guardrailRepetition, limitsDecodedBytes } from "../knobs.js";
+import { createIdenticalCallGuard } from "./tool-guardrails.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
 import { INLINE_ORIGIN } from "./inline-origin.js";
@@ -998,6 +999,53 @@ export async function rotatePinnedStaleProxy(origin: string): Promise<boolean> {
     }
 }
 
+// #9415: identical-call loop breaker for THIS lane. The pi/omp lane gets
+// guardrails.repetition through wireToolGuardrails' tool_call/tool_result
+// events; this lane registers tools directly and never fires those events, so
+// without this the knob was dead here (issue #9415: one turn burned 655
+// identical refused compress calls over 3h). Same tracker/thresholds/config
+// as the pi lane: warn from the 3rd consecutive identical call, final refusal
+// at the 5th, refusal of every further identical call after that.
+//
+// Terminal-action divergence: the pi lane kills the turn (ctx.abort()) at the
+// abort threshold. This lane's tool execute has no turn-kill primitive
+// (PluginContext exposes no abort equivalent), so abort-level actions
+// CONVERGE TO CONTINUED REFUSAL: the identical call is blocked for the rest
+// of the session until ANY argument changes or the tool switches. The loop
+// still breaks — the identical call simply never executes again.
+//
+// Config resolution: guardrailRepetition() is read ONCE here at module load
+// (the pi lane re-resolves per plugin bootstrap). A hot config reload of
+// guardrails.repetition therefore needs a process restart to take effect on
+// this lane — documented, not silently divergent.
+//
+// Tracker lifecycle: per-session trackers are created lazily and never
+// disposed — this lane's PluginContext surface exposes no session-destroyed
+// event (the pi lane disposes its trackers on session_shutdown). The map is
+// bounded by the number of distinct sessions in the process lifetime and each
+// entry is small (counters + last fingerprint), so growth is negligible; a
+// resumed session intentionally keeps its count rather than resetting the
+// breaker mid-loop.
+let identicalCallGuard = createIdenticalCallGuard({ repetition: guardrailRepetition() });
+
+/** Test hook: re-resolve the guard (config may have changed since module load). */
+export function _resetIdenticalCallGuardForTest(): void {
+    identicalCallGuard = createIdenticalCallGuard({ repetition: guardrailRepetition() });
+}
+
+// dsh-honest notice text: the pi lane's abort notice claims "The turn has been
+// aborted", which is false here (no turn-kill primitive) — these texts state
+// what actually happens on this lane (continued refusal).
+function repetitionWarnNotice(toolName: string, count: number): string {
+    return `\n\n[ACP guardrail: WARNING — you have issued ${count} CONSECUTIVE identical \`${toolName}\` calls in quick succession (same tool, equivalent arguments — key order aside). If nothing changed since the last result, re-issuing this exact call will not help; if you are deliberately waiting/polling external state, one LONGER wait beats repeated short polls. Identical calls escalate to a hard refusal if repeated.]`;
+}
+function repetitionRefuseNotice(toolName: string, count: number): string {
+    return `[ACP guardrail: REFUSED — you issued ${count} consecutive identical \`${toolName}\` calls in quick succession (equivalent arguments, key order aside). This call was refused and NOT executed. FINAL WARNING: if the very next call is identical again, EVERY identical call will be refused for the rest of this session. If you were waiting/polling external state, issue ONE longer wait instead (larger duration argument) or stop and report to the user. Changing the tool or ANY argument restarts the count.]`;
+}
+function repetitionBlockNotice(toolName: string, count: number): string {
+    return `[ACP guardrail: BLOCKED — you issued ${count} consecutive identical \`${toolName}\` calls in quick succession despite the final refusal. This call was refused and NOT executed. This lane keeps refusing EVERY identical call for the rest of the session — changing ANY argument or switching tools is the only way through. You MUST change strategy: use different arguments, a different tool, or stop and report to the user. Do not re-issue the identical call.]`;
+}
+
 function toolDefinition(tool: ManifestTool): ToolDefinition {
     return {
         name: tool.name,
@@ -1021,11 +1069,32 @@ function toolDefinition(tool: ManifestTool): ToolDefinition {
             if (!gateAllowsSession(sid)) {
                 throw new Error("ACP is disabled for this session");
             }
-            const out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
+            // #9415: identical-call loop breaker (see identicalCallGuard above).
+            const outcome = identicalCallGuard.note(sid, tool.name, args, exec.callId);
+            if (outcome.block) {
+                // note() already cleaned the pending start; the refusal IS the
+                // action — the call never reaches the proxy.
+                throw new Error(outcome.action === "final-refuse"
+                    ? repetitionRefuseNotice(tool.name, outcome.count)
+                    : repetitionBlockNotice(tool.name, outcome.count));
+            }
+            let out: Awaited<ReturnType<typeof forwardTool>>;
+            try {
+                out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
+            } finally {
+                // Feed the duration back: a legitimately slow identical call
+                // (>=5s, e.g. long polling) restarts the run — same evidence
+                // the pi lane collects from tool_result (#5225). The failure
+                // path feeds too: a fast failure carries no duration evidence.
+                identicalCallGuard.complete(sid, exec.callId);
+            }
+            // warn level: the call ran; append the trailing notice (the pi lane
+            // appends it to the tool_result — same escalation semantics).
+            const text = outcome.action === "warn" ? `${out.text}${repetitionWarnNotice(tool.name, outcome.count)}` : out.text;
             // #2204: dsh tool results are plain strings — a business failure
             // throws so the host renders an error, not success text.
-            if (out.failed) throw new Error(out.text);
-            return out.text;
+            if (out.failed) throw new Error(text);
+            return text;
         },
     };
 }

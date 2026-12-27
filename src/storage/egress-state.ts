@@ -858,10 +858,12 @@ export function buildReconcileOps(
  *
  *  Per-row upsert SEMANTICS, batched execution: the caller appends the whole
  *  op list in ONE transaction (egressAppendTurn / egressAppendFold), never one
- *  DB round-trip per row. The rid allocation + the two binding guards (#8841
- *  direction, #8841 fork cutoff) mirror diffEgressView exactly so the two
- *  paths can never diverge on WHICH row a rid binds. #9013 retired the third
- *  (msgid agreement) — the rid is the sole identity on both paths. */
+ *  DB round-trip per row. The rid allocation + the binding guard (#8841
+ *  direction) mirror diffEgressView exactly so the two paths can never
+ *  diverge on WHICH row a rid binds. #9013 retired msgid agreement (the rid
+ *  is the sole identity); #9350 retired the #8841 fork cutoff — inert for
+ *  forks since #9302 made them membership-based, and its only live effect was
+ *  rejecting a booked echo's re-entry on an anchor-less resend. */
 export function upsertEgressRows(
     prev: EgressViewRow[],
     next: EgressViewRow[],
@@ -901,28 +903,23 @@ export function upsertEgressRows(
         if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid >= 1) prevFrontierRid = r.rid;
     }
     const prevByRid = new Map<number, EgressViewRow>();
-    // #9014: view position of each addressable prev row. The fork cutoff is
-    // evaluated BY POSITION, not by numeric rid: egress_base_rid (the tail)
-    // deliberately skips higher-numbered mid-view rows — fold carriers,
-    // re-inserted rows — that sit EARLIER in the view, so a numeric
-    // `existing.rid <= cut` rejects them and re-mints them every turn.
-    const prevPosByRid = new Map<number, number>();
-    for (const [pi, r] of prev.entries()) {
+    for (const r of prev) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             if (prevSystem === undefined) prevSystem = r;
         } else if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
             prevByRid.set(r.rid, r);
-            prevPosByRid.set(r.rid, pi);
         }
     }
     const consumed = new Set<number>();
     const ops: EgressOp[] = [];
     let last: number | null = null;
-    // #9014: the #8841 fork cutoff row's view position (undefined when the
-    // cutoff row is not in prev — retired — and the numeric compare is the
-    // fallback inside the bind guard).
-    const cut = opts?.matchCutoffRid;
-    const cutPos = cut !== undefined && cut >= 1 ? prevPosByRid.get(cut) : undefined;
+    // #9350: the #8841/#9014 fork cutoff (matchCutoffRid) is REMOVED from this
+    // bind leg — see the note in ingressEgressRows. #9302 made forks
+    // membership-based (a child's egress_base_rid is NULL, so the gate was
+    // inert there); on a normal session the gate rejected the res echo a raw
+    // client replays and re-minted it every turn (#9350). Binding now relies on
+    // dirOk plus the content-confirm and armed U-gate. `opts` is retained for
+    // signature compatibility; matchCutoffRid is no longer read here.
     for (const r of next) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             // System row (rid 0): the positional carrier, never retired. A
@@ -971,9 +968,11 @@ export function upsertEgressRows(
             // consistent with its rid; a U carries no msgid now. The #8841
             // guards below narrow WHERE a rid may bind — they never create
             // a bind.
-            // #8841: never bind across directions; never bind a fresh row
-            // onto a post-fork-point occurrence (the parent's tail is not
-            // the child's lineage).
+            // #8841: never bind across directions. The #8841 fork-cutoff guard is
+            // GONE (#9350): #9302 made forks membership-based (a child's
+            // egress_base_rid is NULL → the cutoff was already inert at fork
+            // time) and its only live effect was rejecting a booked echo's
+            // re-entry on an anchor-less resend.
             const pd = existing.direction;
             // #9276: a bind keyed by the server-issued r<rid> IS the row's
             // identity (#9013) — the derived direction (an untagged row
@@ -982,17 +981,9 @@ export function upsertEgressRows(
             // row's explicit rid claim. Mirrors ingressEgressRows.
             const bindById = r.rid !== undefined;
             const dirOk = bindById || pd === undefined || r.direction === undefined || pd === r.direction;
-            // #9014: the #8841 fork cutoff is evaluated BY VIEW POSITION, not by
-            // numeric rid. egress_base_rid (the tail) deliberately skips
-            // higher-numbered mid-view rows — fold carriers, re-inserted rows —
-            // that sit EARLIER in the view, so a numeric `existing.rid <= cut`
-            // rejects them and re-mints them every turn. cutPos = the cutoff
-            // row's view position; a row at or before it binds. When the cutoff
-            // row is not in prev (retired), the numeric compare is the fallback.
-            const existingPos = prevPosByRid.get(existing.rid!);
-            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number"
-                || (cutPos !== undefined ? existingPos !== undefined && existingPos <= cutPos : existing.rid <= cut);
-            if (dirOk && cutOk) {
+            // #9350: the fork cutoff (cutOk) is gone — see the note above. A
+            // direction-consistent bind takes the row's existing rid.
+            if (dirOk) {
                 const boundRid = existing.rid!;
                 r.rid = boundRid;
                 consumed.add(boundRid);
@@ -1400,6 +1391,177 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
             db.prepare(`UPDATE egress_state SET ${sets.join(", ")} WHERE session_id = ? AND rid = ?`).run(...params, sessionId, op.rid);
         }
     }
+}
+
+
+/** #9302 fork standardization: convert a stored egress_flow row back into the
+ *  op that produced it (the inverse of writeFlowOps). I: the payload carries
+ *  {after,tokens,type,role,ts,sysIn?} and the row columns carry rid/msgid/
+ *  part_num/type/direction/bytes. U: the payload carries {role,sysIn?} and
+ *  bytes is the new content (no msgid — #9013, the rid is the sole address).
+ *  D: the payload carries {start,end} (the retired rid range). */
+function flowRowToOp(row: {
+    row_type: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    part_num: number | null;
+    type: string | null;
+    direction: string | null;
+    payload: string;
+    bytes: string | null;
+}): EgressOp {
+    const payload = JSON.parse(row.payload) as Record<string, unknown>;
+    if (row.row_type === "I") {
+        return {
+            type: "I",
+            msgid: row.msgid as string,
+            rid: row.rid as number,
+            after: (payload["after"] as number | null) ?? null,
+            tokens: Number(payload["tokens"]) || 0,
+            typeTag: row.type as string,
+            bytes: row.bytes as string,
+            role: payload["role"] as string | undefined,
+            partNum: row.part_num ?? undefined,
+            ts: payload["ts"] as number | undefined,
+            sysIn: payload["sysIn"] as string | undefined,
+            direction: row.direction === "res" ? "res" : "req",
+        };
+    }
+    if (row.row_type === "U") {
+        return {
+            type: "U",
+            rid: row.rid as number,
+            bytes: row.bytes as string,
+            role: payload["role"] as string | undefined,
+            sysIn: payload["sysIn"] as string | undefined,
+        };
+    }
+    return { type: "D", start: Number(payload["start"]), end: Number(payload["end"]) };
+}
+
+/** #9302 fork standardization: regenerate a session's materialized egress_state
+ *  by replaying its egress_flow from empty. The state table is a LIVE SNAPSHOT
+ *  of the flow (single source of truth, 7773) — it is never copied or cut
+ *  independently of the flow. A fork's point-cut copies the parent's flow
+ *  prefix (a contiguous op_seq range, so every I anchor resolves) and then
+ *  calls this to rebuild the child's state by I/U/D replay, so the child's
+ *  state is by construction a faithful projection of the child's flow: the
+ *  serving read (egressStateView) and the twin invariant (state.op_seq ==
+ *  MAX(flow I/U op_seq per rid)) both hold without any special-casing.
+ *
+ *  For a fork the caller has copied the parent's flow prefix VERBATIM (the
+ *  parent's op_seq values preserved, no renumbering). The density invariant
+ *  (#7574: no gaps, no single-row deletes - the only DELETE FROM egress_flow is
+ *  whole-session cleanup) guarantees the prefix is contiguous 1..W, so applying
+ *  the ops with firstOpSeq=1 lands each state row back on the parent's op_seq of
+ *  the I/U op that last wrote it. If the prefix ever had a gap, the child's twin
+ *  check (assertStateTwinOfFlow) throws loudly on the next serving read - never
+ *  silent (rule 0). The caller must have cleared the child's egress_state first
+ *  (the fork DELETEs it); this builds it from nothing. */
+export function rebuildEgressStateFromFlow(db: SqliteDatabase, sessionId: string, nowMs: number): void {
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes
+               FROM egress_flow
+              WHERE session_id = ?
+              ORDER BY op_seq ASC`,
+        )
+        .all(sessionId) as {
+        row_type: "I" | "D" | "U";
+        rid: number | null;
+        msgid: string | null;
+        part_num: number | null;
+        type: string | null;
+        direction: string | null;
+        payload: string;
+        bytes: string | null;
+    }[];
+    if (rows.length === 0) return;
+    const ops: EgressOp[] = rows.map(flowRowToOp);
+    // applyOpsToState applies the ops straight to egress_state (its `stamped`
+    // argument is unused by the function — it applies, it does not read back).
+    applyOpsToState(db, sessionId, ops, [], 1, nowMs);
+}
+
+/** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a
+ *  client-supplied anchor {rid?, time?}. rid WINS when both are present
+ *  (a rid is the ledger's exact one-shot identity; a timestamp only
+ *  approximates a position). Returns the op_seq to fork at, or null when
+ *  the anchor matches nothing (stale - the caller fails loud, never
+ *  silently repositions).
+ *
+ *  rid -> the message's BIRTH I-op op_seq (the single I row that created
+ *  it; a rid is immutable and is never renumbered, #9013). Birth - not the
+ *  last write - is the correct watermark: a U edit on the anchor (reasoning
+ *  reclaim, a system change) can land at an op_seq ABOVE later tail rows,
+ *  so MAX(op_seq WHERE rid) would inflate the watermark past the tail and
+ *  leak it into the child (the #9302 review-B1 shape). The birth op_seq is
+ *  a clean historical point: flow <= birth reproduces the conversation as
+ *  it stood when the anchor arrived, excluding the anchor's own later edits
+ *  and everything after it. (To fork at a LATER state, pass a higher
+ *  op_seq / time, or fork-to-now.)
+ *  time -> MAX(op_seq) of flow rows with created_at <= time. */
+export function egressResolveForkOpSeq(
+    db: SqliteDatabase,
+    sessionId: string,
+    anchor: { rid?: number; time?: number },
+): number | null {
+    if (anchor.rid !== undefined) {
+        // Birth I-op: each rid has exactly one I row (immutable, never
+        // renumbered). ORDER BY op_seq LIMIT 1 is defensive; the I row is
+        // unique per rid in a well-formed ledger.
+        const row = db
+            .prepare(
+                `SELECT op_seq AS m FROM egress_flow
+                  WHERE session_id = ? AND rid = ? AND row_type = 'I'
+                  ORDER BY op_seq LIMIT 1`,
+            )
+            .get(sessionId, anchor.rid) as { m: number | null } | undefined;
+        return row?.m ?? null;
+    }
+    if (anchor.time !== undefined) {
+        const row = db
+            .prepare(
+                `SELECT MAX(op_seq) AS m FROM egress_flow
+                  WHERE session_id = ? AND created_at <= ?`,
+            )
+            .get(sessionId, anchor.time) as { m: number | null } | undefined;
+        return row?.m ?? null;
+    }
+    return null;
+}
+
+/** #9355 op_seq fork: replay the parent's flow PREFIX (op_seq <= watermark)
+ *  into a view - the conversation as it stood at the fork point. Pure
+ *  in-memory replay from an empty view (egressReplay); the contiguous prefix
+ *  keeps every I's anchor resolvable. This is the IN-MEMORY source for the
+ *  fork route's child construction; the DB-level child state is rebuilt
+ *  separately by egressForkAtOpSeq. */
+export function egressConversationAtOpSeq(
+    db: SqliteDatabase,
+    sessionId: string,
+    watermark: number,
+): EgressViewRow[] {
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes
+               FROM egress_flow
+              WHERE session_id = ? AND op_seq <= ?
+              ORDER BY op_seq ASC`,
+        )
+        .all(sessionId, watermark) as {
+        row_type: "I" | "D" | "U";
+        rid: number | null;
+        msgid: string | null;
+        part_num: number | null;
+        type: string | null;
+        direction: string | null;
+        payload: string;
+        bytes: string | null;
+    }[];
+    if (rows.length === 0) return [];
+    const ops: EgressOp[] = rows.map(flowRowToOp);
+    return egressReplay([], ops, sessionId);
 }
 
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that

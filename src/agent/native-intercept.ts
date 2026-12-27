@@ -17,7 +17,7 @@ import { promptMassOfWireBody } from "./prompt-mass.js";
 import * as pfChannel from "./pf-channel.js";
 import { probeLiveness, type LivenessVerdict } from "../liveness.js";
 import { BILI_PASSTHROUGH_HEADER, CALIBRATED_TEXT_TOKEN_RATIO, MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
-import { DSH_COMPACT_HEADER, DSH_COMPACTION_MARKER_SNIFFS, dshCompactHeaderDeclared, isDshCompactionCall } from "../server/dsh-compaction-guard.js";
+import { DSH_COMPACT_HEADER, DSH_COMPACTION_MARKER_SNIFFS, dshCompactHeaderDeclared, isDshCompactionCallDecisive } from "../server/dsh-compaction-guard.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, encodeApigCredential, inboundSignedScheme, recordSignedRefusal, resignEnabled, resignPassthroughEnabled, signedRefusal } from "../apig-resign.js";
 
 /** #2924: takeover-gate verdict. `true` claims the request; `false` keeps the
@@ -1866,7 +1866,9 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // own x-deepseek-harness-compact: 1 adapter header) refuses with no
             // body read at all; otherwise only a MARKER-DECISIVE call refuses
             // (final user message starts with a tracked COMPACTION_INSTRUCTION
-            // via isDshCompactionCall — quoting the directive mid-body,
+            // via isDshCompactionCallDecisive — the codex-shared 0.3.0 wording
+            // is not decisive on the Responses wire, #9389 — quoting the
+            // directive mid-body,
             // Google/custom wires, and UNdeclared unreadable/stream bodies keep
             // today's direct semantics exactly; fail-open per #2496/#4912).
             // Routed /bili/ dispatches are excluded — they still reach a bili
@@ -1904,7 +1906,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                             } catch {
                                 parsed = undefined;
                             }
-                            decisive = parsed !== undefined && isDshCompactionCall(hint, parsed);
+                            decisive = parsed !== undefined && isDshCompactionCallDecisive(hint, parsed);
                         }
                         if (decisive) {
                             const basis = declaredCompact ? `declared ${DSH_COMPACT_HEADER} header` : "final user message = COMPACTION_INSTRUCTION";

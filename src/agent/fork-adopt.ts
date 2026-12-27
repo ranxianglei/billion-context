@@ -31,7 +31,7 @@ import { ACP_NAME_ALT } from "../loop/tag-echo-filter.js";
  * and fold reconcile settles the inherited folds (#3741) — but the child
  * loses the verified-prefix fast path (publicForkPrefix stays false, so the
  * side-lane heuristics keep their say) and pays one unfolded first request.
- * The parity is pinned by tests/dsh-fork-adopt.test.ts against the exported
+ * The parity is pinned by tests/fork-pure-functions.test.ts against the exported
  * plugin.ts hash.
  *
  * RESPONSES PIPELINE PARITY CONTRACT: the forkResponses* functions below are
@@ -77,6 +77,12 @@ type SnapshotResponse = {
     parentRevision?: string;
     orderHash?: string;
     orderedMessages?: ForkIdentity[];
+    // #9355: egress-plane ledger fields. orderedRids[i] is the ledger rid of
+    // orderedMessages[i]; timestamps[rawId] is the message's first-observed
+    // wall clock (epoch ms). Both absent on a non-egress snapshot, which then
+    // cannot be anchored and the caller degrades.
+    orderedRids?: number[];
+    timestamps?: Record<string, number>;
     messages?: unknown;
 };
 
@@ -398,7 +404,7 @@ export function resolveForkBranchPoint(
     return { count, via, cappedByBoundary };
 }
 
-function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[] } | null {
+function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; orderedMessages: ForkIdentity[]; messages?: SnapshotMessageRow[]; orderedRids?: number[]; timestamps?: Record<string, number> } | null {
     if (raw === null || typeof raw !== "object") return null;
     const snap = raw as SnapshotResponse;
     if (typeof snap.parentRevision !== "string" || typeof snap.orderHash !== "string" || !Array.isArray(snap.orderedMessages)) return null;
@@ -423,7 +429,29 @@ function snapshotOf(raw: unknown): { parentRevision: string; orderHash: string; 
         }
         if (valid) messages = rows;
     }
-    return { parentRevision: snap.parentRevision, orderHash: snap.orderHash, orderedMessages: snap.orderedMessages, messages };
+    // #9355: egress ledger rids + first-observed timestamps. orderedRids must
+    // be all-safe-integers and parallel to orderedMessages (a non-egress
+    // snapshot carries undefined ledgerSeqs, which fails the check -> the
+    // caller degrades rather than anchoring on a wrong position). timestamps
+    // is a plain object of safe integers; a malformed value drops it (the
+    // client then sends a rid-only anchor, which the resolver keys on anyway).
+    let orderedRids: number[] | undefined;
+    if (Array.isArray(snap.orderedRids) && snap.orderedRids.length === snap.orderedMessages.length && snap.orderedRids.every((r) => typeof r === "number" && Number.isSafeInteger(r))) {
+        orderedRids = snap.orderedRids;
+    }
+    let timestamps: Record<string, number> | undefined;
+    if (snap.timestamps !== null && typeof snap.timestamps === "object" && !Array.isArray(snap.timestamps)) {
+        const rec = snap.timestamps as Record<string, unknown>;
+        const ts: Record<string, number> = {};
+        let tsValid = true;
+        for (const k of Object.keys(rec)) {
+            const v = rec[k];
+            if (typeof v !== "number" || !Number.isSafeInteger(v)) { tsValid = false; break; }
+            ts[k] = v;
+        }
+        if (tsValid) timestamps = ts;
+    }
+    return { parentRevision: snap.parentRevision, orderHash: snap.orderHash, orderedMessages: snap.orderedMessages, messages, ...(orderedRids !== undefined ? { orderedRids } : {}), ...(timestamps !== undefined ? { timestamps } : {}) };
 }
 
 // #2469: error bodies are read BOUNDED — a hostile or misconfigured upstream
@@ -496,9 +524,9 @@ export async function tryForkAdoption(opts: {
     parentConversationId: string;
     childConversationId: string;
     body: unknown;
-    // #6262 principle 1: host-stable message ids aligned to the wire, as the lane's
-    // parity-pinned collector yields them. Length-mismatched or absent → byte track
-    // only (exactly today's behavior).
+    // Host-stable message ids aligned to the wire (legacy #6262 input). The
+    // op_seq fork anchors by ledger rid, so these are no longer sent; the opt
+    // is kept so existing lane callers compile unchanged.
     msgIds?: string[];
     boundary?: ForkBoundary;
     fetchImpl?: typeof fetch;
@@ -506,7 +534,7 @@ export async function tryForkAdoption(opts: {
 }): Promise<ForkAdoptionResult> {
     const doFetch = opts.fetchImpl ?? fetch;
     // #2469: deterministic protocol mismatch ends adoption BEFORE any network
-    // request — retrying can never grow the client's projection capability.
+    // request - retrying can never grow the client's projection capability.
     // Only the google wire lacks a client-side projection today; responses is
     // projected above with pinned parity (#2469 stage 2).
     const wire = detectWireFormat(opts.body);
@@ -515,108 +543,70 @@ export async function tryForkAdoption(opts: {
     }
     const core = chatBodyToCore(opts.body);
     if (core === null || core.length === 0) return { outcome: "degraded", reason: "body unmappable" };
-    // #6262 principle 1: the only check this module performs on msgIds is the
-    // core-alignment length lock — host-pinned parents expose the host ids as
-    // snapshot rawIds, so a misaligned array can never match and the byte track
-    // carries the fork (same outcome as absent).
-    const msgIds = opts.msgIds !== undefined && opts.msgIds.length === core.length ? opts.msgIds : undefined;
     const snapshotUrl = `${opts.base}/__bili/plugin/snapshot?conversationId=${encodeURIComponent(opts.parentConversationId)}`;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-        let snapshot: Awaited<ReturnType<typeof snapshotOf>>;
-        try {
-            const res = await doFetch(snapshotUrl, { signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS) });
-            if (!res.ok) {
-                // #2469: surface the proxy's bounded diagnostics (e.g. 409
-                // SNAPSHOT_UNAVAILABLE + why) instead of hiding them behind a
-                // bare status code.
-                const detail = await readBoundedErrorBody(res);
-                return { outcome: "degraded", reason: `snapshot http ${res.status}${detail.code ? ` ${detail.code}` : ""}${detail.error ? ` (${detail.error})` : ""}` };
-            }
-            snapshot = snapshotOf(await res.json());
-        } catch (err) {
-            return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}` };
+    let snapshot: Awaited<ReturnType<typeof snapshotOf>> = null;
+    try {
+        const res = await doFetch(snapshotUrl, { signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS) });
+        if (!res.ok) {
+            // #2469: surface the proxy's bounded diagnostics (e.g. 409
+            // SNAPSHOT_UNAVAILABLE + why) instead of hiding them behind a bare
+            // status code.
+            const detail = await readBoundedErrorBody(res);
+            return { outcome: "degraded", reason: `snapshot http ${res.status}${detail.code ? ` ${detail.code}` : ""}${detail.error ? ` (${detail.error})` : ""}` };
         }
-        if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed" };
-        // #5509: role+text-first so a folded parent ledger cannot collapse the
-        // match to zero; the host-declared boundary caps the count when its
-        // message is locatable. Both are pure functions of body+snapshot, so a
-        // zero here is terminal by construction (retrying changes nothing).
-        const resolved = resolveForkBranchPoint(core, snapshot, opts.boundary);
-        if (resolved.count === 0) return { outcome: "degraded", reason: opts.boundary !== undefined ? "boundary unresolved (child replay shares no prefix with the parent snapshot)" : "no prefix match" };
-        // #6262 principle 1 (msgid identity track, discussion #6262): when the lane
-        // hands us host-stable message ids, identity outranks bytes. A parent whose
-        // messages were host-pinned carries the host ids AS its snapshot rawIds, so
-        // an id match at a slot whose bytes drifted (the host re-rendered that
-        // message after the parent saw it) does not truncate the prefix — the fork
-        // claim extends to the id-stable length, driftFrom marking where the
-        // role+text/byte stop was. The claimed identities stay the PARENT's (copied
-        // verbatim); the server re-gates every claimed id against its own snapshot
-        // before trusting the drift region. The extension never overrides a
-        // host-declared boundary (#5509) — an explicit fork point outranks the
-        // inferred one. No new id validation here: the lane's collector is the
-        // parity-pinned one, and a length mismatch (wire/core misalignment — part
-        // splits, hoisted system) simply falls back to the byte track.
-        let branchPoint = resolved.count;
-        let driftFrom: number | undefined;
-        let nId = 0;
-        if (msgIds !== undefined && !resolved.cappedByBoundary) {
-            while (nId < msgIds.length && nId < snapshot.orderedMessages.length && msgIds[nId] === snapshot.orderedMessages[nId]!.rawId) nId += 1;
-            if (nId > branchPoint) {
-                branchPoint = nId;
-                driftFrom = resolved.count;
-            }
-        }
-        const prefix = snapshot.orderedMessages.slice(0, branchPoint);
-        const orderHash = branchPoint === snapshot.orderedMessages.length ? snapshot.orderHash : forkOrderHashOf(prefix);
-        const payload: Record<string, unknown> = {
-            protocolVersion: 1,
-            parentConversationId: opts.parentConversationId,
-            childConversationId: opts.childConversationId,
-            parentRevision: snapshot.parentRevision,
-            branchPoint: { messageCount: branchPoint, orderHash },
-            orderedMessages: prefix,
-            idempotencyKey: `fork:${opts.childConversationId}`,
-        };
-        // #6262: send the host ids for the claimed prefix only when EVERY claimed
-        // cell is id-verified client-side (nId >= branchPoint) — a shorter id run
-        // would put unverified ids in the gate's path for no gain. driftFrom rides
-        // only with an extended prefix.
-        if (msgIds !== undefined && nId >= branchPoint) {
-            payload.prefixMsgIds = msgIds.slice(0, branchPoint);
-            if (driftFrom !== undefined) payload.driftFrom = driftFrom;
-        }
-        let res: Response;
-        try {
-            res = await doFetch(`${opts.base}/__bili/plugin/fork`, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(FORK_TIMEOUT_MS),
-            });
-        } catch (err) {
-            return { outcome: "degraded", reason: `fork error ${err instanceof Error ? err.message : String(err)}` };
-        }
-        if (res.status === 201 || res.status === 200) {
-            let replayed = false;
-            try {
-                const parsed = await res.json() as { replayed?: unknown };
-                replayed = parsed.replayed === true;
-            } catch {
-                replayed = false;
-            }
-            opts.log?.(`fork child ${opts.childConversationId} adopted parent ${opts.parentConversationId} at branch point ${branchPoint} (${resolved.via}${resolved.cappedByBoundary ? ", boundary-capped" : ""})${replayed ? " (replayed)" : ""} (#2399/#5509)`);
-            return { outcome: "adopted", branchPoint, replayed };
-        }
-        const code = (await readBoundedErrorBody(res)).code;
-        if (res.status === 409 && code === "PARENT_REVISION_CONFLICT" && attempt === 0) {
-            opts.log?.(`fork for ${opts.childConversationId} hit parent revision conflict, retrying once with a fresh snapshot (#2399)`);
-            continue;
-        }
-        return { outcome: "degraded", reason: `fork http ${res.status}${code ? ` ${code}` : ""}` };
+        snapshot = snapshotOf(await res.json());
+    } catch (err) {
+        return { outcome: "degraded", reason: `snapshot error ${err instanceof Error ? err.message : String(err)}` };
     }
-    return { outcome: "degraded", reason: "parent revision conflict retry exhausted" };
+    if (snapshot === null) return { outcome: "degraded", reason: "snapshot malformed" };
+    // #9355 op_seq fork: the anchor is the LAST message of the prefix the child
+    // inherits. resolveForkBranchPoint finds that count (role+text first, identity
+    // hash fallback, host-declared boundary caps it). The fork point is that
+    // message's ledger rid (+ its first-observed time, when the snapshot carries
+    // it); the server resolves rid -> op_seq and cuts its OWN ledger there. The
+    // old identity-list + byte-gate + msgid-drift track is gone: the rid is the
+    // identity (#9013, never renumbered), so there is nothing to byte-compare and
+    // nothing to drift.
+    const resolved = resolveForkBranchPoint(core, snapshot, opts.boundary);
+    if (resolved.count === 0) return { outcome: "degraded", reason: opts.boundary !== undefined ? "boundary unresolved (child replay shares no prefix with the parent snapshot)" : "no prefix match" };
+    if (snapshot.orderedRids === undefined) return { outcome: "degraded", reason: "snapshot carries no egress ledger rids (non-egress parent cannot be anchored)" };
+    const anchorIdx = resolved.count - 1;
+    const anchorRid = snapshot.orderedRids[anchorIdx];
+    if (typeof anchorRid !== "number") return { outcome: "degraded", reason: "anchor message has no ledger rid" };
+    const anchorRawId = snapshot.orderedMessages[anchorIdx]?.rawId;
+    const anchorTime = anchorRawId !== undefined && snapshot.timestamps !== undefined ? snapshot.timestamps[anchorRawId] : undefined;
+    const forkPoint: { rid: number; time?: number } = { rid: anchorRid };
+    if (typeof anchorTime === "number") forkPoint.time = anchorTime;
+    let res: Response;
+    try {
+        res = await doFetch(`${opts.base}/__bili/plugin/fork`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                parentConversationId: opts.parentConversationId,
+                childConversationId: opts.childConversationId,
+                idempotencyKey: `fork:${opts.childConversationId}`,
+                forkPoint,
+            }),
+            signal: AbortSignal.timeout(FORK_TIMEOUT_MS),
+        });
+    } catch (err) {
+        return { outcome: "degraded", reason: `fork error ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (res.status === 201 || res.status === 200) {
+        let replayed = false;
+        try {
+            const parsed = await res.json() as { replayed?: unknown };
+            replayed = parsed.replayed === true;
+        } catch {
+            replayed = false;
+        }
+        opts.log?.(`fork child ${opts.childConversationId} adopted parent ${opts.parentConversationId} at rid ${anchorRid}${typeof anchorTime === "number" ? ` t=${anchorTime}` : ""} (branch point ${resolved.count}, ${resolved.via}${resolved.cappedByBoundary ? ", boundary-capped" : ""})${replayed ? " (replayed)" : ""} (#9355)`);
+        return { outcome: "adopted", branchPoint: resolved.count, replayed };
+    }
+    const code = (await readBoundedErrorBody(res)).code;
+    return { outcome: "degraded", reason: `fork http ${res.status}${code ? ` ${code}` : ""}` };
 }
-
 const forkCapabilityCache = new Map<string, boolean>();
 
 export function resetForkCapabilityCacheForTest(): void {
@@ -634,11 +624,13 @@ export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch
         const res = await doFetch(`${base}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
         if (!res.ok) return false;
         const manifest = await res.json() as { capabilities?: { fork?: { protocolVersion?: unknown } } };
-        // #2671 Phase 2b: fork protocol v2 proxies advertise protocolVersion 2;
-        // v1 proxies advertise 1. The adoption payload stays v1 during the
-        // transition (the server accepts both), so accept either major here.
+        // #9355: the fork endpoint anchors by forkPoint{rid,time} and rejects any
+        // payload without it regardless of version, so a proxy advertising v1/v2
+        // (pre-#9355) would 400 the payload this client sends. Only an explicit
+        // v3 - the forkPoint protocol - counts as fork-capable; older proxies are
+        // cleanly skipped instead of producing 400 noise.
         const version = manifest.capabilities?.fork?.protocolVersion;
-        const capable = version === 1 || version === 2;
+        const capable = version === 3;
         forkCapabilityCache.set(base, capable);
         return capable;
     } catch {

@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 /**
  * #8920 — the res response carries the record-time acp tag back to the client.
  *
@@ -242,9 +248,15 @@ test("#8936: retrying a failed revision of a saved JSON reply does not allocate 
     });
 
     reply.append("text", "text", " after");
-    assert.equal(reply.save(), rid);
+    // 2026-12-22 ruling (rule 0 — "eg mode: failure is failure"): in eg mode a
+    // reply-recording failure is a hard fault — save() rethrows it instead of the
+    // legacy warn-and-continue. The failed revision must STILL not allocate a
+    // second RID (the invariant this test guards).
+    assert.throws(() => reply.save(), /SIMULATED db fault on update append/, "eg mode: the faulted revision rethrows instead of swallowing");
     assert.equal(faulted, true);
-    assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+    assert.equal(st.egressStateMaxRid?.(session.id), maxRid, "the failed revision allocated no second RID");
+    // Retrying the revision after the transient fault clears completes the fold:
+    // same rid, full text, still no second RID.
     assert.equal(reply.save(), rid);
     assert.equal(reply.citation(), tag);
     const row = st.egressStateView(session.id).find((candidate) => candidate.rid === rid);
@@ -436,8 +448,9 @@ test("#8920-14: interleaved request mid-stream — foldEarly STILL folds the ear
 // response-time fallback fired and RETIRED the early row the wire tag points at —
 // a dangling tag plus the full reply under an unannounced rid. Fix: earlyBound is
 // set only on success, the safety net moved OUT of the try, and non-invariant
-// faults are logged. Here the fold's U-append throws; save() must still return the
-// early rid, the early row must survive, and a later foldEarly() must repair it.
+// faults are logged. Here the fold's U-append throws; under the 2026-12-22 eg
+// ruling ("failure is failure") save() RETHROWS the fault, but the early row must
+// still survive and a later foldEarly() must repair it to full text.
 test("#8920-15: transient db fault during save()'s fold — early row survives under the live wire tag, foldEarly retries to full text", () => {
     const st = openStore();
     const sid = "s-8920-db-fault";
@@ -472,18 +485,26 @@ test("#8920-15: transient db fault during save()'s fold — early row survives u
     try { capRid = reply.save(); } catch (err) { saveThrew = err; }
     if (hadOwn) rec.egressAppendTurn = origAppend;
     else delete rec.egressAppendTurn;
-    // save() swallows the non-invariant fault (best-effort shadow lane) and the
-    // fold's U-append was actually reached.
-    assert.equal(saveThrew, null, "save swallows the transient db fault");
+    // 2026-12-22 ruling (rule 0 — "eg mode: failure is failure"): in eg mode the
+    // transient fold fault is a hard fault — save() RETHROWS it instead of the
+    // legacy warn-and-continue. The MEDIUM-1 invariants still hold: the early row
+    // survives (the response-time fallback that would retire it never runs, because
+    // save() threw before reaching it), and — because earlyBound was NOT set (the
+    // update failed before the success branch) — a later manual foldEarly(), called
+    // after the fault is cleared, repairs the row to full text.
+    assert.ok(saveThrew instanceof Error && /SIMULATED db fault on update append/.test(saveThrew.message), `eg mode: save() rethrew the transient fold fault, got: ${String(saveThrew)}`);
     assert.equal(faulted, true, "the fold's U-append was reached and faulted");
-    // The safety net (now OUTSIDE the try) keeps captureRid = the early rid, so the
-    // response-time fallback never fires and the early row is NOT retired.
-    assert.equal(capRid, earlyRid, "save returns the early rid even after the fold faulted (safety net survives the throw)");
+    // save() threw before returning, so no rid came back from this call.
+    assert.equal(capRid, null, "save() threw before returning a rid (eg hard-fault)");
+    // The early row survives the fold fault (not retired) — the wire tag stays valid.
     const rowAfterSave = st.egressStateView(sid).find((r) => r.rid === earlyRid);
     assert.ok(rowAfterSave !== undefined, "the early row survives the fold fault (not retired) — wire tag stays valid");
-    assert.equal(reply.citation(), tag, "citation() still returns the early tag (ties the wire tag to the row)");
-    // earlyBound was NOT set (the update failed), so the finally's foldEarly() can
-    // retry: with the fault cleared, the fold now completes the row to full text.
+    // earlyBound was NOT set (the U-append threw before the success branch), and
+    // save()'s eg-mode rethrow skipped the response-time safety net (hence
+    // capRid === null above; the early row survives). save() has no finally-fold of
+    // its own — that belongs to runCompressLoop, which this direct save() call never
+    // enters — so the repair is the MANUAL foldEarly() below, called after the fault
+    // is cleared. It completes the row to full text and re-captures the citation tag.
     reply.foldEarly();
     const view = st.egressStateView(sid);
     const row = view.find((r) => r.rid === earlyRid);
@@ -493,6 +514,8 @@ test("#8920-15: transient db fault during save()'s fold — early row survives u
     const rowTag = LEADING_ACP_TAG_RE.exec(rowText)?.[0] ?? null;
     assert.ok(rowTag !== null, "the row carries a leading tag");
     assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
+    // foldEarly() re-captured the citation tag (ties the wire tag back to the row).
+    assert.equal(reply.citation(), tag, "foldEarly re-captured the early tag (ties the wire tag to the row)");
 });
 
 // --- JSON wire: the tag is spliced onto the head of the protocol's text content ---
@@ -585,7 +608,7 @@ function openaiSse(text: string): ReadableStream<Uint8Array> {
 
 async function drainStream(ctx: ReturnType<typeof makeCtx>, text: string): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(openaiSse(text), ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(openaiSse(text), ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -674,7 +697,7 @@ function responsesSse(text: string): ReadableStream<Uint8Array> {
 
 async function drainWith(ctx: ReturnType<typeof makeCtx>, stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4], body: Record<string, unknown>): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -747,7 +770,7 @@ test("#8920-11: streaming — the first text frame reaches the consumer BEFORE t
     const stream = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
     const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const ctx = makeCtx("s-8920-realtime", reply);
-    const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())[Symbol.asyncIterator]();
+    const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))[Symbol.asyncIterator]();
     const chunkFrame = (delta: Record<string, unknown>, finish: string | null, usage?: Record<string, unknown>) =>
         enc.encode(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "gpt", choices: [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) })}\n\n`);
     // A race that never leaves a pending timer behind (clearTimeout on settle).

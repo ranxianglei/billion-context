@@ -161,7 +161,9 @@ chat wire 上 bili 自己 vs 客户端自带:插件车道上,请求体里等于�
 
 测试:`tests/issue5079-pck-default-off.test.ts`(解析兜底、双 wire 矩阵含 bili 回显行、提示模块、默认关/auto 成对的活代理出口断言)+ `tests/issue2218-relay-affinity-signal.test.ts` 的更新矩阵。
 
-## 全量重发水位快路径(#5403 / #5418)
+## 全量重发水位快路径(#5403 / #5418)——已退役(#9435)
+
+> **已退役(issue #9435,2026-12-26)。** 本节背后的服务端引擎已删除:调用方随 #9174 消失(prepare 车道重构把管道搬进 `lane-run.ts`,水位挂点未再接回),rollout 键(`pluginFullResendWatermark` / `pluginDeltaResend`)与钉住它们的测试文件已删,master CI 自那以后在这几个测试上常红。幸存:`src/server/fastpath.ts` 的 `rekeyWindowCores`(egress-incremental 探针的窗口重编号助手)与 `fastpath-scan.ts`(结构扫描器,现服务 #8966 egress 探针);客户端 `pf-channel.ts` 状态机是惰性残留(无服务端盖戳永不播种)。本节其余部分作为历史设计记录保留。
 
 插件车道宿主(dsh threads 模型等——每轮把完整历史加新尾巴整体重发的客户端)过去每轮要付三笔钱:整包 body 的 `JSON.parse`、全量 `openaiToCore` 转换、以及把结果 AST 钉进 `session.lastMessages` 跨轮驻留(`snapshotMessages`)。#5403 的规模(2 万消息、每轮约 81 MiB 入站)下,这一对就是两小时内六次撞爆 JS 堆上限的生产者。
 
@@ -181,7 +183,9 @@ chat wire 上 bili 自己 vs 客户端自带:插件车道上,请求体里等于�
 
 实测(出处:`tests/issue5403-watermark-fastpath.test.ts`,同语料 hermetic 双代理 A/B):命中轮完全跳过全量解析/转换/钉存;含一个 multipart 图片落位回合的 8 回合语料上,常驻 `lastMessages` 8684 B → 1210 B(7.2×);全程出站字节与 legacy 逐字一致(仅 kernel `time="…"` 属性归一);两个阶段捕获到的上游请求里均无 `x-bili-pf-*`。单元覆盖:`tests/fastpath.test.ts`(verdict 阶梯全表,含熔断 TTL 解除后重播种)、`tests/fastpath-scanner.test.ts`(对抗 JSON 表、深度上限、surrogate 对、5 万元素规模)、`tests/lane-decisions-matrix.test.ts`(门矩阵,双向)。
 
-## Delta 重发 —— 水位快路径的尾切片形态
+## Delta 重发 —— 水位快路径的尾切片形态——已退役(#9435)
+
+> **已退役(issue #9435,2026-12-26)。** delta 臂从未有过客户端发送端:`pluginDeltaResend` 键停在缺省、无发射方,`evaluateDeltaResend` 随引擎其余部分一并删除。作为历史设计记录保留。
 
 上面的水位快路径只省了服务端对重发前缀的重复处理,客户端每轮仍然把**整个**历史上传。Delta 重发把上传也去掉:稳态轮客户端只发**新增**元素。
 

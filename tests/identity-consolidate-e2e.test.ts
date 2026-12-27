@@ -19,7 +19,7 @@
  *      why the lane passes the in-memory value);
  *   C. the position frontier is the message frontier, NOT the live-view
  *      length — after a REAL kernel fold the live view is 50 rows while
- *      the frontier is 82. The fold's D ops shrink the STATE view (7773),
+ *      the frontier is 81 (system sentinel + 80 originals + the carrier). The fold's D ops shrink the STATE view (7773),
  *      but the flow is append-only and keeps every row it ever wrote, so
  *      raw MAX(rid) IS the frontier: the stateless branch must read it
  *      through egressMessageHighWater (the review-critical fix this test
@@ -59,7 +59,9 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressFoldDelta } from "../src/storage/egress-record.ts";
+import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
+import { egressOpLogSource } from "../src/plugin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
 import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-record.ts";
@@ -202,8 +204,18 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         assert.equal(d2.decision.replay, true);
         assert.equal(d2.decision.window.maxPos, 5, "frontier = MAX(rid): the system row is sentinel 0, the 5 messages rids 1..5");
 
-        // turn 3: grown array — the new id lands AT the frontier, past it
-        const msgs3 = [...msgs, bm("m6")];
+        // turn 3: grown array — the new id lands AT the frontier, past it.
+        // The conversation is the PRODUCTION echo shape: an egress-on session
+        // swaps every paired slot to the ledger-recorded bytes before the
+        // kernel and the record leg ever see them (ruling 7439-5), so turn 3
+        // resends turn 1's rows exactly as recorded — citation-tagged text
+        // (stampEgressOpCitations) — plus the fresh id. The tagged rows bind
+        // BY RID (the declaredRid fallback of #8908's rid-only binding) and
+        // turn 3 adds exactly one row. A bare client-id resend (no tag, no
+        // rid) cannot bind post-#9298 and re-mints every row — a shape the
+        // record leg never sees on this branch (the swap replaces it first).
+        const echoed = row1.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map((r) => JSON.parse(r.bytes) as BiliMessage);
+        const msgs3 = [...echoed, bm("m6")];
         const d3 = ustore()!.snapStage0(sid, [...ids, "m6"]);
         assert.equal(d3.decision.mode, "anchor");
         assert.deepEqual(d3.decision.newIdPos, [{ id: "m6", pos: 6 }], "the new id's position comes from MAX(rid)");
@@ -247,15 +259,55 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         await store.writeNow(persistable(ctx, ctx.messages));
         const ustore = () => store.egressOpLogStore();
 
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
-        assert.equal(row1.length, 81, "system + 80");
-        await store.writeNow(persistable(ctx, ctx.messages));
+        // Production-shaped turn 1: the serve pipeline stamps the conversation
+        // BEFORE the kernel sees it (ingressEgressRows: rid mint + r<rid>
+        // re-key + ledgerSeq stamp — id-less rows are the wire shape, the
+        // codec mints no id for them), the kernel runs on the stamped view and
+        // the record leg records THAT stamped view. This is the only shape the
+        // fold booking path works in: egressOpLogSource replays the flow keyed
+        // by the kernel's r<rid> refs, and the ledger bytes must carry the
+        // r<rid> ids for the fold's survivor bytes to compare equal (id churn
+        // would book a U per survivor — the delta path freezes those).
+        const wireMsgs = ctx.messages.map((m) => ({ ...m, id: "" })) as unknown as BiliMessage[];
+        const stamped = ingressEgressRows(ustore() as never, sid, wireMsgs as never, "sys", {});
+        ctx.session.state = createInitialState();
+        const t1 = ctx.core.processTurn({ messages: stamped as never, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" });
+        ctx.session.state = t1.state;
 
-        // the real fold (production applyRanges → next-prepare processTurn)
+        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: stamped as never, systemText: "sys", nowMs: 1_000_000 });
+        assert.equal(row1.length, 81, "system + 80");
+        await store.writeNow(persistable(ctx, stamped as unknown as CoreMessage[]));
+
+        // foldSrc through the REAL egressOpLogSource — the production fold
+        // input (#8887): the dense op-log replay with the structured rid baked
+        // at source (stampFlowNumbers), the compress tool folds THIS, never a
+        // raw client resend.
+        const foldSrc = egressOpLogSource(ctx.session as never);
+        assert.ok(foldSrc !== null && foldSrc.length === 80, "foldSrc = the dense 80-row conversation");
+        ctx.messages = foldSrc;
+
+        // the real fold: applyRanges puts the block in the kernel state (the
+        // coverage ranges are proven from the ledgerSeq stamps — #9120), then
+        // the PRODUCTION booking path lands it (plugin.ts #8887/#9232 shape):
+        // the kernel computes the DELTA (computeFoldDelta — the full view is
+        // never rebuilt), and recordEgressFoldDelta writes the delta through
+        // the gated append. #8908 removed D from the normal record path — a
+        // plain recordEgressTurn can never retire rows, so booking the fold
+        // through it is exactly the shape this test stopped pinning.
         const res = applyRanges(SPEC(), ctx);
         assert.equal(res.outcome, "applied", `real fold expected, got: ${(res.text ?? "").slice(0, 200)}`);
+        const foldDelta = ctx.core.computeFoldDelta({
+            messages: foldSrc,
+            state: ctx.session.state,
+            config: { ...ctx.config, egressPlaneOn: true },
+            tokenCount: 6000,
+            renderTags: "none",
+        });
+        ctx.session.state = foldDelta.state;
+        assert.equal(foldDelta.deletedIds.length, 31, "the covered 31 ids retire");
+        assert.equal(foldDelta.inserted.length, 1, "the summary carrier lands");
         const folded = ctx.core.processTurn({
-            messages: ctx.messages,
+            messages: foldSrc,
             state: ctx.session.state,
             config: ctx.config,
             tokenCount: 6000,
@@ -263,7 +315,7 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         }).messages;
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
 
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
+        const row2 = recordEgressFoldDelta({ store: ustore()!, sessionId: sid, foldSrc, deletedIds: foldDelta.deletedIds, inserted: foldDelta.inserted, updated: foldDelta.updated, systemText: "sys", nowMs: 1_005_000 });
         assert.equal(row2.length, 51, "system + 50 folded");
         await store.writeNow(persistable(ctx, folded));
 
@@ -293,7 +345,16 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         // under the pruned-flow build (raw MAX(rid) with nothing left
         // above the floor) — under the append-only flow it is the max rid
         // of the retained rows, and under the live-length math it would say 50.
-        const tail = view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).slice(-3).map((r) => r.msgid);
+        // The echoed ids are the BYTES ids, not the msgid column: an id-less
+        // wire client's rows carry server r<rid> stamps whose stored msgid is
+        // demoted to "" (egress-record.ts Path A — the r-root IS the
+        // identity), and the pin ledger reads the bytes id back out (store.ts
+        // egressRowPinId) — the served conversation the client echoes carries
+        // exactly those ids (rebuildCoreFromLog serves bytes verbatim).
+        const tail = view
+            .filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID)
+            .slice(-3)
+            .map((r) => (JSON.parse(r.bytes) as { id: string }).id);
         const d = store.egressOpLogStore()!.snapStage0(sid, tail);
         assert.equal(d.decision.mode, "echo", "the live tail is all in the flow — echo");
         assert.equal(d.decision.window.maxPos, 81, "maxPos = 81 (the base highWater) — NOT 0 (raw MAX(rid) post-compaction) and NOT 50 (the live count)");

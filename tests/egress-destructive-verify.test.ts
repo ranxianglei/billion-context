@@ -12,8 +12,9 @@
  *       (ruling 7439-5: divergence only warns, server bytes win). The flow's
  *       I row keeps the original bytes (append-only history is intact).
  *   D2  wipe the materialized view (structure divergence): egressStateRead's
- *       twin check fails and the view is REBUILT from the full flow history —
- *       the original bytes come back; a derived table can never cost a turn.
+ *       twin check fails LOUDLY (no silent rebuild-on-read — rule 0); the
+ *       operator's deliberate rebuild replays the full flow history and the
+ *       original bytes come back; a derived table can never cost a turn.
  *   D3  corrupt the BLOCK state table: the message plane keeps recording (the
  *       degrade ladder — block-plane damage never bricks the message plane),
  *       and the next turn's diff re-I's the missing block (self-heal).
@@ -23,10 +24,10 @@
  *       every paired slot and only the fresh tail rides — the surgery/window
  *       path is gone (single egress channel), so a divergent slot is server-
  *       side drift (ruling 7439-5) and the probe logs a warn.
- *   D6  record-only (anonymous, #8880) edits: an in-place edit is DROPPED by
- *       the no-U contract (the ledger's bytes win — the stale view is served)
- *       while a mid-list delete IS served (the D op retires the row); the
- *       lane is not uniformly lossy.
+ *   D6  record-only (anonymous, #8880/#8908) edits: the record path NEVER
+ *       mutates the ledger — an in-place edit and a mid-list delete both
+ *       re-enter fresh (I), the original bytes stay intact, and row
+ *       retirement is fold-only.
  */
 
 import { test } from "node:test";
@@ -36,7 +37,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressStateRead, egressRowHighWater } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressRowHighWater, rebuildEgressStateFromFlow, EgressStateCorruptError } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { egressBlockAppend, egressBlockView, EgressBlockCorruptError, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import {
@@ -223,7 +224,7 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
     }
 });
 
-test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the flow (original bytes return)", () => {
+test("#8312-D2: wipe the materialized view → the serving read fails loudly; the operator's deliberate rebuild brings the original bytes back", () => {
     const H = open();
     try {
         const S = "s-destructive-wipe";
@@ -235,8 +236,17 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         });
         // ── 手动破坏: wipe the DERIVED view with raw SQL. ──
         H.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(S);
-        // The serving read detects the divergence and rebuilds from the FULL
-        // flow history — a derived table can never cost a turn.
+        // The serving read FAILS LOUDLY on the divergence (the twin check:
+        // the flow has rows but the state is empty). The silent rebuild-on-read
+        // was removed (rule 0, 2026-12-22 / #9072-A11): repairing the state
+        // from the flow is a separate, deliberate operation — never a
+        // serving-read fallback. A derived table can never cost a turn.
+        assert.throws(
+            () => egressStateRead(H.db, S),
+            (err: unknown) => err instanceof EgressStateCorruptError,
+        );
+        // The deliberate repair: replay the FULL flow history into the state.
+        rebuildEgressStateFromFlow(H.db, S, 2_000);
         const view = egressStateRead(H.db, S);
         assert.equal(view.length, 2, "the view was rebuilt from the flow");
         const core = rebuildCoreFromLog(view);
@@ -244,18 +254,24 @@ test("#8312-D2: wipe the materialized view → egressStateRead rebuilds from the
         assert.equal(textOf(core[0]), `<acp dir="req" tokens="3" type="text">m00001</acp>\nhello world`, "the ORIGINAL bytes came back (the flow is the permanent authority) — tags included, they ARE the recorded bytes");
         assert.equal(textOf(core[1]), `<acp dir="req" tokens="2" type="text">m00002</acp>\nhi there`);
         // And the session keeps working: the next turn records on top of the
-        // rebuilt view (numbering continues above the flow frontier). The
-        // steady-turn conversation is the log-rebuilt core (it carries the
-        // recorded m<rid> citation tags, so the rid-only upsert binds the
-        // existing rows instead of re-entering them fresh — #8908; production
-        // always rebuilds from the log, see egress-lane-io.ts requestCore).
+        // rebuilt view — numbering continues above the flow frontier (the
+        // rebuilt rows carry their recorded m<rid> tags and bind; the fresh
+        // tail takes the next number). Record-only (armed:false) here: the
+        // armed VIEW-mode record rejects re-writing accepted rids (the
+        // full-duplicate assertion, 2026-12-22 owner ruling) — production's
+        // armed turns record through the delta API (D1/D5 above), never by
+        // re-writing the full view.
         const v2 = recordEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [...(core as BiliMessage[]), M("u2", "again")],
-            systemText: "", nowMs: 2_000, armed: true,
+            systemText: "", nowMs: 2_000, armed: false,
         });
         assert.equal(v2.length, 3);
+        assert.equal(
+            egressStateRead(H.db, S).map((r) => r.rid).join(","), "1,2,3",
+            "numbering continues above the flow frontier",
+        );
     } finally {
         close(H);
     }
@@ -350,7 +366,7 @@ test("#8312-D4: record-only (unarmed) never swaps — the table is write-only fo
     }
 });
 
-test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by the no-U contract (stale view served) while a mid-list delete IS served (single egress channel)", () => {
+test("#8880-D6 (migrated to #8908): record-only (anonymous) turns NEVER mutate the ledger — an in-place edit and a mid-list delete both re-enter fresh (I); retirement is fold-only", () => {
     const H = open();
     try {
         const S = "s-destructive-anon-edit";
@@ -365,12 +381,14 @@ test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by
         assert.deepEqual(served.map(bare), ["AAA-original", "BBB-reply", "CCC-third"]);
 
         // Turn 2 — the anonymous client resends with slot0 EDITED in place
-        // (AAA-original → AAA-EDITED) plus a fresh tail. Record-only turns
-        // never swap (D4): the kernel ate the client's edited bytes. The RECORD
-        // diff binds the edit onto its ledger occurrence and emits a non-system
-        // U — the no-U contract DROPS it (the ledger's bytes win). The log keeps
-        // AAA-original; the served view is the stale log bytes, NOT the edit.
-        // The fresh tail (an I op) still rides.
+        // (AAA-original → AAA-EDITED) plus a fresh tail. #8908: the record
+        // path binds rows BY RID ALONE — an unbound (untagged, host-id) row
+        // enters FRESH (I) above the frontier. The structural-diff engine that
+        // used to bind an edit onto its ledger occurrence (emitting a U the
+        // no-U contract then dropped) is retired. So the edit is neither
+        // applied to the existing row nor dropped: the client's bytes land as
+        // fresh rows (rids 4-7) and the ledger's original bytes (rids 1-3)
+        // stay intact.
         recordEgressTurn({
             store: H.store, sessionId: S, prev: undefined,
             conversation: [M("u1", "AAA-EDITED"), M("a1", "BBB-reply", "assistant"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
@@ -378,12 +396,15 @@ test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by
         });
         served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
-        assert.equal(bare(served[0]), "AAA-original", "the in-place edit was DROPPED (no-U contract) — the ledger's bytes win");
-        assert.ok(!JSON.stringify(served).includes("AAA-EDITED"), "the edited bytes never reached the ledger");
-        assert.equal(bare(served[3]), "DDD-fresh", "the fresh tail rides (I ops are not dropped)");
+        assert.equal(bare(served[0]), "AAA-original", "the ledger's original bytes are intact (the edit did NOT touch rid 1)");
+        assert.ok(served.some((m) => bare(m) === "AAA-EDITED"), "the client's edited bytes landed as a fresh row (#8908 fresh-I)");
+        assert.equal(bare(served[6]), "DDD-fresh", "the fresh tail rides (I ops are not dropped)");
 
-        // Turn 3 — the anonymous client drops the middle row (BBB-reply). A D
-        // op retires it — deletes ARE served (the lane is not uniformly lossy).
+        // Turn 3 — the anonymous client drops the middle row (BBB-reply).
+        // Record never retires: no D op is produced outside a fold (#8896/
+        // #8908 — D is compress-fold-only), so the resend re-enters fresh
+        // (rids 8-10) and BBB-reply (rid 2) REMAINS. Row retirement is a
+        // fold-time operation (buildFoldOps), not a record-time one.
         recordEgressTurn({
             store: H.store, sessionId: S, prev: undefined,
             conversation: [M("u1", "AAA-original"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
@@ -391,7 +412,10 @@ test("#8880-D6: record-only (anonymous) edits — an in-place edit is DROPPED by
         });
         served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
-        assert.ok(!served.some((m) => bare(m) === "BBB-reply"), "the mid-list delete IS served (the D op retired the row)");
+        assert.ok(served.some((m) => bare(m) === "BBB-reply"), "the mid-list delete is NOT served by record — retirement is fold-only (#8908)");
+        // The flow is a pure append-only I history: 10 rows, no U, no D.
+        const flowTypes = (H.db.prepare("SELECT row_type FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(S) as { row_type: string }[]).map((r) => r.row_type);
+        assert.deepEqual(flowTypes, Array(10).fill("I"), "record-only turns only ever append I rows — the ledger never loses or mutates bytes");
     } finally {
         close(H);
     }

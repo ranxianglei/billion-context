@@ -35,7 +35,7 @@ function context(protocol: LoopCtx["protocol"] = "openai"): LoopCtx {
 function loop(stream: ReadableStream<Uint8Array>, adapter = createOpenaiAdapter(requestBody),
     url = "http://127.0.0.1:1/unused", ctx = context()) {
     return runCompressLoop(stream, ctx, requestBody, { url, headers: { "content-type": "application/json" } },
-        adapter, buildCompressSystemPrompt());
+        adapter);
 }
 
 function openStream(frame: string, rejectCancel = false) {

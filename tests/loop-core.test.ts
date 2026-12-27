@@ -54,7 +54,7 @@ async function drain(
     systemPrompt = buildCompressSystemPrompt(),
 ): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter(), systemPrompt)) {
+    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter())) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -75,7 +75,7 @@ test("handoff uses the loop's parsed output without changing client bytes", asyn
     const baseline = await drain(new Response(raw).body!, makeCtx([], "responses"), { input: [], stream: true }, { url: "http://mock", headers: {} });
     const reply = createHandoffReply(ctx.session);
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(new Response(raw).body!, { ...ctx, reply }, { input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter(), buildCompressSystemPrompt())) chunks.push(chunk);
+    for await (const chunk of runCompressLoop(new Response(raw).body!, { ...ctx, reply }, { input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter())) chunks.push(chunk);
     assert.equal(Buffer.concat(chunks).toString(), baseline);
     const saved = (ctx.session.metadata.handoffResponse as { messages: CoreMessage[] }).messages;
     assert.equal(saved.find((m) => m.contentType === "text")?.text, "loop answer");
@@ -94,7 +94,7 @@ test("handoff retains forwarded continuation text and omits a failed terminal", 
             const ctx = makeCtx([], "openai");
             const body = { messages: [], stream: true };
             const reply = createHandoffReply(ctx.session);
-            for await (const _chunk of runCompressLoop(new Response(frame("head")).body!, { ...ctx, reply }, body, { url: "http://mock", headers: {} }, createOpenaiAdapter(body), buildCompressSystemPrompt())) {}
+            for await (const _chunk of runCompressLoop(new Response(frame("head")).body!, { ...ctx, reply }, body, { url: "http://mock", headers: {} }, createOpenaiAdapter(body))) {}
             const saved = ctx.session.metadata.handoffResponse as { messages: CoreMessage[] } | undefined;
             if (fails) assert.equal(saved, undefined);
             else assert.equal(saved?.messages.filter((m) => m.contentType === "text").map((m) => m.text).join(""), "head tail");
@@ -388,7 +388,7 @@ for (const completion of ["text", "tool"] as const) {
                 const chunks: Buffer[] = [];
                 for await (const part of runCompressLoop(
                     new Response(raw).body!, ctx, body, { url: "http://mock", headers: {} },
-                    createOpenaiAdapter(body), buildCompressSystemPrompt(),
+                    createOpenaiAdapter(body),
                 )) chunks.push(part);
                 totalInput += prompt;
                 assert.equal(ctx.session.stats.lastInputTokens, prompt);
@@ -421,7 +421,7 @@ test("#6329: OpenAI cache-field omission means zero cached tokens, not unmeasure
     ].join("");
     for await (const _chunk of runCompressLoop(
         new Response(raw).body!, ctx, body, { url: "http://mock", headers: {} },
-        createOpenaiAdapter(body), buildCompressSystemPrompt(),
+        createOpenaiAdapter(body),
     )) {}
     assert.equal(ctx.session.stats.inputTokens, 1000);
     assert.equal(ctx.session.stats.cachedTokens, 0);

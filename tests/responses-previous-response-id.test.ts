@@ -52,7 +52,7 @@ function runAdapterCase(id: string | undefined): { rebuilt: Record<string, unkno
         const body = { model: "gpt-x", input: [{ type: "message", role: "user", content: "turn" }], ...(id !== undefined ? { previous_response_id: id } : {}) } as unknown as ResponsesRequestBody;
         const projection = responsesToCore(body);
         const adapter = createResponsesAdapter(false, projection);
-        const rebuilt = adapter.buildRequest(projection.msgs, buildCompressSystemPrompt(), body) as Record<string, unknown>;
+        const rebuilt = adapter.buildRequest(projection.msgs, body) as Record<string, unknown>;
         return { rebuilt, warns: captured.filter((m) => m.includes("#1954")) };
     } finally {
         setLogCapture(null);

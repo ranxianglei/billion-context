@@ -8,7 +8,7 @@ import {SessionStore} from '../src/persist.ts';
 import type {Session} from '../src/session.ts';
 import {rmrf} from './tmp-rm.ts';
 
-for(const mode of ['legacy','full']){
+for(const mode of ['full','sqlite']){
  for(const armed of [true,false]){
   test(`failure-shrink status evidence survives ${mode} restart (armed=${armed})`,async()=>{
    process.env.BILI_STORAGE_UNIFIED=mode;

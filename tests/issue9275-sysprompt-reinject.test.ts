@@ -75,8 +75,7 @@ function wireArgs(over: Partial<ToWireArgs>): ToWireArgs {
         core: [],
         nudgeText: undefined,
         model: undefined,
-        clientSystem: "",
-        systemParts: [],
+        flowSystem: "",
         tools: [],
         parsed: {},
         session: fakeSession("9275"),
@@ -84,6 +83,7 @@ function wireArgs(over: Partial<ToWireArgs>): ToWireArgs {
         opts: {} as ProxyOptions,
         config: defaultConfig(100_000),
         upstreamOrigin: "http://127.0.0.1",
+        strictEchoArmed: false,
         log: () => {},
         ...over,
     };

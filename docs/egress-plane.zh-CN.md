@@ -58,7 +58,7 @@
 
 一句话：**rid 既是行也是号（一次性），op_seq 是写盘计数，pos 是视图偏移。** 2026-11-28 之前还有一套内核引用号（`log_seq`/`num`）与行身份（`rid`）双发号人并存——引用号可能撞到活行的号，让 op log 永久冻死（2026-11-28 事故，§10）。#7849 之前的形状让 msgid 一个人同时扛引用身份和行身份两件事——内容 hash 派生的 msgid 可能合法重现，D 行寻址就是这么坏的（owner 裁定 2026-11-27）。
 
-fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，子会话的拷贝行由会话 id 隔离命名空间，op 永不跨会话——子的 rid 原样保留（血缘身份），从自己的 `MAX(rid)+1` 续编。**usage** 流（§12）根本不携带 rid（事件只引用 kernel 块 id 和时间戳），所以 fork 拷贝——整拷（to-now）或 `at <= W` 前缀（point）——就是纯行拷贝，重放重建 ledger，没有任何重映射。
+fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，子会话的拷贝行由会话 id 隔离命名空间，op 永不跨会话——子的 rid 原样保留（血缘身份），从自己的 `MAX(rid)+1` 续编。**usage** 流（§12）根本不携带 rid（事件只引用 kernel 块 id 和时间戳），所以 fork 拷贝是纯**整行**拷贝（「一会话一 usage 流」裁定——点位切断的前缀变体未接线），重放重建 ledger，没有任何重映射。
 
 ## 4. 一轮的生命周期
 
@@ -67,7 +67,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 3. **Kernel**——kernel 输入 = **表视图 + 新尾**（#8312：四条车道全部在 processTurn 之前跑权威缝——armed 会话上 kernel 的已有行取自表、只有新尾取自客户端；bootstrap 轮（空 flow）与降级回退保持客户端路径字节不变）。折叠决策 = flow 操作**与块表操作同一事务**（#8312）：消息批（D × 覆盖行 + I 载体）与块批（摘要块生命周期的 I/U，带 `one`/`full`，外加 kstate 残差侧车）对着同一个 stamped 视图计算、原子写入——不存在「flow 已折叠而块账本晚一轮」的中间态。
 4. **上游**——回复中继；pf 头盖章。
 5. **保存**——会话信封保存为**仅索引**（bootstrap 起冻结）；egress-on 会话上**块账本已随准备阶段的记录落盘**（#8312——`egressBlockLedgerFor` 把内核块集交给 `recordEgressTurn`，折叠进准备阶段事务）；独立的保存时块记录器是 egress-OFF/legacy 路径：它把 `state.blocks` 与 `egress_block_state` diff，追加块 I/U 行，每行盖 `flow_op_seq = flow.MAX(op_seq)`。无逐轮统一 ingest（KDD #23）。
-6. **重启**——加载时重放 flow → `egress_state`（物化）；`tsStamps`/token 统计**从重放推导**，不再持久化；kstate 只留残差清单。state 副本损坏时，serving 读**全史重放重建**后照常服务（flow 是正史）；FLOW 本身不可重放时，`recoverEgressBase` 走**一趟全史 walk**（`egressFlowWalkBack`）：最新健康前缀截掉尾部、会话从那里继续；无任何健康点 ⇒ 响亮硬失败（7439-5）。
+6. **重启**——加载时重放 flow → `egress_state`（物化）；`tsStamps`/token 统计**不持久化**——`tsStamps` 是成长集（#9332）：加载绝不从 ledger 时钟派生，内核首轮从每行自带的 `bytes.ts` 回填；kstate 只留残差清单。state 副本损坏时，serving 读**全史重放重建**后照常服务（flow 是正史）；FLOW 本身不可重放时，`recoverEgressBase` 走**一趟全史 walk**（`egressFlowWalkBack`）：最新健康前缀截掉尾部、会话从那里继续；无任何健康点 ⇒ 响亮硬失败（7439-5）。
 
 ## 5. 为什么更快
 
@@ -76,7 +76,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 | 统一 ingest O(**总** messages 行数) ≈ p50 2s，双账本 2× | 每轮写入 = **仅新增 flow 行** |
 | 每个水位 HIT 轮 O(全表) re-ingest 0.5–0.8s | 滑动尾窗 **re-anchor delta**：逐行索引 identity 探针，**在写事务内**裁决；任何疑点 = 改前的全量路径 |
 | serving 读打在不断增长的 messages 账本上 | **有界 serving 读**——state 表**就是** live 视图（7773）：被覆盖行折叠时物理删除，每次 serving 读与 live 上下文本身一样小 |
-| `tsStamps`/token 统计随 kernel 状态一起持久化 | **加载时从 flow 重放推导**（kstate 残差裁剪到残差字段清单） |
+| `tsStamps`/token 统计随 kernel 状态一起持久化 | **不持久化**——`tsStamps` 首轮由内核从自带 `bytes.ts` 回填（#9332）；kstate 残差裁剪到残差字段清单 |
 | 每次身份判定读写 `l1_world` 游标 + resync | **无状态 stage-0** 从 op log 前沿计算 |
 
 让这一切成立的不变量：**serving 路径需要的每个读都不超过 live 上下文本身**；仅有的几个 O(全史) 路径（全史重放）只在重建/恢复/回退时各跑一次，不逐轮。
@@ -84,7 +84,9 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 ## 6. Fork 与回退
 
 - **Fork-to-now**（默认）：四张表逐字拷贝 + `sessions`；子会话两时钟各自独立继续。
-- **真·点位 fork**（水位 `wm` = flow 的 `op_seq`）：拷 flow 行 `op_seq <= wm`，拷**块行 `flow_op_seq <= wm`**（用指针而不是块自己的编号——这正是双时钟存在的意义），然后**重放到该点位物化两张 state 表**（7773：`egressStateAt(wm)` + 块重放）——任意点位都可行，不再有「低于最新 base」门。
+- **中历史点位 fork**（`POST /__bili/plugin/fork`，客户端 fork 端点）：fork 点不是父会话当前末尾时，egress 账本按**前缀成员（membership）**切断——前缀是客户发送、且 fork 请求对父会话**当前**状态逐字校验的一组**账本 rid**（#9013：rid 就是消息号；msgid/rawId 不是身份），即系统哨兵行 rid 0 加前缀 rid。状态表（`egress_state`、`egress_block_state`）是 `egress_flow` 的**实时快照**（裁定 7773），**绝不直接切断**：子会话的 `egress_flow` 按**视图顺序重建**（每个前缀行一个新 I op，经 `LAG` 重锚，`op_seq` 经 `ROW_NUMBER` 重排致密），随后 `egress_state` 由**重放该 flow 重新生成**，`egress_block_state` 由已拷块 flow 重放。块行按 `flow_op_seq <= <前缀 I 行的 op_seq>` 切断（用指针而不是块自己的编号——这正是双时钟存在的意义），且**每条复制的块行其 `flow_op_seq` 重映射入子会话的致密 flow 时钟**（它出生前最后一条前缀行的致密视图位置），使**二代** fork——前缀是子会话自己的致密账本——不会因父空间指针超过子会话致密水位而丢掉活块。
+
+重建的 `egress_flow` 行载**当前值而非出生值**：子会话 flow 全是 `I` op、由父会话当前 `egress_state` 重建，故 `$.after`（LAG 重锚）、`$.role`、`$.sysIn` 从类型化列重盖——`U` 编辑只动类型化列、从不动出生 `payload`，不重盖的话子会话会服务陈旧的出生 `sys_in`/`role`（系统行的 `sys_in` 喂给 pf-lane 头漂移比较与 plugin 渲染，二者都要客户端**当前**的 raw system）。用成员集而不是 rid 区间、pos 计数或 op_seq 水位线，正是 fork 在 U 编辑、压缩折叠（折叠的 summary 载体是高 rid、低视图位置）、以及交错 res 行（在 state 但不在会话里）下仍正确的原因。前缀未带盖印 rid（op-log 源不可用）的中历史 egress fork 以 409 `FORK_POINT_RIDS_MISSING` 拒绝，而不是静默拷贝父会话尾巴。（#9302 取代 #9133「点位 fork 必须抛错」的裁定——fork 就是一次 clone：新 session id + 复制账本 + 重新加载。）
 - **回滚/降级**（关掉平面开关，或跑旧二进制）：messages 表的**惰性投影从 flow 一次性 O(n) 重建**；legacy 读者（messages + 信封）看到的会话字节完整。egress 行保留；重新开启零迁移（日志仍在最前）。
 - **降级安全性**：egress-on 会话 bootstrap 后**没有信封行**——旧二进制读不了它；所以升级只能向前，回滚走投影重建这条路，而不是「读旧文件」。
 
@@ -96,7 +98,6 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 | `storage.unified`（full/shadow） | — | **前置**。仅 SQLite 车道；op log 住在统一存储里。无统一存储 ⇒ 平面无处可写，静默空转。 |
 | `pluginLaneServerHistory` | 100 | **Pin**：服务端历史 + msgid 身份。没有 pin，`egressAuthority` 永不 arm——平面静默空转。 |
 | `pluginMsgIdIncremental` | 100 | pin 通道的稳态尾部形态（依赖 `pluginLaneServerHistory`）。 |
-| `pluginFullResendWatermark` | 0(2026-11-29 起默认关,#7960) | 同家族的快路径优化（跳过对已验证相同前缀的重解析）。 |
 | `snapshotRender`（D-lane） | 0 | **不是 egress**。服务未 arm 的插件会话；egress-on 轮按构造绕过它（`src/server/snapshot-render.ts`：`if (deps.pluginMode) return clientMsgs`）。退役触发条件见 [deprecations.zh-CN.md](./deprecations.zh-CN.md)。 |
 | `pluginIncrementalTurns` | 0 | 与 egress 无关——客户端 opt-in 的 wire 协议（#3248）。 |
 
@@ -109,7 +110,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 - **on/off 在哪读（解析序）**：env `BILI_ROLLOUT_EGRESS_PLANE`（`"0"`/`"false"` = 关，其他值 = 开）→ 配置文件 `$XDG_CONFIG_HOME/billion-context/billion-context.json`（默认 `~/.config/billion-context/billion-context.json`）键 `rollout.features.egressPlane`（`true`/`false` 或 `{"enabled": true}`——裸 `percent` 不起作用，启动时会告警）→ 代码默认：**0（关）**。开启除旗标外不需要别的（`storage.unified` 标准安装已设）。
 - **整体退出**：`BILI_ROLLOUT_EGRESS_PLANE=0`（env 优先于 config）或 `"rollout": {"features": {"egressPlane": false}}`。新轮走 legacy；已有行保留（投影重建仍读它们）。
 - **降级（无需动作）**：任何不可建行 / 损坏点 / 探针失败 ⇒ **该轮**降级 legacy。完全没有健康点 ⇒ 响亮硬失败。
-- **点位 fork**：`POST /__bili/replicas`——201 点位 fork（任意水位；state 表重放到该点位物化，7773）/ 503 非驻留。Fork-to-now 四表逐字拷贝。
+- **Fork 端点**：`POST /__bili/plugin/fork`（客户端 fork）——fork-to-now 四表逐字拷贝；中历史 fork 点按**前缀 rid 成员**切断 egress 账本、并由 flow 重放重新生成状态（§6，#9302）。`POST /__bili/replicas`（admin 副本）——egress-on 会话上为 fork-to-now（`forkEgressSnapshot`）；低于当前高水的点位 fork 以 400 拒绝（kernel-state 行只存在于当前点——更早的点位需要点位重建物化器）。
 - **R3 latch 卡住**：`SELECT r3_latched_at FROM sessions WHERE session_id = ?`（旧二进制另查 `l1_world`）；清除**两个载体都清**。
 - **GC / 归档**：egress-on 会话**完全排除在按龄 GC 之外**，手动归档（`bili sessions archive`）**被拒绝**——归档格式尚未承载 op log（遗留项）。
 - **诊断**：`/__bili/status`；恢复事件（回退截断、降级轮）在代理日志里响。
@@ -167,7 +168,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 5. **模型可见 tag 是派生的，不是存储的。** `mNNNNN` = `"m" + String(rid).padStart(5, "0")`，渲染时计算（`egress-block`）。内核 `messageRefs` 账本在冷加载时**从 egress 表重建**（`{msgid → m+rid}`）——内核与 egress 平面构造上共享同一个编号；record/authority 路径（全部四个 lane）上的 `EgressRefMap`/`citationNumber` 与一切 `refMap` 参数已删。规则 3 之后，活路径与冷重建是**同一个**空间——新会话 `m00001` = 第一条消息，两边一致。
 6. **`egress_state.op_seq` = 生产该行的 flow op。** 每条 state 行存其生产 op 的 `op_seq`（它的 `I`，或最新一条 `U`——物化器在同一事务里重算，twin 不变量校验）。命名 `op_seq`（owner，2026-11-29）因为 upcoming 的 checkpoint 表可能引用**历史** flow op 而非只指最新——它是 flow 上的普通指针，由 twin 不变量把守（`state row rid N points at op_seq X but the flow says its producing op is Y`）。
 7. **`part_num`——显式 part 标志（owner 裁定 2026-11-29：「标志清楚 p1 p2」；2026-12-02 重切为 INT 序号，#8098：序号本来就是整数，旧 #pN bug 是字符串匹配 bug——INT 索引在结构上免疫）。** 多 part 消息（reasoning head + text part 共享一个 element msgid，wire id 形如 `X` / `X#p1` / `X#p2`）在视图里**每个 part 一行**、共享 element msgid `X`；part 行把序号存进 `part_num`（单 part 消息为 `NULL`——那时 wire id 就是 msgid），WIRE id 读取时渲染（`renderCoreId(msgid, part_num)`）。`part_num` 在 I 行时固定，U 永不改（U 只改字节）。它用于渲染 wire id 和诊断；自 #8351 起不再是行匹配键——工具行用 `toolCallId` 匹配，文字/思考行用 element + 单 part/多 part 形态 + `contentType` 匹配。内核按 **wire id** 查 ref map，所以冷加载 kstate overlay（`rebuildEgressKstateOverlay`）必须把 **element msgid**（多行共享时 **head part 优先**——与内核活 map 先到先得一致）和**每个渲染出的 wire id** 都映射到 `m + rid`；只注册 element id 正是导致重启重发 part 号的那次 miss（会话 `01a225a7`，本线程第三起事故）。e2e 钉死它：`tests/egress-rid-restart-e2e.test.ts` 断言冷种子带 `byRaw["a1#p1"]`，且 5 阶段全程**零 `U` op**。 |
-8. **system 行是出站渲染权威**（#9229——取代 2026-11-25 规则 6 的「仅记录」读法）：每轮把拼装成品记入 flow 的 system 行，随后每个已记账轮次把该行文本**原样**渲染回四条 wire——表是唯一权威，「flow 表是啥渲染啥」。客户端原文 system（A）作为固定 `egress-system` 行上的 `sys_in`——incremental/plugin/fastpath 消费者读回的是**客户端** system（pf-lane 头部漂移比对与 plugin render 都要求原文、绝非拼装成品），多轮客户端不再重发 system 时 lane-run 经此重注（#9275）；`session_ext inc:system` 粘性副本每轮 system 申报时仍写,但只作 plugin-turn 渲染车道的 legacy 兜底读取(`sys_in` 缺失时才读)。该行字节即缓存锚点——`U` 硬门只放行 system 行，因为它的字节按设计变更。 |
+8. **system 行是出站渲染权威**（#9229——取代 2026-11-25 规则 6 的「仅记录」读法；#9376 关闭最后的动态兜底）：拼装成品记入 flow 的 system 行，随后每个已记账轮次把该行文本**原样**渲染回四条 wire——表是唯一权威，「flow 表是啥渲染啥」。**缺则立（#9376）**：armed 会话的首轮即使客户端完全没发 system，也把拼装头部记入表中——egress-on 的会话永远不会没有 system 行；omission 轮保持已建立的头部（#9275），申报轮重刷；internal（unarmed）车道永不 establish（establish 子句受 armed 门控）；payload 自带 system 申报的车道仍按 #9376 之前的 client-provided 子句记账，但这些申报要么是会话自身的 host system（zombie、compression-proxy），要么键入车道自己的 per-query 会话（zcode-memory），外来头部不会进入会话表。**无动态兜底（#9376）**：所有条件渲染分支已删除——四个 `toWire` 与四个 `buildRequest` 适配器无条件渲染扁平头部（`flowSystem` 恒为字符串，永不为 `undefined`）；表轮只渲染行文本，book 了 system 行却回来的表没有 system 行时 loud 失败（`EgressInvariantFaultError`），绝不在账本旁重渲染动态头部。表管辖之外的轮次——标题生成与 plane-off 会话——渲染本回合拼装的头部。空头部（`""`，表的「无 system」真话）在四条 wire 上都不渲染 system。客户端原文 system（A）作为固定 `egress-system` 行上的 `sys_in`——incremental/plugin/fastpath 消费者读回的是**客户端** system（pf-lane 头部漂移比对与 plugin render 都要求原文、绝非拼装成品），多轮客户端不再重发 system 时 lane-run 经此重注（#9275）；`session_ext inc:system` 粘性副本每轮 system 申报时仍写,但只作 plugin-turn 渲染车道的 legacy 兜底读取(`sys_in` 缺失时才读)。该行字节即缓存锚点——`U` 硬门只放行 system 行，因为它的字节按设计变更。 |
 9. **arm 时回填**（精神不变）：arm 后的第一次记账对空视图 diff，按视图顺序为整个 live 对话发 `I` 行、各拿新 rid——按行存在幂等。
 
 **为什么对平面其余部分安全。** fork 原样拷贝 flow 行，编号随会话走；前沿 = flow 上的 `MAX(rid)`——fork 子会话继续父会话的编号空间（裁定 7439）；块表以 `op_seq`/`msgid` 为键，与编号无关。egress-on 的引用空间与 legacy 边**逐字相同**（`m00001` = 第一条消息，system 行不进 refs），加载重编号机制（#4316）整体退出 egress-on 路径。引用号撞活行的死锁类——以及随之而来的永久记账停止——已经没有代码能表达它。E2E：`tests/egress-rid-restart-e2e.test.ts`（活路径 → 服务端重启 → 客户端重启 → 折叠 → 折叠后再重启；断言视图字节不变、tag 稳定、零 `U` op、编号继续自增）。
@@ -202,7 +203,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 
 **不重放边界（文档化，接受）：** seam-suspect 计数器（自首次 live settle 重新计算——live/replay 构造上同基线，`detectOrphanSweeps` 两侧都在首样本建基线）、结算后填的 line 证据字段（`bd`/`be`/`bs`/`bl`/`captureId`/`captureRound`）、`xMeasured` seam 调整（瞬态结算上下文，重放时缺席——样本在 ledger 面上无它们重跑）。这些字段在 live 与重放 ledger 间可以不同；聚合、lines、folds 与重启哨兵不会不同。
 
-**Fork。** fork-to-now 拷贝**整条流**（子会话继承父会话的 ledger 历史——「按 session 复制一个 usage」，owner 裁定）；点位 W 的 fork 拷 `at <= W` 前缀（W = 父 flow 在 `op_seq <= W` 处 `MAX(created_at)` 推出）。重复 fork 幂等（先删子会话的行再拷）。会话删除清流 + 删 stats 行（`deleteEgressOps`）。
+**Fork。** fork-to-now 拷贝**整条流**（子会话继承父会话的 ledger 历史——「按 session 复制一个 usage」，owner 裁定）。`at <= W` 点位切断前缀变体见文档但**未接线**：`egressPointFork` 无论消息平面按 rid 如何切断都拷贝整条 usage 流。重复 fork 幂等（先删子会话的行再拷）。会话删除清流 + 删 stats 行（`deleteEgressOps`）。
 
 **测试。** `tests/egress-usage.test.ts` — A：存储（DDL/表集、append 序号、fork 整拷/前缀/幂等、删除）；B：发射（精确样本 S、仅 rs=1 的 M 先于 S、零 total 隔离样本 S、有界 stats JSON）；C：重放（字节相等 ledger、M 重武装、坏流降级）；D：载入门（egressAuthority 门、非 egress 跳过、坏流 warn 降级）。
 

@@ -297,7 +297,7 @@ jobs:
   #   - push: PR-only guards skip harmlessly, legs RUN — master gets
   #     a real post-merge test signal (the missing master-push hole, #3197 era)
   test:
-    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
+    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, lane-spine-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
     if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
     name: test (${{ matrix.os }}, ${{ matrix.node-version }}, ${{ matrix.shard }})
   # #3143: the suite outgrew one runner — ~656 top-level files (~190k LOC) now
@@ -558,7 +558,7 @@ jobs:
   # leg). They are independent of the proxy test suites, so they run as
   # parallel legs on the same matrix — same commands, off the critical path.
   static-gates:
-    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
+    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, lane-spine-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
     if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
     name: static-gates (${{ matrix.os }}, ${{ matrix.node-version }})
     strategy:
@@ -940,6 +940,33 @@ jobs:
           echo "The lane gates are truth-table-pinned (tests/side-lane-truth-table.test.ts) and behavior-pinned (tests/side-lane-invariants.test.ts, fork-side-request-lane, side-request-isolation) — a gate edit must land with the suite edit. See #2170."
           exit 1
 
+  # Spine hygiene: lane-run.ts is the protocol-agnostic orchestration spine.
+  # Zero protocol/client judgments in its code (token scan over comment-stripped
+  # source) plus two frozen load-bearing anchors. New protocols register an
+  # adapter in CONVERTERS (lane-converters.ts); new client facts are LaneArgs
+  # fields published by handle.ts. Violations need an explicit owner approval
+  # declaration in the PR body (kernel-change precedent). See AGENTS.md
+  # "Lane spine hygiene".
+  lane-spine-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Spine hygiene (no protocol/client judgments in lane-run.ts)
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # workflow_dispatch is owner-fired (the human gate happened
+          # out-of-band), same rationale as kernel-guard above.
+          if [[ "${EVENT_NAME:-pull_request}" == "workflow_dispatch" ]]; then
+            export SPINE_APPROVED=1
+          elif printf '%s' "$PR_BODY" | grep -q 'spine-approved:'; then
+            export SPINE_APPROVED=1
+          fi
+          node scripts/lane-spine-guard.mjs
   # #1440 P6: mechanical defense against export bloat — fails when a non-entry
   # source file exports a symbol nobody references outside its own file
   # (DEAD = definition line only; INTERNAL_ONLY = own file only). Zero-dep:

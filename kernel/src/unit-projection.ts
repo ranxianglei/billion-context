@@ -22,9 +22,13 @@ import {
 import type { LatestProtected } from "./protected.js";
 import {
   buildIntegrityPre,
-  computeIntegrityWithdrawals,
+  buildIntegrityScope,
+  computeIntegrityWithdrawalsScoped,
 } from "./turn-integrity.js";
-import type { IntegrityPre } from "./turn-integrity.js";
+import type {
+  IntegrityPre,
+  IntegrityScope,
+} from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
 import { defaultCountTokens } from "./tokenize.js";
@@ -525,10 +529,10 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // kept-visible and cannot strand its turn's reasoning (#564 reverse-split
     // residue, billion-context#5531). Merges already model post-fold coverage
     // through foldedRef ∪ survivingCoverage and stay untouched.
-    const initial = computeIntegrityWithdrawals(
+    const initial = integrityWithdrawals(
       input.messages,
       foldedRef,
-      shared?.integrityPre,
+      shared,
       isMerge ? undefined : input.preExistingCoverage,
     );
     splitTurnCount = initial.splitTurnCount;
@@ -594,10 +598,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
           const recheck = new Set(effectiveMessageIds);
           for (const id of unfolded) recheck.delete(id);
           for (const id of survivingCoverage) recheck.add(id);
-          current = computeIntegrityWithdrawals(
+          current = integrityWithdrawals(
             input.messages,
             recheck,
-            shared?.integrityPre,
+            shared,
+            undefined,
           ).withdrawn;
         }
         if (stuck || current.size > 0) {
@@ -758,10 +763,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
               let clean = false;
               let check = new Set(checkBase);
               for (let guard = 0; guard < 8; guard++) {
-                const w = computeIntegrityWithdrawals(
+                const w = integrityWithdrawals(
                   input.messages,
                   check,
-                  shared?.integrityPre,
+                  shared,
+                  undefined,
                 ).withdrawn;
                 if (w.size === 0) {
                   clean = true;
@@ -946,6 +952,13 @@ export interface ProjectionShared {
   turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
+  /** #9398: visibility pointers for the scoped integrity gate, cached by
+   *  invisibleIds identity (undefined = no coverage set). One build per
+   *  (messages, coverage) pair serves every candidate unit of the pass.
+   *  The cache keys on Set identity, so a coverage Set must not be mutated
+   *  in place after its first use - see the mutation contract on
+   *  buildIntegrityScope. */
+  integrityScopes: Map<ReadonlySet<string> | undefined, IntegrityScope>;
   /** Index spans [start..end] of every active block's effectiveMessageIds
    *  over `messages`, sorted by start — the clampAdjustmentAtCoverage
    *  refold-vs-drag discriminator. Rebuilding per unit is the #5337
@@ -993,6 +1006,10 @@ export function buildProjectionShared(
     toolPairExtremes: buildToolPairExtremes(messages),
     anchorMessage: lastUserAnchor(messages, covered, config),
     integrityPre: buildIntegrityPre(messages),
+    integrityScopes: new Map<
+      ReadonlySet<string> | undefined,
+      IntegrityScope
+    >(),
     blockSpans: buildBlockIndexSpans(state, byId),
     // #8432: one classification per projection pass. Screen, report AND
     // apply all build it here from the same real covered set + production
@@ -1003,6 +1020,42 @@ export function buildProjectionShared(
         ? classifyTurnMessages(messages, covered, config, countTokens).steers
         : undefined,
   };
+}
+
+/** #9398: the integrity gate with the shared scope cache — the same
+ *  judgment as computeIntegrityWithdrawals (pinned by the differential
+ *  fuzz in tests/issue9398-scoped-integrity-fuzz.test.ts), but the
+ *  visibility pointers are built once per (messages, invisibleIds) pair
+ *  and the per-unit work is bounded by the unit's own span instead of the
+ *  whole history. `shared` undefined (single-unit callers) costs exactly
+ *  what the unshared path cost before. */
+function integrityWithdrawals(
+  messages: CoreMessage[],
+  foldedIds: ReadonlySet<string>,
+  shared: ProjectionShared | undefined,
+  invisibleIds: ReadonlySet<string> | undefined,
+) {
+  if (shared === undefined) {
+    return computeIntegrityWithdrawalsScoped(
+      messages,
+      foldedIds,
+      undefined,
+      invisibleIds,
+      undefined,
+    );
+  }
+  let scope = shared.integrityScopes.get(invisibleIds);
+  if (scope === undefined) {
+    scope = buildIntegrityScope(messages, invisibleIds);
+    shared.integrityScopes.set(invisibleIds, scope);
+  }
+  return computeIntegrityWithdrawalsScoped(
+    messages,
+    foldedIds,
+    shared.integrityPre,
+    invisibleIds,
+    scope,
+  );
 }
 
 /** Contiguous index span [start..end] one active block covers over the

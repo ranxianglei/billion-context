@@ -60,7 +60,6 @@ import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
 import { isResponsesTurnSeparatorId } from "../turn-separator.js";
-import { peekResponseAnchor } from "../resid-stash.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -73,6 +72,42 @@ export class EgressAuthorityRejectError extends Error {
         super(message);
         this.name = "EgressAuthorityRejectError";
     }
+}
+
+/** #9434 (rule 0 / #8991): the egress plane gate is ON but no op-log store is
+ * available (persistence disabled, sqlite sidecar missing, or a network
+ * backend). With a null store the codecs mint "" message ids that the kernel's
+ * assignRefs silently skips → empty session refs → compress/fold permanently
+ * broken, committed without any error. Refuse the turn loudly instead of
+ * degrading (rule 0). Thrown by the lane identity seam and the codex-compact
+ * forge; rethrown into the server funnel by the lane catch so the generic
+ * 502 "acp-proxy failure" — which would misattribute a deterministic config
+ * fault to upstream/transport — can never swallow it. */
+export class EgressStoreMissingError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "EgressStoreMissingError";
+    }
+}
+
+/** #9434 MINOR-2: honest store-missing diagnostic. The op-log store reads null for
+ *  two real reasons, which SessionStore.sidecarDownReason() distinguishes:
+ *  "sidecar-disabled" = a backend IS open but exposes no sqlite op-log lane — a
+ *  network backend (e.g. mysql) has no local sqlite sidecar by design;
+ *  "sidecar-missing" = no backend is open at all — persistence is disabled by
+ *  configuration, or the sqlite sidecar failed to open (transient, may recover on
+ *  its own). Prescribing "provide an op-log store" is wrong advice for either, so
+ *  the message names which case applies and points at the two real remedies —
+ *  inspect storage, or turn the plane off — instead of guessing. */
+export function egressStoreMissingMessage(
+    sessionId: string,
+    context: string,
+    sidecarDown: "sidecar-missing" | "sidecar-disabled",
+): string {
+    const state = sidecarDown === "sidecar-disabled"
+        ? "the configured storage backend exposes no sqlite op-log lane (a network backend such as mysql has no local sqlite sidecar by design)"
+        : "no op-log backend is open (persistence is disabled by configuration, or the sqlite sidecar failed to open and may recover on its own)";
+    return `[${sessionId}] ${context}: egress plane gated ON but ${state} — refusing to run with a broken identity model (rule 0 / #8991: no silent degradation). Inspect storage/sidecar status, or set BILI_ROLLOUT_EGRESS_PLANE=0 to disable the plane (#9434)`;
 }
 
 // #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
@@ -103,7 +138,9 @@ export class EgressInvariantFaultError extends Error {
 // must attribute such a fault correctly ("egress recording failed") instead of
 // misreading it as an upstream/transport error. The throw site marks the error with
 // a WeakSet tag (no property pollution, identity survives rethrows); landing sites
-// check the tag. Only eg-mode faults are marked, so non-eg behavior is untouched.
+// check the tag. Only eg-mode faults are marked -- the applyRanges fold-booking
+// site (stream.ts, #9501) also marks, but it only runs for egress-authority
+// sessions -- so non-eg behavior is untouched.
 const egressRecordingFaults = new WeakSet<object>();
 export function markEgressRecordingFault(err: unknown): void {
     if (err !== null && (typeof err === "object" || typeof err === "function")) {
@@ -427,13 +464,6 @@ export interface EgressSourceMsg {
      *  structural-key match then keeps it a single row (no spurious U/I).
      *  Stripped from the recorded bytes, never serialized. */
     orphan?: boolean;
-    /** #9293: the upstream response id (resid) to stamp as this row's msgid
-     *  at record time — the responses WS delta relay's tail anchor (the
-     *  ledger-resident counterpart of Claude threads' tail). A recording hint
-     *  like orphan/direction: stripped from the recorded bytes, never
-     *  serialized. Set by the responses capture path only; res rows without it
-     *  keep the "" orphan sentinel. */
-    responseAnchor?: string;
     /** #8774: the row's SOURCE DIRECTION, decided at record time by where
      *  the row came from — never inferred from a diff afterwards: 'req' =
      *  the client sent the row (its request conversation), 'res' = the
@@ -518,12 +548,9 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || m.responseAnchor !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
-        // #9293: responseAnchor is a recording hint (the resid stamped into
-        // this row's msgid); like orphan/direction it never rides into bytes.
-        delete (record as { responseAnchor?: string }).responseAnchor;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
         // re-stamp it on every parse and rebuildAppendPrefix re-renders it
         // contiguously for the outbound wire. It is NOT message content.
@@ -610,10 +637,7 @@ export function buildEgressViewRows(
             // pass to match the echoed row back to this orphan. Non-orphans use
             // the server-issued identity mapping above (#8514): h_ ids demote to
             // "" (the server-issued rid is the identity), host ids pass through.
-            // #9293: a res row carrying a responseAnchor stamps the upstream
-            // response id (resid) as its msgid — the ledger-resident chain tail
-            // for the responses delta relay. Other orphans keep the "" sentinel.
-            msgid: m.orphan ? (m.responseAnchor ?? "") : msgid,
+            msgid: m.orphan ? "" : msgid,
             ...(serverRid !== undefined ? { rid: serverRid } : {}),
             // #9004: the carrier (acp_summary) carries its booked rid as
             // ledgerSeq — the kernel stamps block.carrierRid onto the
@@ -700,12 +724,14 @@ export interface EgressOpLogStore {
      *  one transaction). */
     ensureEgressIdentity?(input: EgressIdentityInput): void;
     /** #8841: the STORED egress base rid (sessions.egress_base_rid), written on
-     *  every envelope ack by buildAck. The fork path seeds a mid-history child's
-     *  base at its fork point so the child's first append-protocol turn re-anchors
-     *  there instead of falling back to the inherited flow's last rid; resolveEgressAuthority
-     *  then caps its swap base at that rid (a diverged child must not pair its fresh
-     *  tail onto a parent row past the fork). Optional: a shim without it keeps
-     *  running (the cap no-ops); the production UnifiedStore implements it. */
+     *  every envelope ack by buildAck; resolveEgressAuthority caps its swap base
+     *  at that rid (a diverged child must not pair its fresh tail onto a parent
+     *  row past the fork). #9302: the fork path NO LONGER seeds this — the child's
+     *  ledger is physically cut at the fork point (view-prefix membership copy),
+     *  so there is no inherited tail for the child's first turn to re-anchor away
+     *  from; the child's base stays null until its own first ack. Optional: a shim
+     *  without it keeps running (the cap no-ops); the production UnifiedStore
+     *  implements it. */
     getEgressBaseRid?(sessionId: string): number | null;
 }
 
@@ -1176,7 +1202,8 @@ export function recordEgressTurn(args: {
      *  prior round's rows via an explicit D+range (buildCreateReanchorOps) and
      *  re-enters fresh; a rid-TAGGED create keeps cited rows' identity via the
      *  bind-based pass (buildFoldOps). A fork child's first turn no longer
-     *  re-anchors — the clone-time completeLog sweep already retired the tail. */
+     *  re-anchors — #9302 cuts the child's egress ledger at the fork point, so
+     *  there is no inherited tail to retire. */
     reanchor?: boolean;
     /** #9301: this turn is a RECONCILE — the client's anchor was BEHIND the last
      *  anchor the server issued (a reply's delivery was lost) and is being served
@@ -1360,14 +1387,11 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // A fork child's FIRST turn no longer re-anchors: #8908's forkReanchorPending
     // mark (and the retire-all D-run it drove) is removed with the diff engine —
     // that retire-all was the #7658 T2 prefix-loss source (it dropped the child's
-    // untagged prefix). The child's first turn is now an ordinary upsert. NOTE:
-    // the clone-time completeLog sweep retires the dropped tail on the UNIFIED leg
-    // only; the EGRESS flow's post-branch tail is not yet retired there (egressFork
-    // copies the whole flow verbatim, ruling 7439), so a mid-history fork child
-    // still serves the parent tail until it is folded away — a #9298 follow-up.
-    // The fork point does NOT map cleanly to a flow-rid retirement range: the flow
-    // interleaves req/res rows, so a blunt "rid > fork point" D also drops the
-    // branch row's own res and fork-to-now's last answer (verified, reverted).
+    // untagged prefix). The child's first turn is now an ordinary upsert. #9302:
+    // the fork itself CUTS the child's egress ledger at the fork point (view-prefix
+    // copy of the parent's state up to the branch), so the child never inherits the
+    // parent's post-branch tail — there is no tail to retire, and the first turn
+    // binds the inherited prefix by rid and appends the branch fresh.
     const reanchor = args.reanchor === true;
     // #8908: the #8841 fork cutoff (sessions.egress_base_rid = the client ack
     // watermark) guards CLIENT binds — a fork child must never bind a fresh row onto
@@ -1490,9 +1514,10 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // append — writeOps persists op.ts into the I row's payload. A msgid is
     // inserted exactly once (kernel ids are one-shot), so the I row IS the
     // message's birth: ts is fixed at first observation and spine rows inherit
-    // it through the replay. This is what lets tsStamps be derived from a
-    // flow replay (keyed by the I row's msgid = the kernel raw id) instead of
-    // persisted as a kstate map.
+    // it through the replay. (#9332: row.ts is the LEDGER clock — flow
+    // ordering and spine inheritance only. tsStamps is NOT derived from it;
+    // the kernel's stamp node re-fills stamps from each message's own frozen
+    // bytes.ts on the first compress pass, so the two clocks never meet.)
     for (const op of ops) if (op.type === "I" && op.ts === undefined) op.ts = nowMs;
     // #9275 (restores the 2026-11-25 renumber's contract): the system row
     // carries TWO texts — `bytes` = the assembled outbound (client system +
@@ -1738,6 +1763,24 @@ export function recordEgressFoldDelta(args: {
     // bytes never change, so no U either). Kept so both append paths stamp
     // identically if the invariant ever moves.
     if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
+    // #9414: a fold that BIRTHS blocks must RETIRE ledger rows. The block plane
+    // and the message plane ride the same write (appendEgressTurnBatch), but
+    // D-retirements come ONLY from the delta (deletedIds + absence). If the
+    // ledger births blocks the materialized view does not already hold while the
+    // delta emits no D, the new blocks' coverage does not match the rid-keyed
+    // flow — the fold's message view diverged from the ledger's normed flow and
+    // the blocks would be born WITHOUT retiring the originals (#9414: folded
+    // originals stay alive in egress_flow, the fold-delete convention broken).
+    // Fail loud (rule 0) instead of silently writing orphaned blocks.
+    if (args.blockLedger && typeof args.store.egressBlockView === "function") {
+        const storedBlocks = args.store.egressBlockView(args.sessionId);
+        const birthed = (args.blockLedger.state.blocks ?? []).filter((b) => !storedBlocks.has(b.blockId));
+        if (birthed.length > 0 && !ops.some((op) => op.type === "D")) {
+            throw new EgressInvariantFaultError(
+                `#9414: fold birthed ${birthed.length} block(s) (${birthed.slice(0, 3).map((b) => b.blockId).join(", ")}${birthed.length > 3 ? ", …" : ""}) but the delta retired no ledger rows (no D op) — the blocks' coverage does not match the rid-keyed flow. Refusing to write orphaned blocks; the fold's message view diverged from the ledger's normed flow.`,
+            );
+        }
+    }
     try {
         return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger });
     } catch (err) {
@@ -1838,12 +1881,7 @@ export function recordEgressGenerationOrphanEx(args: {
     beforeRid?: number;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
-    // #9293: stamp the upstream response id (resid) — peeked from the per-
-    // session stash the WS transport set when the response was observed — as
-    // this res row's msgid: the ledger-resident chain tail for the responses
-    // delta relay. rid allocation stays diffEgressView's (system-owned).
-    const anchorResid = peekResponseAnchor(args.sessionId);
-    const built = buildEgressViewRows([{ ...args.message, orphan: true, ...(anchorResid !== undefined ? { responseAnchor: anchorResid } : {}) }], undefined);
+    const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
     const orphanRow = built[0];
     if (orphanRow === undefined) return null;
     // Idempotent: a retry of save() must not duplicate the row. If this exact
@@ -2078,6 +2116,16 @@ function ledgerEgressBlocks(
         if (ops.length === 0) return;
         store.egressBlockAppendOps(sessionId, ops, serializeKstateResidual(ledger.state), nowMs);
     } catch (err) {
+        // #9414: a hard IDENTITY fault (buildEgressBlockSnapshots rejecting an
+        // h_ content-hash coverage id) is a bug, not a transient write failure —
+        // rethrow it so it stays loud (rule 0 / owner: errors must surface, not
+        // be silently swallowed). The best-effort "self-heals next turn"
+        // discipline below is for TRANSIENT failures only (busy/locked/IO): the
+        // flow already advanced, so a transient block-ledger write must not fail
+        // the turn. An identity fault will never self-heal (the orphan block is
+        // deterministically in the ledger every turn), so swallowing it would
+        // silently persist the #9414 corruption.
+        if (err instanceof EgressIdentityFaultError) throw err;
         loggerLog(
             "warn",
             `[storage] egress session=${sessionId}: block ledger not recorded this turn (self-heals next turn): ${String(err)}`,

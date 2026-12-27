@@ -106,7 +106,6 @@ async function drainAnthropic(first: string, attempts: string[], id: string, err
             ANTHROPIC_BODY,
             { url: "http://mock", headers: {} },
             createAnthropicAdapter(ANTHROPIC_BODY, undefined, errorShape),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(c);
         }
@@ -205,7 +204,6 @@ async function drainOpenai(first: string, attempts: string[], id: string): Promi
             OPENAI_BODY,
             { url: "http://mock", headers: {} },
             createOpenaiAdapter(OPENAI_BODY),
-            buildCompressSystemPrompt(),
         )) {
             chunks.push(c);
         }

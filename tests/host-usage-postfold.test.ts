@@ -128,7 +128,6 @@ test("#660: responses loop — provider usage forwarded verbatim (internal ledge
         { model: "m", input: [] },
         { url: "https://upstream.test/v1/responses", headers: { authorization: "Bearer t" } },
         createResponsesAdapter(),
-        "",
     )) {
         chunks.push(chunk);
     }
@@ -1166,7 +1165,6 @@ async function drainAnthropicLoop(body: string, id: string): Promise<ReturnType<
         { model: "m", input: [] },
         { url: "https://upstream.test/v1/messages", headers: {} },
         createAnthropicAdapter({ model: "m" }),
-        "",
     )) {
         void chunk;
     }

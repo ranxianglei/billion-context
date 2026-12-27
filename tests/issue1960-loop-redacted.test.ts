@@ -193,7 +193,7 @@ async function runLoop(round1: (args: string) => string, respond: (n: number) =>
                 return [...t.messages, ...records];
             },
         };
-        for await (const c of runCompressLoop(new Response(round1(compressArgs), { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt(config as unknown as Prompts))) {
+        for await (const c of runCompressLoop(new Response(round1(compressArgs), { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter)) {
             out += c.toString("utf8");
         }
     } finally {

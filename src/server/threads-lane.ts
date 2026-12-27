@@ -12,14 +12,12 @@
 //     decline — Claude Code answers the unknown-beta 400 by dropping threading
 //     for the session and retrying with the full history (#2701).
 //
-// Thread tail bookkeeping (#9293): the tail is the upstream response id, stored
-// in the LEDGER as the res row's msgid (stashed at message_start by the adapter,
-// stamped by the egress recording path). resolveThreadsRelay reads it back via
-// readResponseAnchor. No session.metadata tail — the ledger is the single truth.
+// Thread tail bookkeeping (recordThreadTail/readThreadTail/resetThreadTailTracking)
+// lives in thread-tracking.ts and is unchanged.
 
 import { getStore } from "../persist.js";
 import type { Session } from "../session.js";
-import { readResponseAnchor } from "./responses-thread-anchor.js";
+import { readThreadTail } from "./thread-tracking.js";
 
 /** Does this request body carry an anthropic Threads `thread` field? */
 export function isThreadsBody(parsed: unknown): boolean {
@@ -79,7 +77,7 @@ export function resolveThreadsRelay(session: Session, parsed: unknown): ThreadsR
     // A continue: re-anchor (CREATE) when a fold is pending or we never saw the
     // upstream tail; otherwise CONTINUE referencing the recorded tail.
     const foldPending = getStore()?.getSessionExt(session.id, THREADS_REANCHOR_KEY) === true;
-    const tailRef = readResponseAnchor(session.id)?.resid;
+    const tailRef = readThreadTail(session)?.tail;
     if (!foldPending && tailRef !== undefined) {
         return { mode: "continue", previousMessageId: tailRef, reanchored: false };
     }

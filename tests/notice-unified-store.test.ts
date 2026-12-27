@@ -22,7 +22,7 @@ process.env.XDG_CACHE_HOME = path.join(root, "cache");
 
 const { getStore, unifiedKvActive } = await import("../src/persist.js");
 const { hydrateNoticeReceipts, _resetNoticeReceiptsForTest, addDismissedKeyInMemory, dismissedCache, isValidDismissKey, MAX_DISMISSED_KEYS } = await import("../src/notice-store.js");
-const { PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissUpgradeNotice, dismissedUpgradeNotices } = await import("../src/pck-notice.js");
+const { PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, dismissUpgradeNotice, dismissedUpgradeNotices } = await import("../src/pck-notice.js");
 
 const stateBili = path.join(root, "state", "billion-context");
 
@@ -34,15 +34,15 @@ test("environment resolves to a unified (non-legacy) store", () => {
 test("hydrate imports legacy file keys into kv exactly once", async () => {
     fs.mkdirSync(stateBili, { recursive: true });
     const legacyKey = "old-local@0123456789abcdef";
-    fs.writeFileSync(path.join(stateBili, "upgrade-notices.json"), JSON.stringify({ dismissed: [WM_FASTPATH_INTRO_ID, legacyKey] }, null, 2));
+    fs.writeFileSync(path.join(stateBili, "upgrade-notices.json"), JSON.stringify({ dismissed: [SQLITE_DEFAULT_NOTICE_ID, legacyKey] }, null, 2));
     _resetNoticeReceiptsForTest();
     await hydrateNoticeReceipts();
 
     const rows = await getStore().listKvAsync("notices");
-    assert.deepEqual(rows.map((r) => r.key).sort(), [legacyKey, WM_FASTPATH_INTRO_ID].sort());
+    assert.deepEqual(rows.map((r) => r.key).sort(), [legacyKey, SQLITE_DEFAULT_NOTICE_ID].sort());
 
     const seen = dismissedUpgradeNotices();
-    assert.ok(seen.has(WM_FASTPATH_INTRO_ID), "migrated built-in intro id visible");
+    assert.ok(seen.has(SQLITE_DEFAULT_NOTICE_ID), "migrated built-in id visible");
     assert.ok(seen.has(legacyKey), "migrated hashed key visible");
 
     // re-hydrate is a no-op (no duplicate work, cache survives)
@@ -78,7 +78,7 @@ test("cap trims oldest non-builtin keys only; built-ins survive", async () => {
     assert.ok(set.size <= MAX_DISMISSED_KEYS, `size ${set.size} within cap`);
     assert.ok(set.has(PCK_NOTICE_ID), "built-in protected from trim");
     assert.ok(set.has(`overflow@${"e".repeat(16)}`), "newest key kept");
-    assert.ok(!set.has(WM_FASTPATH_INTRO_ID) || !set.has("old-local@0123456789abcdef"), "oldest hashed key evicted first");
+    assert.ok(!set.has(SQLITE_DEFAULT_NOTICE_ID) || !set.has("old-local@0123456789abcdef"), "oldest hashed key evicted first");
     // NOT when under the cap: nothing trims
     _resetNoticeReceiptsForTest();
     const two: string[] = [];

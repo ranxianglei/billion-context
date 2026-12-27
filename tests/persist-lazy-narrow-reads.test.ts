@@ -127,7 +127,7 @@ test("full-mode lazy getters read only their requested resident field and keep a
     }
 });
 
-test("legacy save builder shares one envelope read for both dropped fields without retaining an old projection", async (t) => {
+test("legacy save builder shares one envelope read for both dropped fields without retaining an old projection", { skip: "tests the retired legacy (pure-JSON) storage mode (#9272); its envelope-read premise no longer holds under unified-first reads (index.db is the load path) — kept for history" }, async (t) => {
     const { store, dir } = fixture(t, "legacy");
     const session = makeSession("narrow-legacy", "first");
     await store.writeNow(session);

@@ -59,7 +59,7 @@ async function runAnthropicLoop(round: string): Promise<{ out: string; reRequest
             session: makeSession(),
             log: () => {},
         };
-        for await (const c of runCompressLoop(new Response(round, { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body), buildCompressSystemPrompt())) {
+        for await (const c of runCompressLoop(new Response(round, { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body))) {
             out += c.toString("utf8");
         }
     } finally {
@@ -116,7 +116,7 @@ test("a failed-only compress round on a threads-continue turn breaks WITHOUT re-
             protocol: "anthropic" as const,
         };
         const round = toolRound("compress", { content: [{ startId: "m00001", endId: "m00002", summary: "s" }] });
-        for await (const c of runCompressLoop(new Response(round, { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body), buildCompressSystemPrompt())) {
+        for await (const c of runCompressLoop(new Response(round, { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body))) {
             out += c.toString("utf8");
         }
     } finally {

@@ -45,7 +45,6 @@ async function drain(stream: ReadableStream<Uint8Array>, ctx: ReturnType<typeof 
         BODY,
         { url: "http://mock", headers: {} },
         createResponsesAdapter(),
-        buildCompressSystemPrompt(),
     )) {
         chunks.push(chunk);
     }
