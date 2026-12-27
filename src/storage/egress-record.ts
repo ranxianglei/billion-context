@@ -513,6 +513,23 @@ function egressDeclaredDirection(text: string): "req" | "res" | undefined {
     return /\bdir="res"/.test(m[0]) ? "res" : /\bdir="req"/.test(m[0]) ? "req" : undefined;
 }
 
+/** Protocol-specific raw-wire sidecars carried on a core message. They hold
+ * the ORIGINAL wire part verbatim and the wire codec re-attaches them on
+ * EVERY parse of an echoed request — a per-request transport carrier, never
+ * lane-neutral content. Stripped from the recorded egress bytes in
+ * buildEgressViewRows (like ledgerSeq/orphan/direction/cacheControl/wireIndex)
+ * so an echoed message never rewrites its row's bytes. Single authoritative
+ * list — keep in sync with the kernel CoreMessage sidecar fields. */
+const EGRESS_WIRE_SIDECAR_KEYS = [
+    "rawOpenaiContent",
+    "rawOpenaiContentParts",
+    "rawAnthropicBlock",
+    "rawAnthropicMessage",
+    "rawOpenaiMessage",
+    "rawResponsesItem",
+    "rawGoogleParts",
+] as const;
+
 /** Build this turn's view rows: [system?] + one row per conversation
  * message. Deterministic over (ids, roles, texts): same inputs → same rows
  * (byte-equal), which is what makes the next diff sparse. `tokens` is a
@@ -548,7 +565,7 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined || EGRESS_WIRE_SIDECAR_KEYS.some((k) => (m as unknown as Record<string, unknown>)[k] !== undefined)) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
@@ -571,6 +588,21 @@ export function buildEgressViewRows(
         // identity. The outbound map is rebuilt from the live messages'
         // sidecars (clientCacheControlsFromSidecars), not from these bytes.
         delete (record as { cacheControl?: unknown }).cacheControl;
+        // The raw wire sidecars (EGRESS_WIRE_SIDECAR_KEYS) carry the ORIGINAL
+        // wire part verbatim — a PROTOCOL-specific carrier the wire codec
+        // re-attaches on EVERY parse of an echoed request, never lane-neutral
+        // content. The recorded bytes are the lane-neutral canonical core (this
+        // function's contract); persisting a sidecar rewrites the row's bytes
+        // the moment the client echoes the message back (the codec attaches the
+        // sidecar the echoed turn did not have at record time), which the exact
+        // bytes comparison reads as content drift and the armed no-U gate
+        // rejects (the rid-2 phantom-U fault). Drop them at WRITE time — like
+        // ledgerSeq/orphan/direction/cacheControl/wireIndex — so recorded bytes
+        // stay pure content and bytes== means bytes==. No lane reads these back
+        // from the log: rebuildCoreFromLog is lane-neutral and each lane re-runs
+        // its own core→wire chain; the identity hash likewise treats them as
+        // non-content carriers (#4069).
+        for (const k of EGRESS_WIRE_SIDECAR_KEYS) delete (record as unknown as Record<string, unknown>)[k];
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
         // The kernel core KEEPS its #pN id (compression needs per-core
