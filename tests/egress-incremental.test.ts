@@ -1052,6 +1052,54 @@ test("probe(#9496): the fork excludes tool-result carriers — fork = the last g
     assert.equal(hit.anchorIndex, 1, "fork = the assistant model reply (index 1), NOT the tool_result carrier (index 2)");
 });
 
+test("probe(#9496): a PURE tool-call reply (content null + tool_calls, no text) is the fork and mints NO res tag", () => {
+    // The model calls tools without ever replying with text. A pure tool-call
+    // assistant message STILL has role "assistant" (it IS a model reply / res),
+    // but carries NO text carrier, so #9036 mints it no res tag: extractResTagRid
+    // returns undefined and the cut falls back to the issued lastAnchorRid. The
+    // fork must land on it (skipping the tool receipts), never on a receipt.
+    const tc = (id: string, name: string) => ({ role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name, arguments: "{}" } }] });
+    const body = openaiBody([
+        { role: "user", content: "task" },
+        tc("call_A", "f"),
+        { role: "tool", tool_call_id: "call_A", content: "result A" },
+        tc("call_B", "g"),
+        { role: "tool", tool_call_id: "call_B", content: "result B" },
+        { role: "user", content: "new message" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 3, "fork = the LAST assistant tool-call (index 3), not a tool receipt (2/4) or the user (5)");
+    assert.equal(hit.anchorLostRid, undefined, "a pure tool-call reply has no text carrier -> mints no res tag (#9036)");
+});
+
+test("assemble(#9496): a tool-call loop (no text reply) cuts at the issued lastAnchorRid; last receipt + new turn form the tail", () => {
+    // The model called tools and never replied with text. The last booked row is
+    // the last tool call (rid 3). anchorLostRid is undefined (no text stamp), so
+    // the cut is the issued lastAnchorRid=3. The seed is the ledger (the tool
+    // calls); the tail is the last tool receipt + the new user turn. The tool call
+    // (seed) and its receipt (tail) stay adjacent in the assembled core.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "task", "req"),
+        coreRow(2, "a2", "assistant", "{}", "res"),
+        coreRow(3, "a3", "assistant", "{}", "res"),
+    ];
+    const tc = (id: string, name: string) => ({ role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name, arguments: "{}" } }] });
+    const body = openaiBody([
+        { role: "user", content: "task" },
+        tc("call_A", "f"),
+        { role: "tool", tool_call_id: "call_A", content: "result A" },
+        tc("call_B", "g"),
+        { role: "tool", tool_call_id: "call_B", content: "result B" },
+        { role: "user", content: "new message" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 3 });
+    assert.ok(v !== null, "a live issued anchor recovers the cut");
+    assert.equal(v.seedCount, 3, "cut at the issued lastAnchorRid=3 (the last tool call)");
+    assert.equal(v.tailCount, 2, "tail = [last tool receipt, new user turn]");
+});
+
 // --- integration: real ledger, real body, full probe -> assemble --------------
 
 interface Harness {
