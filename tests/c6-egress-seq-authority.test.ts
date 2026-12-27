@@ -172,12 +172,12 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
         const rebuilt = rebuildCoreFromLog(conversation);
         assert.ok(rebuilt, "the recorded view rebuilds byte-exactly");
-        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw) as BiliMessage[];
         assert.equal(stamped[0]!.ledgerSeq, 1, "the r1 row carries structured rid 1 (the system row is sentinel 0)");
         assert.equal(stamped[9]!.ledgerSeq, 10, "the row for ref m00010 carries flow rid 10");
         assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
-        const twice = stampFlowNumbers(stamped, conversation) as BiliMessage[];
+        const twice = stampFlowNumbers(stamped, conversation, byRaw) as BiliMessage[];
         assert.equal(twice, stamped, "a no-op re-stamp returns the same array (reference contract)");
 
         // --- (2) the REAL fold attests its interval in FLOW number space

@@ -108,7 +108,7 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     // #9052: bake the flow's STRUCTURED rid (row.rid) onto the rebuilt
     // conversation at source — the record leg binds rows BY RID and the
     // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
-    return stampFlowNumbers(rebuilt, conversation);
+    return stampFlowNumbers(rebuilt, conversation, byRaw);
 }
 
 /** #9373: the acp_summary carrier row exists for WIRE visibility — in plugin

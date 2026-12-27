@@ -92,7 +92,7 @@ test("compress tool-call: does the receipt anchor leave a dangling tool_use?", a
         const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
         const rebuilt = rebuildCoreFromLog(conversation);
         assert.ok(rebuilt, "rebuild OK");
-        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw) as BiliMessage[];
         ctx.messages = stamped as unknown as CoreMessage[];
         const res = applyRanges(SPEC(), ctx);
         assert.equal(res.outcome, "applied", "fold applied: " + ((res as { text?: string }).text ?? "").slice(0, 200));

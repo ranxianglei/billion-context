@@ -15,12 +15,16 @@
  *   - a legacy BLOCKED binding retires cleanly (BLOCKED never entered byRef,
  *     so there is nothing to tombstone);
  *   - a rid collision fails loudly through the #9029 channel — no silent
- *     renumber, no fallback (rule 0).
+ *     renumber, no fallback (rule 0);
+ *   - fork source identity (review-B Finding 1): the fork seed keys a row
+ *     by its OWN msgid when byRaw holds that handle — the child kernel's
+ *     prev-skip holds (no throw, map untouched); the pre-fix r<rid>-keyed
+ *     seed hits the occupied ref slot and fails loudly (#9029).
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createSession, syncCarrierRidsFromLedger } from "../src/session.ts";
-import { BLOCKED_REF, type CompressionBlock } from "acp-kernel";
+import { BLOCKED_REF, assignRefs, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 
 function mkBlock(blockId: string, overrides: Partial<CompressionBlock> = {}): CompressionBlock {
@@ -126,5 +130,30 @@ test("#9514: a rid collision fails loudly — the #9029 channel admits no fallba
         () => syncCarrierRidsFromLedger(session, [carrier("acp_summary_b1", 5)]),
         /rid-channel identity violation/,
         "a carrier booking a taken rid must fail loudly, never silently renumber",
+    );
+});
+
+test("#9514 review-B Finding 1: the fork seed keys a row by its OWN msgid — the child kernel hits prev-skip, the pre-fix r<rid> seed throws", () => {
+    // stampFlowNumbers keeps any byRaw-keyed identity, so the fork source
+    // carries the row's own msgid and the child seed (deriveForkPrefix)
+    // keys byRaw/byRef under that SAME handle — exactly what the kernel sees
+    // when it replays the ledger bytes. prev-skip holds: no throw, map
+    // untouched.
+    const seed = { byRaw: { "host-abc": "m00003" }, byRef: { m00003: "host-abc" } };
+    const kernelInput = [
+        { id: "host-abc", role: "system", contentType: "text", text: "", ledgerSeq: 3 },
+    ] as unknown as CoreMessage[];
+    const res = assignRefs(kernelInput, { existing: seed, nextIndex: 4, egressPlaneOn: true });
+    assert.equal(res.newlyAssigned, 0, "the handle-keyed seed hits prev-skip — no second ref");
+    assert.deepEqual(res.map, seed, "the map is untouched");
+    // Counterfactual (the pre-fix seed): stampFlowNumbers re-keyed the host
+    // row to r<rid>, so the child seeded byRaw["r3"]/byRef["m00003"]="r3".
+    // The kernel replays bytes keyed by host-abc with ledgerSeq=3 → the ref
+    // slot is occupied → loud #9029 throw, never a silent second identity.
+    const badSeed = { byRaw: { r3: "m00003" }, byRef: { m00003: "r3" } };
+    assert.throws(
+        () => assignRefs(kernelInput, { existing: badSeed, nextIndex: 4, egressPlaneOn: true }),
+        /rid-channel identity violation/,
+        "the pre-fix r<rid>-keyed seed hard-breaks the forked child",
     );
 });

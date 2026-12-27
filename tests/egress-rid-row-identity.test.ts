@@ -511,10 +511,15 @@ test("#9052 stampFlowNumbers: the compress face bakes the row's STRUCTURED rid �
         { msgid: "u3", rid: 3, tokens: 1, type: "text", bytes: "", direction: "req" },
         { msgid: "", rid: 4, tokens: 1, type: "acp_summary", bytes: "", direction: "req" },
     ];
-    const out = stampFlowNumbers(rebuilt, rows);
+    // #9514 review-B Finding 1: the carrier's ref is issued against its
+    // msgid handle at record time — byRaw holds the handle, so the stamp
+    // keeps it. The host row (u3) has no handle → re-keys like any other.
+    const byRaw = { acp_summary_b7: "m00004" };
+    const out = stampFlowNumbers(rebuilt, rows, byRaw);
     assert.equal(out[0]!.ledgerSeq, 1, "the r1 row bakes structured rid 1");
     assert.equal(out[1]!.ledgerSeq, 2, "an h_ id row bakes its row's structured rid 2 — never parsed, never degraded");
     assert.equal(out[2]!.ledgerSeq, 3, "a host id row bakes its row's structured rid 3");
+    assert.equal(out[2]!.id, "r3", "an unkeyed host id row re-keys to r<rid> — byRaw holds no handle for it (#9514 review-B Finding 1)");
     assert.equal(out[1]!.id, "r2", "a non-carrier row re-keys to its kernel-space id r<rid>");
     assert.equal(out[3]!.id, "acp_summary_b7", "the carrier keeps its kernel identity — its byRaw key is the msgid handle, not r<rid> (#9514)");
     assert.equal(out[3]!.ledgerSeq, 4, "the carrier still carries its booked rid — it never re-enters fresh and drifts (#9004/#9010)");
@@ -522,9 +527,33 @@ test("#9052 stampFlowNumbers: the compress face bakes the row's STRUCTURED rid �
     // through untouched, and a no-op run returns the SAME array reference.
     const noRidRows: EgressViewRow[] = [{ msgid: "", tokens: 1, type: "text", bytes: "", direction: "req" }];
     const noRidMsgs = [M("r9", "x")] as unknown as Rebuilt;
-    const passthrough = stampFlowNumbers(noRidMsgs, noRidRows);
+    const passthrough = stampFlowNumbers(noRidMsgs, noRidRows, {});
     assert.equal(passthrough[0], noRidMsgs[0], "a row with no usable rid passes its element through untouched");
-    assert.equal(stampFlowNumbers(out, rows), out, "a no-op re-bake returns the same array reference");
+    assert.equal(stampFlowNumbers(out, rows, byRaw), out, "a no-op re-bake returns the same array reference");
+});
+
+test("#9514 review-B Finding 1: stampFlowNumbers keeps byRaw-keyed identities (carrier AND host rows); unkeyed rows re-key to r<rid>", () => {
+    type Rebuilt = Parameters<typeof stampFlowNumbers>[0];
+    const rebuilt = [
+        M("host-abc", "a host-pinned row"),
+        M("acp_summary_b7", "the carrier"),
+        M("ghost-handle", "a retired handle"),
+    ] as unknown as Rebuilt;
+    const rows: EgressViewRow[] = [
+        { msgid: "host-abc", rid: 3, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "", rid: 4, tokens: 1, type: "acp_summary", bytes: "", direction: "req" },
+        { msgid: "ghost-handle", rid: 5, tokens: 1, type: "text", bytes: "", direction: "req" },
+    ];
+    // the kernel keys the host row and the carrier by their handles; the
+    // ghost's binding was retired (tombstoned) — byRaw no longer holds it.
+    const byRaw = { "host-abc": "m00003", acp_summary_b7: "m00004" };
+    const out = stampFlowNumbers(rebuilt, rows, byRaw);
+    assert.equal(out[0]!.id, "host-abc", "a byRaw-keyed host row keeps its identity — re-keying would split one row three ways and #9029 the forked child");
+    assert.equal(out[0]!.ledgerSeq, 3, "the kept host row still bakes its structured rid");
+    assert.equal(out[1]!.id, "acp_summary_b7", "the carrier keeps its handle identity (#9514)");
+    assert.equal(out[1]!.ledgerSeq, 4);
+    assert.equal(out[2]!.id, "r5", "an unkeyed (tombstoned) handle re-keys like any other row");
+    assert.equal(out[2]!.ledgerSeq, 5);
 });
 
 test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {

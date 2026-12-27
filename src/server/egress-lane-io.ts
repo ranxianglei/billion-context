@@ -874,18 +874,21 @@ export function recordEgressTurnSafely(
  *  EVERY row — h_ and host rows included — because the record leg numbers
  *  every row at record time (#8908) and the number travels WITH the row.
  *
- *  Non-carrier rows are re-keyed to their kernel-space id `r<rid>` so the
- *  kernel's ref map (byRaw) agrees with the flow; the carrier
- *  (acp_summary_bN) keeps its kernel identity — its byRaw key IS the
- *  msgid handle and its ref is issued against that handle at record time
- *  (#9514), so re-keying would mint a fake identity the ref map does not
- *  hold — but it still carries its booked rid, so it never re-enters the
- *  flow fresh and drifts (#9004/#9010). A row with no usable rid (none on
- *  a healthy flow — rid is mandatory at record time) passes through
- *  untouched, element by element. */
+ *  Re-key rule (uniform, #9514 review-B Finding 1): a row whose msgid is
+ *  ALREADY a key of the kernel's ref map keeps that id — the handle
+ *  identity the kernel keys by wins. One rule covers every shape: the
+ *  carrier (acp_summary_bN, ref issued against the handle at record time,
+ *  #9514), host-pinned rows (hostId in byRaw — re-keying would split one
+ *  row's identity three ways: the ledger bytes keep hostId, the cold
+ *  overlay keys hostId, and the forked child's kernel would #9029 on the
+ *  occupied slot), and ordinary rows (idless bytes re-key to `r<rid>`).
+ *  Everything else re-keys to `r<rid>` so byRaw agrees with the flow. A row
+ *  with no usable rid (none on a healthy flow — rid is mandatory at record
+ *  time) passes through untouched, element by element. */
 export function stampFlowNumbers(
     rebuilt: readonly BiliMessage[],
     rows: readonly EgressViewRow[],
+    byRaw: Readonly<Record<string, string>>,
 ): BiliMessage[] {
     // Alignment contract: `rebuilt` comes from rebuildCoreFromLog, which
     // skips system rows (and returns null on ANY unparseable row), so on
@@ -900,7 +903,10 @@ export function stampFlowNumbers(
         const row = numbered[i];
         if (row === undefined || typeof row.rid !== "number" || row.rid < 1) return m;
         let next = m;
-        if (row.type !== "acp_summary") {
+        // The handle identity the kernel keys by wins (uniform rule — #9514
+        // review-B Finding 1): carriers AND host-pinned rows are both
+        // byRaw-keyed and keep their msgid; idless/unknown rows re-key.
+        if (byRaw[m.id] === undefined) {
             const kernelId = `r${row.rid}`;
             if (next.id !== kernelId) next = { ...next, id: kernelId };
         }
