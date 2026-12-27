@@ -1,7 +1,26 @@
 import { fetchWithCodexCatalogCache, isCodexCatalogRequest } from "./codex-catalog-cache.js";
 import { createHandoffReply, captureHandoffJson } from "./handoff-response.js";
-import { EgressInvariantFaultError, isEgressRecordingFault } from "../storage/egress-record.js";
+import { EgressInvariantFaultError, isEgressRecordingFault, EgressAuthorityRejectError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
 import { EgressFullTableLoadError } from "../storage/egress-state.js";
+import { EnvelopeRejectError } from "./envelope.js";
+
+// #9568 (review M4): the typed egress-plane faults that MUST surface loudly
+// (rule 0) when a rescue hook throws them. Pre-#9568 every hook error
+// degraded into "no resend — the buffered upstream rejection answers",
+// which silently swallowed loud invariant violations once the overflow hook
+// started running preflight + fold booking on egress sessions. EnvelopeRejectError
+// is included unconditionally: its documented contract is "the reject class the
+// lane catch RETHROWS and the server funnel maps to a hard 400" — swallowing it
+// here contradicted that. Everything else (transport faults, unexpected errors,
+// CAS losses — EgressConcurrentWriteError is never marked) keeps the pre-#9568
+// degrade: the buffered upstream rejection still answers the client.
+const isEgressPlaneFault = (err: unknown): boolean =>
+    isEgressRecordingFault(err) ||
+    err instanceof EgressAuthorityRejectError ||
+    err instanceof EgressInvariantFaultError ||
+    err instanceof EgressStateCorruptError ||
+    err instanceof EgressStoreMissingError ||
+    err instanceof EnvelopeRejectError;
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
 import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
@@ -1990,7 +2009,18 @@ async function forwardCapturedInner(
                         if (rejection === null) log("info", `[${s.id}] context overflow — budget-only retry accepted (#1195)`);
                     }
                     if (rejection?.isOverflow && !clientAbort.signal.aborted) {
-                        const refolded = await overflowRefold(rejection.window ?? armedWindow).catch(() => null);
+                        // #9568 (review M4): the refold hook now runs preflight +
+                        // fold booking on egress sessions, so a TYPED egress fault
+                        // thrown inside it is a loud invariant violation (rule 0),
+                        // not a "no resend" signal — rethrow it and let the error
+                        // leg answer. Only genuinely unexpected errors degrade to
+                        // "the original 400 passes through" (pre-#9568 behaviour).
+                        // CAS losses (EgressConcurrentWriteError) are never marked
+                        // as recording faults (egress-record.ts) and keep degrading.
+                        const refolded = await overflowRefold(rejection.window ?? armedWindow).catch((err) => {
+                            if (isEgressPlaneFault(err)) throw err;
+                            return null;
+                        });
                         if (refolded) {
                             const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
                             rejection = await resendOverflow(retryBody);
@@ -2004,8 +2034,11 @@ async function forwardCapturedInner(
                             }
                         }
                     }
-                } catch {
-                    // The most recent buffered rejection answers below.
+                } catch (err) {
+                    // #9568 (review M4): typed egress faults surface; only
+                    // unexpected errors keep the degrade — the most recent
+                    // buffered rejection answers below.
+                    if (isEgressPlaneFault(err)) throw err;
                 }
             }
         }
@@ -2063,7 +2096,13 @@ async function forwardCapturedInner(
                 // verdict (#9392 review, MAJOR-2).
                 if (!clientAbort.signal.aborted) {
                     try {
-                        const refolded = await continuationRefold().catch(() => null);
+                        // #9568 (review M4, same rationale as the overflow hook):
+                        // typed egress faults surface; only unexpected/transport
+                        // errors keep the #9392 degrade.
+                        const refolded = await continuationRefold().catch((err) => {
+                            if (isEgressPlaneFault(err)) throw err;
+                            return null;
+                        });
                         if (refolded) {
                             const retryBody = typeof refolded.body === "string" ? scrubLoneSurrogatesOnWire(refolded.body) : refolded.body;
                             const retried = await fetchWithTimeout(upstreamUrl, { ...init, body: await finalizeEgress(retryBody) }, undefined, clientAbort.signal);
@@ -2090,8 +2129,11 @@ async function forwardCapturedInner(
                                 };
                             }
                         }
-                    } catch {
-                        // The most recent buffered rejection answers below.
+                    } catch (err) {
+                        // #9568 (review M4): typed egress faults surface; only
+                        // unexpected errors keep the #9392 degrade — the most
+                        // recent buffered rejection answers below.
+                        if (isEgressPlaneFault(err)) throw err;
                     }
                 }
             }
