@@ -1927,10 +1927,12 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // A historical fork replays the flow at W where those rows were
             // live, so a row counts as a conversation row iff the kernel ever
             // issued it a ref: live (byRaw) OR folded-then-tombstoned
-            // (deadRefs). Un-echoed captures never got a ref (their rid number
-            // is skipped in the ref space, e.g. a res row at rid 4 leaves
-            // m00004 unissued), so they stay out and the #8841 dense-conversation
-            // property holds. Caveat (review round 2): byRaw/deadRefs are the
+            // (deadRefs). #9533: capture rows (direction "res") now keep their
+            // kernel ref (no longer filtered out of the swap base), so a res row
+            // that was live at W IS cited here — the old "un-echoed captures never
+            // got a ref" premise (#8841 dense-conversation property) no longer
+            // holds; that is intended (the row was genuinely part of the flow).
+            // Caveat (review round 2): byRaw/deadRefs are the
             // parent's state at REQUEST time, not at W — a capture booked <= W
             // whose echo landed after W (ref issued between the watermark and
             // this request) counts as cited here. Reachable only via time

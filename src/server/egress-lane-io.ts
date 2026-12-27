@@ -441,15 +441,20 @@ export function resolveEgressAuthority(args: {
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
     }
-    // #8841: the swap base must NOT contain capture-time reply rows (direction
-    // "res"). They are server-captured. biliStructKeys is role-aware (#9359), so
-    // a res row carries role:assistant and would share the assistant
-    // structural-key group with a client's echoed reply — arrival-order pairing
-    // would then consume the echo's occurrence onto a capture row instead of
-    // letting the echo fall to the tail, where the record leg absorbs it. Filter
-    // them out of the REBUILD source only; the returned `base` (auth.base = the
-    // record diff's `prev`) stays the full view so capture rows are still retired
-    // / preserved by the diff.
+    // #9533: capture-time reply rows (direction "res") are NO LONGER filtered
+    // out of the swap base. The old #8841 filter dropped them because a client
+    // that FABRICATES its own assistant turns and DISCARDS the server reply
+    // double-books the assistant structural-key group (its text vs. the server
+    // capture row), and arrival-order pairing mis-pairs them. A real client
+    // operates on the anchors/reply the server returns and echoes it back, so
+    // echo is absorbed onto the capture row BY IDENTITY (#8953: the rid tag /
+    // server-issued r<rid> id is the only absorption channel, content equality
+    // is confirmation only — not content guessing), so it does not double-book
+    // — and the res row now keeps its kernel ref, so
+    // it is compressible and leaves no ref-space hole (the hole that made
+    // #9533's fold spec land on a dead id). The returned `base` (auth.base =
+    // the record diff's `prev`) stays the full view so capture rows are still
+    // retired / preserved by the diff.
     //
     // #8841 / #9302 (swap base cap): cap the swap base at the fork point /
     // client ack base (egress_base_rid). The cap's original rationale (#8841) was
@@ -467,7 +472,6 @@ export function resolveEgressAuthority(args: {
     // the base are still retired by the diff, never copied into the swap identity.
     const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
     const swapBaseView = base0.view.filter((r) => {
-        if (r.direction === "res") return false;
         if (forkPointRid !== null && forkPointRid > 0 && (r.rid ?? 0) > forkPointRid) return false;
         return true;
     });
