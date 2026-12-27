@@ -134,7 +134,7 @@ if (AGENTS.includes("dsh-google"))
 if (AGENTS.includes("dsh-proxy"))
   console.log("[dsh-proxy] NOTE proxy-mode contrast lane (#3475): same dsh host WITHOUT the billion-context bundle, driving the /bili/ prefix door (proxy mode, acp_summary carrier) — contrasts the native plugin lane in one script.");
 if (AGENTS.includes("compress-health"))
-  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration. This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary.");
+  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration, plus the bili.log compression-health canary (compress-health-assert.mjs: context overflow / runaway usage% / refusal loops the DB assertions cannot see). This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary.");
 const TMO = Number(process.env.GATE_TURN_TIMEOUT_MS || 300_000);
 const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
@@ -1115,7 +1115,15 @@ async function runLane(agent, recipe) {
   // (context overflow / runaway usage% / refusal loops). SKIPs (exit 2) when
   // the lane produced no bili.log. ----
   if (snapbaseOn() && fs.existsSync(biliLog)) {
-    const chA = spawnSync("node", [path.join(HERE, "compress-health-assert.mjs"), biliLog, "--json"], { encoding: "utf8", timeout: 60_000 });
+    const chArgs = [path.join(HERE, "compress-health-assert.mjs"), biliLog, "--json"];
+    // usage% ceiling is window-policy dependent (the gate shrinks windows
+    // aggressively), so it is tunable per run via GATE_COMPRESS_MAX_USAGE_PCT.
+    const chMaxUsage = process.env.GATE_COMPRESS_MAX_USAGE_PCT;
+    if (chMaxUsage) chArgs.push("--max-usage-pct", chMaxUsage);
+    // refusal count scales with workload (attempts ~ marathon chunks); a fixed
+    // ceiling would false-positive a long canary, so scale it (floor 60).
+    if (marathonChunks > 0) chArgs.push("--max-rejects", String(Math.max(60, Math.ceil(marathonChunks * 1.5))));
+    const chA = spawnSync("node", chArgs, { encoding: "utf8", timeout: 60_000 });
     if (chA.status !== 2) {
       let chSummary = "unparseable verdict";
       try {
@@ -2310,7 +2318,9 @@ RECIPES.claudereview = {
 // session is driven well past the window and the egress plane must keep booking
 // folds under sustained pressure. Verdicts are the shared ones — egress-db-assert
 // .mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode
-// calibration — so this is the focused "does compression actually work on a long
+// calibration, plus the bili.log compression-health canary (compress-health-
+// assert.mjs: context overflow / runaway usage% / refusal loops the DB
+// assertions cannot see) — so this is the focused "does compression actually work on a long
 // context" signal for ANY host (a dsh-specific recurrence stays the dsh lane's
 // job). Chunk budget: GATE_COMPRESS_CHUNKS wins, else the gate-wide
 // GATE_MARATHON_CHUNKS, else 48. Tuning below 12 flips marathonFast (fold floor

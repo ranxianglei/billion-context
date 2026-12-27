@@ -218,6 +218,13 @@ export const LIVE_FILES = [
     // The child binds no ports, starts no servers — registered for the SPAWN_RE
     // tripwire alone, like the rows above.
     "tests/gate-eg-mode-assert.test.ts",
+    // compress-health-assert canary regression: spawnSync a one-shot
+    // node scripts/gate/compress-health-assert.mjs child against synthetic
+    // bili.log fixtures (overflow marker / runaway usage% / refusal loop /
+    // empty+missing SKIP / non-numeric flag exit2 / space-form flag); the
+    // child binds no ports, starts no servers - registered for the SPAWN_RE
+    // tripwire alone, like the rows above.
+    "tests/gate-compress-health-assert.test.ts",
     // #9368: gate egress-db-assert detail-cap e2e — spawnSync a one-shot
     // `node scripts/gate/egress-db-assert.mjs` child against mkdtemp synthetic
     // index.db planes (raw SQL, precedent 9327/9361); the child binds no ports,

@@ -263,7 +263,9 @@ node scripts/gate/plugin-lanes.mjs
   marathon — `GATE_COMPRESS_CHUNKS` (default 48 vs opencode's 36; falls back to
   `GATE_MARATHON_CHUNKS`, then 48) drives the session well past the window so the
   egress plane must keep booking folds. Verdicts are the shared phase-4 ones
-  (`egress-db-assert.mjs` + the generic eg-mode calibration). A non-integer /
+  (`egress-db-assert.mjs` + the generic eg-mode calibration, plus the bili.log
+  compression-health canary (compress-health-assert.mjs: context overflow /
+  runaway usage% / refusal loops the DB assertions cannot see). A non-integer /
   zero `GATE_COMPRESS_CHUNKS` fails the lane fast (no silent skip); tuning below
   12 flips `marathonFast` (fold floor 5→1), weakening the canary.
 - dsh lanes: `GATE_DSH_VERSION` (each lane self-installs
