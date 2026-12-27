@@ -2213,11 +2213,32 @@ async function handleRequest(
         let affinityMessagesCache: unknown[] | null = null;
         const affinityMessageList = (): unknown[] => {
             if (affinityMessagesCache !== null) return affinityMessagesCache;
-            const raw = protocol === "responses"
+            let raw: unknown = protocol === "responses"
                 ? ((parsed as { input?: unknown }).input ?? [])
                 : protocol === "google"
                   ? ((parsed as GoogleRequestBody).contents ?? [])
                   : ((parsed as { messages?: unknown }).messages ?? []);
+            // #9438: the #8966 incremental-resend probe synthesizes a deferred
+            // body whose message array is null when it arms on a rid-anchored
+            // replay (the lane then decodes the delta tail from the ledger, not
+            // the body). Resume detection still needs the REAL conversation
+            // message list, so fall back to the raw request body — which the
+            // non-streaming arm retains even on a probe hit (bodyText is only
+            // cleared when NOT deferred). A fork child replaying its parent's
+            // history is a NEW session, not an incremental resend of an
+            // established one, so its affinity list must come from the body,
+            // not the synth. Off-plane bodies carry a real array and never hit
+            // this branch.
+            if (bodyText !== undefined && (!Array.isArray(raw) || raw.length === 0)) {
+                try {
+                    const reparsed = JSON.parse(bodyText) as Record<string, unknown> | null;
+                    if (reparsed !== null && typeof reparsed === "object") {
+                        raw = protocol === "responses" ? reparsed.input
+                            : protocol === "google" ? reparsed.contents
+                            : reparsed.messages;
+                    }
+                } catch { /* unparseable body — leave raw non-array, cache stays [] */ }
+            }
             affinityMessagesCache = Array.isArray(raw) ? raw : [];
             return affinityMessagesCache;
         };
@@ -2486,14 +2507,7 @@ async function handleRequest(
                 ...(anonAffinity.lineage ? { lineage: anonAffinity.lineage } : {}),
                 ...(existingProducer ? { producer: existingProducer } : anonProvenance ? { producer: anonProvenance } : {}),
             };
-        } else if (clientProvided && zcodeMemory === undefined &&
-            // KDD #25 (discussions/7735): an egress-on session resolves identity
-            // from the op log + its sessions identity row, not from the
-            // content-chain map — skip the #1486 identified-client tracking for
-            // it (the 1.8 MB prefix-affinity kv blob stays out of an eg
-            // database). Anonymous clients keep writing: they have no other
-            // identity source and availability outranks retirement.
-            !(session.metadata?.["egressAuthority"] === true && egressPlaneGateOn())) {
+        } else if (clientProvided && zcodeMemory === undefined) {
             // #1486: track identified clients' chains too, so a resume that
             // forks a NEW client id (cc --resume) can be matched back to its
             // parent across requests and proxy restarts (the #499 snapshot
@@ -2511,8 +2525,19 @@ async function handleRequest(
                 //  re-anchored — its depth counts raw wire messages, not
                 //  neutral turns, so the append-only comparison would
                 //  misjudge a version migration as a shrink.
+                // KDD #25 (discussions/7735): an egress-on session resolves
+                //  identity from the op log, not the content-chain map. Note a
+                //  MINIMAL anchor anyway (#9438) so resume detection works —
+                //  findResumeParent matches on depth+tailHash only. Keep the
+                //  tail-fragment detail out, and trim the per-item window to a
+                //  16-item diagnostic tail (diagnoseResumeMiss samples it for
+                //  divergence reporting; resume matching never reads itemHashes),
+                //  so the heavy prefix-affinity blob stays out of an eg database.
+                //  Anonymous clients keep the full fingerprint (no other
+                //  identity source; availability outranks retirement).
+                const egressOnAnchor = session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
                 if (!tracked || tracked.hv !== 2 || fp.depth >= tracked.depth) {
-                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, fp.itemHashes, true, undefined, undefined, fp.normTailHash, fp.tailFrags);
+                    prefixAffinity.note(sessionId, fp.depth, fp.tailHash, egressOnAnchor ? fp.itemHashes.slice(-16) : fp.itemHashes, true, undefined, undefined, egressOnAnchor ? undefined : fp.normTailHash, egressOnAnchor ? undefined : fp.tailFrags);
                     scheduleAffinityPersist();
                 }
             }
@@ -2891,13 +2916,16 @@ async function handleRequest(
         // record the parent link once — normally on the child's first request,
         // but the register POST can land AFTER it (the extension flips
         // tools-ready before the register completes), so late requests of the
-        // same session may record it (#1362). No state is copied — acp-kernel's
-        // syncBlocks deactivates blocks whose source messages are absent from
-        // the child's wire, so seeding blocks into an empty-history child never
-        // sticks. Instead decompress/search_context fall back to the linked
+        // same session may record it (#1362). maybeAdoptDerivedFork below runs
+        // the link: a derived child is a read-time REFERENCE to its parent, not
+        // a continuation, so it inherits nothing — under egress it does NOT copy
+        // the parent's ledger or adopt its rid space (inherit:false, #1333);
+        // off-plane no block state is seeded either — acp-kernel's syncBlocks
+        // deactivates blocks whose source messages are absent from the child's
+        // wire. Either way decompress/search_context fall back to the linked
         // parent chain at read time (src/decompress-shared.ts, depth cap 8).
-        // Late binding is harmless (the link copies nothing at link time), so
-        // the gate is idempotence, not first-request. Runs AFTER the #1486
+        // The gate is link-once (derivedFromSessionId === undefined), not
+        // first-request, so a late register still links. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
         if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {

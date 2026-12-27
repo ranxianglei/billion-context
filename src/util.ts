@@ -68,6 +68,20 @@ export function hashId(s: string): string {
     return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 }
 
+/** #9438: normalize away the rendered acp citation tag (and the newline the
+ *  rendering inserts after it) so the same logical message compares identically
+ *  whether or not its text carries the server's acp rendering. The consumer is
+ *  the fork-prefix TEXT matcher (matchForkTextPrefix in src/agent/fork-adopt.ts):
+ *  the egress plane persists RENDERED text in the parent's ledger rows while a
+ *  fresh child replay projects RAW body text, so a byte-exact (role, text)
+ *  compare mismatches at position 0 even when the child genuinely inherits the
+ *  parent's prefix. Both sides are stripped through this one definition so they
+ *  cannot drift (same discipline as isLoopbackAddress below). Strips every
+ *  <acp ...>...</acp> span (plus one trailing newline) and trims. */
+export function normalizeAcpText(text: string): string {
+    return text.replace(/<acp\b[^>]*>[\s\S]*?<\/acp>\n?/g, "").trim();
+}
+
 /**
  * #1954 safety signal. bili's Responses adapter replays `input` as the FULL
  * conversation and strips `previous_response_id`, so it CANNOT materialize the
