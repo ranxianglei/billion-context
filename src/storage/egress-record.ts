@@ -1612,7 +1612,11 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
  *  re-render's diff would have produced. The delta IS the product; no full
  *  view is ever built (owner ruling 2026-12-24, #9232: 从根源断绝全量产出,
  *  not 全量产出后截取增量). Ground truth: tests/egress-fold-delta-9232.test.ts
- *  pins ops-equivalence against diffEgressView(prev, re-rendered view). */
+ *  pins ops-equivalence against diffEgressView(prev, re-rendered view).
+ *  #9570 DELIBERATE DIVERGENCE: a prev row with NO foldSrc counterpart is
+ *  NOT retired — only the kernel's explicit deletedIds declarations retire a
+ *  row (the old path retired excluded rows by absence from the re-rendered
+ *  view; see the foldSrcIds comment below). */
 export function buildFoldDeltaOps(args: {
     sessionId: string;
     prev: EgressViewRow[];
@@ -1631,8 +1635,14 @@ export function buildFoldDeltaOps(args: {
     // to a foldSrc row by id: flow rows were re-keyed to `r<own rid>` by
     // stampFlowNumbers, carriers keep their msgid. A prev row with NO
     // foldSrc counterpart was EXCLUDED from the fold input (client-id rows,
-    // un-echoed captures) — the old path retired it by absence from the
-    // re-rendered view; the delta declares the same absence.
+    // un-echoed captures) — #9570: exclusion is NOT retirement. Such rows
+    // were never part of the fold's input, so the kernel declared nothing
+    // about them. The old path retired them by absence from the re-rendered
+    // view, which killed rows the client had not echoed back yet — a compress
+    // tool-call row mid-flight died while its receipt was still in flight,
+    // breaking the [tool_call, tool_result] pair and making the upstream model
+    // re-send the compress call forever. Only an explicit deletedIds
+    // declaration retires.
     const foldSrcIds = new Set(args.foldSrc.map((m) => m.id));
 
     // rid frontier — max(highWater, max prev rid). diffEgressView RENUMBERS
@@ -1679,7 +1689,11 @@ export function buildFoldDeltaOps(args: {
         const isSystem = r.msgid === EGRESS_SYSTEM_MSGID;
         const flowId = `r${r.rid}`;
         const rowFoldSrcId = foldSrcIds.has(flowId) ? flowId : foldSrcIds.has(r.msgid) ? r.msgid : undefined;
-        const deleted = !isSystem && (rowFoldSrcId === undefined ? true : deletedIdSet.has(rowFoldSrcId));
+        // #9570: NO retire-by-absence — a row absent from foldSrc was never
+        // part of the fold's input, so the kernel declared nothing about it;
+        // only an explicit deletedIds declaration retires it (deletedIds ⊆
+        // foldSrc ids, so rowFoldSrcId === undefined can never be declared).
+        const deleted = !isSystem && rowFoldSrcId !== undefined && deletedIdSet.has(rowFoldSrcId);
         if (deleted) {
             if (runStart === null) { runStart = r.rid as number; runEnd = r.rid as number; }
             else runEnd = r.rid as number;
@@ -1825,9 +1839,10 @@ export function recordEgressFoldDelta(args: {
     if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
     // #9414: a fold that BIRTHS blocks must RETIRE ledger rows. The block plane
     // and the message plane ride the same write (appendEgressTurnBatch), but
-    // D-retirements come ONLY from the delta (deletedIds + absence). If the
-    // ledger births blocks the materialized view does not already hold while the
-    // delta emits no D, the new blocks' coverage does not match the rid-keyed
+    // D-retirements come ONLY from the delta's declared deletedIds (#9570:
+    // absence no longer retires). If the ledger births blocks the materialized
+    // view does not already hold while the delta emits no D, the new blocks'
+    // coverage does not match the rid-keyed
     // flow — the fold's message view diverged from the ledger's normed flow and
     // the blocks would be born WITHOUT retiring the originals (#9414: folded
     // originals stay alive in egress_flow, the fold-delete convention broken).
