@@ -20,15 +20,23 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
-// #9493 spine anchor: under egress-plane-on the responses wire rebuild
-// duplicated the client input — phantom image copies and a split multipart. The
-// unit suite (fix-9493-responses-egon-dup.test.ts) pins the restamp mechanism
-// but calls restampProjectionRids directly, so it stays green even if the
-// lane-run seam that INVOKES it is deleted or mis-wired. This test drives the
-// FULL server path (startServer -> runLane -> toWire) with the plane on and
-// asserts the upstream body, so it is RED on master (rebuild inflates the
-// multipart to phantom copies) and GREEN with the fix. It is the only test that
-// pins the spine wiring end to end.
+// #9493 spine anchors. Under egress-plane-on the responses wire rebuild
+// duplicated the client input — phantom image copies and a split multipart.
+// The two e2e tests below drive the FULL server path (startServer -> runLane
+// -> toWire) with the plane on and assert the upstream body; both are RED on
+// master and GREEN with the fix. They pin DIFFERENT layers, and only the
+// second one pins the seam:
+//  - multipart [text,image,image] pins the REBUILD (phantom copies / split).
+//    It is MASKED w.r.t. the restamp seam: the toCore positional-binding fix
+//    re-keys this slot on its own, so it stays green even if the seam is
+//    deleted (verified by mutation — it did NOT catch the seam deletion).
+//  - function_call pins the SEAM (the lane-run restampRids call). A
+//    function_call is a single-core UNBOUND slot (no responsesPartBinding),
+//    so boundProjection never re-keys it; delete the seam and the kernel
+//    pushes the client item AND the r<rid> row -> the call duplicates
+//    (verified by mutation: got 2 with the seam off, 1 with it on).
+// The unit suite (fix-9493-responses-egon-dup.test.ts) calls
+// restampProjectionRids directly: it pins the mechanism, never the seam.
 
 const IMG_A = `data:image/png;base64,${"A".repeat(64)}`;
 const IMG_B = `data:image/png;base64,${"B".repeat(64)}`;
@@ -139,6 +147,53 @@ test("e2e #9493 (Responses, egress-on): a multipart [text,image,image] turn reac
         // The egress plane wraps the user text in an <acp dir="req"> envelope,
         // so the text part carries the reference prefix — match on content.
         assert.ok(parts.some((p) => p.type === "input_text" && typeof p.text === "string" && p.text.includes("look")), "the text part is preserved");
+    } finally {
+        await closeAll(store, dir, proxy, upstream);
+    }
+});
+
+// Pins the restamp SEAM itself (the lane-run restampRids call), which the
+// multipart case above CANNOT: a function_call is a single-core UNBOUND slot
+// (no responsesPartBinding), so boundProjection never re-keys it. With the seam
+// deleted the kernel pushes the raw client item AND inserts the r<rid> row ->
+// the call is duplicated. RED on master, RED with the seam deleted, GREEN only
+// when the fix is wired end to end. This is the discriminating anchor.
+test("e2e #9493 (Responses, egress-on): a single-core function_call turn reaches upstream exactly ONCE - pins the restamp seam", async () => {
+    const forwarded: { input?: unknown }[] = [];
+    const upstream = http.createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(c));
+        req.on("end", () => {
+            try { forwarded.push(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { /* non-JSON body */ }
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            res.write(completed(100));
+            res.end();
+        });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const { proxy, url, store, dir } = await startProxy(upstreamPort, 200_000);
+
+    try {
+        const r = await fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+                model: "gpt-resp", stream: true, session_id: "9493-seam", instructions: "You are the test coding agent.",
+                input: [{ type: "function_call", call_id: "call_9493", name: "noop_tool", arguments: "{}" }],
+            }),
+        });
+        assert.equal(r.status, 200);
+        await r.text();
+
+        const turn = forwarded.find((b) => Array.isArray(b.input) && JSON.stringify(b.input).includes("function_call"));
+        assert.ok(turn, "a turn body carrying the function_call was forwarded upstream");
+        const input = turn!.input as { type: string; name?: string }[];
+
+        const fcs = input.filter((it) => it.type === "function_call");
+        assert.equal(fcs.length, 1, `exactly one function_call reaches upstream (got ${fcs.length}) - the restamp seam is deleted/mis-wired, or master duplicates the single-core unbound slot (#9493)`);
+        assert.equal(fcs[0].name, "noop_tool", "the function_call name survives the rebuild");
     } finally {
         await closeAll(store, dir, proxy, upstream);
     }

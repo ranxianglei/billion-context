@@ -201,4 +201,34 @@ test("#9493: function_call eg-on single-core slot re-keys (tool-call row)", () =
     restampProjectionRids(proj, { originalCore: proj.msgs, swapped: null, view, stamped });
     assert.deepEqual(proj.msgs.map(m => m.id), ["r1"], "tool-call row re-keyed");
     assert.deepEqual(proj.layout.map(s => s.coreId), ["r1"], "tool-call slot coreId re-keyed, not skipped");
+
+    // Join assertion (not just re-key): the rebuilt wire must carry the call
+    // exactly ONCE. Without the re-key the kernel join misses and duplicates.
+    const out = patchResponsesInput(proj, stamped) as ResponseInputItem[];
+    assert.equal(
+        out.filter(it => it.type === "function_call").length,
+        1,
+        "exactly one function_call — no phantom duplicate",
+    );
+});
+
+test("#9493: function_call_output eg-on single-core slot re-keys + joins once (tool-result row)", () => {
+    // The function_call_output twin: a tool-result row is single-core too. It
+    // had NO coverage anywhere before (review B, round 2); pin both the re-key
+    // and the join so a missing/duplicated tool result is caught in-process.
+    const body = { input: [{ type: "function_call_output", call_id: "call_1", output: "done" }] };
+    const proj = responsesToCore(body as any, { egressPlaneOn: true });
+    assert.equal(proj.msgs.length, 1, "one core row for the function_call_output");
+    assert.deepEqual(proj.msgs.map(m => m.id), [""]);
+    const { view, stamped } = simulateStamp(proj);
+    restampProjectionRids(proj, { originalCore: proj.msgs, swapped: null, view, stamped });
+    assert.deepEqual(proj.msgs.map(m => m.id), ["r1"], "tool-result row re-keyed");
+    assert.deepEqual(proj.layout.map(s => s.coreId), ["r1"], "tool-result slot coreId re-keyed, not skipped");
+
+    const out = patchResponsesInput(proj, stamped) as ResponseInputItem[];
+    assert.equal(
+        out.filter(it => it.type === "function_call_output").length,
+        1,
+        "exactly one function_call_output — no phantom duplicate",
+    );
 });

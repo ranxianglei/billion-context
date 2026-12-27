@@ -287,7 +287,11 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
     const layout = projection.layout.flatMap(slot => {
         const groups = runs.get(slot.original);
         if (!groups) return [slot];
-        for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
+        // #9493: presence test, not truthiness — an eg-on coreId can be "" (falsy
+        // but valid) until restamp re-keys it. Post-restamp this is r<rid> or
+        // undefined, so the behavior is identical today; !== undefined closes the
+        // latent trap for any future path that patches an un-restamped projection.
+        for (const id of slot.coreIds ?? (slot.coreId !== undefined ? [slot.coreId] : [])) replaced.add(id);
         return groups.map(group => {
             for (const message of group) {
                 const source = sources.get(message[responsesPartBinding]!.sourceId);
