@@ -35,13 +35,25 @@ function archiveOf(logPath: string): string {
     return `${logPath}.archive`;
 }
 
+/** Line-head stamp in the shape the production logger writes: LOCAL wall clock,
+ *  no zone suffix (src/logger.ts logTimestamp(), #4535). The coverage reader
+ *  parses a zone-less stamp as local time, so a fixture that plants a UTC head
+ *  reads every span back the machine's UTC offset older — #9525: on UTC+8 a
+ *  planted 40h span measured as 48h and flipped targetSpanMet. */
+function logStamp(at: number): string {
+    const d = new Date(at);
+    const p = (n: number, w = 2): string => String(n).padStart(w, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
 /** Plant a sealed generation directly on disk, the way the helper lays one out:
- *  `<log>.archive/<stamp>-<pid>-<n>/bili.log`. Returns the payload path. */
+ *  `<log>.archive/<stamp>-<pid>-<n>/bili.log`. Returns the payload path. The
+ *  head carries the LOCAL wall-clock stamp the real logger would have written. */
 function writeGeneration(logPath: string, at: number, bytes: number, counter: string, pid = 1111): string {
     const dir = path.join(archiveOf(logPath), `${generationStamp(at)}-${pid}-${counter}`);
     fs.mkdirSync(dir, { recursive: true, mode: LOG_DIR_MODE });
     const file = path.join(dir, "bili.log");
-    const head = `${new Date(at).toISOString().slice(0, 23)} [info] [v=0] seal ${counter}\n`;
+    const head = `${logStamp(at)} [info] [v=0] seal ${counter}\n`;
     fs.writeFileSync(file, head + "x".repeat(Math.max(0, bytes - head.length)));
     return file;
 }
@@ -95,7 +107,7 @@ test("budget deletion never prefers a newer generation over older legacy bytes",
     try {
         const now = Date.now();
         // Legacy history is the OLDEST thing on disk; a stamped generation is newer.
-        fs.writeFileSync(`${p}.old`, `${new Date(now - 40 * HOUR).toISOString().slice(0, 23)} [info] legacy\n` + "y".repeat(1024 * 1024));
+        fs.writeFileSync(`${p}.old`, `${logStamp(now - 40 * HOUR)} [info] legacy\n` + "y".repeat(1024 * 1024));
         fs.utimesSync(`${p}.old`, new Date(now - 40 * HOUR), new Date(now - 40 * HOUR));
         const newer = writeGeneration(p, now - 2 * HOUR, 1024 * 1024, "1");
         fs.writeFileSync(p, "active\n");
