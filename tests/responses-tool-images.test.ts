@@ -264,11 +264,25 @@ test("a persisted partial compression block keeps its summary, correct live imag
     // projection's h_ ids never match the session's r<rid> keys and the range can't resolve
     // (blocksCreated=0). The semantics under test — a persisted partial block keeping its
     // summary, live image and archived original across resends — are gate-agnostic, so pin the
-    // plane OFF to put both sides in the h_ id space (test isolation, same pattern as #488-B).
+    // plane OFF to put both sides in the h_ id space (test isolation; the plane-OFF pin is a
+    // supported config, cf. issue9501-fold-d-retire-wire-path.test.ts).
     const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
-    const dir = mkdtempSync(join(tmpdir(), "bili-partial-block-"));
-    let store = new SessionStore({ enabled: true, dir });
+    // #9437 review-m4 pattern: restore the plane pin even if setup throws after the env write,
+    // so it can never leak into the rest of this file's tests.
+    const restoreEgressPlane = (): void => {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
+    };
+    let dir!: string;
+    let store!: SessionStore;
+    try {
+        dir = mkdtempSync(join(tmpdir(), "bili-partial-block-"));
+        store = new SessionStore({ enabled: true, dir });
+    } catch (err) {
+        restoreEgressPlane();
+        throw err;
+    }
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const a = { type: "input_image", image_url: `data:image/png;base64,${png}`, detail: "low" };
     const b = { type: "input_image", image_url: `data:image/png;base64,${png}`, detail: "high" };
@@ -337,8 +351,7 @@ test("a persisted partial compression block keeps its summary, correct live imag
             await send(); check();
         }, store);
     } finally {
-        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
-        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
+        restoreEgressPlane();
         await store.closeQuietlyAsync();
         rmSync(dir, { recursive: true, force: true });
     }
