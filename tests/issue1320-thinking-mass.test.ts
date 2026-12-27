@@ -5,6 +5,12 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
+// #9528: this suite exercises the legacy lane (session store disabled), but the
+// egress plane is ON by default (KDD #25) — without this pin the egress gate
+// refuses every harness request with 500 egress_store_missing. Pin the plane
+// OFF per the KDD #25 convention (precedent: tests/provider-protocol.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { createCore, createInitialState, defaultConfig, defaultCountTokens, type CoreMessage } from "acp-kernel";
 import { anthropicToCore, coreToAnthropic, type AnthropicRequestBody, type BiliMessage } from "acp-kernel/wire";
 import { startServer, countSystemAndToolsTokens, projectThinkingMass } from "../src/server.ts";

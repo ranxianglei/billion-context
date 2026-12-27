@@ -36,7 +36,7 @@ import { conversationPromptSections, externalSummaryEnabled, messageTimestampSec
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { logRawStripCounts, markerArtifactCount, stripRawStage } from "../marker/engine.js";
 import { egressPlaneGateOn } from "../knobs.js";
-import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens } from "./budget.js";
+import { clampOutgoingOutput, countSystemAndToolsTokens, dshLedgerFloorTokens, projectThinkingMass } from "./budget.js";
 import { currentCalibrationFactor } from "../util.js";
 import type { WireProtocol } from "../util.js";
 import { resolveKnownOutputCeiling } from "../server.js";
@@ -292,8 +292,25 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             }
         }
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
+        // #1320: signature-only thinking blocks bill restored thinking tokens upstream
+        // but project as empty text locally — attribute the provider-vs-local residual
+        // to them so every meter sees the billed context (metering-only, wire untouched).
+        // Re-attached to the shared spine (#9528: the #9174 rewrite dropped the only
+        // call site from prepare-anthropic).
+        const inboundImageTokens = imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin);
+        projectThinkingMass(msgs, {
+            providerInputTokens: session.stats.lastInputTokens,
+            measured: session.stats.lastInputTokensSource === "usage",
+            systemText: clientSystem,
+            tools: parsed.tools,
+            imageTokens: inboundImageTokens,
+            storedOverhead: typeof session.metadata.systemPromptTokens === "number" ? session.metadata.systemPromptTokens : undefined,
+            calibrationFactor: currentCalibrationFactor(session.stats, session.metadata?.lastModel),
+            calibrationOrigin: session.stats.calibratedEstimateOrigin,
+            currentOrigin: upstreamOrigin,
+        });
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
-        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));
+        const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, inboundImageTokens);
         const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
         const absorbBlock = effectiveAbsorbBlock(pluginMode, config, opts.compress.absorb);
         const egMode = session.metadata["egressAuthority"] === true;
@@ -421,7 +438,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
 
         // Tools — outbound-protocol-specific construction.
         if (injectTools) {
-            toolsOut = outA.buildTools({ tools: parsed.tools, session, absorbBlock: absorbBlock as { toolName?: string } | undefined, absorbActive, rulesActive, imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive, toolPrompts: surface?.toolPrompts, externalOn: externalSummaryEnabled(config) });
+            toolsOut = outA.buildTools({ tools: parsed.tools, session, absorbBlock: absorbBlock as { toolName?: string } | undefined, absorbActive, rulesActive, imageRescaleArmed: imageRescaleToolArmed(session), blockOpsActive, toolPrompts: surface?.toolPrompts, externalOn: externalSummaryEnabled(config), opts, upstreamOrigin });
         }
 
         // Nudge — protocol-agnostic decision; the outbound adapter places the text.

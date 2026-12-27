@@ -749,7 +749,10 @@ const responsesAdapter: WireLaneAdapter = {
     },
 
     buildTools(a: BuildToolsArgs): unknown[] | undefined {
-        const responsesTextProtocol = FORCE_TEXT_PROTOCOL;
+        // #1909/#9528: route-level marker parsing must apply to the toolset built
+        // here (not only to the outbound extra) — otherwise the host key's
+        // compressProtocol=marker is shadowed by the full toolset.
+        const responsesTextProtocol = FORCE_TEXT_PROTOCOL || resolveCompressProtocol(a.opts.routes, a.upstreamOrigin) === "marker";
         const blockOps = blockOpsTools();
         const respExtra = [
             ...(a.absorbActive ? [absorbToolsFor((a.absorbBlock as { toolName?: string })?.toolName ?? ABSORB_TOOL_NAME).responses] : []),
