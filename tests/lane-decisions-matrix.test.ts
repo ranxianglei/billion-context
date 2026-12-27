@@ -4,6 +4,13 @@ import { once } from "node:events";
 import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+
+// #9538: this suite exercises the legacy lane (session store disabled), but the
+// egress plane is ON by default (KDD #25) — without this pin the egress gate
+// refuses every harness request with 500 egress_store_missing. Pin the plane
+// OFF per the KDD #25 convention (precedent: tests/provider-protocol.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultConfig } from "acp-kernel";
