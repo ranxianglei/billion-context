@@ -183,6 +183,16 @@ The pi sub-agent surface (`acp_delegate` tools) lives IN THIS REPO under `pi-sub
 7. **Scope is the spine file.** Helpers the spine calls are not scanned; the registry layers (`CONVERTERS`, `WIRE_CLIENTS`) name protocols by design. Keep special cases out of helper code by the same rules — review enforces what scanning cannot.
 8. **Approval semantics.** A `spine-approved: <reason>` line in the PR body (or a workflow_dispatch run — owner-fired) downgrades guard violations to warnings. An approved frozen-anchor change should still update `FROZEN_ANCHORS` in `scripts/lane-spine-guard.mjs` in the same PR, so the test job stays green without the approval env.
 
+## Egress duplicate-write assertion freeze (CI-enforced)
+
+Owner directive 2026-12-27 (#9590): the full-duplicate-write assertion in the egress record seam is FROZEN — 这里不能改,坚决不能动。
+
+1. **Frozen region** — `src/storage/egress-record.ts`: the signature and full body of `assertNoFullDuplicateWrites(prev, next, reasoningBlankRids?)` (the throw + the single `reasoningBlankRids` exemption from #9176), and the whole `if (args.armed) { ... }` block that hosts the call (`assertEgressOpsInvariants` U-gate + `assertNoFullDuplicateWrites`). Tripwires: the name appears exactly twice in code (definition + the one call site); the identifier `deltaMode` (the #9232 bypass parameter) does not exist in the file at all.
+2. **The assertion runs on EVERY armed record, the delta path included.** Re-gating it (`if (!deltaMode)`-style), removing it, commenting it out, moving it out of the armed block, swallowing it in try/catch, adding exemptions, widening the signature, or softening the throw are all bypasses — they fail CI.
+3. **Enforcement:** CI job `egress-dupwrite-guard` → `node scripts/egress-dupwrite-guard.mjs`. There is NO approval hatch (unlike the lane-spine guard): drift is a hard error, always. Comments are stripped before matching — commenting a pinned line out does NOT count as the pin being intact.
+4. **Legitimate change procedure:** an owner ruling must update BOTH the code AND the pins in `scripts/egress-dupwrite-guard.mjs` in the same PR (`tests/egress-dupwrite-guard.test.ts` mirrors the pins and proves both directions: planted mutations go red, benign edits stay green). Code-without-pin fails CI by design.
+5. **Honest limits:** the guard is text-level, not AST-level. Indirection that leaves the pinned text intact but changes reachability — an early return before the block, `args.armed` flipped upstream, a gated copy of the mechanism elsewhere — is not catchable here; review is the backstop, same as the lane spine guard.
+
 ## 3. Development Standards
 
 ### Build Commands
