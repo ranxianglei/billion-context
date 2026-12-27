@@ -2369,7 +2369,10 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     // tail-only delta (the kernel processes only the new rows; the full view
     // lives in the ledger), so the panel — and the context gauge it feeds —
     // must read the full view (`original`) or it under-reports hidden
-    // thinking mass. In full-parse mode the two views agree.
+    // thinking mass. Full-parse turns without an active fold are unaffected
+    // (the views agree); on a folded session this now reports the full
+    // (pre-prune) view, so the kernel's "after compression" label overstates
+    // there — relabelling is kernel-side, tracked in #9551.
     const messages: CoreMessage[] = mem ? (mem.original.length > 0 ? mem.original : mem.processed) : (session.pluginSnapshot ?? []);
     // #833: base kernelConfig carries no file/provider/model compress
     // settings — render from the session's last resolved Config so the
