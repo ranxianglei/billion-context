@@ -7,10 +7,10 @@ import os from "node:os";
 import path from "node:path";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { maybeAdoptResume, maybeAdoptDerivedFork, incomingCoreMessages } from "../src/fork-adoption.ts";
 import type { Session } from "../src/session.ts";
-import { listSessions } from "../src/session.ts";
+import { listSessions, createSession } from "../src/session.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
@@ -449,4 +449,66 @@ test("#3351: weak-link gate CLOSES when the registered parent has fully-present 
     assert.equal(child.state.blocks.length, 1, "block adopted from a folded parent");
     assert.equal(child.metadata.derivedBlocksAdopted, true, "gate closes on real block adoption");
     assert.ok(child.blockContents.has("b1"), "adopted block carries its stored content");
+});
+
+test("eg adoption copies the parent egress ledger to the child (#9438)", async () => {
+    // copyEgressLedgerForAdoption is load-bearing (the ledger-side half of the
+    // wholesale rid-space inheritance) but a no-op copy would still pass the
+    // ref/block assertions above, because the in-memory adoption seeds refs on
+    // its own. This pins the LEDGER copy directly: an eg parent is grown through
+    // the proxy so it has real egress rows, then a fresh child is adopted with
+    // maybeAdoptResume — which copies the ledger but does NOT book the child's
+    // own messages (that happens later, in the request flow). So the child's
+    // ledger right after the call is exactly the copied parent rows: a working
+    // copy yields egressStateMaxSeq(child) === egressStateMaxSeq(parent) > 0,
+    // while a broken/no-op copy leaves it at 0.
+    const run = nextRunTag();
+    const parentId = `${run}-LEDGER-P`;
+    const childId = `${run}-LEDGER-C`;
+    process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "derived-fork-ledger-"));
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    setRegistryForTest({});
+    const state: RelayState = { upstreamReqs: [], compressed: false };
+    const relay = startMockUpstream(state);
+    await listen(relay);
+    const relayPort = (relay.address() as { port: number }).port;
+    const opts = proxyOpts(`http://127.0.0.1:${relayPort}/v1/chat/completions`);
+    const proxy = await startServer(opts);
+    await listen(proxy);
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${relayPort}/v1/chat/completions`;
+    try {
+        const history: ChatMsg[] = [];
+        for (let i = 1; i <= 8; i++) {
+            history.push({ role: "user", content: userText(run, i) });
+            const reply = await chat(url, history, parentId);
+            assert.ok(reply.length > 0, `parent turn ${i} must produce a reply`);
+            history.push({ role: "assistant", content: reply });
+        }
+        const parent = listSessions().find((s) => s.id === parentId);
+        assert.ok(parent, "parent session must exist");
+        assert.equal(parent.metadata.egressAuthority, true, "parent must be on the egress plane");
+        const ledger = getStore().egressOpLogStore();
+        assert.ok(ledger, "egress op-log store must be available");
+        const parentMax = ledger.egressStateMaxSeq(parentId);
+        assert.ok(parentMax > 0, `parent egress ledger must have rows (got ${parentMax})`);
+
+        const child = createSession(childId);
+        maybeAdoptResume({
+            session: child,
+            parent,
+            sharedDepth: 0,
+            protocol: "openai",
+            parsed: { messages: [{ role: "user", content: userText(run, 9) }] },
+            upstreamOrigin: "",
+            blocksEnabled: true,
+            log: () => {},
+        });
+        const childMax = ledger.egressStateMaxSeq(childId);
+        assert.ok(childMax > 0, `child egress ledger must be populated by the adoption copy (got ${childMax}; parent ${parentMax}) — #9438`);
+        assert.ok(childMax >= parentMax, `child must inherit the parent's full rid space (child ${childMax} < parent ${parentMax}) — #9438 ledger copy`);
+    } finally {
+        await close(proxy);
+        await close(relay);
+    }
 });

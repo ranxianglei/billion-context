@@ -174,26 +174,25 @@ function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[]): Set<
  *  (publishForkSession → createForkAsync → egressForkAtOpSeq). forkOpSeq=null is
  *  fork-to-now: the child gets the parent's ENTIRE ledger and its next rid
  *  continues where the parent stopped. This is the ledger-side counterpart to
- *  adoptionIncomingIds's wholesale in-memory inheritance. Best-effort: a failure
- *  here must not crash the request (the in-memory adoption below still seeds
- *  refs), so it is logged and surfaced (rule 0). */
+ *  adoptionIncomingIds's wholesale in-memory inheritance. LOAD-BEARING, not
+ *  best-effort: it runs BEFORE the in-memory adoption, so any failure — no
+ *  op-log backend, or the copy itself throwing — propagates and aborts the whole
+ *  adoption. The child then stays fully fresh (no refs, no ledger) instead of
+ *  ending up half-adopted with in-memory refs but an empty ledger, whose rid
+ *  space would desync and collide on the next turn. Rule 0: no fallback, no
+ *  silent degradation. */
 function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (level: string, msg: string) => void): void {
     if (parent.metadata?.["egressAuthority"] !== true || !egressPlaneGateOn()) return;
     const ledger = getStore()?.egressOpLogStore();
     if (!ledger) {
-        log("warn", `[fork-adoption] ${child.id}: egress plane on but no op-log backend open — cannot copy parent ${parent.id} ledger; ref inheritance is in-memory only`);
-        return;
+        throw new Error(`[fork-adoption] ${child.id}: egress plane on but no op-log backend open — refusing to adopt ${parent.id}'s refs in-memory-only; the child ledger would stay empty and its rid space would desync from the inherited refs (#9438/#9355, rule 0: no fallback)`);
     }
     // Idempotency guard: only copy when the child has no ledger rows of its own
     // yet. Re-copying DELETEs the child's tables first, which would clobber any
     // rows the child already wrote — a second adoption pass must not do that.
     if (ledger.egressStateMaxSeq(child.id) > 0) return;
-    try {
-        const copied = ledger.egressForkAtOpSeqSession(parent.id, child.id, null);
-        log(copied ? "info" : "warn", `[fork-adoption] ${copied ? "copied" : "no rows to copy for"} parent ${parent.id} egress ledger → ${child.id} (fork-to-now)`);
-    } catch (err) {
-        log("warn", `[fork-adoption] egress ledger copy ${parent.id} → ${child.id} failed (best-effort; in-memory adoption still applies): ${String(err)}`);
-    }
+    const copied = ledger.egressForkAtOpSeqSession(parent.id, child.id, null);
+    log("info", `[fork-adoption] ${copied ? "copied" : "no rows to copy for"} parent ${parent.id} egress ledger → ${child.id} (fork-to-now)`);
 }
 
 /** Decide which of the parent's blocks survive into the fork. Pure: reads
