@@ -386,12 +386,14 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
     }
     // #7064 D2: conversation-bound sids never take the R3 fault path — the
     // host conversation identity IS the identity and the cursor is
-    // bookkeeping there.
-    const convBound = convBoundHint !== undefined
-        ? convBoundHint
-        : (() => {
-            try { return getStore()?.snapConvBound(sessionId) === true; } catch { return false; }
-        })();
+    // bookkeeping there. Identity consolidation (discussions/7591): the
+    // lane-supplied verdict wins; otherwise the legacy store lookup runs —
+    // LAZILY (fault branches only): the happy path pays no SELECT, and a
+    // store fault must not OPEN the fault path.
+    const convBound = (): boolean => {
+        if (convBoundHint !== undefined) return convBoundHint;
+        try { return getStore()?.snapConvBound(sessionId) ?? false; } catch { return false; }
+    };
     // The breaker + latch + 400 throw (identical in both forms).
     const r3Fault = (reason: string): void => {
         const { latched } = r3FaultTracker.recordFault(sessionId);
@@ -437,7 +439,7 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
             if (v.ok) {
                 log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire tail form on an empty ledger — nothing to anchor against: the turn runs without the pin, the response asks for the full list (#7574)");
             } else if (armed) {
-                if (convBound) {
+                if (convBound()) {
                     log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
                 } else if (!checkR3Identity(true, msgs.length, bodyTail)) {
                     r3Fault(v.reason);
@@ -463,7 +465,7 @@ export function runR3Gate(opts: R3GateInput): R3GateResult {
         if (v.ok) {
             pinned = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
         } else if (armed) {
-            if (convBound) {
+            if (convBound()) {
                 log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
             } else if (!checkR3Identity(true, msgs.length, declaredIds)) {
                 // R3 (#5874): a cohort host that DECLARED the dual-channel

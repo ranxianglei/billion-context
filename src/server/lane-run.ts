@@ -238,7 +238,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             if (incomingMsgIds !== undefined) {
                 // #9527: the R3 identity gate rides the pin block again — as
                 // a call into the snapshot module (runR3Gate in
-                // src/snapshot/plane.ts, the old runStage0 home turf). The
+                // src/snapshot/plane.ts — the module that hosted
+                // checkR3Identity/R3FaultTracker before #9212 deleted them). The
                 // lane-spine refactor (aa89b88ac, #9174) dropped the call that
                 // carried it and #9212 then deleted the machinery as "dead" —
                 // taking the B1 400 control channel (#5874) with it. The gate
