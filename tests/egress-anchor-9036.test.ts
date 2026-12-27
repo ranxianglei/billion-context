@@ -33,6 +33,7 @@ import { resolveLastAnchor } from "../src/server/body-stream.ts";
 import { stripRawStage } from "../src/marker/engine.ts";
 import {
     probeIncrResend,
+    tryAssembleIncrView,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
 import { appendAnchorToWire } from "../src/server/acp-tag-wire.ts";
@@ -191,23 +192,36 @@ test("probe: a LATER un-anchored res tag is IGNORED — the probe forks at the a
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe: a res tag with NO anchor anywhere -> null (the res-tag fork fallback is retired, rule 0)", () => {
-    // The first-turn / interrupted case from the ruling: a partial row that
-    // booked its res tag but NEVER minted an anchor (deferred booking failed,
-    // the row is discarded, the client re-sends next request). With the res-tag
-    // fork fallback retired the probe must NOT fork at the res tag -- it returns
-    // null and the server full-parses. A conditional revival
-    // (`if (!lastAnchor && lastTag) fork at lastTag`) would pass every other
-    // test in this suite yet break here -- this is the regression guard.
+test("probe(#9496): a res tag with NO anchor anywhere -> an anchor-lost fork hit; the ledger rules the full parse (#9496 supersedes the retired res-tag fallback)", () => {
+    // #9496 requirement 2: a no-anchor request must NOT be read at the probe as
+    // "fresh session -> full parse". The probe now forks on the last model-reply
+    // element (an anchor-lost hit) and the LEDGER decides: an issued anchor
+    // (lastAnchorRid) makes it a true anchor-loss (assemble the delta); no issued
+    // anchor (undefined) is a bootstrap / fresh / id-reused session -> the caller
+    // full-parses (the first-booking ruling). This preserves the END-TO-END
+    // outcome the old "probe -> null" guard pinned for the first-turn /
+    // interrupted case (a partial row that booked its res tag but never minted
+    // an anchor) -- the decision just moved from the probe (which has no ledger
+    // access) to tryAssembleIncrView (which does). The discarded partial row is
+    // NEVER wrongly assembled: with no issued anchor the ledger returns undefined.
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(7, "partial") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(
-        probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }),
-        null,
-        "res tag present but no anchor anywhere -> null, never fork at the res tag");
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "#9496: the probe forks on the last model reply (anchor-lost)");
+    assert.equal(r.hit.anchorLost, true);
+    assert.equal(r.hit.anchorLostRid, 7, "the fork element's res tag names its rid");
+    // The regression guard's INTENT is preserved end-to-end: with no issued
+    // anchor for the session, the ledger rules this a bootstrap -> full parse,
+    // never a wrong assemble of the discarded partial row.
+    const v = tryAssembleIncrView({
+        incrHit: r.hit, isReprepare: false, internalFallback: false,
+        st: { egressStateView: () => [] } as unknown as EgressOpLogStore,
+        sessionId: "s", log: () => {}, lastAnchorRid: undefined,
+    });
+    assert.equal(v, undefined, "no issued anchor -> full parse (the first-turn / interrupted ruling is preserved)");
 });
 
 test("probe: anchor quotes are LOUDLY rejected by the same uniqueness + role gates as res tags (#9072-H1)", () => {
