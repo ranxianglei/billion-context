@@ -229,6 +229,14 @@ function rekeyProjectionLayout(projection: ResponsesProjection): ResponsesProjec
         const produced = slot.coreIds ? slot.coreIds.length : ("coreId" in slot ? 1 : 0);
         if (produced === 0) return slot;
         const ids = projection.msgs.slice(cursor, cursor + produced).map(m => m.id);
+        // The codec emits each slot's produced msgs as one contiguous run, so a
+        // short run means the layout/msgs invariant broke. Fail loudly instead
+        // of re-keying a partial slot — ids[0] would be undefined and the slot
+        // would silently downgrade to a verbatim push (No-Fallback Discipline,
+        // same stance as the binding cursor above).
+        if (ids.length !== produced) {
+            throw new Error(`#9493: rekey layout cursor invariant violated — slot at cursor ${cursor} expected ${produced} msgs, got ${ids.length}`);
+        }
         cursor += produced;
         return { ...slot, coreId: ids[0]!, ...(slot.coreIds ? { coreIds: ids } : {}) };
     });
