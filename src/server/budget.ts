@@ -248,8 +248,11 @@ export function projectThinkingMass(msgs: BiliMessage[], input: ThinkingMassInpu
         if (m.contentType !== "reasoning") continue;
         if (typeof m.thinkingSignature !== "string" || m.thinkingSignature.length === 0) continue;
         // Visible thinking text is already counted in the local estimate; only
-        // signature-only blocks hide mass the estimator cannot see.
-        if (typeof m.text === "string" && m.text.trim().length > 0) continue;
+        // signature-only blocks hide mass the estimator cannot see. A ledger-reconstructed
+        // row carries a proxy ACP reference tag in `text` even when the block is
+        // signature-only (#9528) — citation metadata, not model-visible thinking, so
+        // strip it before the emptiness check.
+        if (typeof m.text === "string" && m.text.replace(/\x3cacp\b[\s\S]*?\x3c\/acp\x3e/g, " ").trim().length > 0) continue;
         targets.push({ msg: m, sig: m.thinkingSignature.length });
     }
     if (targets.length === 0) return 0;

@@ -548,7 +548,7 @@ export function buildEgressViewRows(
         // `orphan` (record-at-generation marker) is likewise a recording
         // hint, never part of the recorded bytes — strip it from a COPY so
         // the caller's message array is never mutated.
-        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined) ? Object.assign({}, m) : m;
+        const record = (m.ledgerSeq !== undefined || m.orphan || m.direction !== undefined || m.cacheControl !== undefined || (m as { wireIndex?: unknown }).wireIndex !== undefined || (m as { thinkingTokens?: number }).thinkingTokens !== undefined) ? Object.assign({}, m) : m;
         delete (record as { ledgerSeq?: number }).ledgerSeq;
         delete (record as { orphan?: boolean }).orphan;
         // wireIndex is a volatile wire-element POSITION stamp — the wire codecs
@@ -571,6 +571,13 @@ export function buildEgressViewRows(
         // identity. The outbound map is rebuilt from the live messages'
         // sidecars (clientCacheControlsFromSidecars), not from these bytes.
         delete (record as { cacheControl?: unknown }).cacheControl;
+        // #9528: thinkingTokens is a per-turn PROJECTED metering mass — the spine's
+        // projectThinkingMass re-derives it from live usage on every request; it is
+        // never message content. The kernel-measured view now carries it (the stamp
+        // rides into the record leg's conversation), so strip it at WRITE time like
+        // wireIndex: persisted mass would go stale across turns and leak into
+        // rebuilt / ledger-served views and every downstream estimator.
+        delete (record as { thinkingTokens?: number }).thinkingTokens;
         // Path A (discussions/7836): the STORED msgid is the element id — the
         // client-facing identity, one per message — not the per-core #pN id.
         // The kernel core KEEPS its #pN id (compression needs per-core
