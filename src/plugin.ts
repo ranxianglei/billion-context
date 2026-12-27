@@ -2060,10 +2060,23 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // the parent's compressed state (blocks + contents + guard refs)
             // never rode the fork (#629/#2620).
             const citedIds = new Set(rawIds);
-            for (const key of Object.keys(parent.state.messageRefs.byRaw)) if (/^r\d+$/.test(key)) citedIds.add(key);
-            for (const ref of parent.state.deadRefs ?? []) {
-                const n = ref.startsWith("m") ? Number(ref.slice(1)) : Number.NaN;
-                if (Number.isInteger(n) && n >= 1 && n <= 9_999_999) citedIds.add("r" + n);
+            // #9526 review: the citedIds extension must stay W-scoped. The
+            // request-time byRaw/deadRefs equal the watermark state only when
+            // the child is rebuilt at the high-water mark (forkToNow). A point
+            // cut seeds the child's ref namespace from the prefix alone, so
+            // folding in post-cut refs would inherit blocks whose coverage
+            // dangles - a summary of content the child never received, with
+            // coverage refs that dangle once the child's own ledger replays
+            // (the fold op never entered the child's published flow). Point
+            // cuts keep the rawIds-only match (pre-#9526 behavior); pinned by
+            // the point-cut-after-fold regression in
+            // tests/egress-fork-host-e2e.test.ts.
+            if (forkToNow) {
+                for (const key of Object.keys(parent.state.messageRefs.byRaw)) if (/^r\d+$/.test(key)) citedIds.add(key);
+                for (const ref of parent.state.deadRefs ?? []) {
+                    const n = ref.startsWith("m") ? Number(ref.slice(1)) : Number.NaN;
+                    if (Number.isInteger(n) && n >= 1 && n <= 9_999_999) citedIds.add("r" + n);
+                }
             }
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
             const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => citedIds.has(id)) && !b.effectiveMessageIds.every((id) => citedIds.has(id)));
