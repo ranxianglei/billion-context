@@ -72,7 +72,7 @@ const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
 })) as unknown as CoreMessage[];
 
 // fold m00010..m00040 (refs) = r10..r40 → flow rids 10..40.
-const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
+const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] }, "call-c6-egress-seq-authority");
 
 function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
     const session = {
@@ -204,7 +204,10 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         // 10 missing"; read the booked view instead (only the fold booker emits
         // D — the per-row upsert would leave the 31 folded rows live).
         const view = egressStateView(vd(), sid);
-        assert.equal(view.length, 51, "system + 50 folded");
+        // #9570: the fold now ALSO books the compress receipt as one extra live
+        // row (the tool-result the model was waiting for) — system + 50 folded
+        // (80 - 31 + 1 carrier) + 1 receipt = 52.
+        assert.equal(view.length, 52, "system + 50 folded + 1 compress receipt");
         const firstRow = view.find((r) => r.rid === 1);
         assert.ok(firstRow, "the r1 row exists in the flow view (msgid demoted to \"\" — the rid is the address)");
         assert.ok(((firstRow as { bytes?: string }).bytes ?? "").includes("\"r1\""), "the row's recorded bytes carry the r<rid> id");

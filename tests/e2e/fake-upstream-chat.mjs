@@ -115,13 +115,23 @@ function parseDirectives(text) {
     return out;
 }
 
-function compressArgs(refs) {
-    // Fold ONLY the oldest user-message ref (m00001-style): run one's filler
-    // message is the only oversized TAGGED payload on the wire (tool results
-    // render untagged), and by run two it has left the kernel's protected
-    // zone (last 5 messages / most recent user message).
+function compressArgs(refs, body) {
+    // Fold the OVERSIZED user message (the e2e filler). It is NOT necessarily
+    // refs[0]: a warmup run may precede the filler, and the kernel PINS the
+    // first user message - folding a pinned message retires nothing and trips
+    // the #9414 "fold birthed a block but retired no rows" guard. The filler
+    // is always the largest user payload on the wire (tool results render
+    // untagged), so pick the largest user message carrying a collected ref.
     if (refs.length === 0) return {};
-    const start = refs[0];
+    let start = refs[0];
+    let bestLen = -1;
+    for (const msg of body?.messages ?? []) {
+        if (msg?.role !== "user") continue;
+        const ref = acpRefOf(msg);
+        if (ref === null || !refs.includes(ref)) continue;
+        const len = flatContent(msg.content ?? "").length;
+        if (len > bestLen) { bestLen = len; start = ref; }
+    }
     // #4823 narrowed the advertised schema to the single string form; hosts
     // like opencode/pi validate tool args against it client-side, so the
     // scripted call must use the canonical string (the array form is still
@@ -255,7 +265,7 @@ function answerFor(convKey, firstUserText, body) {
     if (!directive) return { content: "收到#done", queueIdx: i };
     let args = directive.args;
     if (directive.tool === "compress" && Object.keys(directive.args).length === 0) {
-        args = compressArgs(acpRefs(body, "user"));
+        args = compressArgs(acpRefs(body, "user"), body);
     }
     return {
         tool_calls: [{ id: `call_${++globalCallN}`, type: "function", function: { name: directive.tool, arguments: JSON.stringify(args) } }],

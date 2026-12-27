@@ -234,9 +234,9 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         const turn3Body = lastUpstreamBody;
         await settle();
         // fold 1 retired d0..d14 (rids 6..20); c0..c3 (rids 1..4) survived; the
-        // switch turn adds s0/im0/z0 (rids 37/38/39) and re-binds d15..d29 (rids
+        // switch turn adds s0/im0/z0 (rids 38/39/40, shifted up by fold 1's compress receipt at rid 37) and re-binds d15..d29 (rids
         // 21..35) to their existing rows.
-        expectLive([1, 2, 3, 4, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39], "after the switch turn (D-ops deleted d0..d14, c0..c3 survived fold 1)");
+        expectLive([1, 2, 3, 4, ...Array.from({ length: 15 }, (_, i) => i + 21), 38, 39, 40], "after the switch turn (D-ops deleted d0..d14, c0..c3 survived fold 1)");
         assert.ok(r3.body.includes("MARKERS: 12"), `all 12 markers physically reached the anthropic wire (${r3.body.slice(0, 120)})`);
         const ls2 = switchLines(m2);
         assert.equal(ls2.length, 1, `exactly one [lane-switch] line for the switch turn: ${ls2}`);
@@ -275,7 +275,7 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         // deletedIds: fold 2 deletes only c1..c3 (rids 2..4). This is the
         // opening-message pin, NOT a "first row of any span" rule — fold 1 retired
         // its own head (d0 = rid 6) because d0 is not the opening message.
-        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39, 41], "after turn 4 (fold 2 deleted c1..c3; c0 = opening message, first-user pin)");
+        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 38, 39, 40, 43], "after turn 4 (fold 2 deleted c1..c3; c0 = opening message, first-user pin)");
         assert.ok(r4.body.includes("MARKERS: 12"), `markers survived onto the responses wire (${r4.body.slice(0, 120)})`);
         assert.equal(switchLines(m3).length, 1, `one [lane-switch] line for the second switch`);
 
@@ -295,8 +295,8 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         assert.equal(r5.status, 200, `third switch turn (back to chat) -> ${r5.status}: ${r5.body.slice(0, 300)}`);
         const turn5Body = lastUpstreamBody;
         await settle();
-        // turn 5 adds z2 (rid 43) on the chat wire; rid 1 (c0) still retained.
-        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39, 41, 43], "after turn 5");
+        // turn 5 adds z2 (rid 45) on the chat wire; rid 1 (c0) still retained.
+        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 38, 39, 40, 43, 45], "after turn 5");
         assert.ok(r5.body.includes("MARKERS: 12"), `markers survived the round trip back to chat (${r5.body.slice(0, 120)})`);
         assert.equal(switchLines(m4).length, 1, `one [lane-switch] line for the third switch`);
         assert.equal(switchLines(0).length, 3, `exactly 3 lane-switch lines over the whole session: ${switchLines(0)}`);

@@ -69,7 +69,7 @@ const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
 
 // fold m00010..m00040 (refs) = raw9..raw39 → 31 messages collapse into the
 // summary; raw0..raw8 + summary + raw40..raw79 remain (50 messages).
-const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
+const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] }, "call-issue7577-block-flow-e2e");
 
 function makeCtx(sessionId: string): Ctx {
     const session = {
@@ -159,7 +159,10 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // recordEgressTurn returned, so the summary re-stamp, turn-3 prev and
         // the density/view asserts below all hold unchanged).
         const row2 = ustore()!.egressStateView(sid);
-        assert.equal(row2.length, 51, "system row + 50 folded messages");
+        // #9570: the fold also books the compress RECEIPT (a res row) so the next
+        // turn's incremental seed carries the tool-call + result pair — one extra
+        // live row over the pre-#9570 "system + 50 folded".
+        assert.equal(row2.length, 52, "system row + 50 folded messages + the #9570 booked receipt");
         // Re-stamp the persisted summary's rid onto the kernel summary, mirroring
         // the production stamping path (the ingress leg stamps the booked rid onto
         // the carrier). Without it the upsert's rid-only bind (egress-state.ts:800,
@@ -202,7 +205,9 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         const mNext: CoreMessage = { id: "raw80", role: "user", text: "and one more turn" } as CoreMessage;
         ctx.messages = [...foldedStamped, mNext];
         const row3 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row2, conversation: ctx.messages, systemText: "sys", nowMs: 1_010_000 });
-        assert.equal(row3.length, 52);
+        // #9570: the booked receipt persists through the turn (recordEgressTurn
+        // upserts, never D-retires) — the post-fold view is 52 + mNext = 53.
+        assert.equal(row3.length, 53);
         await store.writeNow(persistable(ctx.session, ctx.messages));
 
         // 1. flow density on the RAW rows — strictly +1, no gaps
@@ -213,7 +218,7 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         }
         // 2. readability at the original freeze point
         const view3 = egressStateView(dbv, sid);
-        assert.equal(view3.length, 52, "the post-fold view is readable (the original bug froze here)");
+        assert.equal(view3.length, 53, "the post-fold view is readable (the original bug froze here) — 52 + the #9570 receipt's mNext turn");
         assert.deepEqual(VIEW_KEY(view3), VIEW_KEY(row3), "view equals the recorded turn-3 rows");
 
         // 3. the block row's dual-clock fields, on the raw rows.
@@ -322,8 +327,9 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.equal(foldBlocks.get(blk.blockId)?.active, true);
         assert.ok((foldBlocks.get(blk.blockId)?.full ?? "").includes("lorem ipsum"), "forked block keeps its self-contained coverage");
 
-        // the parent is untouched by the forks
-        assert.equal(egressStateView(dbv, sid).length, 52);
+        // the parent is untouched by the forks (#9570: 52 folded rows incl. the
+        // booked receipt, + mNext from turn 3 = 53)
+        assert.equal(egressStateView(dbv, sid).length, 53);
     } finally {
         await store.closeQuietly();
         dbv.close();

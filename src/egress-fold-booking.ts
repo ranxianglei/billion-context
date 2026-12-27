@@ -22,7 +22,7 @@
 import { type CompressionCore, type Config, type CoreMessage, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
+import { EGRESS_SYSTEM_MSGID, EgressInvariantFaultError, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import {
@@ -158,6 +158,11 @@ export function bookEgressCompressFold(args: {
     core: CompressionCore;
     /** The compress receipt text; the fresh anchor tag is appended here (#9076). */
     receiptText: string;
+    /** #9570: the compress tool-call's id (ParsedRange.compressCallId, = the
+     *  wire call's id). Booked onto the receipt row so the model can pair the
+     *  tool-result with its tool-call. Optional — the anthropic relay path does
+     *  not pass a callId; the receipt still books (position + rid correlate). */
+    toolCallId?: string;
 }): string {
     const { session, core } = args;
     let receiptText = args.receiptText;
@@ -246,6 +251,90 @@ export function bookEgressCompressFold(args: {
     // Conservative by construction (rids are never reused — a skipped
     // number costs nothing).
     const inflightRidFloor = highestUsedIndex(session.state.messageRefs);
+    // #9570: book the compress RECEIPT — the tool-result the model waits for.
+    // Without it the receipt is "echoed, never booked": the client's next-turn
+    // body cuts AT the receipt element (it carries the fresh anchor tag), the
+    // incremental tail starts AFTER the anchor element, and the seed (ledger up
+    // to the anchor rid) never held the receipt → the tool-call + result never
+    // both reach upstream → the model re-sends compress forever (issue #9570).
+    // Booked as a server capture (direction "res"). CLEAN text is booked — the
+    // anchor tag is appended only to the RETURNED receiptText (host echo carries
+    // the tag, the ledger stays clean, the model never sees it). Mirrors the
+    // loop's tool-result message shape (loop/core.ts: role "tool", contentType
+    // "tool-result", toolName, toolCallId, text).
+    //
+    // PROJECTION: the receipt anchors on the LAST LIVE pre-fold row — NOT the
+    // carrier. The carrier belongs to the FOLD range (mid-conversation, replacing
+    // the folded messages); the compress tool-call row is the last live row of
+    // the pre-fold ledger (the model just generated it and the plugin is now
+    // answering it). A tool-result must FOLLOW its tool-call, so anchoring here
+    // lands the receipt at the tail of the flow — the #9076 anchor block below
+    // then names ITS rid (the last live row post-fold), and the next turn's seed
+    // (ledger up to the anchor) serves ...tool-call → receipt in conversation
+    // order. (Anchoring on the carrier instead projected the receipt into the
+    // folded range, BEFORE the tool-call — an invalid tool-result-before-call
+    // order, and the anchor named the tool-call, not the receipt.)
+    // #9570 (NIT4): the booked receipt's identity IS its toolCallId — the
+    // deterministic msgid `bili_compress_receipt_<toolCallId>` is what the
+    // full-parse echo-dedup (reconcileEchoedOrphans) binds the host's echoed
+    // receipt back to, and what makes a same-callId re-fold idempotent. A missing
+    // toolCallId means an unwired lane; fabricating a random id would silently
+    // birth a DUPLICATE tool_result on the next full-parse turn (rule 0: fail
+    // loudly, never fabricate an identity). Every production compress lane threads
+    // the wire call id (parseCompressInput's callId → ranges[].compressCallId →
+    // applyRanges' toolCallId arg), so this throw is unreachable in production.
+    if (typeof args.toolCallId !== "string" || args.toolCallId.length === 0) {
+        throw new EgressInvariantFaultError(
+            "#9570: bookEgressCompressFold called without a toolCallId — the compress "
+            + "receipt cannot be given the stable identity echo-dedup binds to. Every "
+            + "production lane must thread the wire call id (parseCompressInput's callId) "
+            + "through to applyRanges. Refusing to fabricate one (rule 0).");
+    }
+    const receiptId = `bili_compress_receipt_${args.toolCallId}`;
+    const preFoldView = foldStore.egressStateView(session.id);
+    const lastLiveRow = [...preFoldView].reverse().find((row) => typeof row.rid === "number" && row.rid >= 1);
+    // #9570 (BLOCKER fix): the receipt must NEVER be anchored to a row this same
+    // fold RETIRES. The compress tool-call is the last live pre-fold row. When the
+    // kernel's computeFoldDelta folds that tool-call away ITSELF (it lands in
+    // deletedIds — e.g. an ECHOED tool-call the kernel strips as dangling because
+    // no tool-result existed yet at processTurn time), anchoring the receipt there
+    // would (a) anchor its I-op to a rid the same batch's D-run removes →
+    // EgressStateCorruptError "insert anchor rid N missing" at replay, and (b)
+    // orphan the tool_result (its tool_use is already gone). In that case there is
+    // nothing to pair with → book NO receipt (identical to the pre-#9570 behavior,
+    // where the retired tool-call had no result). An UN-ECHOED tool-call (the
+    // production #9570 shape) carries no kernel ref, so it is absent from foldSrc /
+    // deletedIds → it survives → the receipt books normally. deletedIds only ever
+    // holds foldSrc ids and flow rows are keyed `r<rid>`, so membership of
+    // `r<lastLiveRow.rid>` exactly captures "the fold retires my anchor row".
+    const receiptShouldBook = lastLiveRow !== undefined
+        && !foldDelta.deletedIds.includes(`r${lastLiveRow.rid}`)
+        // #9570 (NIT3): also skip when the fold retires the anchor row by its
+        // kernel MSGID rather than its `r<rid>` flow id (a carrier row's deletedIds
+        // entry can be the summary id, not r<rid>) — anchoring there would point the
+        // I-op at a rid the same batch removes.
+        && !foldDelta.deletedIds.includes(lastLiveRow.msgid)
+        // #9570 (NIT4): idempotent per msgid — a retry that re-folds the SAME
+        // callId never mints a second receipt row for one tool call.
+        && !preFoldView.some((row) => row.msgid === receiptId);
+    const receiptAfterId = lastLiveRow !== undefined ? `r${lastLiveRow.rid}` : "";
+    const insertedWithReceipt = [
+        ...foldInserted,
+        ...(receiptShouldBook
+            ? [{
+                afterId: receiptAfterId,
+                message: {
+                    id: receiptId,
+                    role: "tool",
+                    contentType: "tool-result",
+                    toolName: "compress",
+                    toolCallId: args.toolCallId,
+                    text: receiptText,
+                    direction: "res" as const,
+                },
+            }]
+            : []),
+    ];
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level
     // full-duplicate assertion has no view to inspect and is
@@ -256,7 +345,7 @@ export function bookEgressCompressFold(args: {
         sessionId: session.id,
         foldSrc,
         deletedIds: foldDelta.deletedIds,
-        inserted: foldInserted,
+        inserted: insertedWithReceipt,
         updated: foldDelta.updated,
         systemText,
         nowMs: Date.now(),

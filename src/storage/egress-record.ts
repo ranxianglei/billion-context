@@ -214,6 +214,25 @@ function egressRowBytesId(bytes: string): string | undefined {
     const id = (obj as Record<string, unknown>).id;
     return typeof id === "string" && id.length > 0 ? id : undefined;
 }
+/** #9570: pull the `toolCallId` out of a recorded row's bytes — the same
+ *  "id lives inside the bytes" handle egressRowBytesId exposes, for the field
+ *  the echoed-compress-receipt dedup keys on. The booked receipt's msgid is
+ *  deterministic (`bili_compress_receipt_<toolCallId>`), so an echoed receipt
+ *  binds to it by the toolCallId the wire carries — a server-side identity,
+ *  NOT content guessing (#8953's identity-only rule stands). Returns undefined
+ *  for non-object bytes (the system row) or rows without a string toolCallId. */
+function egressRowBytesToolCallId(bytes: string): string | undefined {
+    if (typeof bytes !== "string" || bytes.length === 0 || bytes.charCodeAt(0) !== 123 /* '{' */) return undefined;
+    let obj: unknown;
+    try {
+        obj = JSON.parse(bytes);
+    } catch {
+        return undefined;
+    }
+    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return undefined;
+    const tc = (obj as Record<string, unknown>).toolCallId;
+    return typeof tc === "string" && tc.length > 0 ? tc : undefined;
+}
 /** #8953 (owner ruling 2026-12-19): identity-only absorption — no content
  *  guessing, no orphan pool. A resent entry is absorbed back onto its ledger
  *  row ONLY through a server identity channel: the leading rid tag
@@ -233,6 +252,13 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
     const prevByRid = new Map<number, EgressViewRow>();
     for (const row of prev) {
         if (typeof row.rid === "number" && row.rid >= 1 && !prevByRid.has(row.rid)) prevByRid.set(row.rid, row);
+    }
+    // #9570: msgid index for the echoed-compress-receipt dedup — the booked
+    // receipt's msgid is deterministic from its toolCallId, so an echo carrying
+    // that toolCallId binds to it without any content comparison.
+    const prevByMsgid = new Map<string, EgressViewRow>();
+    for (const row of prev) {
+        if (row.msgid && !prevByMsgid.has(row.msgid)) prevByMsgid.set(row.msgid, row);
     }
     // Owner directive 2026-12-19 (no echo in the ledger): a row that comes back
     // declaring its rid in the leading tag — or an untagged full-resend row
@@ -317,6 +343,29 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
                 row.direction = hit.direction ?? row.direction;
                 row.bytes = hit.bytes;
                 consumedPrev.add(hit.rid!);
+            }
+        }
+        // #9570: an echoed compress receipt (a tool-result carrying a toolCallId)
+        // whose booked receipt is already live is the SAME result coming home. The
+        // booked receipt's msgid is deterministic (`bili_compress_receipt_<toolCallId>`),
+        // so the echo binds to it BY THAT TOOLCALLID — a server-side identity the
+        // wire carries, NOT content guessing (#8953's identity-only rule stands).
+        // The booked receipt is booked at fold time and the normal record path emits
+        // NO D (upsertEgressRows), so without this the echo (a client-id row) would
+        // BIRTH a second tool_result for the one compress call — ledger bloat plus
+        // a duplicate tool_result that 400s the Anthropic/threads seed. Adopt the
+        // booked row's identity so the diff emits nothing. Guarded to rows the r<rid>
+        // channel did not already handle, so a drifted r<rid> claim is never
+        // swallowed here; consumedPrev makes the absorb idempotent.
+        const echoToolCallId = egressRowBytesToolCallId(row.bytes);
+        if (row.role === "tool" && echoToolCallId !== undefined && (bid === undefined || !EGRESS_R_ROOT_RE.test(bid))) {
+            const booked = prevByMsgid.get(`bili_compress_receipt_${echoToolCallId}`);
+            if (booked !== undefined && !consumedPrev.has(booked.rid!)) {
+                row.rid = booked.rid;
+                row.msgid = booked.msgid;
+                row.direction = booked.direction;
+                row.bytes = booked.bytes;
+                consumedPrev.add(booked.rid!);
             }
         }
         // #8953 point 2: a client-id row (u1, a1, …) gets NO special absorption —
@@ -452,6 +501,15 @@ export interface EgressSourceMsg {
      *  tool-continuation exemption reads it to recognize a tool-form row whose
      *  contentType is not already "tool-call"/"tool-result" (role=tool). */
     tool_calls?: unknown;
+    /** #9570: a tool row's call identity (toolName + the call's id). These ride
+     *  into the recorded bytes (buildEgressViewRows strips only the recording
+     *  hints — ledgerSeq/orphan/direction/cacheControl/wireIndex/sidecars — and
+     *  JSON.stringifies the rest), so a tool-call/tool-result row's bytes carry
+     *  them and the wire codec re-renders the call↔result pairing from them.
+     *  Declared here so the fold's booked RECEIPT row (#9570) can carry them as
+     *  a typed EgressSourceMsg; the loop's own tool rows pass them via CoreMessage. */
+    toolName?: unknown;
+    toolCallId?: unknown;
     /** #7439 follow-up (C6): per-turn flow stamp (never recorded). */
     ledgerSeq?: number;
     /** Server-generated response recorded BEFORE the client echoes it back
@@ -1618,10 +1676,21 @@ export function buildFoldDeltaOps(args: {
     const deletedIdSet = new Set(args.deletedIds);
     // The fold's input id space (egressOpLogSource output). A prev row maps
     // to a foldSrc row by id: flow rows were re-keyed to `r<own rid>` by
-    // stampFlowNumbers, carriers keep their msgid. A prev row with NO
-    // foldSrc counterpart was EXCLUDED from the fold input (client-id rows,
-    // un-echoed captures) — the old path retired it by absence from the
-    // re-rendered view; the delta declares the same absence.
+    // stampFlowNumbers, carriers keep their msgid.
+    //
+    // #9570: a prev row with NO foldSrc counterpart is NOT retired. The old
+    // path re-rendered the whole view and replaced it, so a row absent from the
+    // re-render (client-id rows, un-echoed captures) vanished — the delta
+    // mapper mirrored that by retiring "absence from the fold input". But an
+    // un-echoed capture is a LIVE row the model still needs: the compress
+    // tool-call row is recorded at generation (res capture) BEFORE the client
+    // echoes it, so it is absent from foldSrc (egressOpLogSource keeps only
+    // rows the kernel ref map already carries) — retiring it orphans the
+    // tool-call, and with its receipt the model never sees the fold's result
+    // and re-sends compress forever (issue #9570). The fold only ever CONSUMES
+    // the rows the kernel declared folded (deletedIds); every other row —
+    // counterpart or not — stays live. (Issue #9570 fix direction 1: "只退役
+    // kernel 声明折叠的行".)
     const foldSrcIds = new Set(args.foldSrc.map((m) => m.id));
 
     // rid frontier — max(highWater, max prev rid). diffEgressView RENUMBERS
@@ -1668,7 +1737,11 @@ export function buildFoldDeltaOps(args: {
         const isSystem = r.msgid === EGRESS_SYSTEM_MSGID;
         const flowId = `r${r.rid}`;
         const rowFoldSrcId = foldSrcIds.has(flowId) ? flowId : foldSrcIds.has(r.msgid) ? r.msgid : undefined;
-        const deleted = !isSystem && (rowFoldSrcId === undefined ? true : deletedIdSet.has(rowFoldSrcId));
+        // #9570: retire ONLY kernel-declared folded rows. A row with no foldSrc
+        // counterpart (rowFoldSrcId === undefined) was excluded from the fold
+        // input — the fold never consumed it, so it stays live (the old
+        // "retire by absence" killed the un-echoed compress tool-call row).
+        const deleted = !isSystem && rowFoldSrcId !== undefined && deletedIdSet.has(rowFoldSrcId);
         if (deleted) {
             if (runStart === null) { runStart = r.rid as number; runEnd = r.rid as number; }
             else runEnd = r.rid as number;
@@ -1814,7 +1887,8 @@ export function recordEgressFoldDelta(args: {
     if (args.systemText) for (const op of ops) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = args.systemText;
     // #9414: a fold that BIRTHS blocks must RETIRE ledger rows. The block plane
     // and the message plane ride the same write (appendEgressTurnBatch), but
-    // D-retirements come ONLY from the delta (deletedIds + absence). If the
+    // D-retirements come ONLY from the kernel-declared delta (deletedIds — #9570
+    // retired the old absence-based retirement, see buildFoldDeltaOps). If the
     // ledger births blocks the materialized view does not already hold while the
     // delta emits no D, the new blocks' coverage does not match the rid-keyed
     // flow — the fold's message view diverged from the ledger's normed flow and

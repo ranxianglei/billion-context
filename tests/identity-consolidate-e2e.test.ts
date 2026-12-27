@@ -76,7 +76,7 @@ const MESSAGES = Array.from({ length: 80 }, (_, i) => ({
 
 // fold m00010..m00040 (refs) = raw9..raw39 → 31 messages collapse into the
 // summary; raw0..raw8 + summary + raw40..raw79 remain (50 messages).
-const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
+const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] }, "call-identity-consolidate-e2e");
 
 function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
     const session = {
@@ -320,7 +320,10 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         // append-only flow kept a second D+I pair and the fingerprint assert below
         // died on [I x81, D, I, D, I] instead of [I x81, D, I].
         const row2 = ustore()!.egressStateView(sid);
-        assert.equal(row2.length, 51, "system + 50 folded");
+        // #9570: the fold now also books the compress RECEIPT (a res row) so the
+        // next turn's incremental seed carries the tool-call + result pair — one
+        // extra live row over the pre-#9570 "system + 50 folded".
+        assert.equal(row2.length, 52, "system + 50 folded + the #9570 booked receipt");
         await store.writeNow(persistable(ctx, folded));
 
         // the split this test pins: the live view SHRANK, the frontier did not.
@@ -328,7 +331,7 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         // STATE rows of the covered messages, but the flow keeps every row it
         // ever wrote, so raw MAX(rid) IS the frontier.
         const view = egressStateView(vd(), sid);
-        assert.equal(view.length, 51, "system row + the folded 50 — the live view SHRANK");
+        assert.equal(view.length, 52, "system row + the folded 50 + the #9570 booked receipt — the live view SHRANK");
         const flowTypes = (vd().prepare("SELECT row_type FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as { row_type: string }[]).map((r) => r.row_type);
         // the flow keeps everything (append-only, #7439): turn 1's 81 I rows
         // intact, then the fold's ops (the -D range for the covered originals,
@@ -337,12 +340,15 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         // diff — a U row in the egress table is an error), so there are no
         // U re-render rows. The STATE table in contrast holds the materialized
         // live view (7773).
-        const expectedFlowTypes = [...Array(81).fill("I"), "D", "I"] as string[];
-        assert.deepEqual(flowTypes, expectedFlowTypes, "the flow keeps everything (append-only, #7439): turn 1's 81 I rows, then the fold's ops (1 D for the covered range, 1 I summary) — survivor re-renders are frozen, no U rows — the state plane is materialized, no base row");
+        // #9570: the fold's delta now ends with TWO I rows — the summary carrier
+        // then the booked compress receipt (appended after it, so it lands at the
+        // top of the rid frontier where the #9076 anchor names it).
+        const expectedFlowTypes = [...Array(81).fill("I"), "D", "I", "I"] as string[];
+        assert.deepEqual(flowTypes, expectedFlowTypes, "the flow keeps everything (append-only, #7439): turn 1's 81 I rows, then the fold's ops (1 D for the covered range, 1 I summary, 1 I #9570 receipt) — survivor re-renders are frozen, no U rows — the state plane is materialized, no base row");
         const stateRows = (vd().prepare("SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ?").get(sid) as { n: number }).n;
-        assert.equal(stateRows, 51, "the state table is the materialized live view (7773) — 51 live rows, no op copies, no base row");
+        assert.equal(stateRows, 52, "the state table is the materialized live view (7773) — 52 live rows (incl. the #9570 receipt), no op copies, no base row");
         const highWater = (vd().prepare("SELECT COALESCE(MAX(rid), 0) AS m FROM egress_flow WHERE session_id = ?").get(sid) as { m: number }).m;
-        assert.equal(highWater, 81, "the system row is sentinel 0, the 80 originals rids 1..80, the fold's summary I-row 81 — the flow's MAX(rid) IS the frontier");
+        assert.equal(highWater, 82, "the system row is sentinel 0, the 80 originals rids 1..80, the fold's summary I-row 81, the #9570 receipt I-row 82 — the flow's MAX(rid) IS the frontier");
 
         // a steady-state turn echoing three LIVE ids: the verdict carries the
         // FRONTIER as maxPos. This computed 0 the turn right after every fold
@@ -361,7 +367,7 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
             .map((r) => (JSON.parse(r.bytes) as { id: string }).id);
         const d = store.egressOpLogStore()!.snapStage0(sid, tail);
         assert.equal(d.decision.mode, "echo", "the live tail is all in the flow — echo");
-        assert.equal(d.decision.window.maxPos, 81, "maxPos = 81 (the base highWater) — NOT 0 (raw MAX(rid) post-compaction) and NOT 50 (the live count)");
+        assert.equal(d.decision.window.maxPos, 82, "maxPos = 82 (the base highWater — the #9570 receipt is the top rid) — NOT 0 (raw MAX(rid) post-compaction) and NOT 52 (the live count)");
     } finally {
         closeStore(store, dir, db);
     }

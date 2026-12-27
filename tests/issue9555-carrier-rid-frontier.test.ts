@@ -167,6 +167,7 @@ test("#9555 positive: in-flight ingress mints push the carrier rid above them �
         config,
         core: kernel,
         receiptText: "folded receipt ",
+        toolCallId: "call-9555-pos",
     });
     assert.ok(typeof receipt === "string" && receipt.length > 0, "the receipt comes back");
 
@@ -196,6 +197,7 @@ test("#9555 negative: with no in-flight mints the carrier lands at store frontie
         config,
         core: kernel,
         receiptText: "folded receipt ",
+        toolCallId: "call-9555-neg",
     });
 
     const view = st.egressStateView(sid);
@@ -209,7 +211,7 @@ test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE ca
     const { st, sid, config, session } = setup(true);
 
     // Fold 1: carrier b1 over the in-flight mints.
-    bookEgressCompressFold({ session, config, core: kernel, receiptText: "folded receipt 1 " });
+    bookEgressCompressFold({ session, config, core: kernel, receiptText: "folded receipt 1 ", toolCallId: "call-9555-f1" });
     const view1 = st.egressStateView(sid);
     const carrier1 = view1.find((r) => r.msgid === "acp_summary_b1");
     assert.ok(carrier1 && typeof carrier1.rid === "number", "carrier b1 booked");
@@ -240,17 +242,19 @@ test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE ca
     assert.ok((res2.result.blocksCreated ?? 0) > 0, "the second fold created a block");
     session.state = res2.state;
 
-    bookEgressCompressFold({ session, config: config2, core: kernel, receiptText: "folded receipt 2 " });
+    bookEgressCompressFold({ session, config: config2, core: kernel, receiptText: "folded receipt 2 ", toolCallId: "call-9555-f2" });
 
     const view2 = st.egressStateView(sid);
     const carrier2 = view2.find((r) => r.msgid === "acp_summary_b2");
     assert.ok(carrier2 && typeof carrier2.rid === "number", "carrier b2 booked");
-    // Exact pin (review B2): both frontiers read 14 at booking 2 (the store
-    // caught up when fold 1's carrier was recorded), so the deterministic
-    // value is carrier1 + 1 — matching tests 1/2's exactly-above discipline
-    // and catching a future off-by-one that skips numbers while staying monotone.
-    assert.equal(carrier2.rid, (carrier1.rid as number) + 1,
-        `carrier2 must land exactly above carrier1 (store + byRaw frontiers both at ${carrier1.rid} at booking 2)`);
+    // Exact pin (review B2, #9570 revised): each fold now books TWO rows — the
+    // carrier AND the compress receipt (#9570: the tool-result the model waits
+    // for, booked so the next turn's incremental seed carries it). Fold 1 lays
+    // carrier1 (rid 14) then receipt1 (rid 15); the store frontier reads 15 at
+    // booking 2, so carrier2 = 16 = carrier1 + 2. The exactly-above discipline
+    // (no skipped numbers, monotone) still holds — 14,15,16 are consecutive.
+    assert.equal(carrier2.rid, (carrier1.rid as number) + 2,
+        `carrier2 lands above carrier1 + fold-1's receipt (store frontier ${carrier1.rid + 1} at booking 2)`);
     // Both bindings intact (#9004 record-time binding).
     assert.equal(session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(carrier1.rid as number));
     assert.equal(session.state.messageRefs.byRaw["acp_summary_b2"], indexToRef(carrier2.rid as number));

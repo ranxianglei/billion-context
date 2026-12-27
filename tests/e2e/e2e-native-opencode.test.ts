@@ -120,6 +120,10 @@ type OracleEntry = {
   queueIdx: number;
   toolName: string | null;
   lastUser: string;
+  // #9570: head of the TRUE last user message (lastUser above is the head of
+  // the FIRST user message — a historical field name). With a warmup run the
+  // filler is no longer first, so identify runs by lastUserHead.
+  lastUserHead?: string;
   lastUserRef: string | null;
   title?: boolean;
 };
@@ -724,11 +728,32 @@ if (checkOnly) {
       const ctx = await startCtx();
       t.after(() => teardown(ctx));
 
-      // Run one loads ~7.6KB of tagged user filler. The kernel protects the
-      // last 5 messages + the most recent user message, so two plain
-      // intermediate runs (-s <session>) push the filler outside that zone
-      // before the final run scripts the model to fold it.
-      const load = await ocRun(ctx, filler(120));
+      // The kernel PINS the session's FIRST user message (DESIGN.md §8.1 — a
+      // strict provider rejects a conversation with no user message, and the
+      // pin is the provider prefix-cache head), so a fold that targets that
+      // pinned message retires nothing and the #9414 ledger guard rejects the
+      // fold. The bulky filler must therefore NOT be the opening user message:
+      // a short warmup run establishes the session first, then the filler loads
+      // as a later user message. The kernel protects the last 5 messages + the
+      // most recent user message, so two plain intermediate runs (-s <session>)
+      // push the filler outside that zone before the final run scripts the model
+      // to fold it.
+      const warm = await ocRun(ctx, "warmup e2e round");
+      assert.equal(
+        warm.code,
+        0,
+        `warmup run failed (code=${warm.code}); stderr:\n${warm.stderr}`,
+      );
+      assert.match(
+        warm.stdout,
+        /收到#done/,
+        `warmup run should finish; stdout:\n${warm.stdout}`,
+      );
+      const warmRows = readOracle(ctx.reqLog);
+      const conv = warmRows.find((o) => o.conv)?.conv ?? null;
+      assert.ok(conv !== null && /^ses_/.test(conv), "warmup must establish a session");
+
+      const load = await ocRun(ctx, filler(120), { session: conv });
       assert.equal(
         load.code,
         0,
@@ -740,14 +765,17 @@ if (checkOnly) {
         `load run should finish; stdout:\n${load.stdout}`,
       );
 
-      const rows1 = readOracle(ctx.reqLog);
-      const conv = rows1.find((o) => o.conv)?.conv ?? null;
-      assert.ok(conv !== null && /^ses_/.test(conv), "run one must establish a session");
+      const rows1All = readOracle(ctx.reqLog);
+      const rows1 = rows1All.slice(warmRows.length);
       // #1699: skip the v2 title side-channel row — it re-sends the same
       // filler text to the title model, and after intent-based routing it
       // arrives VERBATIM (no ref tags, no tools); whichever of the two lands
       // first in the reqLog is a race, so filter on the title marker.
-      const fillerRow = rows1.find((o) => o.lastUser.includes("filler line 0") && !o.title);
+      // #9570: the filler is no longer the first user message (a warmup run
+      // precedes it, so the kernel does not pin the filler and the fold can
+      // retire it). `lastUser` is the FIRST user message's head (warmup), so
+      // identify the filler run by the head of its TRUE last user message.
+      const fillerRow = rows1All.find((o) => o.lastUserHead?.includes("filler line 0") && !o.title);
       assert.ok(fillerRow, "filler prompt must reach the upstream (oracle)");
       const targetRef = fillerRow.lastUserRef;
       assert.ok(
@@ -807,7 +835,7 @@ if (checkOnly) {
       );
 
       const oracle = readOracle(ctx.reqLog);
-      const rows2 = oracle.slice(rows1.length);
+      const rows2 = oracle.slice(rows1All.length);
       assert.ok(
         rows2.length >= 2,
         `fold run must reach the upstream, got ${rows2.length} rows`,

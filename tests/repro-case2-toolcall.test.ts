@@ -48,7 +48,12 @@ const TOOLCALL = {
 };
 const MESSAGES = [...PLAIN, TOOLCALL] as unknown as CoreMessage[];
 
-const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
+// #9570: the compress call's id MUST be the tool_use id carried by the TOOLCALL
+// row (rid 80, toolCallId "call_compress") — in production the wire lane passes
+// the tool_use's id as parseCompressInput's callId, so the booked receipt's
+// toolCallId pairs with that tool-call row. A mismatched id here would leave the
+// tool-call dangling (no matching tool_result) and Anthropic would 400.
+const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] }, "call_compress");
 
 function makeCtx(sessionId: string): Ctx {
     const session = {

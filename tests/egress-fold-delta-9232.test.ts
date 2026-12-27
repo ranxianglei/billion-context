@@ -278,11 +278,14 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
     assert.equal(uRows(st, sid).length, 0, "atomic — nothing was written");
 });
 
-test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) retires via D — the delta declares the same absence the old path retired by", { timeout: 60_000 }, () => {
+test("#9232-4 (#9570 revised): a prev row with no foldSrc counterpart (egressOpLogSource-excluded) STAYS LIVE — the fold only retires kernel-declared rows", { timeout: 60_000 }, () => {
     const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("plain");
     // A stray client-id row lands AFTER the wire turn: no r<rid> kernel id →
-    // egressOpLogSource drops it from foldSrc → the old path retired it by
-    // absence from the re-rendered view; the delta must retire it explicitly.
+    // egressOpLogSource drops it from foldSrc. #9570: the fold never consumed
+    // it, so it must STAY live (the old "retire by absence from the fold input"
+    // killed exactly this class of row — including the un-echoed compress
+    // tool-call row — and orphaned the model's tool call). The delta retires
+    // ONLY the rows the kernel declared folded (deletedIds).
     recordEgressTurn({
         store: st,
         sessionId: sid,
@@ -296,6 +299,8 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
     const prevView2 = st.egressStateView(sid);
     const stray = prevView2.find((r) => r.msgid === "c9");
     assert.ok(stray, "the stray row is in the view");
+    const strayRid = stray.rid;
+    assert.ok(typeof strayRid === "number", "the stray row carries a ledger rid");
     const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
@@ -307,8 +312,8 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         ridHighWater: st.egressStateMaxRid?.(sid) ?? 0,
     });
     assert.ok(
-        opsB.some((op) => op.type === "D" && op.end === stray.rid),
-        `the stray row retires (a D run covers rid ${stray.rid})`,
+        !opsB.some((op) => op.type === "D" && op.start <= strayRid && op.end >= strayRid),
+        `the stray row is NOT retired (no D run covers rid ${strayRid})`,
     );
     const postView = recordEgressFoldDelta({
         store: st,
@@ -321,7 +326,7 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         nowMs: 2_000,
         truncatedRids: egressTruncationRids(foldState),
     });
-    assert.ok(!postView.some((r) => r.msgid === "c9"), "the stray row is retired from the view");
+    assert.ok(postView.some((r) => r.msgid === "c9"), "the stray row is still live after the fold");
 });
 
 test("#9232-5: computeFoldDelta commits the SAME state surface the re-render it replaces committed", { timeout: 60_000 }, () => {
@@ -385,9 +390,10 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         assert.equal(i.rid, 3);
         assert.equal(i.after, 0, "the carrier anchors on the system sentinel rid 0");
     }
-    // (c) empty foldSrc: every prev flow row was excluded from the fold input
-    // → the delta retires ALL of them by declared absence (the old path
-    // retired them by absence from the re-rendered view).
+    // (c) empty foldSrc: every prev flow row was excluded from the fold input.
+    // #9570: the fold consumed NOTHING, so it retires NOTHING — the rows stay
+    // live (the old path retired them by absence from the re-rendered view,
+    // which is exactly the bug that orphaned the un-echoed compress tool-call).
     {
         const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
         const ops = buildFoldDeltaOps({
@@ -399,7 +405,7 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
             updated: [],
             ridHighWater: 0,
         });
-        assert.deepEqual(ops, [{ type: "D", start: 1, end: 2 }], "empty foldSrc retires the whole flow in one D-run");
+        assert.deepEqual(ops, [], "empty foldSrc retires nothing — the fold consumed no rows");
     }
 });
 

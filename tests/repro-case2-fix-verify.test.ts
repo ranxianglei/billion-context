@@ -34,7 +34,7 @@ const PLAIN = Array.from({ length: 78 }, (_, i) => ({
 }));
 const LAST_USER = { id: "r79", role: "user", text: "please compress the conversation now", direction: "req" };
 const MESSAGES = [...PLAIN, LAST_USER] as unknown as CoreMessage[];
-const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] });
+const SPEC = () => parseCompressInput({ content: [{ startId: "m00010", endId: "m00040", summary: "the thirty-one folded messages agree to refactor the cache layer" }] }, "call-repro-case2-fix-verify");
 
 function makeCtx(sessionId: string): Ctx {
     const session = {
@@ -87,17 +87,25 @@ test("receipt anchor on the last live row (any direction) keeps the triggering u
         // double-booked it -> EgressStateCorruptError "delete start rid N missing".
         const view2 = ustore().egressStateView(sid);
 
-        // (1) the CURRENT anchor choice (last live RES row) sits below r79
+        // #9570: the fold now BOOKS the compress receipt — a res row appended at
+        // the TOP of the ledger, ABOVE the triggering user row r79. So the last
+        // live row is the receipt (not the user row); the pre-#9570 relation
+        // "last live row is a req row ABOVE the last res row" no longer holds.
+        // What still holds (the namesake purpose): the anchor cut at the receipt
+        // rid keeps the triggering user msg r79 in the seed (asserted below).
         const liveRes = view2.filter((r) => r.direction === "res" && typeof r.rid === "number" && r.rid >= 1);
         const lastResRid = liveRes[liveRes.length - 1]!.rid as number;
         const lastLiveRow = view2.filter((r) => typeof r.rid === "number" && r.rid >= 1);
         const lastLiveRid = lastLiveRow[lastLiveRow.length - 1]!.rid as number;
         console.log("[post-fold] last live res row rid =", lastResRid, "| last live row (any dir) rid =", lastLiveRid, "(direction", lastLiveRow[lastLiveRow.length - 1]!.direction + ")");
-        assert.ok(lastLiveRid > lastResRid, "the triggering user row (rid 79) is ABOVE the last res row");
+        // #9570: the booked receipt sits ABOVE the triggering user row — so the
+        // seed cut at the receipt rid keeps r79 (asserted post-assemble below).
+        assert.ok(lastLiveRid > 79, "the #9570 booked receipt sits ABOVE the triggering user row (rid 79)");
         assert.ok(view2.some((r) => r.rid === 79), "user msg rid 79 still live after fold");
 
-        // (2) anchor the LAST LIVE ROW (rid 79, a req row). The CURRENT res-only
-        //     scan must throw 'is not a res row' — proving the scan needs widening.
+        // (2) anchor the LAST LIVE ROW (now the #9570 booked receipt, a res row).
+        //     The widened anchor scan accepts it regardless of direction, and the
+        //     seed cut at this rid must keep the triggering user msg (r79).
         store.setSessionExt(sid, EGRESS_LAST_ANCHOR_KEY, lastLiveRid);
         const hit = { anchorRid: lastLiveRid, anchorIndex: 0, total: 1, arrayKey: "messages", elementSpans: [], body: {} as never, imageProbeHit: true, protocol: "anthropic", bodySystemText: "" } as never;
         let caught: unknown = null;
