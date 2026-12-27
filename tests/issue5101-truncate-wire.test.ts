@@ -42,13 +42,25 @@ test("#5101: hydrated shared latch cannot alter MCP arguments in any outbound co
     isToolProtected: isMcpBiliHardProtected,
   };
   const core = createCore();
+  // #9575: the protected MCP tool call + its result now receive numeric refs
+  // (the BLOCKED sentinel is retired), so under the default "all" render
+  // strategy an <acp> ref tag would be prepended to their text — polluting the
+  // very bytes this test asserts and breaking the anthropic codec's JSON.parse
+  // of the args. Pin "text-only" so tool-call args and tool results stay
+  // pristine (mirroring the proxy's real default, which also keeps tool-call
+  // args pristine). The latch behavior under test is orthogonal to rendering.
   const initial = core.processTurn({
     messages,
     state: createInitialState(),
     config,
     tokenCount: 100,
+    renderTags: "text-only",
   });
-  assert.equal(initial.state.messageRefs.byRaw.call, BLOCKED_REF);
+  // #9575: the hard-protected MCP call now gets a numeric ref (protection is
+  // enforced at fold time); the BLOCKED sentinel is retired. The hydrated latch
+  // below still carries a LEGACY BLOCKED ref on purpose — that is the #5101
+  // shape: a stale shared latch must not match or alter this turn's arguments.
+  assert.match(initial.state.messageRefs.byRaw.call ?? "", /^m\d+$/);
   initial.state.emergencyTruncateLatch = [
     { ref: BLOCKED_REF, text: "OLD_RECEIPT_NOT_ARGUMENTS" },
   ];
@@ -60,6 +72,7 @@ test("#5101: hydrated shared latch cannot alter MCP arguments in any outbound co
     state: persisted,
     config,
     tokenCount: 100,
+    renderTags: "text-only",
   });
   assert.equal(turn.state.emergencyTruncateLatch, undefined);
 

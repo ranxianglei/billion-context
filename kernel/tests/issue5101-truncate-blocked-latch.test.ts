@@ -71,7 +71,14 @@ test("#5101: truncating a protected result cannot seed a shared latch or corrupt
     tokenCount: 9800,
     renderTags: "none",
   });
-  assert.equal(first.state.messageRefs.byRaw.result1, BLOCKED_REF);
+  // #9575: the protected result now carries a REAL ref (no shared BLOCKED
+  // sentinel), so an emergency-truncate latch entry keyed on it can never be
+  // confused with another call's.
+  assert.match(
+    first.state.messageRefs.byRaw.result1!,
+    /^m\d+$/,
+    "the protected result carries a real ref, not the shared BLOCKED sentinel",
+  );
   assert.ok(
     first.messages
       .find((m) => m.id === "result1")!

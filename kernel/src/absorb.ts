@@ -1,10 +1,11 @@
-import { rawForRef, refForRaw, BLOCKED_REF } from "./refs.js";
+import { rawForRef, refForRaw } from "./refs.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
 import {
   collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
   hasMediaPayload,
+  hasUnrecoverableMediaPayload,
   isMessageLatestProtected,
   isMessageProtectedWithPairing,
   matchToolPattern,
@@ -109,6 +110,11 @@ export function isAbsorbCandidate(
   )
     return false;
   if (latest && isMessageLatestProtected(msg, latest)) return false;
+  // #9575: unrecoverable media is never absorbable — its bytes are not stored
+  // or re-accessible, so hiding the result would destroy the only copy. The
+  // fold path hard-carves this set (filterProtectedToolMessages); absorb must
+  // screen the same set (KDD #12, one projection).
+  if (hasUnrecoverableMediaPayload(msg)) return false;
   for (const pattern of cfg.excludeTools) {
     if (msg.toolName && matchToolPattern(msg.toolName, pattern)) return false;
   }
@@ -190,7 +196,7 @@ export function appendAbsorbPrompts(
     const mediaExempt = cfg.mediaOnly && hasMediaPayload(msg);
     if (!mediaExempt && tokens < cfg.minToolTokens) return msg;
     const ref = refForRaw(state.messageRefs, msg.id);
-    if (!ref || ref === BLOCKED_REF) return msg;
+    if (!ref) return msg;
     promptedCount++;
     return {
       ...msg,
@@ -355,6 +361,13 @@ export function applyAbsorb(input: AbsorbInput): AbsorbOutcome {
       state: input.state,
       ok: false,
       resultText: `absorb failed: ${target.toolName} is a protected tool — its results must stay visible.`,
+    };
+  }
+  if (hasUnrecoverableMediaPayload(target)) {
+    return {
+      state: input.state,
+      ok: false,
+      resultText: `absorb failed: ref ${input.ref} carries unrecoverable media — its bytes are not stored or re-accessible, so hiding it would destroy the only copy (the fold path never absorbs it either — #9575).`,
     };
   }
   if (!target.toolCallId) {

@@ -112,7 +112,7 @@ export function computeProtectedRefs(
     )
       continue;
     const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref || ref === "BLOCKED") continue;
+    if (!ref) continue;
     visible.push({ ref, tokens: countMessageTokens(msg, countTokens) });
   }
 
@@ -149,7 +149,7 @@ export function computeProtectedRefs(
     const anchor = lastUserAnchor(messages, covered, config);
     if (anchor) {
       const ref = state.messageRefs.byRaw[anchor.id];
-      if (ref && ref !== "BLOCKED") result.add(ref);
+      if (ref) result.add(ref);
     }
   }
 
@@ -163,7 +163,7 @@ export function computeProtectedRefs(
     const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
     for (const id of anchors) {
       const ref = state.messageRefs.byRaw[id];
-      if (ref && ref !== "BLOCKED") result.add(ref);
+      if (ref) result.add(ref);
     }
   }
 
@@ -179,7 +179,7 @@ export function computeProtectedRefs(
     const msgByRef = new Map<string, CoreMessage>();
     for (const m of messages) {
       const ref = m.id ? state.messageRefs.byRaw[m.id] : undefined;
-      if (ref && ref !== "BLOCKED") msgByRef.set(ref, m);
+      if (ref) msgByRef.set(ref, m);
     }
     const callRefByToolCallId = new Map<string, string>();
     const resultRefByToolCallId = new Map<string, string>();
@@ -187,7 +187,7 @@ export function computeProtectedRefs(
       if (!m.id || typeof m.toolCallId !== "string") continue;
       if (isSyntheticOrPruned(m, covered)) continue;
       const ref = state.messageRefs.byRaw[m.id];
-      if (!ref || ref === "BLOCKED") continue;
+      if (!ref) continue;
       if (m.contentType === "tool-call") callRefByToolCallId.set(m.toolCallId, ref);
       else if (m.contentType === "tool-result") resultRefByToolCallId.set(m.toolCallId, ref);
     }
@@ -374,7 +374,7 @@ export function buildCompressibleRanges(
   for (const msg of messages) {
     msgIndex++;
     const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref || ref === "BLOCKED") {
+    if (!ref) {
       // No ref = no slot in the ref map: mergeRangesToThreshold sees an index
       // hole here even though no skip flag fires. Record it as a hard gap so
       // bridging never spans an unrefed message (its foldability is untested).
