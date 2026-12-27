@@ -21,7 +21,7 @@ import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import { bookEgressCompressFold } from "./egress-fold-booking.js";
-import { buildCompressResultRecord } from "./compress-result.js";
+import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 
 export type RewriteCtx = {
@@ -49,9 +49,15 @@ export type RewriteCtx = {
 // path uses (loop/core.ts executeProxyTool). compress mutates context
 // (handled by applyRanges); the other three are read-only queries whose result
 // becomes a text block replacing the intercepted tool_use.
-export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx): ProxyToolResult {
+export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx, callId?: string): ProxyToolResult {
     if (toolName === COMPRESS_TOOL_NAME) {
-        return applyRanges(parseCompressInput(args), ctx);
+        // #9570: this sync lane bypasses the core dispatch chokepoint, so the
+        // attempt is recorded here. callId is threaded from the rewriter and
+        // handed to the parser — the kernel stamps it onto every parsed range,
+        // so the block birth gets the same toolCallId.
+        const result = applyRanges(parseCompressInput(args, callId), ctx);
+        recordCompressAttempt(ctx.session, callId, result);
+        return result;
     }
     if (toolName === "decompress") {
         return resolveDecompress(args, ctx);
@@ -1737,7 +1743,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 // loops persisted (#4521). eligibilityFailure stays guarded by
                 // compressionRecovery itself (never a guessed span).
                 const recovery = compressionRecovery(ctx);
-                return compressResult(`[Compression no-op: nothing was folded and nothing failed — ${warnText}${recovery.hint} Continue your current task.]`, "applied", 0, "noop");
+                // #9570 review (BLOCKER): the no-op carries the kernel's counter
+                // (always 0 here — nothing was folded). Omitting it made the
+                // loud recordCompressAttempt validation throw on EVERY no-op on
+                // egress sessions, crashing dispatch and resurrecting the #9570
+                // retry storm. The fix is at the source, never a writer coercion.
+                return compressResult(`[Compression no-op: nothing was folded and nothing failed — ${warnText}${recovery.hint} Continue your current task.]`, "applied", 0, "noop", r.tokensCompressed);
             }
             const errs = r.errors.join("; ") || "no blocks created";
             // #2362: machine-readable failure class for the [plugin] execution
@@ -2114,13 +2125,18 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // the toolCallId is the wire call the fold ran under (the kernel
             // stamped it onto every parsed range — same id the block's
             // compressCallId carries).
-            const foldRecord = buildCompressResultRecord({
-                code: foldOutcome,
-                blocksCreated: r.blocksCreated,
-                tokensCompressed: r.tokensCompressed,
-                toolCallId: parsed.ranges[0]?.compressCallId,
-            });
             try {
+                // #9570 review (finding 3): built INSIDE the try so a
+                // record-construction fault is marked an egress recording fault
+                // (loud rethrow below) — never misattributed to the compress
+                // failure path (in-band refused receipt + breaker arming) when
+                // the fold is already committed.
+                const foldRecord = buildCompressResultRecord({
+                    code: foldOutcome,
+                    blocksCreated: r.blocksCreated,
+                    tokensCompressed: r.tokensCompressed,
+                    toolCallId: parsed.ranges[0]?.compressCallId,
+                });
                 msg = bookEgressCompressFold({
                     session: ctx.session,
                     config: ctx.config,
@@ -2166,13 +2182,18 @@ export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx, call.id).text);
 }
 
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => {
+        if (call.name !== COMPRESS_TOOL_NAME) return executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text;
+        // #9570: one-shot Anthropic rewriter lane — records here (bypasses the
+        // core dispatch chokepoint).
+        const result = await applyConfiguredCompression(call.args, ctx, call.id, signal);
+        recordCompressAttempt(ctx.session, call.id, result);
+        return result.text;
+    });
 }
 
 function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {

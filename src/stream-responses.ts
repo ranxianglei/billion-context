@@ -3,6 +3,7 @@ import type { Session } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput } from "./compress-tool.js";
 import { applyRanges, runJsonRewrite, runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
+import { recordCompressAttempt } from "./compress-result.js";
 import { effectiveAbsorbConfig } from "./absorb.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripResponsesText, tagEchoStripArmed } from "./loop/tag-echo-filter.js";
 
@@ -14,11 +15,23 @@ import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText
  * correct output_item.added → delta → done sequence); it has been removed.
  */
 export function rewriteResponsesJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteResponsesJsonSteps(body, ctx), (call) => applyRanges(parseCompressInput(call.args, call.id), ctx).text);
+    return runJsonRewrite(rewriteResponsesJsonSteps(body, ctx), (call) => {
+        const result = applyRanges(parseCompressInput(call.args, call.id), ctx);
+        // #9570: non-stream Responses lane — records here (bypasses the core
+        // dispatch chokepoint).
+        recordCompressAttempt(ctx.session, call.id, result);
+        return result.text;
+    });
 }
 
 export async function rewriteResponsesJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text);
+    return runJsonRewriteAsync(rewriteResponsesJsonSteps(body, ctx), async (call) => {
+        const result = await applyConfiguredCompression(call.args, ctx, call.id, signal);
+        // #9570: non-stream Responses lane — records here (bypasses the core
+        // dispatch chokepoint).
+        recordCompressAttempt(ctx.session, call.id, result);
+        return result.text;
+    });
 }
 
 function* rewriteResponsesJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {

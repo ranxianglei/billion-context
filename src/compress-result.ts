@@ -8,14 +8,22 @@
 //   - EVERY attempt (including refused folds, which birth NO block and so
 //     structurally cannot ride the block plane) rides session_ext under
 //     LAST_COMPRESS_RESULT_KEY — the session's last compress attempt, written
-//     at the core dispatch chokepoint both wire lanes (loop + plugin handler)
-//     pass through.
+//     at every model-driven compress dispatch site: the core dispatch
+//     chokepoint (loop + plugin handler) AND the three JSON-rewriter lanes
+//     that call applyRanges/applyConfiguredCompression directly (the sync +
+//     async Anthropic rewriter in stream.ts, stream-openai.ts,
+//     stream-responses.ts, and the non-stream Anthropic loop). System-internal
+//     preflight overflow folds are not model compress calls and ride only the
+//     block plane.
 // The code enum is 1:1 with the compress endpoint's own tri-valued outcome
 // (ProxyToolResult.outcome — applied / partial / refused): no new vocabulary,
 // no second source of truth. `code` IS the status field the issue asks for;
 // success = applied|partial, failure = refused (see compressResultSucceeded).
 // Deliberately NOT stored: an `ok` boolean — derivable from `code`, and a
 // stored twin of it is a drift surface.
+// The read side (compressResultSucceeded, readLastCompressResult) is the
+// issue's 读表 API — exported for follow-up consumers (judges, e2e, operators);
+// no in-tree caller wires it yet, by design.
 //
 // This module stays dependency-free on the pure path (build/parse touch no
 // store): the block plane parses records through parseCompressResultRecord;
@@ -141,9 +149,9 @@ export function parseCompressResultRecord(value: unknown): CompressResultRecord 
  *  recorded (or an egress-off session — the chokepoint only records
  *  egress-authority sessions). No fallback chain: absence stays absence. */
 export async function readLastCompressResult(sessionId: string): Promise<CompressResultRecord | null> {
-    const store = getStore();
-    if (!store) return null;
-    return parseCompressResultRecord(await store.getSessionExt(sessionId, LAST_COMPRESS_RESULT_KEY));
+    // getStore() never returns null (lazy construction, persist.ts) — no dead
+    // guard (rule 0); a construction fault rejects loudly at the caller.
+    return parseCompressResultRecord(await getStore().getSessionExt(sessionId, LAST_COMPRESS_RESULT_KEY));
 }
 
 /** #9570: write one compress attempt's outcome to session_ext — the
@@ -189,7 +197,7 @@ export function recordCompressAttempt(session: Session, callId: string | undefin
         reason: result.reason,
     });
     try {
-        getStore()?.setSessionExt(session.id, LAST_COMPRESS_RESULT_KEY, record);
+        getStore().setSessionExt(session.id, LAST_COMPRESS_RESULT_KEY, record);
     } catch (err) {
         log("error", `[compress-result] setSessionExt(${LAST_COMPRESS_RESULT_KEY}) FAILED for session ${session.id}: ${String(err)}`);
     }

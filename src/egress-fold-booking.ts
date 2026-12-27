@@ -176,7 +176,7 @@ export function bookEgressCompressFold(args: {
         // stamp implies a flow). The fold stays committed but UNBOOKED, so make
         // the skip visible instead of silent (rule 0); the receipt returns
         // unchanged.
-        loggerLog("warn", `[${session.id}] [egress-fold] compress fold created blocks but the egress flow is empty/unavailable — fold committed but NOT booked into the op-log (#9501)`);
+        loggerLog("warn", `[${session.id}] [egress-fold] compress fold created blocks but the egress flow is empty/unavailable — fold committed but NOT booked into the op-log (#9501). The block plane carries NO verdict for this fold; session_ext["compress:last-result"] still records the attempt — reconcile the two planes if they disagree (#9570)`);
         return receiptText;
     }
     // #9052: foldSrc comes from egressOpLogSource, which bakes the

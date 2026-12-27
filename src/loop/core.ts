@@ -492,6 +492,12 @@ export function executeProxyTool(
         const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
         const result = applyRanges(parseCompressInput(input, callId), ctx);
         // #9570: record the attempt's outcome (session_ext last-result).
+        // DEFENSIVE TWIN of the record in executeProxyToolAsync above: the
+        // async path returns early for compress and never delegates here, and
+        // no in-tree caller dispatches compress through this sync entry — it
+        // records so a future direct caller is covered too. If compress is
+        // ever delegated here WITHOUT removing the async record, the attempt
+        // double-writes.
         recordCompressAttempt(ctx.session, callId, result);
         return result;
     }

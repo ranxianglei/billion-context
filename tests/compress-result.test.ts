@@ -253,6 +253,43 @@ test("a refused attempt is recorded too — refusal is a verdict, not a silence"
     assert.equal(compressResultSucceeded(rec), false);
 });
 
+test("a no-op fold (applied, 0 blocks, 0 tokens) records without throwing — #9570 review BLOCKER", async () => {
+    // The #4521 no-op path (re-folding already-covered ranges — the dominant
+    // compress class on long sessions) returns outcome:"applied" with
+    // blocksCreated:0. Before the fix the site omitted tokensCompressed and
+    // the loud validation below crashed EVERY no-op on egress sessions,
+    // resurrecting the #9570 retry storm. The fix is at the source (the site
+    // passes r.tokensCompressed); this pins the accepted shape.
+    _setStoreForTest(freshStore("noop"));
+    recordCompressAttempt(
+        egressSession("s-noop"),
+        "call_noop",
+        { text: "[Compression no-op: nothing was folded and nothing failed]", outcome: "applied", blocksCreated: 0, tokensCompressed: 0, reason: "noop" },
+    );
+    const rec = await readLastCompressResult("s-noop");
+    assert.ok(rec);
+    assert.equal(rec.code, "applied");
+    assert.equal(rec.blocksCreated, 0);
+    assert.equal(rec.tokensCompressed, 0);
+    assert.equal(rec.reason, "noop");
+    assert.equal(compressResultSucceeded(rec), true, "a no-op is a success (nothing failed)");
+});
+
+test("an applied result without tokensCompressed fails loud — the no-op fix is at the source, not a writer coercion", () => {
+    // Rule 0: the writer never coerces a missing counter into a stored guess —
+    // a writer that omits it is a programming fault and surfaces.
+    _setStoreForTest(freshStore("loud-noop"));
+    assert.throws(
+        () =>
+            recordCompressAttempt(
+                egressSession("s-loud-noop"),
+                "c1",
+                { text: "x", outcome: "applied", blocksCreated: 0 } as ProxyToolResult,
+            ),
+        /without tokensCompressed/,
+    );
+});
+
 test("a result without a known outcome code fails loud (never a silent drop)", () => {
     _setStoreForTest(freshStore("loud"));
     assert.throws(
@@ -293,9 +330,30 @@ test("the reader is probe-first: absent or corrupt, null", async () => {
     assert.equal(await readLastCompressResult("s-corrupt"), null);
 });
 
-// The snapshot type must keep the field optional — existing snapshots and
-// stored rows without the field stay valid (probe-first contract).
-test("EgressBlockSnapshot.compressResult is optional (stored rows without it stay valid)", () => {
+// The builder always sets the key; without a stamp the value is undefined
+// (a stored row simply lacks the field — parseSnapshot reads it back as null).
+test("EgressBlockSnapshot.compressResult: key always present, undefined without a stamp", () => {
     const snap: EgressBlockSnapshot = buildEgressBlockSnapshots(ledgerWith(block())).get("b1")!;
-    assert.ok(!("compressResult" in snap) || snap.compressResult === undefined);
+    assert.ok("compressResult" in snap, "the builder sets the key unconditionally");
+    assert.equal(snap.compressResult, undefined);
+});
+
+// #9570 review: snapshotEqual normalizes undefined/null via `?? null` — a
+// parsed stored row (null) and an in-memory birth (undefined) must compare
+// EQUAL, or every restart-then-pickup turn would emit a spurious U (the #8312
+// bug class). A real record vs null IS a change.
+test("snapshotEqual treats absent and null compressResult as equal (no spurious U)", () => {
+    const stamped = buildCompressResultRecord({ code: "applied", blocksCreated: 1, tokensCompressed: 10 });
+    const base = buildEgressBlockSnapshots(ledgerWith(block())).get("b1")!;
+    const withNull: EgressBlockSnapshot = { ...base, compressResult: null };
+    const withUndef: EgressBlockSnapshot = { ...base, compressResult: undefined };
+    assert.deepEqual(
+        diffBlockSet(new Map([["b1", withNull]]), new Map([["b1", withUndef]])).filter((o) => o.blockId === "b1"),
+        [],
+        "null vs undefined must be equal — no spurious U",
+    );
+    const withStamp: EgressBlockSnapshot = { ...base, compressResult: stamped };
+    const ops = diffBlockSet(new Map([["b1", withNull]]), new Map([["b1", withStamp]])).filter((o) => o.blockId === "b1");
+    assert.equal(ops.length, 1, "a real record vs null is a change");
+    assert.equal(ops[0].type, "U");
 });
