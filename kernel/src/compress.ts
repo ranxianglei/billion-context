@@ -48,6 +48,7 @@ import {
   computeProtectedRefs,
   buildCompressibleRanges,
   mergeRangesToThreshold,
+  turnAwareFoldPlan,
   screenRecommendedUnits,
   warnScreenDrop,
   createConsoleWarnSink,
@@ -1831,10 +1832,19 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // alone passed turns whose partners sit in another advertised unit, so
     // every submission of such a range threw (permanent advertise/reject
     // loop in production).
-    const mergedUnits = mergeRangesToThreshold(
-      contextRanges.compressible,
-      ctx.config.compress.minCompressRange,
-    );
+    // #9497: turnAligned picks the turn-granular plan (big turns whole, small
+    // turns batched across turn boundaries as separate ranges that ride one
+    // compress call); the legacy merger is untouched when the flag is off.
+    const mergedUnits =
+      ctx.config.turnAligned === true
+        ? turnAwareFoldPlan(
+            contextRanges.compressible,
+            ctx.config.compress.minCompressRange,
+          )
+        : mergeRangesToThreshold(
+            contextRanges.compressible,
+            ctx.config.compress.minCompressRange,
+          );
     const recommendedRanges = screenRecommendedUnits(
       mergedUnits,
       screenArray,
