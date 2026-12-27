@@ -11,7 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
-import { responsesToCore, patchResponsesInput } from "acp-kernel/wire";
+import { responsesToCore, patchResponsesInput, type ResponseInputItem } from "acp-kernel/wire";
 import { makeFoldHarness } from "./helpers/preflight-fold.ts";
 
 // Issue #857: on non-pixel-billing upstreams (DeepSeek et al.), the
@@ -127,12 +127,12 @@ function body(model: string, sessionId: string, input: unknown[]): string {
     return JSON.stringify({ model, stream: true, store: false, session_id: sessionId, instructions: "You are the test coding agent.", input, max_output_tokens: 1024 });
 }
 
-function imageInput(): unknown[] {
+function imageInput(): ResponseInputItem[] {
     return [{ type: "message", role: "user", content: [{ type: "input_text", text: "screenshot attached" }, { type: "input_image", image_url: `data:image/png;base64,${pngB64(1653, 2339, IMG_PAD)}` }] }];
 }
 
-function fillerHistory(n: number): unknown[] {
-    const out: unknown[] = [];
+function fillerHistory(n: number): ResponseInputItem[] {
+    const out: ResponseInputItem[] = [];
     for (let i = 0; i < n; i++) out.push({ type: "message", role: i % 2 ? "assistant" : "user", content: `MARKER_${i}: ${"lorem ipsum dolor sit amet ".repeat(40)}` });
     return out;
 }
