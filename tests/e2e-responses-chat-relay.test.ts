@@ -158,7 +158,7 @@ type Harness = {
 };
 
 async function startHarness(script: ChatRelayScript, marker: boolean): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ dir: fs.mkdtempSync(path.join(os.tmpdir(), "bili-cr-eg"), { mode: 0o700 }), enabled: true, debounceMs: 0 }));
+    _setStoreForTest(new SessionStore({ dir: fs.mkdtempSync(path.join(os.tmpdir(), "bili-cr-eg")), enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const relay = startMockChatRelay(script, captured);
