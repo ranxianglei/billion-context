@@ -426,6 +426,27 @@ function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[
     }
 }
 
+// #9590 follow-up (owner 2026-12-27, option b): the DELTA entry's full-duplicate
+// guard. The delta writes rows through ops; a byte-identical resend binds and
+// lands NO op, so it is invisible here and must not fault — that was the
+// #9232/#9260/#9021 incremental-resend 500-loop shape. A true full-duplicate
+// write the delta can express is an INSERT (I) over a rid the ledger already
+// holds. upsertEgressRows never emits one by construction (a fresh row lands
+// above the frontier, or on a stamped rid that does not collide with prev), so
+// this is a fail-closed safety net rather than a routine check. U ops are
+// updates governed by the armed U-gate above; D ops are fold/reanchor
+// retirements — neither is a duplicate write, so neither is inspected.
+function assertNoDeltaDuplicateWrites(prev: EgressViewRow[], ops: readonly EgressOp[]): void {
+    const rids = new Set<number>();
+    for (const row of prev) if (row.msgid !== EGRESS_SYSTEM_MSGID && typeof row.rid === "number" && row.rid >= 1) rids.add(row.rid);
+    for (const op of ops) {
+        if (op.type !== "I") continue;
+        if (rids.has(op.rid)) {
+            throw new EgressInvariantFaultError(`full-duplicate write to existing ledger row rid ${op.rid} — egress is incremental by default; the delta attempted to insert over an accepted (frozen) rid`);
+        }
+    }
+}
+
 /** Constant msgid of the system block row (no hash — identity is the
  * role, not the content; a system change is a +U carrying the new bytes).
  * Defined in egress-state.js (the replay validation names it); re-exported
@@ -1306,7 +1327,7 @@ export function recordEgressTurn(args: {
         projected: EgressViewRow[];
     }) => void;
 }): EgressViewRow[] {
-    return recordEgressTurnCore(args);
+    return recordEgressTurnCore(args, "view");
 }
 
 /**
@@ -1314,16 +1335,19 @@ export function recordEgressTurn(args: {
  *
  * Same pipeline as recordEgressTurn (separator gate, echo reconciliation,
  * chain guard, citation invariant, the armed U-gate with its provenance
- * exemptions) AND the armed full-duplicate-write assertion: 2026-12-27
- * (owner directive) removed the `if (!deltaMode)` gate that #9232 used to
- * exempt this entry from assertNoFullDuplicateWrites. The assertion now runs
- * on every armed record, the delta path included — no bypass.
+ * exemptions) AND the armed full-duplicate-write assertion. #9590 (2026-12-27,
+ * owner directive) made that assertion run on EVERY armed record — no bypass.
+ * On THIS entry the contract-appropriate form is the ops-based one
+ * (assertNoDeltaDuplicateWrites): a byte-identical resend lands no op and must
+ * not fault (#9232/#9260/#9021 — the incremental-resend 500-loop shape); only
+ * an insert over a rid the ledger already holds is a true full-duplicate write.
+ * The view-based form (assertNoFullDuplicateWrites) stays with recordEgressTurn.
  */
 export function recordEgressTurnDelta(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
-    return recordEgressTurnCore(args);
+    return recordEgressTurnCore(args, "delta");
 }
 
-function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
+function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], recording: "view" | "delta"): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
     let baseSeq = args.baseSeq;
@@ -1532,11 +1556,23 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
-        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
-        // 2026-12-27 (owner directive): the `if (!deltaMode)` gate (#9232) is
-        // REMOVED — the assertion runs on EVERY armed record, the delta path
-        // included. Do not re-gate it, do not skip it: no bypass.
-        assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
+        // 2026-12-22 (owner ruling): full-duplicate-write assertion — runs on
+        // EVERY armed record (#9590: no bypass, do not skip). WHAT a
+        // "full-duplicate write" means is set by the recording contract this
+        // entry speaks:
+        //   - recordEgressTurn hands the FULL view: any non-system row
+        //     re-stating an accepted rid is a full-mode rewrite, so inspect the
+        //     view (assertNoFullDuplicateWrites).
+        //   - recordEgressTurnDelta hands a DELTA: a byte-identical resend lands
+        //     NO op and is not a rewrite (#9232/#9260/#9021 — the incremental-
+        //     resend 500-loop shape); the only full-duplicate write the delta can
+        //     express is an INSERT over a rid the ledger already holds, so inspect
+        //     the ops it writes (assertNoDeltaDuplicateWrites).
+        if (recording === "view") {
+            assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
+        } else {
+            assertNoDeltaDuplicateWrites(prev, ops);
+        }
     }
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
