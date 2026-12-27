@@ -22,6 +22,7 @@ import {
     stampNewLog,
 } from "../src/log-retention.ts";
 import { continuityOf, formatWindow, oldestLogLineMs } from "../src/log-retention-coverage.ts";
+import { logTimestamp } from "../src/logger.ts";
 import { rmrf } from "./tmp-rm.ts";
 
 const HOUR = 60 * 60 * 1000;
@@ -36,14 +37,14 @@ function archiveOf(logPath: string): string {
 }
 
 /** Line-head stamp in the shape the production logger writes: LOCAL wall clock,
- *  no zone suffix (src/logger.ts logTimestamp(), #4535). The coverage reader
+ *  no zone suffix — delegated to the real logTimestamp() (src/logger.ts, #4535)
+ *  so the fixture can never drift from the logger's format. The coverage reader
  *  parses a zone-less stamp as local time, so a fixture that plants a UTC head
- *  reads every span back the machine's UTC offset older — #9525: on UTC+8 a
- *  planted 40h span measured as 48h and flipped targetSpanMet. */
+ *  shifts every span by the machine's UTC offset — older east of UTC, newer
+ *  west — #9525: on UTC+8 a planted 40h span measured as 48h and flipped
+ *  targetSpanMet (west of UTC the 50h span measured short and missed it). */
 function logStamp(at: number): string {
-    const d = new Date(at);
-    const p = (n: number, w = 2): string => String(n).padStart(w, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+    return logTimestamp(new Date(at));
 }
 
 /** Plant a sealed generation directly on disk, the way the helper lays one out:
