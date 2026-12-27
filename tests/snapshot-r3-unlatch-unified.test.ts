@@ -68,7 +68,21 @@ test("M3.3 (#9527): r3-unlatch under the unified store clears BOTH planes — pe
     const previous = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
     for (const k of envKeys) process.env[k] = dir;
 
-    const store = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
+    // debounceMs is deliberately HUGE — hermeticity (#9527 review round 3).
+    // The conversations claim row (namespace=pluginAgent) rides the DEBOUNCED
+    // save batch alongside the messages ledger, and a conversation-bound sid
+    // SKIPS the R3 fault path (D2/#7064: the session IS the identity). With
+    // the old 15ms debounce a load-slowed turn3 could land AFTER turn1's
+    // flush → snapConvBound=true → D2 skip → no strike → no latch → the list
+    // assertion failed (reproduced under parallel suite load). At 60s nothing
+    // flushes mid-test, so all three gates deterministically see an unclaimed
+    // sid. Everything the test asserts on is synchronous and debounce-immune:
+    // the latch write/clear (snapR3LatchWrite / snapR3LatchClear) and the
+    // forwarded turn's claim+ledger rows (the pre-forward durability ingest,
+    // lane-run.ts ingestRowsNow — better-sqlite3, lands before the response).
+    // Teardown is safe: _resetStoreForTest → closeQuietly → cancelAll clears
+    // the pending 60s timers.
+    const store = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 60_000 });
     _setStoreForTest(store);
 
     // The stub fails every forward (500): the latching turn must not succeed
