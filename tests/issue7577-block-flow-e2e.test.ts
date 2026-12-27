@@ -6,7 +6,8 @@
  * never reproduced, and the one the shared-clock design broke:
  *
  *   turn 1  message ops            (I×n)
- *   turn 2  fold: D×n + I summary, then SAVE writes the block I row
+ *   turn 2  fold: applyRanges books D×n + I summary + the block I row; SAVE
+ *           writes the one-time carrierRid U (#9004/#9514)
  *   turn 3  message ops again
  *
  * Under the old shared op_seq pool the turn-3 append started two op_seqs
