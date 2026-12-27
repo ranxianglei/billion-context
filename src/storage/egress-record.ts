@@ -404,6 +404,14 @@ function assertEgressOpsInvariants(
     // / hidden-compress-residue exemptions + the EgressInvariantFaultError throw.)
 }
 
+// FROZEN-EGRESS-DUPWRITE:FN:BEGIN
+// Owner directive 2026-12-27 (#9590/#9591): this region is FROZEN - 这里不能改,
+// 坚决不能动. scripts/egress-dupwrite-guard.mjs hashes the exact bytes between
+// the markers (sha256) and fails CI on ANY change - not even whitespace,
+// comments, or re-indentation (owner: 连空格都不可以改). A legitimate change
+// needs an owner ruling and must update the pinned hash AND the normalized
+// pins in the guard, in the same PR. See AGENTS.md "Egress duplicate-write
+// assertion freeze (CI-enforced)".
 // 2026-12-22 (owner ruling): full-duplicate-write assertion. Egress is
 // incremental by default, so ANY non-system row re-writing an already-accepted
 // rid is a full-mode fault. The armed U-gate above only inspects ops, so an
@@ -425,6 +433,7 @@ function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[
         }
     }
 }
+// FROZEN-EGRESS-DUPWRITE:FN:END
 
 /** Constant msgid of the system block row (no hash — identity is the
  * role, not the content; a system change is a +U carrying the new bytes).
@@ -1526,6 +1535,11 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
     // (a non-system U is rejected — the restored U check at the top of
     // assertEgressOpsInvariants; D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.
+    // FROZEN-EGRESS-DUPWRITE:CALL:BEGIN
+    // Owner directive 2026-12-27 (#9590/#9591): this block is FROZEN - 这里不能改,
+    // 坚决不能动. Do not re-gate, skip, relocate, or bypass the assertion inside
+    // it; scripts/egress-dupwrite-guard.mjs hash-pins the exact bytes (not even
+    // whitespace). See AGENTS.md "Egress duplicate-write assertion freeze".
     if (args.armed) {
         // #9013: the #8439 compress-residue probe is RETIRED with it — the
         // D-gate it fed was retired in #8908 (the parameter was already dead
@@ -1538,6 +1552,7 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
         // included. Do not re-gate it, do not skip it: no bypass.
         assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
     }
+    // FROZEN-EGRESS-DUPWRITE:CALL:END
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
     // inserted exactly once (kernel ids are one-shot), so the I row IS the
