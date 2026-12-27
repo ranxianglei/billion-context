@@ -21,7 +21,7 @@ import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runN
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { maybeSnapshotView } from "./snapshot-render.js";
+import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
 import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
@@ -272,7 +272,29 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             }
         }
         // #3756 snapshot render + #7439 live rid stamp.
-        const stampInput = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        // #4804 WS delta continuation: the session layer short-circuited a
+        // previous_response_id delta onto an augmented body ([...prevOutput,
+        // ...newInput]) and stamped this request with the identitySig of its
+        // last converted message (WS_ANCHORED_REQ_PROP). The prefix renders
+        // from the unified transcript, the whole converted body rides verbatim
+        // as tail — no chain walk. A verification miss throws the typed
+        // fallback error; server.ts rethrows it for anchored requests and the
+        // session layer turns it into the 400 the client answers with a full
+        // replay (lossless recovery). The call site lived in
+        // prepare-responses.ts until the thin-shell refactor (aa89b88ac)
+        // dropped it; restored here at the same position — issue #9559.
+        const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
+        let stampInput: BiliMessage[];
+        if (wsAnchored) {
+            const anchored = buildAnchoredView(session, msgs, wsAnchored.tailSig);
+            if (!anchored.ok) throw new SnapshotAnchorFallbackError(anchored.reason);
+            delete session.metadata["snapshotRenderDegradeReason"];
+            session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
+            noteAnchoredRender(session, log);
+            stampInput = anchored.view;
+        } else {
+            stampInput = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        }
         let renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, stampInput, undefined, { incrementalResend: incrView !== undefined });
         // #9493: the stamp is a positional 1:1 map over its input. When its
         // input IS `msgs` (the normal path — maybeSnapshotView only hands

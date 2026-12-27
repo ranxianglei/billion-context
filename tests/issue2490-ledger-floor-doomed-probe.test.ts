@@ -21,6 +21,14 @@ import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+// #9559: this suite pins the LEGACY preflight lane — the #4079 over-window
+// core-text profile line rides the preflight forward (src/server.ts). Since
+// #9103 an egress-authority session SKIPS preflight entirely (the egress flow
+// table is this session's content authority), so with the plane ON the
+// profile line never fires and the assertion cannot hold. The subject here is
+// the preflight path, not the egress plane — pin it OFF (the #8452 pinning
+// pattern; the plane keeps its own egress-suite coverage).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
