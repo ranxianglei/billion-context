@@ -20,6 +20,7 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import { bookEgressCompressFold } from "./egress-fold-booking.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -2067,6 +2068,29 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         msg += tail;
         logMsg += tail;
         ctx.log(`[acp-proxy: ${logMsg}]`);
+        // #9501: book the committed fold into the egress op-log. The per-turn
+        // record seam never emits D (#9232: "fresh rows → I, bound-and-changed
+        // rows → U, unchanged → no op, never D"), so a fold that is never booked
+        // leaves its folded rids LIVE in the flow forever — the ledger diverges
+        // from the outbound view and the session only ever grows. applyRanges is
+        // the single chokepoint EVERY compress path funnels through (wire/loop,
+        // the JSON rewriters, and the plugin handler), so booking here retires
+        // the folded rids for ALL lanes — the wire/loop lanes (codex/claude)
+        // previously committed the fold here and never booked it (#9501). Gating:
+        // egress-authority session + the fold created >= 1 block (blocksCreated
+        // === 0 already returned refused/noop above; outcome here is always
+        // applied|partial). A booking failure propagates — the fold is already
+        // committed in session.state, so the error must be loud, never swallowed
+        // (rule 0). The receipt may gain a fresh incremental anchor tag (#9076).
+        if (ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0) {
+            msg = bookEgressCompressFold({
+                session: ctx.session,
+                config: ctx.config,
+                core: ctx.core,
+                logError: (m) => ctx.log(m),
+                receiptText: msg,
+            });
+        }
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
         return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
