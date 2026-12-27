@@ -26,6 +26,12 @@ import { matchAppendWindow, matchWindow, windowOf } from "./identity.ts";
 import { snapL1Lookup, snapL1WindowRead, snapL1WindowUpsert } from "../storage/snap.ts";
 import type { DbLike } from "../storage/snap.ts";
 import type { WorldDecision } from "./types.ts";
+// #9527: the restored R3 identity gate (runR3Gate below) needs the pin
+// primitives, the store accessor and the egress full-table fault.
+import { applyMsgIdPin, applyWireMsgIdPin, hasIdRuns, validateMsgIds, validateWireMsgIds, wirePinGroups } from "../msgid-pin.ts";
+import { getStore } from "../persist.ts";
+import { EgressFullTableLoadError } from "../storage/egress-state.ts";
+import type { BiliMessage } from "acp-kernel/wire";
 
 /** R3 identity fault — the lane rejects the request with HTTP 400 and takes
  *  NO side effect (no ledger write beyond the R1 mapping, no kernel run). */
@@ -36,6 +42,71 @@ export class FoundationRejectError extends Error {
         this.name = "FoundationRejectError";
     }
 }
+
+/** R3 breaker: a per-process fault window (10 minutes) with a strike cap
+ *  (3). On the third strike within the window the sid gets a PERSISTENT
+ *  latch (the caller persists it) and every subsequent R3 fault for that
+ *  sid rejects immediately without re-counting. Mirrors the
+ *  incremental-lane breaker discipline (the R3 reference).
+ *
+ *  #9527: restored — the lane-spine refactor (aa89b88ac) dropped the only
+ *  consumer (runStage0) and #9212 deleted this as "dead", taking the B1
+ *  400 control channel with it. The lane spine (lane-run.ts) consults it
+ *  before every pin and records on every fault again. */
+class R3FaultTracker {
+    private readonly faults = new Map<string, { count: number; firstAt: number }>();
+    private readonly latched = new Set<string>();
+    constructor(
+        private readonly windowMs: number = 10 * 60 * 1000,
+        // readonly-public: the pre-latch strike log (lane-run.ts) cites the
+        // cap in its message.
+        public readonly strikeCap: number = 3,
+    ) {}
+
+    /** Record an R3 fault. Returns the persistent-latch verdict. */
+    recordFault(sid: string, now: number = Date.now()): { latched: boolean } {
+        if (this.latched.has(sid)) return { latched: true };
+        let entry = this.faults.get(sid);
+        if (!entry || now - entry.firstAt > this.windowMs) {
+            entry = { count: 0, firstAt: now };
+            this.faults.set(sid, entry);
+        }
+        entry.count += 1;
+        if (entry.count >= this.strikeCap) {
+            this.latched.add(sid);
+            return { latched: true };
+        }
+        return { latched: false };
+    }
+
+    /** Strikes recorded in the CURRENT window (a cleared or expired window
+     *  reads 0) — the pre-latch 400s log their progress toward the latch so
+     *  an operator sees a miscounting host BEFORE the sid latches for good. */
+    strikes(sid: string, now: number = Date.now()): number {
+        const entry = this.faults.get(sid);
+        if (!entry || now - entry.firstAt > this.windowMs) return 0;
+        return entry.count;
+    }
+
+    isLatched(sid: string): boolean {
+        return this.latched.has(sid);
+    }
+
+    /** Operator escape hatch (paired with the persisted-latch clear at the
+     *  `/__bili/snapshot/r3-unlatch` admin route — that route calls this for
+     *  every sid the latched row can resolve to, since the in-memory latch
+     *  alone would survive a same-process "clear" that misses its key). */
+    clearLatched(sid: string): void {
+        this.latched.delete(sid);
+        this.faults.delete(sid);
+    }
+}
+
+/** The process-wide R3 fault tracker (one per process; the R3 gate consults
+ *  it before every pin and records on every fault). Exported for the admin
+ *  r3-unlatch route, which clears the in-memory latches alongside the
+ *  persisted rows. */
+export const r3FaultTracker = new R3FaultTracker();
 
 /** The stage-0 input: the raw identity channel for one turn.
  *  @param db            the storage db (snap.ts DbLike surface).
@@ -220,4 +291,194 @@ export function stage0Decide(input: Stage0Input): Stage0Result {
     }
 
     return { decision, explainedGone };
+}
+
+/** The R3 identity check for a cohort host that DECLARED the dual-channel:
+ *  the per-element msgid list must cover EVERY element of the body. A short
+ *  (or empty, when the body is non-empty) collection is the identity gate
+ *  fault → the caller throws FoundationRejectError (400, zero side effects)
+ *  and records the fault on the tracker.
+ *
+ *  @param declared    the host profile declares per-element msgids (cohort).
+ *  @param elementCount  the body element count (the msgs to be parsed).
+ *  @param msgids      the collected per-element msgids (null/undefined =
+ *                     the host sent none).
+ *  @returns true when the turn may proceed (non-cohort, or full collection).
+ */
+function checkR3Identity(
+    declared: boolean,
+    elementCount: number,
+    msgids: string[] | null | undefined,
+): boolean {
+    if (!declared) return true; // non-cohort: sticky order>hash degrade
+    if (elementCount === 0) return true;
+    if (!msgids || msgids.length !== elementCount) return false;
+    return true;
+}
+
+// #9527: the R3 identity gate — the red gate of the old runStage0 (B1's 400
+// control channel). It lives HERE (the snapshot module, where the R3 policy
+// already lives) and NOT in the lane spine: the spine must stay
+// protocol-agnostic (lane-spine-guard), and the wire-form verdict below keys
+// on the lane label as DATA. The lane-spine refactor (aa89b88ac, #9174)
+// dropped the runStage0 call that carried it and #9212 then deleted the
+// machinery as "dead" — taking the B1 400 control channel (#5874) with it.
+// This is the faithful successor: two-form rule (#7064 §8), breaker +
+// persisted latch (M3/#5874), D2 conversation-bound skip, #7574 empty-ledger
+// exception. The retired parts (world-cursor refresh, incremental tail pin,
+// pin-mode header signal) stay retired per #9212 — this gate only decides
+// pin-vs-fault. Precondition: the caller runs the egress-off plugin gate
+// (!egressPlaneGateOn() && pluginMode && featureEnabled(
+// "pluginLaneServerHistory")) before calling; the throw happens BEFORE any
+// kernel side effect (the caller runs the kernel pass after the gate).
+interface R3GateInput {
+    sessionId: string;
+    /** Wire lane label — log prefix + wire-form selection only, passed
+     *  through as data; the spine makes no protocol judgment. */
+    lane: string;
+    /** The converted array for this turn. */
+    msgs: BiliMessage[];
+    /** The raw declared biliMsgIds field value (whatever shape it had). */
+    incomingMsgIds: unknown;
+    /** Identity consolidation (discussions/7591): the lane's IN-MEMORY
+     *  conversation-bound verdict for an egress-on session (no conversations
+     *  row — the metadata field is the row's source of truth). When provided
+     *  it REPLACES the store's conversations-row lookup. */
+    convBound?: boolean;
+    log: (level: string, msg: string) => void;
+}
+
+interface R3GateResult {
+    /** Pinned msg array when the pin applied — the lane adopts it
+     *  (`msgs = pinned`). null otherwise. */
+    pinned: BiliMessage[] | null;
+}
+
+export function runR3Gate(opts: R3GateInput): R3GateResult {
+    const { sessionId, lane, incomingMsgIds, convBound: convBoundHint, log } = opts;
+    const msgs = opts.msgs;
+    let pinned: BiliMessage[] | null = null;
+    const declaredIds = Array.isArray(incomingMsgIds) ? (incomingMsgIds as string[]) : null;
+    if (declaredIds === null) return { pinned: null }; // undeclared shape: no pin, no gate
+    const declared = declaredIds.length > 0;
+    const wireG = (() => {
+        const g = wirePinGroups(msgs);
+        if (g === null) return null;
+        // #8732: a RUN (adjacent equal ids — the responses lane's fan-out
+        // signal) needs the wire grouping even when no single element is
+        // split: runs span MULTIPLE groups and the run-aware pin allocates
+        // part ordinals continuously across them.
+        return g.split || hasIdRuns(declaredIds) ? g : null;
+    })();
+    // The two-form rule (#7064 §8): len === view → FULL list
+    // (bootstrap/reanchor); a shorter non-empty array is the TAIL form
+    // (anchor + new cores). The fault gate keys on this.
+    const fullForm = declaredIds.length === msgs.length || (wireG !== null && declaredIds.length === wireG.size);
+    const bodyTail = !fullForm && declaredIds.length > 0 ? declaredIds : null;
+    // M3 (#5874): a persisted latch disarms the fault path for good — a
+    // store fault must not change the arming verdict.
+    const persistedLatch = (() => {
+        try { return getStore()?.snapR3Latched(sessionId) ?? false; } catch { return false; }
+    })();
+    let armed = declared && !r3FaultTracker.isLatched(sessionId) && !persistedLatch;
+    if (declared && !armed) {
+        log("debug", "[" + sessionId + "] [2x2:" + lane + "] sid is R3-latched — legacy path this turn");
+    }
+    // #7064 D2: conversation-bound sids never take the R3 fault path — the
+    // host conversation identity IS the identity and the cursor is
+    // bookkeeping there.
+    const convBound = convBoundHint !== undefined
+        ? convBoundHint
+        : (() => {
+            try { return getStore()?.snapConvBound(sessionId) === true; } catch { return false; }
+        })();
+    // The breaker + latch + 400 throw (identical in both forms).
+    const r3Fault = (reason: string): void => {
+        const { latched } = r3FaultTracker.recordFault(sessionId);
+        if (latched) {
+            armed = false;
+            try { getStore()?.snapR3Latch(sessionId); } catch { /* the in-memory latch already fires; persistence is best-effort */ }
+            log("error", "[" + sessionId + "] [2x2:" + lane + "] R3 identity fault ×" + r3FaultTracker.strikeCap + " in window (" + reason + ") — sid latched to the legacy path (persisted)");
+        } else {
+            // The pre-latch strikes are otherwise SILENT — the 400 funnel
+            // (server.ts) does not log — so surface the progress toward the
+            // latch with the identity verdict: an operator needs to see a
+            // miscounting host BEFORE its sid latches to the legacy path for
+            // good.
+            const strike = r3FaultTracker.strikes(sessionId);
+            log("warn", "[" + sessionId + "] [2x2:" + lane + "] R3 identity fault — strike " + strike + "/" + r3FaultTracker.strikeCap + " in window (" + reason + ") — 400 sent; the sid latches to the legacy path after " + (r3FaultTracker.strikeCap - strike) + " more");
+            throw new FoundationRejectError(`inbound msgid envelope failed validation (${reason})`);
+        }
+    };
+    if (bodyTail !== null) {
+        // TAIL form (#7064 §8 steady state): the prefix is pinned from the
+        // LEDGER's live rows. ANY mismatch degrades to the full signal — D1:
+        // this path NEVER rejects (drift class), EXCEPT the one documented
+        // collection fault. Read the ledger ONCE: it decides the gate below.
+        // A store fault reads empty (conservative: the FAULT side).
+        let liveIds: string[] = [];
+        try { liveIds = getStore()?.snapPinLiveIds(sessionId) ?? []; }
+        catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault —
+            // propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
+            liveIds = [];
+        }
+        if (liveIds.length === 0) {
+            // EXCEPTION (#5874 B1 / #7574): a BROKEN short array on an EMPTY
+            // ledger is a collection fault (400 for a non-bound sid); a
+            // WELL-FORMED short array is not — there is nothing to anchor
+            // against, so the turn runs without the pin and the next turn
+            // re-converges with a full list. Only entries broken THEMSELVES
+            // (empty, too long, reserved prefix, whitespace/control,
+            // duplicates) stay a fault — a real client's tail never contains
+            // those.
+            const v = validateMsgIds(bodyTail, bodyTail.length);
+            if (v.ok) {
+                log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire tail form on an empty ledger — nothing to anchor against: the turn runs without the pin, the response asks for the full list (#7574)");
+            } else if (armed) {
+                if (convBound) {
+                    log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
+                } else if (!checkR3Identity(true, msgs.length, bodyTail)) {
+                    r3Fault(v.reason);
+                } else {
+                    log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+                }
+            }
+        } else {
+            // The incremental tail pin (tryIncrementalPin) is retired
+            // (#9212): a tail on a live ledger degrades (drift class, never
+            // a fault — D1).
+            log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire tail form on a live ledger — the incremental tail pin is retired (#9212); content-derived ids this turn");
+        }
+    } else {
+        // FULL form: per-core (len === core count) or wire (len === group
+        // count / a run). The envelope lane lets an entry ride as "" (§14),
+        // hence allowEmpty on both forms.
+        const hasRuns = hasIdRuns(declaredIds);
+        const wireHit = wireG !== null && (declaredIds.length !== msgs.length || hasRuns);
+        const v = wireHit
+            ? validateWireMsgIds(declaredIds, wireG!, true, { runs: lane === "responses" })
+            : validateMsgIds(declaredIds, msgs.length, true);
+        if (v.ok) {
+            pinned = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
+        } else if (armed) {
+            if (convBound) {
+                log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — conversation-bound sid skips the R3 fault, content-derived ids this turn");
+            } else if (!checkR3Identity(true, msgs.length, declaredIds)) {
+                // R3 (#5874): a cohort host that DECLARED the dual-channel
+                // but did not collect every element → hard 400 BEFORE any
+                // kernel side effect; the fault feeds the breaker (10-minute
+                // window, 3 strikes → the sid latches to the legacy path,
+                // PERSISTED across restarts (M3), instead of bricking the
+                // session on a misbehaving host).
+                r3Fault(v.reason);
+            } else {
+                log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+            }
+        } else {
+            log("warn", "[" + sessionId + "] [msgid] " + lane + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
+        }
+    }
+    return { pinned };
 }

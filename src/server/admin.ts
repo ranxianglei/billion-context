@@ -25,6 +25,7 @@ import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
 import { readSessionGateFlag, validGateSessionId, writeSessionGateFlag } from "./dsh-session-gate-store.js";
+import { r3FaultTracker } from "../snapshot/plane.js";
 import { BodyTooLargeError, headerValue, readBody } from "../server.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
 import { dismissUpgradeNotice } from "../pck-notice.js";
@@ -745,11 +746,21 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
                 res.end(JSON.stringify({ ok: false, error: "requires the unified store — start this instance with BILI_STORAGE_UNIFIED=shadow|full" }));
                 return;
             }
-            // Clear the persisted latch row (by raw id). The in-memory R3
-            // breaker went away with stage-0 (runStage0); nothing latches in
-            // memory anymore, so there is no second plane to clear here.
+            // Clear BOTH latch planes: the persisted row (by raw id) and the
+            // in-memory breaker — for every sid the row can resolve to (#9527:
+            // the breaker is back with the R3 gate). The latch row's ledger_id
+            // can still be the sessRaw placeholder (first fault before any
+            // stage-0 run) while the breaker is keyed by the real sid, so
+            // clear both resolvable keys (plus the raw id itself, which is the
+            // sid in the common no-conversation case). clearLatched on a
+            // non-latched key is a no-op.
             const ledgerId = store.snapR3LatchClear(parsed.sessRaw);
-            log("info", `[admin] POST /__bili/snapshot/r3-unlatch sessRaw=${parsed.sessRaw.slice(0, 12)}… ledgerId=${ledgerId ?? "no-row"}`);
+            const keys = new Set<string>([parsed.sessRaw]);
+            if (ledgerId !== null) keys.add(ledgerId);
+            const convSid = store.snapSidOfRaw(parsed.sessRaw);
+            if (convSid !== null) keys.add(convSid);
+            for (const k of keys) r3FaultTracker.clearLatched(k);
+            log("info", `[admin] POST /__bili/snapshot/r3-unlatch sessRaw=${parsed.sessRaw.slice(0, 12)}… ledgerId=${ledgerId ?? "no-row"} in-memory-keys=[${[...keys].join(", ")}]`);
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, persistedRowCleared: ledgerId !== null, ledgerId: ledgerId ?? undefined }));
             return;

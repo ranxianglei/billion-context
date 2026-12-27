@@ -14,7 +14,8 @@ import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, 
 import { renderNudgeText } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
 import type { BiliMessage } from "acp-kernel/wire";
-import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
+import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgSeqStamps, validateMsgSeqs } from "../msgid-pin.js";
+import { FoundationRejectError, runR3Gate } from "../snapshot/plane.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
 import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
@@ -235,14 +236,31 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // lanes; #9444 restores it (the kernel's coverage intervals key on ledgerSeq).
         if (!egressPlaneGateOn() && pluginMode && (incomingMsgIds !== undefined || incomingMsgSeqs !== undefined) && featureEnabled("pluginLaneServerHistory")) {
             if (incomingMsgIds !== undefined) {
-                const wireG = (() => { const g = wirePinGroups(msgs); return g !== null && g.split ? g : null; })();
-                const wireHit = wireG !== null && Array.isArray(incomingMsgIds) && incomingMsgIds.length === wireG.size;
-                const v = wireHit ? validateWireMsgIds(incomingMsgIds, wireG!, true) : validateMsgIds(incomingMsgIds, msgs.length, true);
-                if (v.ok) {
-                    msgs = wireHit ? applyWireMsgIdPin(msgs, wireG!, v.ids) : applyMsgIdPin(msgs, v.ids);
+                // #9527: the R3 identity gate rides the pin block again — as
+                // a call into the snapshot module (runR3Gate in
+                // src/snapshot/plane.ts, the old runStage0 home turf). The
+                // lane-spine refactor (aa89b88ac, #9174) dropped the call that
+                // carried it and #9212 then deleted the machinery as "dead" —
+                // taking the B1 400 control channel (#5874) with it. The gate
+                // runs BEFORE the kernel pass below, so an R3
+                // FoundationRejectError carries zero kernel side effects.
+                const s0 = runR3Gate({
+                    sessionId,
+                    lane: inbound,
+                    msgs,
+                    incomingMsgIds,
+                    // Identity consolidation (discussions/7591): egress-on
+                    // sessions carry no conversations row — the in-memory
+                    // metadata field is the row source of truth. Predicate
+                    // mirrors the row write verbatim.
+                    convBound: session.metadata["egressAuthority"] === true
+                        ? (typeof session.metadata["pluginAgent"] === "string" && session.metadata["pluginAgent"] !== "")
+                        : undefined,
+                    log,
+                });
+                if (s0.pinned !== null) {
+                    msgs = s0.pinned;
                     originalMessages = msgs;
-                } else {
-                    log("warn", "[" + sessionId + "] [msgid] " + inbound + "-wire pin rejected (" + v.reason + ") — falling back to content-derived ids (#4491/#6525)");
                 }
             }
             if (incomingMsgSeqs !== undefined) {
@@ -483,6 +501,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         }
     } catch (err) {
         if (preparedEgressHandle !== undefined) { clearEgressPending(preparedEgressHandle); preparedEgressHandle = undefined; }
+        if (err instanceof FoundationRejectError) throw err; // #9527: the R3 400 control channel — NEVER swallowed by the egress-off degrade path
         if (err instanceof EnvelopeRejectError) throw err;
         if (err instanceof EgressAuthorityRejectError) throw err;
         if (err instanceof EgressStoreMissingError) throw err;
