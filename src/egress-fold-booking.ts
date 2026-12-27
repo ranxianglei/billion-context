@@ -89,23 +89,26 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     // r<rid> ref) drop out; echoed replies stay as the dense conversation messages
     // they are, so the ref sequence has no gaps.
     const byRaw = session.state.messageRefs.byRaw;
-    // #8887: a rendered summary carrier (flow type "acp_summary", id acp_summary_bN) is a
-    // first-class member of a folded conversation, but assignRefs never issues it a ref
-    // (kernel assignRefs: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
-    // beside the ref-backed rows, else a folded parent loses its summary on the fork
-    // identity path (the carrier row would be filtered out and the fold invisible to fork).
+    // #8887/#9514: a rendered summary carrier (flow type "acp_summary", id
+    // acp_summary_bN) is a first-class member of a folded conversation. Its
+    // byRaw key is the msgid handle, NOT r<rid> (stampFlowNumbers deliberately
+    // keeps the carrier's kernel identity), and #9514 issues its ref AT RECORD
+    // TIME (syncCarrierRidsFromLedger) — so the handle lookup below completes
+    // the "kernel knows this row" predicate with no type special case. Keep
+    // the arm, else a folded parent loses its summary on the fork identity
+    // path (the carrier row would be filtered out and the fold invisible).
     // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
     // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
     // at the source so every consumer (fold/fork/compress) replays a clean
     // conversation and the fold's full diff force-retires the stale rows.
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || byRaw[r.msgid] !== undefined) && !isResponsesTurnSeparatorId(r.msgid));
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;
     // #9052: bake the flow's STRUCTURED rid (row.rid) onto the rebuilt
     // conversation at source — the record leg binds rows BY RID and the
     // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
-    return stampFlowNumbers(rebuilt, conversation);
+    return stampFlowNumbers(rebuilt, conversation, byRaw, new Set(session.state.deadRefs ?? []));
 }
 
 /** #9373: the acp_summary carrier row exists for WIRE visibility — in plugin

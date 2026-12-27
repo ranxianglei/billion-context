@@ -65,7 +65,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, indexToRef, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -874,17 +874,22 @@ export function recordEgressTurnSafely(
  *  EVERY row — h_ and host rows included — because the record leg numbers
  *  every row at record time (#8908) and the number travels WITH the row.
  *
- *  Non-carrier rows are re-keyed to their kernel-space id `r<rid>` so the
- *  kernel's ref map (byRaw) agrees with the flow; the carrier
- *  (acp_summary_bN) keeps its kernel identity — it has no rid-backed ref,
- *  and re-keying would mint a fake identity forkSnapshot's byRaw check
- *  rejects — but still carries its booked rid, so it never re-enters the
- *  flow fresh and drifts (#9004/#9010). A row with no usable rid (none on
- *  a healthy flow — rid is mandatory at record time) passes through
- *  untouched, element by element. */
+ *  Keep rule (uniform, #9514 reviews B-1/A-F7): keep the identity the
+ *  kernel keyed the row by — LIVE (msgid is a byRaw key: carriers keep
+ *  their handle, host-pinned rows keep hostId) OR TOMBSTONED (the row's ref
+ *  sits in deadRefs: compaction pruned the byRaw entry but the kernel keyed
+ *  the bytes id once, and isCitedRow's deadRef arm still cites the row —
+ *  #9355 B1). Re-keying either shape would split the fork seed (r<rid>)
+ *  from the ledger bytes (the original id) and hard-throw the child's first
+ *  kernel turn (#9029). Everything else (idless bytes, genuinely-unkeyed
+ *  shapes) re-keys to `r<rid>` so byRaw agrees with the flow. A row with no
+ *  usable rid (none on a healthy flow — rid is mandatory at record time)
+ *  passes through untouched, element by element. */
 export function stampFlowNumbers(
     rebuilt: readonly BiliMessage[],
     rows: readonly EgressViewRow[],
+    byRaw: Readonly<Record<string, string>>,
+    deadRefs: ReadonlySet<string>,
 ): BiliMessage[] {
     // Alignment contract: `rebuilt` comes from rebuildCoreFromLog, which
     // skips system rows (and returns null on ANY unparseable row), so on
@@ -899,7 +904,14 @@ export function stampFlowNumbers(
         const row = numbered[i];
         if (row === undefined || typeof row.rid !== "number" || row.rid < 1) return m;
         let next = m;
-        if (row.type !== "acp_summary") {
+        // Keep the identity the kernel keyed the row by — live (byRaw key)
+        // OR tombstoned (ref in deadRefs: the kernel keyed the bytes id once,
+        // compaction pruned it, isCitedRow's deadRef arm still cites it).
+        // Re-keying either split the fork seed from the ledger bytes and
+        // hard-threw the child (#9029) — #9514 review-B Finding 1 /
+        // review-A F7. Idless and genuinely-unkeyed rows re-key.
+        const keep = byRaw[m.id] !== undefined || (m.id !== "" && deadRefs.has(indexToRef(row.rid)));
+        if (!keep) {
             const kernelId = `r${row.rid}`;
             if (next.id !== kernelId) next = { ...next, id: kernelId };
         }
