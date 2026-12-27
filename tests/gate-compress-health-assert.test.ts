@@ -10,13 +10,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(ROOT, "scripts", "gate", "compress-health-assert.mjs");
 const NL = String.fromCharCode(10);
 
-function run(lines, extraArgs) {
+function run(lines: string[] | string, extraArgs: string[] = []): { status: number | null; json: any } {
   const dir = mkdtempSync(path.join(tmpdir(), "ch-test-"));
   const log = path.join(dir, "bili.log");
   writeFileSync(log, Array.isArray(lines) ? lines.join(NL) : lines);
   const r = spawnSync(process.execPath, [SCRIPT, log, "--json"].concat(extraArgs || []), { encoding: "utf8" });
   rmSync(dir, { recursive: true, force: true });
-  let json = null;
+  let json: any = null;
   try { json = JSON.parse(r.stdout); } catch {}
   return { status: r.status, json: json };
 }
@@ -33,7 +33,7 @@ test("context overflow marker fails the overflow check", () => {
   const out = run(["nudge: usage=100%", "[warn] upstream 400: maximum context length exceeded"]);
   assert.equal(out.status, 1);
   assert.equal(out.json.overflow, 1);
-  const c = out.json.checks.find((x) => x.name.indexOf("overflow") >= 0);
+  const c = out.json.checks.find((x: any) => x.name.indexOf("overflow") >= 0);
   assert.equal(c.pass, false);
 });
 
@@ -49,7 +49,7 @@ test("runaway usage% fails the bounded check", () => {
   const out = run(["nudge: usage=2000% (184320/9216)"]);
   assert.equal(out.status, 1);
   assert.equal(out.json.peakUsagePct, 2000);
-  const c = out.json.checks.find((x) => x.name.indexOf("bounded") >= 0);
+  const c = out.json.checks.find((x: any) => x.name.indexOf("bounded") >= 0);
   assert.equal(c.pass, false);
 });
 
@@ -59,7 +59,7 @@ test("refusal loop fails when over the (scaled) cap", () => {
   const out = run(lines, ["--max-rejects", "10"]);
   assert.equal(out.status, 1);
   assert.equal(out.json.compressRefusals, 60);
-  const c = out.json.checks.find((x) => x.name.indexOf("refusal") >= 0);
+  const c = out.json.checks.find((x: any) => x.name.indexOf("refusal") >= 0);
   assert.equal(c.pass, false);
 });
 
