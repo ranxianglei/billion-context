@@ -59,7 +59,7 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
-import { recordEgressTurn, recordEgressFoldDelta } from "../src/storage/egress-record.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -287,13 +287,13 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         ctx.messages = foldSrc;
 
         // the real fold: applyRanges puts the block in the kernel state (the
-        // coverage ranges are proven from the ledgerSeq stamps — #9120), then
-        // the PRODUCTION booking path lands it (plugin.ts #8887/#9232 shape):
-        // the kernel computes the DELTA (computeFoldDelta — the full view is
-        // never rebuilt), and recordEgressFoldDelta writes the delta through
-        // the gated append. #8908 removed D from the normal record path — a
-        // plain recordEgressTurn can never retire rows, so booking the fold
-        // through it is exactly the shape this test stopped pinning.
+        // coverage ranges are proven from the ledgerSeq stamps — #9120) AND
+        // books it into the egress op-log (#9501's bookEgressCompressFold
+        // chokepoint — the D-run retiring the covered rows + the summary I).
+        // The kernel-side computeFoldDelta below is asserted for shape only;
+        // the ledger is NOT re-booked by hand (that double-book is #9553).
+        // #8908 removed D from the normal record path — a plain recordEgressTurn
+        // can never retire rows, so only the fold booker emits the D.
         const res = applyRanges(SPEC(), ctx);
         assert.equal(res.outcome, "applied", `real fold expected, got: ${(res.text ?? "").slice(0, 200)}`);
         const foldDelta = ctx.core.computeFoldDelta({
@@ -315,7 +315,11 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         }).messages;
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
 
-        const row2 = recordEgressFoldDelta({ store: ustore()!, sessionId: sid, foldSrc, deletedIds: foldDelta.deletedIds, inserted: foldDelta.inserted, updated: foldDelta.updated, systemText: "sys", nowMs: 1_005_000 });
+        // #9553: applyRanges already booked the fold (see above) — read the booked
+        // view. The former manual recordEgressFoldDelta double-booked it, so the
+        // append-only flow kept a second D+I pair and the fingerprint assert below
+        // died on [I x81, D, I, D, I] instead of [I x81, D, I].
+        const row2 = ustore()!.egressStateView(sid);
         assert.equal(row2.length, 51, "system + 50 folded");
         await store.writeNow(persistable(ctx, folded));
 

@@ -99,7 +99,9 @@ test("compress tool-call: does the receipt anchor leave a dangling tool_use?", a
         const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
         console.log("[fold] folded messages =", folded.length, "last msg contentType:", folded[folded.length - 1]?.contentType, "toolCallId:", (folded[folded.length - 1] as { toolCallId?: string })?.toolCallId);
 
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
+        // #9553: applyRanges already booked the fold into the egress op-log (#9501's
+        // bookEgressCompressFold chokepoint). The former extra recordEgressTurn(fold:true)
+        // double-booked it -> EgressStateCorruptError "delete start rid N missing".
         const view2 = ustore().egressStateView(sid);
 
         // ---- what plugin.ts names as the receipt anchor: last live res row ----
