@@ -546,7 +546,13 @@ test("#3278 engine: real pipeline runs in-process — one upstream round trip, s
     );
     assert.equal(r.status, 200);
     const j = (await r.json()) as { content: { text: string }[] };
-    assert.equal(j.content[0].text, "hello-inline");
+    // #8920/#8856: the wire response carries the record-time res tag on its
+    // first text block — the client reads the res rid from the response, so
+    // the tag is BY DESIGN here, not pollution. The clean-content contract is
+    // the text AFTER the optional leading tag (same strip as the
+    // egress-incremental-authority / basic suites).
+    const text = j.content[0].text.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n?/, "");
+    assert.equal(text, "hello-inline");
     // loop safety: exactly ONE upstream round trip — a re-entrant rewrite into
     // the patched fetch would double the hit count or hang until timeout
     assert.deepEqual(hits.slice(before), ["POST /v1/messages"]);
