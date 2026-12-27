@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock, viableRanges } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, resolveReasoningDrop, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -4285,6 +4285,34 @@ export async function preflightCompressIfNeeded(
         if (!egressPreflightSkippedLogged.has(session.id)) {
             egressPreflightSkippedLogged.add(session.id);
             log("info", `[${session.id}] [preflight] skipped — the egress flow table is this session's content authority; blind-view fold decisions would diverge from the ledger (#9103)`);
+        }
+        // #9523: a RESEND that collides with an already-proven wall must still reach the
+        // evidence branch (413, retryable=false) even in eg mode. The #9103 skip exists to
+        // keep the blind-view FOLD from diverging from the ledger — but a refusal folds
+        // nothing, so it cannot diverge. This is NOT a ledger proof that nothing can fold;
+        // it is a conservative local check: the blind-view nudge shows zero viable ranges
+        // (no fold candidate is visible — the incident payload rides protected tool results),
+        // the fresh text-only estimate of the current view already exceeds the native window,
+        // and the upstream has already proved a wall on this session. The estimate is recomputed
+        // from the CURRENT view (not the prior turn's lastLocalTextEstimate, which can be stale);
+        // text-only underestimates the full wire payload (system + tools + image), so the
+        // estimate arm errs toward NOT refusing — the safe direction for an evidence-branch 413.
+        const egStatedWall = typeof session.stats.overflowArmTokens === "number" && session.stats.overflowArmTokens > 0 ? session.stats.overflowArmTokens : 0;
+        const egRawRanges = prepared.nudge?.compressibleRanges ?? [];
+        const egViable = viableRanges(egRawRanges);
+        const egMessages = prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages;
+        const egEstimate = estimateCoreMessages(egMessages);
+        const egWindow = typeof resolvedNativeWindow === "number" && resolvedNativeWindow > 0 ? resolvedNativeWindow : config.modelContextLimit;
+        if (egStatedWall > 0 && egViable.length === 0 && egEstimate > egWindow) {
+            noteLocalRefusal(session, normalizeUpstreamOrigin(route?.upstream), model, egWindow);
+            log("warn", `[${session.id}] [preflight] egress RESEND fail-fast 413 (retryable=false): the upstream has already proved this wall, the nudge reports zero viable ranges to fold, and the outbound still exceeds the window — the evidence branch, ledger-free (#9523)`);
+            return {
+                failFast: true,
+                status: 413,
+                message: `the upstream has already proved this wall and nothing more can fold (evidence branch, eg mode) — outbound ~${Math.round(egEstimate)} tokens (model=${model}) vs window ${egWindow}`,
+                retryable: false,
+                respond: !res.writableEnded,
+            };
         }
         return prepared;
     }

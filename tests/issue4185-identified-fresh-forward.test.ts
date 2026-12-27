@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { once } from "node:events";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { type ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { getSession } from "../src/session.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
@@ -53,10 +59,15 @@ const WINDOW = 40_000;
 // → headroom-adjusted limit 30000. The incident shape (256000−63999=192001)
 // scaled down 6.4×.
 const LIMIT = WINDOW - 10_000;
-// ~34k planning tokens of ASCII inside a protected tool result: over the
-// 30000 headroom limit, under the 40000 native window with room for the
-// 4096 clamped output budget — the incident shape.
-const FIT_GIANT_CHARS = 134_000;
+// The #453/#2096 clamp plans on the FULL outbound it sees — the protected-tool
+// giant PLUS the system head + tools that ride the wire since #9174 (~5.3k tok
+// overhead). A 120k-char giant (~30k tok) lands the planning estimate at ~35.4k
+// tok: over the 30000 headroom limit, under the 40000 native window, and inside
+// the clamp's firing band so the output budget clamps to the 4096 capability
+// floor. (At the original 134k the estimate reached ~38.9k and the clamp
+// correctly declined — input alone nearly fills the window, which is
+// preflight/self-heal territory, not output starvation; see budget.ts.)
+const FIT_GIANT_CHARS = 120_000;
 
 function okSseOpenai(inputTokens: number): string {
     const frame = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
@@ -102,8 +113,8 @@ function makeUpstream(calls: Call[]): http.Server {
     });
 }
 
-async function startProxy(upstreamPort: number): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+async function startProxy(upstreamPort: number, storeDir: string): Promise<http.Server> {
+    _setStoreForTest(new SessionStore({ dir: path.join(storeDir, "sessions"), enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
     return startServer({
         port: 0,
@@ -154,11 +165,12 @@ function incidentConversation(giantChars: number): unknown[] {
 
 async function withFixture(fn: (proxyPort: number, upstreamPort: number, calls: Call[]) => Promise<void>): Promise<void> {
     const calls: Call[] = [];
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4185-store-"));
     const upstream = makeUpstream(calls);
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    const proxy = await startProxy(upstreamPort);
+    const proxy = await startProxy(upstreamPort, storeDir);
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
     try {
@@ -170,6 +182,8 @@ async function withFixture(fn: (proxyPort: number, upstreamPort: number, calls: 
         upstream.close();
         upstream.closeIdleConnections?.();
         await once(upstream, "close");
+        _resetStoreForTest();
+        fs.rmSync(storeDir, { recursive: true, force: true });
     }
 }
 
@@ -261,15 +275,20 @@ test("usage-backed session whose payload exceeds the NATIVE window → forwarded
         assert.equal(calls.filter((c) => c.body.includes("TOOLMARKER_4185_")).length, 1, "the giant payload was forwarded exactly once");
 
         // #7537: the resend is not an ESTIMATE refusal — it is the surviving
-        // evidence branch: r1's 400 stamped the wall (statedWindow), the
-        // futile-round math proves no fold combination closes the gap against
-        // it, and the meter agrees the payload is over the window → local 413,
-        // retryable=false, never re-burned on the wire (#496 loop stays broken).
-        // Payloads with NO proven wall on record still forward (#7537).
+        // evidence branch → local 413, retryable=false, never re-burned on the
+        // wire (#496 loop stays broken). Payloads with NO proven wall on record
+        // still forward (#7537). NOTE: this file pins BILI_ROLLOUT_EGRESS_PLANE=1,
+        // so preflight skips the blind-view walk (#9103) and the 413 comes from the
+        // ledger-free eg-mode evidence branch (#9523): a proven wall + zero viable
+        // fold ranges + the outbound over the native window. The non-eg futile-round
+        // math the original (#4185) comments describe is covered in
+        // tests/preflight-fail-fast.test.ts and tests/issue3645-calibrated-futility.test.ts.
         const before = calls.length;
         const r2 = await post(proxyPort, upstreamPort, "s-4185-native-over", giant);
         const body2 = await r2.text();
         assert.equal(r2.status, 413, `the resend is refused by the EVIDENCE branch (proven wall + nothing more can fold), got ${r2.status}: ${body2.slice(0, 200)}`);
+        const json2 = JSON.parse(body2);
+        assert.equal(json2.error?.retryable, false, "the evidence-branch 413 is non-retryable — the issue's explicit requirement");
         assert.equal(calls.length, before, "the resend was NEVER forwarded (the #496 loop stays broken)");
     });
 });
