@@ -656,9 +656,19 @@ const responsesAdapter: WireLaneAdapter = {
         const idlessProjection = projection != null
             && projection.msgs.length > 0
             && projection.msgs.every((m) => !m.id);
+        // #9556: the egress-plane path renders straight from core (no
+        // projection), and a summary carrier/anchor is a role:"system" core
+        // message. coreToResponses would render a mid-history system message as
+        // a mid-history developer item, which a strict upstream rejects (system/
+        // developer must lead). Re-voice the rendered summary carrier to user
+        // first — the same policy the chat wire applies via systemToUser after
+        // coreToOpenai, and the gate-OFF path applies inside
+        // patchResponsesInputWithToolImages — so the carrier rides legally.
+        // isRenderedSummaryMessage matches ONLY our own acp_summary carriers,
+        // never a client's own system/developer message.
         let rebuiltInput: string | ResponseInputItem[] = projection && !idlessProjection
             ? patchResponsesInput(projection, core)
-            : coreToResponses(core, new Set<string>());
+            : coreToResponses(systemToUser(core, (m) => isRenderedSummaryMessage(m)), new Set<string>());
         if (typeof rebuiltInput === "string") {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }

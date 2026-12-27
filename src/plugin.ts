@@ -14,7 +14,6 @@ import { stampFlowNumbers } from "./server/egress-lane-io.js";
 import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
 import { egressOpLogSource } from "./egress-fold-booking.js";
 export { egressOpLogSource };
-export { dropRedundantFoldCarriers } from "./egress-fold-booking.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
@@ -188,9 +187,6 @@ const PLUGIN_FOLD_CALLID_PREFIX = "plugin_";
 export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
-
-// #9373 dropRedundantFoldCarriers moved to ./egress-fold-booking.ts (#9501
-// chokepoint); re-exported near the imports for callers that imported it here.
 
 // #7497: line-format compress args header — "m00150–m0220 optional topic" per
 // the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
