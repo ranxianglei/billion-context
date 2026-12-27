@@ -4300,8 +4300,20 @@ export async function preflightCompressIfNeeded(
     // - egressBootstrapTurn: an empty-flow (turn-1) turn has no ledger content
     //   to diverge from — the client bytes ARE what gets recorded — so the
     //   fold-first judgment under the declared window stays the #987 contract
-    //   and mirrors non-egress fresh-session behavior.
-    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn() && !isOverflowRefold && prepared.egressBootstrapTurn !== true) {
+    //   and mirrors non-egress fresh-session behavior. The carve-out YIELDS
+    //   when a live D-lane snapshot render fired this turn
+    //   (snapshotRenderTailStart set by maybeSnapshotView — the same signal
+    //   egressIncrementalPassEligible reads): the rendered prefix is a second
+    //   content authority the client-view fold walk knows nothing about, and
+    //   folding the client view against a rendered outbound is exactly the
+    //   divergence class #9103 prevents (the snapshotRender rollout defaults
+    //   to 0%, so this is a corner; yielding keeps the pre-#9568 skip there).
+    //   The overflow-refold carve-out does NOT yield: that corner shipped
+    //   broken before #9568 (the rescue never fired at all), the upstream
+    //   already proved the wall, and availability outranks.
+    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()
+        && !isOverflowRefold
+        && (prepared.egressBootstrapTurn !== true || session.metadata?.["snapshotRenderTailStart"] !== undefined)) {
         if (!egressPreflightSkippedLogged.has(session.id)) {
             egressPreflightSkippedLogged.add(session.id);
             log("info", `[${session.id}] [preflight] skipped — the egress flow table is this session's content authority; blind-view fold decisions would diverge from the ledger (#9103)`);
