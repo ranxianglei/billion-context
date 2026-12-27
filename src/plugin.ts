@@ -1968,7 +1968,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             if (conversationAtW.length === 0) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "no conversation messages at the fork point" });
             const rebuiltAtW = rebuildCoreFromLog(conversationAtW);
             if (!rebuiltAtW) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the fork point" });
-            let source = stampFlowNumbers(rebuiltAtW, conversationAtW, byRawAtW);
+            let source = stampFlowNumbers(rebuiltAtW, conversationAtW, byRawAtW, deadRefAtW);
             // #9355: derive the fork identity prefix (rawId/ref) from a
             // conversation source. The ref comes from each row's OWN rid - the
             // egress-plane invariant ref = indexToRef(ledgerSeq), the same
@@ -2042,7 +2042,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 if (forkToNow) {
                     const rebuiltAtMax = rebuildCoreFromLog(convAtMax);
                     if (!rebuiltAtMax) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the high-water mark" });
-                    source = stampFlowNumbers(rebuiltAtMax, convAtMax, byRawAtW);
+                    source = stampFlowNumbers(rebuiltAtMax, convAtMax, byRawAtW, deadRefAtW);
                     try {
                         prefix = deriveForkPrefix(source);
                     } catch (err) {

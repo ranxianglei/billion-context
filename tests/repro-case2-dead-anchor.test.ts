@@ -116,7 +116,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
         const rebuilt = rebuildCoreFromLog(conversation);
         assert.ok(rebuilt, "the recorded view rebuilds byte-exactly");
-        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw) as BiliMessage[];
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
         ctx.messages = stamped as unknown as CoreMessage[];
 
         const res = applyRanges(SPEC(), ctx);

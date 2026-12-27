@@ -26,6 +26,7 @@ import assert from "node:assert/strict";
 import { createSession, syncCarrierRidsFromLedger } from "../src/session.ts";
 import { BLOCKED_REF, assignRefs, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
+import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 
 function mkBlock(blockId: string, overrides: Partial<CompressionBlock> = {}): CompressionBlock {
     return {
@@ -155,5 +156,35 @@ test("#9514 review-B Finding 1: the fork seed keys a row by its OWN msgid — th
         () => assignRefs(kernelInput, { existing: badSeed, nextIndex: 4, egressPlaneOn: true }),
         /rid-channel identity violation/,
         "the pre-fix r<rid>-keyed seed hard-breaks the forked child",
+    );
+});
+
+test("#9514 review-A F7: a compaction-tombstoned carrier survives the fork end-to-end — stamp keeps the handle, the child seed keys it, the child kernel prev-skips", () => {
+    // Compaction archived the carrier's block: pruneRefsToLiveIds dropped
+    // byRaw[handle] and tombstoned m00005 into deadRefs — but the ledger row
+    // (bytes id = the handle) is still cited via isCitedRow's deadRef arm
+    // (#9355 B1). stampFlowNumbers must KEEP the handle; re-keying it would
+    // seed the child under r<rid> while the bytes say handle → the child's
+    // first kernel turn hard-throws #9029, every turn forever (review-A
+    // probe: seed r5 / bytes acp_summary_b7 → identity violation).
+    const rebuilt = [
+        { id: "acp_summary_b7", role: "system", contentType: "text", text: "" },
+    ] as unknown as Parameters<typeof stampFlowNumbers>[0];
+    const rows: EgressViewRow[] = [carrier("acp_summary_b7", 5)];
+    const stamped = stampFlowNumbers(rebuilt, rows, {}, new Set(["m00005"]));
+    assert.equal(stamped[0]!.id, "acp_summary_b7", "the tombstoned carrier keeps its handle — the kernel keyed it once");
+    assert.equal(stamped[0]!.ledgerSeq, 5);
+    // The child seed deriveForkPrefix builds for a kept row: rawId=handle,
+    // ref=indexToRef(rid) — exactly the shape the bytes replay presents.
+    const seed = { byRaw: { acp_summary_b7: "m00005" }, byRef: { m00005: "acp_summary_b7" } };
+    const res = assignRefs(stamped as unknown as CoreMessage[], { existing: seed, nextIndex: 6, egressPlaneOn: true });
+    assert.equal(res.newlyAssigned, 0, "the child kernel prev-skips — no second ref, no #9029");
+    assert.deepEqual(res.map, seed, "the map is untouched");
+    // Counterfactual: the re-keyed seed (the pre-F7-fix shape) hard-throws.
+    const badSeed = { byRaw: { r5: "m00005" }, byRef: { m00005: "r5" } };
+    assert.throws(
+        () => assignRefs(stamped as unknown as CoreMessage[], { existing: badSeed, nextIndex: 6, egressPlaneOn: true }),
+        /rid-channel identity violation/,
+        "the re-keyed seed splits identity from the bytes and breaks the child",
     );
 });

@@ -231,7 +231,7 @@ test("7: both stampers reach idless cores — the structured-rid path (#9052) an
     turn(st, sid, [M("r1", "hello"), M("r2", "the answer", "assistant")]);
     const rows = st.egressStateView(sid).filter((r) => r.type !== "system");
     const rebuilt = rows.map((r) => JSON.parse(r.bytes) as BiliMessage);
-    const seqs = stampFlowNumbers(rebuilt, rows, {}) as Array<{ ledgerSeq?: number }>;
+    const seqs = stampFlowNumbers(rebuilt, rows, {}, new Set<string>()) as Array<{ ledgerSeq?: number }>;
     assert.deepEqual(seqs.map((m) => m.ledgerSeq), [1, 2], "stampFlowNumbers bakes each row's structured rid onto the idless cores");
     // the positional stamper (the prepare lanes): rows already in the view
     // keep their issued numbers; a FRESH row takes the kernel counter number,
