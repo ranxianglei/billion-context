@@ -84,6 +84,7 @@ billion-context/
 │   ├── content-encoding.ts       # gzip/deflate decode + decompression-bomb guard (413)
 │   ├── wire-body.ts              # Trailing-user-turn append on assembled wire bodies
 │   ├── egress-transforms.ts      # User-registerable egress request-body rewrite pipeline (#6003)
+│   ├── egress-fold-booking.ts    # #9501 egress fold-booking chokepoint: the ONE place a compress fold is retired out of the egress op-log (D-run), shared by every compress path via applyRanges' success path — closes the wire/loop-lane (codex/claude) folded-rid leak; also hosts egressOpLogSource + dropRedundantFoldCarriers (#9373)
 │   ├── wire-drop-warn.ts         # Warn when a wire codec drops non-text parts (#1205)
 │   ├── commandcode-wire.ts       # commandcode CLI envelope codec: nested openai-completions request unwrap + bare JSONL response handling (#1295)
 │   ├── text-safe.ts              # Surrogate-safe string prefix helper
