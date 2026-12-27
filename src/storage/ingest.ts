@@ -620,6 +620,10 @@ function finishPlan(
     // dropping nudge/stats/terminalStreak/nextRuleId/
     // timestampsHighWaterRefSeq/refLedgerAligned.
     const kstateConstants = egressOn
+        // session.state is the LegacySessionLike persistence view (index-signature
+        // shape), not the kernel's CompressionState interface; the two are
+        // structurally unrelated and the serializer only reads bounded constant
+        // fields off it, so the bridge cast is necessary and safe.
         ? serializeKstateConstants(session.state as unknown as Parameters<typeof serializeKstateConstants>[0])
         : undefined;
 

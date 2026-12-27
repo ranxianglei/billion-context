@@ -103,6 +103,18 @@ interface ForkAdoptionPlan {
 export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): CoreMessage[] | null {
     if (!SUPPORTED.has(protocol)) return null;
     const clone = structuredClone(parsed) as Record<string, unknown>;
+    // #9438: the egress incremental-resend probe (#8966) synthesizes a deferred
+    // body whose message array is null when it arms on a rid-anchored replay —
+    // the lane then decodes the delta tail from the ledger, not the body (the
+    // B#1 note in handle.ts excludes countTokens from the probe for exactly this
+    // reason). Adoption is ALSO a deferred-body consumer: under eg WHOLESALE
+    // inheritance it does not read the incoming messages at all (it inherits the
+    // parent's whole rid space), and off-plane an empty list inherits nothing.
+    // So a null/absent message array means "no messages to match" → [] (NOT null,
+    // which would mean "protocol unsupported" and skip adoption), instead of
+    // letting the wire converter dereference null (openai.ts body.messages.entries).
+    const msgField = protocol === "responses" ? "input" : protocol === "google" ? "contents" : "messages";
+    if (clone[msgField] === null || clone[msgField] === undefined) return [];
     let msgs: BiliMessage[];
     if (protocol === "responses") {
         if (Array.isArray(clone.input)) {
@@ -142,8 +154,8 @@ export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): C
  *  request's converted messages match it directly by content identity (#1486 /
  *  #3351). This runs outside the kernel, so the kernel's h_-on-the-plane
  *  tripwire (refs.ts #8797) is untouched. */
-function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[]): Set<string> {
-    if (parent.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
+function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[], allowWholesale = true): Set<string> {
+    if (allowWholesale && parent.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
         // #9438: egress plane — the parent's refs ARE message numbers (r<rid>);
         // inherit the whole space wholesale. No content matching: under eg the
         // rid is the identity, and re-deriving a content hash here would
@@ -180,9 +192,12 @@ function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[]): Set<
  *  adoption. The child then stays fully fresh (no refs, no ledger) instead of
  *  ending up half-adopted with in-memory refs but an empty ledger, whose rid
  *  space would desync and collide on the next turn. Rule 0: no fallback, no
- *  silent degradation. */
-function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (level: string, msg: string) => void): void {
-    if (parent.metadata?.["egressAuthority"] !== true || !egressPlaneGateOn()) return;
+ *  silent degradation. Returns true when the child's ledger is now the parent's
+ *  (the copy ran, or the plane is off and off-plane content matching applies);
+ *  false when the child already owned a divergent rid space — callers MUST then
+ *  skip wholesale inheritance (#9438/#1362). */
+function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (level: string, msg: string) => void): boolean {
+    if (parent.metadata?.["egressAuthority"] !== true || !egressPlaneGateOn()) return true;
     const ledger = getStore()?.egressOpLogStore();
     if (!ledger) {
         throw new Error(`[fork-adoption] ${child.id}: egress plane on but no op-log backend open — refusing to adopt ${parent.id}'s refs in-memory-only; the child ledger would stay empty and its rid space would desync from the inherited refs (#9438/#9355, rule 0: no fallback)`);
@@ -190,9 +205,16 @@ function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (leve
     // Idempotency guard: only copy when the child has no ledger rows of its own
     // yet. Re-copying DELETEs the child's tables first, which would clobber any
     // rows the child already wrote — a second adoption pass must not do that.
-    if (ledger.egressStateMaxSeq(child.id) > 0) return;
+    // #9438/#1362: false means the child ALREADY owns a divergent rid space (its
+    // own egress rows — e.g. a late plugin-register that landed after the child's
+    // first egress turn). Inheriting the parent's rid space on top would put two
+    // different contents behind the same rid number, so the caller skips
+    // inheritance; the child keeps its own state and the lineage link stays
+    // read-time-only. The boot sweep honors the same exclusion.
+    if (ledger.egressStateMaxSeq(child.id) > 0) return false;
     const copied = ledger.egressForkAtOpSeqSession(parent.id, child.id, null);
     log("info", `[fork-adoption] ${copied ? "copied" : "no rows to copy for"} parent ${parent.id} egress ledger → ${child.id} (fork-to-now)`);
+    return true;
 }
 
 /** Decide which of the parent's blocks survive into the fork. Pure: reads
@@ -459,7 +481,22 @@ export async function maybeAdoptForkBlocks(args: {
         log("info", `[fork-adoption] fork parent ${parentId} not found (evicted and not persisted); starting fresh (#629)`);
         return;
     }
-    copyEgressLedgerForAdoption(parent, session, log);
+    const ledgerReady = copyEgressLedgerForAdoption(parent, session, log);
+    if (!ledgerReady) {
+        // #9438/#1362: the child already owns a divergent egress rid space (its
+        // own ledger rows from a turn served before the late register landed).
+        // Inheriting the parent's rid space would collide on rid numbers, so keep
+        // the child's state. Still link lineage for the read-time parent fallback,
+        // and stamp egressRidSpaceIndependent so the boot sweep leaves it alone.
+        session.metadata.egressRidSpaceIndependent = true;
+        if (session.metadata.derivedFromSessionId === undefined) {
+            session.metadata.derivedFrom = parentId;
+            session.metadata.derivedFromSessionId = parentId;
+            persistForkLineageNow(session, log);
+        }
+        log("info", `[fork-adoption] ${session.id}: child already owns its own egress ledger rows — not inheriting ${parentId}'s rid space (rid collision); lineage linked read-time only (#9438/#1362)`);
+        return;
+    }
     const plan = planForkAdoption(parent, adoptionIncomingIds(parent, incomingMsgs));
     // Link once the parent is confirmed loadable (a dangling link to a
     // vanished id would only churn the read-time walk for nothing).
@@ -517,6 +554,14 @@ export function maybeAdoptResume(args: {
      *  its own so a future reader of the log cannot mistake a byte-exact-MISS
      *  adoption for a clean resume. */
     via?: string;
+    /** #1333: derived links (maybeAdoptDerivedFork — the late plugin-register
+     *  path) pass false. A derived child is a read-time REFERENCE to its parent,
+     *  not a continuation, so it must not inherit the parent's egress rid space:
+     *  no ledger copy, no wholesale refs/blocks (off-plane id-intersection
+     *  adoption #2807 still runs). Defaults true — every verified fork/resume
+     *  path (strong byte-exact, weak closest-chain #5608, transcript forkedFrom)
+     *  inherits wholesale. */
+    inherit?: boolean;
     /** #5608-B: caller attests the uncovered incoming ids may be OLD content
      *  (re-rendered tails after drift, declared-but-unmatched forks), not a
      *  proven continuation. When set and coverage is incomplete, the child's
@@ -536,8 +581,24 @@ export function maybeAdoptResume(args: {
         log("info", `[resume-inheritance] ${session.id}: ${rel} but ${protocol} has no adoption support in v1; lineage recorded, refs/blocks not inherited (#1486)`);
         return { adoptedActive: 0, seededRefs: 0 };
     }
-    copyEgressLedgerForAdoption(parent, session, log);
-    const ids = adoptionIncomingIds(parent, incomingMsgs);
+    // #1333: a derived link (inherit:false) is a read-time reference to its
+    // parent, not a continuation — skip the egress rid-space inheritance entirely
+    // (ledger copy + wholesale refs/blocks). Off-plane id-intersection below still
+    // runs (#2807). Every verified fork/resume path inherits (inherit defaults true).
+    const inherit = args.inherit !== false;
+    if (inherit) {
+        const ledgerReady = copyEgressLedgerForAdoption(parent, session, log);
+        if (!ledgerReady) {
+            // #9438/#1362: the child already owns a divergent egress rid space
+            // (its own ledger rows). Inheriting the parent's would collide on rid
+            // numbers, so keep the child's state; the caller's lineage link stays
+            // read-time only and egressRidSpaceIndependent keeps the boot sweep off.
+            session.metadata.egressRidSpaceIndependent = true;
+            log("info", `[resume-inheritance] ${session.id}: ${rel} but the child already owns its own egress ledger rows — not inheriting ${parent.id}'s rid space (rid collision); child state kept (#9438/#1362)`);
+            return { adoptedActive: 0, seededRefs: 0 };
+        }
+    }
+    const ids = adoptionIncomingIds(parent, incomingMsgs, inherit);
     const plan = planForkAdoption(parent, ids, { seedAllRefs: true, includeBlocks: blocksEnabled });
     const seededRefs = Object.keys(plan.refs.byRaw).length;
     if (seededRefs === 0 && plan.adoptedActive === 0) {
@@ -605,7 +666,8 @@ export function maybeAdoptDerivedFork(args: {
     if (!enabled || session.metadata.derivedBlocksAdopted === true) return;
     try {
         const outcome = maybeAdoptResume({ session, parent, sharedDepth: 0, protocol, parsed, upstreamOrigin, blocksEnabled: true, // #5608-B: a declared-but-byte-mismatched fork may re-render old lines
-        armBoundaryNull: true, log });
+        armBoundaryNull: true, inherit: false, // #1333: derived link is a read-time reference, not a continuation — no egress rid-space inheritance
+        log });
         if (outcome.adoptedActive > 0) {
             session.metadata.derivedBlocksAdopted = true;
         } else {
@@ -655,6 +717,14 @@ export async function reconcileDerivedLineage(
         if (parentId === s.id) continue;
         if (s.state.blocks.length > 0) continue;
         if (s.metadata.derivedBlocksAdopted === true) continue;
+        // #9438/#1362 (B2): under the egress plane the sweep matches the parent's
+        // blocks against the CHILD's own byRaw rid numbers. That intersection is
+        // only sound when the child's rid space IS the parent's (the ledger was
+        // copied at link time). A child that already owned a divergent rid space
+        // (its own egress rows before a late register — maybeAdopt* stamped
+        // egressRidSpaceIndependent and skipped inheritance) must NOT adopt: its
+        // rid numbers would collide with the parent's on different content.
+        if (s.metadata.egressRidSpaceIndependent === true) continue;
 
         let parent = peekSession(parentId);
         if (!parent) {

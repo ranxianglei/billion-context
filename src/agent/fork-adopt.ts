@@ -364,8 +364,8 @@ export function matchForkPrefix(core: CoreMessage[], identities: ForkIdentity[])
  *  inherits the parent's prefix — adoption degrades "no prefix match" and the
  *  child never registers (404 PARENT_NOT_FOUND). Strip acp tags + trim on BOTH
  *  sides before comparing. The tag-strip core is the shared normalizeAcpText in
- *  src/util.ts — the same one fork adoption hashes the parent's egress rows
- *  with — so the two cannot drift. Null text stays null. */
+ *  src/util.ts, applied to BOTH the parent ledger rows and the child replay so
+ *  the two sides cannot drift. Null text stays null. */
 function normalizeAcpText(text: string | null | undefined): string | null {
     return text == null ? null : normalizeAcpTextCore(text);
 }

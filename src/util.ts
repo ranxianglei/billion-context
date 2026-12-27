@@ -69,15 +69,15 @@ export function hashId(s: string): string {
 }
 
 /** #9438: normalize away the rendered acp citation tag (and the newline the
- *  rendering inserts after it) so the same logical message hashes / compares
- *  identically whether or not its text carries the server's acp rendering. Two
- *  consumers must agree byte-for-byte: fork adoption re-derives content ids
- *  from the parent's egress rows (which persist RENDERED `<acp ...>ref</acp>`
- *  text) and matches them against the child's raw converter output, and the
- *  fork-prefix matcher compares parent ledger rows to a child replay. One
- *  definition here so the two cannot drift (same discipline as
- *  isLoopbackAddress below). Strips every `<acp ...>...</acp>` span (plus one
- *  trailing newline) and trims. */
+ *  rendering inserts after it) so the same logical message compares identically
+ *  whether or not its text carries the server's acp rendering. The consumer is
+ *  the fork-prefix TEXT matcher (matchForkTextPrefix in src/agent/fork-adopt.ts):
+ *  the egress plane persists RENDERED text in the parent's ledger rows while a
+ *  fresh child replay projects RAW body text, so a byte-exact (role, text)
+ *  compare mismatches at position 0 even when the child genuinely inherits the
+ *  parent's prefix. Both sides are stripped through this one definition so they
+ *  cannot drift (same discipline as isLoopbackAddress below). Strips every
+ *  <acp ...>...</acp> span (plus one trailing newline) and trims. */
 export function normalizeAcpText(text: string): string {
     return text.replace(/<acp\b[^>]*>[\s\S]*?<\/acp>\n?/g, "").trim();
 }

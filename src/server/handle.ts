@@ -2213,11 +2213,32 @@ async function handleRequest(
         let affinityMessagesCache: unknown[] | null = null;
         const affinityMessageList = (): unknown[] => {
             if (affinityMessagesCache !== null) return affinityMessagesCache;
-            const raw = protocol === "responses"
+            let raw: unknown = protocol === "responses"
                 ? ((parsed as { input?: unknown }).input ?? [])
                 : protocol === "google"
                   ? ((parsed as GoogleRequestBody).contents ?? [])
                   : ((parsed as { messages?: unknown }).messages ?? []);
+            // #9438: the #8966 incremental-resend probe synthesizes a deferred
+            // body whose message array is null when it arms on a rid-anchored
+            // replay (the lane then decodes the delta tail from the ledger, not
+            // the body). Resume detection still needs the REAL conversation
+            // message list, so fall back to the raw request body — which the
+            // non-streaming arm retains even on a probe hit (bodyText is only
+            // cleared when NOT deferred). A fork child replaying its parent's
+            // history is a NEW session, not an incremental resend of an
+            // established one, so its affinity list must come from the body,
+            // not the synth. Off-plane bodies carry a real array and never hit
+            // this branch.
+            if (bodyText !== undefined && (!Array.isArray(raw) || raw.length === 0)) {
+                try {
+                    const reparsed = JSON.parse(bodyText) as Record<string, unknown> | null;
+                    if (reparsed !== null && typeof reparsed === "object") {
+                        raw = protocol === "responses" ? reparsed.input
+                            : protocol === "google" ? reparsed.contents
+                            : reparsed.messages;
+                    }
+                } catch { /* unparseable body — leave raw non-array, cache stays [] */ }
+            }
             affinityMessagesCache = Array.isArray(raw) ? raw : [];
             return affinityMessagesCache;
         };
@@ -2895,13 +2916,15 @@ async function handleRequest(
         // record the parent link once — normally on the child's first request,
         // but the register POST can land AFTER it (the extension flips
         // tools-ready before the register completes), so late requests of the
-        // same session may record it (#1362). No state is copied — acp-kernel's
+        // same session may record it (#1362). maybeAdoptDerivedFork below runs
+        // the inheritance: under egress it copies the parent's ledger into the
+        // child (gated so a child that already owns a divergent rid space is
+        // left alone, #9438); off-plane no block state is seeded — acp-kernel's
         // syncBlocks deactivates blocks whose source messages are absent from
-        // the child's wire, so seeding blocks into an empty-history child never
-        // sticks. Instead decompress/search_context fall back to the linked
-        // parent chain at read time (src/decompress-shared.ts, depth cap 8).
-        // Late binding is harmless (the link copies nothing at link time), so
-        // the gate is idempotence, not first-request. Runs AFTER the #1486
+        // the child's wire — so decompress/search_context fall back to the
+        // linked parent chain at read time (src/decompress-shared.ts, depth cap
+        // 8). The link runs once and the ledger copy is itself gated, so the
+        // gate is idempotence, not first-request. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
         if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
