@@ -1763,13 +1763,30 @@ export function recordEgressFoldDelta(args: {
     truncatedRids?: ReadonlySet<number>;
     /** #9176: reasoning-blank rids — U provenance exemption. */
     reasoningBlankRids?: ReadonlySet<number>;
+    /** #9555: rids the ingress leg minted THIS turn but the store has not
+     *  recorded yet (fresh rows are stamped at prepare and recorded only at
+     *  res-done; a fold turn's deferred req batch is CAS-dropped — #9501).
+     *  The carrier's fresh rid must land above them, not on a number the
+     *  ingress leg already issued — the store's own frontier is stale
+     *  mid-turn. Caller-derived (the kernel's ref map is the mint record).
+     *  Production callers MUST pass the kernel-ref high-water
+     *  (highestUsedIndex(session.state.messageRefs)); omitting it lets the
+     *  carrier re-issue an in-flight number and reproduces the #9555 502.
+     *  Optional only so the storage seam's direct tests can pin either side.
+     *  Scope: covers the STORE frontier + every kernel-issued (ingress-
+     *  stamped) frontier — NOT a mid-stream speculative res tag
+     *  (mintEarlyDeferred, src/server/handoff-response.ts). Every current
+     *  fold trigger runs before the response exists or after res-done, so
+     *  no in-flight res mint is reachable at booking; a FUTURE mid-stream
+     *  fold trigger must reconcile with egressPendingFrontier first. */
+    inflightRidFloor?: number;
 }): EgressViewRow[] {
     // Cursor first, view second (recordEgressTurn's contract): a concurrent
     // writer landing between the reads makes the CAS guard refuse this batch
     // instead of stacking ops on a moved log.
     const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
     const prev = args.store.egressStateView(args.sessionId);
-    const ridHighWater = args.store.egressStateMaxRid?.(args.sessionId) ?? 0;
+    const ridHighWater = Math.max(args.store.egressStateMaxRid?.(args.sessionId) ?? 0, args.inflightRidFloor ?? 0);
     const ops = buildFoldDeltaOps({
         sessionId: args.sessionId,
         prev,
