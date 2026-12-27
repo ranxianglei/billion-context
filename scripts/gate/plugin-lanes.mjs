@@ -1110,6 +1110,22 @@ async function runLane(agent, recipe) {
       }
     }
   }
+  // ---- compression health canary (any eg-on lane): reads bili.log for the
+  // "compression could not keep up" signatures the DB assertions cannot see
+  // (context overflow / runaway usage% / refusal loops). SKIPs (exit 2) when
+  // the lane produced no bili.log. ----
+  if (snapbaseOn() && fs.existsSync(biliLog)) {
+    const chA = spawnSync("node", [path.join(HERE, "compress-health-assert.mjs"), biliLog, "--json"], { encoding: "utf8", timeout: 60_000 });
+    if (chA.status !== 2) {
+      let chSummary = "unparseable verdict";
+      try {
+        const j = JSON.parse(chA.stdout);
+        const fails = (j.checks || []).filter((c) => !c.pass);
+        chSummary = j.verdict + " (peakUsage=" + j.peakUsagePct + "%, refusals=" + j.compressRefusals + ", overflow=" + j.overflow + ")" + (fails.length ? " - " + fails.map((c) => c.name).join("; ") : "");
+      } catch {}
+      record(agent, "compression health (bili.log: overflow / usage / refusal loop)", chA.status === 0, chSummary.slice(0, 300));
+    }
+  }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
   try { process.kill(-rec.pid, "SIGKILL"); } catch {}
   activeRec.delete(agent);
