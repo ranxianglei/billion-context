@@ -195,13 +195,27 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
         for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
         return groups.map(group => {
             for (const message of group) {
-                // #9493: re-key by the message's CURRENT id, not the codec-era
-                // sourceId. The egress plane syncs the projection to the
-                // stamped r<rid> ids (lane-run #9493), so message.id resolves
-                // against `sources`; the codec-era sourceId stays "" there
-                // and would never match. Off-plane both are the same h_ id.
-                const source = sources.get(message.id);
-                if (source) rebound.push({ ...source, id: message.id, text: message.text });
+                // #9556: resolve the carrier under EITHER identity. The
+                // codec-era sourceId is the stable key off-plane — the kernel
+                // may re-mint ids after projection (#1476 identical
+                // re-instances get _N suffixes; hosts may re-key), which is
+                // exactly the "current core IDs differ from layout IDs" case
+                // this file's tests pin. On the egress plane the roles invert:
+                // sourceId stays "" (KDD #28, the codec mints no ids) and the
+                // stamped r<rid> current id matches the synced sources (#9493).
+                // "" is the no-id marker, never a usable map key — an
+                // id-keyed map of ""-messages collapses onto one entry. If
+                // neither identity resolves, the projection and the kernel
+                // view have diverged: fail loudly (No-Fallback Discipline).
+                // A silently dropped rebound loses the slot and the kernel
+                // re-sends the whole original item — the #9556 duplication.
+                const binding = message[responsesPartBinding]!;
+                const source = (binding.sourceId ? sources.get(binding.sourceId) : undefined)
+                    ?? (message.id ? sources.get(message.id) : undefined);
+                if (!source) {
+                    throw new Error(`#9556: bound message "${message.id}" (codec-era "${binding.sourceId}") resolves under neither identity — projection and kernel view diverged`);
+                }
+                rebound.push({ ...source, id: message.id, text: message.text });
             }
             const ids = group.map(message => message.id);
             return { original: boundCarrier(group), coreId: ids[0], ...(ids.length > 1 ? { coreIds: ids } : {}) };
