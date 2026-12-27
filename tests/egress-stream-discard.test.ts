@@ -331,27 +331,35 @@ test("readable malformed anchor (close-tag mismatch) in a server-reply element: 
     // would slide - this asserts full retention, giving the check teeth.
     const Q = String.fromCharCode(34);
     const malformed = "<bili-anchor rid=" + Q + "8" + Q + "></not-the-close-tag>";
+    // #9506: a genuine server-reply element carries the record-time res stamp;
+    // the malformed anchor coexists in the same content (it is V_SKIP'd, never a
+    // slide target). The anchor-lost fork arms from the reply's res stamp, NOT
+    // from the element's role — a bare assistant turn with neither stamp nor
+    // tool call is a CLIENT turn and must not fork (#9506).
+    const replyContent = acpTag(indexToRef(7), 1, "assistant", undefined, "res") + NL + malformed;
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
-        { role: "assistant", content: malformed },
+        { role: "assistant", content: replyContent },
         { role: "user", content: "third" },
     ]);
     const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
     assert.equal(streamed.residentBytes, streamed.decompressedBytes,
         "V_SKIP anchor never slides -> full retention");
     const scan = scanStreamed(streamed);
-    // #9496: the malformed close tag is still V_SKIP'd (never a slide target ->
-    // full retention above is unchanged), but a model-reply element IS present,
-    // so the probe now arms an ANCHOR-LOST fork at it instead of returning null.
-    // The fork comes from the model-reply scan, NOT the malformed anchor; the
-    // ledger still rules the end-to-end parse (no issued anchor ->
-    // tryAssembleIncrView returns undefined -> caller full-parses), pinned in
-    // egress-anchor-9036.test.ts.
+    // #9496 / #9506: the malformed close tag is still V_SKIP'd (never a slide
+    // target -> full retention above is unchanged), but a GENUINE model-reply
+    // element IS present (it carries the res stamp), so the probe arms an
+    // ANCHOR-LOST fork at it instead of returning null. The fork comes from the
+    // reply's res stamp (#9506: stamped text reply OR tool call), NOT the
+    // malformed anchor and NOT the element's bare role; the ledger still rules
+    // the end-to-end parse (no issued anchor -> tryAssembleIncrView returns
+    // undefined -> caller full-parses), pinned in egress-anchor-9036.test.ts.
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({}));
-    assert.ok(probe !== null, "#9496: a model-reply element arms an anchor-lost fork");
+    assert.ok(probe !== null, "#9506: a genuine (stamped) model-reply element arms an anchor-lost fork");
     assert.equal(probe!.hit.anchorLost, true);
-    assert.equal(probe!.hit.anchorIndex, 2, "fork at the assistant (malformed-anchor) element");
+    assert.equal(probe!.hit.anchorIndex, 2, "fork at the assistant (stamped + malformed-anchor) element");
+    assert.equal(probe!.hit.anchorLostRid, 7, "the fork's res stamp names its ledger rid");
     const legacy = probeIncrResend({ gate: baseGate({}), bodyText: bodyStr, gateOn: true });
     assert.ok(legacy !== null, "legacy probe agrees (#9496 anchor-lost fork)");
     assert.equal(legacy!.hit.anchorLost, true);

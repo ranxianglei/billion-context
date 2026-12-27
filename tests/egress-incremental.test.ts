@@ -927,23 +927,59 @@ test("assemble(#9496): anchor-lost with NEITHER cut live -> throws (divergent / 
     );
 });
 
-test("assemble(#9496): anchor-lost on a reply with NO res tag -> cuts at the issued lastAnchorRid", () => {
-    // A tool-call / reasoning reply mints NO res tag (#9036), so the fork
-    // element carries none. extractResTagRid finds nothing -> the cut falls back
-    // to the last anchor the server ISSUED (lastAnchorRid=2). The seed is still
-    // the LEDGER's (authoritative), not the body fork element's text.
-    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+test("probe(#9506): a bare assistant turn (no res tag, no tool call) is NOT a fork — the client's own turn must not swallow the anchor-lost fork", () => {
+    // #9506: a CLIENT's own assistant turn (prefill / injected history / a
+    // hardcoded test step) is structurally identical to a stamp-stripped model
+    // reply — bare assistant text with neither a res tag nor a tool_calls block.
+    // The old role-based fork landed on it, served an EMPTY tail, and SILENTLY
+    // DROPPED the client's new content (the fork element is in neither the
+    // ledger seed nor the tail-after-fork). The fork must SKIP it and land on
+    // the last GENUINE model reply (the stamped text reply at index 1), leaving
+    // the client turn to ride in the tail.
     const body = openaiBody([
         { role: "user", content: "hello" },
-        { role: "assistant", content: "tool-call reply, no res tag" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "assistant", content: "a client-side turn, no res tag, no tool call" },
         { role: "user", content: "third" },
     ]);
     const hit = anchorLostHitFrom(body);
-    assert.equal(hit.anchorLostRid, undefined, "no res tag -> no derived rid");
+    assert.equal(hit.anchorIndex, 1, "fork = the stamped model reply (index 1), NOT the client's bare assistant turn (index 2)");
+    assert.equal(hit.anchorLostRid, 2, "the stamped reply's res tag names its ledger rid");
+});
+
+test("probe(#9506): a body of ONLY client turns (no genuine model reply) -> null (full parse, no silent drop)", () => {
+    // With no stamped reply and no tool call anywhere, there is no genuine model
+    // reply to fork on -> fork<0 -> the probe returns null and the caller
+    // full-parses (the safe, non-dropping ruling — every element books).
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "client turn 1" },
+        { role: "user", content: "third" },
+        { role: "assistant", content: "client turn 2" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.equal(r, null, "no stamped reply and no tool call -> no fork -> full parse");
+});
+
+test("assemble(#9506): the client's bare assistant turn rides in the TAIL (re-books, not silently dropped)", () => {
+    // The fork lands on the stamped reply (index 1); the client's bare assistant
+    // turn (index 2) and the new user turn (index 3) form the tail, so the
+    // client's content RE-BOOKS from the body instead of vanishing into the
+    // seed/tail gap (#9506).
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "assistant", content: "client-side turn content" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
     const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
     assert.ok(v !== null);
-    assert.equal(v.seedCount, 2, "cut at lastAnchorRid=2");
-    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+    assert.equal(v.seedCount, 2, "cut at the stamped reply rid 2");
+    const texts = v.core.map((m) => m.text ?? "");
+    assert.ok(texts.some((t) => t.includes("client-side turn content")), "the client's turn RE-ENTERS via the tail (not silently dropped)");
+    assert.ok(texts.some((t) => t.includes("third")), "the new user turn is in the tail");
 });
 
 test("assemble(#9496): dead fork stamp + LIVE issued anchor -> falls back to the issued anchor AND the fork element re-enters the tail (content re-books, no silent drop)", () => {

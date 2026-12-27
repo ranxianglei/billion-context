@@ -324,32 +324,62 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
     }
 }
 
-/** #9496: STRICT model-reply test — the element IS the protocol's server
- *  reply role (assistant on openai/anthropic/responses, model on google).
- *  Unlike anchorElementIsServerReply this EXCLUDES tool_result carriers
- *  (role "user"/"tool", functionResponse parts, function_call_output items,
- *  reasoning items): those ride the CLIENT side of the conversation, so the
- *  anchor-lost fork must land AFTER the last genuine model reply and let the
- *  tool receipts / new user message form the delta tail. A reply that ends on
- *  a tool-call still carries role "assistant" (the tool_calls ride its
- *  content), so it matches here. */
-function isModelReplyElement(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
+/** #9506: does this element carry a genuine MODEL tool call — openai
+ *  `tool_calls`, anthropic `content[].type:"tool_use"`, google
+ *  `parts[].functionCall`, responses `type:"function_call"`? Tool-call replies
+ *  mint NO res tag (#9036), so the res-stamp fork check alone would skip them;
+ *  this structural test catches the "reply ends on a tool call" case so the
+ *  anchor-lost fork still lands on the last genuine model reply. CLIENT-side
+ *  tool RECEIPTS are NOT tool calls and must not match: openai role:"tool",
+ *  anthropic `tool_result` blocks, google `functionResponse` parts, responses
+ *  `function_call_output` items. The markers are wire-protocol-specific and
+ *  mutually exclusive, so one structural scan covers all four protocols. */
+function isToolCallElement(body: IncrBodySource, span: RawSpan): boolean {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown };
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as {
+            content?: unknown; parts?: unknown; tool_calls?: unknown; type?: unknown;
+        };
         if (el === null || typeof el !== "object") return false;
-        return el.role === (protocol === "google" ? "model" : "assistant");
+        // openai chat: an assistant message carrying tool_calls
+        if (Array.isArray(el.tool_calls) && el.tool_calls.length > 0) return true;
+        // anthropic: a content[] block of type tool_use (NOT tool_result)
+        if (Array.isArray(el.content)) {
+            if (el.content.some((b: unknown) =>
+                b !== null && typeof b === "object" && (b as { type?: unknown }).type === "tool_use"
+            )) return true;
+        }
+        // google: a parts[] entry with functionCall (NOT functionResponse)
+        if (Array.isArray(el.parts)) {
+            if (el.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionCall?: unknown }).functionCall !== undefined
+            )) return true;
+        }
+        // responses: a bare function_call item (no role)
+        if (el.type === "function_call") return true;
+        return false;
     } catch {
         return false;
     }
 }
 
-/** #9496: the index of the LAST model-reply element in the body (the anchor-
- *  lost fork point), or -1 when the body carries no server reply at all (a
- *  first turn / a fresh session — the caller then takes the full parse, the
- *  correct first-booking ruling, NOT a silent fallback). */
-function findLastModelReplyIndex(spans: readonly RawSpan[], body: IncrBodySource, protocol: WireProtocol): number {
+/** #9506: the index of the LAST GENUINE model-reply element in the body (the
+ *  anchor-lost fork point), or -1 when the body carries none. A genuine model
+ *  reply is (a) a TEXT reply carrying the server's res citation tag — the stamp
+ *  egress-record.ts prepends at record time — or (b) a tool-call reply (the
+ *  structural tool_calls/tool_use/functionCall/function_call marker; these mint
+ *  no res tag, #9036). Scanning from the END, the first element matching either
+ *  wins ("whichever hit first"). This deliberately does NOT fork on a bare
+ *  assistant/model element with neither marker: a CLIENT's own assistant turn
+ *  (prefill, injected history, a hardcoded test step) is structurally identical
+ *  to a stamp-stripped model reply, and forking on it served an empty tail that
+ *  silently dropped the client's new content (#9506). With no genuine reply to
+ *  fork on, fork<0 -> the caller full-parses — the safe, non-dropping ruling
+ *  (a first turn / fresh session is the correct first-booking full parse, not a
+ *  silent fallback). */
+function findLastGenuineReplyIndex(spans: readonly RawSpan[], body: IncrBodySource): number {
     for (let i = spans.length - 1; i >= 0; i--) {
-        if (isModelReplyElement(body, spans[i], protocol)) return i;
+        if (extractResTagRid(body, spans[i]) !== undefined) return i;
+        if (isToolCallElement(body, spans[i])) return i;
     }
     return -1;
 }
@@ -634,15 +664,17 @@ export function probeFromScan(opts: {
         // #9496: ANCHOR-LOST. The body carries no <bili-anchor>, but that alone
         // is NOT "the client stripped it" (issue #9496 requirement 1: a first
         // turn, a context reset, an id-reused fresh session, or a #9359 whole
-        // resend all look identical here). The ruling: fork on the LAST
-        // model-reply element and serve only the delta tail after it — the
-        // ledger decides whether this is a true anchor-loss. If the body has NO
-        // model reply at all (a first turn / fresh session), fork<0 -> null ->
-        // the caller full-parses, which is the correct first-booking ruling
-        // (not a silent fallback). Whether the server ever ISSUED an anchor for
-        // this session (lastAnchorRid) is checked in tryAssembleIncrView — the
-        // probe has no ledger access.
-        const forkIndex = findLastModelReplyIndex(view.messageSpans, body, gate.protocol);
+        // resend all look identical here). The ruling: fork on the LAST GENUINE
+        // model reply — a TEXT reply carrying its res stamp, or a tool-call
+        // reply (#9506: NOT a bare assistant element, which a client's own turn
+        // is structurally identical to) — and serve only the delta tail after
+        // it; the ledger decides whether this is a true anchor-loss. If the body
+        // has NO genuine model reply at all (a first turn / fresh session / a
+        // body of only client turns), fork<0 -> null -> the caller full-parses,
+        // the correct non-dropping ruling (not a silent fallback). Whether the
+        // server ever ISSUED an anchor for this session (lastAnchorRid) is
+        // checked in tryAssembleIncrView — the probe has no ledger access.
+        const forkIndex = findLastGenuineReplyIndex(view.messageSpans, body);
         if (forkIndex < 0) return null;
         const forkTailCount = view.total - (forkIndex + 1);
         if (forkTailCount > INCR_MAX_TAIL_ELEMENTS) {
