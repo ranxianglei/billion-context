@@ -220,7 +220,7 @@ export interface FoldDeltaResult {
  * caller has no ledger to seed from and must use `processTurn`. The host gate
  * (prepare-openai) only takes this path on an armed+swapped egress turn.
  */
-export interface ProcessTurnIncrementalInput extends ProcessTurnInput {
+export type ProcessTurnIncrementalInput = ProcessTurnInput & {
   /** The FULL authoritative view (ledger seed + tail) that the decision
    *  nodes (recommend) judge foldability on. Required — without it a
    *  tail-only pass advertises nothing (the tail alone is never
@@ -232,7 +232,7 @@ export interface ProcessTurnIncrementalInput extends ProcessTurnInput {
    *  Omit → assign-refs scans the input (only correct when `messages`
    *  carries the full history). */
   protectedSnapshot?: ProtectedSetSnapshot;
-}
+};
 
 export interface ApplyCompressionInput {
   ranges: {
