@@ -341,7 +341,7 @@ jobs:
   #   - push: PR-only guards skip harmlessly, legs RUN — master gets
   #     a real post-merge test signal (the missing master-push hole, #3197 era)
   test:
-    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, lane-spine-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
+    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, lane-spine-guard, egress-dupwrite-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
     if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
     name: test (${{ matrix.os }}, ${{ matrix.node-version }}, ${{ matrix.shard }})
   # #3143: the suite outgrew one runner — ~656 top-level files (~190k LOC) now
@@ -609,7 +609,7 @@ jobs:
   # leg). They are independent of the proxy test suites, so they run as
   # parallel legs on the same matrix — same commands, off the critical path.
   static-gates:
-    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, lane-spine-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
+    needs: [plan, version-guard, kernel-guard, pi-subagents-guard, lane-guard, lane-spine-guard, egress-dupwrite-guard, docs-sync, docs-coverage, unused-exports, lock-sync, test-import-graph]
     if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (!failure() && !cancelled() && needs.plan.outputs.scope != 'skip' ) }}
     name: static-gates (${{ matrix.os }}, ${{ matrix.node-version }})
     strategy:
@@ -1018,6 +1018,22 @@ jobs:
             export SPINE_APPROVED=1
           fi
           node scripts/lane-spine-guard.mjs
+
+  # #9590 follow-up (owner directive 2026-12-27): the full-duplicate-write
+  # assertion in the egress record seam is FROZEN (AGENTS.md "Egress
+  # duplicate-write assertion freeze"). Hard fail on ANY drift - re-gating,
+  # removal, comment-out, bypass, signature/body edits, or a reintroduced
+  # deltaMode parameter. NO approval hatch (unlike lane-spine-guard above):
+  # a legitimate change needs an owner ruling and must update the pins in
+  # scripts/egress-dupwrite-guard.mjs in the same PR.
+  egress-dupwrite-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: ${{ !contains(github.event.head_commit.message, '[ework:ci-held]') && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Egress dup-write assertion frozen (no re-gate, no bypass)
+        run: node scripts/egress-dupwrite-guard.mjs
   # #1440 P6: mechanical defense against export bloat — fails when a non-entry
   # source file exports a symbol nobody references outside its own file
   # (DEAD = definition line only; INTERNAL_ONLY = own file only). Zero-dep:

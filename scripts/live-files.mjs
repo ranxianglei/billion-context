@@ -225,6 +225,9 @@ export const LIVE_FILES = [
     // rows above. Late addition: #9431 merged without this row, leaving the CI
     // test-leg tripwire red on master; registered under #9435.
     "tests/gate-egress-db-assert-9368.test.ts",
+    // #9591: hash-guard CLI smoke spawns the guard script (zero deps, binds
+    // no ports); zone band is belt-and-braces — the entry is for the tripwire
+    "tests/egress-dupwrite-guard.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
