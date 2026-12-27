@@ -22,12 +22,10 @@ import { logHostEvent } from "./host-log.js";
  *  publishes). */
 export type LoaderFace = { loader?: { entries?: () => Iterable<unknown> } };
 
-type GateContext = CompactionDisableHost & {
-    inject?: (deps: string[], callback: (inner: LoaderFace) => void) => unknown;
-};
+type GateContext = CompactionDisableHost;
 
 export const name = "bili-compaction-gate";
-export const inject: string[] = [];
+export const inject: string[] = ["agentPresets"];
 
 /** Boot-time alarm text for a profile whose host-plane override is gone
  *  (null = the declaration survived, or the row is stock-disabled). */

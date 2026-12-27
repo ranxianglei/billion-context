@@ -199,6 +199,39 @@ test("#7190: ctx.get fallback — the registry is found by service name; a host 
     }
 });
 
+test("#9588: late agentPresets (dsh 0.4.0 async Service.init) — coverage waits via ctx.inject and wraps when the registry arrives", async () => {
+    try {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+        declareDshCompactionActive();
+        let captured: unknown;
+        const registry = {
+            register: async (definition: unknown) => {
+                captured = definition;
+                return async () => {};
+            },
+        };
+        const requested: string[][] = [];
+        const pending: Array<() => void> = [];
+        installRuntimePresetCoverage({
+            inject: (deps, callback) => {
+                requested.push(deps);
+                pending.push(() => callback({ agentPresets: registry }));
+            },
+        });
+        assert.deepEqual(requested, [["agentPresets"]], "the deferred install must wait for the registry service");
+        assert.equal(pending.length, 1);
+        assert.equal(dshCompactionGateTelemetry()?.runtimeWrapped, undefined, "nothing is claimed before the service arrives");
+        pending[0]();
+        assert.equal(dshCompactionGateTelemetry()?.runtimeWrapped, true);
+        await registry.register(presetDefinition([{ name: BASIC }]));
+        assert.equal(((captured as { plugins: Array<{ disabled?: boolean }> }).plugins[0]).disabled, true);
+    } finally {
+        _resetDshCompactionVerdictForTest();
+        _resetDshCompactionGateTelemetryForTest();
+    }
+});
+
 // #7857 review (gate evidence, dsh 0.2.2-rc.5 / cordis 4.1.0): a strict fiber
 // host THROWS on a property no service resolution can back —
 // `cannot get property "agentPresets" without inject` — instead of returning
