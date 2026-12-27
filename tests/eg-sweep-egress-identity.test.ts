@@ -64,14 +64,14 @@ function tablesOf(db: Db): string[] {
         .sort();
 }
 
-const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
+const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_tool_call", "egress_usage", "kv_store", "session_ext", "sessions"];
 const LEGACY_TABLES = ["blocks", "checkpoints", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
 // A1: the table creation gate (fresh eg db = 8 tables; convergence back to 19)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 11 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 9 core+egress tables; a legacy open converges the 11 back in", () => {
     // The egress plane is DEFAULT-ON since the 2026-12-09 owner ruling, and
     // the gate-ON DDL adds the egress_debug table — pin the gate OFF here so
     // this test keeps testing the table gate itself, not the new default.
@@ -87,7 +87,7 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 19 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -95,7 +95,7 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
     }
 });
 
-test("A1b: a fresh LEGACY database is unchanged (all 19 tables, as before this change)", () => {
+test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
     // Gate pinned OFF (see A1): the default-ON egress plane adds egress_debug
     // to a fresh migrate; this test pins the pre-change 19-table shape.
     const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
@@ -104,7 +104,7 @@ test("A1b: a fresh LEGACY database is unchanged (all 19 tables, as before this c
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 19, `legacy fresh db keeps all 19 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -490,7 +490,7 @@ for (const options of [{ debug: false, status: 200 }, { debug: false, status: 42
     });
 }
 
-test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress tables + the evidence table, identity row first request, no big kv blobs", async () => {
+test("B1: fresh eg-mode database after a real pinned lane — the 9 core+egress tables + the evidence table, identity row first request, no big kv blobs", async () => {
     // egress_debug (2026-11-30 owner ruling) is created ONLY under the
     // egress-plane gate — pin the gate on BEFORE the harness creates the
     // fresh DB so the expected table set below is deterministic.
@@ -519,7 +519,7 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
         try {
             const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[])
                 .map((r) => r.name).filter((n) => !n.startsWith("sqlite_")).sort();
-            assert.deepEqual(tables, [...EG_CORE_TABLES, "egress_debug"].sort(), `fresh eg db after real traffic has the 8 core+egress tables + egress_debug (got ${tables.join(", ")})`);
+            assert.deepEqual(tables, [...EG_CORE_TABLES, "egress_debug"].sort(), `fresh eg db after real traffic has the 9 core+egress tables + egress_debug (got ${tables.join(", ")})`);
             // kv: only small config rows; the three big blobs must not exist
             // (kv is the primary; the legacy file is the pre-hydration fallback
             // — assert both paths are dry in eg mode)

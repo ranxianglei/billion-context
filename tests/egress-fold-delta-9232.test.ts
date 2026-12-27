@@ -278,7 +278,7 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
     assert.equal(uRows(st, sid).length, 0, "atomic — nothing was written");
 });
 
-test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) retires via D — the delta declares the same absence the old path retired by", { timeout: 60_000 }, () => {
+test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) is NOT retired — absence-D retired in eg mode (#9516)", { timeout: 60_000 }, () => {
     const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("plain");
     // A stray client-id row lands AFTER the wire turn: no r<rid> kernel id →
     // egressOpLogSource drops it from foldSrc → the old path retired it by
@@ -306,9 +306,14 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         updated: delta.updated,
         ridHighWater: st.egressStateMaxRid?.(sid) ?? 0,
     });
+    // #9516: absence-D is retired in eg mode — retirement flows only through the
+    // kernel's deletedIds. An egressOpLogSource-excluded row (no r<rid> ref, e.g.
+    // an un-echoed tool-call capture) is NO LONGER retired by its own absence;
+    // the old "declare the same absence" behaviour killed the in-flight tool-call
+    // row and is exactly the #9516 regression. It stays in the view instead.
     assert.ok(
-        opsB.some((op) => op.type === "D" && op.end === stray.rid),
-        `the stray row retires (a D run covers rid ${stray.rid})`,
+        !opsB.some((op) => op.type === "D" && op.end === stray.rid),
+        `the stray row is NOT retired (absence-D retired in eg mode, #9516; rid ${stray.rid})`,
     );
     const postView = recordEgressFoldDelta({
         store: st,
@@ -321,7 +326,7 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         nowMs: 2_000,
         truncatedRids: egressTruncationRids(foldState),
     });
-    assert.ok(!postView.some((r) => r.msgid === "c9"), "the stray row is retired from the view");
+    assert.ok(postView.some((r) => r.msgid === "c9"), "the stray row stays in the view (absence-D retired, #9516)");
 });
 
 test("#9232-5: computeFoldDelta commits the SAME state surface the re-render it replaces committed", { timeout: 60_000 }, () => {
@@ -385,9 +390,12 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         assert.equal(i.rid, 3);
         assert.equal(i.after, 0, "the carrier anchors on the system sentinel rid 0");
     }
-    // (c) empty foldSrc: every prev flow row was excluded from the fold input
-    // → the delta retires ALL of them by declared absence (the old path
-    // retired them by absence from the re-rendered view).
+    // (c) empty foldSrc: every prev flow row was excluded from the fold input.
+    // #9516: absence-D is retired in eg mode, so the delta declares NO retirement
+    // here — excluded rows (un-echoed captures, etc.) are no longer retired by
+    // their own absence. Retirement flows only through the kernel's deletedIds
+    // (subtests a/b above, which still pass). The old "retire ALL by absence"
+    // behaviour is exactly what killed the in-flight tool-call row (#9516).
     {
         const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
         const ops = buildFoldDeltaOps({
@@ -399,7 +407,7 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
             updated: [],
             ridHighWater: 0,
         });
-        assert.deepEqual(ops, [{ type: "D", start: 1, end: 2 }], "empty foldSrc retires the whole flow in one D-run");
+        assert.deepEqual(ops, [], "empty foldSrc retires nothing — absence-D retired in eg mode (#9516)");
     }
 });
 

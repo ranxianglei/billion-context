@@ -664,6 +664,24 @@ CREATE TABLE IF NOT EXISTS egress_usage (
 CREATE INDEX IF NOT EXISTS idx_egress_usage_at ON egress_usage (session_id, at, op_seq);
 `;
 
+/** #9516 directive 2 — the compress tool-call flag (9th egress-family
+ *  table): one append-only row per compress call that COMMITTED a fold —
+ *  tool name, status code (0=applied, 1=partial), summary of the fold's
+ *  fields. The egress plane previously kept NO durable record of compress
+ *  success. Never shipped: probe-first, no version bump (same rule as the
+ *  rest of the egress family). */
+const EGRESS_TOOL_CALL_DDL = `-- compress tool-call flag stream for egress-on sessions (#9516).
+CREATE TABLE IF NOT EXISTS egress_tool_call (
+    session_id TEXT NOT NULL,
+    op_seq INTEGER NOT NULL,
+    tool_name TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, op_seq)
+);
+`;
+
 /** egress-mode table creation gate (KDD #25, discussions/7735).
  *  INTERNAL_ONLY — callers pass an object literal (structural typing);
  *  no other module imports the name. */
@@ -851,6 +869,11 @@ export function migrateSchema(db: {
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_usage'")
         .get();
     if (!hasEgressUsage) db.transaction(() => db.exec(EGRESS_USAGE_DDL));
+    // #9516 directive 2: the compress tool-call flag — same probe-first rule.
+    const hasEgressToolCall = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_tool_call'")
+        .get();
+    if (!hasEgressToolCall) db.transaction(() => db.exec(EGRESS_TOOL_CALL_DDL));
     const hasEgressBlockFlow = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_block_flow'")
         .get();

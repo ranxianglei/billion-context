@@ -9,7 +9,7 @@ import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.j
 import { recordCompressCommit } from "./context-analysis.js";
 import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
-import { peekStoredTailView } from "./persist.js";
+import { getStore, peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags, tagEchoStripArmed } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
@@ -48,9 +48,9 @@ export type RewriteCtx = {
 // path uses (loop/core.ts executeProxyTool). compress mutates context
 // (handled by applyRanges); the other three are read-only queries whose result
 // becomes a text block replacing the intercepted tool_use.
-export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx): ProxyToolResult {
+export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx, callId?: string): ProxyToolResult {
     if (toolName === COMPRESS_TOOL_NAME) {
-        return applyRanges(parseCompressInput(args), ctx);
+        return applyRanges(parseCompressInput(args, callId), ctx);
     }
     if (toolName === "decompress") {
         return resolveDecompress(args, ctx);
@@ -2109,10 +2109,54 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     config: ctx.config,
                     core: ctx.core,
                     receiptText: msg,
+                    // #9516 (review W1): pair the receipt with THIS call's
+                    // ledger row when the dispatching lane knows the tool-call
+                    // id (several compress calls in one response each get their
+                    // own receipt). Id-less dispatches (internal/preflight folds)
+                    // keep the newest-compress-row scan.
+                    triggerToolCallId: parsed.callId,
                 });
             } catch (bookErr) {
                 markEgressRecordingFault(bookErr);
                 throw bookErr;
+            }
+            // #9516 directive 2: flag this compress call on the egress plane —
+            // append-only row: tool name, status code (0=applied, 1=partial),
+            // summary of the fold's fields. The plane previously kept NO durable
+            // record of compress success (only the receipt text the model sees).
+            // Rule 0: a flag-write failure is logged loudly, never silent — but
+            // the fold is already committed by this point, so the flag write is
+            // best-effort telemetry (see the catch below): it must NOT rewrite
+            // the committed outcome into an in-band compress failure.
+            const flagStore = getStore()?.egressOpLogStore();
+            if (flagStore) {
+                const partial = dropped !== "" || r.errors.length > 0;
+                // #9516 (review W2): the flag is telemetry for an ALREADY-COMMITTED
+                // fold. A flag-write failure must NOT turn the committed fold into a
+                // reported compress failure — the outer catch below would emit an
+                // in-band "[Compression FAILED]" receipt and arm the compress
+                // breaker, lying to the model about a fold that actually succeeded.
+                // Rule 0: log it loudly (never silent), but the compress outcome is
+                // already decided by the committed fold; telemetry must not rewrite it.
+                try {
+                    flagStore.egressToolCallAppend(ctx.session.id, [
+                        {
+                            toolName: "compress",
+                            statusCode: partial ? 1 : 0,
+                            summary: {
+                                outcome: partial ? "partial" : "applied",
+                                blocksCreated: r.blocksCreated,
+                                tokensCompressed: r.tokensCompressed,
+                                errors: r.errors.length,
+                                dropped: dropped !== "",
+                            },
+                        },
+                    ]);
+                } catch (flagErr) {
+                    ctx.log(`[acp-proxy: compress fold committed but the egress compress-flag write FAILED for session ${ctx.session.id} — flag NOT written, compress outcome unaffected (#9516): ${String(flagErr)}]`);
+                }
+            } else {
+                ctx.log(`[acp-proxy: compress fold committed but NO egress op-log store for session ${ctx.session.id} — compress flag NOT written (#9516)]`);
             }
         }
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
@@ -2150,13 +2194,13 @@ export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx, call.id).text);
 }
 
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
     return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
         ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx, call.id).text);
 }
 
 function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {

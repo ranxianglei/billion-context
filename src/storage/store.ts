@@ -76,6 +76,13 @@ import {
     type EgressUsageRow,
 } from "./egress-usage.js";
 import {
+    egressToolCallAppend,
+    egressToolCallDelete,
+    egressToolCallRows,
+    type EgressToolCallInput,
+    type EgressToolCallRow,
+} from "./egress-tool-call.js";
+import {
     PROXY_STATE_KEY,
     readProxyState,
     writeProxyState,
@@ -3136,6 +3143,8 @@ export class UnifiedStore {
             this.deleteEgressBlockOps(sessionId);
             // egress_usage event stream + its materialized stats row.
             egressUsageDelete(this.db, sessionId);
+            // #9516 directive 2: the compress tool-call flag stream.
+            egressToolCallDelete(this.db, sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, USAGE_STAT_KEY);
             // #9413: the proxy-state snapshot row rides the same session.
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, PROXY_STATE_KEY);
@@ -3151,6 +3160,17 @@ export class UnifiedStore {
 
     egressUsageRows(sessionId: string): EgressUsageRow[] {
         return egressUsageRows(this.db, sessionId);
+    }
+
+    /** #9516 directive 2: the compress tool-call flag (9th egress table) —
+     *  append-only rows recording each committed compress fold with its
+     *  status code and a summary of the fold's fields. */
+    egressToolCallAppend(sessionId: string, calls: readonly EgressToolCallInput[]): number {
+        return egressToolCallAppend(this.db, sessionId, calls);
+    }
+
+    egressToolCallRows(sessionId: string): EgressToolCallRow[] {
+        return egressToolCallRows(this.db, sessionId);
     }
 
     /** The materialized stats row (session_ext "usage:stats", <=1024 chars —

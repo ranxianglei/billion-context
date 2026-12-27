@@ -19,10 +19,11 @@
  * dropRedundantFoldCarriers (#9373), moved here so both the booking and the
  * plugin handler share one implementation with no import cycle.
  */
-import { type CompressionCore, type Config, type CoreMessage } from "acp-kernel";
+import { type CompressionCore, type Config, type CoreMessage, COMPRESS_TOOL_NAME } from "acp-kernel";
+import { normalizeToolName } from "./tool-ring.js";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
+import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta, type EgressSourceMsg } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import {
@@ -155,6 +156,13 @@ export function bookEgressCompressFold(args: {
     core: CompressionCore;
     /** The compress receipt text; the fresh anchor tag is appended here (#9076). */
     receiptText: string;
+    /** #9516 (review W1): the tool-call id of THIS fold's trigger, when the
+     *  dispatching lane knows it. With it, the receipt pairs EXACTLY with the
+     *  ledger row carrying that toolCallId — several compress calls in one
+     *  response each get their own receipt (the newest-row scan alone would
+     *  pair every fold with the LAST call's row, leaving the others' results
+     *  unmatched and the model re-issuing them — the #9516 loop). */
+    triggerToolCallId?: string;
 }): string {
     const { session, core } = args;
     let receiptText = args.receiptText;
@@ -229,6 +237,115 @@ export function bookEgressCompressFold(args: {
         foldDelta.inserted,
         session.metadata.compressChannel,
     );
+    // #9516 directive 3: the compress receipt IS the tool result of the
+    // compress call — every tool result is booked like any other message,
+    // and the fold is where THIS one is born (host-side, mid-turn). Without
+    // booking it the receipt is the #9076 anchor element and the client's
+    // cut drops it: the model would see its own tool-call with no result and
+    // re-issue compress (the WS leg's 45s loop). Book it right after the
+    // tool-call row so the pair [tool-call, tool-result] lands whole.
+    const preFoldRows = foldStore.egressStateView(session.id);
+    let toolCallRow: { rid?: number; bytes: string } | undefined;
+    // #9516 (review W1): when this fold's trigger carries its tool-call id,
+    // pair EXACTLY with that row. No scan fallback: a trigger id matching no
+    // row means the capture never happened — loud skip below (rule 0: never
+    // silent, never guess a different call's row).
+    const triggerId =
+        typeof args.triggerToolCallId === "string" && args.triggerToolCallId !== ""
+            ? args.triggerToolCallId
+            : undefined;
+    for (let i = preFoldRows.length - 1; i >= 0; i--) {
+        const row = preFoldRows[i]!;
+        if (typeof row.rid !== "number" || row.rid < 1) continue;
+        let parsed: { contentType?: unknown; toolName?: unknown; toolCallId?: unknown };
+        try {
+            parsed = JSON.parse(row.bytes);
+        } catch {
+            continue;
+        }
+        if (parsed.contentType !== "tool-call") continue;
+        if (triggerId !== undefined && parsed.toolCallId !== triggerId) continue;
+        // #9516 (review C1): pair the receipt with the COMPRESS tool-call row
+        // specifically, not just any tool-call row. A multi-tool response (e.g.
+        // [compress, bash]) books EACH tool_use as its own tool-call row; a scan
+        // that grabs the last tool-call row of ANY tool would anchor the compress
+        // receipt after a different tool's row — pairing compress's result text
+        // with the WRONG toolCallId. The model then sees an unmatched compress
+        // tool_use and re-issues it (the exact #9516 loop). Match the canonical
+        // compress name (bare or MCP dialect), the same rule plugin.ts's compress
+        // scan uses.
+        const rowToolName = typeof parsed.toolName === "string" ? parsed.toolName : "";
+        if (normalizeToolName(rowToolName) !== COMPRESS_TOOL_NAME) continue;
+        toolCallRow = row;
+        break;
+    }
+    const receiptInserted: Array<{ afterId: string | null; message: EgressSourceMsg }> = [...foldInserted];
+    // #9516: the receipt pairs with the compress tool-call row. If THIS fold
+    // retires that row — the kernel's deletedIds claims it (e.g. an orphan
+    // tool-call stripped during a non-pinned fold's re-render) — there is no
+    // live row to pair with, and anchoring the receipt after it would dangle
+    // (egressReplay: "insert anchor rid N missing"). The live-flow case (the
+    // tool-call survives the fold — verified for the pinned first-user target
+    // in e2e-native-opencode) books the receipt; the retired case skips it
+    // loudly. Rule 0: never silent.
+    const toolCallFlowId =
+        toolCallRow !== undefined && typeof toolCallRow.rid === "number" ? `r${toolCallRow.rid}` : undefined;
+    const toolCallRetired =
+        toolCallFlowId !== undefined && foldDelta.deletedIds.some((id) => id === toolCallFlowId);
+    if (toolCallRow !== undefined && typeof toolCallRow.rid === "number" && !toolCallRetired) {
+        let toolCallId: string | undefined;
+        try {
+            toolCallId = JSON.parse(toolCallRow.bytes).toolCallId;
+        } catch {
+            toolCallId = undefined;
+        }
+        if (typeof toolCallId !== "string" || toolCallId === "") {
+            // #9516 (review N4): the compress tool-call row carries no
+            // toolCallId — the booked tool-result cannot pair with its call on
+            // the wire. Book anyway (skipping would dangle the #9076 anchor and
+            // re-open the #9516 loop), but make the degraded pairing loud
+            // (rule 0: never silent). Generation capture always sets it
+            // (handoff-response.ts), so this path is near-impossible in
+            // practice — the warn is the tripwire if that ever stops being true.
+            loggerLog(
+                "warn",
+                `[${session.id}] [egress-fold] compress tool-call row r${toolCallRow.rid} carries no toolCallId — receipt booked as bili_receipt_${toolCallRow.rid} with UNPAIRED tool result (#9516 review N4)`,
+            );
+        }
+        receiptInserted.push({
+            afterId: `r${toolCallRow.rid}`,
+            message: {
+                id: `bili_receipt_${toolCallId ?? toolCallRow.rid}`,
+                role: "tool",
+                contentType: "tool-result",
+                toolCallId,
+                text: receiptText,
+                direction: "res",
+            } as unknown as EgressSourceMsg,
+        });
+    } else if (toolCallRow !== undefined) {
+        // The tool-call row exists but this fold retired it — no live row to
+        // pair the receipt with. Booking would dangle the anchor; skip loudly.
+        loggerLog(
+            "warn",
+            `[${session.id}] [egress-fold] compress fold retired its own tool-call row (r${toolCallRow.rid}) via kernel deletedIds — receipt NOT booked; no live row to pair (#9516)`,
+        );
+    } else {
+        // #9516 rule 0: make the skip visible (never silent). The receipt
+        // returns unbooked (prior behavior). In PROXY mode this is the
+        // EXPECTED shape, not an anomaly: the compress call is ephemeral
+        // (KDD #7 — no tool-call row is booked; the carrier rides the fold),
+        // so there is simply nothing to pair — log at info, not warn. In
+        // plugin mode a block-creating fold with no compress tool-call row IS
+        // abnormal (the pair should exist) — keep the loud warn.
+        const proxyMode = session.metadata.compressChannel !== "plugin";
+        loggerLog(
+            proxyMode ? "info" : "warn",
+            triggerId !== undefined
+                ? `[${session.id}] [egress-fold] compress fold created blocks but NO ledger row carries trigger toolCallId ${triggerId} — receipt NOT booked; no fallback to a different call's row (#9516 review W1, rule 0: never guess)${proxyMode ? " (proxy mode: ephemeral compress call, expected — KDD #7)" : ""}`
+                : `[${session.id}] [egress-fold] compress fold created blocks but no compress tool-call row was found to pair the receipt with — receipt NOT booked (#9516)${proxyMode ? " (proxy mode: ephemeral compress call, expected — KDD #7)" : ""}`,
+        );
+    }
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level
     // full-duplicate assertion has no view to inspect and is
@@ -239,7 +356,7 @@ export function bookEgressCompressFold(args: {
         sessionId: session.id,
         foldSrc,
         deletedIds: foldDelta.deletedIds,
-        inserted: foldInserted,
+        inserted: receiptInserted,
         updated: foldDelta.updated,
         systemText,
         nowMs: Date.now(),

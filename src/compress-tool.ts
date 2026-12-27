@@ -588,7 +588,11 @@ export function parseCompressInput(input: unknown, callId?: string, options: { q
         // so it needs the explicit kind arm.
         note(`[acp-compress-input] partial: ${parsed.ranges.length} range(s) applied, ${parsed.diagnostics.invalidItems} rejected (kind=${parsed.diagnostics.kind}) reasons=[${(parsed.diagnostics.invalidReasons ?? []).join(" | ")}]`);
     }
-    return { ranges: parsed.ranges, diagnostics: parsed.diagnostics };
+    // #9516 (review W1): carry the trigger's tool-call id through so the fold
+    // booking pairs the receipt with THIS call's ledger row — the newest-row
+    // scan alone pairs every fold with the LAST compress row when the model
+    // issued several compress calls in one response.
+    return { ranges: parsed.ranges, diagnostics: parsed.diagnostics, callId };
 }
 
 // #1439: shared by the streaming Responses adapter AND the non-streaming JSON

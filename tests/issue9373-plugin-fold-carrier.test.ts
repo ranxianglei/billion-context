@@ -194,8 +194,13 @@ test("#9373 wiring tripwire: the fold booking filters through the channel stamp,
         /dropRedundantFoldCarriers\(\s*foldDelta\.inserted,\s*session\.metadata\.compressChannel/,
         "the fold booking (egress-fold-booking.ts) must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel)",
     );
-    // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier)
-    assert.match(booking, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
+    // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier).
+    // #9516: the booked set is now `receiptInserted` — the filtered `foldInserted`
+    // plus the compress tool-result (receipt) row, booked so the fold's tool-call
+    // pairs with its result on the egress plane. The mechanism is unchanged: the
+    // receipt EXTENDS the filtered set (`[...foldInserted]`), never the raw delta.
+    assert.match(booking, /inserted:\s*receiptInserted/, "recordEgressFoldDelta must receive inserted: receiptInserted (the filtered foldInserted + the booked compress receipt, #9516)");
+    assert.match(booking, /=\s*\[\s*\.\.\.foldInserted\s*\]/, "receiptInserted must be seeded from the FILTERED foldInserted, never the raw delta (#9516)");
     assert.doesNotMatch(booking, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
 
     // #9501: the plugin handler must NOT book a fold inline anymore — the

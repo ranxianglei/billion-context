@@ -1588,8 +1588,9 @@ export function buildFoldDeltaOps(args: {
     // to a foldSrc row by id: flow rows were re-keyed to `r<own rid>` by
     // stampFlowNumbers, carriers keep their msgid. A prev row with NO
     // foldSrc counterpart was EXCLUDED from the fold input (client-id rows,
-    // un-echoed captures) — the old path retired it by absence from the
-    // re-rendered view; the delta declares the same absence.
+    // un-echoed captures) — since #9516 directive 1 those rows are NOT retired
+    // by absence (the old absence-D rule silently deleted in-flight tool-call
+    // rows); retirement is the kernel's explicit deletedIds claim alone.
     const foldSrcIds = new Set(args.foldSrc.map((m) => m.id));
 
     // rid frontier — max(highWater, max prev rid). diffEgressView RENUMBERS
@@ -1636,7 +1637,17 @@ export function buildFoldDeltaOps(args: {
         const isSystem = r.msgid === EGRESS_SYSTEM_MSGID;
         const flowId = `r${r.rid}`;
         const rowFoldSrcId = foldSrcIds.has(flowId) ? flowId : foldSrcIds.has(r.msgid) ? r.msgid : undefined;
-        const deleted = !isSystem && (rowFoldSrcId === undefined ? true : deletedIdSet.has(rowFoldSrcId));
+        // #9516 directive 1: absence-D is RETIRED on the egress plane. A prev
+        // row with NO foldSrc counterpart — an un-echoed capture such as an
+        // in-flight tool-call row still awaiting its result — is NO LONGER
+        // retired by its absence from the re-rendered view. Retirement is the
+        // kernel's explicit deletedIds claim ALONE. The old absence rule
+        // silently deleted the compress tool-call row at fold time, stranding
+        // the tool-call/result pair so the model never saw its own result and
+        // re-issued compress (the WS leg's 45s loop). Rows the kernel really
+        // folded are in foldSrc (rowFoldSrcId defined) and retire via
+        // deletedIdSet exactly as before; separators/carriers are unaffected.
+        const deleted = !isSystem && rowFoldSrcId !== undefined && deletedIdSet.has(rowFoldSrcId);
         if (deleted) {
             if (runStart === null) { runStart = r.rid as number; runEnd = r.rid as number; }
             else runEnd = r.rid as number;
@@ -1776,9 +1787,29 @@ export function recordEgressFoldDelta(args: {
         const storedBlocks = args.store.egressBlockView(args.sessionId);
         const birthed = (args.blockLedger.state.blocks ?? []).filter((b) => !storedBlocks.has(b.blockId));
         if (birthed.length > 0 && !ops.some((op) => op.type === "D")) {
-            throw new EgressInvariantFaultError(
-                `#9414: fold birthed ${birthed.length} block(s) (${birthed.slice(0, 3).map((b) => b.blockId).join(", ")}${birthed.length > 3 ? ", …" : ""}) but the delta retired no ledger rows (no D op) — the blocks' coverage does not match the rid-keyed flow. Refusing to write orphaned blocks; the fold's message view diverged from the ledger's normed flow.`,
-            );
+            // #9516: a fold whose target is PROTECTED (e.g. the first-user
+            // pin, kernel/src/prune.ts) retires NO rows — the kernel's
+            // re-render keeps the pinned message, so deletedIds is empty. With
+            // absence-D retired (directive 1) there is then no D op, yet the
+            // birthed block is NOT orphaned: its coverage is still live in the
+            // ledger. Only a TRUE divergence (coverage gone from the flow)
+            // must fail loud. A block with no resolvable coverage claim
+            // (unattested) keeps the original guard.
+            const liveRids = new Set<number>();
+            for (const r of prev) if (typeof r.rid === "number" && r.rid >= 1) liveRids.add(r.rid);
+            const coverageSurvived = birthed.every((b) => {
+                const ranges = (b as { coveredRanges?: Array<{ start: number; end: number }> }).coveredRanges;
+                if (!ranges || ranges.length === 0) return false;
+                return ranges.some((cr) => {
+                    for (let rid = cr.start; rid <= cr.end; rid++) if (liveRids.has(rid)) return true;
+                    return false;
+                });
+            });
+            if (!coverageSurvived) {
+                throw new EgressInvariantFaultError(
+                    `#9414: fold birthed ${birthed.length} block(s) (${birthed.slice(0, 3).map((b) => b.blockId).join(", ")}${birthed.length > 3 ? ", …" : ""}) but the delta retired no ledger rows (no D op) — the blocks' coverage does not match the rid-keyed flow. Refusing to write orphaned blocks; the fold's message view diverged from the ledger's normed flow.`,
+                );
+            }
         }
     }
     try {
