@@ -10,8 +10,12 @@
 //   1. Context overflow — an upstream rejected a request as too long. bili logs
 //      these as a 4xx/5xx upstream response carrying a provider-specific marker;
 //      the host-side CONTEXT_WINDOW_EXCEEDED code never lands in bili.log, so we
-//      mirror the kernel's CONTEXT_OVERFLOW_PATTERNS (src/util.ts) — deliberately
-//      specific markers that do not false-positive on normal content.
+//      mirror the English subset of the kernel's CONTEXT_OVERFLOW_PATTERNS
+//      (src/util.ts) — deliberately specific markers that do not false-positive on
+//      normal content (the CJK relay-gateway family stays a kernel self-heal concern).
+//      Caveat: relay.ts logs only the first 600 chars of an upstream body, so a marker
+//      beyond char 600 never reaches bili.log (the kernel sees the full body) — an
+//      inherent limit of any log-based check, not specific to this one.
 //
 //   2. Context runaway — peak nudge usage% (tokenCount / window) far above the
 //      window. Observed band (2026-12-27 gate): healthy lanes peak <=800% (pi),
@@ -47,7 +51,13 @@ function valueOf(flag) {
   const eq = flag + "=";
   for (const a of args) if (a.startsWith(eq)) return a.slice(eq.length);
   const i = args.indexOf(flag);
-  if (i >= 0 && i + 1 < args.length) return args[i + 1];
+  if (i >= 0) {
+    if (i + 1 >= args.length) {
+      console.error("compress-health-assert.mjs: " + flag + " requires a value");
+      process.exit(2);
+    }
+    return args[i + 1];
+  }
   return undefined;
 }
 const JSON_OUT = args.includes("--json");
@@ -60,7 +70,7 @@ function numOpt(flag, dflt) {
   const raw = valueOf(flag);
   if (raw === undefined) return dflt;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) {
+  if (raw.trim() === "" || !Number.isFinite(n) || n < 0) {
     console.error("usage: compress-health-assert.mjs <bili.log> [--json] [--max-usage-pct N] [--max-rejects N]");
     console.error(flag + " must be a non-negative number, got: " + raw);
     process.exit(2);
@@ -83,10 +93,13 @@ if (logSize(logFile) === 0) {
   process.exit(2);
 }
 
-// Overflow markers mirror the kernel's CONTEXT_OVERFLOW_PATTERNS (src/util.ts) —
-// deliberately specific so they cannot match ordinary log content.
+// Overflow markers are the ENGLISH SUBSET of the kernel's CONTEXT_OVERFLOW_PATTERNS
+// (src/util.ts carries 27 patterns; the remainder are CJK relay-gateway markers —
+// a kernel self-heal concern, not a gate-canary one, since gate upstreams are
+// sglang and emit the English markers below). Deliberately specific so they cannot
+// match ordinary log content.
 const OVERFLOW_MARKER_RE =
-  /context_length_exceeded|context_window_exceeded|context length exceeded|maximum context length|max context length|longer than the model'?s context length|exceeds the context window|out of room in the model|exceeded model token limit|prompt is too long|prompt_too_long|prompt_is_too_long|request_too_large|token limit exceeded|exceeds the maximum number of tokens|exceed[_ ]?context[_ ]?size/gi;
+  /context_length_exceeded|context_window_exceeded|context length exceeded|maximum context length|max context length|maximum context size|context_limit|longer than the model'?s context length|exceeds the context window|out of room in the model|exceeded model token limit|prompt is too long|prompt_too_long|prompt_is_too_long|request_too_large|token limit exceeded|exceeds the maximum number of tokens|exceed[_ ]?context[_ ]?size/gi;
 let overflow = 0;
 for (const _m of logMatches(logFile, OVERFLOW_MARKER_RE)) overflow++;
 let refusals = 0;

@@ -147,6 +147,11 @@ if [ -n "${GATE_MARATHON_CHUNKS:-}" ]; then RUN+=(-e GATE_MARATHON_CHUNKS="$GATE
 # GATE_COMPRESS_CHUNKS: the compress-health canary's marathon length (default 48).
 # Unset = falls back to GATE_MARATHON_CHUNKS (then 48), so a fast run bounds it too.
 if [ -n "${GATE_COMPRESS_CHUNKS:-}" ]; then RUN+=(-e GATE_COMPRESS_CHUNKS="$GATE_COMPRESS_CHUNKS"); fi
+# GATE_COMPRESS_MAX_USAGE_PCT: the canary's peak-usage% ceiling (default 1000 = 10x the
+# window). usage% is window-relative and the gate shrinks windows aggressively, so this
+# is the escape hatch when a healthy lane under a tiny window would otherwise spike past
+# the absolute bound. Env-only, like its MARATHON_CHUNKS / COMPRESS_CHUNKS siblings.
+if [ -n "${GATE_COMPRESS_MAX_USAGE_PCT:-}" ]; then RUN+=(-e GATE_COMPRESS_MAX_USAGE_PCT="$GATE_COMPRESS_MAX_USAGE_PCT"); fi
 if [ "$NETWORK" = "bridge" ]; then
   RUN+=(--add-host=host.docker.internal:host-gateway)
 else

@@ -134,7 +134,7 @@ if (AGENTS.includes("dsh-google"))
 if (AGENTS.includes("dsh-proxy"))
   console.log("[dsh-proxy] NOTE proxy-mode contrast lane (#3475): same dsh host WITHOUT the billion-context bundle, driving the /bili/ prefix door (proxy mode, acp_summary carrier) — contrasts the native plugin lane in one script.");
 if (AGENTS.includes("compress-health"))
-  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration, plus the bili.log compression-health canary (compress-health-assert.mjs: context overflow / runaway usage% / refusal loops the DB assertions cannot see). This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary.");
+  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration, plus the bili.log compression-health canary (compress-health-assert.mjs: context overflow / runaway usage% / refusal loops the DB assertions cannot see). This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary. The usage% ceiling is tunable via GATE_COMPRESS_MAX_USAGE_PCT (default 1000 = 10x the window; the gate shrinks windows aggressively).");
 const TMO = Number(process.env.GATE_TURN_TIMEOUT_MS || 300_000);
 const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
@@ -1119,7 +1119,14 @@ async function runLane(agent, recipe) {
     // usage% ceiling is window-policy dependent (the gate shrinks windows
     // aggressively), so it is tunable per run via GATE_COMPRESS_MAX_USAGE_PCT.
     const chMaxUsage = process.env.GATE_COMPRESS_MAX_USAGE_PCT;
-    if (chMaxUsage) chArgs.push("--max-usage-pct", chMaxUsage);
+    if (chMaxUsage !== undefined && chMaxUsage !== "") {
+      const chUsageN = Number(chMaxUsage);
+      if (!Number.isFinite(chUsageN) || chUsageN < 0) {
+        console.error("[compress-health] GATE_COMPRESS_MAX_USAGE_PCT must be a non-negative number, got " + JSON.stringify(chMaxUsage) + " - refusing to silently disable the canary (the child's exit 2 would be read as SKIP)");
+        process.exit(2);
+      }
+      chArgs.push("--max-usage-pct", chMaxUsage);
+    }
     // refusal count scales with workload (attempts ~ marathon chunks); a fixed
     // ceiling would false-positive a long canary, so scale it (floor 60).
     if (marathonChunks > 0) chArgs.push("--max-rejects", String(Math.max(60, Math.ceil(marathonChunks * 1.5))));
@@ -1130,7 +1137,7 @@ async function runLane(agent, recipe) {
         const j = JSON.parse(chA.stdout);
         const fails = (j.checks || []).filter((c) => !c.pass);
         chSummary = j.verdict + " (peakUsage=" + j.peakUsagePct + "%, refusals=" + j.compressRefusals + ", overflow=" + j.overflow + ")" + (fails.length ? " - " + fails.map((c) => c.name).join("; ") : "");
-      } catch {}
+      } catch { chSummary = "unparseable verdict: " + ((chA.stderr || "").trim().slice(0, 200) || "(no stderr)"); }
       record(agent, "compression health (bili.log: overflow / usage / refusal loop)", chA.status === 0, chSummary.slice(0, 300));
     }
   }

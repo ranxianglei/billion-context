@@ -198,7 +198,7 @@ node scripts/gate/plugin-lanes.mjs
   `GATE_SNAPBASE`(on 值:P/R 车道 bili 打开 egress plane——pi phase-4 马拉松
   判定的前提;缺省 = 与旧 gate 字节等价)、
   `PLUGIN_LANES_WORK`(工件目录,默认 `./plugin-lanes/`)可调
-- `compress-health` 是专用的长上下文压缩哨兵车道(默认开启,在 `GATE_AGENTS` 内):复用可靠的 opencode v1 宿主,但跑更长的马拉松——`GATE_COMPRESS_CHUNKS`(默认 48,对比 opencode 的 36;未设回退 `GATE_MARATHON_CHUNKS`,再回退 48)把会话压过窗口很远处,egress plane 必须持续入账折叠。判定走共享的 phase-4 判定(`egress-db-assert.mjs` + 通用 eg-mode 校准,加 bili.log 压缩健康哨兵(compress-health-assert.mjs:上下文溢出/usage% 失控/拒绝循环——DB 断言看不到的)。`GATE_COMPRESS_CHUNKS` 非整数或为零会快速失败(不静默跳过);调低至 12 以下会翻成 `marathonFast`(折叠地板 5→1),削弱哨兵。
+- `compress-health` 是专用的长上下文压缩哨兵车道(默认开启,在 `GATE_AGENTS` 内):复用可靠的 opencode v1 宿主,但跑更长的马拉松——`GATE_COMPRESS_CHUNKS`(默认 48,对比 opencode 的 36;未设回退 `GATE_MARATHON_CHUNKS`,再回退 48)把会话压过窗口很远处,egress plane 必须持续入账折叠。判定走共享的 phase-4 判定(`egress-db-assert.mjs` + 通用 eg-mode 校准,加 bili.log 压缩健康哨兵(compress-health-assert.mjs:上下文溢出/usage% 失控/拒绝循环——DB 断言看不到的)。`GATE_COMPRESS_CHUNKS` 非整数或为零会快速失败(不静默跳过);调低至 12 以下会翻成 `marathonFast`(折叠地板 5→1),削弱哨兵。usage% 上限依赖窗口策略(gate 会激进缩窗),`GATE_COMPRESS_MAX_USAGE_PCT`(默认 1000=窗口的 10 倍)可按次运行调它——非数值会快速失败(不静默跳过)。
 - dsh 车道:`GATE_DSH_VERSION`(每车道自装 `@deepseek-ai/dsh@<v>`,默认
   latest——系统 dsh 可能太旧且全局 billion-context 会遮蔽候选 bundle)、
   `GATE_OUTPUT_TOKENS`(输出预算:bili.json 预留 + dsh cordis maxTokens,
