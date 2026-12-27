@@ -16,9 +16,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const POOL = 5;
+// CI runners are 4 vCPU at --test-concurrency 4; override with CI_MEASURE_POOL
+// on wider machines (solo-ish per-file times are the right LPT input — pool
+// contention only blurs the ranking, and totals rescale via the CI timeline).
+const POOL = Number(process.env.CI_MEASURE_POOL || 4);
 const PER_FILE_TIMEOUT_MS = 150_000;
-const PRELOAD_ARGS = ["--import", "./tests/preload-storage-baseline.mjs", "--import", "./tests/preload-zone-slot.mjs", "--import", "tsx"];
+// Must match scripts/run-ci-tests.mjs PRELOAD_ARGS exactly — a drifted preload
+// chain measures a different process shape than CI runs (test-env + egress-store
+// were missing here once and skewed every weight).
+const PRELOAD_ARGS = ["--import", "./tests/preload-storage-baseline.mjs", "--import", "./tests/preload-test-env.mjs", "--import", "./tests/preload-zone-slot.mjs", "--import", "tsx", "--import", "./tests/preload-egress-store.mjs"];
 
 const files = readdirSync(join(ROOT, "tests"))
     .filter((f) => f.endsWith(".test.ts"))
