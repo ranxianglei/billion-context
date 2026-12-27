@@ -118,6 +118,17 @@ test("max-rejects flag is reflected in the verdict fields", () => {
   assert.equal(out.status, 1);
 });
 
+test("the gate wiring forwards the usage% knob end-to-end (env -> docker -> child arg)", () => {
+  // MAJOR-1 / MINOR-2 both lived in this wiring layer; pin it so a future edit
+  // cannot silently drop the knob (source-grep test pattern, cf. gate-claude-identity).
+  const pl = readFileSync(new URL("../scripts/gate/plugin-lanes.mjs", import.meta.url), "utf8");
+  assert.ok(pl.includes("GATE_COMPRESS_MAX_USAGE_PCT"), "plugin-lanes.mjs must read GATE_COMPRESS_MAX_USAGE_PCT");
+  assert.ok(pl.includes('chArgs.push("--max-usage-pct", chMaxUsage)'), "plugin-lanes.mjs must pass --max-usage-pct to the canary child");
+  // bili-gate.sh must forward the env into the container, else a host-set knob is a silent no-op.
+  const gate = readFileSync(new URL("../scripts/gate/bili-gate.sh", import.meta.url), "utf8");
+  assert.ok(gate.includes("GATE_COMPRESS_MAX_USAGE_PCT"), "bili-gate.sh must forward GATE_COMPRESS_MAX_USAGE_PCT into docker run");
+});
+
 test("the container gate ships the canary (Dockerfile COPY + LIVE_FILES)", () => {
   // plugin-lanes.mjs spawns ./compress-health-assert.mjs; the container gate runs
   // from /gate-tools (COPY'd, not cloned), so a missing COPY line breaks the spawn
