@@ -256,8 +256,25 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             }
         }
         // #3756 snapshot render + #7439 live rid stamp.
-        let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
-        renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
+        const stampInput = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        let renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, stampInput, undefined, { incrementalResend: incrView !== undefined });
+        // #9493: the stamp is a positional 1:1 map over its input. When its
+        // input IS `msgs` (the normal path — maybeSnapshotView only hands
+        // back a different array when a live snapshot render fired), flow
+        // the stamped ids back into the array in place. `msgs` is the very
+        // array `originalMessages` and the responses projection reference,
+        // and the wire reconstruction reconciles projection↔core BY ID:
+        // without this sync every projection msg stays on the codec's ""
+        // marker while every core msg carries r<rid>, so each client
+        // message fails the id match and is sent a SECOND time (phantom
+        // image copies, split parts). Id-only, in place — the kernel
+        // mutates its own copies of renderMsgs afterwards, so object
+        // identity must not leak between the two views.
+        if (stampInput === msgs) {
+            for (let i = 0; i < msgs.length && i < renderMsgs.length; i++) {
+                if (msgs[i]!.id !== renderMsgs[i]!.id) msgs[i]!.id = renderMsgs[i]!.id;
+            }
+        }
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));

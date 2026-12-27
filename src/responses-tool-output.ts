@@ -35,19 +35,32 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
     // The layout supplies exact source ownership, including duplicate images.
     // Keep it on the core while it survives rendering; never guess ownership
     // later from text equality or the first image in a multipart carrier.
-    const byId = new Map(projection.msgs.map(message => [message.id, message]));
+    // #9493: address the produced msgs POSITIONALLY, never by id. On the
+    // egress plane the codec mints no ids (KDD #28) — every projection msg
+    // carries the "" marker, so an id-keyed map collapses every slot's
+    // bindings onto one message. The codec emits each slot's produced msgs
+    // contiguously in msgs order, so a cursor over the layout, advanced by
+    // the slot's produced count (coreIds/coreId — exact even when the ids
+    // themselves are unusable), addresses them exactly.
+    let cursor = 0;
     for (const slot of projection.layout) {
+        const produced = slot.coreIds ? slot.coreIds.length : ("coreId" in slot ? 1 : 0);
+        if (produced === 0) continue;
         const source = slot.original;
-        if (source.role !== "user" || !Array.isArray(source.content)) continue;
-        const parts = source.content as ResponseContentPart[];
-        if (!parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) continue;
-        const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
         const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
-        if (ids.length !== emitted.length) continue;
-        ids.forEach((id, index) => {
-            const message = byId.get(id) as PartBoundMessage | undefined;
-            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
-        });
+        if (source.role === "user" && Array.isArray(source.content) && ids.length === produced) {
+            const parts = source.content as ResponseContentPart[];
+            if (parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) {
+                const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
+                if (ids.length === emitted.length) {
+                    ids.forEach((id, index) => {
+                        const message = projection.msgs[cursor + index] as PartBoundMessage | undefined;
+                        if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
+                    });
+                }
+            }
+        }
+        cursor += produced;
     }
     for (const message of projection.msgs) {
         const parts = responsesToolImageParts(message.rawResponsesItem);
@@ -177,7 +190,12 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
         for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
         return groups.map(group => {
             for (const message of group) {
-                const source = sources.get(message[responsesPartBinding]!.sourceId);
+                // #9493: re-key by the message's CURRENT id, not the codec-era
+                // sourceId. The egress plane syncs the projection to the
+                // stamped r<rid> ids (lane-run #9493), so message.id resolves
+                // against `sources`; the codec-era sourceId stays "" there
+                // and would never match. Off-plane both are the same h_ id.
+                const source = sources.get(message.id);
                 if (source) rebound.push({ ...source, id: message.id, text: message.text });
             }
             const ids = group.map(message => message.id);
