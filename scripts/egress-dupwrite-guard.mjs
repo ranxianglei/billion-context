@@ -55,11 +55,15 @@
 // authoritative one when the layers disagree.
 //
 // HONEST LIMITS (review is the backstop, same as scripts/lane-spine-guard.mjs):
-// text-level, not AST-level. The hash covers exactly the bytes between the
-// markers; indirection OUTSIDE them that changes reachability - an early
-// return before the block, args.armed flipped upstream, prev/next mutated
-// before the call, a multi-line external wrapper, a gated inlined copy of
-// the mechanism - is not catchable here. The comment stripper is not a TS
+// text-level, not AST-level. The hash pins BYTES, not POSITION: it covers
+// exactly the bytes between the markers, so a byte-identical relocation of
+// a whole region (markers and all) stays green, and anything pasted onto
+// the marker lines themselves is outside the hash - reachability, including
+// where the block sits, is enforced by tsc and review. Indirection OUTSIDE
+// the markers that changes reachability - an early return before the block,
+// args.armed flipped upstream, prev/next mutated before the call, a
+// multi-line external wrapper, a gated inlined copy of the mechanism - is
+// not catchable here. The comment stripper is not a TS
 // lexer: a regex literal containing a quote character anywhere in the file
 // can desync it and FALSE-RED this guard (fails closed - extra errors, not
 // misses; the existing regexes in egress-record.ts avoid quotes via \x3c
