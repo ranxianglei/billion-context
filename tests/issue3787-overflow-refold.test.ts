@@ -68,7 +68,7 @@ function bigConversation(): Array<{ role: string; content: string }> {
     return msgs;
 }
 
-test("e2e #3787: the agnes/cch numberless context_limit 400 is recognized and the oversized turn is rescued in-request (#987/#1195)", async () => {
+test("e2e #3787: the agnes/cch numberless context_limit 400 is recognized — eg-ON declines it verbatim, eg-OFF rescues the oversized turn in-request (#987/#1195)", async () => {
     let streamingCall = 0;
     let summaryCalls = 0;
     const bodies: string[] = [];

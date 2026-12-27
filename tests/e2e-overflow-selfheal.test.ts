@@ -108,7 +108,7 @@ function proxyBaseOptions(upstreamPort: number, window: number): ProxyOptions {
     } as ProxyOptions;
 }
 
-test("e2e #987/#1195 T1: a stated-window overflow arms the one-shot shrink, learns nothing, and (#1195) the turn is rescued in-request", async () => {
+test("e2e #987/#1195 T1: a stated-window overflow arms the one-shot shrink and learns nothing — eg-ON declines the turn, eg-OFF rescues it in-request (#1195)", async () => {
     let streamingCall = 0;
     let summaryCalls = 0;
     const bodies: string[] = [];
@@ -228,7 +228,7 @@ test("e2e #987/#1195 T1: a stated-window overflow arms the one-shot shrink, lear
     }
 });
 
-test("e2e #987 T2: an overflow WITHOUT a window number arms at the payload's own size, rescues in-request (#3787), and learns nothing", async () => {
+test("e2e #987 T2: an overflow WITHOUT a window number arms at the payload's own size and learns nothing — eg-ON declines, eg-OFF rescues in-request (#3787)", async () => {
     let streamingCall = 0;
     let summaryCalls = 0;
     const upstream = http.createServer((req, res) => {
@@ -331,7 +331,7 @@ test("e2e #987 T2: an overflow WITHOUT a window number arms at the payload's own
     }
 });
 
-test("e2e #987 T3: with a CORRECT declared window, an oversized turn still recovers — stated 400 arms, the next turn preflight-folds under the declared window", async () => {
+test("e2e #987 T3: with a CORRECT declared window, an oversized turn still recovers — stated 400 arms; eg-OFF the next turn preflight-folds under the declared window, eg-ON declines (r2 raw-200)", async () => {
     let streamingCall = 0;
     let summaryCalls = 0;
     const bodies: string[] = [];

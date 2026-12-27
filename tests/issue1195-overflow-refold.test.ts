@@ -148,7 +148,7 @@ async function recordedUpstream(
     return { server, port: (server.address() as { port: number }).port, bodies };
 }
 
-test("e2e #1195 A: stated-window overflow is rescued within the SAME request — folded body re-sent upstream, client sees the retry's 200", async (t) => {
+test("e2e #1195 A: stated-window overflow — eg-ON declines (the 400 passes through, no resend), eg-OFF rescues within the SAME request (folded body re-sent, client sees the retry's 200)", async (t) => {
     const upstream = await recordedUpstream((call, res) => {
         if (call === 0) {
             res.writeHead(400, { "content-type": "application/json" });
@@ -254,7 +254,7 @@ test("e2e #1195 B: an unfoldable payload passes the ORIGINAL overflow 400 throug
     assert.equal(s!.metadata.confirmedContextLimits, undefined, "#987: nothing learned");
 });
 
-test("#2777: a failed compress after an accepted overflow fold keeps the fold for the next turn", async (t) => {
+test("#2777: a failed compress after an accepted overflow fold keeps the fold for the next turn (eg-OFF rescue path — eg-ON declines the fold outright)", async (t) => {
     const upstream = await recordedUpstream((call, res) => {
         if (call === 0) {
             res.writeHead(400, { "content-type": "application/json" });
@@ -322,7 +322,7 @@ test("#2777: a failed compress after an accepted overflow fold keeps the fold fo
     assert.ok(f[3].length < f[0].length, "rebuild stays smaller than the rejected original");
 });
 
-test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the RETRY's verdict, not the stale first 400 — and the arm stays for the next turn", async (t) => {
+test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the RETRY's verdict, not the stale first 400 — and the arm stays for the next turn (eg-OFF; eg-ON declines before any retry)", async (t) => {
     const upstream = await recordedUpstream((call, res) => {
         if (call === 0) {
             res.writeHead(400, { "content-type": "application/json" });
