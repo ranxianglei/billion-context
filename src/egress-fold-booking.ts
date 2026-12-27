@@ -19,7 +19,7 @@
  * dropRedundantFoldCarriers (#9373), moved here so both the booking and the
  * plugin handler share one implementation with no import cycle.
  */
-import { type CompressionCore, type Config, type CoreMessage } from "acp-kernel";
+import { type CompressionCore, type Config, type CoreMessage, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
@@ -232,6 +232,20 @@ export function bookEgressCompressFold(args: {
         foldDelta.inserted,
         session.metadata.compressChannel,
     );
+    // #9555: the rid frontier the store knows is STALE mid-turn — this
+    // turn's fresh rows were stamped by ingressEgressRows (ledgerSeq +
+    // r<rid> id, the kernel's byRaw already carries their m<rid> refs)
+    // but are only RECORDED at res-done, and a fold turn's deferred req
+    // batch is CAS-dropped anyway (#9501 note above). A carrier booked
+    // off the bare store frontier re-issues a number the ingress leg
+    // already minted this turn → the kernel ref allocator trips
+    // (#9029). The kernel's ref map is the record of every rid the
+    // ingress leg has issued so far (on-plane, every byRaw value IS a
+    // ledgerSeq stamp — client-id-keyed rows included), so its highest
+    // index is the true minted frontier; the carrier lands above it.
+    // Conservative by construction (rids are never reused — a skipped
+    // number costs nothing).
+    const inflightRidFloor = highestUsedIndex(session.state.messageRefs);
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level
     // full-duplicate assertion has no view to inspect and is
@@ -258,6 +272,9 @@ export function bookEgressCompressFold(args: {
         // provenance), so a reclaimed reasoning's bytes change
         // doesn't trip the freeze.
         reasoningBlankRids: reasoningReclaimRids,
+        // #9555: rids the ingress leg minted THIS turn but the store
+        // has not recorded yet — the carrier must land above them.
+        inflightRidFloor,
     });
     // #9004: persist the booked carrier rid onto the block so the
     // kernel stamps it as ledgerSeq on every re-render — the record
