@@ -92,23 +92,24 @@ concurrency:
 jobs:
   # Three-layer CI (#3295) plan: decide the matrix scope BEFORE paying for
   # legs. One cheap ubuntu job picks one of three scopes:
-   #   core — every PR (push) and master push: 11 test legs (ubuntu 22/24 at
-   #          /3, windows 22 at /5 — #4351 rebalance, then duration-weighted
-   #          re-shard below) + 2
+   #   core — every PR (push) and master push: 22 test legs (ubuntu 22/24 at
+   #          /6, windows 22 at /10 — 2026-12-27 re-shard, see below) + 2
   #          static legs (ubuntu 24, windows 22 — #3406 item 8: the windows
   #          static leg keeps typecheck/build + the kernel/pi-subagents
   #          suites covered on windows for EVERY PR, not only ci:full/nightly).
-   #          The blocking layer. master's required-checks list still carries
-   #          the legacy 12 FULL-matrix leg names; core produces 11 of the 16
-   #          current names (windows node-24 legs appear only in FULL scope),
-   #          and the four NEW windows shard-4/5 names must be added to branch
-   #          protection before they gate merges, enforce_admins off.
+   #          The blocking layer. Branch protection keys off `test (os, node,
+   #          shard` (no shardTotal in the job name), so the 14 protected
+   #          names all still exist after the 2026-12-27 re-shard — but they
+   #          now cover only ~half the suite (shards 1-3 of /6, 1-5 of /10).
+   #          The 18 NEW names (ubuntu 4-6 on both node versions, windows 22
+   #          6-10, windows 24 4-10) must be added to branch protection to
+   #          gate the full suite again, enforce_admins off.
   #   full — `ci:full` label on a PR, a release PR (#3688: bot-authored
   #          one-click fallback PRs, *_release-v* head branches, or a
   #          "[PR] release…"/"release vN…" title — no label needed),
   #          workflow_dispatch full=true, or the 30-min
    #          cron when master moved since the last green scheduled run: the
-   #          full 16-leg test matrix + 4-leg static-gates.
+   #          full 32-leg test matrix + 4-leg static-gates.
   #   skip — a `labeled` event for a label other than ci:full, or a cron tick
   #          where master HEAD == the last green scheduled run's head: nothing
   #          to do, every dependent job skips (run concludes success so the
@@ -179,36 +180,79 @@ jobs:
            # i/N, so union of shards == every file — zero coverage loss; wall
            # drops to the slowest shard (~7 min windows target). The windows
            # node-24 legs stay FULL-only.
+           # 2026-12-27 re-shard (#9534): the suite grew ~860 -> ~1608 files
+           # since #4351 and the /3 + /5 shape stopped hitting its own target —
+           # scheduled FULL run 52062948562 measured ubuntu legs at 7-10 min
+           # and windows legs at 16-29 min. Re-measured per-file weights for
+           # ALL 1608 files (scripts/ci-shard-weights.json; the old table had
+           # only 816 measured, the rest line-count estimates) and re-balanced
+           # with the same duration-weighted LPT: ubuntu /6, windows /10 put
+           # the slowest leg at an estimated ~4-5.5 min (4 vCPU runner, c=6
+           # within a shard — A/B-measured 1.42x/1.45x over c=4 on linux, non-
+           # LIVE and LIVE subsets; windows inherits the linux scaling, so the
+           # first scheduled run verifies — the per-include shardTotal makes
+           # /12 a data edit if windows overshoots).
+           # partitionAll stays total for any i/N — zero coverage loss; the job
+           # name carries no shardTotal, so the 14 protected names keep working
+           # (the 18 new names still need adding to branch protection — see the
+           # core-scope note above).
           CORE_TEST='{"include":[
-            {"os":"ubuntu-latest","node-version":22,"shard":1,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":22,"shard":2,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":22,"shard":3,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":24,"shard":1,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":24,"shard":2,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":24,"shard":3,"shardTotal":3},
-            {"os":"windows-latest","node-version":22,"shard":1,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":2,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":3,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":4,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":5,"shardTotal":5}]}'
+            {"os":"ubuntu-latest","node-version":22,"shard":1,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":2,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":3,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":4,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":5,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":6,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":1,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":2,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":3,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":4,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":5,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":6,"shardTotal":6},
+            {"os":"windows-latest","node-version":22,"shard":1,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":2,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":3,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":4,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":5,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":6,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":7,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":8,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":9,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":10,"shardTotal":10}]}'
           CORE_STATIC='{"include":[{"os":"ubuntu-latest","node-version":24},{"os":"windows-latest","node-version":22}]}'
           FULL_TEST='{"include":[
-            {"os":"ubuntu-latest","node-version":22,"shard":1,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":22,"shard":2,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":22,"shard":3,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":24,"shard":1,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":24,"shard":2,"shardTotal":3},
-            {"os":"ubuntu-latest","node-version":24,"shard":3,"shardTotal":3},
-            {"os":"windows-latest","node-version":22,"shard":1,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":2,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":3,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":4,"shardTotal":5},
-            {"os":"windows-latest","node-version":22,"shard":5,"shardTotal":5},
-            {"os":"windows-latest","node-version":24,"shard":1,"shardTotal":5},
-            {"os":"windows-latest","node-version":24,"shard":2,"shardTotal":5},
-            {"os":"windows-latest","node-version":24,"shard":3,"shardTotal":5},
-            {"os":"windows-latest","node-version":24,"shard":4,"shardTotal":5},
-            {"os":"windows-latest","node-version":24,"shard":5,"shardTotal":5}]}'
+            {"os":"ubuntu-latest","node-version":22,"shard":1,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":2,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":3,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":4,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":5,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":22,"shard":6,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":1,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":2,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":3,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":4,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":5,"shardTotal":6},
+            {"os":"ubuntu-latest","node-version":24,"shard":6,"shardTotal":6},
+            {"os":"windows-latest","node-version":22,"shard":1,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":2,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":3,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":4,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":5,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":6,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":7,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":8,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":9,"shardTotal":10},
+            {"os":"windows-latest","node-version":22,"shard":10,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":1,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":2,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":3,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":4,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":5,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":6,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":7,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":8,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":9,"shardTotal":10},
+            {"os":"windows-latest","node-version":24,"shard":10,"shardTotal":10}]}'
           FULL_STATIC='{"include":[
             {"os":"ubuntu-latest","node-version":22},
             {"os":"ubuntu-latest","node-version":24},
@@ -305,7 +349,8 @@ jobs:
   # measured 1225s on the last full green run). Sharding spreads the SAME files
   # across more legs: each runs a balanced slice (scripts/run-ci-tests.mjs partitions
   # deterministically + totally, so union of shards == allFiles, nothing skipped,
-  # same tests/assertions/env, c=4 within each shard). Wall drops ~3x (~20 -> ~7min)
+  # same tests/assertions/env, c=6 within each shard since 2026-12-27 — was c=4
+  # per #2816, A/B-measured 1.42x on a 4-core sandbox). Wall drops ~3x (~20 -> ~7min)
   # with zero coverage loss. To go faster, add entries to the include list of
   # the scope you want faster in the plan job above (each entry carries its own
   # shardTotal, so the legacy "bump the /3" coupling is gone — any denominator
@@ -323,7 +368,11 @@ jobs:
     # install+build ~10min + first shard phase ~20min + FULL-SUITE RETRY ~20min
     # (retry fires on real flakes #3029/#3665/#4347/#4161; the per-file
     # isolation loop is the alternative swallowed branch, never both) ~= 50min;
-    # 60 leaves margin. Known blind spot: the pretest build runs BEFORE any
+    # 60 leaves margin. (2026-12-27: after the re-shard + the deterministic-
+    # failure retry skip, the same worst path measures ~15min with a dist-cache
+    # HIT — install+build ~2min + phase ~5min + flake retry ~5min + diagnose
+    # ~1min; a cache miss adds ~5min of build, still far under 60. 60 stays as
+    # the backstop.) Known blind spot: the pretest build runs BEFORE any
     # watchdog is armed — a wedged build is caught only by this timeout. Both
     # knobs are env-overridable: CI_TEST_WATCHDOG_MS, CI_TEST_TIMEOUT_MS.
     # --test-force-exit (wired in run-ci-tests.mjs; node 22+) collapses the
@@ -361,7 +410,9 @@ jobs:
           path: pi-subagents/dist
           key: pretest-dist-pisub-v1-${{ runner.os }}-${{ hashFiles('pi-subagents/src/**', 'pi-subagents/tsup.config.ts', 'pi-subagents/tsconfig.json', 'pi-subagents/package.json', 'package-lock.json') }}
       - run: npm install --ignore-scripts --no-fund --no-audit
-      # #2816: explicit file concurrency=4 for the whole suite. Baseline logs
+      # #2816: explicit file concurrency=4 for the whole suite — raised to 6
+      # on 2026-12-27 (script default; CI_TEST_CONCURRENCY knob, A/B evidence
+      # in the plan-job comments). Baseline logs
       # show the old default (availableParallelism()-1) already ran several
       # suites at once, and a measured two-phase prototype proved a serial
       # "live" phase only idles the other cores for 3-4 min without buying
