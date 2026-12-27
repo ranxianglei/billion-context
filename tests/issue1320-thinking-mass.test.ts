@@ -8,10 +8,12 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-// #9528: the egress plane is ON by default (KDD #25) and #9434 refuses any turn
-// whose op-log store is absent — so the harness enables a REAL store (the #9521
-// store-enable template). Pinning the plane off is banned there: eg=0 would hide
-// the very egress_store_missing 500 this suite must exercise.
+// #9528: this suite exercises the plane-ON path end to end. #9434 refuses any
+// turn whose op-log store is absent (the egress_store_missing 500 under test),
+// and the plane is ON by default (KDD #25), so the harness enables a REAL store
+// (the #9521 store-enable template) — pinning the plane off here would hide the
+// very 500 under test. That is a per-suite choice, not a blanket ban: legacy-lane
+// suites such as provider-protocol.test.ts still pin the plane off.
 process.env.BILI_STORAGE_UNIFIED = "full";
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
