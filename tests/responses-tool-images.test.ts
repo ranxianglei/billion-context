@@ -11,12 +11,13 @@ import { responsesToCoreWithToolImages as responsesToCore, patchResponsesInputWi
 import { imageTokensInParsedBody } from "../src/image-tokens.ts";
 import { imagePlaceholders } from "../src/image-note.ts";
 import { createResponsesAdapter } from "../src/loop/adapter-responses.ts";
-import { startServer } from "../src/server.ts";
+import { startServer, isPreflightFailFast } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { getSession, listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { makeFoldHarness } from "./helpers/preflight-fold.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -364,25 +365,38 @@ test("host Responses path forwards tool screenshots without false preflight, in 
 });
 
 test("host preflight includes notes for mixed and image-only tool outputs without sending base64 to the summary model", async () => {
-    await testProxy(10_000, async (url, forwarded, summaries) => {
-        const input = screenshotItems();
-        for (let i = 0; i < 13; i++) {
-            input.push({ type: "message", role: i % 2 === 0 ? "assistant" : "user", content: `Diagnostic record ${i}. ${`MARKER_${i}_content_`.repeat(250)}` });
-        }
-        const response = await fetch(url, {
-            method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ model: "image-test", stream: true, session_id: "tool-image-summary", input }),
-        });
-        assert.equal(response.status, 200);
-        await response.text();
-        assert.ok(summaries.length > 0, "genuine text pressure triggers preflight");
-        const summaryInput = summaries.map((body) => JSON.stringify(body)).join("\n");
-        // #1995: summary notes now carry the ref ("... · mNNNNN") so the fold's
-        // own text points at the decompress imageRef restore channel.
+    // #9437: egress is default-ON, so a plain e2e request ALWAYS latches the
+    // session and preflight skips the fold by design. Drive the fold gate
+    // directly over a NON-latched session: genuine text pressure must trigger
+    // preflight, the summary model must receive image notes (never base64), and
+    // the turn must still forward once the fold lands.
+    const input = screenshotItems();
+    for (let i = 0; i < 13; i++) {
+        input.push({ type: "message", role: i % 2 === 0 ? "assistant" : "user", content: `Diagnostic record ${i}. ${`MARKER_${i}_content_`.repeat(250)}` });
+    }
+    const bodyObj = { model: "image-test", stream: true, store: false, session_id: "tool-image-summary", input, max_output_tokens: 1024 };
+    const projection = responsesToCore(bodyObj, {});
+    const h = await makeFoldHarness({
+        messages: projection.msgs,
+        mode: "overflow",
+        protocol: "responses",
+        model: "image-test",
+        fixedWindow: 10_000,
+        wireBodyFor: (msgs) => JSON.stringify({ ...bodyObj, input: patchResponsesInput(projection, msgs) }),
+        preparedExtra: { responsesProjection: projection },
+    });
+    try {
+        const outcome = await h.run();
+        assert.ok(!isPreflightFailFast(outcome), "the fold recovers the window and the turn forwards");
+        assert.ok(h.summaryCalls() > 0, "genuine text pressure triggers preflight");
+        const summaryInput = h.summaryRequests.join("\n");
+        // #1995: summary notes carry the ref ("... · mNNNNN") so the fold's own
+        // text points at the decompress imageRef restore channel.
         assert.equal((summaryInput.match(/\[image: png 2048x1152 · m\d+\]/g) ?? []).length, 2);
         assert.ok(summaryInput.includes("The screenshot shows a failure."));
         assert.ok(!summaryInput.includes("data:image"));
         assert.ok(!summaryInput.includes(imageUrl.slice(22, 80)));
-        assert.equal(forwarded.length, 1);
-    });
+    } finally {
+        await h.teardown();
+    }
 });
