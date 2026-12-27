@@ -220,6 +220,34 @@ export function isDshMnemeEntry(entry: string): boolean {
     return bare === "dsh-mneme" || /^dsh-mneme@/.test(bare) || /(^|[/\\])dsh-mneme([/\\]|$)/.test(trimmed);
 }
 
+/** #8038: minimal semver comparison for the mneme version gate — returns true
+ *  when `version` is >= "0.17.2". Parses "major.minor.patch" (ignoring
+ *  prerelease tags and build metadata); unparseable versions return false
+ *  (treated as unfixed — the conservative default). */
+function mnemeVersionAtLeast(version: string): boolean {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+    if (!m) return false;
+    const major = Number(m[1]!);
+    const minor = Number(m[2]!);
+    const patch = Number(m[3]!);
+    if (major !== 0) return major > 0;
+    if (minor !== 17) return minor > 17;
+    return patch >= 2;
+}
+
+/** #8038: read the installed version of a dsh profile dependency from its
+ *  node_modules package.json. Returns undefined when the package is not
+ *  installed or the manifest is unreadable (conservative: caller keeps the
+ *  existing flag). */
+function readDshInstalledVersion(profileDir: string, depKey: string): string | undefined {
+    const pkgFile = path.join(profileDir, "node_modules", depKey, "package.json");
+    try {
+        const obj = JSON.parse(fs.readFileSync(pkgFile, "utf8")) as { version?: unknown };
+        if (typeof obj.version === "string") return obj.version;
+    } catch { /* not installed or unreadable */ }
+    return undefined;
+}
+
 // #2324/#2545/#2969: third-party plugins VERIFIED to never compress the model
 // context — so their names must not raise a compression-conflict alarm. Two
 // evidence classes: read-only display/viewer plugins, and protocol adapters
@@ -481,6 +509,14 @@ function scanDsh(env: NodeJS.ProcessEnv): ScanResult {
                     // never a keyword suspicion and never design-benign. The
                     // request is still refused by #1729 — this only makes the
                     // conflict visible in the scan/reminder (cf. #5984).
+                    // #8038: version-aware — mneme >= 0.17.2 no longer
+                    // declares purpose=compaction (slow-stack/mneme#785,
+                    // released 2026-11-26), so the conflict mechanism is gone
+                    // for those installs: read the installed version from
+                    // node_modules and skip the flag when >= 0.17.2; older or
+                    // unreadable versions keep the known flag (conservative).
+                    const installed = readDshInstalledVersion(dir, dep);
+                    if (installed !== undefined && mnemeVersionAtLeast(installed)) continue;
                     add(c, { client: "dsh", entry: dep, source: file, match: "known", knownId: "dsh-mneme" });
                     continue;
                 }
