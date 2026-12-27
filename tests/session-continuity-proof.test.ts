@@ -51,23 +51,29 @@ import { once } from "node:events";
 import path from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { createHash } from "node:crypto";
 
 // Hermetic state dirs BEFORE importing the server modules (prefix-affinity
 // chain snapshots persist across runs otherwise — #2719 idiom).
 const testRoot = mkdtempSync(path.join(tmpdir(), "bc-continuity-proof-"));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
 process.env.NODE_ENV = "test";
+// #9526 store-enable template: the egress plane is DEFAULT-ON (owner ruling
+// 2026-12-09) and #9434 turned "plane ON + no op-log store" into a loud 500
+// (egress_store_missing) instead of a silent degrade — so this suite opens a
+// REAL unified store per harness (below) instead of pinning the plane off.
+// Pinning BILI_ROLLOUT_EGRESS_PLANE=0 is forbidden here: it would hide the
+// very #9434 refusal this suite's contract runs under.
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 
 const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");
-const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+const { SessionStore, _setStoreForTest, _resetStoreForTest } = await import("../src/persist.ts");
 const { _resetSessionsForTest, getSession, listSessions } = await import("../src/session.ts");
 const { _resetPluginStateForTest, resolveConversation } = await import("../src/plugin.ts");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
-
-const hash = (v: unknown): string => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
 const SYSTEM_A = "You are DeepSeek Harness, the main coding agent.\nModel: GLM-4.6.\nWorkspace: /tmp.";
 const SYSTEM_B = "You are DeepSeek Harness, the main coding agent.\nModel: GLM-5.3.\nWorkspace: /tmp.";
@@ -88,7 +94,7 @@ function userText(run: string, i: number): string {
 type ChatMsg = { role: string; content: string };
 
 interface SnapshotMessage { rawId: string; ref: string; identityHash: string }
-interface SnapshotBody { sessionId: string; parentRevision: string; orderedMessages: SnapshotMessage[] }
+interface SnapshotBody { sessionId: string; parentRevision: string; orderedMessages: SnapshotMessage[]; orderedRids?: number[]; timestamps?: Record<string, number> }
 
 async function harness(wire: Wire) {
     const dir = mkdtempSync(path.join(testRoot, "run-"));
@@ -96,7 +102,10 @@ async function harness(wire: Wire) {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     setRegistryForTest({});
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    // #9526: a REAL enabled store (unified full DDL via the env block above) —
+    // the egress plane's identity/ref machinery requires the op-log backend
+    // (#9434 "no store, no plane"); debounceMs 0 so every commit lands at once.
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 0 });
     _setStoreForTest(store);
     const forwarded: string[] = [];
     const upstream = http.createServer((req, res) => {
@@ -152,14 +161,23 @@ async function harness(wire: Wire) {
         return { status: r.status, body: (await r.json()) as SnapshotBody & { error?: string } };
     };
     const fork = async (parent: string, child: string, snap: SnapshotBody) => {
-        const orderedMessages = snap.orderedMessages;
-        const body = { protocolVersion: 1, parentConversationId: parent, childConversationId: child, parentRevision: snap.parentRevision, branchPoint: { messageCount: orderedMessages.length, orderHash: hash(orderedMessages) }, orderedMessages, idempotencyKey: `proof-${child}` };
+        // #9355 v3 fork: the client anchors a forkPoint (rid wins over time);
+        // the server positions the cut from its OWN ledger flow — there is no
+        // client-claimed prefix to send. Fork-to-now anchors the LAST
+        // conversation message (the egress-fork-host-e2e forkPointFor idiom),
+        // so the child inherits the whole conversation.
+        const count = snap.orderedMessages.length;
+        const rid = snap.orderedRids![count - 1]!;
+        const rawId = snap.orderedMessages[count - 1]?.rawId;
+        const time = rawId === undefined ? undefined : snap.timestamps?.[rawId];
+        const forkPoint = time === undefined ? { rid } : { rid, time };
+        const body = { parentConversationId: parent, childConversationId: child, idempotencyKey: `proof-${child}`, forkPoint };
         const r = await fetch(`${origin}/__bili/plugin/fork`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
         return { status: r.status, body: (await r.json()) as { childConversationId?: string; inheritedBlocks?: { id: string; active: boolean }[]; error?: string } };
     };
     return {
         dshChat, pluginTool, snapshot, fork, forwarded, store,
-        close: async () => { store.cancelAll(); proxy.close(); proxy.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.(); await Promise.all([once(proxy, "close"), once(upstream, "close")]); },
+        close: async () => { _resetStoreForTest(); proxy.close(); proxy.closeIdleConnections?.(); upstream.close(); upstream.closeIdleConnections?.(); await Promise.all([once(proxy, "close"), once(upstream, "close")]); },
     };
 }
 

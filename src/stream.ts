@@ -1740,19 +1740,22 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // the commit, so the committed state — and the subagent mirroring below —
         // already sees clean coverage. (Moved by #9635 so the fold booking, which
         // commits the declaration's state snapshot, does not revert the scrub.)
-        // Cache original content for newly-created blocks. At compress time the
-        // source messages are still in ctx.messages (this round's view, before
-        // the next processTurn folds them) — or in ctx.compressMessages when an
-        // EMPTY-view fold recovered its source from the unified store (#3982);
-        // collecting against [] would leave those blocks uncached for later
-        // decompress/range-restore. Storing the text here lets decompress work
-        // in later rounds where neither carries the originals.
+        // Cache original content for newly-created blocks. Collect against the
+        // SAME view the kernel folded against (ctx.compressMessages ??
+        // ctx.messages — the fold input above): on an egress session
+        // compressMessages is the canonical rid-keyed flow (#9414/#9052) while
+        // ctx.messages can be a post-swap window missing folded rows, and an
+        // EMPTY-view fold recovers its source from the unified store (#3982).
+        // Collecting against any other view leaves the block's originals
+        // uncached and decompress silently incomplete (#9526). Storing the
+        // text here lets decompress work in later rounds where neither carries
+        // the originals.
         // Two views are cached so decompress can honor the `full` flag: `one`
         // (direct messages + nested child summaries) and `full` (all originals).
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        const contentSource = ctx.compressMessages ?? ctx.messages;
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });

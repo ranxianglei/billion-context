@@ -2049,9 +2049,25 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 }
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
+            // #9526: a fold's D-run physically retires the covered rows from
+            // the wire view, but the kernel keeps citing them (the compress tool
+            // keeps folded refs in byRaw; native compaction tombstones them into
+            // deadRefs). The #9355 B1 rule - a row counts as a conversation row
+            // iff the kernel ever issued it a ref (isCitedRow above) - applies to
+            // block matching too: a block whose coverage is entirely cited belongs
+            // to the conversation the child inherits. Matching on the view prefix
+            // alone silently dropped every folded block from a fork-to-now child:
+            // the parent's compressed state (blocks + contents + guard refs)
+            // never rode the fork (#629/#2620).
+            const citedIds = new Set(rawIds);
+            for (const key of Object.keys(parent.state.messageRefs.byRaw)) if (/^r\d+$/.test(key)) citedIds.add(key);
+            for (const ref of parent.state.deadRefs ?? []) {
+                const n = ref.startsWith("m") ? Number(ref.slice(1)) : Number.NaN;
+                if (Number.isInteger(n) && n >= 1 && n <= 9_999_999) citedIds.add("r" + n);
+            }
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
-            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
-            const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
+            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => citedIds.has(id)) && !b.effectiveMessageIds.every((id) => citedIds.has(id)));
+            const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => citedIds.has(id)));
             const blockIds = new Set(blocks.map((b) => b.blockId));
             const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
             for (const b of [...blocks, ...crossing]) {
