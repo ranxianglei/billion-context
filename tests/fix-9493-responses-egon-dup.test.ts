@@ -35,7 +35,7 @@ function simulateStamp(proj: ReturnType<typeof responsesToCore>) {
 
 function imageParts(items: readonly (string | ResponseInputItem)[]) {
     return (Array.isArray(items) ? items : [items]).flatMap(it =>
-        typeof it === "string" ? [] : (Array.isArray(it.content) ? it.content : []).filter(p => p.type === "input_image"));
+        typeof it === "string" ? [] : (Array.isArray(it.content) ? it.content : []).filter((p: { type?: string }) => p.type === "input_image"));
 }
 
 test("#9493: eg-on multipart [text,img,img] reconstructs exactly once — no phantom copies", () => {
@@ -98,8 +98,8 @@ test("#9493: restamp follows the swap output positionally (egress-authority swap
     // Swap reconciles against the egress log; the ledger rows carry their own rids.
     const ledgerRows = [
         { id: "r5", role: "user", contentType: "text", text: "look" } as BiliMessage,
-        { id: "r6", role: "user", contentType: "image", text: "" } as BiliMessage,
-        { id: "r7", role: "user", contentType: "image", text: "" } as BiliMessage,
+        { id: "r6", role: "user", contentType: "text", text: "" } as BiliMessage,
+        { id: "r7", role: "user", contentType: "text", text: "" } as BiliMessage,
     ];
     restampProjectionRids(proj, { originalCore: original, swapped: ledgerRows, view: ledgerRows, stamped: ledgerRows });
     assert.deepEqual(proj.msgs.map(m => m.id), ["r5", "r6", "r7"], "projection re-keyed to the ledger rids via swapped positions");
@@ -163,4 +163,42 @@ test("#9493: restamp skips already-stamped rows outside the identity space (eg-o
     const foreign = [{ id: "r9", role: "user", contentType: "text", text: "x" }] as BiliMessage[];
     assert.doesNotThrow(() => restampProjectionRids(proj, { originalCore: proj.msgs, swapped: null, view: foreign, stamped: foreign }));
     assert.ok(proj.msgs.every(m => m.id.startsWith("h_")), "eg-off ids untouched");
+});
+
+test("#9493: single-core eg-on slot re-keys coreId — the CI 502 shape (one text message)", () => {
+    // A single text message in array form yields ONE core row and ONE layout
+    // slot with coreId set but coreIds UNSET. eg-on mints coreId "" (falsy but
+    // a valid id); the layout walk must test presence (!== undefined), not
+    // truthiness, or the slot is skipped and restamp throws "layout consumed 0
+    // of 1 core rows" — the exact 502 that hit every eg-on single-message
+    // responses request in CI before the fix. function_call / function_call_output
+    // slots are single-core too and share this shape.
+    const body = { input: [{ type: "message", role: "user", content: "hello" }] };
+    const proj = responsesToCore(body as any, { egressPlaneOn: true });
+    assert.equal(proj.msgs.length, 1);
+    assert.deepEqual(proj.msgs.map(m => m.id), [""]);
+    assert.deepEqual(proj.layout.map(s => s.coreId), [""]);
+    assert.equal(proj.layout[0]!.coreIds, undefined, "single-core slot carries coreId but no coreIds");
+
+    const { view, stamped } = simulateStamp(proj);
+    restampProjectionRids(proj, { originalCore: proj.msgs, swapped: null, view, stamped });
+    assert.deepEqual(proj.msgs.map(m => m.id), ["r1"], "single-core row re-keyed to the stamped rid");
+    assert.deepEqual(proj.layout.map(s => s.coreId), ["r1"], "single-core slot coreId re-keyed, not skipped");
+
+    const out = patchResponsesInput(proj, stamped) as ResponseInputItem[];
+    assert.equal(out.filter(it => it.role === "user").length, 1, "exactly one user item — no phantom duplicate");
+});
+
+test("#9493: function_call eg-on single-core slot re-keys (tool-call row)", () => {
+    // function_call yields one assistant tool-call core — a single-core slot
+    // (coreId "", coreIds unset). It must re-key, not be skipped (the same
+    // falsy-"" trap as the text-message shape).
+    const body = { input: [{ type: "function_call", call_id: "call_1", name: "do_thing", arguments: "{}" }] };
+    const proj = responsesToCore(body as any, { egressPlaneOn: true });
+    assert.equal(proj.msgs.length, 1, "one core row for the function_call");
+    assert.deepEqual(proj.msgs.map(m => m.id), [""]);
+    const { view, stamped } = simulateStamp(proj);
+    restampProjectionRids(proj, { originalCore: proj.msgs, swapped: null, view, stamped });
+    assert.deepEqual(proj.msgs.map(m => m.id), ["r1"], "tool-call row re-keyed");
+    assert.deepEqual(proj.layout.map(s => s.coreId), ["r1"], "tool-call slot coreId re-keyed, not skipped");
 });

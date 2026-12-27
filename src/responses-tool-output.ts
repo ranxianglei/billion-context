@@ -44,9 +44,18 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
     // per the ClusterCounter, so the two walks agree there).
     let rowPtr = 0;
     for (const slot of projection.layout) {
-        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
+        // eg-on mints coreId "" (a valid but falsy id) — test for presence, not
+        // truthiness, or single-core slots are silently skipped and the layout walk
+        // loses coverage (#9493).
+        const ids = slot.coreIds ?? (slot.coreId !== undefined ? [slot.coreId] : []);
         const rows = projection.msgs.slice(rowPtr, rowPtr + ids.length) as PartBoundMessage[];
         rowPtr += ids.length;
+        // Rule 0: the codec's invariant is that a slot's rows are exactly
+        // ids.length contiguous messages. Array-end drift means the layout and
+        // the core array disagree — fail at the divergence point, never skip.
+        if (rows.length !== ids.length) {
+            throw new Error("responsesToCoreWithToolImages: layout slot rows are misaligned with the core array (#9493)");
+        }
         const source = slot.original;
         if (source.role !== "user" || !Array.isArray(source.content)) continue;
         const parts = source.content as ResponseContentPart[];
@@ -54,8 +63,8 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
         const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
         if (ids.length !== emitted.length) continue;
         for (let index = 0; index < ids.length; index++) {
-            const message = rows[index];
-            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: message.id };
+            const message = rows[index]!;
+            message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: message.id };
         }
     }
     for (const message of projection.msgs) {
@@ -121,7 +130,7 @@ export function restampProjectionRids(
             // Fail loud; an already-stamped (non-"") row is outside this
             // projection's identity space and is skipped.
             if (coreRow.id === "") {
-                throw new Error("restampProjectionRids: an egress-plane row lost its stamp correspondence — the view replaced it (#9493)");
+                throw new Error("restampProjectionRids: an egress-plane row lost its stamp correspondence — the view replaced it (#9493). snapshotRender rewrites codec rows into transcript rows, which carry a different id space and cannot be re-keyed to r<rid>; disable the snapshotRender rollout (percent 0) for egress-plane sessions, or file an issue.");
             }
             continue;
         }
@@ -144,7 +153,10 @@ export function restampProjectionRids(
     // a slot's rows are exactly the messages produced for its wire item).
     let rowPtr = 0;
     for (const slot of projection.layout) {
-        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
+        // eg-on mints coreId "" (a valid but falsy id) — test for presence, not
+        // truthiness, or single-core slots are silently skipped and the layout walk
+        // loses coverage (#9493).
+        const ids = slot.coreIds ?? (slot.coreId !== undefined ? [slot.coreId] : []);
         if (ids.length === 0) continue;
         const rows = projection.msgs.slice(rowPtr, rowPtr + ids.length);
         rowPtr += ids.length;
