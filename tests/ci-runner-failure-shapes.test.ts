@@ -674,6 +674,15 @@ test("any PASSED / spawn-error / signal-killed re-run keeps the bounded retry", 
         allIsolatedRunsDeterministic([{ code: null, signal: "SIGSEGV", watchdog: { stalled: false } }]),
         false,
     );
+    // watchdog/exit race: the watchdog fired but the child exited 0 cleanly —
+    // a re-run that exited clean is a PASS, never a deterministic break.
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: 0, signal: null, watchdog: { stalled: true } },
+        ]),
+        false,
+    );
 });
 
 test("empty or garbage isolation results never skip the retry", () => {

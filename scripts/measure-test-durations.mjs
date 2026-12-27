@@ -16,10 +16,20 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-// CI runners are 4 vCPU at --test-concurrency 4; override with CI_MEASURE_POOL
-// on wider machines (solo-ish per-file times are the right LPT input — pool
-// contention only blurs the ranking, and totals rescale via the CI timeline).
-const POOL = Number(process.env.CI_MEASURE_POOL || 4);
+// CI runners are 4 vCPU (test concurrency 6 since 2026-12-27); override with
+// CI_MEASURE_POOL on wider machines (solo-ish per-file times are the right LPT
+// input — pool contention only blurs the ranking, and totals rescale via the
+// CI timeline).
+function parsePool(raw) {
+    if (raw === undefined || String(raw).trim() === "") return 4;
+    const s = String(raw).trim();
+    if (!/^\d+$/.test(s) || Number(s) < 1) {
+        console.error(`[measure] CI_MEASURE_POOL="${raw}" is not a positive integer — falling back to 4`);
+        return 4;
+    }
+    return Number(s);
+}
+const POOL = parsePool(process.env.CI_MEASURE_POOL);
 const PER_FILE_TIMEOUT_MS = 150_000;
 // Must match scripts/run-ci-tests.mjs PRELOAD_ARGS exactly — a drifted preload
 // chain measures a different process shape than CI runs (test-env + egress-store
@@ -65,6 +75,14 @@ async function worker() {
 }
 await Promise.all(Array.from({ length: POOL }, worker));
 process.stdout.write("\n");
+
+if (results.length === 0) {
+    // An empty measurement run is never a valid table: writing it would silently
+    // degrade every shard to line-count estimates (ci-shard-partition.mjs falls
+    // back without error). Refuse instead.
+    console.error("[measure] zero files measured — refusing to overwrite scripts/ci-shard-weights.json");
+    process.exit(1);
+}
 
 const ratios = results
     .filter((r) => !r.timedOut)

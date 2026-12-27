@@ -2,8 +2,9 @@
 // #2816: CI test scheduling. Baseline logs prove the old runner default
 // (availableParallelism()-1) was ALREADY concurrent: the sum of per-test
 // durations (~630s ubuntu / ~1110s windows) fits inside the step wall
-// (373s / 688s) only if several files ran at once. This pins concurrency=4
-// explicitly. A two-phase prototype (serial "live" phase + concurrent pool)
+// (373s / 688s) only if several files ran at once. This pinned concurrency=4
+// explicitly (raised to 6 on 2026-12-27 — see below). A two-phase prototype
+// (serial "live" phase + concurrent pool)
 // was measured first: the serial phase idled the other cores for 3-4 min
 // without buying stability — live/process suites have run mixed with the rest
 // on dedicated runners for months without #1248-class flakes (#1248 gates
@@ -19,10 +20,12 @@
 // 60-file non-LIVE subset ran c=6 at 1.42x c=4 (167s -> 118s), and the full
 // LIVE_FILES set (82 process-spawning files) ran c=6 at 1.45x c=4 (133s ->
 // 92s) with an IDENTICAL failure set at both concurrencies — no live-live
-// contention regression. The pairing probability this comment guarded moves
-// C(4,2)->C(6,2), but the live share of the suite shrank with it: ~5% then
-// vs ~3.9% now (82/1608). The shard re-split (ci.yml ubuntu /6, windows
-// /10) plus this knob put the slowest leg back at ~5min.
+// contention regression. The pairing probability this comment guarded rises
+// C(4,2)->C(6,2) at the SAME ~5% live share (32/613 -> 82/1608): ~1.6% ->
+// ~3.9% — the arithmetic moved against us, so the A/B identical-failure-set
+// result and #3182's per-file zone-port bands are the actual guard, not the
+// pairing math. The shard re-split (ci.yml ubuntu /6, windows /10) plus this
+// knob put the slowest leg back at ~5min.
 //
 // LIVE_FILES is a tripwire, not a gate: every process-spawning suite must be
 // registered there so adding a new one fails the job until someone reviews
@@ -495,7 +498,7 @@ function runIsolated(fileRel) {
             `[ci-tests] FLAKE CONFIRMED: first run ${firstSummary}, full retry green in ${(retry.ms / 1000).toFixed(1)}s ` +
                 `-> treating as transient (#3029/#3665/#4347/#4161). If it recurs, check ` +
                 `node${process.version.replace(/^v/, "").split(".")[0]}-${process.platform} + tsx load ` +
-                `+ concurrency=4 (see snapshot above).`,
+                `+ concurrency=${TEST_CONCURRENCY} (see snapshot above).`,
         );
         process.exit(0);
     }

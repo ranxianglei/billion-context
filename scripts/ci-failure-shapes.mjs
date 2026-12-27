@@ -304,8 +304,9 @@ export function describeRetryOutcome(verdict) {
 // full shard window (~7 min at 322 files; observed 2026-12-27: every red
 // windows leg paid it after its own diagnostics had printed REPRODUCED for all
 // ~30 files). This gate closes that hole: when EVERY isolated re-run reproduces
-// (nonzero exit) or re-hangs (watchdog), the retry can only reproduce the same
-// failures -> fail hard WITHOUT it. Any PASSED file (load-dependent flake
+// (nonzero exit) or re-hangs (watchdog; a re-run that exited 0 is a PASS even
+// if the watchdog fired racing a clean exit), the retry can only reproduce the
+// same failures -> fail hard WITHOUT it. Any PASSED file (load-dependent flake
 // candidate), spawn error (code -1, the file never ran), or signal kill outside
 // the watchdog stays inconclusive and KEEPS the bounded retry — the retry may
 // still go green. Both directions asserted in tests/ci-runner-failure-shapes.test.ts.
@@ -313,7 +314,10 @@ export function allIsolatedRunsDeterministic(results) {
     if (!Array.isArray(results) || results.length === 0) return false;
     return results.every((r) => {
         if (r === null || typeof r !== "object") return false;
-        if (r.watchdog?.stalled === true) return true; // hung again in isolation
+        // Hung again in isolation. The code guards exclude the watchdog/exit
+        // race where the child exited 0 just as the watchdog fired — a re-run
+        // that exited clean is a PASS, never a deterministic break.
+        if (r.watchdog?.stalled === true && r.code !== 0 && r.code !== -1) return true;
         return typeof r.code === "number" && r.code !== 0 && r.code !== -1;
     });
 }

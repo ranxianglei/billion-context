@@ -186,9 +186,12 @@ jobs:
            # and windows legs at 16-29 min. Re-measured per-file weights for
            # ALL 1608 files (scripts/ci-shard-weights.json; the old table had
            # only 816 measured, the rest line-count estimates) and re-balanced
-           # with the same duration-weighted LPT: ubuntu /6, windows /10 puts
-           # the slowest leg at ~4.5-5 min (4 vCPU runner, c=6 within a shard —
-           # A/B-measured 1.42x/1.45x over c=4, non-LIVE and LIVE subsets).
+           # with the same duration-weighted LPT: ubuntu /6, windows /10 put
+           # the slowest leg at an estimated ~4-5.5 min (4 vCPU runner, c=6
+           # within a shard — A/B-measured 1.42x/1.45x over c=4 on linux, non-
+           # LIVE and LIVE subsets; windows inherits the linux scaling, so the
+           # first scheduled run verifies — the per-include shardTotal makes
+           # /12 a data edit if windows overshoots).
            # partitionAll stays total for any i/N — zero coverage loss; the job
            # name carries no shardTotal, so the 14 protected names keep working
            # (the 18 new names still need adding to branch protection — see the
@@ -365,10 +368,11 @@ jobs:
     # install+build ~10min + first shard phase ~20min + FULL-SUITE RETRY ~20min
     # (retry fires on real flakes #3029/#3665/#4347/#4161; the per-file
     # isolation loop is the alternative swallowed branch, never both) ~= 50min;
-    # 60 leaves margin. Known blind spot: the pretest build runs BEFORE any
-    # (2026-12-27: after the re-shard + the deterministic-failure retry skip,
-    # the same worst path measures ~15min — install+build ~2min + phase ~5min
-    # + flake retry ~5min + diagnose ~1min; 60 stays as the backstop.)
+    # 60 leaves margin. (2026-12-27: after the re-shard + the deterministic-
+    # failure retry skip, the same worst path measures ~15min with a dist-cache
+    # HIT — install+build ~2min + phase ~5min + flake retry ~5min + diagnose
+    # ~1min; a cache miss adds ~5min of build, still far under 60. 60 stays as
+    # the backstop.) Known blind spot: the pretest build runs BEFORE any
     # watchdog is armed — a wedged build is caught only by this timeout. Both
     # knobs are env-overridable: CI_TEST_WATCHDOG_MS, CI_TEST_TIMEOUT_MS.
     # --test-force-exit (wired in run-ci-tests.mjs; node 22+) collapses the
@@ -406,7 +410,9 @@ jobs:
           path: pi-subagents/dist
           key: pretest-dist-pisub-v1-${{ runner.os }}-${{ hashFiles('pi-subagents/src/**', 'pi-subagents/tsup.config.ts', 'pi-subagents/tsconfig.json', 'pi-subagents/package.json', 'package-lock.json') }}
       - run: npm install --ignore-scripts --no-fund --no-audit
-      # #2816: explicit file concurrency=4 for the whole suite. Baseline logs
+      # #2816: explicit file concurrency=4 for the whole suite — raised to 6
+      # on 2026-12-27 (script default; CI_TEST_CONCURRENCY knob, A/B evidence
+      # in the plan-job comments). Baseline logs
       # show the old default (availableParallelism()-1) already ran several
       # suites at once, and a measured two-phase prototype proved a serial
       # "live" phase only idles the other cores for 3-4 min without buying
