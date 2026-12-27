@@ -404,6 +404,14 @@ function assertEgressOpsInvariants(
     // / hidden-compress-residue exemptions + the EgressInvariantFaultError throw.)
 }
 
+// FROZEN-EGRESS-DUPWRITE:FN:BEGIN
+// Owner directive 2026-12-27 (#9590/#9591): this region is FROZEN - 这里不能改,
+// 坚决不能动. scripts/egress-dupwrite-guard.mjs hashes the exact bytes between
+// the markers (sha256) and fails CI on ANY change - not even whitespace,
+// comments, or re-indentation (owner: 连空格都不可以改). A legitimate change
+// needs an owner ruling and must update the pinned hash AND the normalized
+// pins in the guard, in the same PR. See AGENTS.md "Egress duplicate-write
+// assertion freeze (CI-enforced)".
 // 2026-12-22 (owner ruling): full-duplicate-write assertion. Egress is
 // incremental by default, so ANY non-system row re-writing an already-accepted
 // rid is a full-mode fault. The armed U-gate above only inspects ops, so an
@@ -425,6 +433,7 @@ function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[
         }
     }
 }
+// FROZEN-EGRESS-DUPWRITE:FN:END
 
 /** Constant msgid of the system block row (no hash — identity is the
  * role, not the content; a system change is a +U carrying the new bytes).
@@ -1306,7 +1315,7 @@ export function recordEgressTurn(args: {
         projected: EgressViewRow[];
     }) => void;
 }): EgressViewRow[] {
-    return recordEgressTurnCore(args, false);
+    return recordEgressTurnCore(args);
 }
 
 /**
@@ -1314,20 +1323,16 @@ export function recordEgressTurn(args: {
  *
  * Same pipeline as recordEgressTurn (separator gate, echo reconciliation,
  * chain guard, citation invariant, the armed U-gate with its provenance
- * exemptions), but the armed full-duplicate VIEW assertion does not run here:
- * this entry's product IS the delta (fresh rows → I, bound-and-changed rows →
- * U, byte-identical survivors → no op, never D), and the armed U-gate above is
- * its guard — provenance or fault, unchanged. The view assertion guards the
- * view-recording contract (recordEgressTurn, armed); the production per-turn
- * seam (recordEgressTurnSafely) no longer produces a view, so it no longer
- * feeds the assertion. Untouched, per owner ruling: 断言本身没错,错的是喂给
- * 它全量视图.
+ * exemptions) AND the armed full-duplicate-write assertion: 2026-12-27
+ * (owner directive) removed the `if (!deltaMode)` gate that #9232 used to
+ * exempt this entry from assertNoFullDuplicateWrites. The assertion now runs
+ * on every armed record, the delta path included — no bypass.
  */
 export function recordEgressTurnDelta(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
-    return recordEgressTurnCore(args, true);
+    return recordEgressTurnCore(args);
 }
 
-function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], deltaMode: boolean): EgressViewRow[] {
+function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
     let baseSeq = args.baseSeq;
@@ -1530,18 +1535,24 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // (a non-system U is rejected — the restored U check at the top of
     // assertEgressOpsInvariants; D only fold-or-reanchor / h_ never into a
     // host-id session). A fault throws here and egressAppendTurn never runs.
+    // FROZEN-EGRESS-DUPWRITE:CALL:BEGIN
+    // Owner directive 2026-12-27 (#9590/#9591): this block is FROZEN - 这里不能改,
+    // 坚决不能动. Do not re-gate, skip, relocate, or bypass the assertion inside
+    // it; scripts/egress-dupwrite-guard.mjs hash-pins the exact bytes (not even
+    // whitespace). See AGENTS.md "Egress duplicate-write assertion freeze".
     if (args.armed) {
         // #9013: the #8439 compress-residue probe is RETIRED with it — the
         // D-gate it fed was retired in #8908 (the parameter was already dead
         // in the gate body), and the gate's system-U exemption now keys on
         // the sentinel rid 0 instead of the msgid constant.
         assertEgressOpsInvariants(sessionId, prev, next, ops, args.reanchor === true, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
-        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion —
-        // guards the VIEW-recording contract (this entry, armed). The delta
-        // contract (recordEgressTurnDelta, #9232) has no view product: its
-        // ops ARE the delta, and the armed U-gate above is its guard.
-        if (!deltaMode) assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
+        // 2026-12-22 (owner ruling): pure full-duplicate-write assertion.
+        // 2026-12-27 (owner directive): the `if (!deltaMode)` gate (#9232) is
+        // REMOVED — the assertion runs on EVERY armed record, the delta path
+        // included. Do not re-gate it, do not skip it: no bypass.
+        assertNoFullDuplicateWrites(prev, next, args.reasoningBlankRids);
     }
+    // FROZEN-EGRESS-DUPWRITE:CALL:END
     // #7577 D3: stamp the first-observed wall clock on each I row BEFORE the
     // append — writeOps persists op.ts into the I row's payload. A msgid is
     // inserted exactly once (kernel ids are one-shot), so the I row IS the

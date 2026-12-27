@@ -2080,9 +2080,11 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 ? structuredClone(parent.state.messageRefs)
                 : { byRaw: {}, byRef: {} };
             for (const { rawId, ref } of prefix) {
-                // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
-                // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
-                // numeric-ref spaces and never see the sentinel.
+                // #2620/#9575: ref null only occurs for legacy rows persisted before the
+                // BLOCKED sentinel was retired — keep the raw id reserved under the kernel
+                // sentinel exactly as the parent holds it (assignRefs migrates them to numeric
+                // refs on a later turn). byRef/tokenSnapshot are numeric-ref spaces and never
+                // see the sentinel.
                 child.state.messageRefs.byRaw[rawId] = ref ?? BLOCKED_REF;
                 if (ref !== null) {
                     child.state.messageRefs.byRef[ref] = rawId;

@@ -4387,11 +4387,24 @@ async function handleRequest(
                           // 4th arg: explicit #9338 overflow-refold marker — this
                           // hook is the ONLY caller allowed to bypass the spent
                           // one-shot preflight gate (see preflightCompressIfNeeded).
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true, true));
-                          if (!next || String(next.body) === String(pendingForward.body)) return null;
-                          pendingForward.body = next.body;
-                          pendingForward.prepared = next.prepared;
-                          return next;
+                          // #9568: "changed body" is not the resend trigger — a
+                          // RENDER drift (truncate-tools marker, nudge wording)
+                          // alone made forward() re-send a payload that shrank
+                          // zero tokens and burned a second upstream round-trip.
+                          // The refold must have COMMITTED a fold (compressionCount
+                          // grew) to justify the resend; the byte-compare stays as
+                          // the degenerate-case guard. The counter is read inside
+                          // the lock so a concurrent compress cannot be
+                          // misattributed to this refold.
+                          const outcome = await withSessionLock(session, async () => {
+                              const foldsBefore = session.state.stats?.compressionCount ?? 0;
+                              const r = await runPreparedPipeline!(false, realWindow, true, true);
+                              return { r, folded: (session.state.stats?.compressionCount ?? 0) > foldsBefore };
+                          });
+                          if (!outcome.r || !outcome.folded || String(outcome.r.body) === String(pendingForward.body)) return null;
+                          pendingForward.body = outcome.r.body;
+                          pendingForward.prepared = outcome.r.prepared;
+                          return outcome.r;
                       }
                     : undefined;
                 // #9392: the upstream rejected a delta CONTINUE because the

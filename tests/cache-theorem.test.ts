@@ -289,16 +289,6 @@ test("[grounding:g1] ref cursor mechanics pinned to assignRefs/allocateFreeRef",
     assert.equal(res.map.byRaw["q"], "m00004", "gap below cursor is the first free slot");
     assert.equal(res.nextIndex, 5);
   }
-  // BLOCKED consumes no number
-  {
-    const res = assignRefs(
-      [msg("p"), msg("q")],
-      { existing: emptyRefMap(), nextIndex: 1, isProtected: (m) => m.id === "p" },
-    );
-    assert.equal(res.map.byRaw["p"], BLOCKED_REF);
-    assert.equal(res.map.byRaw["q"], "m00001", "protected message consumes no number");
-    assert.equal(res.nextIndex, 2);
-  }
   // monotone: sequential appends yield strictly increasing numbers
   {
     let map = emptyRefMap();

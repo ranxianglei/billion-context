@@ -71,6 +71,7 @@ import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
 import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
+import { parseCompressResultRecord, type CompressResultRecord } from "../compress-result.js";
 
 /** #9151: the small, bounded CONSTANTS that survive an egress-on restart.
  *  They ride the `session_ext` KV store (one row per session) instead of the
@@ -183,6 +184,12 @@ export function parseKstateConstants(value: unknown): Record<string, unknown> {
 export type EgressBlockLedgerInput = {
     state: CompressionState;
     blockContents: Map<string, { one: unknown | null; full: unknown }>;
+    /** #9570: the compress attempt's machine-readable outcome, stamped on the
+     *  blocks THIS fold births (only the fold-booking path passes it — see
+     *  bookEgressCompressFold). A birth fact, carried forward from storage
+     *  like coveredRanges (#8242): the turn-pickup rebuild never re-derives
+     *  it, so it can neither drop (spurious U) nor back-fill an older block. */
+    compressResultStamp?: CompressResultRecord;
 };
 
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
@@ -315,6 +322,14 @@ export function buildEgressBlockSnapshots(
             // topic / retired / generation ("young"|"old") ride through a
             // restart untouched (the curated-field class dropped all of them).
             block: b,
+            // #9570: the compress outcome's machine-readable record. Birthed
+            // blocks take the fold's stamp (ledger.compressResultStamp — the
+            // fold-booking path only); carried blocks keep their STORED record
+            // (a birth fact, same carry-forward rule as coveredRanges #8242),
+            // so the turn-pickup rebuild neither drops it (spurious-U class,
+            // #8312) nor retro-stamps an older block. A block whose stamp is
+            // absent reads undefined — pre-#9570 rows simply lack the field.
+            compressResult: carried !== undefined ? carried.compressResult : ledger.compressResultStamp,
         });
     }
     return out;
@@ -561,6 +576,12 @@ export interface EgressBlockSnapshot {
      *  fields above stay for pre-#8312 rows only (probe-first read tolerance;
      *  pre-GA tables are drop-rebuilt, so no migration is owed). */
     block?: CompressionBlock | null | undefined;
+    /** #9570: the compress attempt's machine-readable outcome (code /
+     *  counters / toolCallId / reason / at) — stamped on the blocks the fold
+     *  BIRTHED, carried forward from storage thereafter. Success/failure is a
+     *  payload read (`compressResult.code`), never a receipt-text match.
+     *  Probe-first: pre-#9570 rows lack it (parseSnapshot reads null). */
+    compressResult?: CompressResultRecord | null | undefined;
 }
 
 interface EgressBlockInsertOp {
@@ -639,7 +660,8 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.survivedCount === b.survivedCount
         && sameJson(a.generation, b.generation)
         && a.expanded === b.expanded
-        && sameJson(a.block ?? null, b.block ?? null);
+        && sameJson(a.block ?? null, b.block ?? null)
+        && sameJson(a.compressResult ?? null, b.compressResult ?? null);
 }
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads
@@ -714,6 +736,10 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         block: typeof p.block === "object" && p.block !== null && !Array.isArray(p.block)
             ? (p.block as CompressionBlock)
             : null,
+        // #9570: the birth-stamped compress outcome record. Probe-first like
+        // every optional snapshot field; malformed reads as null (the writer
+        // side is typed + loud, so a corrupt read degrades to "no record").
+        compressResult: parseCompressResultRecord(p.compressResult),
     };
 }
 

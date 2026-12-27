@@ -36,6 +36,10 @@ export function resolveBlockSpan(
   }
   const refs = block.effectiveMessageIds
     .map((id) => byRaw[id])
+    // #9575: keep the legacy BLOCKED exclusion — a pre-#6709 block can carry
+    // content-free BLOCKED ids in effectiveMessageIds, and refNum("BLOCKED")
+    // sorts them first, which would put the sentinel into a model-facing
+    // block-span label (#6936 class). Fresh blocks never contain BLOCKED.
     .filter((r): r is string => typeof r === "string" && r !== "BLOCKED");
   if (refs.length === 0) return null;
   const sorted = [...refs].sort((a, b) => refNum(a) - refNum(b));

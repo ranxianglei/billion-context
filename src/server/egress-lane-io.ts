@@ -52,6 +52,7 @@
 
 import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
+import type { CompressResultRecord } from "../compress-result.js";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
@@ -65,7 +66,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, indexToRef, computeProtectedSetSnapshot, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, indexToRef, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -293,9 +294,9 @@ export function egressTinyBudget(parsed: unknown): boolean {
  *  the permissive diff), not here. The cold-load read path rebuilds blocks for
  *  ANY session with flow rows (shadow.ts egressOn = latch || egressStateMaxSeq
  *  > 0) — it simply found an empty ledger before. */
-export function egressBlockLedgerFor(session: Session): EgressBlockLedgerInput | undefined {
+export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord): EgressBlockLedgerInput | undefined {
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
-        ? { state: session.state, blockContents: session.blockContents }
+        ? { state: session.state, blockContents: session.blockContents, compressResultStamp }
         : undefined;
 }
 
@@ -656,7 +657,6 @@ export function egressKernelPass(args: {
         ? args.core.processTurnIncremental({
             messages: args.renderMsgs.slice(args.egTailFrom),
             ledgerView: args.renderMsgs,
-            protectedSnapshot: computeProtectedSetSnapshot(args.renderMsgs, args.config),
             state: args.state, config: args.config, tokenCount: args.tokenCount,
             tokenCountSource: args.tokenCountSource,
             renderTags: args.renderTags,
