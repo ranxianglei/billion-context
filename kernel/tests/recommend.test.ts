@@ -54,12 +54,10 @@ function toolMsg(id: string, toolName: string): CoreMessage {
 function assignAll(
   messages: CoreMessage[],
   state = createInitialState(),
-  opts?: { isProtected?: (m: CoreMessage) => boolean },
 ) {
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
-    isProtected: opts?.isProtected,
   }).map;
   return state;
 }

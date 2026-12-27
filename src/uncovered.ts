@@ -21,9 +21,15 @@
 import {
   BLOCKED_REF,
   VIABLE_RANGE_MIN_TOKENS,
+  collectFailedCompressCallIds,
+  collectLatestProtected,
+  collectProtectedToolCallIds,
   coveredMessageIds,
   countMessageTokens,
   defaultCountTokens,
+  hasUnrecoverableMediaPayload,
+  isMessageLatestProtected,
+  isMessageProtectedWithPairing,
   refForRaw,
   type CompressionCore,
   type CompressionState,
@@ -114,6 +120,31 @@ function massOf(hard: ProtectedCarrier[], zone: ProtectedCarrier[]): ProtectedMa
   };
 }
 
+/** #9575: the hard-protection set, computed with the SAME predicates the
+ *  recommend branch-5 / fold-side carve use (isMessageProtectedWithPairing /
+ *  isMessageLatestProtected / hasUnrecoverableMediaPayload). Before #9575 this
+ *  set was keyed on the BLOCKED sentinel; now protected messages carry a real
+ *  ref, so the sentinel alone no longer identifies them — without this, fresh
+ *  sessions' protected mass leaks into the uncovered runs (and the ledger
+ *  renders a false "hard 0 tok — no numeric ref to cite"). */
+function collectHardProtectedIds(messages: CoreMessage[], config: Config): Set<string> {
+  const protectedCallIds = collectProtectedToolCallIds(messages, config);
+  const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
+  const latest = collectLatestProtected(messages, config);
+  for (const id of latest.callIds) protectedCallIds.add(id);
+  const ids = new Set<string>();
+  for (const msg of messages) {
+    if (
+      hasUnrecoverableMediaPayload(msg) ||
+      isMessageProtectedWithPairing(msg, config, protectedCallIds, failedCompressCallIds) ||
+      isMessageLatestProtected(msg, latest)
+    ) {
+      ids.add(msg.id);
+    }
+  }
+  return ids;
+}
+
 /** #7463: full acp_status line. Returns null below the render floor. No refs
  *  are emitted — carriers are named by kind + snippet only, so the line
  *  carries nothing the model could anchor a compress call to. */
@@ -127,7 +158,7 @@ export function formatProtectedMass(mass: ProtectedMassLedger): string | null {
       : "";
   return (
     `PROTECTED MASS — ${shortTokenCount(mass.hardTokens + mass.zoneTokens)} tok in this context are outside every compress offer right now: ` +
-    `hard ${shortTokenCount(mass.hardTokens)} tok (${mass.hardCount} msg(s), protection-bound — no numeric ref to cite) + ` +
+    `hard ${shortTokenCount(mass.hardTokens)} tok (${mass.hardCount} msg(s), protection-bound — never foldable) + ` +
     `zone ${shortTokenCount(mass.zoneTokens)} tok (${mass.zoneCount} msg(s), held by the protected recent window; they leave the zone as the context moves on).${top}`
   );
 }
@@ -174,16 +205,19 @@ export function uncoveredAudit(input: UncoveredAuditInput): UncoveredAuditResult
 
   // 1) Uncovered entries — the same predicate report.collectVisible uses:
   //    numbered, not folded into an active block, carrying tokens. Hard
-  //    protection (BLOCKED sentinel) is tallied separately here — it was
-  //    skipped on every surface before #7463.
+  //    protection is tallied separately here — it was skipped on every
+  //    surface before #7463. #9575: the hard set is the protection predicate
+  //    (collectHardProtectedIds), with the BLOCKED sentinel kept only as a
+  //    legacy-row leg for rows persisted before the sentinel was retired.
   const covered = coveredMessageIds(state);
+  const hardProtected = collectHardProtectedIds(messages, config);
   const entries: RunEntry[] = [];
   const hardCarriers: ProtectedCarrier[] = [];
   messages.forEach((msg, index) => {
     const ref = refForRaw(state.messageRefs, msg.id);
     if (!ref) return;
     if (covered.has(msg.id)) return;
-    if (ref === BLOCKED_REF) {
+    if (ref === BLOCKED_REF || hardProtected.has(msg.id)) {
       const tokens = countMessageTokens(msg, defaultCountTokens);
       if (tokens > 0) hardCarriers.push({ tokens, label: carrierLabel(msg) });
       return;

@@ -266,6 +266,7 @@ export {
   listSearchAlgorithms,
 } from "./search.js";
 export {
+  collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
   hasMediaPayload,

@@ -98,7 +98,6 @@ test("pin: all-unprotected duplicate ids mint exactly one ref", () => {
   const pass = assignRefs([m1, m3], {
     existing: { byRaw: {}, byRef: {} },
     nextIndex: 1,
-    isProtected: () => false,
   });
   assert.equal(pass.map.byRaw["C"], "m00001");
   assert.equal(pass.map.byRef["m00001"], "C");

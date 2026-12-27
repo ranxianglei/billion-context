@@ -418,8 +418,9 @@ function inheritedContentIds(
 
 // Ref numbers are assigned in session order and never recycled, so the visible
 // list is an order-preserving subsequence: nearest-by-ref-number ==
-// nearest-by-position. Synthetic summary messages carry no ref and
-// protected ones hold BLOCKED_REF, so both are skipped here. Returns the
+// nearest-by-position. Synthetic summary messages carry no ref and legacy
+// BLOCKED rows (pre-#9575) don't parse to a ref number, so both are skipped
+// here; protected messages carry real refs post-#9575 and are valid candidates. Returns the
 // anchor's stored ref text as well: the phantom-frontier clamp needs it to
 // record the effective endpoint instead of the phantom request.
 function snapToNeighborVisible(

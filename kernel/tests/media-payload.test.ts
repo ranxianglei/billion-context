@@ -603,7 +603,6 @@ test("assignRefs migrates a legacy BLOCKED ref to a fresh number when protection
   const res = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 3,
-    isProtected: hasUnrecoverableMediaPayload,
   });
   assert.equal(res.map.byRaw["a"], "m00001");
   assert.equal(res.map.byRaw["img"], "m00003", "fresh number — never a reuse");

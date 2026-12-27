@@ -214,7 +214,8 @@ export interface RefRestampOutcome {
   restamped: number;
   /** Unbacked refs displaced by a stamp and re-homed onto fresh numbers. */
   rehomed: number;
-  /** BLOCKED entries — protected messages keep taking no number. */
+  /** Legacy BLOCKED entries (rows persisted before #9575 retired the sentinel) —
+   *  skipped here; assignRefs migrates them to numeric refs instead. */
   blocked: number;
   /** Old ref → rawId for EVERY mapping that changed hands. Hosts keep this
    *  for the process lifetime so a compress call replaying pre-restart refs
@@ -225,9 +226,9 @@ export interface RefRestampOutcome {
 
 /** #4316 layer 3 PR3/3 — align the existing citation space with the unified
  *  ledger, exactly once per state. The counter path numbers messages in
- *  arrival order but skips protected messages (BLOCKED takes no number) while
- *  the store still gives them a row seq, so refs minted after a protected
- *  message drift ahead of seq+1; edits and churn widen the gap. After this
+ *  arrival order while the store gives each a row seq, so any divergence
+ *  (legacy BLOCKED rows — which assignRefs migrates to numeric refs instead —
+ *  plus edits and churn) lets refs drift ahead of seq+1. After this
  *  call every row-backed, currently-mapped raw id holds ref = seq+1 — the
  *  same numbers the stamped lanes (assignRefs' ledgerSeq path) mint — so the
  *  model citation space and the storage truth agree and churn cannot renumber
