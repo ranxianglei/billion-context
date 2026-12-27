@@ -183,7 +183,7 @@ test("real-model e2e: turn-aligned fold keeps the user anchor verbatim (marker r
         const marker = `ZULU-${randomUUID().slice(0, 4).toUpperCase()}-${randomUUID().slice(0, 4).toUpperCase()}`;
         // 3. construct the conversation host-side (the host owns its history).
         //    m1 = ANCHOR (turn-start user message: marker + first facts,
-        //    ~2.5k chars, under the anchor protection cap). m2 = long
+        //    ~2.5k chars). m2 = long
         //    assistant work output (~6k chars) — the ONLY foldable mass in
         //    the requested range (user messages are anchors/steers, both
         //    protected under the mode), sized above the 5000-char floor.

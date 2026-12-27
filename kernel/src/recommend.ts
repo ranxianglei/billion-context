@@ -160,7 +160,7 @@ export function computeProtectedRefs(
   // Mid-turn appends (steers) are NOT zone members — they are span-safe
   // carve members (buildCompressibleRanges / filterProtectedToolMessages).
   if (config.turnAligned === true) {
-    const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
+    const { anchors } = classifyTurnMessages(messages, covered, config);
     for (const id of anchors) {
       const ref = state.messageRefs.byRaw[id];
       if (ref && ref !== "BLOCKED") result.add(ref);
@@ -321,7 +321,7 @@ export function buildCompressibleRanges(
   // branch below.
   const turnSteers =
     config.turnAligned === true
-      ? classifyTurnMessages(messages, covered, config, countTokens).steers
+      ? classifyTurnMessages(messages, covered, config).steers
       : undefined;
 
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
@@ -787,10 +787,6 @@ export function screenRecommendedUnits(
   /** #7791: inherited from createCore's Ports. Omitted = the screen's legacy
    *  `console.warn` leg, so direct callers keep working unchanged. */
   warn: WarnSink = consoleWarnSink,
-  /** #8434: the production token estimator, threaded into the shared
-   *  projection so the turn-aligned protection cap is judged with the same
-   *  estimator apply will use. Omitted = tokenize.ts default. */
-  countTokens: (text: string) => number = defaultCountTokens,
 ): CompressibleRange[] {
   if (units.length === 0) return units;
   const coverage = collectCoverage(state);
@@ -799,7 +795,7 @@ export function screenRecommendedUnits(
   // to be rebuilt INSIDE projectUnit for every screened unit — O(units x n).
   // Build them once here and share across all units in this pass; the
   // judgment itself is unchanged.
-  const shared = buildProjectionShared(source, state, config, countTokens);
+  const shared = buildProjectionShared(source, state, config);
   return units.filter((unit) => {
     let projection: UnitProjection | undefined;
     try {

@@ -31,7 +31,6 @@ import type {
 } from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
-import { defaultCountTokens } from "./tokenize.js";
 import {
   adjustBoundariesForToolPairs,
   buildToolPairExtremes,
@@ -972,7 +971,6 @@ export function buildProjectionShared(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
-  countTokens: (text: string) => number = defaultCountTokens,
 ): ProjectionShared {
   const liveCarrierIds = new Set<string>();
   for (const message of messages) {
@@ -1012,12 +1010,14 @@ export function buildProjectionShared(
     >(),
     blockSpans: buildBlockIndexSpans(state, byId),
     // #8432: one classification per projection pass. Screen, report AND
-    // apply all build it here from the same real covered set + production
-    // estimator (#8434 Findings A/B); the ?? fallback in
-    // filterProtectedToolMessages is a defensive last resort only.
+    // apply all build it here from the same real covered set (#8434
+    // Finding B); classification never consults a token estimator — the
+    // anchor size cap that made #8434 Finding A possible was removed
+    // The ?? fallback in filterProtectedToolMessages is a
+    // defensive last resort only.
     turnSteers:
       config.turnAligned === true
-        ? classifyTurnMessages(messages, covered, config, countTokens).steers
+        ? classifyTurnMessages(messages, covered, config).steers
         : undefined,
   };
 }
