@@ -34,6 +34,7 @@ import { getStore } from "../persist.js";
 import { enterSessionContext, log as loggerLog } from "../logger.js";
 import { isCodexHost, replaceBiliCompactionItems } from "../codex-compact.js";
 import { attachClientEntrySections, attachCodexPromptForge, runClientEntry } from "./client-entry.js";
+import { wsAnchoredPayload } from "./snapshot-render.js";
 import { emitPreflightError } from "../stream-error.js";
 import { agentProviderRecipes } from "../agent-providers.js";
 import { affinityToken, claudeAnthropicPersonaOrderApplies, conversationHeaderSource, claudeSubagentAgentId, claudeSubagentSplit, claudeSubagentLaneTokenOf, clientConversationHeader, codexTurnIdentity, dshPersonaFingerprintApplies, instructionsFingerprintApplies, kimiMetadataUserId, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, preferZedThreadIdIdentity, qoderSideTaskConversation, zcodeMemoryConversation } from "../session-id.js";
@@ -3962,6 +3963,12 @@ async function handleRequest(
                         // byte-passthrough) — published here so the spine never
                         // reads a marker header.
                         noToolInject: wireFamily === "zed",
+                        // #4804 WS delta continuation: the responses-WS session
+                        // layer stamps the tail identitySig on the request it
+                        // synthesizes; resolve the wire symbol HERE (client
+                        // entry) and publish the neutral fact, so the spine
+                        // never reads a wire-transport marker (#9559).
+                        wsAnchoredTailSig: !pluginMode ? wsAnchoredPayload(req)?.tailSig : undefined,
                     });
                     // The resolved model rides with the prepared request: on the
                     // Anthropic-on-Vertex wire the body carries none, and the

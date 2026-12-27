@@ -21,7 +21,7 @@ import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runN
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
+import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { withBreakerRescueSuffix } from "../stream.js";
 import { coveredRealHistoryIds, markDirty, type Session } from "../session.js";
@@ -274,19 +274,25 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #3756 snapshot render + #7439 live rid stamp.
         // #4804 WS delta continuation: the session layer short-circuited a
         // previous_response_id delta onto an augmented body ([...prevOutput,
-        // ...newInput]) and stamped this request with the identitySig of its
-        // last converted message (WS_ANCHORED_REQ_PROP). The prefix renders
-        // from the unified transcript, the whole converted body rides verbatim
-        // as tail — no chain walk. A verification miss throws the typed
-        // fallback error; server.ts rethrows it for anchored requests and the
-        // session layer turns it into the 400 the client answers with a full
-        // replay (lossless recovery). The call site lived in
-        // prepare-responses.ts until the thin-shell refactor (aa89b88ac)
-        // dropped it; restored here at the same position — issue #9559.
-        const wsAnchored = !pluginMode ? wsAnchoredPayload(req) : undefined;
+        // ...newInput]) and stamped the request with the identitySig of its
+        // last converted message; handle.ts (client entry) resolves that wire
+        // symbol and publishes it as the protocol-neutral LaneArgs fact
+        // wsAnchoredTailSig — this spine never reads wire-transport markers.
+        // The prefix renders from the unified transcript, the whole converted
+        // body rides verbatim as tail — no chain walk. A verification miss
+        // throws the typed fallback error; server.ts rethrows it for anchored
+        // requests and the session layer turns it into the 400 the client
+        // answers with a full replay (lossless recovery). The call site lived
+        // in prepare-responses.ts until the thin-shell refactor (aa89b88ac)
+        // dropped it; restored — issue #9559.
+        // Egress gate: under the egress plane the flow table is the content
+        // authority (#9103) and delta continuation belongs to the ledger delta
+        // lane (#9382) — the legacy unified-transcript renderer must never mix
+        // authorities, so it stands down whenever the plane is active.
+        const wsAnchoredTailSig = !egressPlaneActive ? a.wsAnchoredTailSig : undefined;
         let stampInput: BiliMessage[];
-        if (wsAnchored) {
-            const anchored = buildAnchoredView(session, msgs, wsAnchored.tailSig);
+        if (wsAnchoredTailSig !== undefined) {
+            const anchored = buildAnchoredView(session, msgs, wsAnchoredTailSig);
             if (!anchored.ok) throw new SnapshotAnchorFallbackError(anchored.reason);
             delete session.metadata["snapshotRenderDegradeReason"];
             session.metadata["snapshotRenderTailStart"] = anchored.tailStart;
