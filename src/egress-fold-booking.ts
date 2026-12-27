@@ -22,7 +22,7 @@
 import { type CompressionCore, type Config, type CoreMessage, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
+import { EGRESS_SYSTEM_MSGID, buildFoldDeltaOps, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
@@ -165,6 +165,13 @@ export function bookEgressCompressFold(args: {
      *  on callers that don't track the outcome (the record leg); blocks born
      *  without it simply carry no record. */
     compressResult?: CompressResultRecord;
+    /** #9570: the WIRE toolCallId of the compress call — the receipt is booked
+     *  as its own ledger row under `bili_compress_receipt_<toolCallId>` so the
+     *  anchor block below names the receipt ITSELF. Optional: internal folds
+     *  (preflight tier-distill, external summaries without a wire id) carry no
+     *  wire call id and keep the pre-#9570 behavior (receipt handed back, not
+     *  booked) — never fabricate an identity (rule 0). */
+    toolCallId?: string;
 }): string {
     const { session, core } = args;
     let receiptText = args.receiptText;
@@ -253,6 +260,84 @@ export function bookEgressCompressFold(args: {
     // Conservative by construction (rids are never reused — a skipped
     // number costs nothing).
     const inflightRidFloor = highestUsedIndex(session.state.messageRefs);
+    // #9570: book the compress RECEIPT — the tool-result the model waits for —
+    // as its OWN ledger row, so the anchor block below (which names the LAST
+    // LIVE row) names the receipt itself: the receipt carries its own rid, the
+    // cut names it, and the next turn's seed sends it back. Without it the
+    // receipt is "echoed, never booked": the client cuts AT the receipt element
+    // (it carries the fresh anchor tag), the incremental tail starts AFTER the
+    // anchor element, and the seed (ledger up to the anchor rid) never held the
+    // receipt → the tool-call + result never both reach upstream → the model
+    // re-sends compress forever (issue #9570). Booked as a server capture
+    // (direction "res") with CLEAN text — the anchor tag is appended only to
+    // the RETURNED receiptText (the host echo carries the tag, the ledger stays
+    // clean, the model never sees it). Mirrors the loop's tool-result message
+    // shape (role "tool", contentType "tool-result", toolName, toolCallId).
+    //
+    // PROJECTION: the receipt lands AFTER the LAST LIVE pre-fold row — NOT
+    // after the carrier. The carrier belongs to the FOLD range (mid-
+    // conversation); the compress tool-call row (when captured) is the last
+    // live row of the pre-fold ledger. A tool-result must FOLLOW its
+    // tool-call, and the anchor block below names the LAST live row — so
+    // landing the receipt last is exactly what makes the anchor name the
+    // receipt itself. (Anchoring on the carrier instead would project the
+    // receipt into the folded range, BEFORE the tool-call — an invalid
+    // tool-result-before-call order — and the anchor would name the
+    // tool-call, not the receipt.)
+    //
+    // GUARD (dry-run): the receipt must NEVER anchor to a row this same fold
+    // RETIRES. buildFoldDeltaOps retires prev rows the kernel declared folded
+    // (deletedIds); when it also retires rows with no foldSrc counterpart
+    // (today's absence-D), the un-echoed compress tool-call row is exactly
+    // that — and replay applies the D-run BEFORE the I, so anchoring behind a
+    // retired row faults "insert anchor rid N missing" → a 500 on every
+    // compress. The dry-run replays the fold's OWN op mapper (D-runs never
+    // depend on inserted/updated) and checks the anchor row survives. The
+    // mapper IS the retirement rule — single source, no predicate copy. When
+    // the retirement rule narrows (issue #9583), the un-echoed tool-call
+    // survives the dry-run and receipt booking activates with ZERO follow-up
+    // edits here.
+    const receiptId = typeof args.toolCallId === "string" && args.toolCallId.length > 0
+        ? `bili_compress_receipt_${args.toolCallId}`
+        : undefined;
+    const preFoldView = receiptId === undefined ? [] : foldStore.egressStateView(session.id);
+    const lastLiveRow = preFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1).pop();
+    let anchorRetired = false;
+    if (lastLiveRow !== undefined) {
+        const anchorRid = lastLiveRow.rid as number;
+        anchorRetired = buildFoldDeltaOps({
+            sessionId: session.id,
+            prev: preFoldView,
+            foldSrc,
+            deletedIds: foldDelta.deletedIds,
+            inserted: [],
+            updated: [],
+            ridHighWater: inflightRidFloor,
+        }).some((op) => op.type === "D" && anchorRid >= op.start && anchorRid <= op.end);
+    }
+    // Idempotent per msgid: a retry that re-folds the SAME callId never mints
+    // a second receipt row for one tool call.
+    const receiptShouldBook = receiptId !== undefined
+        && lastLiveRow !== undefined
+        && !anchorRetired
+        && !preFoldView.some((row) => row.msgid === receiptId);
+    const insertedWithReceipt = [
+        ...foldInserted,
+        ...(receiptShouldBook && lastLiveRow !== undefined
+            ? [{
+                afterId: `r${lastLiveRow.rid}`,
+                message: {
+                    id: receiptId,
+                    role: "tool",
+                    contentType: "tool-result",
+                    toolName: "compress",
+                    toolCallId: args.toolCallId,
+                    text: receiptText,
+                    direction: "res" as const,
+                },
+            }]
+            : []),
+    ];
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level
     // full-duplicate assertion has no view to inspect and is
@@ -263,7 +348,7 @@ export function bookEgressCompressFold(args: {
         sessionId: session.id,
         foldSrc,
         deletedIds: foldDelta.deletedIds,
-        inserted: foldInserted,
+        inserted: insertedWithReceipt,
         updated: foldDelta.updated,
         systemText,
         nowMs: Date.now(),

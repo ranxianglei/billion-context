@@ -194,8 +194,14 @@ test("#9373 wiring tripwire: the fold booking filters through the channel stamp,
         /dropRedundantFoldCarriers\(\s*foldDelta\.inserted,\s*session\.metadata\.compressChannel/,
         "the fold booking (egress-fold-booking.ts) must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel)",
     );
-    // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier)
-    assert.match(booking, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
+    // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier).
+    // #9570: the booked set is `insertedWithReceipt` — the filtered set PLUS the
+    // compress receipt's own row (booked so the #9076 anchor names the receipt
+    // itself); it is built FROM foldInserted, so the filtered-set invariant
+    // still holds — the receipt can only ever join the filtered set, never
+    // bypass it.
+    assert.match(booking, /inserted:\s*insertedWithReceipt/, "recordEgressFoldDelta must receive inserted: insertedWithReceipt (the filtered set + the #9570 receipt row)");
+    assert.match(booking, /const insertedWithReceipt = \[\s*\.\.\.foldInserted,/, "insertedWithReceipt must be built from foldInserted (the filtered set)");
     assert.doesNotMatch(booking, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
 
     // #9501: the plugin handler must NOT book a fold inline anymore — the

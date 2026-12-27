@@ -214,6 +214,23 @@ function egressRowBytesId(bytes: string): string | undefined {
     const id = (obj as Record<string, unknown>).id;
     return typeof id === "string" && id.length > 0 ? id : undefined;
 }
+
+/** #9570: the toolCallId carried inside a row's recorded bytes — the wire
+ *  identity the booked compress receipt binds its echo back on
+ *  (reconcileEchoedOrphans). Same shape as egressRowBytesId: bytes must be a
+ *  JSON object. */
+function egressRowBytesToolCallId(bytes: string): string | undefined {
+    if (typeof bytes !== "string" || bytes.length === 0 || bytes.charCodeAt(0) !== 123 /* '{' */) return undefined;
+    let obj: unknown;
+    try {
+        obj = JSON.parse(bytes);
+    } catch {
+        return undefined;
+    }
+    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return undefined;
+    const toolCallId = (obj as Record<string, unknown>).toolCallId;
+    return typeof toolCallId === "string" && toolCallId.length > 0 ? toolCallId : undefined;
+}
 /** #8953 (owner ruling 2026-12-19): identity-only absorption — no content
  *  guessing, no orphan pool. A resent entry is absorbed back onto its ledger
  *  row ONLY through a server identity channel: the leading rid tag
@@ -233,6 +250,11 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
     const prevByRid = new Map<number, EgressViewRow>();
     for (const row of prev) {
         if (typeof row.rid === "number" && row.rid >= 1 && !prevByRid.has(row.rid)) prevByRid.set(row.rid, row);
+    }
+    // #9570: msgid index for the booked-compress-receipt echo binding below.
+    const prevByMsgid = new Map<string, EgressViewRow>();
+    for (const row of prev) {
+        if (row.msgid && !prevByMsgid.has(row.msgid)) prevByMsgid.set(row.msgid, row);
     }
     // Owner directive 2026-12-19 (no echo in the ledger): a row that comes back
     // declaring its rid in the leading tag — or an untagged full-resend row
@@ -317,6 +339,29 @@ function reconcileEchoedOrphans(sessionId: string, prev: EgressViewRow[], next: 
                 row.direction = hit.direction ?? row.direction;
                 row.bytes = hit.bytes;
                 consumedPrev.add(hit.rid!);
+            }
+        }
+        // #9570: an ECHOED compress receipt binds back onto its booked row by
+        // the WIRE tool identity (toolCallId). The booked receipt's msgid IS
+        // `bili_compress_receipt_<toolCallId>`, while the echo carries the
+        // host's own part id — so the r<rid> channel above cannot catch it and
+        // it would otherwise birth a DUPLICATE tool_result (a duplicate
+        // tool_result 400s Anthropic/threads seeds). Identity-only: the
+        // toolCallId is the wire handle the client sends back verbatim (#8953
+        // keeps its identity-only rule — no content guessing; the channels
+        // above stay content-confirmed because their ids are server-issued,
+        // this binding keys on the same wire identity the fold minted). Skipped
+        // when the echo itself declares r<rid> (the channel above already
+        // bound it).
+        const echoToolCallId = egressRowBytesToolCallId(row.bytes);
+        if (row.role === "tool" && echoToolCallId !== undefined && (bid === undefined || !EGRESS_R_ROOT_RE.test(bid))) {
+            const booked = prevByMsgid.get(`bili_compress_receipt_${echoToolCallId}`);
+            if (booked !== undefined && !consumedPrev.has(booked.rid!)) {
+                row.rid = booked.rid;
+                row.msgid = booked.msgid;
+                row.direction = booked.direction;
+                row.bytes = booked.bytes;
+                consumedPrev.add(booked.rid!);
             }
         }
         // #8953 point 2: a client-id row (u1, a1, …) gets NO special absorption —
@@ -461,6 +506,13 @@ export interface EgressSourceMsg {
      *  tool-continuation exemption reads it to recognize a tool-form row whose
      *  contentType is not already "tool-call"/"tool-result" (role=tool). */
     tool_calls?: unknown;
+    /** #9570: tool identity fields on a booked compress receipt (role "tool",
+     *  contentType "tool-result"). buildEgressViewRows records every
+     *  non-hint field into bytes, so declaring them here lets the receipt ride
+     *  toolName/toolCallId into the ledger — reconcileEchoedOrphans binds the
+     *  client's echo back onto the booked row by exactly this identity. */
+    toolName?: unknown;
+    toolCallId?: unknown;
     /** #7439 follow-up (C6): per-turn flow stamp (never recorded). */
     ledgerSeq?: number;
     /** Server-generated response recorded BEFORE the client echoes it back

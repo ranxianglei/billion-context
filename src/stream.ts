@@ -54,7 +54,10 @@ export function executeAnthropicProxyTool(toolName: string, args: Record<string,
         // #9570: this sync lane bypasses the core dispatch chokepoint, so the
         // attempt is recorded here. callId is threaded from the rewriter and
         // handed to the parser — the kernel stamps it onto every parsed range,
-        // so the block birth gets the same toolCallId.
+        // so the block birth gets the same toolCallId. The same id feeds
+        // bookEgressCompressFold below: the receipt is booked under
+        // `bili_compress_receipt_<toolCallId>` and the client's echo binds back
+        // on it (bookEgressCompressFold).
         const result = applyRanges(parseCompressInput(args, callId), ctx);
         recordCompressAttempt(ctx.session, callId, result);
         return result;
@@ -2143,6 +2146,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     core: ctx.core,
                     receiptText: msg,
                     compressResult: foldRecord,
+                    // #9570: the wire call id of THIS compress call — every
+                    // range carries the same compressCallId (parseCompressInput
+                    // stamps it); blocksCreated > 0 guarantees a non-empty batch.
+                    // Same expression as foldRecord above (parsed.ranges — the
+                    // parse output the kernel stamped).
+                    toolCallId: parsed.ranges[0]?.compressCallId,
                 });
             } catch (bookErr) {
                 markEgressRecordingFault(bookErr);
