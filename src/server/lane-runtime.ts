@@ -219,6 +219,10 @@ export interface LanePreparedExtra {
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
     cacheMarks?: CacheMarksOutcome;
+    /** #9443: protocol-specific state carried from toCore (responses has the
+     *  wire projection here); lets buildPreparedExtra surface it onto Prepared
+     *  without the spine naming a protocol. Undefined on the other lanes. */
+    laneState?: unknown;
     /** #9441: opts + upstreamOrigin let the OUTBOUND adapter resolve the compress
      *  protocol (marker vs tools) for its own text-coalescing decision, so the
      *  spine never names a protocol (#9461 lane-spine hygiene). */

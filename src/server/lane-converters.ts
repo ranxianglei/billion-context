@@ -793,6 +793,12 @@ const responsesAdapter: WireLaneAdapter = {
             // stay per-delta. Resolved here in the adapter from the route's declared
             // compressProtocol so the spine never names a protocol (#9461).
             responsesTextProtocol: FORCE_TEXT_PROTOCOL || resolveCompressProtocol(a.opts.routes, a.upstreamOrigin) === "marker",
+            // #9443: surface the wire projection toCore computed (carried on
+            // laneState) onto Prepared so the responses preflight meter, the
+            // image-reserve measure, and pickAdapter can read it. After #9174
+            // deleted the only assigner, image-bearing responses turns lost
+            // their foldability evidence and preflight 413'd them (#857-C).
+            responsesProjection: (a.laneState as ResponsesLaneState | undefined)?.projection,
         };
     },
 };

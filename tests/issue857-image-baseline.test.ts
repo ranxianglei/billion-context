@@ -6,11 +6,13 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
-import { startServer } from "../src/server.ts";
+import { startServer, isPreflightFailFast, type PreflightFailFast } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
+import { responsesToCore, patchResponsesInput } from "acp-kernel/wire";
+import { makeFoldHarness } from "./helpers/preflight-fold.ts";
 
 // Issue #857: on non-pixel-billing upstreams (DeepSeek et al.), the
 // conservative bytes-mode image estimate (base64/4) overestimates real image
@@ -189,84 +191,70 @@ test("#857 A: legacy poisoned baseline + fake confirmed window — image turn is
 });
 
 test("#857 B: genuine overflow evidence (learned limit == configured window) still hard-fails — byte-relay protection intact", async () => {
-    const { server: upstream, port: uport, stats } = await startMockUpstream();
-    const { proxy, port } = await startProxy(uport, { [MODEL]: { context: WINDOW } }, WINDOW);
+    // #9437: egress is default-ON, so a plain e2e request ALWAYS latches the
+    // session and preflight skips the fold by design. Drive the fold gate
+    // directly over a NON-latched session carrying the overflow-arm provenance.
+    // Contract (#3461): over-window per bili's own meter with no foldable mass
+    // left -> 413, never a blind forward, when the upstream proved the window.
+    const bodyObj = { model: MODEL, stream: true, store: false, session_id: "s857b", instructions: "You are the test coding agent.", input: imageInput(), max_output_tokens: 1024 };
+    const projection = responsesToCore(bodyObj, {});
+    const h = await makeFoldHarness({
+        messages: projection.msgs,
+        mode: "overflow",
+        protocol: "responses",
+        model: MODEL,
+        fixedWindow: WINDOW,
+        configWindow: WINDOW,
+        lastInputTokens: FAKE_CONFIRMED,
+        lastInputTokensSource: "overflow-arm",
+        overflowArmTokens: WINDOW,
+        wireBodyFor: (msgs) => JSON.stringify({ ...bodyObj, input: patchResponsesInput(projection, msgs) }),
+        preparedExtra: { responsesProjection: projection },
+        optsExtra: { imageBilling: "bytes" },
+        requireAdvertisedCandidate: false,
+    });
     try {
-        const url = `http://127.0.0.1:${port}/bili/http://127.0.0.1:${uport}/v1/responses`;
-        const headers = { "content-type": "application/json" };
-
-        const r1 = await fetch(url, { method: "POST", headers, body: body(MODEL, "s857b", [{ type: "message", role: "user", content: "hello there" }]) });
-        assert.equal(r1.status, 200);
-        await r1.text();
-
-        // A byte-counting relay that REJECTED at the configured window is real
-        // evidence: an armed baseline above the stale baseline on top.
-        // Identity-fast-path update: a usage-grade baseline is now TOLERANCE
-        // evidence (#496/#1800 hatch open), so the fixture stamps the real
-        // overflow-arm provenance (source + stated wall) that a genuine
-        // overflow 400 leaves behind — that is the overflow evidence this pin
-        // targets, and statedWall > 0 also demotes the trusted fast path.
-        const s = sess("s857b");
-        s.stats.lastInputTokens = FAKE_CONFIRMED;
-        s.stats.lastInputTokensSource = "overflow-arm";
-        s.stats.overflowArmTokens = WINDOW;
-
-        const r2 = await fetch(url, { method: "POST", headers, body: body(MODEL, "s857b", imageInput()) });
-        // #3461: over-window per bili's own meter with no foldable mass left → 413.
-        assert.equal(r2.status, 413, "no blind forward when the upstream proved the window");
-        await r2.text();
-        assert.equal(stats.streamingForwards, 1, "image turn was not forwarded");
-        assert.equal(stats.imagesSeen, 0);
+        const outcome = await h.run();
+        assert.ok(isPreflightFailFast(outcome), "overflow evidence hard-fails the image turn");
+        assert.equal((outcome as PreflightFailFast).status, 413, "no blind forward when the upstream proved the window");
     } finally {
-        upstream.close();
-        proxy.close();
+        await h.teardown();
     }
 });
 
 test("#857 C: unusable image-fold summaries leave the grounded baseline and forwarding guard intact", async () => {
-    const { server: upstream, port: uport, stats } = await startMockUpstream();
-    // No route model entry: the window is a pure fallback, so the upward
-    // self-heal (which requires nativeFromFallback) can confirm it.
-    const { proxy, port } = await startProxy(uport, {}, WINDOW);
+    // #9437: egress is default-ON, so a plain e2e request ALWAYS latches the
+    // session and preflight skips the fold by design. Drive the fold gate
+    // directly over a NON-latched session. The attached image alone exceeds the
+    // window, so bounded summary folds of the filler text cannot recover it ->
+    // preflight_compress_failed (502) with the grounded baseline left untouched.
+    const bodyObj = { model: FALLBACK_MODEL, stream: true, store: false, session_id: "s857c", instructions: "You are the test coding agent.", input: [...fillerHistory(16), ...imageInput()], max_output_tokens: 1024 };
+    const projection = responsesToCore(bodyObj, {});
+    const h = await makeFoldHarness({
+        messages: projection.msgs,
+        mode: "overflow",
+        protocol: "responses",
+        model: FALLBACK_MODEL,
+        summaryTextFor: () => "",
+        fixedWindow: WINDOW,
+        configWindow: WINDOW,
+        lastInputTokens: FAKE_CONFIRMED,
+        lastInputTokensSource: "overflow-arm",
+        overflowArmTokens: WINDOW,
+        wireBodyFor: (msgs) => JSON.stringify({ ...bodyObj, input: patchResponsesInput(projection, msgs) }),
+        preparedExtra: { responsesProjection: projection },
+        optsExtra: { imageBilling: "bytes" },
+    });
     try {
-        const url = `http://127.0.0.1:${port}/bili/http://127.0.0.1:${uport}/v1/responses`;
-        const headers = { "content-type": "application/json" };
-
-        const r1 = await fetch(url, { method: "POST", headers, body: body(FALLBACK_MODEL, "s857c", [{ type: "message", role: "user", content: "hello there" }]) });
-        assert.equal(r1.status, 200);
-        await r1.text();
-
-        // An overflow arm put the baseline above the window. Historical images
-        // can now leave the wire, so the reserve alone cannot prove futility.
-        // Identity-fast-path update: a usage-grade baseline is now TOLERANCE
-        // evidence (#496/#1800 hatch open), so the fixture stamps the real
-        // overflow-arm provenance (source + stated wall) that keeps the hatch
-        // closed — the contract this pin targets — and demotes the fast path.
-        const s = sess("s857c");
-        s.stats.lastInputTokens = FAKE_CONFIRMED;
-        s.stats.lastInputTokensSource = "overflow-arm";
-        s.stats.overflowArmTokens = WINDOW;
-
-        // The mock cannot supply an acceptable summary. The bounded image-fold
-        // attempts must therefore fail without forwarding the original wire or
-        // replacing the measured baseline with an image estimate.
-        const r2 = await fetch(url, { method: "POST", headers, body: body(FALLBACK_MODEL, "s857c", [...fillerHistory(16), ...imageInput()]) });
-        assert.equal(r2.status, 502, "unusable summaries keep the hatch closed");
-        const err2 = JSON.parse(await r2.text()) as { error?: { code?: string; message?: string } };
-        assert.equal(err2.error?.code, "preflight_compress_failed");
-        assert.match(err2.error?.message ?? "", /Images alone account for/, "the image remedy wording survives the futility verdict");
-        assert.equal(stats.streamingForwards, 1);
-        assert.ok(stats.summaryCalls > 0, "image-bearing candidates receive bounded summary attempts");
-
-        // No fold ran, so nothing in the turn may touch the baseline: the armed
-        // overflow-arm value stays exactly where the test put it (far below the
-        // image floor — nothing to re-poison) with its grounded provenance intact.
-        const after = sess("s857c");
-        assert.equal(after.stats.lastInputTokens, FAKE_CONFIRMED, "failed folds leave the baseline untouched");
-        assert.equal(after.stats.lastInputTokensSource, "overflow-arm", "grounded provenance preserved");
-        assert.equal(confirmedOf("s857c"), undefined, "#987: no window is ever learned from session traffic");
+        const outcome = await h.run();
+        assert.ok(isPreflightFailFast(outcome), "unusable image-fold summaries fail closed");
+        const ff = outcome as PreflightFailFast;
+        assert.equal(ff.status, 502, "unusable summaries keep the hatch closed");
+        assert.match(ff.message, /Images alone account for/, "the image remedy wording survives the futility verdict");
+        assert.ok(h.summaryCalls() > 0, "image-bearing candidates receive bounded summary attempts");
+        assert.equal(h.session.stats.lastInputTokens, FAKE_CONFIRMED, "failed folds leave the baseline untouched");
+        assert.equal(h.session.stats.lastInputTokensSource, "overflow-arm", "grounded provenance preserved");
     } finally {
-        upstream.close();
-        proxy.close();
+        await h.teardown();
     }
 });
