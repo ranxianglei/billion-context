@@ -28,9 +28,11 @@
 // their inner tests to top level by test name and never emit a file-level
 // entry); re-runs each such file in ISOLATION for attribution; then retries
 // the whole phase ONCE and exits 0 only if that retry is green (a confirmed
-// transient). Concrete assertion failures (subtests ran and reported a real
-// message) are NOT the swallowed shape → they fail hard immediately, no retry,
-// so a real regression is never masked.
+// transient) — unless EVERY isolated re-run reproduced (or re-hung), in which
+// case the break is deterministic and the retry is skipped entirely: a second
+// full shard window could only re-prove it. Concrete assertion failures
+// (subtests ran and reported a real message) are NOT the swallowed shape →
+// they fail hard immediately, no retry, so a real regression is never masked.
 //
 // #3665: a SECOND recoverable shape rides the same bounded-retry guarantee: TAP
 // tail `fail 0` with `cancelled > 0` — every loss is an event-loop-drain
@@ -82,7 +84,7 @@
 // suspenders, not alternatives.
 import { execFileSync, spawn } from "node:child_process";
 import { LIVE_FILES } from "./live-files.mjs";
-import { classifyPhaseFailure, describeDrainPass, describeRetryOutcome, extractDrainCancelledTests, shouldDrainPass } from "./ci-failure-shapes.mjs";
+import { allIsolatedRunsDeterministic, classifyPhaseFailure, describeDrainPass, describeRetryOutcome, extractDrainCancelledTests, shouldDrainPass } from "./ci-failure-shapes.mjs";
 import {
     DEFAULT_SILENCE_MS,
     DEFAULT_TEST_TIMEOUT_MS,
@@ -391,8 +393,10 @@ function runIsolated(fileRel) {
             `[ci-tests] swallowed file-level failure(s) — zero subtests, payload only 'test failed': ` +
                 `${verdict.files.join(", ")} (#3029)`,
         );
+        const isolatedResults = [];
         for (const rel of verdict.files) {
             const r = await runIsolated(rel);
+            isolatedResults.push(r);
             console.error(
                 `[ci-tests] isolated re-run ${rel}: exit=${r.code} signal=${r.signal} (${(r.ms / 1000).toFixed(1)}s) -> ` +
                     (r.watchdog?.stalled === true
@@ -401,6 +405,19 @@ function runIsolated(fileRel) {
                           ? "PASSED in isolation (transient / concurrency flake likely)"
                           : "REPRODUCED in isolation (deterministic break)"),
             );
+        }
+        // The isolated re-runs already proved every failure deterministic: the
+        // bounded full-phase retry below could only reproduce the same failures
+        // while burning another full shard window. Fail hard WITHOUT it; mixed
+        // results (a PASSED flake candidate, spawn error, signal kill) fall
+        // through and keep the one bounded retry (allIsolatedRunsDeterministic).
+        if (allIsolatedRunsDeterministic(isolatedResults)) {
+            console.error(
+                "[ci-tests] every swallowed file REPRODUCED (or re-hung) in isolation -> deterministic break; " +
+                    "failing WITHOUT the full-phase retry — it could only reproduce the same failures " +
+                    "(the #3029 isolated re-runs above already proved determinism).",
+            );
+            process.exit(1);
         }
     } else if (verdict.kind === "cancelled-drain") {
         const c = verdict.counts;

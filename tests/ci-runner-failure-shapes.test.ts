@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+    allIsolatedRunsDeterministic,
     classifyPhaseFailure,
     countNotOkEntries,
     describeDrainPass,
@@ -629,4 +630,54 @@ test("#7819: the failureType quoting is not pinned (future reporters)", () => {
     );
     assert.equal(classifyPhaseFailure(dqDrain, baseToFile).kind, "cancelled-drain");
     assert.deepEqual(extractDrainCancelledTests(dqDrain), extractDrainCancelledTests(DRAIN_TAP));
+});
+
+// The swallowed path's isolated-re-run determinism gate decides whether the
+// bounded full-phase retry is SKIPPED (every re-run reproduced -> the second
+// full shard window could only re-prove determinism) or KEPT (anything
+// inconclusive -> the retry may still go green). BOTH directions (#3617).
+test("all isolated re-runs reproduced or re-hung -> deterministic, retry skipped", () => {
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: 1, signal: null, watchdog: { stalled: false } },
+        ]),
+        true,
+    );
+    // a re-hung file (the watchdog killed it in isolation too) counts as
+    // reproduced-deterministic — #7819: a hang reproduces.
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: null, signal: "SIGKILL", watchdog: { stalled: true } },
+        ]),
+        true,
+    );
+});
+
+test("any PASSED / spawn-error / signal-killed re-run keeps the bounded retry", () => {
+    // PASSED in isolation = load-dependent flake candidate -> the retry may go green.
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: 0, signal: null, watchdog: { stalled: false } },
+        ]),
+        false,
+    );
+    // spawn error (code -1): the file never ran -> inconclusive.
+    assert.equal(
+        allIsolatedRunsDeterministic([{ code: -1, signal: null, watchdog: { stalled: false } }]),
+        false,
+    );
+    // signal kill OUTSIDE the watchdog (e.g. an OOM kill): inconclusive -> retry.
+    assert.equal(
+        allIsolatedRunsDeterministic([{ code: null, signal: "SIGSEGV", watchdog: { stalled: false } }]),
+        false,
+    );
+});
+
+test("empty or garbage isolation results never skip the retry", () => {
+    assert.equal(allIsolatedRunsDeterministic([]), false);
+    assert.equal(allIsolatedRunsDeterministic([null]), false);
+    assert.equal(allIsolatedRunsDeterministic(undefined), false);
 });
