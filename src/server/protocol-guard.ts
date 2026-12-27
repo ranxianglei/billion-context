@@ -73,8 +73,17 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // BILI_ROLLOUT_EGRESS_PLANE=0 — tests/e2e/e2e-native-dsh.test.ts:230 — so
     // nothing else covers this interaction). Proven by
     // tests/protocol-guard.test.ts + the issue2709/6880/5686 declared lanes.
+    // dsh 0.4 adapter + account identity headers:
+    // x-client-platform / x-client-version are produced by dsh-deepseek-account
+    // clientIdentityHeaders(), x-dsh-auth-token is the account token credential
+    // header (ACCOUNT_TOKEN_HEADER) and rides every account-authenticated model
+    // request; dsh-llm-deepseek stamps x-deepseek-harness-user-id on every call.
+    "x-client-platform",
+    "x-client-version",
+    "x-dsh-auth-token",
     "x-deepseek-harness-compact",
     "x-deepseek-harness-session-id",
+    "x-deepseek-harness-user-id",
     // --- client-provided conversation identity ladder (src/session-id.ts) ---
     "x-session-id",
     "x-session-affinity",
@@ -187,6 +196,7 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     "x-stainless-", // OpenAI (stainless) SDK telemetry
     "anthropic-", // anthropic SDK headers: -version, -dangerous-direct-browser-access, -beta
     "x-goog-", // google SDK headers: x-goog-api-key, x-goog-api-client
+    "x-deepseek-harness-", // dsh official requests: adapter + deepseek-llm-api-extensions owned family
     // --- bili's own protocol families (re-added: proven to belong) ---
     // The pf handshake family (src/agent/pf-channel.ts): -count / -delta /
     // -tail-ids (request) and -seq (response). The server-side watermark
