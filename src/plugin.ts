@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, indexToRef, isRenderedSummaryMessage, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, indexToRef, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -1594,13 +1594,12 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // publicSnapshotTextComparable === false) still refuses.
     if (session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
-        // #8887: a rendered summary carrier (acp_summary_bN, role "system") is a kernel
-        // view artifact — assignRefs never issues it a ref, so it is not
-        // citable and has no byRaw entry. It is a first-class member of a folded
-        // conversation; carry it with a null ref exactly like the BLOCKED_REF case.
-        if (isRenderedSummaryMessage(m)) {
-            return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
-        }
+        // #9514: summary carriers (acp_summary_bN) ride the SAME bidirectional
+        // check as every other message — their ref is issued at record time
+        // (syncCarrierRidsFromLedger) under their msgid handle, so byRaw always
+        // holds it and the carrier is citable like any row. The old #8887
+        // null-ref branch is gone: a carrier without a ref here means booking
+        // never ran, which must fail loudly, not fork a child with a hole.
         const ref = session.state.messageRefs.byRaw[m.id];
         // #2620: protected tool calls/results map to the kernel BLOCKED sentinel by design
         // (kernel assignRefs) — no numeric ref exists and byRef never holds it, so the
@@ -1938,9 +1937,17 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // anchors or out-of-order echoes; the twin invariant is unaffected
             // (the row is in the child's flow prefix, replay and snapshot agree).
             const deadRefAtW = new Set(parent.state.deadRefs ?? []);
-            const isCitedRow = (rid: unknown): boolean => {
-                if (typeof rid !== "number" || !Number.isInteger(rid) || rid < 1 || rid > 9_999_999) return false;
-                return byRawAtW[`r${rid}`] !== undefined || deadRefAtW.has(indexToRef(rid));
+            const isCitedRow = (r: { rid?: unknown; msgid: string }): boolean => {
+                if (typeof r.rid === "number" && Number.isInteger(r.rid) && r.rid >= 1 && r.rid <= 9_999_999) {
+                    if (byRawAtW[`r${r.rid}`] !== undefined || deadRefAtW.has(indexToRef(r.rid))) return true;
+                }
+                // #9514: summary carriers keep their msgid handle as the byRaw
+                // key (never re-keyed to r<rid>) and their ref is issued at
+                // record time — the handle lookup IS the citation check, with
+                // no flow-type special case. A carrier whose ref compaction
+                // tombstoned is covered by the deadRef arm above (rows are
+                // never pruned while live, so this is symmetry, not a hole).
+                return byRawAtW[r.msgid] !== undefined;
             };
             // #9355 / #7658 T11: a damaged ledger makes the flow replay throw
             // (EgressStateCorruptError - a missing anchor / update target /
@@ -1950,7 +1957,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             let conversationAtW;
             try {
                 conversationAtW = st.egressConversationAtOpSeq(parent.id, forkOpSeq)
-                    .filter((r) => r.type !== "system" && (r.type === "acp_summary" || isCitedRow(r.rid)) && !isResponsesTurnSeparatorId(r.msgid));
+                    .filter((r) => r.type !== "system" && isCitedRow(r) && !isResponsesTurnSeparatorId(r.msgid));
             } catch (err) {
                 if (err instanceof EgressStateCorruptError) {
                     loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at op_seq ${forkOpSeq}: ${String(err)}`);
@@ -1974,7 +1981,10 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // prefix identically.
             const deriveForkPrefix = (src: typeof source): ForkIdentity[] =>
                 src.map((m): ForkIdentity => {
-                    if (isRenderedSummaryMessage(m)) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+                    // #9514: carriers take the rid-derived ref like every row
+                    // (stampFlowNumbers stamped their ledgerSeq = booked rid,
+                    // and the record-time issuance binds byRaw[handle]); the
+                    // #8887 null-ref branch is retired.
                     const live = byRawAtW[m.id];
                     if (live === BLOCKED_REF) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
                     const ref = typeof m.ledgerSeq === "number" && Number.isInteger(m.ledgerSeq) && m.ledgerSeq >= 1 ? indexToRef(m.ledgerSeq) : live;
@@ -2008,7 +2018,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 let convAtMax;
                 try {
                     convAtMax = st.egressConversationAtOpSeq(parent.id, flowMax)
-                        .filter((r) => r.type !== "system" && (r.type === "acp_summary" || isCitedRow(r.rid)) && !isResponsesTurnSeparatorId(r.msgid));
+                        .filter((r) => r.type !== "system" && isCitedRow(r) && !isResponsesTurnSeparatorId(r.msgid));
                 } catch (err) {
                     if (err instanceof EgressStateCorruptError) {
                         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at high-water ${flowMax}: ${String(err)}`);

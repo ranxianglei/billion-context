@@ -471,6 +471,87 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
     }
 });
 
+test("#9514: a fold issues the carrier's ref AT RECORD TIME (ref = m<rid>), and a fork carries it verbatim", async () => {
+    // #9514: the summary carrier is a first-class member of the reference
+    // space. The fold books its flow row at compress time, and the same
+    // record-time issuance binds byRaw[handle] = m<rid> — so the snapshot
+    // shows the carrier CITABLE, and a fork of the folded conversation
+    // inherits the carrier with the SAME ref (no null-ref hole, no flow-type
+    // special case anywhere on the identity path).
+    //
+    // The fold runs on the FORKED CHILD (T5's shape): the child's channel is
+    // undecided, so #9373 keeps booking the carrier — the summary's landing
+    // point — and the parent stays the plugin-channel session whose fold
+    // drops the carrier as redundant (pinned by issue9373-plugin-fold-carrier).
+    const logs: string[] = [];
+    const SUM = "9514 folded summary: the child compressed its inherited prefix. " + "y".repeat(64);
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "p9514");
+        await settle(h.store, "p9514");
+        const ustore = h.store.egressOpLogStore()!;
+        const parentView = ustore.egressStateView("p9514");
+        const parentHighWater = Math.max(...parentView.map((r) => r.rid!));
+
+        const snap = await snapshot(h.origin, "p9514");
+        const { status: forkStatus } = await postFork(h.origin, {
+            parentConversationId: "p9514", childConversationId: "c9514", idempotencyKey: "fork:c9514",
+            forkPoint: forkPointFor(snap, snap.orderedMessages.length),
+        });
+        assert.equal(forkStatus, 201);
+
+        // The child compresses its OWN inherited middle cells through the real
+        // tool channel — the fold books at compress time, and #9514's
+        // record-time issuance fires in the same booking.
+        const snapC5 = await snapshotFull(h.origin, "c9514");
+        const startRef = snapC5.orderedMessages[1]!.ref!;
+        const endRef = snapC5.orderedMessages[3]!.ref!;
+        await compressTool(h.origin, "c9514", startRef, endRef, SUM, "call-c9514-b1");
+        await settle(h.store, "c9514");
+
+        // The carrier's flow row carries the booked rid; the ref IS m<rid>.
+        const childView = ustore.egressStateView("c9514");
+        const summaryRow = childView.find((r) => (r.bytes ?? "").includes(SUM));
+        assert(summaryRow, `the fold summary rides its own flow row in the child (logs: ${logs.filter((l) => l.includes("NOT booked")).join("; ")})`);
+        assert(summaryRow!.rid! > parentHighWater, `summary number ${summaryRow!.rid} continues above the parent high water ${parentHighWater}`);
+        const expected = "m" + String(summaryRow!.rid!).padStart(5, "0");
+        const snapAfter = await snapshotFull(h.origin, "c9514");
+        const carrierMsg = snapAfter.messages.find((mm) => (mm.text ?? "").includes(SUM));
+        assert(carrierMsg, "the child snapshot shows the carrier live");
+        assert.equal(carrierMsg!.ref, expected, `the carrier's ref is m<rid> at record time (got ${carrierMsg!.ref}, want ${expected})`);
+        const orderedCarrier = snapAfter.orderedMessages.find((om) => om.rawId.startsWith("acp_summary_"));
+        assert(orderedCarrier, "the carrier rides the ordered citation space");
+        assert.equal(orderedCarrier!.ref, expected, "the ordered carrier ref matches");
+
+        // A fork of the FOLDED child inherits the carrier with the SAME ref —
+        // the #8887 null-ref branch is retired; the identity path has no
+        // flow-type special case (the handle arm of isCitedRow keeps the
+        // carrier row in the fork source).
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "c9514", childConversationId: "g9514", idempotencyKey: "fork:g9514",
+            // #9514: anchor on the carrier's OWN rid. The fold booked a fresh
+            // rid above the tail cell, so a tail anchor cannot express
+            // "fork to now" (the handler compares the anchor rid against the
+            // conversation's last rid - the carrier's - and would cut before
+            // the fold). The real client anchors on the receipt's re-cast
+            // anchor (#9076), which is this carrier rid.
+            forkPoint: { rid: summaryRow!.rid! },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+        const snapGrand = await snapshotFull(h.origin, "g9514");
+        const grandCarrier = snapGrand.messages.find((mm) => (mm.text ?? "").includes(SUM));
+        assert(grandCarrier, "the grandchild snapshot shows the inherited carrier");
+        assert.equal(grandCarrier!.ref, expected, "the grandchild carries the carrier's ref verbatim (#9514 fork identity)");
+        const grandOrdered = snapGrand.orderedMessages.find((om) => om.rawId.startsWith("acp_summary_"));
+        assert(grandOrdered && grandOrdered.ref === expected, `the grandchild's ordered carrier ref matches (got ${grandOrdered?.ref})`);
+
+        // Parent isolation holds through both forks.
+        assert.deepEqual(ustore.egressStateView("p9514"), parentView, "parent flow untouched by the forks");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
 test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half) end to end", async () => {
     // T1-T5 drove the fork endpoint with hand-built receipts; a real host
     // (pi /fork → dsh resume-replay) never does — it runs tryForkAdoption:

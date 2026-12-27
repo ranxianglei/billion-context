@@ -876,9 +876,10 @@ export function recordEgressTurnSafely(
  *
  *  Non-carrier rows are re-keyed to their kernel-space id `r<rid>` so the
  *  kernel's ref map (byRaw) agrees with the flow; the carrier
- *  (acp_summary_bN) keeps its kernel identity — it has no rid-backed ref,
- *  and re-keying would mint a fake identity forkSnapshot's byRaw check
- *  rejects — but still carries its booked rid, so it never re-enters the
+ *  (acp_summary_bN) keeps its kernel identity — its byRaw key IS the
+ *  msgid handle and its ref is issued against that handle at record time
+ *  (#9514), so re-keying would mint a fake identity the ref map does not
+ *  hold — but it still carries its booked rid, so it never re-enters the
  *  flow fresh and drifts (#9004/#9010). A row with no usable rid (none on
  *  a healthy flow — rid is mandatory at record time) passes through
  *  untouched, element by element. */

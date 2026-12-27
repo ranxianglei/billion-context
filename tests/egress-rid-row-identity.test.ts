@@ -516,7 +516,7 @@ test("#9052 stampFlowNumbers: the compress face bakes the row's STRUCTURED rid �
     assert.equal(out[1]!.ledgerSeq, 2, "an h_ id row bakes its row's structured rid 2 — never parsed, never degraded");
     assert.equal(out[2]!.ledgerSeq, 3, "a host id row bakes its row's structured rid 3");
     assert.equal(out[1]!.id, "r2", "a non-carrier row re-keys to its kernel-space id r<rid>");
-    assert.equal(out[3]!.id, "acp_summary_b7", "the carrier keeps its kernel identity — it has no rid-backed ref");
+    assert.equal(out[3]!.id, "acp_summary_b7", "the carrier keeps its kernel identity — its byRaw key is the msgid handle, not r<rid> (#9514)");
     assert.equal(out[3]!.ledgerSeq, 4, "the carrier still carries its booked rid — it never re-enters fresh and drifts (#9004/#9010)");
     // the reference contract: a row with no usable rid passes its element
     // through untouched, and a no-op run returns the SAME array reference.
