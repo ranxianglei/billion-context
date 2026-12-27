@@ -2917,14 +2917,15 @@ async function handleRequest(
         // but the register POST can land AFTER it (the extension flips
         // tools-ready before the register completes), so late requests of the
         // same session may record it (#1362). maybeAdoptDerivedFork below runs
-        // the inheritance: under egress it copies the parent's ledger into the
-        // child (gated so a child that already owns a divergent rid space is
-        // left alone, #9438); off-plane no block state is seeded — acp-kernel's
-        // syncBlocks deactivates blocks whose source messages are absent from
-        // the child's wire — so decompress/search_context fall back to the
-        // linked parent chain at read time (src/decompress-shared.ts, depth cap
-        // 8). The link runs once and the ledger copy is itself gated, so the
-        // gate is idempotence, not first-request. Runs AFTER the #1486
+        // the link: a derived child is a read-time REFERENCE to its parent, not
+        // a continuation, so it inherits nothing — under egress it does NOT copy
+        // the parent's ledger or adopt its rid space (inherit:false, #1333);
+        // off-plane no block state is seeded either — acp-kernel's syncBlocks
+        // deactivates blocks whose source messages are absent from the child's
+        // wire. Either way decompress/search_context fall back to the linked
+        // parent chain at read time (src/decompress-shared.ts, depth cap 8).
+        // The gate is link-once (derivedFromSessionId === undefined), not
+        // first-request, so a late register still links. Runs AFTER the #1486
         // resume match above: a replay-fork child that already inherited has
         // derivedFromSessionId set and skips this link.
         if (derivedParent !== undefined && session.metadata.derivedFromSessionId === undefined && session.metadata.publicForkReceipt === undefined) {
