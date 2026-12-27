@@ -277,9 +277,7 @@ export {
   matchToolPath,
   matchToolPattern,
   toolPathOf,
-  computeProtectedSetSnapshot,
   type LatestProtected,
-  type ProtectedSetSnapshot,
 } from "./protected.js";
 export {
   runPipeline,

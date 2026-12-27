@@ -27,7 +27,7 @@ import { dshWorkspaceInstructionsPath, durableMessageToolPaths } from "../src/du
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { getSession, peekSession, _resetSessionsForTest } from "../src/session.ts";
+import { getSession, peekSession, effectiveConfig, _resetSessionsForTest } from "../src/session.ts";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
@@ -292,13 +292,24 @@ test("session-level: the dsh lane stamps the guard onto the effective config", a
         const r2 = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, { role: "user", content: INSTR_MSG }, { role: "assistant", content: "ok" }, { role: "user", content: "Second turn after the baseline." }] }) });
         assert.equal(r2.status, 200);
         await r2.text();
-        // The stamped effective config (read by /__bili/plugin/tool) carries the
-        // guard — proven indirectly: the baseline got a BLOCKED ref, i.e. it was
-        // recognized as protected AT ASSIGNMENT TIME on the first full-pipeline
-        // turn (turn 2 — turn 1 rides the #5656 side lane).
+        // #9575: the BLOCKED sentinel is retired — every message is assigned a
+        // numeric ref, so protection is no longer observable at assignment time;
+        // it is enforced at fold/recommend time (the fold scenario above proves
+        // the baseline survives a range that positionally covers it). What this
+        // test pins is the stamping mechanism: the dsh lane's durable classifier
+        // rides the effective config the plugin tool path reads, so the baseline
+        // is recognized as protected whenever protection is evaluated.
         const sFull = getSession("i2447-stamp");
-        const baselineBlocked = Object.entries(sFull.state.messageRefs.byRaw).some(([, ref]) => ref === "BLOCKED");
-        assert.ok(baselineBlocked, "the baseline message must carry a BLOCKED ref by the first full-pipeline turn (never advertised, never foldable)");
+        const effCfg = effectiveConfig(sFull, defaultConfig(200_000));
+        assert.ok(
+            effCfg.protectedLatestTools?.includes("durable/*"),
+            "the dsh lane must stamp the durable/* guard onto the effective config by the first full-pipeline turn (turn 2 — turn 1 rides the #5656 side lane)",
+        );
+        const refs = Object.values(sFull.state.messageRefs.byRaw);
+        assert.ok(
+            refs.length >= 1 && refs.every((r) => /^m\d+$/.test(r)),
+            "every message — baseline included — must carry a numeric ref by the first full-pipeline turn (#9575)",
+        );
     } finally {
         await closeRig(rig);
     }

@@ -13,7 +13,16 @@
 // system-reminder frame gate (opensSystemReminderFrame, #7153) misses, the
 // BLOCKED stamp migrates to a numeric ref (kernel assignRefs), and the next
 // fold covering the position retires the baseline: the model silently loses
-// the hard constraint (AGENTS.md rules).
+// the hard constraint (AGENTS.md rules). Fixed in cea47c9da (#9561: the frame
+// gate sees the semantic body behind the recorder tag).
+//
+// #9575 update: the BLOCKED sentinel is retired — the baseline now ALWAYS gets
+// a numeric ref and is tagged on the wire. Protection is enforced at fold time
+// (filterProtectedToolMessages / buildCompressibleRanges), not by a withheld
+// ref, so the "stamp migrates / is lost at warm replay" state is no longer
+// observable. These tests pin the premise (the recorded row carries the
+// citation tag) and that the tagged baseline is still recognized as durable and
+// survives warm replay + fold.
 //
 // The issue2447/issue2481 rigs run WITHOUT an op-log (BILI_PERSIST=0,
 // SessionStore({enabled:false})) — the egress authority seam is skipped
@@ -163,10 +172,23 @@ function parseRefIds(body: string): string[] {
     return ids;
 }
 
-function blockedEntries(conv: string): Array<[string, string]> {
-    const s = getSession(conv);
-    if (!s) return [];
-    return Object.entries(s.state.messageRefs.byRaw).filter(([, ref]) => ref === "BLOCKED");
+// #9575: protected messages now get a numeric ref and are tagged on the wire,
+// so a message is locatable by its content's leading <acp> ref tag (the BLOCKED
+// sentinel that used to mark them is retired). Returns the ref, or undefined.
+function findRefForContent(body: string, marker: string): string | undefined {
+    let messages: Array<{ role?: string; content?: unknown }> = [];
+    try {
+        messages = (JSON.parse(body) as { messages?: Array<{ role?: string; content?: unknown }> }).messages ?? [];
+    } catch {
+        return undefined;
+    }
+    for (const m of messages) {
+        const text = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
+        if (!text.includes(marker)) continue;
+        const match = text.match(/\x3cacp[^\x3e]*>\s*(m\d+)\s*\x3c\/acp\x3e/);
+        if (match) return match[1];
+    }
+    return undefined;
 }
 
 function fullHistory(): Array<{ role: string; content: string }> {
@@ -183,14 +205,15 @@ function fullHistory(): Array<{ role: string; content: string }> {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: WHERE the stamp is lost. The baseline is BLOCKED at assignment
-// (cold start). The recorder stamps the flow row with a leading citation tag
-// (the divergence). The next WARM replay — no fold involved — already feeds
-// the kernel the tagged bytes, the frame-gated classifier misses, and the
-// stamp migrates. So the mark dies at the first replay, EARLIER than the
-// issue's "once folded" phrasing suggests.
+// Test 1: the repro's premise + basic survival. The recorder stamps the flow
+// row with a leading citation tag (the divergence #9335 was about). #9575
+// retires the BLOCKED sentinel: the baseline now gets a numeric ref and is
+// tagged on the wire, so "the stamp is lost at warm replay" is no longer an
+// observable state — protection moved to fold time and is pinned by #9335-2
+// below. This test pins the premise (the recorded row carries the citation
+// tag) and that the baseline's ref survives the warm replay.
 // ---------------------------------------------------------------------------
-test("#9335-1: recorded baseline bytes carry the recorder citation tag; the BLOCKED stamp is already lost at the first warm replay (no fold involved)", { timeout: 120_000 }, async () => {
+test("#9335-1: recorded baseline bytes carry the recorder citation tag; the baseline gets a numeric ref and survives the warm replay (#9575)", { timeout: 120_000 }, async () => {
     const rig = await startRig("timing");
     try {
         const conv = "i9335-timing";
@@ -202,9 +225,12 @@ test("#9335-1: recorded baseline bytes carry the recorder citation tag; the BLOC
         // Turn 1: cold start with the baseline mid-history.
         const r1 = await post(fullHistory());
         assert.equal(r1.status, 200, `cold-start turn -> ${r1.status}: ${(await r1.text()).slice(0, 300)}`);
-        const before = blockedEntries(conv);
-        assert.ok(before.length >= 1, `the durable baseline must be BLOCKED at assignment, got ${JSON.stringify(before)}`);
-        console.log("9335-1 after assignment, BLOCKED entries:", JSON.stringify(before));
+        // #9575: the baseline gets a numeric ref (BLOCKED is retired) and is
+        // tagged on the wire. Find its ref by content, map ref -> raw id.
+        const baselineRef = findRefForContent(rig.bodies.at(-1)!, "Instructions from:");
+        assert.ok(baselineRef, `the baseline must be tagged on the wire after #9575 (ref findable by content); body tail: ${rig.bodies.at(-1)!.slice(-300)}`);
+        const baselineId = Object.entries(getSession(conv)!.state.messageRefs.byRaw).find(([, ref]) => ref === baselineRef)?.[0];
+        assert.ok(baselineId, `the baseline ref ${baselineRef} must map to a raw id in byRaw`);
 
         // The recorded flow row for the baseline: does it carry the citation tag?
         const rows = rig.store.egressOpLogStore()!.egressStateView(conv);
@@ -222,13 +248,10 @@ test("#9335-1: recorded baseline bytes carry the recorder citation tag; the BLOC
         // RECORDED bytes — tagged. No fold has happened yet.
         const r2 = await post(fullHistory());
         assert.equal(r2.status, 200, `warm replay turn -> ${r2.status}: ${(await r2.text()).slice(0, 300)}`);
-        const after = blockedEntries(conv);
-        console.log("9335-1 after warm replay, BLOCKED entries:", JSON.stringify(after));
-        // CORRECT behavior: the stamp must SURVIVE the warm replay — the
-        // recorded bytes carry the recorder's citation tag, but the classifier
-        // must see the semantic body behind it. On master this FAILS (the stamp
-        // is gone): the reproduction.
-        assert.ok(after.length >= 1, `the BLOCKED stamp must survive the warm replay (the tagged recorded bytes must still classify as durable — the frame gate must see the semantic body), got ${JSON.stringify(after)}`);
+        // #9575: the baseline's ref must survive the warm replay (no retirement).
+        // Protection itself is fold-time and is pinned by #9335-2 below.
+        const byRawAfter = getSession(conv)!.state.messageRefs.byRaw;
+        assert.equal(byRawAfter[baselineId!], baselineRef, `the baseline ref must survive the warm replay (no retirement), got ${JSON.stringify(byRawAfter[baselineId])}`);
     } finally {
         await closeRig(rig);
     }
@@ -251,13 +274,17 @@ test("#9335-2: the first fold covering the mid-history baseline no longer retire
 
         const r1 = await post(fullHistory());
         assert.equal(r1.status, 200, `cold-start turn -> ${r1.status}`);
-        const beforeEntries = Object.entries(getSession(conv)!.state.messageRefs.byRaw);
-        const baselineId = beforeEntries.find(([, ref]) => ref === "BLOCKED")?.[0];
-        assert.ok(baselineId, `the baseline must be BLOCKED at assignment, got ${JSON.stringify(beforeEntries)}`);
+
+        // #9575: the baseline now gets a numeric ref (the BLOCKED sentinel is
+        // retired) and is tagged on the wire. Find its ref by content, then map
+        // ref -> raw id via byRaw.
+        const baselineRef = findRefForContent(rig.bodies.at(-1)!, "Instructions from:");
+        assert.ok(baselineRef, `the baseline must be tagged on the wire after #9575 (ref findable by content); body tail: ${rig.bodies.at(-1)!.slice(-300)}`);
+        const baselineId = Object.entries(getSession(conv)!.state.messageRefs.byRaw).find(([, ref]) => ref === baselineRef)?.[0];
+        assert.ok(baselineId, `the baseline ref ${baselineRef} must map to a raw id in byRaw`);
 
         const refIds = parseRefIds(rig.bodies.at(-1)!);
         assert.ok(refIds.length >= 10, `expected >= 10 tagged messages, got ${refIds.length}`);
-        console.log("9335-2 refIds:", JSON.stringify(refIds));
 
         // Fold covers the middle INCLUDING the baseline (index 2):
         // refIds[0]..refIds[len-4] (last 3 stay as the recency buffer).
@@ -279,19 +306,20 @@ test("#9335-2: the first fold covering the mid-history baseline no longer retire
 
         // State-level: what did the fold block consume?
         const blocks = (peekSession(conv)?.state?.blocks ?? []) as Array<{ blockId: string; startSeq?: number; endSeq?: number; active: boolean; directMessageIds: string[]; coveredRanges?: Array<{ start: number; end: number }> }>;
-        console.log("9335-2 kernel blocks after fold:", JSON.stringify(blocks.map((b) => ({ id: b.blockId, startSeq: b.startSeq, endSeq: b.endSeq, active: b.active, direct: b.directMessageIds?.length, covered: b.coveredRanges }))));
-        const sAfter = getSession(conv);
-        console.log("9335-2 byRaw after fold:", JSON.stringify(Object.entries(sAfter?.state.messageRefs.byRaw ?? {})));
-
-        // The baseline (message id captured at assignment — note its ref never
-        // appears on the wire: the kernel does not tag BLOCKED messages) must
-        // NOT be consumed by the fold: it is durable state, the protected zone
-        // must skip it even when the range positionally covers it. On master
-        // this FAILS (the fold consumes it): the reproduction.
+        // The baseline (message id captured at assignment) must NOT be consumed
+        // by the fold: it is durable state, the protected zone must skip it even
+        // when the range positionally covers it. #9575: the baseline now carries
+        // a numeric ref and is tagged on the wire; protection is enforced at fold
+        // time, not by a withheld ref. Pre-#9335-fix the fold consumed it: the
+        // reproduction.
+        assert.ok(blocks.length >= 1, `the fold must have run for this test to be meaningful (blocks: ${JSON.stringify(blocks.map((b) => ({ id: b.blockId, active: b.active, n: (b.directMessageIds ?? []).length })))})`);
         const consumed = blocks.some((b) => b.active !== false && (b.directMessageIds ?? []).includes(baselineId!));
         assert.ok(!consumed, `the durable baseline ${baselineId} must NOT be consumed by a fold that positionally covers it (blocks: ${JSON.stringify(blocks.map((b) => [b.blockId, b.directMessageIds]))})`);
+        // #9575: the baseline's ref must survive the fold — it is durable state,
+        // not retired. (Pre-#9575 this pinned the BLOCKED stamp; now it pins that
+        // the ref entry persists unchanged.)
         const byRawAfter = getSession(conv)!.state.messageRefs.byRaw;
-        assert.equal(byRawAfter[baselineId!], "BLOCKED", `the BLOCKED stamp must survive the fold (no migration to a foldable ref), got ${JSON.stringify(byRawAfter[baselineId])}`);
+        assert.equal(byRawAfter[baselineId!], baselineRef, `the baseline ref must survive the fold (no retirement), got ${JSON.stringify(byRawAfter[baselineId])}`);
     } finally {
         await closeRig(rig);
     }

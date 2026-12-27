@@ -1,13 +1,16 @@
-// #3945: duplicate-id messages flip bytes of an ALREADY-SENT message. The
-// BLOCKED binding in messageRefs.byRaw is keyed by message id but SHARED by
-// every message carrying that id, while protection is decided per message.
-// refs.ts migrated a stale BLOCKED entry to a fresh numeric ref as soon as
-// ANY one message with that id lost protection — deleting the binding a
-// still-protected sibling depended on, so the sibling's next render gained a
-// tag it never had (mid-history rewrite of bytes the prefix cache banked).
-// Found by the verif solver (tests/verif-generic-append-stability.test.ts Q2);
-// these pins freeze the fixed contract: migration requires that NO message
-// with that id is protected, and the unprotected-sibling path renders verbatim.
+// #3945 (HISTORY): duplicate-id messages once flipped bytes of an ALREADY-SENT
+// message — the BLOCKED binding in messageRefs.byRaw is keyed by id but SHARED
+// by every message carrying that id, and refs.ts migrated a stale BLOCKED entry
+// to a fresh numeric ref as soon as ANY one message with that id lost
+// protection, deleting the binding a still-protected sibling depended on (a
+// mid-history rewrite of bytes the prefix cache banked). Found by the verif
+// solver (tests/verif-generic-append-stability.test.ts Q2).
+//
+// #9575 RETIRED the BLOCKED binding entirely: assignRefs no longer withholds a
+// ref, so the steal / migration-flip class is structurally gone. Duplicate ids
+// now simply share the first-assigned ref (stable across rounds); the only
+// remaining migration is a LEGACY BLOCKED entry persisted before the upgrade,
+// which migrates once to a stable numeric ref. These pins freeze that contract.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { assignRefs, BLOCKED_REF } from "../src/refs.js";
@@ -24,34 +27,35 @@ const user = (id: string, text: string): CoreMessage => ({
   text,
 });
 
-test("pin: an unprotected sibling never steals a BLOCKED binding from a protected one (#3945)", () => {
-  const m1 = user("C", "shared id, protected");
+test("pin: duplicate ids share one ref — the BLOCKED-binding steal class is retired (#3945/#9575)", () => {
+  const m1 = user("C", "shared id, first");
   const m2 = user("D", "distinct id");
-  const m3 = user("C", "shared id, NOT protected");
-  const isProtected = (m: CoreMessage) => m === m1;
+  const m3 = user("C", "shared id, second");
 
   const pass = assignRefs([m1, m2, m3], {
     existing: { byRaw: {}, byRef: {} },
     nextIndex: 1,
-    isProtected,
   });
 
-  // The binding survives: no migration was recorded for "C"…
-  assert.equal(pass.map.byRaw["C"], BLOCKED_REF);
+  // #9575 retired the BLOCKED binding (and the sibling-protected migration it
+  // enabled). Duplicate ids simply share the first-assigned ref — there is no
+  // per-message protection split left to "steal" a binding from, and nothing
+  // to migrate.
+  assert.equal(pass.map.byRaw["C"], "m00001");
+  assert.equal(pass.map.byRaw["D"], "m00002");
   assert.deepEqual(pass.migratedIds, []);
-  // …and the sibling pair renders verbatim (BLOCKED ⇒ as-is, no tag).
+  // Both C siblings resolve to the SAME shared ref, so they can never diverge.
   const state = createInitialState();
   state.messageRefs = pass.map;
   const rendered = renderVisibleRefs([m1, m2, m3], state, countTokens);
-  assert.equal(rendered[0]!.text, "shared id, protected");
-  assert.equal(rendered[2]!.text, "shared id, NOT protected");
+  assert.ok((rendered[0]!.text ?? "").includes("m00001"), "first C sibling tagged");
+  assert.ok((rendered[2]!.text ?? "").includes("m00001"), "second C sibling shares the tag");
 });
 
-test("pin: round-over-round bytes stay stable under the collision shape", () => {
-  const m1 = user("C", "shared id, protected");
+test("pin: round-over-round bytes stay stable under the collision shape (#3945/#9575)", () => {
+  const m1 = user("C", "shared id, first");
   const m2 = user("D", "distinct id");
-  const m3 = user("C", "shared id, NOT protected");
-  const isProtected = (m: CoreMessage) => m === m1;
+  const m3 = user("C", "shared id, second");
 
   const state = createInitialState();
   state.messageRefs = { byRaw: {}, byRef: {} };
@@ -61,7 +65,6 @@ test("pin: round-over-round bytes stay stable under the collision shape", () => 
     const pass = assignRefs([m1, m2, m3], {
       existing: state.messageRefs,
       nextIndex: next,
-      isProtected,
     });
     state.messageRefs = pass.map;
     next = pass.nextIndex;
@@ -70,30 +73,23 @@ test("pin: round-over-round bytes stay stable under the collision shape", () => 
     if (prevRender) assert.deepEqual(texts, prevRender);
     prevRender = texts;
   }
-  // The distinct-id message keeps its stable tag; the collided pair never
-  // gains one.
+  // #9575: every message carries a stable ref tag across rounds — the duplicate
+  // id "C" shares one ref (m00001), "D" has its own (m00002). No byte flips.
+  assert.ok((prevRender![0] ?? "").includes("m00001"));
   assert.ok((prevRender![1] ?? "").startsWith("<acp"));
-  assert.equal(prevRender![0], "shared id, protected");
-  assert.equal(prevRender![2], "shared id, NOT protected");
+  assert.ok((prevRender![1] ?? "").includes("m00002"));
+  assert.ok((prevRender![2] ?? "").includes("m00001"));
 });
 
-test("pin: migration still fires once every same-id message is unprotected (#2607 contract)", () => {
-  const m1 = user("C", "shared id, was protected");
-  const m3 = user("C", "shared id, never protected");
-  const pass1 = assignRefs([m1], {
-    existing: { byRaw: {}, byRef: {} },
-    nextIndex: 1,
-    isProtected: () => true,
-  });
-  assert.equal(pass1.map.byRaw["C"], BLOCKED_REF);
-
-  const pass2 = assignRefs([m1, m3], {
-    existing: pass1.map,
-    nextIndex: pass1.nextIndex,
-    isProtected: () => false,
-  });
-  assert.equal(pass2.map.byRaw["C"], "m00001");
-  assert.deepEqual(pass2.migratedIds, ["C"]);
+test("pin: a legacy BLOCKED binding migrates to a numeric ref (#2607 contract, #9575)", () => {
+  const m1 = user("C", "shared id");
+  // #9575: new sessions never mint BLOCKED, but a state persisted BEFORE the
+  // upgrade can hold a legacy BLOCKED binding. assignRefs migrates it to a real
+  // numeric ref the next time the id is seen (recorded for render deferral).
+  const legacy = { byRaw: { C: BLOCKED_REF }, byRef: {} };
+  const pass = assignRefs([m1], { existing: legacy, nextIndex: 1 });
+  assert.equal(pass.map.byRaw["C"], "m00001");
+  assert.deepEqual(pass.migratedIds, ["C"]);
 });
 
 test("pin: all-unprotected duplicate ids mint exactly one ref", () => {

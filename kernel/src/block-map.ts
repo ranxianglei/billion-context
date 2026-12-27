@@ -36,7 +36,7 @@ export function resolveBlockSpan(
   }
   const refs = block.effectiveMessageIds
     .map((id) => byRaw[id])
-    .filter((r): r is string => typeof r === "string" && r !== "BLOCKED");
+    .filter((r): r is string => typeof r === "string");
   if (refs.length === 0) return null;
   const sorted = [...refs].sort((a, b) => refNum(a) - refNum(b));
   return { startRef: sorted[0]!, endRef: sorted[sorted.length - 1]! };

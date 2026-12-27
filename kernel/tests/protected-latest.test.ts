@@ -141,7 +141,7 @@ test("isMessageLatestProtected: matches latest call and its paired result only",
   assert.ok(!isMessageLatestProtected(msg("u", "hi"), latest), "text msg");
 });
 
-test("processTurn: only the latest todo_list pair is BLOCKED; older pairs keep refs", () => {
+test("processTurn: every message gets a ref; the latest todo_list pair is protected at fold time, not BLOCKED (#9575)", () => {
   const core = createCore();
   const messages: CoreMessage[] = [
     msg("a", "start"),
@@ -158,12 +158,15 @@ test("processTurn: only the latest todo_list pair is BLOCKED; older pairs keep r
     tokenCount: 0,
     countTokens: defaultCountTokens,
   });
+  // #9575: the latest protected pair now carries REAL refs (m00005/m00006).
+  // Protection is enforced at fold/recommend time (see the buildCompressibleRanges
+  // and applyCompression tests below), not by withholding a ref.
   assert.equal(result.state.messageRefs.byRaw["a"], "m00001");
   assert.equal(result.state.messageRefs.byRaw["c1"], "m00002");
   assert.equal(result.state.messageRefs.byRaw["r1"], "m00003");
   assert.equal(result.state.messageRefs.byRaw["b"], "m00004");
-  assert.equal(result.state.messageRefs.byRaw["c2"], "BLOCKED");
-  assert.equal(result.state.messageRefs.byRaw["r2"], "BLOCKED");
+  assert.equal(result.state.messageRefs.byRaw["c2"], "m00005");
+  assert.equal(result.state.messageRefs.byRaw["r2"], "m00006");
 });
 
 test("applyCompression: latest pair excluded from block, older pair folded", () => {

@@ -1,4 +1,3 @@
-import { BLOCKED_REF } from "./refs.js";
 import { resolveAbsorbConfig } from "./absorb.js";
 import type { CompressionState, CoreMessage, ViewLatchEntry } from "./types.js";
 import type { NodeIO, PipelineNode, PipelineContext } from "./pipeline.js";
@@ -82,7 +81,7 @@ export function applyViewLatch(io: NodeIO, ctx?: PipelineContext): NodeIO {
       continue;
     }
     const ref = io.state.messageRefs.byRaw[m.id];
-    if (!ref || ref === BLOCKED_REF) {
+    if (!ref) {
       const t = post.get(m.id);
       if (t) out.push(t);
       continue;

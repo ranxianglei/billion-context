@@ -461,7 +461,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // read the quote as the user's LATEST message (ti_an incident 2026-11-17).
     // Label the quote's origin so it cannot pass for a fresh instruction.
     const anchorNote =
-      anchorRef && anchorRef !== "BLOCKED"
+      anchorRef
         ? ` Last-user anchor (historical quote, NOT a new user message): ${anchorRef} "${(anchorMsg!.text ?? "").replace(/\s+/g, " ").slice(0, 40)}".`
         : "";
     warnings.push(
@@ -652,7 +652,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
             const isNeverFoldable5919 = (id: string): boolean => {
               const ref = refOf5919(id);
               const msg = msgById(id);
-              if (ref === "BLOCKED" || !msg) return true;
+              if (!msg) return true;
               if (input.protectedMessageIds?.has(ref)) return true;
               if (
                 filterProtectedToolMessages(
@@ -665,56 +665,20 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
                 return true;
               return hasUnrecoverableMediaPayload(msg);
             };
-            // #6709: `isNeverFoldable5919` lumps two very different cases under
-            // ref === "BLOCKED". One is CONTENT-FREE — the body was removed by
-            // native compression, so there is no live wire content to protect
-            // and the message can never age into foldability. Letting THAT one
-            // doom the merge turns the #5919 no-op into a permanent deadlock:
-            // every merge covering its turn re-hits the same skip and the
-            // session stays stuck at its context ceiling (billion-context#6709,
-            // session-ad47cd30, 6,115 BLOCKED). Such a partner carries nothing
-            // the turn-integrity gate is protecting, so it may flow to rung 2
-            // (folded into the merged block, closing the turn) exactly like a
-            // foldable partner.
-            // The OTHER case is LIVE — a protected tool / unrecoverable media
-            // whose FULL body sits in the wire (assignRefs pins those to ref
-            // "BLOCKED" too). That partner MUST still doom the merge: folding
-            // it in drops protected content from the wire, and leaving it split
-            // emits an orphaned tool_call / tool_result the provider rejects.
-            // So only a BLOCKED ref that is NOT live-protected/media is
-            // content-free; everything else never-foldable keeps dooming.
-            // COUPLING INVARIANT (do not relax one side independently of the
-            // other): the un-doom decision below delegates to
-            // filterProtectedToolMessages with the identical `shared` context
-            // the fresh-fold path uses (unit-projection.ts:250). A partner is
-            // therefore un-doomed ONLY if the fold path itself would fold it —
-            // it can never be un-doomed into a live-body drop or an orphaned
-            // tool_call/tool_result. Pinned by tests/issue5919-shredded-merge.
-            // test.ts ("6709-lockstep"). (Review B risk #1 / review A risk r1.)
-            const isContentFreeBlocked5919 = (id: string): boolean => {
-              const ref = refOf5919(id);
-              if (ref !== "BLOCKED") return false;
-              if (input.protectedMessageIds?.has(ref)) return false;
-              if (
-                filterProtectedToolMessages(
-                  [id],
-                  input.messages,
-                  input.config,
-                  shared,
-                ).length === 0
-              )
-                return false;
-              const msg = msgById(id);
-              if (msg !== undefined && hasUnrecoverableMediaPayload(msg))
-                return false;
-              return true;
-            };
+            // #9575: the #6709 content-free-vs-live split used to hang off
+            // ref === "BLOCKED" (content-free = body removed by native
+            // compression, may flow to rung 2; live-protected = must doom the
+            // merge). With BLOCKED retired a content-free message carries a
+            // real ref, and isNeverFoldable5919 — which delegates to
+            // filterProtectedToolMessages, the fold path's own judge — already
+            // classifies it: foldable partners are not doomed, live-protected
+            // / unrecoverable-media partners are. The COUPLING INVARIANT
+            // (un-doom only when the fold path itself would fold it) holds by
+            // construction. Pinned by issue5919-shredded-merge ("6709-lockstep").
             const visibleStranded = [...current].filter(
               (id) => !survivingCoverage.has(id) && !consumedCoverage.has(id),
             );
-            const doomedStranded = visibleStranded.filter(
-              (id) => isNeverFoldable5919(id) && !isContentFreeBlocked5919(id),
-            );
+            const doomedStranded = visibleStranded.filter(isNeverFoldable5919);
             if (doomedStranded.length > 0) {
               const foldablePartners = visibleStranded.filter(
                 (id) => !isNeverFoldable5919(id),

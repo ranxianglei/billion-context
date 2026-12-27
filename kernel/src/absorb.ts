@@ -1,4 +1,4 @@
-import { rawForRef, refForRaw, BLOCKED_REF } from "./refs.js";
+import { rawForRef, refForRaw } from "./refs.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES } from "./compress-tools.js";
 import {
   collectFailedCompressCallIds,
@@ -190,7 +190,7 @@ export function appendAbsorbPrompts(
     const mediaExempt = cfg.mediaOnly && hasMediaPayload(msg);
     if (!mediaExempt && tokens < cfg.minToolTokens) return msg;
     const ref = refForRaw(state.messageRefs, msg.id);
-    if (!ref || ref === BLOCKED_REF) return msg;
+    if (!ref) return msg;
     promptedCount++;
     return {
       ...msg,

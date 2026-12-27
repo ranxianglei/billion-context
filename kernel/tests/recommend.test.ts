@@ -196,27 +196,31 @@ test("buildCompressibleRanges: groups contiguous compressible messages", () => {
   assert.equal(ranges.protected.length, 0);
 });
 
-test("buildCompressibleRanges: protected tools get BLOCKED, excluded from compressible", () => {
+test("buildCompressibleRanges: protected tools are excluded from compressible and listed under protected (#9575)", () => {
   const messages = [
     msg("a", "x".repeat(2000)),
     toolMsg("p", "skill"),
     msg("c", "z".repeat(2000)),
   ];
-  const state = assignAll(messages, undefined, {
-    isProtected: (m) => m.contentType === "tool-call" && m.toolName === "skill",
-  });
+  const state = assignAll(messages);
   const ranges = buildCompressibleRanges(
     messages,
     state,
     config({ protectedTools: ["skill"] }),
   );
-  assert.equal(
-    ranges.compressible.length,
-    1,
-    "a and c form one contiguous range",
-  );
+  // #9575: the protected tool now carries a real ref (m00002) and sits in the
+  // `protected` list instead of being BLOCKED. a and c are no longer
+  // ref-adjacent (the protected message consumes a slot), so they form two
+  // separate ranges rather than one contiguous m00001-m00002.
+  assert.equal(ranges.compressible.length, 2, "a and c are separate ranges");
   assert.equal(ranges.compressible[0]!.startRef, "m00001");
-  assert.equal(ranges.compressible[0]!.endRef, "m00002");
+  assert.equal(ranges.compressible[0]!.endRef, "m00001");
+  assert.equal(ranges.compressible[1]!.startRef, "m00003");
+  assert.equal(ranges.compressible[1]!.endRef, "m00003");
+  assert.ok(
+    ranges.protected.some((p) => p.startRef === "m00002"),
+    `protected tool listed under protected: ${JSON.stringify(ranges.protected)}`,
+  );
 });
 
 test("buildCompressibleRanges: protected zone splits compressible groups", () => {

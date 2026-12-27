@@ -80,7 +80,6 @@ export interface AssignRefsOptions {
   /** #8797: egress plane ON this pass (Config.egressPlaneOn). Arms the
    *  content-hash tripwire below; unset/false keeps it dormant. */
   egressPlaneOn?: boolean;
-  isProtected?: (message: CoreMessage) => boolean;
   shouldSkip?: (message: CoreMessage) => boolean;
 }
 
@@ -98,17 +97,6 @@ export function assignRefs(
       : MIN_INDEX;
   let newlyAssigned = 0;
   const migratedIds: string[] = [];
-
-  // #3945: a BLOCKED binding is keyed by id but SHARED by every message
-  // carrying that id, while protection is decided per message. Migrating the
-  // binding the moment ONE sibling loses protection would re-tag a
-  // still-protected sibling's already-sent bytes. Migration requires that NO
-  // message with that id is protected this pass.
-  const siblingProtected = new Set<string>();
-  for (const message of messages) {
-    if (!message.id || options.shouldSkip?.(message)) continue;
-    if (options.isProtected?.(message)) siblingProtected.add(message.id);
-  }
 
   for (const message of messages) {
     if (!message.id || options.shouldSkip?.(message)) continue;
@@ -130,26 +118,19 @@ export function assignRefs(
       );
     }
 
-    const protectedNow = options.isProtected?.(message) ?? false;
     const prev = map.byRaw[message.id];
     if (prev) {
-      // Stale BLOCKED entries migrate to a fresh numeric ref once protection
-      // is lifted (#2607: #1188 pinned all media; archivable images now fold
-      // and must be citable via decompress({ imageRef })). Fresh number only —
-      // the id-never-reused contract holds.
-      if (
-        prev === BLOCKED_REF &&
-        !protectedNow &&
-        !siblingProtected.has(message.id)
-      ) {
+      // #9575: the BLOCKED ref is retired — a protected message now carries a
+      // real ref like every other message (protection is enforced by the fold
+      // path's single projection, not by withholding a ref). A legacy BLOCKED
+      // entry persisted by an older build migrates to its real ref on this
+      // pass: off-plane the counter path mints a fresh number, on the egress
+      // plane the ledger path stamps m<rid> — the number the row already holds
+      // in the flow table. The id keeps a number either way (id-never-reused).
+      if (prev === BLOCKED_REF) {
         delete map.byRaw[message.id];
         migratedIds.push(message.id);
       } else continue;
-    }
-
-    if (protectedNow) {
-      map.byRaw[message.id] = BLOCKED_REF;
-      continue;
     }
 
     // #4316 layer 3: store-served views stamp ledgerSeq — the unified

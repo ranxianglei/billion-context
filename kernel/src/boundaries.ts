@@ -1,6 +1,6 @@
 import { activeBlocks, blockById } from "./state.js";
 import { isRenderedSummaryMessage, summaryMessageId } from "./prune.js";
-import { BLOCKED_REF, highestUsedIndex, refToIndex } from "./refs.js";
+import { highestUsedIndex, refToIndex } from "./refs.js";
 import type {
   CompressionBlock,
   CompressionState,
@@ -432,7 +432,7 @@ function snapToNeighborVisible(
   let bestRef: number | null = null;
   for (const [rawId, index] of indexByMessageId) {
     const refText = state.messageRefs.byRaw[rawId];
-    if (!refText || refText === BLOCKED_REF) continue;
+    if (!refText) continue;
     const ref = refToIndex(refText);
     if (ref === null) continue;
     const inFrontier = endpoint === "start" ? ref > refNumber : ref < refNumber;
