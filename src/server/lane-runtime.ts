@@ -155,6 +155,14 @@ export interface BuildToolsArgs {
     blockOpsActive: boolean;
     toolPrompts: ToolPrompts | undefined;
     externalOn: boolean;
+    /**
+     * Routing facts for protocol resolution inside the adapter (#9528: the
+     * #9174 rewrite dropped route-level marker parsing from buildTools). The
+     * spine carries them through opaquely and names no protocol; each adapter
+     * reads only what it needs.
+     */
+    opts: ProxyOptions;
+    upstreamOrigin: string;
 }
 
 /** The nudge-decide side request body (protocol-specific shape). */

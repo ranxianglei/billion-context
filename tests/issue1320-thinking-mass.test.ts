@@ -1,16 +1,27 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
 import { once } from "node:events";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
+
+// #9528: the egress plane is ON by default (KDD #25) and #9434 refuses any turn
+// whose op-log store is absent — so the harness enables a REAL store (the #9521
+// store-enable template). Pinning the plane off is banned there: eg=0 would hide
+// the very egress_store_missing 500 this suite must exercise.
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
 import { createCore, createInitialState, defaultConfig, defaultCountTokens, type CoreMessage } from "acp-kernel";
 import { anthropicToCore, coreToAnthropic, type AnthropicRequestBody, type BiliMessage } from "acp-kernel/wire";
 import { startServer, countSystemAndToolsTokens, projectThinkingMass } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { estimateCoreMessages } from "../src/preflight.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 
@@ -207,9 +218,10 @@ async function startHarness(): Promise<Harness> {
         req.resume();
         req.on("end", () => {
             ++anthropicRequests;
-            // Turn 1 is small; turn 2 carries the Claude-Code-shaped history and
-            // the provider reports a total that includes the hidden thinking.
-            const inputTokens = anthropicRequests <= 1 ? 100 : 120_000;
+            // The provider bills 120K input on every turn — the total already
+            // includes the hidden thinking share. Turn 1 cold-loads the
+            // history; the lagged metering total becomes projectable on turn 2.
+            const inputTokens = 120_000;
             res.writeHead(200, { "content-type": "text/event-stream" });
             res.write(anthropicSse("message_start", { type: "message_start", message: { id: `msg_1320_${anthropicRequests}`, role: "assistant", usage: { input_tokens: inputTokens } } }));
             res.write(anthropicSse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
@@ -224,7 +236,8 @@ async function startHarness(): Promise<Harness> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-issue1320-store-"));
+    _setStoreForTest(new SessionStore({ dir: path.join(storeDir, "sessions"), enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const proxy = await startServer({
@@ -263,6 +276,8 @@ async function startHarness(): Promise<Harness> {
             upstream.close();
             upstream.closeIdleConnections?.();
             await once(upstream, "close");
+            _resetStoreForTest();
+            fs.rmSync(storeDir, { recursive: true, force: true });
         },
     };
 }
@@ -312,9 +327,7 @@ test("#1320 pipeline: provider-measured thinking mass reaches the context gauge"
             for await (const _chunk of resp.body!) { /* drain */ }
         };
 
-        await post({ model: "claude-test", max_tokens: 1024, stream: true, system, messages: [{ role: "user", content: "hello" }], tools });
-
-        // Claude-Code-shaped turn 2: signature-only thinking on every assistant
+        // Claude-Code-shaped history: signature-only thinking on every assistant
         // turn. The fake provider bills 120K input; the local visible estimate
         // is far smaller — the difference is the hidden thinking share.
         const messages: Array<Record<string, unknown>> = [{ role: "user", content: "hello" }];
@@ -328,15 +341,21 @@ test("#1320 pipeline: provider-measured thinking mass reaches the context gauge"
             });
             messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: `tu_${i}`, content: `listing ${i}: ${"f.txt ".repeat(30)}` }] });
         }
-        await post({ model: "claude-test", max_tokens: 1024, stream: true, system, messages, tools });
+        const body = { model: "claude-test", max_tokens: 1024, stream: true, system, messages, tools };
 
-        // The provider total meters one turn behind (same lag as the nudge's
-        // own "previous turn input_tokens" contract): turn 3 is where turn 2's
-        // billed 120K gets attributed onto this history's signed blocks.
-        await post({ model: "claude-test", max_tokens: 1024, stream: true, system, messages, tools });
+        // Turn 1 cold-loads the whole history into the egress ledger (empty
+        // ledger → full parse, not incremental): every signed thinking block is
+        // booked as a ledger row. The metering total lags one turn, so turn 1's
+        // own projection is a no-op (no measured provider total yet).
+        await post(body);
+        // Turn 2 resends the same history. The provider total (120K) is now the
+        // measured previous-turn usage, the ledger seed carries the signed
+        // thinking blocks, and the projection attributes the residual onto them
+        // — the gauge must carry it (this is the #1320 production shape).
+        await post(body);
 
         // Local expectation of what is VISIBLE (same estimators as the pipeline).
-        const { msgs } = anthropicToCore({ model: "claude-test", messages } as AnthropicRequestBody);
+        const { msgs } = anthropicToCore(body as AnthropicRequestBody);
         const visiblePlusOverhead = estimateCoreMessages(msgs) + countSystemAndToolsTokens(system, tools);
         assert.ok(visiblePlusOverhead < 60_000, "test premise: the visible mass is well below the billed total");
 

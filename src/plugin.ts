@@ -2375,7 +2375,12 @@ export async function handlePluginStatus(conversationId: string, res: import("no
     // Hoisted out of the nudge try so the #7463 protected-mass audit below
     // sees the same message view and resolved config (advisory surfaces must
     // never classify against a different input than the panel did).
-    const messages: CoreMessage[] = mem ? (mem.processed.length > 0 ? mem.processed : mem.original) : (session.pluginSnapshot ?? []);
+    // #9528: under egress-incremental the remembered `processed` view is a
+    // tail-only delta (the kernel processes only the new rows; the full view
+    // lives in the ledger), so the panel — and the context gauge it feeds —
+    // must read the full view (`original`) or it under-reports hidden
+    // thinking mass. In full-parse mode the two views agree.
+    const messages: CoreMessage[] = mem ? (mem.original.length > 0 ? mem.original : mem.processed) : (session.pluginSnapshot ?? []);
     // #833: base kernelConfig carries no file/provider/model compress
     // settings — render from the session's last resolved Config so the
     // panel matches actual injection behavior.
