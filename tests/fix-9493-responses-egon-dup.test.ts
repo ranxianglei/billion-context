@@ -232,3 +232,53 @@ test("#9493: function_call_output eg-on single-core slot re-keys + joins once (t
         "exactly one function_call_output — no phantom duplicate",
     );
 });
+
+test("#9493: multi-item input re-keys EACH layout slot to its own contiguous rows (cross-slot order preserved)", () => {
+    // Review B (round 3) flagged a coverage gap: every other case is a single
+    // input item -> a single layout slot, so the cross-slot rowPtr contiguity
+    // walk in restampProjectionRids was only ever exercised one slot at a time.
+    // A real responses turn carries MULTIPLE input items; a slot-ordering bug
+    // that preserved the total row count would slip past single-slot tests (the
+    // terminal rowPtr === msgs.length check catches coverage drift, not order).
+    // Pin it here: [multipart message (3 cores), function_call (1 core)] ->
+    // slot 0 must take rows 0-2, slot 1 must take row 3, in order.
+    const body = { input: [
+        { type: "message", role: "user", content: [
+            { type: "input_text", text: "look" },
+            { type: "input_image", image_url: "data:image/png;base64,AAAA" },
+            { type: "input_image", image_url: "data:image/png;base64,BBBB" },
+        ] },
+        { type: "function_call", call_id: "call_1", name: "do_thing", arguments: "{}" },
+    ] };
+    const proj = responsesToCore(body as any, { egressPlaneOn: true });
+    assert.equal(proj.msgs.length, 4, "3 cores from the multipart message + 1 from the function_call");
+    assert.equal(proj.layout.length, 2, "one layout slot per input item");
+    assert.deepEqual(
+        proj.layout.map(s => s.coreIds?.length ?? 1),
+        [3, 1],
+        "slot 0 carries 3 cores (coreIds), slot 1 carries 1 (coreId only)",
+    );
+
+    const { view, stamped } = simulateStamp(proj);
+    restampProjectionRids(proj, { originalCore: proj.msgs, swapped: null, view, stamped });
+
+    // Rows re-keyed positionally, and each slot bound to ITS OWN contiguous run
+    // — not collapsed into one, not shifted across the slot boundary.
+    assert.deepEqual(proj.msgs.map(m => m.id), ["r1", "r2", "r3", "r4"], "rows re-keyed positionally");
+    assert.deepEqual(proj.layout[0]!.coreIds, ["r1", "r2", "r3"], "slot 0 (multipart) -> rows 0-2");
+    assert.equal(proj.layout[1]!.coreId, "r4", "slot 1 (function_call) -> row 3");
+    assert.equal(proj.layout[1]!.coreIds, undefined, "slot 1 stays single-core");
+
+    // Join across both slots: the multipart reconstructs to ONE user item with
+    // both images, and the function_call appears exactly once — no cross-slot
+    // bleed, no duplication.
+    const out = patchResponsesInput(proj, stamped) as ResponseInputItem[];
+    assert.equal(out.filter(it => it.role === "user").length, 1, "multipart -> exactly one user item");
+    assert.equal(out.filter(it => it.type === "function_call").length, 1, "function_call -> exactly once");
+    const userItem = out.find(it => it.role === "user") as { content?: Array<{ type: string }> };
+    assert.equal(
+        (userItem.content ?? []).filter(p => p.type === "input_image").length,
+        2,
+        "both images survive in the single reconstructed user item",
+    );
+});
