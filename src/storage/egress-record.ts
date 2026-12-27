@@ -1768,7 +1768,11 @@ export function recordEgressFoldDelta(args: {
      *  res-done; a fold turn's deferred req batch is CAS-dropped — #9501).
      *  The carrier's fresh rid must land above them, not on a number the
      *  ingress leg already issued — the store's own frontier is stale
-     *  mid-turn. Caller-derived (the kernel's ref map is the mint record). */
+     *  mid-turn. Caller-derived (the kernel's ref map is the mint record).
+     *  Production callers MUST pass the kernel-ref high-water
+     *  (highestUsedIndex(session.state.messageRefs)); omitting it lets the
+     *  carrier re-issue an in-flight number and reproduces the #9555 502.
+     *  Optional only so the storage seam's direct tests can pin either side. */
     inflightRidFloor?: number;
 }): EgressViewRow[] {
     // Cursor first, view second (recordEgressTurn's contract): a concurrent
