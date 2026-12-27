@@ -326,7 +326,7 @@ test("#1876→#9229: multi-block client system collapses to the flow-table head 
         assert.equal(b1.system!.length, 1, "#9229/#9376: the head is ONE flat string — the client array collapses to a single text block");
         const head1 = b1.system![0]!.text ?? "";
         assert.ok(head1.startsWith(system.map((b) => b.text).join("\n\n")), "client blocks byte-exact in order, joined with \\n\\n (extractSystem flattening)");
-        assert.ok(head1.includes("Compression Philosophy:"), "the compress prompt appends to the same flat head");
+        assert.ok(head1.includes("Compression Philosophy:"), "the compress prompt appends to the same flat head (anchor = COMPRESS_PHILOSOPHY heading, kernel/src/compression-rules.ts)");
         assert.deepEqual(b1.system![0]!.cache_control, { type: "ephemeral" }, "the client's own cache_control rides the single block — bili adds none");
         assert.equal(markedCount(rig.upstreamBodies[0]).system, 1, "exactly the client's own mark — bili adds none");
 
@@ -362,7 +362,7 @@ test("#1876→#9229: unmarked multi-block system collapses to one block — bili
         assert.equal(b1.system!.length, 1, "2 client blocks collapse into the single flow-table head block");
         const head2 = b1.system![0]!.text ?? "";
         assert.ok(head2.startsWith(system.map((b) => b.text).join("\n\n")), "client blocks byte-exact in order, joined with \\n\\n, unmarked");
-        assert.ok(head2.includes("Compression Philosophy:"), "the compress prompt appends to the same flat head");
+        assert.ok(head2.includes("Compression Philosophy:"), "the compress prompt appends to the same flat head (anchor = COMPRESS_PHILOSOPHY heading, kernel/src/compression-rules.ts)");
         assert.deepEqual(b1.system![0]!.cache_control, { type: "ephemeral" }, "fallback breakpoint on the single (last) block — full cumulative coverage as before");
         assert.equal(markedCount(rig.upstreamBodies[0]).system, 1, "exactly one system breakpoint");
     } finally {

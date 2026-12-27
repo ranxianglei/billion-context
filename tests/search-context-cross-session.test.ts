@@ -18,6 +18,14 @@ import { rmrf } from "./tmp-rm.ts";
 // suite preloads but breaks on a bare `node --test` run, where the unset
 // pure-SQLite default writes no envelope at all). Shadow = double-write with
 // reads staying on the envelopes this suite edits directly.
+//
+// Ordering: every BILI_STORAGE_UNIFIED reader in src/ resolves inside function
+// bodies — knobs.ts resolveStorageMode is called from the SessionStore ctor
+// (persist.ts:633) and request paths, never at module top level — and this pin
+// runs before any test body constructs a store. Same placement as the storage
+// pin in tests/affinity-unified-store.test.ts (static imports, then pin, then
+// the dynamic storage imports). Verified 2026-12-27 against the full reader
+// list (grep BILI_STORAGE_UNIFIED src/ kernel/src).
 process.env.BILI_STORAGE_UNIFIED = "shadow";
 
 function makeSession(id: string): Session {
@@ -114,6 +122,12 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
         const biliProps = paramsOf(biliDec).properties as Record<string, Record<string, unknown>>;
         assert.equal(biliProps.startId, undefined, "#9228: range args no longer advertised (CCR retired)");
         assert.equal(biliProps.endId, undefined, "#9228: range args no longer advertised (CCR retired)");
+        // Symmetric pin (review hardening): the kernel side stays free of range
+        // args too — deepEqual above only catches one-sided drift, these catch
+        // BOTH-sides re-addition without waiting for the BILI-side assert.
+        const kernelDecProps = paramsOf(kernelDec).properties as Record<string, Record<string, unknown>>;
+        assert.equal(kernelDecProps.startId, undefined, "#9228: kernel side advertises no range args either");
+        assert.equal(kernelDecProps.endId, undefined, "#9228: kernel side advertises no range args either");
 
         const biliRest = bili.filter((t) => t !== entry && nameOf(t) !== DECOMPRESS_TOOL_NAME);
         const kernelRest = kernel.filter((t) => t !== kernelEntry && nameOf(t) !== DECOMPRESS_TOOL_NAME);
