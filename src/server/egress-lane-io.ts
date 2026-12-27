@@ -797,6 +797,12 @@ export function recordEgressTurnSafely(
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
         deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
+        /** #9568: the session's live ref-map high-water (highestUsedIndex of
+          * session.state.messageRefs) — floors the batch rid allocation so a
+          * bootstrap/pending turn never re-issues a live r<rid> stamp binding
+          * (the #9555 class; same contract as recordEgressFoldDelta's
+          * inflightRidFloor). Caller-derived; omitted = store frontier only. */
+        inflightRidFloor?: number;
     },
 ): EgressViewRow[] {
     try {
@@ -822,6 +828,7 @@ export function recordEgressTurnSafely(
             incrementalResend: args.incrementalResend,
             reconcileAnchorRid: args.reconcileAnchorRid,
             deferTo: args.deferTo,
+            inflightRidFloor: args.inflightRidFloor,
         });
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity

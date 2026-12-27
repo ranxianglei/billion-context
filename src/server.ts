@@ -2364,6 +2364,12 @@ export type Prepared = {
      *  relay's reply flushes at res-done (save()). Undefined = legacy
      *  immediate-booking turns (title generation, forge paths) — unchanged. */
     egressPendingHandle?: EgressPendingTurn;
+    /** #9568: this turn hit the egress-plane BOOTSTRAP branch (empty flow —
+     *  turn-1 cold start, resolveEgressAuthority). The #9103 preflight skip
+     *  does NOT apply to such turns: there is no ledger content to diverge
+     *  from, and the client bytes ARE what gets recorded, so the fold-first
+     *  judgment under the declared window stays meaningful. */
+    egressBootstrapTurn?: boolean;
     /** Set when a codex native-compaction request was intercepted and a
      *  success response was forged locally (BILI_CODEX_COMPACT=intercept +
      *  gate passed). forward() serves `body` without contacting upstream. */
@@ -4285,7 +4291,17 @@ export async function preflightCompressIfNeeded(
     // fallback lanes, legacy installs) keep preflight unchanged. The latch is
     // session-level: a fallback-lane turn on an ALREADY-latched session still
     // skips (egress-lane-io), which is correct — the session is egress-on.
-    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
+    // #9568 two carve-outs, both folding in the direction the ledger already
+    // sanctions:
+    // - isOverflowRefold (#9338): the upstream PROVED the wall with a 400 —
+    //   the #9235 ruling is eg-mode overflow = fold + host force-refold, never
+    //   emergency-truncate. The refold's fold rides applyRanges, which books
+    //   D+I into the flow table when the flow has content (#9501).
+    // - egressBootstrapTurn: an empty-flow (turn-1) turn has no ledger content
+    //   to diverge from — the client bytes ARE what gets recorded — so the
+    //   fold-first judgment under the declared window stays the #987 contract
+    //   and mirrors non-egress fresh-session behavior.
+    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn() && !isOverflowRefold && prepared.egressBootstrapTurn !== true) {
         if (!egressPreflightSkippedLogged.has(session.id)) {
             egressPreflightSkippedLogged.add(session.id);
             log("info", `[${session.id}] [preflight] skipped — the egress flow table is this session's content authority; blind-view fold decisions would diverge from the ledger (#9103)`);

@@ -1323,11 +1323,19 @@ export function recordEgressTurn(args: {
  * feeds the assertion. Untouched, per owner ruling: 断言本身没错,错的是喂给
  * 它全量视图.
  */
-export function recordEgressTurnDelta(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
+export function recordEgressTurnDelta(args: Parameters<typeof recordEgressTurn>[0] & {
+    /** #9568: the session's live ref-map high-water (highestUsedIndex of
+     *  session.state.messageRefs) — floors the batch rid allocation so a
+     *  bootstrap/pending turn never re-issues a live r<rid> stamp binding
+     *  (the #9555 class; same contract as recordEgressFoldDelta's
+     *  inflightRidFloor). Optional so the storage seam's direct tests can pin
+     *  either side. */
+    inflightRidFloor?: number;
+}): EgressViewRow[] {
     return recordEgressTurnCore(args, true);
 }
 
-function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], deltaMode: boolean): EgressViewRow[] {
+function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0] & { inflightRidFloor?: number }, deltaMode: boolean): EgressViewRow[] {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
     let baseSeq = args.baseSeq;
@@ -1437,7 +1445,12 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0], delt
     // ledger seed rows; like the compress fold it binds by rid alone with no
     // fork cutoff (the ack watermark lags a raw-client resend that never acks).
     const matchCutoffRid = (args.fold === true || args.incrementalResend === true) ? undefined : (store.getEgressBaseRid?.(sessionId) ?? undefined);
-    const ridHigh = store.egressStateMaxRid?.(sessionId) ?? 0;
+    // #9568: floor by the session's live ref-map frontier (the #9555 class —
+    // recordEgressFoldDelta floors the same way): a bootstrap or pending-batch
+    // turn can carry live r<rid> stamp bindings above the store frontier;
+    // re-issuing those numbers collides in syncCarrierRidsFromLedger and throws
+    // #9029.
+    const ridHigh = Math.max(store.egressStateMaxRid?.(sessionId) ?? 0, args.inflightRidFloor ?? 0);
     // Untagged create = force-retire (no next row carries a declared rid); a tagged
     // create keeps cited rows' identity and takes the bind-based pass. Mirrors the
     // force-retire test in src/server/egress-lane-io.ts (#9298).
