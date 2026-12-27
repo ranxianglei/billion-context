@@ -122,6 +122,12 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
         const biliProps = paramsOf(biliDec).properties as Record<string, Record<string, unknown>>;
         assert.equal(biliProps.startId, undefined, "#9228: range args no longer advertised (CCR retired)");
         assert.equal(biliProps.endId, undefined, "#9228: range args no longer advertised (CCR retired)");
+        // #1995 positive pin (review round 2): stripImage deletes imageRef from BOTH
+        // sides pre-deepEqual, so without this a regression deleting the whole
+        // #1995 extension (src/compress-tool.ts withImageRestoreParam) stays green.
+        assert.equal(biliProps.imageRef?.type, "string", "#1995: imageRef is the sanctioned BILI delta");
+        const decDesc = biliDec.function?.description ?? biliDec.description ?? "";
+        assert.ok(decDesc.endsWith(IMAGE_NOTE), "#1995: description carries the imageRef note");
         // Symmetric pin (review hardening): the kernel side stays free of range
         // args too — deepEqual above only catches one-sided drift, these catch
         // BOTH-sides re-addition without waiting for the BILI-side assert.

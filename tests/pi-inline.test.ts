@@ -549,8 +549,9 @@ test("#3278 engine: real pipeline runs in-process — one upstream round trip, s
     // #8920/#8856: the wire response carries the record-time res tag on its
     // first text block — the client reads the res rid from the response, so
     // the tag is BY DESIGN here, not pollution. The clean-content contract is
-    // the text AFTER the optional leading tag (same strip as the
-    // egress-incremental-authority / basic suites).
+    // the text AFTER the optional leading tag (optional-newline variant of the
+    // strip pattern in tests/egress-incremental-authority.test.ts:96 — that
+    // suite's tags are newline-terminated; the inline engine emits none).
     const text = j.content[0].text.replace(/^<acp\b[^>]*>[^<]*<\/acp>\n?/, "");
     assert.equal(text, "hello-inline");
     // loop safety: exactly ONE upstream round trip — a re-entrant rewrite into

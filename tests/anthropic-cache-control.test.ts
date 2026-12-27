@@ -314,7 +314,7 @@ test("#1876→#9229: multi-block client system collapses to the flow-table head 
     try {
         const system = [
             { type: "text", text: "x-anthropic-billing-header: attribution cc_entrypoint=cli" },
-            { type: "text", text: "YOU_ARE_CLAUDE_CODE", cache_control: { type: "ephemeral" } },
+            { type: "text", text: "YOU_ARE_CLAUDE_CODE", cache_control: { type: "ephemeral", ttl: "5m" } },
             { type: "text", text: "REPO_CONVENTIONS" },
         ];
         const h1: Msg[] = [{ role: "user", content: "hello one" }, { role: "assistant", content: "ack one" }];
@@ -327,7 +327,11 @@ test("#1876→#9229: multi-block client system collapses to the flow-table head 
         const head1 = b1.system![0]!.text ?? "";
         assert.ok(head1.startsWith(system.map((b) => b.text).join("\n\n")), "client blocks byte-exact in order, joined with \\n\\n (extractSystem flattening)");
         assert.ok(head1.includes("Compression Philosophy:"), "the compress prompt appends to the same flat head (anchor = COMPRESS_PHILOSOPHY heading, kernel/src/compression-rules.ts)");
-        assert.deepEqual(b1.system![0]!.cache_control, { type: "ephemeral" }, "the client's own cache_control rides the single block — bili adds none");
+        // ttl-bearing mark (review round 2): buildSystem copies the WHOLE cache_control
+        // object (kernel/src/wire/anthropic.ts:86-91), so a ttl-bearing client mark is
+        // value-distinguishable from bili's bare {type:"ephemeral"} fallback stamp —
+        // this pins that the client's OWN mark rode out, not a bili re-stamp.
+        assert.deepEqual(b1.system![0]!.cache_control, { type: "ephemeral", ttl: "5m" }, "the client's own ttl-bearing cache_control rides the single block byte-exact — bili adds none");
         assert.equal(markedCount(rig.upstreamBodies[0]).system, 1, "exactly the client's own mark — bili adds none");
 
         // Turn 2, same client system: the whole system element must serialize
