@@ -889,6 +889,18 @@ export function prepareResponsesCompact(
         // #8949: codex is idless — the forged handoff must carry server-issued
         // r<rid> identity before the ARMED kernel (egressPlaneOn) sees it.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        // #9493: flow the stamped r<rid> ids back into the projection in place
+        // (the stamp is a positional 1:1 map over projection.msgs) — the same
+        // sync lane-run does for the main path. Without it the projection keeps
+        // the codec's "" markers while the kernel output carries r<rid>, so the
+        // patchResponsesInput below reconciles projection↔core BY ID, every entry
+        // misses, and the forged handoff re-sends each client message (image
+        // copies amplified — worse than the duplication being removed). Id-only,
+        // in place; stampedMsgs are the objects the kernel mutates, so identity
+        // must not leak between the two views.
+        for (let i = 0; i < projection.msgs.length && i < stampedMsgs.length; i++) {
+            if (projection.msgs[i]!.id !== stampedMsgs[i]!.id) projection.msgs[i]!.id = stampedMsgs[i]!.id;
+        }
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
         session.state = turn.state;
         // Re-judge the gate on the REAL fold size (#332: pre-flight count is a
