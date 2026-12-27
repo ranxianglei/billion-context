@@ -4285,6 +4285,14 @@ export async function preflightCompressIfNeeded(
     // fallback lanes, legacy installs) keep preflight unchanged. The latch is
     // session-level: a fallback-lane turn on an ALREADY-latched session still
     // skips (egress-lane-io), which is correct — the session is egress-on.
+    // #9568 ruling (2026-12-27): eg-mode over-window does NOT self-rescue.
+    // The skip stays UNCONDITIONAL — no bootstrap/overflow carve-out. An
+    // egress session that hits an upstream overflow gets the 400 passed
+    // through to the client (which owns its context); the refold hook's fold
+    // gate (handle.ts: compressionCount must grow) keeps that decline honest
+    // by blocking a nudge-only body change from re-sending. An eg-mode
+    // over-window self-heal would need a LEDGER-SUBSTRATE fold — the tracked
+    // #9103 follow-up above (filed as #9579), not this fix.
     if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
         if (!egressPreflightSkippedLogged.has(session.id)) {
             egressPreflightSkippedLogged.add(session.id);
