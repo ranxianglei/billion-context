@@ -622,7 +622,7 @@ const recLive = (rows: EgressViewRow[]): number[] => rows.map((r) => r.rid).filt
 test("buildReconcileOps: retires only the orphan band after the anchor, keeps prefix + system row", () => {
     const prev = [recSys(), recPrev("a", 1), recPrev("b", 2, "res"), recPrev("c", 3), recPrev("d", 4, "res")];
     const next = [recFresh("e"), recFresh("f", "res")];
-    const ops = buildReconcileOps(prev, next, 4, 2);
+    const ops = buildReconcileOps("rec", prev, next, 4, 2);
     assert.deepEqual(ops[0], { type: "D", start: 3, end: 4 }, "one D over the orphan band [rid3, rid4]");
     const replayed = egressReplay(prev, ops);
     assert.deepEqual(recLive(replayed), [1, 2, 5, 6], "prefix rid1,2 kept; regenerated tail fresh above the frontier");
@@ -632,7 +632,7 @@ test("buildReconcileOps: retires only the orphan band after the anchor, keeps pr
 test("buildReconcileOps: anchor is the last live row (empty orphan band) — no D, tail still regenerates", () => {
     const prev = [recSys(), recPrev("a", 1), recPrev("b", 2, "res")];
     const next = [recFresh("c"), recFresh("d", "res")];
-    const ops = buildReconcileOps(prev, next, 2, 2);
+    const ops = buildReconcileOps("rec", prev, next, 2, 2);
     assert.ok(!ops.some((op) => op.type === "D"), "an empty orphan band emits no D");
     const replayed = egressReplay(prev, ops);
     assert.deepEqual(recLive(replayed), [1, 2, 3, 4], "prefix kept + regenerated tail fresh");
@@ -641,7 +641,7 @@ test("buildReconcileOps: anchor is the last live row (empty orphan band) — no 
 test("buildReconcileOps: anchor is not a live ledger row — throws loud (rule 0, no silent fallback)", () => {
     const prev = [recSys(), recPrev("a", 1), recPrev("b", 2)];
     const next = [recFresh("c")];
-    assert.throws(() => buildReconcileOps(prev, next, 2, 99), /anchor rid 99 is not a live ledger row/);
+    assert.throws(() => buildReconcileOps("rec", prev, next, 2, 99), /anchor rid 99 is not a live ledger row/);
 });
 
 test("diff property: 300 random sparse mutations — replay(prev, diff) ≡ next, ops apply to the DB state too", () => {
