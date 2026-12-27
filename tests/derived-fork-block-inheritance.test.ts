@@ -341,19 +341,19 @@ test("a derived child whose ids do not overlap the parent inherits nothing (AC4)
     );
 });
 
-test("derived fork inherits parent refs and blocks via message-id intersection", async () => {
+test("derived fork inherits parent refs and blocks via wholesale rid-space inheritance (#9438)", async () => {
     const r = await runDerivedForkScenario();
 
     // Lineage must link to the parent.
     assert.equal(r.lineage, r.parentId, "derivedFrom lineage must link to the parent");
 
-    // Every parent ref assignment must survive into the child, except
-    // the one we deliberately broke (the decorated message's raw id changed
-    // because we altered its content).
+    // Under the egress plane adoption is WHOLESALE (#9438): the child inherits the
+    // parent's entire rid space, so EVERY parent ref must survive. The decorated
+    // message no longer drops a ref — the rid is the identity (not a content hash),
+    // so decorating the text does not re-key it.
     const missingKeys = Object.keys(r.parentRefs).filter((k) => !(k in r.childRefs));
-    assert.equal(missingKeys.length, 1, `exactly one ref should be missing (the decorated message's new raw id): ${JSON.stringify(missingKeys)}`);
+    assert.equal(missingKeys.length, 0, `all shared parent refs must be present under wholesale inheritance: ${JSON.stringify(missingKeys)}`);
     for (const [raw, ref] of Object.entries(r.parentRefs)) {
-        if (missingKeys.includes(raw)) continue;
         assert.equal(r.childRefs[raw], ref, `ref ${ref} for a shared message must be preserved across the fork`);
     }
 

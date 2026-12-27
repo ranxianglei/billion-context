@@ -1,4 +1,4 @@
-import { anthropicToCore, deriveMessageId, googleToCore, openaiToCore, type BiliMessage } from "acp-kernel/wire";
+import { anthropicToCore, googleToCore, openaiToCore, type BiliMessage } from "acp-kernel/wire";
 import { BLOCKED_REF, highestUsedIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { stripRawStage } from "./marker/engine.js";
 import { normalizeResponsesMessageItems, sanitizeResponsesInputIds, dropWhitespaceResponsesMessages } from "./loop/adapter-responses.js";
@@ -6,7 +6,8 @@ import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { replaceBiliCompactionItems } from "./codex-compact.js";
 import { peekSession, markDirty, reserveRefsThrough, type Session } from "./session.js";
 import { getStore } from "./persist.js";
-import { normalizeAcpText, type WireProtocol } from "./util.js";
+import { egressPlaneGateOn } from "./knobs.js";
+import { type WireProtocol } from "./util.js";
 
 /**
  * Fork block-adoption (#629): when an anonymous client's history diverges in
@@ -125,21 +126,30 @@ export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): C
     return msgs;
 }
 
-/** #9438: adoption matches the incoming request's messages against the parent's
- *  messageRefs.byRaw. With the egress plane ON the kernel re-keys byRaw by the
- *  server row-id (r<rid>) — a POSITIONAL per-conversation id stamped on the
- *  server request path (not here): the parent's r<rid> and the child's r<rid>
- *  name different messages, so an id-set intersection comes up empty and the
- *  child inherits no parent ref at all. The contract this file is built on (see
- *  the header and incomingCoreMessages) is a CONTENT identity — the same bytes
- *  produce the same id in parent and child — so recover it here. Rebuild a
- *  content-hash (h_) -> parent-raw-id map for the parent (re-deriving h_ from
- *  each egress row's stored core bytes, whose id field was overwritten to
- *  r<rid>), then map every incoming message's own content-hash id onto it.
- *  Order-independent and stable across conversations, exactly what raw-id set
- *  semantics need. This runs outside the kernel, so the kernel's h_-on-the-plane
+/** #9438: which of the parent's messageRefs.byRaw keys the child inherits.
+ *
+ *  Egress plane ON: byRaw is keyed by the server row-id (r<rid>) — the message
+ *  NUMBER. Under eg the rid IS the identity (KDD #25) and there is no content
+ *  hash to match on: the kernel forbids h_ ids on-plane (refs.ts #8797) and the
+ *  h_ migration backdoor is retired (#9077). So adoption inherits the parent's
+ *  WHOLE number space wholesale — a resumed/forked child is the parent's
+ *  continuation, and applyForkAdoption's reserveRefsThrough then numbers the
+ *  child's new messages above the parent's frontier. The matching ledger-level
+ *  copy (the "copy the eg tables" step the plugin fork endpoint takes) lives in
+ *  copyEgressLedgerForAdoption, called by the adoption entry points.
+ *
+ *  Egress plane OFF: byRaw is keyed by the content hash (h_), so the incoming
+ *  request's converted messages match it directly by content identity (#1486 /
+ *  #3351). This runs outside the kernel, so the kernel's h_-on-the-plane
  *  tripwire (refs.ts #8797) is untouched. */
-function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[], log?: (level: string, msg: string) => void): Set<string> {
+function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[]): Set<string> {
+    if (parent.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
+        // #9438: egress plane — the parent's refs ARE message numbers (r<rid>);
+        // inherit the whole space wholesale. No content matching: under eg the
+        // rid is the identity, and re-deriving a content hash here would
+        // resurrect the identity model the egress plane deliberately retired.
+        return new Set(Object.keys(parent.state.messageRefs.byRaw));
+    }
     const hashToRaw = new Map<string, string[]>();
     // Plane OFF: byRaw is already keyed by the content hash — identity map.
     for (const raw of Object.keys(parent.state.messageRefs.byRaw)) {
@@ -149,53 +159,41 @@ function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[], log?:
             hashToRaw.set(raw, arr);
         }
     }
-    // Plane ON: byRaw is keyed by r<rid>. Re-derive each row's content hash from
-    // its stored core bytes and map it back to the r<rid> that byRaw uses. A
-    // parent without a real session id (a hand-built fixture, or a session with
-    // no egress plane) has no ledger to read — skip the lookup rather than bind
-    // an undefined id (#9438 AC4 fixture).
-    const rows = parent.id ? (getStore()?.egressOpLogStore()?.egressStateView(parent.id) ?? []) : [];
-    for (const row of rows) {
-        const rid = row.rid ?? 0;
-        if (rid < 1) continue;
-        try {
-            const b = JSON.parse(String(row.bytes)) as {
-                role?: string; contentType?: string; text?: string;
-                toolCallId?: string; toolName?: string;
-            };
-            const hid = deriveMessageId(String(b.role), String(b.contentType), normalizeAcpText(String(b.text ?? "")), {
-                toolCallId: b.toolCallId, toolName: b.toolName,
-            });
-            // Duplicate rows (same content, distinct rid) must ALL be recorded:
-            // the egress plane gives each a distinct r<rid> ref, and a resumed
-            // child inherits the whole ref set, so dropping any here would leave
-            // a parent ref unseeded (#9438).
-            const arr = hashToRaw.get(hid) ?? [];
-            arr.push(`r${rid}`);
-            hashToRaw.set(hid, arr);
-        } catch (err) {
-            // Rule 0: a ledger row whose bytes will not parse is a data-integrity
-            // anomaly, not a normal skip. It carries no recoverable identity (it
-            // contributes no ref either way), but dropping it silently would hide
-            // ledger corruption — surface it so the anomaly is observable.
-            log?.("warn", `[fork-adoption] parent ${parent.id} egress row r${rid} will not parse — identity unrecoverable, row skipped: ${String(err)}`);
-        }
-    }
     const ids = new Set<string>();
     for (const m of incomingMsgs) {
         // Direct: the converter's own content hash (plane OFF keys byRaw by h_).
-        let raws = hashToRaw.get(String(m.id));
-        if (raws === undefined) {
-            // Plane ON: byRaw is keyed by r<rid>, so re-derive the normalized
-            // content hash from this message's bytes and look that up.
-            const hid = deriveMessageId(String(m.role), String(m.contentType), normalizeAcpText(String(m.text ?? "")), {
-                toolCallId: m.toolCallId, toolName: m.toolName,
-            });
-            raws = hashToRaw.get(hid);
-        }
+        const raws = hashToRaw.get(String(m.id));
         if (raws !== undefined) for (const raw of raws) ids.add(raw);
     }
     return ids;
+}
+
+/** #9438: copy the parent's egress ledger (flow + state tables) to the child so
+ *  the child inherits the parent's rid space (message numbers) at the LEDGER
+ *  level — the same "copy the eg tables" step the plugin fork endpoint takes
+ *  (publishForkSession → createForkAsync → egressForkAtOpSeq). forkOpSeq=null is
+ *  fork-to-now: the child gets the parent's ENTIRE ledger and its next rid
+ *  continues where the parent stopped. This is the ledger-side counterpart to
+ *  adoptionIncomingIds's wholesale in-memory inheritance. Best-effort: a failure
+ *  here must not crash the request (the in-memory adoption below still seeds
+ *  refs), so it is logged and surfaced (rule 0). */
+function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (level: string, msg: string) => void): void {
+    if (parent.metadata?.["egressAuthority"] !== true || !egressPlaneGateOn()) return;
+    const ledger = getStore()?.egressOpLogStore();
+    if (!ledger) {
+        log("warn", `[fork-adoption] ${child.id}: egress plane on but no op-log backend open — cannot copy parent ${parent.id} ledger; ref inheritance is in-memory only`);
+        return;
+    }
+    // Idempotency guard: only copy when the child has no ledger rows of its own
+    // yet. Re-copying DELETEs the child's tables first, which would clobber any
+    // rows the child already wrote — a second adoption pass must not do that.
+    if (ledger.egressStateMaxSeq(child.id) > 0) return;
+    try {
+        const copied = ledger.egressForkAtOpSeqSession(parent.id, child.id, null);
+        log(copied ? "info" : "warn", `[fork-adoption] ${copied ? "copied" : "no rows to copy for"} parent ${parent.id} egress ledger → ${child.id} (fork-to-now)`);
+    } catch (err) {
+        log("warn", `[fork-adoption] egress ledger copy ${parent.id} → ${child.id} failed (best-effort; in-memory adoption still applies): ${String(err)}`);
+    }
 }
 
 /** Decide which of the parent's blocks survive into the fork. Pure: reads
@@ -462,7 +460,8 @@ export async function maybeAdoptForkBlocks(args: {
         log("info", `[fork-adoption] fork parent ${parentId} not found (evicted and not persisted); starting fresh (#629)`);
         return;
     }
-    const plan = planForkAdoption(parent, adoptionIncomingIds(parent, incomingMsgs, log));
+    copyEgressLedgerForAdoption(parent, session, log);
+    const plan = planForkAdoption(parent, adoptionIncomingIds(parent, incomingMsgs));
     // Link once the parent is confirmed loadable (a dangling link to a
     // vanished id would only churn the read-time walk for nothing).
     const linked = session.metadata.derivedFromSessionId === undefined;
@@ -538,7 +537,8 @@ export function maybeAdoptResume(args: {
         log("info", `[resume-inheritance] ${session.id}: ${rel} but ${protocol} has no adoption support in v1; lineage recorded, refs/blocks not inherited (#1486)`);
         return { adoptedActive: 0, seededRefs: 0 };
     }
-    const ids = adoptionIncomingIds(parent, incomingMsgs, log);
+    copyEgressLedgerForAdoption(parent, session, log);
+    const ids = adoptionIncomingIds(parent, incomingMsgs);
     const plan = planForkAdoption(parent, ids, { seedAllRefs: true, includeBlocks: blocksEnabled });
     const seededRefs = Object.keys(plan.refs.byRaw).length;
     if (seededRefs === 0 && plan.adoptedActive === 0) {
