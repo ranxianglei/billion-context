@@ -767,6 +767,74 @@ export function mergeRangesToThreshold(
 }
 
 /**
+ * #9497 turn-aligned fold plan — a drop-in replacement for
+ * mergeRangesToThreshold used ONLY on the turnAligned path (compress.ts picks
+ * this over the legacy merger when config.turnAligned === true; with the flag
+ * off the legacy merger runs unchanged and its behavior is byte-identical).
+ *
+ * buildCompressibleRanges hands this function per-turn work masses: a turn's
+ * anchors are HARD gaps, so no range here spans a turn boundary and each range
+ * is one turn's foldable work (a turn split by a span-safe steer arrives as a
+ * couple of sub-segments). The turn-granular policy (owner design, #9497 —
+ * "token 量是次要选择，主要看是不是一个大 turn"):
+ *
+ *  - a range that ALONE clears minCompressRange is a "big turn" and is offered
+ *    WHOLE. The recent protected tail is carved at apply time (#3953 /
+ *    protected zone), so a big turn already folds only its older portion —
+ *    that IS the partial fold; no separate size cap is needed here.
+ *  - sub-threshold ranges ("small turns") BATCH: they accumulate ACROSS turn
+ *    boundaries and, once their COMBINED mass clears minCompressRange, are
+ *    emitted as their own SEPARATE ranges. The apply-side #847 gate is
+ *    per-CALL (it sums chars over every range in one compress request), so the
+ *    model folds the batch in ONE call and the sum clears the gate that each
+ *    island individually missed. They are NEVER merged into a single span:
+ *    merging across a turn anchor would put the anchor interior to the range
+ *    and #3953 would truncate the fold at it — a summary must never land above
+ *    the visible question it answers. Separate ranges ride together without
+ *    ever spanning a boundary, so causality holds.
+ *  - a trailing partial batch below the threshold emits nothing, exactly as the
+ *    legacy merger treats a lone sub-threshold island: advertising it only
+ *    yields a guaranteed-rejected #847 call.
+ *
+ * NOTE (presentation): the batched small ranges only clear #847 when the model
+ * folds them in ONE compress call. The kernel emits them; whether the nudge
+ * groups them into a single suggested call is a presentation concern tracked
+ * alongside #9497.
+ */
+export function turnAwareFoldPlan(
+  ranges: CompressibleRange[],
+  minChars: number,
+): CompressibleRange[] {
+  if (minChars <= 0 || ranges.length === 0) return ranges;
+  const result: CompressibleRange[] = [];
+  let batch: CompressibleRange[] = [];
+  let batchChars = 0;
+  const flushBatch = (): void => {
+    // Emit each batched small turn as its OWN range (they ride together in one
+    // model compress call). A batch that never cleared the gate is dropped —
+    // same rule the legacy merger applies to a lone sub-threshold island.
+    if (batchChars >= minChars) {
+      for (const r of batch) result.push(r);
+    }
+    batch = [];
+    batchChars = 0;
+  };
+  for (const r of ranges) {
+    if (rangeChars(r) >= minChars) {
+      // Big turn: close any pending small-turn batch, then offer it whole.
+      flushBatch();
+      result.push(r);
+    } else {
+      batch.push(r);
+      batchChars += rangeChars(r);
+      if (batchChars >= minChars) flushBatch();
+    }
+  }
+  flushBatch();
+  return result;
+}
+
+/**
  * #3236: re-screen each merged recommended unit through the SAME judgment
  * applySingleRange executes (projectUnit, unit-projection.ts). A unit that
  * would be rejected wholesale — protected-zone-only span, turn/pair split, or
