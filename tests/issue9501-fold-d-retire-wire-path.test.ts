@@ -164,3 +164,53 @@ test("#9501: applyRanges (the wire/loop compress path) books the fold — folded
         await store.closeQuietly();
     }
 });
+
+test("#9501 rule 0: a fold-booking fault propagates loudly (the relay/plugin surface a 500) instead of being swallowed into an in-band refused receipt", async () => {
+    const sid = "sess-9501-booking-fault";
+    const { store, kernel, config, session, foldSrc } = await setupRidFlow(sid);
+    try {
+        const parsed = parseCompressInput({
+            content: [
+                { startRef: "m00001", endRef: "m00005", summary: "S1 " + "S".repeat(100) },
+                { startRef: "m00006", endRef: "m00010", summary: "S2 " + "S".repeat(100) },
+                { startRef: "m00011", endRef: "m00015", summary: "S3 " + "S".repeat(100) },
+            ],
+        }, "call-9501-fault", { quiet: true });
+        assert.equal((parsed.diagnostics as { ok?: boolean }).ok, true, "ranges parse cleanly");
+
+        const ctx = {
+            core: kernel,
+            config,
+            messages: foldSrc as never,
+            compressMessages: foldSrc as never,
+            session: session as never,
+            log: () => {},
+        };
+
+        // Fail the fold's single-write path (appendEgressTurnBatch ->
+        // egressAppendFold) — the seam a CAS rejection / a rejected block batch
+        // faults at. applyRanges commits the fold to session.state BEFORE
+        // booking, so a swallowed fault would leave a committed fold with no
+        // D-run (the #9501 divergence) AND report "refused" to the model AND arm
+        // the compress breaker on a server-side fault. The fix marks the fault
+        // and rethrows, so applyRanges must THROW — never return a refused
+        // receipt for an already-committed fold (rule 0).
+        const u = store.egressOpLogStore()!;
+        type FoldStore = { egressAppendFold: unknown };
+        const origAppendFold = (u as unknown as FoldStore).egressAppendFold;
+        (u as unknown as FoldStore).egressAppendFold = function () {
+            throw new Error("simulated egress fold-booking fault");
+        };
+        try {
+            assert.throws(
+                () => applyRanges(parsed, ctx as never, { loopTracking: false }),
+                /simulated egress fold-booking fault/,
+                "a booking fault must propagate (applyRanges throws) — not be swallowed into an in-band refused receipt (rule 0)",
+            );
+        } finally {
+            (u as unknown as FoldStore).egressAppendFold = origAppendFold;
+        }
+    } finally {
+        await store.closeQuietly();
+    }
+});

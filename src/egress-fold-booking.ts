@@ -153,16 +153,22 @@ export function bookEgressCompressFold(args: {
     /** Base Config; effectiveConfig(session, config) is applied internally (#833). */
     config: Config;
     core: CompressionCore;
-    /** Error-level logging (re-anchor stamp failure / anchor suppression). */
-    logError: (msg: string) => void;
     /** The compress receipt text; the fresh anchor tag is appended here (#9076). */
     receiptText: string;
 }): string {
-    const { session, core, logError } = args;
+    const { session, core } = args;
     let receiptText = args.receiptText;
     const foldStore = getStore()?.egressOpLogStore();
     const foldSrc = egressOpLogSource(session);
-    if (!foldStore || !foldSrc || foldSrc.length === 0) return receiptText;
+    if (!foldStore || !foldSrc || foldSrc.length === 0) {
+        // #9501 review nit: a fold that created blocks but found no flow to book
+        // against is abnormal for an egress-authority session (the authority
+        // stamp implies a flow). The fold stays committed but UNBOOKED, so make
+        // the skip visible instead of silent (rule 0); the receipt returns
+        // unchanged.
+        loggerLog("warn", `[${session.id}] [egress-fold] compress fold created blocks but the egress flow is empty/unavailable — fold committed but NOT booked into the op-log (#9501)`);
+        return receiptText;
+    }
     // #9052: foldSrc comes from egressOpLogSource, which bakes the
     // flow's STRUCTURED rid at source (stampFlowNumbers) — the
     // kernel attests the fold block from those stamps, no table
@@ -264,7 +270,7 @@ export function bookEgressCompressFold(args: {
         getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
         getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
     } catch (reanchorErr) {
-        logError(`[${session.id}] [egress-fold] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
+        loggerLog("error", `[${session.id}] [egress-fold] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
     }
     // #9076: the compress fold retires the ledger row the client's
     // incremental anchor points at, and the receipt below is the next
@@ -288,13 +294,13 @@ export function bookEgressCompressFold(args: {
             // turn's anchor instead of half-committing — the client keeps its
             // previous anchor. Never silently best-effort (rule 0); the next
             // fold/save re-mints.
-            logError(`[${session.id}] [egress-fold] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
+            loggerLog("error", `[${session.id}] [egress-fold] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
         }
     } else {
         // Degenerate fold retired every numbered row — nothing live to
         // anchor. Loud, never silent (rule 0): the client keeps its previous
         // anchor; the next fold/save re-mints.
-        logError(`[${session.id}] [egress-fold] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
+        loggerLog("error", `[${session.id}] [egress-fold] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
     }
     return receiptText;
 }
