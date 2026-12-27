@@ -11,6 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 // #987: the context window is a deployment property — owned by declarations
 // (config / registry / runtime-info), NEVER adjusted from session traffic.
@@ -154,11 +155,45 @@ test("e2e #987/#1195 T1: a stated-window overflow arms the one-shot shrink, lear
         const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() });
         const headers = { "content-type": "application/json", "x-acp-session": "t1-sess" };
 
+        // #9568 ruling: on the EGRESS plane an over-window turn is NOT rescued
+        // in-request. The #9103 skip holds (the preflight fold would walk the
+        // client view while the outbound renders from the swapped table view),
+        // and the refold hook's fold gate blocks the nudge-only resend — so the
+        // upstream 400 passes through to the client verbatim. The one-shot arm
+        // still fires (orthogonal to rescuing); nothing is learned. With the
+        // plane OFF the #1195 in-request rescue is unchanged (eg-OFF branch).
+        const egOn = egressPlaneGateOn();
+        const r1 = await fetch(url, { method: "POST", headers, body });
+        if (egOn) {
+            assert.equal(r1.status, 400, "eg mode declines the over-window turn — the 400 passes through");
+            const r1text = await r1.text();
+            assert.equal(r1text, STATED_OVERFLOW_BODY_128K, "the upstream 400 body is byte-identical (no client-visible change)");
+            assert.equal(summaryCalls, 0, "no fold/summary call — the rescue declined");
+            assert.equal(bodies.length, 1, "only the raw oversized forward hit the upstream — no resend");
+            const s = listSessions().find((x) => x.id === "t1-sess");
+            assert.ok(s, "session exists");
+            assert.equal(s!.metadata.confirmedContextLimits, undefined, "#987: nothing learned");
+            assert.equal(s!.stats.lastInputTokens, 130000, "the arm books the upstream-measured size (#3450)");
+            assert.equal(s!.stats.overflowArmTokens, 128000, "the one-shot arm fired at the stated window");
+            assert.equal(s!.stats.lastInputTokensSource, "overflow-arm", "the arm is the ceiling evidence (#857)");
+            // r2: the same payload now fits the declared 400k (13k << 400k) —
+            // forwarded raw, upstream answers 200. Nothing folded, nothing sticky.
+            const r2 = await fetch(url, { method: "POST", headers, body });
+            assert.equal(r2.status, 200, "r2's payload fits the declared window — forwarded raw, 200");
+            await r2.text();
+            assert.equal(summaryCalls, 0, "r2 still never folds");
+            assert.equal(bodies.length, 2, "r1 forward + r2 forward, no summary/resend in between");
+            assert.ok(bodies[1].includes("MARKER_1_"), "r2 forwarded the raw (unfolded) payload");
+            const s2 = listSessions().find((x) => x.id === "t1-sess");
+            assert.equal(s2?.stats.overflowArmTokens, undefined, "#1129: r2's usage report retired the one-shot arm");
+            assert.equal(s2?.metadata.confirmedContextLimits, undefined, "still nothing learned");
+            return;
+        }
+        // ---- eg-OFF: the #1195 in-request rescue (unchanged) ----
         // r1: the upstream 400 stating 128000 no longer reaches the client —
         // #1195: the arm fires, prepare+preflight re-run against the STATED
         // window (per-call override, nothing learned), the folded body is
         // re-sent within the same request, and the retry's 200 answers.
-        const r1 = await fetch(url, { method: "POST", headers, body });
         assert.equal(r1.status, 200, "#1195: refolded and re-sent within the same request");
         assert.equal(r1.headers.get("content-type"), "text/event-stream", "the retry's SSE is what the client sees");
         await r1.text();
@@ -237,7 +272,34 @@ test("e2e #987 T2: an overflow WITHOUT a window number arms at the payload's own
         const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() });
         const headers = { "content-type": "application/json", "x-acp-session": "t2-sess" };
 
+        const egOn = egressPlaneGateOn();
         const r1 = await fetch(url, { method: "POST", headers, body });
+        if (egOn) {
+            // #9568 ruling: eg mode does NOT rescue an over-window turn. The
+            // #9103 skip holds and the fold gate blocks the nudge-only resend,
+            // so the numberless 400 passes through verbatim (exactly the
+            // pre-#3787 shape). The arm still fires at the payload's own size.
+            assert.equal(r1.status, 400, "eg mode declines the numberless over-window turn — the 400 passes through");
+            const r1text = await r1.text();
+            assert.equal(r1text, NUMBERLESS_OVERFLOW_BODY, "the upstream 400 body is byte-identical");
+            assert.equal(summaryCalls, 0, "no fold/summary call — the rescue declined");
+            const s = listSessions().find((x) => x.id === "t2-sess");
+            assert.ok(s, "session exists");
+            assert.equal(s!.metadata.confirmedContextLimits, undefined, "nothing learned");
+            assert.equal(s!.stats.lastInputTokens, 18686, "numberless arm = the payload's own estimate");
+            assert.equal(s!.stats.overflowArmTokens, 18686, "the one-shot arm fired at the payload estimate");
+            assert.equal(s!.stats.lastInputTokensSource, "overflow-arm", "the arm is the ceiling evidence (#857)");
+            // r2: the payload fits the declared 400k — forwarded raw, 200.
+            const r2 = await fetch(url, { method: "POST", headers, body });
+            assert.equal(r2.status, 200, "r2's payload fits the declared window — forwarded raw, 200");
+            await r2.text();
+            assert.equal(summaryCalls, 0, "r2 still never folds");
+            const s2 = listSessions().find((x) => x.id === "t2-sess");
+            assert.equal(s2?.stats.overflowArmTokens, undefined, "#1129: r2's usage report retired the one-shot arm");
+            assert.equal(s2?.metadata.confirmedContextLimits, undefined, "still nothing learned");
+            return;
+        }
+        // ---- eg-OFF: the #3787 in-request rescue (unchanged) ----
         // #3787: a NUMBERLESS overflow used to pass through verbatim (the arm
         // fired but the refold judged against the 400k declaration and found
         // "already fits" — nothing to fold, 400 to the client). The arm is
@@ -318,18 +380,33 @@ test("e2e #987 T3: with a CORRECT declared window, an oversized turn still recov
         const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() });
         const headers = { "content-type": "application/json", "x-acp-session": "t3-sess" };
 
-        // r1: 13000-token payload vs the declared 8192 — preflight should fold
-        // BEFORE the upstream is hit... except the arm comes from this 400. In
-        // the #987 world the first oversized turn is rejected verbatim (the
-        // proxy cannot guess a window), which arms the shrink.
+        const egOn = egressPlaneGateOn();
+        // r1: 13000-token payload vs the declared 8192 — in the #987 world the
+        // first oversized turn is rejected verbatim (the proxy cannot guess a
+        // window before the arm), which arms the shrink.
         const r1 = await fetch(url, { method: "POST", headers, body });
-        assert.equal(r1.status, 400);
-        await r1.text();
+        assert.equal(r1.status, 400, "the first oversized turn is rejected verbatim, arming the shrink");
+        const r1text = await r1.text();
+        assert.equal(r1text, STATED_OVERFLOW_BODY, "the upstream 400 body is byte-identical");
         const s = listSessions().find((x) => x.id === "t3-sess");
         assert.ok(s, "session exists");
         assert.equal(s!.stats.lastInputTokens, 8192, "armed at the stated window");
         assert.equal(s!.metadata.confirmedContextLimits, undefined, "nothing learned");
 
+        if (egOn) {
+            // #9568 ruling: eg mode does NOT rescue an over-window turn. The
+            // #9103 skip holds, so r2 forwards raw (no preflight fold) and the
+            // upstream answers 200 on its own — nothing folded, no summary.
+            assert.equal(summaryCalls, 0, "no fold/summary call — the rescue declined");
+            assert.equal(bodies.length, 1, "only the raw oversized forward hit the upstream so far");
+            const r2 = await fetch(url, { method: "POST", headers, body });
+            assert.equal(r2.status, 200, "r2 forwards raw and the upstream answers on its own");
+            await r2.text();
+            assert.equal(summaryCalls, 0, "r2 still never folds (the skip holds on the egress plane)");
+            assert.equal(bodies.length, 2, "r1 forward + r2 forward, no summary/resend in between");
+            return;
+        }
+        // ---- eg-OFF: the #987 declared-window recovery (unchanged) ----
         // r2: the payload (~13k) exceeds the DECLARED window (8192) — preflight
         // folds it under the window and forwards the summary-carrying body.
         const r2 = await fetch(url, { method: "POST", headers, body });

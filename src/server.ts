@@ -2364,12 +2364,6 @@ export type Prepared = {
      *  relay's reply flushes at res-done (save()). Undefined = legacy
      *  immediate-booking turns (title generation, forge paths) — unchanged. */
     egressPendingHandle?: EgressPendingTurn;
-    /** #9568: this turn hit the egress-plane BOOTSTRAP branch (empty flow —
-     *  turn-1 cold start, resolveEgressAuthority). The #9103 preflight skip
-     *  does NOT apply to such turns: there is no ledger content to diverge
-     *  from, and the client bytes ARE what gets recorded, so the fold-first
-     *  judgment under the declared window stays meaningful. */
-    egressBootstrapTurn?: boolean;
     /** Set when a codex native-compaction request was intercepted and a
      *  success response was forged locally (BILI_CODEX_COMPACT=intercept +
      *  gate passed). forward() serves `body` without contacting upstream. */
@@ -4291,39 +4285,15 @@ export async function preflightCompressIfNeeded(
     // fallback lanes, legacy installs) keep preflight unchanged. The latch is
     // session-level: a fallback-lane turn on an ALREADY-latched session still
     // skips (egress-lane-io), which is correct — the session is egress-on.
-    // #9568: the skip YIELDS for exactly one case — a bootstrap turn (empty
-    // flow) with no live D-lane render. There the blind view IS the ledger
-    // view (no table content to diverge from; the client bytes ARE what gets
-    // recorded), so both folds are safe and required:
-    // - fold-first under the declared window stays the #987 contract
-    //   (egressBootstrapTurn — mirrors non-egress fresh-session behavior);
-    // - the in-request overflow refold (#9338/#9235: eg-mode overflow = fold
-    //   + host force-refold) folds the same substrate it renders, so the
-    //   rescue re-prepare shrinks the body it re-sends.
-    // It YIELDS only when there is nothing to diverge from. The carve-out
-    // does NOT extend to an ESTABLISHED flow (turn>=2), and the first turn>=2
-    // rescue test proved why empirically: the rescue re-prepare's preflight
-    // fold walks prepared.originalMessages (the client view), but an armed
-    // turn's outbound renders from the SWAPPED table core — the fold's ranges
-    // miss the table rows (carrier lands in the wrong slot, nothing deletes,
-    // wire and ledger split apart) and the re-send burns a round-trip (worse,
-    // a permissive upstream turns it into a false 200 over an unfolded
-    // payload). That is exactly the #5974 divergence class #9103 prevents.
-    // So on an established flow the skip holds: the rescue re-prepare does not
-    // fold, and the fold gate in the refold hook (compressionCount must grow)
-    // blocks the nudge-only body change from re-sending — the original 400
-    // passes through to the client, which owns its context. An established-
-    // flow eg-mode self-heal needs a LEDGER-SUBSTRATE fold (fold the flow
-    // view, not the blind view); that is #9103's tracked over-window follow-up
-    // ("eg 模式由谁触发超窗折叠"), not this fix.
-    // The bootstrap carve-out also YIELDS when a live D-lane snapshot render
-    // fired this turn (snapshotRenderTailStart set by maybeSnapshotView — the
-    // same signal egressIncrementalPassEligible reads): the rendered prefix is
-    // a second content authority the client-view fold walk knows nothing
-    // about (snapshotRender rollout defaults to 0%, so this is a corner;
-    // yielding keeps the pre-#9568 skip there).
-    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()
-        && !(prepared.egressBootstrapTurn === true && session.metadata?.["snapshotRenderTailStart"] === undefined)) {
+    // #9568 ruling (2026-12-27): eg-mode over-window does NOT self-rescue.
+    // The skip stays UNCONDITIONAL — no bootstrap/overflow carve-out. An
+    // egress session that hits an upstream overflow gets the 400 passed
+    // through to the client (which owns its context); the refold hook's fold
+    // gate (handle.ts: compressionCount must grow) keeps that decline honest
+    // by blocking a nudge-only body change from re-sending. An eg-mode
+    // over-window self-heal would need a LEDGER-SUBSTRATE fold — the tracked
+    // #9103 follow-up above (filed as #9579), not this fix.
+    if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
         if (!egressPreflightSkippedLogged.has(session.id)) {
             egressPreflightSkippedLogged.add(session.id);
             log("info", `[${session.id}] [preflight] skipped — the egress flow table is this session's content authority; blind-view fold decisions would diverge from the ledger (#9103)`);

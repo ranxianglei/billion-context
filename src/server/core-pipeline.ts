@@ -33,7 +33,7 @@ import {
     type AnthropicRequestBody, type OpenAIRequestBody, type GoogleRequestBody, type ResponsesRequestBody,
     type BiliMessage,
 } from "acp-kernel/wire";
-import { viableRanges, highestUsedIndex } from "acp-kernel";
+import { viableRanges } from "acp-kernel";
 import type { CompressionCore, Config, CoreMessage, RenderStrategy, ProcessTurnResult, NudgeDecision } from "acp-kernel";
 import { reapOrphansLogged, diagNudge, diagTagSummary, deriveTitle, isAutoInjectedNotification } from "../server.js";
 import { applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
@@ -168,10 +168,6 @@ export function recordEgressLaneTurn(args: {
         armed: egressArmed,
         chainDeclared,
         truncatedRids: egressTruncationRids(session.state),
-        // #9568: floor the batch rid allocation by the live ref-map frontier —
-        // a bootstrap/pending turn must never re-issue a live r<rid> stamp
-        // binding (the #9555 class; same contract as the fold-booking path).
-        inflightRidFloor: highestUsedIndex(session.state.messageRefs),
         deferTo,
     });
     if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);

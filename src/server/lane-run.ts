@@ -142,10 +142,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
     }
     let preparedEgressHandle: EgressPendingTurn | undefined;
-    // #9568: hoisted out of the kernel-pass try block — the Prepared return
-    // literal lives outside it and must see whether this turn hit the egress
-    // BOOTSTRAP branch (empty flow).
-    let egressBootstrapTurn = false;
     // #9214/#9382: relay outbound plumbing — the OUTBOUND adapter decides
     // (relayOutbound); the spine only carries the decision to the clear block
     // and the toWire call. Set inside the try where incrView is in scope;
@@ -270,7 +266,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // `if (st)` re-check was dead — and a silent-skip shape rule 0 forbids.
             const st = getStore().egressOpLogStore()!;
             egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
-            egressBootstrapTurn = egressAuth.bootstrapping;
             if (egressArmed && egressAuth.swappedCore !== null) {
                 const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
                 if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
@@ -601,7 +596,6 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         judgeBaseline,
         protocol: outbound,
         egressPendingHandle: preparedEgressHandle,
-        egressBootstrapTurn,
         flowSystem,
         responseExtraHeaders: responseHeaders,
         stream,
