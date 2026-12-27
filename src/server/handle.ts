@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { defaultPrompts, type CompressionCore, type Config, type PackSurface, type Prompts } from "acp-kernel";
+import { defaultPrompts, type CompressionCore, type Config, type CoreMessage, type PackSurface, type Prompts } from "acp-kernel";
 import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, extractSystem, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
@@ -4030,7 +4030,16 @@ async function handleRequest(
                     // array, so id space and pixels share one projection.
                     // Bypass/degraded lanes return empty originalMessages:
                     // they keep the wire-conversion path.
-                    const coreImages = prepared.originalMessages ?? [];
+                    // #9443: on the egress plane the kernel indexes the STAMPED
+                    // projection (renderMsgs, r<rid> ids) while
+                    // prepared.originalMessages is the PRE-stamp conversion output —
+                    // idless bodies mint "" (#8949), so byRaw[r<rid>] lookups miss and
+                    // the index stays empty. judgeBaseline === renderMsgs whenever this
+                    // turn rewrote the view (#4241), which egress stamping always does;
+                    // it is the pre-fold stamped projection that shares the kernel's id
+                    // space. Fall back to originalMessages on client-authoritative turns
+                    // (egress off / unpinned), where the two already share an id space.
+                    const coreImages = (prepared.judgeBaseline ?? prepared.originalMessages ?? []) as CoreMessage[];
                     session.incomingImageIndex = coreImages.length > 0
                         ? refreshIncomingImageIndexFromCores(coreImages, session.state, session.id, session.incomingImageIndex)
                         : refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
