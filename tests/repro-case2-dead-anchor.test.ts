@@ -124,10 +124,12 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
         console.log("[fold] folded messages =", folded.length);
 
-        // ---- record the fold (fold:true => buildFoldOps retires covered rows) ----
-        const row2 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
+        // #9553: applyRanges already booked the fold into the egress op-log (#9501's
+        // bookEgressCompressFold chokepoint). The former extra recordEgressTurn(fold:true)
+        // here double-booked it -> EgressStateCorruptError "delete start rid N missing".
+        // Book the fold once, via the production path; read the post-fold view from the ledger.
         const view2 = ustore().egressStateView(sid);
-        console.log("[fold] recorded rows =", row2.length, "view after =", view2.length);
+        console.log("[fold] view after =", view2.length);
 
         // ---- the anchor must now be DEAD (no live res row carries it) ----
         const anchorAlive = view2.filter((r) => r.direction === "res" && r.rid === anchorRid);

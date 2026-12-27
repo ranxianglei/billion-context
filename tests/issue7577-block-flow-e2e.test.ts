@@ -150,11 +150,14 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.equal(activeBlocks.length, 1, "one block landed");
         const blk = activeBlocks[0]!;
 
-        // The fold turn: recordEgressTurn with fold:true is the view-path fold
-        // writer (#8970/#9176) — it diffs prev/next and emits the D-run retiring
-        // the 31 folded originals + a fresh summary I. The plain per-row upsert
-        // path (#8908) never writes D, so the retired rows would stay live.
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, fold: true, systemText: "sys", nowMs: 1_005_000 });
+        // #9553: applyRanges (#9501 bookEgressCompressFold) already booked the
+        // fold — the D-run retiring the 31 folded originals + the fresh summary
+        // carrier I are in the ledger (same write). The former
+        // recordEgressTurn(fold:true) double-booked it off a stale prev →
+        // "delete start rid N missing"; read the booked view instead (same shape
+        // recordEgressTurn returned, so the summary re-stamp, turn-3 prev and
+        // the density/view asserts below all hold unchanged).
+        const row2 = ustore()!.egressStateView(sid);
         assert.equal(row2.length, 51, "system row + 50 folded messages");
         // Re-stamp the persisted summary's rid onto the kernel summary, mirroring
         // the production stamping path (the ingress leg stamps the booked rid onto
@@ -212,12 +215,22 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.equal(view3.length, 52, "the post-fold view is readable (the original bug froze here)");
         assert.deepEqual(VIEW_KEY(view3), VIEW_KEY(row3), "view equals the recorded turn-3 rows");
 
-        // 3. the block row's dual-clock fields, on the raw rows
-        const ptrRow = dbv.prepare(`SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ?`).get(sid) as { op_seq: number; flow_op_seq: number };
-        assert.equal(ptrRow.op_seq, 1, "the block table numbers itself (its first and only row is op 1)");
+        // 3. the block row's dual-clock fields, on the raw rows.
+        // #9553: the fold books the block's I row (op_seq=1). bookEgressCompressFold
+        // then stamps block.carrierRid (syncCarrierRidsFromLedger, #9004/#9514), so
+        // the next save's ingest leg sees a changed `block` and records that
+        // write-back as a one-time U (op_seq=2). The state replica is written in the
+        // SAME transaction as the latest flow row, so its clock must match the
+        // LATEST block_flow row — not the fold's first row.
+        const blockFlowRows = dbv.prepare(
+            `SELECT op_seq, flow_op_seq FROM egress_block_flow WHERE session_id = ? ORDER BY op_seq`,
+        ).all(sid) as { op_seq: number; flow_op_seq: number }[];
+        const ptrRow = blockFlowRows[0]!;
+        const latestBlockRow = blockFlowRows[blockFlowRows.length - 1]!;
+        assert.equal(ptrRow.op_seq, 1, "the block table numbers itself from op 1");
         assert.ok(ptrRow.flow_op_seq <= ustore()!.egressStateMaxSeq(sid), "pointer within the flow's span");
         const statePtr = dbv.prepare(`SELECT op_seq, flow_op_seq FROM egress_block_state WHERE session_id = ?`).get(sid) as { op_seq: number; flow_op_seq: number };
-        assert.deepEqual([statePtr.op_seq, statePtr.flow_op_seq], [ptrRow.op_seq, ptrRow.flow_op_seq], "state replica row carries the same clock fields");
+        assert.deepEqual([statePtr.op_seq, statePtr.flow_op_seq], [latestBlockRow.op_seq, latestBlockRow.flow_op_seq], "state replica row carries the same clock fields as the latest block flow row");
 
         // ---------------- restart: new store over the same DB --------------
         await store.closeQuietly();

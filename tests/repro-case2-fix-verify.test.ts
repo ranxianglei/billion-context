@@ -82,8 +82,9 @@ test("receipt anchor on the last live row (any direction) keeps the triggering u
         ctx.messages = stamped as unknown as CoreMessage[];
         const res = applyRanges(SPEC(), ctx);
         assert.equal(res.outcome, "applied", "fold applied");
-        const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
+        // #9553: applyRanges already booked the fold into the egress op-log (#9501's
+        // bookEgressCompressFold chokepoint). The former extra recordEgressTurn(fold:true)
+        // double-booked it -> EgressStateCorruptError "delete start rid N missing".
         const view2 = ustore().egressStateView(sid);
 
         // (1) the CURRENT anchor choice (last live RES row) sits below r79
