@@ -3786,7 +3786,8 @@ async function handleRequest(
                 respondFailFast: boolean,
                 overflowWindow?: number,
                 isReprepare?: boolean,
-            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isReprepare) => {
+                isOverflowRefold?: boolean,
+            ) => Promise<{ body: string | Buffer; prepared: Prepared | null } | null>) | undefined = async (respondFailFast, overflowWindow, isReprepare, isOverflowRefold) => {
                 // #9389 client entry: the compaction form detected for this
                 // request (trigger/prompt) — the lane spine consumes it as the
                 // protocol-neutral LaneArgs.compactionForm (skip the compaction
@@ -4164,6 +4165,14 @@ async function handleRequest(
                         log,
                         instanceId,
                         v1Meta,
+                        // #9338: ONLY the explicit overflow-refold marker (the
+                        // pipeline's 4th arg, set by the overflowRefold hook)
+                        // may fold despite the spent one-shot preflight gate.
+                        // #9392's continuation re-anchor also re-prepares with
+                        // isReprepare=true, but its rejection is a lost wire
+                        // anchor, not a proven context wall — it must respect
+                        // the spent gate, so it passes no isOverflowRefold.
+                        isOverflowRefold === true,
                     );
                     if (isPreflightFailFast(outcome)) {
                         // #301: the payload still overflows the window and
@@ -4368,7 +4377,10 @@ async function handleRequest(
                           // missing client id channel, and relay swallows the fault
                           // — the client eats the original overflow 400 and the
                           // first message that needs folding can never ship.
-                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true));
+                          // 4th arg: explicit #9338 overflow-refold marker — this
+                          // hook is the ONLY caller allowed to bypass the spent
+                          // one-shot preflight gate (see preflightCompressIfNeeded).
+                          const next = await withSessionLock(session, () => runPreparedPipeline!(false, realWindow, true, true));
                           if (!next || String(next.body) === String(pendingForward.body)) return null;
                           pendingForward.body = next.body;
                           pendingForward.prepared = next.prepared;
@@ -4393,7 +4405,11 @@ async function handleRequest(
                           // create/replay fences stay skipped. The reset lives
                           // INSIDE the session lock so a concurrent turn cannot
                           // re-record a live wire tail between the reset and the
-                          // re-prepare (#9392 review).
+                          // re-prepare (#9392 review). Unlike the overflow hook,
+                          // NO isOverflowRefold marker is passed: this re-anchor
+                          // must respect the spent one-shot preflight gate — the
+                          // rejection here is a lost wire anchor, not a proven
+                          // context wall (#9392).
                           const next = await withSessionLock(session, () => {
                               resetResponsesWireTail(session);
                               return runPreparedPipeline!(false, undefined, true);
