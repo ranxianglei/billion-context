@@ -2098,9 +2098,12 @@ async function forwardCapturedInner(
         }
     }
     // Release the inbound-only request state before consuming a potentially long
-    // response — but ONLY after the #9338 in-band overflow block below: that
-    // recovery runs the same #1195 refold and needs this state alive. wireBody
-    // still owns retry/echo data either way.
+    // response — but ONLY after BOTH self-heal consumers have run: the #9392
+    // continuation re-anchor above (it may already have re-anchored
+    // upstreamResult — the destructuring below reads that fresh state) and the
+    // #9338 in-band overflow block below (its recovery runs the same #1195
+    // refold and needs this state alive). wireBody still owns retry/echo data
+    // either way.
     let { response: upstream, clearTimer: clearUpstreamTimer } = upstreamResult;
     let respHeaders: Record<string, string> = {};
     const collectRespHeaders = (response: Response): Record<string, string> => {
