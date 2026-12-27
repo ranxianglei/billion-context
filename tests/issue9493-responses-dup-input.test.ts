@@ -27,13 +27,14 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { defaultConfig, type CoreMessage } from "acp-kernel";
+import { defaultConfig, type CompressionCore, type CoreMessage } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { responsesToCoreWithToolImages, patchResponsesInputWithToolImages } from "../src/responses-tool-output.ts";
-import { stampEgressRids } from "../src/server/egress-lane-io.ts";
+import { prepareResponsesCompact } from "../src/server/lane-converters.ts";
+import type { Session } from "../src/session.ts";
 import type { ResponseContentPart, ResponseInputItem, ResponsesRequestBody } from "acp-kernel/wire";
 
 const IMG1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -108,39 +109,54 @@ test("#9493 unit: gate-off (h_ ids) reconciles the same way — the reference pa
 });
 
 // ---------------------------------------------------------------------------
-// Unit: the codex-compact forge path (prepareResponsesCompact). It stamps the
-// projection with r<rid> identity and must flow those ids back in place before
-// patching — the same sync the main lane-run path does. Without it the
-// projection keeps the codec's "" markers while the stamped kernel output
-// carries r<rid>, the projection<->core id reconcile misses every entry, and
-// the forged handoff re-sends each client message with amplified image copies
-// (review MAJOR-1 — measured worse than master on that path). Reproduces the
-// exact forge chain with the real stampEgressRids over a real egress store.
+// Unit: the codex-compact forge path — prepareResponsesCompact, the endpoint
+// that forges a compacted history locally. It stamps the projection with r<rid>
+// identity and must flow those ids back in place before patching, the same sync
+// the main lane-run path does. Without it the projection keeps the codec's ""
+// markers while the stamped kernel output carries r<rid>, the projection<->core
+// id reconcile misses every entry, and the forged handoff re-sends each client
+// message with amplified image copies (review MAJOR-1 — measured worse than
+// master on that path). This drives the REAL prepareResponsesCompact (identity
+// stub kernel + real egress store) so the test pins the production sync loop
+// rather than a copy of it: deleting the loop in lane-converters.ts turns this
+// test red.
 // ---------------------------------------------------------------------------
 
-test("#9493 unit: codex-compact forge path reconciles after the stamped-id sync — MAJOR-1 regression", () => {
-    const st = new SessionStore({ enabled: false }).egressOpLogStore();
-    assert.ok(st, "egress op-log store required (egress preload chain, as for the e2e tests below)");
-    const projection = responsesToCoreWithToolImages(multipartBody(), { egressPlaneOn: true });
-    assert.deepEqual(projection.msgs.map(m => m.id), ["", "", ""], "egress codec mints no ids (KDD #28)");
-    // prepareResponsesCompact: stamp the projection, then flow the stamped r ids
-    // back in place (the stamp is a positional 1:1 map) before patching.
-    const stampedMsgs = stampEgressRids(st, "sess-forge-9493", projection.msgs, undefined);
-    for (let i = 0; i < projection.msgs.length && i < stampedMsgs.length; i++) {
-        if (projection.msgs[i]!.id !== stampedMsgs[i]!.id) projection.msgs[i]!.id = stampedMsgs[i]!.id;
-    }
-    // The kernel runs over stampedMsgs and hands them back (identity via spread);
-    // the forge then reconciles projection <-> kernel output.
-    const input = patchResponsesInputWithToolImages(projection, stampedMsgs);
-    assert.ok(Array.isArray(input), "array input expected");
-    const items = input as ResponseInputItem[];
-    const users = userItems(items);
-    assert.equal(users.length, 1, "the forged handoff carries the client message exactly once");
+test("#9493 unit: codex-compact forge (prepareResponsesCompact) reconciles after the stamped-id sync — MAJOR-1 regression", () => {
+    const parsed = {
+        model: "gpt-resp",
+        stream: false,
+        input: [{
+            type: "message", role: "user",
+            content: [
+                { type: "input_text", text: "describe these two images" },
+                { type: "input_image", image_url: IMG1 },
+                { type: "input_image", image_url: IMG2 },
+            ],
+        }],
+    } as unknown as ResponsesRequestBody;
+    const session = { id: "sess-forge-9493", stats: { requests: 0 }, state: { blocks: [{ active: true }] }, metadata: {} } as unknown as Session;
+    const req = { headers: { "user-agent": "codex_cli_rs/0.99.0" } } as unknown as http.IncomingMessage;
+    // Identity kernel: hands the stamped messages straight back, so the forge
+    // reconciles projection <-> exactly those messages and the test isolates
+    // the id-sync from any fold logic.
+    const core = { processTurn: (turn: { state: unknown; messages: CoreMessage[] }) => ({ state: turn.state, messages: turn.messages }) } as unknown as CompressionCore;
+    // Real egress store (the preload chain hands every SessionStore a temp
+    // SQLite op-log store) so stampEgressRids mints real r<rid> ids.
+    _setStoreForTest(new SessionStore({ enabled: false }));
+    const prepared = prepareResponsesCompact(
+        Buffer.from(JSON.stringify(parsed), "utf8"), parsed, session, req, core,
+        defaultConfig(100_000), () => {},
+    );
+    assert.ok(prepared.codexForge, "the compact must be forged locally (codex UA + intercept + active block + egress store)");
+    const forged = JSON.parse(prepared.codexForge!.body) as { output: ResponseInputItem[] };
+    const users = userItems(forged.output);
+    assert.equal(users.length, 1, "the forged handoff carries the client message exactly once — no amplified copies");
     const parts = contentParts(users[0]!);
     assert.deepEqual(parts.map(p => p.type), ["input_text", "input_image", "input_image"]);
     assert.equal((parts[1] as { image_url: string }).image_url, IMG1);
     assert.equal((parts[2] as { image_url: string }).image_url, IMG2);
-    assert.equal(imageParts(items).length, 2, "exactly the two client images — no amplified copies");
+    assert.equal(imageParts(forged.output).length, 2, "exactly the two client images");
 });
 
 // ---------------------------------------------------------------------------
