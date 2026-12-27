@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { createHash } from "node:crypto";
 import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,10 +25,27 @@ import { resetToolRingForTest } from "../src/tool-ring.ts";
 // history plus the title instruction (so the inherited-prefix receipt always
 // matches), on the anthropic wire (top-level system, messages replay raw).
 process.env.NODE_ENV = "test";
+// #9355: the fork endpoint anchors by ledger rid and the server cuts its own
+// fresh snapshot at the resolved op_seq — the parent must accumulate an egress
+// ledger, so the egress plane rides along (same harness posture as
+// egress-fork-host-e2e / fork-error-paths).
+const SAVED_PLANE = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fork-side-"));
-test.after(() => rmSync(testRoot, { recursive: true, force: true }));
+test.after(() => {
+    rmSync(testRoot, { recursive: true, force: true });
+    if (SAVED_PLANE === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    else process.env.BILI_ROLLOUT_EGRESS_PLANE = SAVED_PLANE;
+});
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
-const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+
+async function settle(store: SessionStore, sid: string): Promise<void> {
+    const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);
+    assert.equal(await race(store.afterNextFlush(sid), 10_000), true, "first debounced flush landed");
+    assert.equal(await race(store.afterNextFlush(sid), 10_000), true, "second flush settled");
+}
 
 async function harness() {
     const dir = mkdtempSync(join(testRoot, "run-"));
@@ -37,7 +53,7 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
     _setForTest({});
     const forwarded: Record<string, unknown>[] = [];
@@ -71,6 +87,7 @@ async function harness() {
     const r = await fetch(`${origin}/bili/${upstream.url}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "parent", "x-bili-plugin-agent": "main" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, system: "MAIN OPERATING SYSTEM", messages }) });
     assert.equal(r.status, 200);
     await r.text();
+    await settle(store, "parent"); // #9355: the fork resolver reads the egress ledger — wait for the flush
     // dsh-shaped request sender (anthropic wire: system is TOP-LEVEL, messages replay the raw conversation)
     const dshSend = async (conversationId: string, msgs: unknown[], agent: string, system: string, maxTokens = 1024) => {
         const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": conversationId, "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conversationId, "x-bili-plugin-agent": agent };
@@ -84,10 +101,11 @@ test("fork-child title-gen rides the #388 passthrough and never pollutes the chi
     const h = await harness();
     try {
         // 1. fork parent -> child at the full 3-message prefix
-        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body as { status: string; parentRevision: string; orderedMessages: unknown[] };
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body as { status: string; parentRevision: string; orderedRids: number[] };
         assert.ok(snapshot.status !== "error");
-        const orderedMessages = snapshot.orderedMessages.slice(0, 3);
-        const fork = await h.request("/__bili/plugin/fork", { protocolVersion: 1, parentConversationId: "parent", childConversationId: "forkchild", parentRevision: snapshot.parentRevision, branchPoint: { messageCount: 3, orderHash: hash(orderedMessages) }, orderedMessages, idempotencyKey: "fork-title-1" });
+        // #9355: full-prefix fork — anchor at the last ledger rid; the server
+        // detects "anchor is the last conversation message" and copies the flow verbatim.
+        const fork = await h.request("/__bili/plugin/fork", { parentConversationId: "parent", childConversationId: "forkchild", forkPoint: { rid: snapshot.orderedRids[snapshot.orderedRids.length - 1] as number }, idempotencyKey: "fork-title-1" });
         assert.equal(fork.status, 201, JSON.stringify(fork.body));
 
         // 2. first child MAIN turn (dsh main persona) — anchors the child id with the main system
@@ -131,10 +149,11 @@ test("an advisory-adopted first request that is a declared side request still ri
     const h = await harness();
     try {
         // 1. fork parent -> child at the full 3-message prefix
-        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body as { status: string; parentRevision: string; orderedMessages: unknown[] };
+        const snapshot = (await h.request("/__bili/plugin/snapshot?conversationId=parent")).body as { status: string; parentRevision: string; orderedRids: number[] };
         assert.ok(snapshot.status !== "error");
-        const orderedMessages = snapshot.orderedMessages.slice(0, 3);
-        const fork = await h.request("/__bili/plugin/fork", { protocolVersion: 1, parentConversationId: "parent", childConversationId: "forkchild", parentRevision: snapshot.parentRevision, branchPoint: { messageCount: 3, orderHash: hash(orderedMessages) }, orderedMessages, idempotencyKey: "fork-title-adopted" });
+        // #9355: full-prefix fork — anchor at the last ledger rid; the server
+        // detects "anchor is the last conversation message" and copies the flow verbatim.
+        const fork = await h.request("/__bili/plugin/fork", { parentConversationId: "parent", childConversationId: "forkchild", forkPoint: { rid: snapshot.orderedRids[snapshot.orderedRids.length - 1] as number }, idempotencyKey: "fork-title-adopted" });
         assert.equal(fork.status, 201, JSON.stringify(fork.body));
         const revBefore = ((await h.request("/__bili/plugin/snapshot?conversationId=forkchild")).body as { parentRevision: string }).parentRevision;
 
