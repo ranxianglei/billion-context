@@ -4,7 +4,8 @@
  * The armed swap (resolveEgressAuthority) pairs the client core against the
  * ledger by arrival order within structural groups. When the core carries
  * interleaved res rows — which the incremental lane's ledger seed always does —
- * the base (which excludes res rows, #8841) has fewer rows than the core, so
+ * the base (which excluded res rows under #8841; #9533 now keeps them in) had
+ * fewer rows than the core, so
  * positional pairing misaligns: it drops assistant replies and duplicates user
  * turns. The incremental lane therefore BYPASSES the byte replacement (its seed
  * is already authoritative ledger bytes) while still recording the tail.

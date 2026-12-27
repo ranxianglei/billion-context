@@ -447,8 +447,10 @@ export function resolveEgressAuthority(args: {
     // double-books the assistant structural-key group (its text vs. the server
     // capture row), and arrival-order pairing mis-pairs them. A real client
     // operates on the anchors/reply the server returns and echoes it back, so
-    // the record leg absorbs the echo onto the capture row (content-equal)
-    // instead of double-booking — and the res row now keeps its kernel ref, so
+    // echo is absorbed onto the capture row BY IDENTITY (#8953: the rid tag /
+    // server-issued r<rid> id is the only absorption channel, content equality
+    // is confirmation only — not content guessing), so it does not double-book
+    // — and the res row now keeps its kernel ref, so
     // it is compressible and leaves no ref-space hole (the hole that made
     // #9533's fold spec land on a dead id). The returned `base` (auth.base =
     // the record diff's `prev`) stays the full view so capture rows are still
