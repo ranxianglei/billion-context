@@ -44,6 +44,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
+import { setLogCapture } from "../src/logger.ts";
 
 const WINDOW = 20_000;
 
@@ -87,7 +88,7 @@ function makeUpstream(): { server: http.Server; calls: Call[] } {
     return { server, calls };
 }
 
-function proxyOptions(routes: Record<string, object>): ProxyOptions {
+function proxyOptions(routes: Record<string, object>, overrides?: Partial<ProxyOptions>): ProxyOptions {
     return {
         port: 0,
         host: "127.0.0.1",
@@ -114,19 +115,20 @@ function proxyOptions(routes: Record<string, object>): ProxyOptions {
         releaseNotesCheck: false,
         promptCache: { routing: "auto" },
         mitm: { enabled: false, domains: [] },
+        ...overrides,
     } as ProxyOptions;
 }
 
 type Ctx = { url: string; headers: Record<string, string> };
 
-async function setup(): Promise<{ ctx: Ctx; calls: Call[]; close: () => void }> {
+async function setup(overrides?: Partial<ProxyOptions>): Promise<{ ctx: Ctx; calls: Call[]; close: () => void }> {
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const { server: upstream, calls } = makeUpstream();
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    const proxy = await startServer(proxyOptions({ [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-test": { context: WINDOW } } } }));
+    const proxy = await startServer(proxyOptions({ [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-test": { context: WINDOW } } } }, overrides));
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
     return {
@@ -165,7 +167,15 @@ const post = (ctx: Ctx, messages: Array<{ role: string; content: string }>, with
 
 test("e2e #4079 (#7537): a body that no window can fit is FORWARDED — the fuse logs, the upstream's 413 passes through annotated", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bili-4079a-"));
-    const { ctx, calls, close } = await setup();
+    // #9559 (review M2): the test's name already says "the fuse logs" — pin
+    // the log too. Scope: the duplication profile line — it carries the
+    // describeCoreTextDuplication classification (src/preflight.ts), the
+    // send-side twin of the preflight "core-text profile" line. The fuse's
+    // two warn lines (measured-token profile, byte math) stay
+    // behavior-only; pinning them is a possible follow-up, not this fix.
+    const lines: string[] = [];
+    setLogCapture((_level, msg) => lines.push(msg));
+    const { ctx, calls, close } = await setup({ log: true, logFile: path.join(root, "bili.log") });
     try {
         // No `model` in the body → preflight's `!model` early return skips its
         // doom math and folding entirely; forward() is the last line (#4079).
@@ -187,7 +197,15 @@ test("e2e #4079 (#7537): a body that no window can fit is FORWARDED — the fuse
         // THE behavior under test: the payload WAS forwarded — the fuse logs,
         // it does not judge (#7537).
         assert.equal(calls.length, 1, `upstream must see exactly one call (got ${JSON.stringify(calls)})`);
+        // #9559 (review M2): …and the log it promises — the duplication
+        // profile line is the send-side twin of the preflight "core-text
+        // profile" line (same describeCoreTextDuplication classification).
+        const profiles = lines.filter((l) => l.includes("egress window fuse profile (duplication)"));
+        assert.equal(profiles.length, 1, "exactly one duplication profile line accompanies the over-window forward");
+        assert.match(profiles[0]!, /\d+ message\(s\), \d+B core over \d+ distinct text\(s\), \d+B unique/);
+        assert.match(profiles[0]!, /duplicateRatio=0\.0\d{2}/, "unique-per-message payload → growth, not repetition");
     } finally {
+        setLogCapture(null);
         await close();
         rmrf(root);
     }

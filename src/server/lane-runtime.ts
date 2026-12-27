@@ -66,6 +66,13 @@ export interface LaneArgs {
      *  fact here, so the spine never reads a client marker header. Undefined
      *  for every ordinary client. */
     noToolInject?: boolean;
+    /** #4804 WS delta continuation: the tail identitySig the responses-WS
+     *  session layer stamped on its synthesized request (wsAnchoredPayload).
+     *  CLIENT-ENTRY fact: handle.ts resolves the wire-transport symbol and
+     *  publishes the sig here, so the protocol-agnostic spine never reads a
+     *  wire marker (#9559 review). Undefined for every other lane and every
+     *  ordinary turn. */
+    wsAnchoredTailSig?: string;
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
