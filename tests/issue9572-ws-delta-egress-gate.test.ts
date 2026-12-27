@@ -6,8 +6,9 @@
 // `wsAnchoredTailSig` that the client entry (handle.ts) publishes from the
 // WS-request symbol, gated by `!egressPlaneActive`. Under the egress plane
 // the legacy renderer yields and continuation belongs to the #9382 ledger
-// delta lane (wire body carries only the delta input plus
-// previous_response_id; content authority is the egress flow table). Both
+// delta lane (wire body carries the delta input plus
+// previous_response_id; body/echo details are #9382's own contract;
+// content authority is the egress flow table). Both
 // reviews of #9562 flagged the one uncovered branch: the yield gate itself —
 // every existing suite pins the plane OFF, so the gate had zero runtime
 // coverage.
@@ -228,9 +229,11 @@ test("#9572 ON leg: the anchored renderer yields, the #9382 ledger delta lane ta
         assert.ok(cont.some(e => e.type === "response.completed"), JSON.stringify(cont.map(e => e.type)));
         assert.equal(f.rows.length, 3);
         // #9382 ledger delta lane took over: the wire stamps the checkpoint
-        // and carries ONLY the new delta input — no server-rendered
-        // transcript prefix, no resent conversation (the anchored renderer
-        // yielded; the plane's own machinery rendered this row).
+        // and carries the new delta input with no server-rendered transcript
+        // prefix and no resent conversation (the anchored renderer yielded;
+        // the plane's own machinery rendered this row). Whether the body also
+        // echoes the checkpoint output is #9382's contract — pinned by its
+        // suite, deliberately not re-pinned here (no cross-suite coupling).
         const contReq = f.rows[2]!.request;
         assert.equal(contReq.previous_response_id, firstId);
         const wire = JSON.stringify(contReq);
