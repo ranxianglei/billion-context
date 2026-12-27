@@ -81,7 +81,7 @@ for (const protocol of ["responses", "anthropic", "openai", "google"] as const) 
             if (protocol === "anthropic") assert.equal(captured.headers["anthropic-version"], "2023-06-01");
             const wire = JSON.stringify(captured.body);
             assert.ok(wire.includes(work.content));
-            assert.ok(wire.includes(work.reference ?? ""));
+            assert.ok(wire.includes("Read-only current task"));
             assert.ok(wire.includes("reference is read-only context"));
         });
     }
