@@ -1,0 +1,152 @@
+{
+ "wire": "anthropic",
+ "turns": [
+  {
+   "i": 0,
+   "sha": "e335ce176b47b8eb3cc2495fde7cd074672a526ff2ebde5fb62f546715b9c873",
+   "bytes": 26361,
+   "shaCiteNorm": "1a8508a2f6654f5da24a0dca8d91004b4df3ef821bf70f1ee8b804ce322fd6c0"
+  },
+  {
+   "i": 1,
+   "sha": "dd090ab81178aedada225d595c4c25934f67d941746e5b633ff8331afd040412",
+   "bytes": 34972,
+   "shaCiteNorm": "ddbf82cffe1aac1f29517d54c511426ca6ffde5b91a0c9a07a559453ea0239e3"
+  },
+  {
+   "i": 2,
+   "sha": "95af50e7a04387067b4d533d512a9e2c71cb98570ca80d1ef00bad9a874ac96d",
+   "bytes": 40895,
+   "shaCiteNorm": "c321c684d1854a2f78075bc319304a4d7c31feabd74309972c05a18e589b9a25"
+  },
+  {
+   "i": 3,
+   "sha": "c32250eac2b6faf48fb5e6dd7932c4ee1ec983e16a7f9e6cc51d6f0825613aca",
+   "bytes": 49469,
+   "shaCiteNorm": "75b23ffd23801a0d18f049ab4352da7aa991ef6db2490298b1927888f387301d"
+  },
+  {
+   "i": 4,
+   "sha": "f187f874073db645983b11ae4d6790651c13c4fe13d0f04274b1c44dd4b22c76",
+   "bytes": 55355,
+   "shaCiteNorm": "97eab30bf019272488564e134f94f9b06a6ae5a6c9595674cc415bca295952a3"
+  },
+  {
+   "i": 5,
+   "sha": "9c7b96db12c7c79a0d001ed75396ab4543b6654468d90559f3301b3f3c845cbb",
+   "bytes": 63929,
+   "shaCiteNorm": "7c5a8d0b18488c491635e752b755e00cdd6737d6aede06e4fc2721e4a6e5527d"
+  },
+  {
+   "i": 6,
+   "sha": "1b89650db9e9c473621b856ce7805505b8f579118efa2a18525af0bb6d4615e5",
+   "bytes": 69815,
+   "shaCiteNorm": "225393ddd4323e3944a123ff8d36a4d7a9a377c2c0ce4012aaa1f24298e6cfd8"
+  },
+  {
+   "i": 7,
+   "sha": "5f7ad95487b04c4af49a9fa3574cf943958f08af69ba71621b3a818d7695d3a4",
+   "bytes": 78389,
+   "shaCiteNorm": "6006de8207d1e8b927c0aef709dad3ac7e4f1d35a27d8807e263f85ab9302bb2"
+  },
+  {
+   "i": 8,
+   "sha": "f740f12eeb047c54e1f11750259f1d661a740061baf329940241300e2290cb7a",
+   "bytes": 84275,
+   "shaCiteNorm": "6e199a1ad5c86a4758cdb4418c2d706aff6dabe164bf584c5a497619db4dba3b"
+  },
+  {
+   "i": 9,
+   "sha": "fb86154e80b5d761c782c318847cd30bc06ed7b7464d3f7b22c20af3ca6a9906",
+   "bytes": 51001,
+   "shaCiteNorm": "ade70f87d17efa2e6b38233c659a34aeec43ae39308c5547ba76c620cac1aafe"
+  },
+  {
+   "i": 10,
+   "sha": "83996be5ecf6f78daac79a3eb97c782e7faea80c58d6d53d1ce3882be1f0c229",
+   "bytes": 52489,
+   "shaCiteNorm": "1c7930ef71f7003a95f595fee9921b4bf11c7c7fb57b2ca14f2daa25d5cebc41"
+  },
+  {
+   "i": 11,
+   "sha": "cb0c5ee2c289b6b3437f54a091187857a07d65249e45f31f3e5d8641b257b20a",
+   "bytes": 58335,
+   "shaCiteNorm": "d9b43f26783e092a60a82815ba4fcec48a23138b7ad827b2841c0a9812402fec"
+  },
+  {
+   "i": 12,
+   "sha": "79b46226387f6f7172ef620272c524e59d953c7116978c46272114c376253a3e",
+   "bytes": 66882,
+   "shaCiteNorm": "c50c65bccbce9d3de44858f1e8442679c1c7ac9645ec76e4b0d1e95e128f50ce"
+  },
+  {
+   "i": 13,
+   "sha": "a9086de705896ee2b66746634e84daee680b6d43bf3e7b7dd472955f38a7d661",
+   "bytes": 72691,
+   "shaCiteNorm": "f2a3647a578b8be494206fd5835592df778a34ae261adbb41e194875f539d135"
+  },
+  {
+   "i": 14,
+   "sha": "e85d2360b98f4737876fa655f5552bdc4a71f860f2edd8f060d4b8b9e2960317",
+   "bytes": 81238,
+   "shaCiteNorm": "246581eb3598820695c15042474c25218792f4ccbd9cca06cd9fdcc961361bd0"
+  }
+ ],
+ "foldAt": 9,
+ "editedAt": 12,
+ "summaryFrom": 9,
+ "stateDigest": "4ed3e9a9ef09dc5c870201122a834911eafc36102436aadb1e4061b25eee6e4f",
+ "sectionDigests": {
+  "viewShape": "18249d8a528812dc",
+  "viewBytes": "93df399fae12c679",
+  "ledgerMeta": "854e3c12eeca0481",
+  "dbShape": "6ab1d5b8e9043779"
+ },
+ "ledgerShape": {
+  "rows": 22,
+  "maxRid": 34,
+  "maxSeq": 37,
+  "systemRows": 1,
+  "carriers": 1
+ },
+ "dbShape": {
+  "flowOps": {
+   "I": 35,
+   "D": 2,
+   "U": 0
+  },
+  "carrierOps": [
+   21
+  ],
+  "dOps": [
+   {
+    "opSeq": 22,
+    "rid": null
+   },
+   {
+    "opSeq": 23,
+    "rid": null
+   }
+  ],
+  "foldEvents": 1,
+  "blockFlowOps": {
+   "I": 1,
+   "D": 0,
+   "U": 5
+  },
+  "blockState": [
+   {
+    "pos": 0,
+    "blockId": "b1"
+   }
+  ],
+  "stampsAtFold": {
+   "threads": true,
+   "responses": true
+  },
+  "stampsFinal": {
+   "threads": true,
+   "responses": true
+  }
+ }
+}

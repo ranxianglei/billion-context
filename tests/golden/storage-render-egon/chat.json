@@ -1,0 +1,152 @@
+{
+ "wire": "chat",
+ "turns": [
+  {
+   "i": 0,
+   "sha": "7589ab8bcce55bed2827072179c9bfcb916a315f4339f55f46bbfa5a37899c30",
+   "bytes": 26438,
+   "shaCiteNorm": "b49c1b05d10f61ea2dbdb84fdb3545ae4b11b07c5f24fe2ace81fbbf12ecc98a"
+  },
+  {
+   "i": 1,
+   "sha": "3a29ded5e1632b1691db4e2638e83413d7eac1ff3664e2010d965677090a1d19",
+   "bytes": 34959,
+   "shaCiteNorm": "1cf4d84d2475e79134ccff10bb8ee509c10334df4581ea07605f55a0f2e3df80"
+  },
+  {
+   "i": 2,
+   "sha": "df09b4aa20a13a12c99b695854da8516722140f48d23f81b2f92b6876f33ceef",
+   "bytes": 40795,
+   "shaCiteNorm": "dafdfaf9433b9fe1e2545409239ec8707e1ee0117c44d8d2673056f858fece55"
+  },
+  {
+   "i": 3,
+   "sha": "2253a957798e8f10f69ba012f5e3f3b24b7c6dfa2bfff8f1205c690a6277ff1f",
+   "bytes": 49316,
+   "shaCiteNorm": "759faff87c05770883a754ff7b76e13769645ac6e80d8796632cdf0d61a09b88"
+  },
+  {
+   "i": 4,
+   "sha": "2db48f1ac67c7635b3fbdd36dfa6e3f5a4b9e1d5ed210b5b18423862c6dd519c",
+   "bytes": 55152,
+   "shaCiteNorm": "493804a144657ee3f2c13b799507567efb5ad172142b94c3561b1aff7cbc23db"
+  },
+  {
+   "i": 5,
+   "sha": "591370a990f521319ff90a2f5fe733c17847be389c425fd4ff1e09484e17b14b",
+   "bytes": 63673,
+   "shaCiteNorm": "bb7f7bba6fd64eefb24b32bd1c161c8b9f8172a4f70f14d191bf1fedbdac31d9"
+  },
+  {
+   "i": 6,
+   "sha": "0bac871d2d9e63f9248cd3628afa389d3966a2305e1466ac2c11f11b6e189fe5",
+   "bytes": 69509,
+   "shaCiteNorm": "aadb3c42346ff60a389b15a9e3612f176d4449fd3f4bb4c5e77446c3b764c602"
+  },
+  {
+   "i": 7,
+   "sha": "3470d11e022cf7732732a755bd377ff49495ca7da503c2b28cbc525b2894b534",
+   "bytes": 78030,
+   "shaCiteNorm": "6604f79069b504a9dd58f7d4c5f307697b1cb19c5a44e480eaa33bbd582541e7"
+  },
+  {
+   "i": 8,
+   "sha": "0e8d6183c28cd1222847a926457ded7616b27679110f3985a709c2317c25aa6e",
+   "bytes": 83866,
+   "shaCiteNorm": "ec2216f9e5bb8d1c490a3e9b4fdcf38605461a2457f5d3f077eddcd58a78b577"
+  },
+  {
+   "i": 9,
+   "sha": "41b7ac53925d42d89cf1c84369b322ceea9f5f00c7fbfd6e32e785cbef349316",
+   "bytes": 50951,
+   "shaCiteNorm": "140994599c3faf38839e4b74178353c7a6cd4a68775602b239dbbec6abb96f59"
+  },
+  {
+   "i": 10,
+   "sha": "014c58e3997ea8e3f1dcd275fd9753c0e0663562c7b99d4ed3a0a34a4c841f19",
+   "bytes": 52382,
+   "shaCiteNorm": "059f74a2a3fba9f35605b5cd8641b0840ca39e42adcc9135787e2c2aae00849b"
+  },
+  {
+   "i": 11,
+   "sha": "ae5607903a71400d46d6b543d1469a893f044ed3f6ab6c75ab8c31246fae2508",
+   "bytes": 58141,
+   "shaCiteNorm": "b9eb13c9d6119d441267e06d4f61868b957044b89bec7629f8ad4077fad62b30"
+  },
+  {
+   "i": 12,
+   "sha": "e57d88d8512406a4b13e307836603f29d32a419ddb8d38c0959d6b1cf946e3ed",
+   "bytes": 66635,
+   "shaCiteNorm": "3e064c2f13953b9bf3a0e4a43208f4de2f597d606e000970ad7e08039ad50271"
+  },
+  {
+   "i": 13,
+   "sha": "da519fa7eefae9b447d838cf4a6264d04b395976f618bfebba0cdde402368529",
+   "bytes": 72394,
+   "shaCiteNorm": "131c90ce632afc31e5ccab3269ec9cfc6e4283f70c4b93f4843f54d61f68cb0c"
+  },
+  {
+   "i": 14,
+   "sha": "ed00044175e20b0bfd82c9ddce08959f40c65197fe01389825a0478a0dae91a0",
+   "bytes": 80888,
+   "shaCiteNorm": "ec545da7c36d48ed6af5f993a976cdd29bc16f10d6325b40515425ffc59ef22f"
+  }
+ ],
+ "foldAt": 9,
+ "editedAt": 12,
+ "summaryFrom": 9,
+ "stateDigest": "d614dc728bdc3f8048b10487dbd15fc1a3c47838ded8c6517e64f5f0785a9c60",
+ "sectionDigests": {
+  "viewShape": "995e496c516e54ed",
+  "viewBytes": "6ad9e98b9450e0e5",
+  "ledgerMeta": "854e3c12eeca0481",
+  "dbShape": "6ab1d5b8e9043779"
+ },
+ "ledgerShape": {
+  "rows": 22,
+  "maxRid": 34,
+  "maxSeq": 37,
+  "systemRows": 1,
+  "carriers": 1
+ },
+ "dbShape": {
+  "flowOps": {
+   "I": 35,
+   "D": 2,
+   "U": 0
+  },
+  "carrierOps": [
+   21
+  ],
+  "dOps": [
+   {
+    "opSeq": 22,
+    "rid": null
+   },
+   {
+    "opSeq": 23,
+    "rid": null
+   }
+  ],
+  "foldEvents": 1,
+  "blockFlowOps": {
+   "I": 1,
+   "D": 0,
+   "U": 5
+  },
+  "blockState": [
+   {
+    "pos": 0,
+    "blockId": "b1"
+   }
+  ],
+  "stampsAtFold": {
+   "threads": true,
+   "responses": true
+  },
+  "stampsFinal": {
+   "threads": true,
+   "responses": true
+  }
+ }
+}
