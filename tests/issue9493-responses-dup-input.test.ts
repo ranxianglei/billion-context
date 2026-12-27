@@ -61,7 +61,7 @@ function contentParts(item: MessageItem): ResponseContentPart[] {
     return Array.isArray(item.content) ? item.content : [];
 }
 function imageParts(input: ResponseInputItem[]): ResponseContentPart[] {
-    return input.flatMap(item => (item.type === "message" ? contentParts(item) : [])).filter(p => p.type === "input_image");
+    return input.filter((item): item is MessageItem => item.type === "message").flatMap(contentParts).filter(p => p.type === "input_image");
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +247,48 @@ test("#9493 e2e: gate-off wire is the reference — multipart appears exactly on
             assert.equal((parts[1] as { image_url: string }).image_url, IMG1);
             assert.equal((parts[2] as { image_url: string }).image_url, IMG2);
             assert.equal(imageParts(body.input).length, 2);
+        });
+    } finally {
+        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    }
+});
+
+test("#9493 e2e: malformed image part (non-string image_url) — message survives on both planes", async () => {
+    // A chat-style {url:...} image_url is malformed for the Responses API. The
+    // kernel codec skips such parts (no core is produced for them), so the
+    // slot reconciles over fewer ids than emitted parts. The wire rebuild must
+    // still deliver the REST of the message: a split slot whose coreIds cannot
+    // match would otherwise be dropped silently — losing the whole client
+    // message (No-Fallback Discipline: loud, never silently less).
+    const malformedImage = { type: "input_image", image_url: { url: IMG2 } } as unknown as ResponseContentPart;
+    const input: ResponseInputItem[] = [{
+        type: "message", role: "user",
+        content: [
+            { type: "input_text", text: "keep me" },
+            { type: "input_image", image_url: IMG1 },
+            malformedImage,
+        ],
+    }];
+    const assertSurvived = (items: ResponseInputItem[]): void => {
+        const users = userItems(items);
+        assert.equal(users.length, 1, "the message must not be dropped");
+        const parts = contentParts(users[0]!);
+        assert.ok(parts.some(p => p.type === "input_text" && /keep me/.test((p as { text: string }).text)), "the text survives");
+        assert.ok(parts.some(p => p.type === "input_image"), "the valid image survives");
+    };
+    await withProxy(async (url, received) => {
+        const response = await post(url, "e2e-9493-malformed-on", { input });
+        assert.equal(response.status, 200);
+        await response.text();
+        assertSurvived((received[0] as { input: ResponseInputItem[] }).input);
+    });
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try {
+        await withProxy(async (url, received) => {
+            const response = await post(url, "e2e-9493-malformed-off", { input });
+            assert.equal(response.status, 200);
+            await response.text();
+            assertSurvived((received[0] as { input: ResponseInputItem[] }).input);
         });
     } finally {
         delete process.env.BILI_ROLLOUT_EGRESS_PLANE;

@@ -55,7 +55,12 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
                 if (ids.length === emitted.length) {
                     ids.forEach((id, index) => {
                         const message = projection.msgs[cursor + index] as PartBoundMessage | undefined;
-                        if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
+                        // The codec emits each slot's produced msgs contiguously, so
+                        // the cursor must always land on a real message. A miss means
+                        // the codec's layout/msgs invariant broke — fail loudly rather
+                        // than silently drop the binding (No-Fallback Discipline).
+                        if (!message) throw new Error(`#9493: layout cursor invariant violated — expected a projection msg at index ${cursor + index}`);
+                        message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
                     });
                 }
             }
@@ -208,9 +213,31 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
     return { ...projection, layout, msgs: [...projection.msgs.filter(message => !replaced.has(message.id)), ...rebound] };
 }
 
+// #9493: lane-run syncs the stamped r<rid> ids into projection.msgs in place
+// (the stamp is a positional 1:1 map over its input), but the layout slots
+// still point at codec-era ids — the "" marker on the egress plane. A split
+// slot whose coreIds never match cannot reconcile: every entry misses
+// sourceById and nextById, and the kernel drops the slot — silently losing
+// the client message (worse than the duplication this fix removed). Re-key
+// the layout positionally instead: each slot's produced msgs are the
+// contiguous run the codec emitted for it, and the synced ids now live on
+// those msgs. Idempotent off-plane (the ids already match) and a no-op when
+// the msgs still carry codec-era ids (authority swap, snapshot corner).
+function rekeyProjectionLayout(projection: ResponsesProjection): ResponsesProjection {
+    let cursor = 0;
+    const layout = projection.layout.map(slot => {
+        const produced = slot.coreIds ? slot.coreIds.length : ("coreId" in slot ? 1 : 0);
+        if (produced === 0) return slot;
+        const ids = projection.msgs.slice(cursor, cursor + produced).map(m => m.id);
+        cursor += produced;
+        return { ...slot, coreId: ids[0]!, ...(slot.coreIds ? { coreIds: ids } : {}) };
+    });
+    return { ...projection, layout };
+}
+
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
     const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
-    const input = patchResponsesInput(boundProjection(projection, voiced), voiced);
+    const input = patchResponsesInput(boundProjection(rekeyProjectionLayout(projection), voiced), voiced);
     if (typeof input === "string") return input;
     const byOriginal = new Map<unknown, ResponseInputItem>();
     const byCall = new Map<string, ResponseInputItem>();
