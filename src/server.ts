@@ -975,8 +975,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // (marked at its throw site via markEgressRecordingFault) is a hard
             // fault — a loud 500 with egress attribution, never the generic 502
             // "acp-proxy failure" below that misattributes it to upstream/transport.
-            // The marker is only ever set inside eg-mode catches, so this branch is
-            // eg-gated by construction. Mirrors the EgressInvariantFaultError branch.
+            // The marker is set inside eg-mode catches and at the applyRanges fold-booking
+            // site (stream.ts, #9501; egress-authority sessions only). The relay re-throws
+            // marked faults only under egressPlaneGateOn(), so this branch is reached only
+            // with the egress gate ON. Mirrors the EgressInvariantFaultError branch.
             if (isEgressRecordingFault(err)) {
                 loggerLog("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : String(err)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`);
                 if (!res.headersSent) {

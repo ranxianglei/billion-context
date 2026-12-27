@@ -20,6 +20,8 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import { bookEgressCompressFold } from "./egress-fold-booking.js";
+import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -2067,10 +2069,63 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         msg += tail;
         logMsg += tail;
         ctx.log(`[acp-proxy: ${logMsg}]`);
+        // #9501: book the committed fold into the egress op-log. The per-turn
+        // record seam never emits D (#9232: "fresh rows → I, bound-and-changed
+        // rows → U, unchanged → no op, never D"), so a fold that is never booked
+        // leaves its folded rids LIVE in the flow forever — the ledger diverges
+        // from the outbound view and the session only ever grows. applyRanges is
+        // the single chokepoint EVERY compress path funnels through (wire/loop,
+        // the JSON rewriters, and the plugin handler), so booking here retires
+        // the folded rids for ALL lanes — the wire/loop lanes (codex/claude)
+        // previously committed the fold here and never booked it (#9501). Gating:
+        // egress-authority session + the fold created >= 1 block (blocksCreated
+        // === 0 already returned refused/noop above; outcome here is always
+        // applied|partial). The receipt may gain a fresh incremental anchor tag
+        // (#9076).
+        //
+        // #9501 rule 0: a booking fault must propagate loudly (500), never be
+        // swallowed into an in-band "Compression FAILED" receipt. The fold is
+        // already committed in session.state, so a swallowed fault would (a) tell
+        // the model the fold failed when it committed, (b) leave the ledger with
+        // no D-run — the exact #9501 divergence this fix retires — (c) arm the
+        // compress breaker on a server-side fault, and (d) regress the plugin
+        // lane's former loud 500. Mark (idempotent: recordEgressFoldDelta marks
+        // its own append faults, but the #9414 guard and the flow-replay load
+        // throw BEFORE that catch) and rethrow past the catch-all below.
+        //
+        // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
+        // booking here advances the op-log seq MID-TURN, so the turn's deferred
+        // req batch (buffered at prepare time with the turn-start baseSeq) is
+        // refused by the CAS guard at res-done and dropped — the benign,
+        // self-healing path (#9061: a stale deferred turn is a designed outcome;
+        // the next turn's echo re-records it). The only loss window is a session
+        // that ENDS on a fold turn. Pre-flushing the deferred batch needs its
+        // handle plumbed into applyRanges — tracked as a follow-up; retiring the
+        // folded rids (#9501) is worth the narrow, self-healing tradeoff.
+        if (ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0) {
+            try {
+                msg = bookEgressCompressFold({
+                    session: ctx.session,
+                    config: ctx.config,
+                    core: ctx.core,
+                    receiptText: msg,
+                });
+            } catch (bookErr) {
+                markEgressRecordingFault(bookErr);
+                throw bookErr;
+            }
+        }
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
         return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
     } catch (err) {
+        // #9501 rule 0: an egress booking fault rethrows loudly (500) instead of
+        // being converted into an in-band refused receipt + breaker arming (which
+        // would hide a committed-but-unbooked fold). Mirrors the relay's
+        // egress-fault rethrow and the plugin handler's outer catch. Booking
+        // faults are marked at the call site above; every other fault
+        // (applyCompression / gate) keeps the existing compress-failure handling.
+        if (isEgressRecordingFault(err)) throw err;
         ctx.log(`[acp-proxy: compress failed: ${String(err)}]`);
         const specKey = normalizedSpecKey(ranges);
         const repeatGuard = recordCompressFailure(ctx.session, specKey);
