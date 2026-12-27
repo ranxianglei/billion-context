@@ -68,6 +68,7 @@ import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponse
 import {
     mergeAdjacentConfigurationUpdates,
     patchResponsesInputWithToolImages as patchResponsesInput,
+    restampProjectionRids,
     responsesToCoreWithToolImages as responsesToCore,
 } from "../responses-tool-output.js";
 import { repairResponsesAssistantOrdering } from "./responses-ordering.js";
@@ -92,7 +93,7 @@ import { resolveThreadsRelay } from "./threads-lane.js";
 import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
 import { usageGradeInputBaseline, warnAnthropicThinkingPairs, warnReasoningPairs, warnResponsesReasoningPairs } from "../server.js";
 import type { Prepared } from "../server.js";
-import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, LaneRelayDecision, RelayOutboundArgs, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
+import type { BuildToolsArgs, CacheMarksArgs, DecideSideBodyArgs, LanePreparedExtra, LaneRelayDecision, LaneRidRestamp, RelayOutboundArgs, ToWireArgs, WireLaneAdapter } from "./lane-runtime.js";
 
 // ===========================================================================
 // google
@@ -553,6 +554,11 @@ export function serveOpenaiOutbound(view: readonly EgressViewRow[]): OpenAIMessa
 interface ResponsesLaneState {
     projection: ResponsesProjection;
     originalMessages: BiliMessage[];
+    /** #9493: re-key the projection to the stamped ingress view. The spine calls
+     *  this right after stampEgressRids (see LaneRidRestamp in lane-runtime.ts);
+     *  without it every projection<->kernel join misses on the egress plane's
+     *  ""-vs-r<rid> id split and the wire duplicates every layout slot. */
+    restampRids: LaneRidRestamp["restampRids"];
 }
 
 const responsesAdapter: WireLaneAdapter = {
@@ -607,7 +613,7 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             msgs: projection.msgs as BiliMessage[],
             systemText: projection.systemParts.join("\n\n"),
-            laneState: { projection, originalMessages: projection.msgs as BiliMessage[] } satisfies ResponsesLaneState,
+            laneState: { projection, originalMessages: projection.msgs as BiliMessage[], restampRids: (args) => restampProjectionRids(projection, args) } satisfies ResponsesLaneState,
         };
     },
 
@@ -889,6 +895,11 @@ export function prepareResponsesCompact(
         // #8949: codex is idless — the forged handoff must carry server-issued
         // r<rid> identity before the ARMED kernel (egressPlaneOn) sees it.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        // #9493: the kernel is about to see r<rid> ids; re-key the projection to
+        // that space NOW so the joins below (patchResponsesInput) and the
+        // assistant-ordering repair above cannot duplicate slots. The forge
+        // stamps its own core 1:1 (no swap, no snapshot on this path).
+        restampProjectionRids(projection, { originalCore: projection.msgs, swapped: null, view: projection.msgs, stamped: stampedMsgs });
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
         session.state = turn.state;
         // Re-judge the gate on the REAL fold size (#332: pre-flight count is a

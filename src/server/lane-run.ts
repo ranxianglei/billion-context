@@ -52,7 +52,7 @@ import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantF
 import { readFlowSystem } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
-import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra, LaneRelayDecision } from "./lane-runtime.js";
+import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra, LaneRelayDecision, LaneRidRestamp } from "./lane-runtime.js";
 
 // #9376: the two decisions of the system-head seam, extracted as pure
 // functions so the contract is directly pinnable without a full lane run
@@ -243,6 +243,9 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         let egressAuth: EgressAuthorityOutcome | null = null;
         let egressSwapApplied = false;
         let egTailFrom = -1;
+        // #9493: the egress-authority swap output, captured for the lane's
+        // identity restamp (it is the positional bridge originalCore->view).
+        let swappedMsgs: readonly BiliMessage[] | null = null;
         if (!isTitleGen && egressPlaneActive) {
             egressArmed = egressAuthorityArmed({ sideRequest: isTitleGen, internalFallback });
             // #9434: egressPlaneActive already guarantees the op-log store is present
@@ -252,12 +255,21 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
             if (egressArmed && egressAuth.swappedCore !== null) {
                 const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
-                if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }
+                if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; swappedMsgs = swap.msgs; }
             }
         }
         // #3756 snapshot render + #7439 live rid stamp.
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+        // #9493: the stamped view is the kernel's id space. Offer the lane state
+        // (LaneRidRestamp) the exact correspondence the spine holds — pre-swap
+        // core, swap output, pre-stamp view, stamped view — BEFORE anything
+        // downstream can join on the old ids, so a projection re-keys itself to
+        // the r<rid> space instead of duplicating every layout slot.
+        const preStampView = renderMsgs;
         renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, renderMsgs, undefined, { incrementalResend: incrView !== undefined });
+        if (laneState !== undefined && typeof (laneState as LaneRidRestamp).restampRids === "function") {
+            (laneState as LaneRidRestamp).restampRids({ originalCore: coreOut.msgs, swapped: swappedMsgs, view: preStampView, stamped: renderMsgs });
+        }
         judgeBaseline = renderMsgs !== msgs ? renderMsgs : undefined;
         const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
         const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageReserveFor(session, inA.imageReserveWire, parsed, opts, upstreamOrigin));

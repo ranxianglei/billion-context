@@ -35,19 +35,28 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
     // The layout supplies exact source ownership, including duplicate images.
     // Keep it on the core while it survives rendering; never guess ownership
     // later from text equality or the first image in a multipart carrier.
-    const byId = new Map(projection.msgs.map(message => [message.id, message]));
+    // #9493: walk the layout POSITIONALLY, never by id. Under the egress plane
+    // every codec row mints "" (#8949), so an id-keyed map collapses every slot
+    // onto the last ""-row and mis-attributes the whole multipart binding to a
+    // single row; the codec's invariant is that a slot's rows are the
+    // contiguous msgs[before..before+produced.length) consumed for that item,
+    // so a cursor over msgs is exact in BOTH id spaces (eg-off ids are unique
+    // per the ClusterCounter, so the two walks agree there).
+    let rowPtr = 0;
     for (const slot of projection.layout) {
+        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
+        const rows = projection.msgs.slice(rowPtr, rowPtr + ids.length) as PartBoundMessage[];
+        rowPtr += ids.length;
         const source = slot.original;
         if (source.role !== "user" || !Array.isArray(source.content)) continue;
         const parts = source.content as ResponseContentPart[];
         if (!parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) continue;
         const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
-        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
         if (ids.length !== emitted.length) continue;
-        ids.forEach((id, index) => {
-            const message = byId.get(id) as PartBoundMessage | undefined;
-            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
-        });
+        for (let index = 0; index < ids.length; index++) {
+            const message = rows[index];
+            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: message.id };
+        }
     }
     for (const message of projection.msgs) {
         const parts = responsesToolImageParts(message.rawResponsesItem);
@@ -56,6 +65,98 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
         if (parts) message.text = outputText(parts);
     }
     return projection;
+}
+
+// #9493: re-key a projection's identity to the egress plane's stamped r<rid>
+// space. Under the egress plane the codec mints every row "" (#8949) and the
+// host stamps r<rid> AFTER conversion (ingressEgressRows). Everything that joins
+// the projection back to kernel rows on core id — patchResponsesInput's
+// sourceById/nextById, boundProjection's sources map,
+// repairResponsesAssistantOrdering — then misses on every row and the wire
+// DUPLICATES every layout slot (the phantom copies of #9493). This re-keys, in
+// place, the identity carriers the codec left behind — row ids, layout slot
+// coreId/coreIds, stringInput.coreId, and every part-binding's sourceId — using
+// the exact positional correspondence the spine holds:
+//   originalCore[i] --(swap, positional)--> swapped[i] --(view)--> view[j]
+//     --(stamp, positional)--> stamped[j].id
+// Every arrow is 1:1 same-order (the spine guarantees it); any violation is a
+// structural fault and throws (rule 0 — never silently duplicate or guess a
+// missing rid). An already-stamped (non-"") row is simply outside this
+// projection's identity space (eg-off codec ids) and is skipped.
+export function restampProjectionRids(
+    projection: ResponsesProjection,
+    args: {
+        originalCore: readonly BiliMessage[];
+        swapped: readonly BiliMessage[] | null;
+        view: readonly BiliMessage[];
+        stamped: readonly BiliMessage[];
+    },
+): void {
+    const { originalCore, swapped, view, stamped } = args;
+    // The caller must hand back the SAME array the projection was built from —
+    // a different array means the projection was rebuilt and its identity is
+    // unknowable here; refuse rather than re-key the wrong rows.
+    if (originalCore !== projection.msgs) {
+        throw new Error("restampProjectionRids: originalCore is not the projection's own msgs array (#9493)");
+    }
+    if (swapped !== null && swapped.length !== originalCore.length) {
+        throw new Error(`restampProjectionRids: swap broke 1:1 row correspondence (${swapped.length} vs ${originalCore.length}) (#9493)`);
+    }
+    if (stamped.length !== view.length) {
+        throw new Error(`restampProjectionRids: stamp broke 1:1 row correspondence (${stamped.length} vs ${view.length}) (#9493)`);
+    }
+    const viewIndex = new Map<BiliMessage, number>();
+    for (let i = 0; i < view.length; i++) viewIndex.set(view[i]!, i);
+    // Re-key each core row to its stamped id (and the bound part's sourceId).
+    for (let i = 0; i < originalCore.length; i++) {
+        const coreRow = originalCore[i]!;
+        // Under swap the spine's view is built from the SWAPPED array, so the row
+        // to look up is the swap output; otherwise it is the codec row itself.
+        const target = swapped !== null ? swapped[i]! : coreRow;
+        const j = viewIndex.get(target);
+        if (j === undefined) {
+            // A codec-minted "" row with no stamped counterpart means the view
+            // replaced it (e.g. snapshot-render swapped the prefix for transcript
+            // rows) — its rid is unknowable and the join below would duplicate it.
+            // Fail loud; an already-stamped (non-"") row is outside this
+            // projection's identity space and is skipped.
+            if (coreRow.id === "") {
+                throw new Error("restampProjectionRids: an egress-plane row lost its stamp correspondence — the view replaced it (#9493)");
+            }
+            continue;
+        }
+        const row = coreRow as PartBoundMessage;
+        const nextId = stamped[j]!.id;
+        row.id = nextId;
+        const binding = row[responsesPartBinding];
+        if (binding) binding.sourceId = nextId;
+    }
+    // The string-input form carries a single row and an empty layout.
+    if (projection.stringInput) {
+        if (projection.msgs.length !== 1 || projection.layout.length !== 0) {
+            throw new Error("restampProjectionRids: stringInput projection is not the single-row form (#9493)");
+        }
+        projection.stringInput.coreId = projection.msgs[0]!.id;
+        return;
+    }
+    // Re-key the layout slots positionally: slot k consumed the contiguous rows
+    // [rowPtr, rowPtr+ids.length) of the original core (the codec's invariant —
+    // a slot's rows are exactly the messages produced for its wire item).
+    let rowPtr = 0;
+    for (const slot of projection.layout) {
+        const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
+        if (ids.length === 0) continue;
+        const rows = projection.msgs.slice(rowPtr, rowPtr + ids.length);
+        rowPtr += ids.length;
+        if (rows.length !== ids.length) {
+            throw new Error("restampProjectionRids: layout slot rows are misaligned with the core array (#9493)");
+        }
+        slot.coreId = rows[0]!.id;
+        if (slot.coreIds) slot.coreIds = rows.map((r) => r.id);
+    }
+    if (rowPtr !== projection.msgs.length) {
+        throw new Error(`restampProjectionRids: layout consumed ${rowPtr} of ${projection.msgs.length} core rows (#9493)`);
+    }
 }
 
 // #8523: the "text-plus-tool-result" render strategy prepends the rendered

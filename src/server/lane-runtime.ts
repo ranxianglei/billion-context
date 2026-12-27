@@ -249,6 +249,38 @@ export interface LaneRelayDecision {
     commitReanchor?: (handle: EgressPendingTurn) => void;
 }
 
+/** #9493: egress-plane identity restamp hook. Under the egress plane the
+ *  kernel's id space is r<rid> — ingressEgressRows stamps every row BEFORE the
+ *  kernel sees it — while a lane's inbound conversion mints id-less rows
+ *  (#8949, egressPlaneOn). Lane state whose OUTBOUND reconstruction joins on
+ *  core ids (the responses projection <-> kernel-row joins in
+ *  patchResponsesInput / boundProjection / repairResponsesAssistantOrdering)
+ *  must re-key itself to the stamped view, or every join misses and the wire
+ *  DUPLICATES every layout slot (the phantom copies of #9493). The spine
+ *  supplies exactly the positional correspondences it holds — pre-swap core,
+ *  swap output, pre-stamp view, stamped view — and stays protocol-neutral: it
+ *  never names what the lane re-keys, and a lane whose outbound does not join
+ *  on ids simply does not implement this. Every arrow the spine hands over is
+ *  1:1 same-order; a lane that cannot honour a row's correspondence must fail
+ *  loud rather than silently duplicate (rule 0). */
+export interface LaneRidRestamp {
+    restampRids(args: {
+        /** The core array the lane handed the spine out of toCore (the lane's
+         *  id-minting conversion output; for responses this is projection.msgs
+         *  itself, the same array reference). */
+        originalCore: readonly BiliMessage[];
+        /** The egress-authority swap output when one was consumed (positionally
+         *  1:1 with originalCore — every input row yields exactly one output
+         *  row), else null. */
+        swapped: readonly BiliMessage[] | null;
+        /** The exact array passed into stampEgressRids (post-swap,
+         *  post-snapshot-view). */
+        view: readonly BiliMessage[];
+        /** The stampEgressRids output (positionally 1:1 with view). */
+        stamped: readonly BiliMessage[];
+    }): void;
+}
+
 /** The wire adapter = the PLUGIN surface: TWO conversions (toCore in, toWire
  *  out) + minimal metadata + per-wire hooks. A protocol is added ONLY by
  *  registering a new adapter in the CONVERTERS registry — the spine
