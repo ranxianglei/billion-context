@@ -204,3 +204,47 @@ test("#9555 negative: with no in-flight mints the carrier lands at store frontie
     assert.equal(carrier.rid, 11, "no in-flight mints → the carrier takes frontier + 1 (no skipped numbers)");
     assert.equal(session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(11));
 });
+
+test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE carrier1 (multi-fold monotonicity, #2733 re-fold shape)", { timeout: 60_000 }, () => {
+    const { st, sid, config, session } = setup(true);
+
+    // Fold 1: carrier b1 over the in-flight mints.
+    bookEgressCompressFold({ session, config, core: kernel, receiptText: "folded receipt 1 " });
+    const view1 = st.egressStateView(sid);
+    const carrier1 = view1.find((r) => r.msgid === "acp_summary_b1");
+    assert.ok(carrier1 && typeof carrier1.rid === "number", "carrier b1 booked");
+    assert.equal(carrier1.rid, 14);
+
+    // Fold 2 (the #2733 re-fold shape): the next compression decision folds
+    // the NEXT range against the post-fold-1 state. Production shape:
+    // applyRanges runs applyCompression first, then books the delta.
+    // preserveRecentMessages drops to 2 for fold 2 — with 5 the mid rows
+    // still sit inside the protected zone after fold 1 shrank the view
+    // (the kernel says so: "lies entirely inside the protected zone ...
+    // target older ranges only").
+    const config2 = makeConfig();
+    (config2 as { preserveRecentMessages?: number }).preserveRecentMessages = 2;
+    const foldSrc2 = egressOpLogSource(session);
+    assert.ok(foldSrc2 && foldSrc2.length > 0, "foldSrc2 replayed from the op-log");
+    const res2 = kernel.applyCompression({
+        messages: foldSrc2 as never,
+        state: session.state,
+        config: config2,
+        ranges: [{ startRef: "m00006", endRef: "m00008", summary: "Folded summary of the middle exchange: " + "T".repeat(120) }],
+    });
+    assert.ok((res2.result.blocksCreated ?? 0) > 0, "the second fold created a block");
+    session.state = res2.state;
+
+    bookEgressCompressFold({ session, config: config2, core: kernel, receiptText: "folded receipt 2 " });
+
+    const view2 = st.egressStateView(sid);
+    const carrier2 = view2.find((r) => r.msgid === "acp_summary_b2");
+    assert.ok(carrier2 && typeof carrier2.rid === "number", "carrier b2 booked");
+    assert.ok(carrier2.rid > (carrier1.rid as number),
+        `carrier2 rid ${carrier2.rid} must sit ABOVE carrier1 rid ${carrier1.rid} — fold-1's carrier is in BOTH frontiers (store + byRaw), so the second booking can never re-issue it`);
+    // Both bindings intact (#9004 record-time binding).
+    assert.equal(session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(carrier1.rid as number));
+    assert.equal(session.state.messageRefs.byRaw["acp_summary_b2"], indexToRef(carrier2.rid as number));
+    // Fold 1's carrier row survived the second delta (not retired by absence).
+    assert.ok(view2.some((r) => r.msgid === "acp_summary_b1"), "carrier b1 still live after fold 2");
+});

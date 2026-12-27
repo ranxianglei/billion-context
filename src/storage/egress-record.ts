@@ -1772,7 +1772,13 @@ export function recordEgressFoldDelta(args: {
      *  Production callers MUST pass the kernel-ref high-water
      *  (highestUsedIndex(session.state.messageRefs)); omitting it lets the
      *  carrier re-issue an in-flight number and reproduces the #9555 502.
-     *  Optional only so the storage seam's direct tests can pin either side. */
+     *  Optional only so the storage seam's direct tests can pin either side.
+     *  Scope: covers the STORE frontier + every kernel-issued (ingress-
+     *  stamped) frontier — NOT a mid-stream speculative res tag
+     *  (mintEarlyDeferred, src/server/handoff-response.ts). Every current
+     *  fold trigger runs before the response exists or after res-done, so
+     *  no in-flight res mint is reachable at booking; a FUTURE mid-stream
+     *  fold trigger must reconcile with egressPendingFrontier first. */
     inflightRidFloor?: number;
 }): EgressViewRow[] {
     // Cursor first, view second (recordEgressTurn's contract): a concurrent
