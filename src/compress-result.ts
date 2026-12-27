@@ -50,7 +50,7 @@ export const LAST_COMPRESS_RESULT_KEY = "compress:last-result";
  *  endpoint's CompressOutcomeKind (src/proxy-tool-result.ts); a compress
  *  call never reports success/failure (those are the binary tool outcomes,
  *  never produced by the compress path). */
-export type CompressResultCode = "applied" | "partial" | "refused";
+type CompressResultCode = "applied" | "partial" | "refused";
 
 /** One compress attempt's machine-readable outcome. Rides two carriers:
  *  the block snapshot payload (birth blocks only — see the module header)
