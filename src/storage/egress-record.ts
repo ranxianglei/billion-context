@@ -138,7 +138,9 @@ export class EgressInvariantFaultError extends Error {
 // must attribute such a fault correctly ("egress recording failed") instead of
 // misreading it as an upstream/transport error. The throw site marks the error with
 // a WeakSet tag (no property pollution, identity survives rethrows); landing sites
-// check the tag. Only eg-mode faults are marked, so non-eg behavior is untouched.
+// check the tag. Only eg-mode faults are marked -- the applyRanges fold-booking
+// site (stream.ts, #9501) also marks, but it only runs for egress-authority
+// sessions -- so non-eg behavior is untouched.
 const egressRecordingFaults = new WeakSet<object>();
 export function markEgressRecordingFault(err: unknown): void {
     if (err !== null && (typeof err === "object" || typeof err === "function")) {
