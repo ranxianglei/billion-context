@@ -25,6 +25,7 @@ import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
+import type { CompressResultRecord } from "./compress-result.js";
 import {
     egressBlockLedgerFor,
     egressTruncationRids,
@@ -158,6 +159,12 @@ export function bookEgressCompressFold(args: {
     core: CompressionCore;
     /** The compress receipt text; the fresh anchor tag is appended here (#9076). */
     receiptText: string;
+    /** #9570: the fold's machine-readable outcome record — stamped on the
+     *  blocks this fold births (EgressBlockSnapshot.compressResult), so
+     *  success/failure is a payload read, never a receipt-text match. Absent
+     *  on callers that don't track the outcome (the record leg); blocks born
+     *  without it simply carry no record. */
+    compressResult?: CompressResultRecord;
 }): string {
     const { session, core } = args;
     let receiptText = args.receiptText;
@@ -260,7 +267,7 @@ export function bookEgressCompressFold(args: {
         updated: foldDelta.updated,
         systemText,
         nowMs: Date.now(),
-        blockLedger: egressBlockLedgerFor(session),
+        blockLedger: egressBlockLedgerFor(session, args.compressResult),
         // #8921: a clipped row's U is server-side rendering,
         // exempt by provenance (the latch's rids), never by
         // bytes.

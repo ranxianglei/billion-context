@@ -21,6 +21,7 @@ import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import { bookEgressCompressFold } from "./egress-fold-booking.js";
+import { buildCompressResultRecord } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 
 export type RewriteCtx = {
@@ -2102,22 +2103,37 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // that ENDS on a fold turn. Pre-flushing the deferred batch needs its
         // handle plumbed into applyRanges — tracked as a follow-up; retiring the
         // folded rids (#9501) is worth the narrow, self-healing tradeoff.
+        // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
+        // errors is a PARTIAL fold — neither clean applied nor refused.
+        const foldOutcome = dropped !== "" || r.errors.length > 0 ? "partial" : "applied";
         if (ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0) {
+            // #9570: the fold's machine-readable outcome rides the block rows —
+            // success/failure becomes a payload read (compressResult.code),
+            // never a receipt-text match. The stamp lands on the blocks THIS
+            // fold births (bookEgressCompressFold → buildEgressBlockSnapshots);
+            // the toolCallId is the wire call the fold ran under (the kernel
+            // stamped it onto every parsed range — same id the block's
+            // compressCallId carries).
+            const foldRecord = buildCompressResultRecord({
+                code: foldOutcome,
+                blocksCreated: r.blocksCreated,
+                tokensCompressed: r.tokensCompressed,
+                toolCallId: parsed.ranges[0]?.compressCallId,
+            });
             try {
                 msg = bookEgressCompressFold({
                     session: ctx.session,
                     config: ctx.config,
                     core: ctx.core,
                     receiptText: msg,
+                    compressResult: foldRecord,
                 });
             } catch (bookErr) {
                 markEgressRecordingFault(bookErr);
                 throw bookErr;
             }
         }
-        // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
-        // errors is a PARTIAL fold — neither clean applied nor refused.
-        return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
+        return compressResult(msg, foldOutcome, r.blocksCreated, undefined, r.tokensCompressed);
     } catch (err) {
         // #9501 rule 0: an egress booking fault rethrows loudly (500) instead of
         // being converted into an in-band refused receipt + breaker arming (which

@@ -31,6 +31,7 @@ import { recordThreadTail } from "../server/thread-tracking.js";
 import { recordResponsesWireTail } from "../server/responses-delta-lane.js";
 import { applyRanges } from "../stream.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
+import { recordCompressAttempt } from "../compress-result.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
 import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
@@ -468,7 +469,13 @@ export async function executeProxyToolAsync(
     if (toolName === READ_ORIGINAL_IMAGE_TOOL_NAME) return executeReadOriginalImage(args, ctx.session, (lvl, msg) => ctx.log(`[${lvl}] ${msg}`));
     if (toolName !== "compress") return executeProxyTool(toolName, args, ctx, callId, rawArguments);
     const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
-    return applyConfiguredCompression(input, ctx, callId, signal);
+    const result = await applyConfiguredCompression(input, ctx, callId, signal);
+    // #9570: record the attempt's outcome for the DB side (the session_ext
+    // last-result record) — the tool-dispatch chokepoint the wire lanes
+    // (loop + plugin handler) pass through. Refusals included: failure is a
+    // table read from here on, never a receipt-text match.
+    recordCompressAttempt(ctx.session, callId, result);
+    return result;
 }
 
 export function executeProxyTool(
@@ -483,7 +490,10 @@ export function executeProxyTool(
         // string here — the kernel's lenient parser salvages fence/trailing-
         // comma/single-quote/truncated inputs that the degraded {} would drop.
         const input = typeof rawArguments === "string" && rawArguments.length > 0 ? rawArguments : args;
-        return applyRanges(parseCompressInput(input, callId), ctx);
+        const result = applyRanges(parseCompressInput(input, callId), ctx);
+        // #9570: record the attempt's outcome (session_ext last-result).
+        recordCompressAttempt(ctx.session, callId, result);
+        return result;
     }
     if (toolName === "decompress") {
         return resolveDecompress(args, ctx);
