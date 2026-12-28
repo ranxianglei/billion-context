@@ -239,8 +239,9 @@ export interface IncrProbeHit {
      *  on — the whole conversation IS the incremental tail. Legal only against
      *  an EMPTY ledger (cold start / forked child / post-reset): the bootstrap
      *  books the whole conversation as the session's first turn. A bootstrap
-     *  hit against a non-empty ledger is a divergence the retired full-parse
-     *  path used to silently re-book — tryAssembleIncrView rejects it loudly.
+     *  hit against a NON-EMPTY (or unreadable) ledger falls back to the legacy
+     *  full-parse path with a loud warn (#1637); the #9604 re-book exposure of
+     *  that fallback is addressed on PR #9644 (bootstrap-continuation).
      *  elementSpans covers EVERY element (no tail cap applies here: a first-turn
      *  conversation is legitimately unbounded; the wire-level message-count
      *  gate is the real bound, and the old full-parse bootstrap had no cap
@@ -604,9 +605,11 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
  *    dispatch funnel maps the throw to a loud 500
  *    (x-bili-egress: incremental).
  *  - BOOTSTRAP (no anchor, no model reply to fork on — a first turn): returns
- *    a hit with `bootstrap: true`; tryAssembleIncrView books the whole
- *    conversation as the tail of an EMPTY ledger (the first-booking ruling the
- *    full parse used to provide, without the full parse).
+ *    a hit with `bootstrap: true`; against an EMPTY ledger tryAssembleIncrView
+ *    books the whole conversation as the tail (the first-booking ruling the
+ *    full parse used to provide, without the full parse). Against a NON-EMPTY
+ *    (or unreadable) ledger it falls back to the legacy full-parse path with a
+ *    loud warn (#1637); see PR #9644 for the continuation-booking follow-up.
  */
 export function probeFromScan(opts: {
     readonly gate: IncrGate;
@@ -1471,7 +1474,20 @@ export function assembleBootstrapView(opts: {
     return {
         core: conv.msgs,
         seed: [],
-        systemText: hit.bodySystemText,
+        // #9636 follow-up (issue3713 / #4166): for responses the converter
+        // hoists a leading system/developer run OUT of the tail into
+        // conv.systemText (conv.msgs no longer carries it) — the same mass the
+        // retired full parse served as the system head. The bootstrap view used
+        // to serve hit.bodySystemText, which for responses reads only the
+        // top-level `instructions` field, so with no instructions the hoisted
+        // lead was silently DROPPED: turn 1 booked no system mass while turn 2
+        // (the #1637 full-parse fallback) did, inflating the systemPromptTokens
+        // delta by the lead (#4166 forbids absorbing it mid-history, but the
+        // LEAD is the system prompt and must be booked consistently). Serve the
+        // converter's hoisted text when there is no instructions field; every
+        // other protocol keeps bodySystemText (anthropic top-level system,
+        // openai/google leading run) exactly as before.
+        systemText: hit.protocol === "responses" && hit.bodySystemText === "" ? conv.systemText : hit.bodySystemText,
         tailArray,
         tailCount: hit.elementSpans.length,
         seedCount: 0,
@@ -1584,7 +1600,7 @@ export function tryAssembleIncrView(opts: {
         // genuinely EMPTY ledger is handled above (assembleBootstrapView; the
         // first-booking ruling stays intact). A DISCARDED body fails closed in
         // the full parse too (its bytes are gone there as well).
-        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does not bypass the egress ledger, so fold-retired echoes can re-book under new rids (#9604) — the fix lives on PR #9644 (bootstrap-continuation); until it lands this exposure is auditable only via this warn.");
+        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does NOT bypass the egress ledger. A post-fold resend that re-declares a fold-retired rid collides with the frozen dup-write assert (#9590) and fails the request hard (500 EgressInvariantFaultError); an un-stamped echo that mints a fresh rid re-books silently (#9604). Both are addressed on PR #9644 (bootstrap-continuation), which matches echoed rows against the append-only flow and books only the fresh tail.");
         return undefined;
     }
     // #9496/#8994 rule 0: an anchored or anchor-lost body against a NON-empty
