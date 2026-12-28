@@ -1002,6 +1002,94 @@ test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must s
     }
 });
 
+// #9526 review (point-cut scoping): a compress-tool fold that lands AFTER the
+// fork point must not ride the fork. The child's world ends at the cut: its ref
+// namespace is seeded from the prefix only, so inheriting a block whose coverage
+// crosses the cut would carry a summary of content the child never received -
+// and the fold op never entered the child's published flow, so the inherited
+// coverage refs dangle the moment the child's ledger replays from scratch.
+// Pre-#9526 the some-in/some-out crossing filter dropped such blocks; the
+// root fix keeps that filter verbatim as the point-cut (!forkToNow) branch —
+// fork-to-now copies the parent's blocks verbatim instead of re-matching —
+// so the crossing exclusion still holds at the cut.
+test("#9526: point-cut fork after a compress-tool fold — a block crossing the cut is NOT inherited", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        // #9633: a wholesale branch resend against a non-empty ledger is
+        // retired — seed with the production [anchor+delta] shape the #8994
+        // test pins: turn 1 books the branch head plus its stamped reply;
+        // turn 2 echoes the stamped reply (the fork point) and sends only the
+        // fresh tail. This keeps the test green on the strict #9633 contract
+        // and under either #9633 follow-up (#9642 / #9644).
+        const post = (messages: Array<Record<string, unknown>>) =>
+            fetch(h.base, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "pc1" },
+                body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages }),
+            });
+        const res1 = await post(HISTORY.slice(0, 3));
+        assert.equal(res1.status, 200);
+        const reply1 = ((await res1.json()) as { choices: Array<{ message: { content: string } }> }).choices[0].message.content;
+        assert.ok(reply1.includes('dir="res"'), "turn 1's reply carries the server dir=res stamp");
+        const res2 = await post([{ role: "assistant", content: reply1 }, m("user", 5)]);
+        assert.equal(res2.status, 200, `turn 2: ${res2.status}`);
+        await settle(h.store, "pc1");
+
+        const snapBefore = await snapshotFull(h.origin, "pc1");
+        // The stamped reply1 books as a mid-conversation cell (r4); the trailing
+        // turn-2 reply is not a snapshot cell (the #8994 state-view check covers
+        // it), so the parent holds 5 cells: head 3 + stamped reply + tail.
+        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells (head 3 + stamped reply + tail)");
+        {
+            const bytesOf = h.store.egressOpLogStore()!.egressStateView("pc1").map((r2) => r2.bytes ?? "");
+            assert.ok(bytesOf.some((b) => b.includes("answer-2")), "the turn-2 reply books into the egress state view");
+        }
+
+        // Fold rid 2-4 — the block straddles the cut at rid 3: r2,r3 land
+        // inside the child's future world, r4 (the turn-1 reply) outside. The
+        // tail cell (r5,u5) stays outside the folded range.
+        const foldStart = snapBefore.orderedMessages[1]!.ref!;
+        const foldEnd = snapBefore.orderedMessages[3]!.ref!;
+        await compressTool(h.origin, "pc1", foldStart, foldEnd, "pc1 folded the tail cells. " + "p".repeat(64), "call-pc1-fold");
+        await settle(h.store, "pc1");
+
+        const parentAfterFold = peekSession("pc1")!;
+        assert.ok(parentAfterFold.state.blocks.some((b) => b.active), "precondition: the fold booked an active block on the parent");
+
+        // Point cut at rid 3: the child's world is the raw prefix [m1..m3].
+        const forkRid = snapBefore.orderedRids![2]!; // rid 3
+        const anchorRawId = snapBefore.orderedMessages![2]!.rawId;
+        const forkTime = snapBefore.timestamps?.[anchorRawId];
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "pc1", childConversationId: "cc1", idempotencyKey: "fork:cc1",
+            forkPoint: forkTime === undefined ? { rid: forkRid } : { rid: forkRid, time: forkTime },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+
+        // The fold's block straddles the cut (some coverage inside, some
+        // outside) -> crossing, not a clean match: status "expanded", zero
+        // inherited blocks. Inheriting it (status "exact") is the over-inclusion
+        // bug: the child would carry a summary of content it never received.
+        assert.equal(body.status, "expanded", `a block straddling the cut must mark the fork expanded, got ${String(body.status)}`);
+        const inherited = (body.inheritedBlocks ?? []) as Array<{ id: string }>;
+        assert.equal(inherited.length, 0, `no block may be inherited when its coverage crosses the cut, got ${JSON.stringify(inherited)}`);
+        const childSession = peekSession("cc1")!;
+        assert.equal(childSession.state.blocks.filter((b) => b.active).length, 0, "the child holds no active blocks after a point-cut fork");
+
+        // The child serves its raw pre-cut prefix [m1..m3] verbatim.
+        const childSnap = await snapshotFull(h.origin, "cc1");
+        const childTexts = childSnap.messages.map((msg) => bareText(msg.text));
+        assert.deepEqual(childTexts, HISTORY.slice(0, 3).map((msg) => msg.content),
+            "child must serve the raw pre-cut prefix; the folded rows live outside the child's world");
+
+        // The parent keeps its folded state — the cut child never mutated it.
+        assert.ok(peekSession("pc1")!.state.blocks.some((b) => b.active), "the parent still holds its folded block");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
 // #9355 review fix: time-only anchor path (egressResolveForkOpSeq time branch)
 test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time", { timeout: 60_000 }, async () => {
     // The time-only anchor path is for clients that don't have rid (e.g., external systems).
