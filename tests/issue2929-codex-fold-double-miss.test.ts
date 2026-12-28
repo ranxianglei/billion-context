@@ -187,7 +187,7 @@ test("#2929: nudge + proxy-tool-round fold keeps re-request/next-turn byte-stabl
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as { port: number }).port;
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts: ProxyOptions = {
             port: 0,

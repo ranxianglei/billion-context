@@ -44,7 +44,7 @@ test("passthroughState resolves env over file over default", () => {
 });
 
 test("web config exposes and toggles passthrough (#405)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-passthrough-web-${process.pid}-${Date.now()}`);
     const biliConfig = path.join(root, "billion-context.json");

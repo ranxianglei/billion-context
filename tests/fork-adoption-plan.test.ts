@@ -60,7 +60,7 @@ test("planForkAdoption default (no seedAllRefs) seeds only block coverage — do
 });
 
 test("resume adoption never writes the kernel BLOCKED sentinel into byRef (#2620)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const parent = {
         state: {
             blocks: [] as unknown[],
@@ -141,7 +141,7 @@ test("fork recovery preserves expanded, consumed, missing and blocks-disabled ex
 });
 
 test("fork adoption deep-copies adopted blocks: mutating the child never leaks into the source", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const parent = retainedParent([retainedBlock()]);
     parent.state = syncBlocks([{ id: "side", role: "user", contentType: "text", text: "short view" }], parent.state).state;
     const child = { state: createInitialState(), blockContents: new Map() } as unknown as Session;

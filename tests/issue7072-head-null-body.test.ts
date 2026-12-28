@@ -31,7 +31,7 @@ async function startProxyWith(
 ): Promise<{ proxy: http.Server; proxyPort: number; upstreamPort: number; captured: Captured[] }> {
     const captured: Captured[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");

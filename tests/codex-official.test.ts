@@ -22,7 +22,7 @@ function close(server: http.Server): Promise<void> {
 }
 
 test("Codex official transport preserves OAuth headers, decodes bodies, and rebases after compact", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {

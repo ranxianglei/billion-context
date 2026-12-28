@@ -108,7 +108,7 @@ async function harness(wire: Wire, lane: Lane, toolNames: string[], injectTool =
     _resetPluginStateForTest();
     resetToolRingForTest();
     _setForTest({});
-    const store = new SessionStore({ dir: join(root, "sessions"), enabled: false });
+    const store = new SessionStore({ dir: join(root, "sessions"), enabled: true });
     _setStoreForTest(store);
     const forwarded: Record<string, unknown>[] = [];
     const upstream = http.createServer((req, res) => {

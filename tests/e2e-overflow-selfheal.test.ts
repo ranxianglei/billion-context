@@ -144,7 +144,7 @@ test("e2e #987/#1195 T1: a stated-window overflow arms the one-shot shrink and l
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstreamPort, 400_000));
     await once(proxy, "listening");
@@ -261,7 +261,7 @@ test("e2e #987 T2: an overflow WITHOUT a window number arms at the payload's own
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstreamPort, 400_000));
     await once(proxy, "listening");
@@ -367,7 +367,7 @@ test("e2e #987 T3: with a CORRECT declared window, an oversized turn still recov
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // The operator declares the TRUE window (8192) — recovery works purely
     // through the declared window + the one-shot arm. No learning required.

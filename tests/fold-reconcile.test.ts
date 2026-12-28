@@ -548,7 +548,7 @@ describe("reconcileFoldCoverage drift escalation (#2193)", () => {
     const driftOriginals = () => Array.from({ length: 12 }, (_, i) => msg(`c${i}`, "user", `covered text ${i} with enough words`));
 
     test("#2709 witnessed dsh total-loss drift records exactly one native-compaction-inferred event", () => {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         const session = driftSession({ pluginAgent: "dsh", dshCompactionRefusals: 17 });
         const logs: LogLine[] = [];
         const opts = makeOpts(logs);
@@ -567,7 +567,7 @@ describe("reconcileFoldCoverage drift escalation (#2193)", () => {
     });
 
     test("#2709 unwitnessed drift never infers — false-positive guard", () => {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         const variants: Record<string, unknown>[] = [
             {},
             { pluginAgent: "dsh" },
@@ -595,7 +595,7 @@ describe("reconcileFoldCoverage coverage evidence + side-request guard (#2202)",
     // #2695: the majority-loss streak reaps blocks on the third consecutive
     // loss pass — reapDestroyedSubstrate calls markDirty, so a disabled store
     // must be injected before any mock session flows through it.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     function blockSession(blockId: string, ids: string[]): Session {
         return {
             id: "s-cov",

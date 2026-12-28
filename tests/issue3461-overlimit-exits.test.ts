@@ -141,7 +141,7 @@ type Msg = { role: string; content: unknown };
 
 test("#3461 e2e: a payload that can never fit fails fast 413 non-retryable, cooldown replays without upstream calls", async () => {
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let upstreamCalls = 0;
     const server = http.createServer((_req, res) => {

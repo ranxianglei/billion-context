@@ -40,7 +40,7 @@ async function startHarness(routeCompress?: Record<string, unknown>): Promise<Ha
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     // Provider/route-level ONLY: the pre-fix bug requires the base Config to

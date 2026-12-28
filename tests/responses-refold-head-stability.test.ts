@@ -143,7 +143,7 @@ test("#2733: chain re-folds keep the first history item byte-stable (direct-rang
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as { port: number }).port;
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts: ProxyOptions = {
             port: 0,

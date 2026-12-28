@@ -166,7 +166,7 @@ function sizedInput(textTokens: number): { type: string; role: string; content: 
 }
 
 async function startProxy(upstreamPort: number): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

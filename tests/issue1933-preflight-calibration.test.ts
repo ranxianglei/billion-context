@@ -178,7 +178,7 @@ test("settleUsageReport: a report without a known upstream neither learns nor re
 });
 
 test("resetSessionCompression drops calibration + baseline provenance at the compaction boundary", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const s = getSession("i1933-reset");
     const st = s.stats;
     st.lastInputTokens = 12345;
@@ -283,7 +283,7 @@ function proxyOptions(routes: Record<string, object>): ProxyOptions {
 }
 
 test("e2e F1: a relay billing below the local estimator teaches k̂<1 — the calibrated estimate keeps an over-raw payload under the trigger", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { server: upstream, calls } = makeUpstream(0.5);
     upstream.listen(0, "127.0.0.1");
@@ -338,7 +338,7 @@ test("e2e F1: a relay billing below the local estimator teaches k̂<1 — the ca
 });
 
 test("e2e F2: a route switch demotes the stale usage-baseline — the small post-switch request is not folded", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const a = makeUpstream(1.4);
     const b = makeUpstream(1.0);

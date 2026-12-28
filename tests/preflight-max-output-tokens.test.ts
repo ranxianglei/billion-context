@@ -137,7 +137,7 @@ function longResponsesInput(count: number) {
 // compress prompt + ACP tools) raises the post-fold residual — the window must
 // clear it while staying below the grown raw payload so preflight still fires.
 function startProxy(upstreamPort: number, models: Record<string, { context: number }>, limit = 10_000): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     return startServer({
         port: 0,

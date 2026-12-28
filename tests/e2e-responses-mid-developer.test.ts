@@ -169,7 +169,7 @@ async function withHarness(handler: (raw: string, bodies: string[]) => string, f
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     resetToolRingForTest();
     _resetPluginStateForTest();

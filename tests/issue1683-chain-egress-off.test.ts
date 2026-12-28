@@ -107,7 +107,7 @@ interface Rig {
 }
 
 async function withRig(fn: (rig: Rig) => Promise<void>, overrides: Partial<ProxyOptions> = {}): Promise<void> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const logs: { level: string; msg: string }[] = [];
     setLogCapture((level, msg) => logs.push({ level, msg }));

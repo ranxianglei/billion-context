@@ -174,7 +174,7 @@ test("writerOff coalescing: a same-tick markDirty storm builds once per tick", a
     } finally {
         store.cancelAll();
         store.closeQuietly();
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_STORAGE_JSON_WRITER;
         process.env.BILI_STORAGE_UNIFIED = prevMode;
         rmBestEffort(dir);

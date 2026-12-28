@@ -397,7 +397,7 @@ describe("gap resolution tiers (owner rule 2026-10-12: any channel → flanks �
 
 describe("escalation latch recovery (review gap ②) — upgrade-in-place heals", () => {
     test("3 total-loss passes latch once; a healthy resend clears the latch; post-recovery churn still repairs", () => {
-        _setStoreForTest(new SessionStore({ enabled: false })); // escalation reaps via markDirty
+        _setStoreForTest(new SessionStore({ enabled: true })); // escalation reaps via markDirty
         const originals = history();
         const session = fakeSession(originals.map((m) => m.id as string));
         const logs: { level: string; msg: string }[] = [];

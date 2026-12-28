@@ -104,7 +104,7 @@ function timedPost(url: string, headers: Record<string, string>, body: string): 
 }
 
 function startProxy(upstreamPort: number, models: Record<string, { context: number }>, limit: number): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     return startServer({
         port: 0,

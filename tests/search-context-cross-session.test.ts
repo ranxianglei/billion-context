@@ -145,7 +145,7 @@ test("#841 schema: BILI arrays no longer add conversation_id to search_context (
 });
 
 test("#841 omitted or own conversation_id → current-session behavior unchanged", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const session = makeSession("pfa-current");
     const core = compressInto(session);
@@ -158,7 +158,7 @@ test("#841 omitted or own conversation_id → current-session behavior unchanged
 });
 
 test("#1125 literal \"current\" (any case) resolves to the current session", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const session = makeSession("pfa-real-id");
     const core = compressInto(session);
@@ -174,7 +174,7 @@ test("#1125 literal \"current\" (any case) resolves to the current session", () 
 });
 
 test("#841 self-reference via canonical alias keeps current-session semantics", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const session = getSession("client-conv-1");
     const core = compressInto(session);
@@ -186,7 +186,7 @@ test("#841 self-reference via canonical alias keeps current-session semantics", 
 });
 
 test("#841 unknown conversation_id → FAILED with id echoed", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const out = executeSearchContextTarget({ query: "auth", conversation_id: "pfa-nope" }, createCore(), "pfa-current", createInitialState()).text;
     assert.equal(out, '[search_context FAILED: unknown session "pfa-nope"]');
@@ -202,7 +202,7 @@ test("#841 foreign no-match and empty-state strings carry session scope", () => 
 });
 
 test("#841 resident historical session served from memory without disk", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     const old = getSession("pfa-resident");
     const core = compressInto(old);
@@ -245,7 +245,7 @@ test("#841 cold-loaded historical session: read-only, file untouched, no save sc
         assert.deepEqual(allFiles.map((f) => readFileSync(f, "utf8")), before, "target session file must be byte-identical after search");
         assert.equal(reader.hasPending("pfa-old"), false, "read-only search must not schedule a save");
     } finally {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         _resetSessionsForTest();
         rmrf(dir);
     }

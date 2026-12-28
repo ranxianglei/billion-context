@@ -127,7 +127,7 @@ test("actual HTTP output budget is independent of a different serialization warm
     const upstreamAddress = upstream.address();
     assert.ok(upstreamAddress && typeof upstreamAddress !== "string");
     const origin = `http://127.0.0.1:${upstreamAddress.port}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0, host: "127.0.0.1", upstream: origin,

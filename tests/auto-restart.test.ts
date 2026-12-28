@@ -87,7 +87,7 @@ async function healthOk(port: number): Promise<boolean> {
 /** Real bili proxy with MITM enabled and an EMPTY whitelist: every CONNECT
  *  target becomes a blind TCP tunnel — the production shape behind #2895. */
 async function startBiliProxy(): Promise<{ server: http.Server; port: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

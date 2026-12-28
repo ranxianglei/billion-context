@@ -177,7 +177,7 @@ test("e2e #9568: turn>=2 overflow on an established egress flow — the rescue d
         }
     });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // The operator declared 400k; the upstream's 400 states the real 128k.
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));

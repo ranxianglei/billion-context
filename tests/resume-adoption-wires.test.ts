@@ -303,7 +303,7 @@ test("responses wire: identified resume inherits refs, blocks and lineage (#1853
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "rwire-resp-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);
@@ -377,7 +377,7 @@ test("responses wire: resumeInheritance disabled keeps the old behavior", async 
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "rwire-resp-off-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);
@@ -418,7 +418,7 @@ test("google wire: identified resume inherits refs, blocks and lineage (#1853)",
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "rwire-goog-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const upstream = startMockGemini(state);

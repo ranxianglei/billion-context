@@ -140,7 +140,7 @@ async function withHarness(opts: { mode?: string; firstTurnTokens: number; stric
     if (opts.mode === undefined) delete process.env.BILI_CODEX_COMPACT;
     else process.env.BILI_CODEX_COMPACT = opts.mode;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({

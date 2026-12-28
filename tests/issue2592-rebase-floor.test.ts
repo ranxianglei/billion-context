@@ -10,7 +10,7 @@ import { rebaseNote } from "../src/stream.js";
  *  the model still remembers from the compacted generation are never
  *  re-allocated onto different raw content (silent misattribution). */
 test("#2592 F5: reconcileNativeCompactionBoundary pins the pre-rebase ref floor", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const session = {
         state: {
             messageRefs: { byRaw: { rawA: "m00001", rawB: "m00007", rawC: "m00012" }, byRef: { m00001: "rawA", m00007: "rawB", m00012: "rawC" } },
@@ -35,7 +35,7 @@ test("#2592 F5: reconcileNativeCompactionBoundary pins the pre-rebase ref floor"
 });
 
 test("#2592 F5: a rebase on an empty ref map is a plain reset (no floor entry)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const session = {
         state: { messageRefs: { byRaw: {}, byRef: {} }, blocks: [] },
         blockContents: new Map(),

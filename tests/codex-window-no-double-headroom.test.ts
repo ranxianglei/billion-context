@@ -55,7 +55,7 @@ async function withProxy(
     fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: MODEL, context_window: CODEX_CONTEXT, max_context_window: 872_000 }] }));
     const previous = process.env.CODEX_HOME;
     process.env.CODEX_HOME = home;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = makeUpstream();
     upstream.listen(0, "127.0.0.1");

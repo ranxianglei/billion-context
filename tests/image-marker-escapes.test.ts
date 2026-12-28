@@ -80,7 +80,7 @@ test("encoded data URL tokens keep the existing case-insensitive recognition", (
 });
 
 test("real HTTP preparation archives the same pixels with escaped and literal data URL markers", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer(async (request, response) => {
         for await (const _chunk of request) { /* consume the actual forwarded request */ }

@@ -319,7 +319,7 @@ test("panel installs attribute manual-web; advisory callers keep the legacy labe
 });
 
 test("admin routes: state surfaces notices; install enforces charset/auth gates (#3719)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     ua._resetUpdateActionsForTest(); // unwired process: actions answer the plain string
     _resetReleaseNotesWatcherForTest();

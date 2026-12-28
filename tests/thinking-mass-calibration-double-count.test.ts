@@ -212,7 +212,7 @@ test("e2e: session with learned k̂ ≈ 1.46 does not falsely trip preflight whe
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
 

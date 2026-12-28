@@ -67,7 +67,7 @@ async function startHarness(status: number, body: string) {
     relay.listen(0, "127.0.0.1");
     await once(relay, "listening");
     const upstreamPort = (relay.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

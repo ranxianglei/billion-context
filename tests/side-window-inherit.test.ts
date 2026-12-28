@@ -61,7 +61,7 @@ async function startRig(): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetPluginStateForTest();
     // models.dev advertises the MAX tier — the same shape that gets capped at
     // the built-in standard window when no tier evidence rides the request.

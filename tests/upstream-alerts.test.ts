@@ -317,7 +317,7 @@ test("alert table: unparseable URL falls back to raw string host; most-recently-
 // --- API layer: real request through the proxy -------------------------------
 
 async function startProxyFor(upstreamPort: number, registerRoute: boolean): Promise<{ proxy: http.Server; proxyPort: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

@@ -141,7 +141,7 @@ test("abort/rewind cycles keep the outbound prefix item-stable (#1613 suspects A
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as { port: number }).port;
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts: ProxyOptions = {
             port: 0,

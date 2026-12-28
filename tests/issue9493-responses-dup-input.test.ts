@@ -143,7 +143,7 @@ test("#9493 unit: codex-compact forge (prepareResponsesCompact) reconciles after
     const core = { processTurn: (turn: { state: unknown; messages: CoreMessage[] }) => ({ state: turn.state, messages: turn.messages }) } as unknown as CompressionCore;
     // Real egress store (the preload chain hands every SessionStore a temp
     // SQLite op-log store) so stampEgressRids mints real r<rid> ids.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const prepared = prepareResponsesCompact(
         Buffer.from(JSON.stringify(parsed), "utf8"), parsed, session, req, core,
         defaultConfig(100_000), () => {},
@@ -185,7 +185,7 @@ async function withProxy(run: (url: string, received: Array<Record<string, unkno
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

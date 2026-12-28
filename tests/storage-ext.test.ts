@@ -201,7 +201,7 @@ test("instances without a unified store fail fast with the 501-able message", as
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ext-legacy-"));
     try {
         withMode("full", () => {
-            const store = new SessionStore({ dir: tmp + "/sessions", enabled: false, debounceMs: 60000 });
+            const store = new SessionStore({ dir: tmp + "/sessions", enabled: true, debounceMs: 60000 });
             try {
                 assert.equal(store.replicasAvailable(), false);
                 assert.throws(() => store.setSessionExt("s", "k", 1), /runs without one/);
