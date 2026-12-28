@@ -1563,6 +1563,11 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
     // survives to the armed gate, where isIdRemintU exempts it (#9013).
     ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
 
+    // #9609: hand-off to the record leg — a NEW field on EgressTurnPlanArgs
+    // must be threaded through this return AND declared on EgressRecordArgs,
+    // or the record leg silently never sees it (tsc will not catch the
+    // omission: the return type only requires the fields RecordArgs
+    // declares). Keep the three in sync: PlanArgs / this return / RecordArgs.
     return {
         store,
         sessionId,
