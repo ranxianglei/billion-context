@@ -1092,6 +1092,43 @@ function egressRecordBytesContentEq(a: string, b: string): boolean {
     return isDeepStrictEqual(normalize(pa as Record<string, unknown>), normalize(pb as Record<string, unknown>));
 }
 
+/** #9603 case-1: the fold delta mapper's change detector. Two recorded
+ *  rows' bytes are CONTENT-equal when their JSON objects agree after the
+ *  two legitimate RENDER decorations are stripped: the leading citation
+ *  tag layer (this server's own record-time mint — additive, re-rendered
+ *  per fold) and `ts` (the kernel's #5608 rendering stamp — the fold
+ *  pipeline re-stamps survivors from state.tsStamps; a stamp move is a
+ *  rendering event, never content). A byte-exact comparison reads either
+ *  decoration as content drift, emits a phantom U, and the armed U-gate
+ *  rejects it — 500ing every fold whose survivors carry a moved stamp
+ *  (issue #9603 case-1). The `id` field is NOT stripped: an id-only move
+ *  is a real identity event and still surfaces as a U for the provenance
+ *  exemptions (isIdRemintU) to judge. A parse failure on either side is
+ *  NOT equality (fail the comparison, not the row — a phantom-safe U then
+ *  meets the gate, loud). */
+function egressFoldBytesContentEq(a: string, b: string): boolean {
+    if (a === b) return true;
+    let pa: unknown;
+    let pb: unknown;
+    try {
+        pa = JSON.parse(a);
+        pb = JSON.parse(b);
+    } catch {
+        return false;
+    }
+    if (typeof pa !== "object" || pa === null || Array.isArray(pa)) return false;
+    if (typeof pb !== "object" || pb === null || Array.isArray(pb)) return false;
+    const normalize = (rec: Record<string, unknown>): Record<string, unknown> => {
+        const out = { ...rec };
+        // #5608 rendering stamp — a decoration, never content (#9603).
+        delete out.ts;
+        const t = out.text;
+        if (typeof t === "string") out.text = egressStripLeadingTagText(t);
+        return out;
+    };
+    return isDeepStrictEqual(normalize(pa as Record<string, unknown>), normalize(pb as Record<string, unknown>));
+}
+
 /** #8856 (owner ruling 2026-12-18): mint the acp citation tag into every
  *  addressable op's recorded bytes BEFORE the append. Owner assertion 1 (the
  *  flow-table bytes carry a tag) and owner assertion 2 (the tag's rid IS the
@@ -1705,9 +1742,12 @@ export function buildFoldDeltaOps(args: {
     }
     if (runStart !== null) ops.push({ type: "D", start: runStart, end: runEnd as number });
 
-    // U (output order) — emitted ONLY on a real bytes difference
-    // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
+    // U (output order) — emitted ONLY on a real CONTENT difference (#9603:
+    // egressFoldBytesContentEq strips the citation tag layer and the #5608 ts
+    // rendering stamp before comparing — a survivor whose only drift is a
+    // moved stamp or a re-rendered tag emits no op, and the armed U-gate is
+    // never fed a phantom U it has no provenance for). This path is
+    // direction-safe BY CONSTRUCTION, not by tagging:
     // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
     // diffEgressView's #8841 direction guard is never consulted here. (An
     // earlier revision of this comment claimed "every write path stamps a
@@ -1717,7 +1757,7 @@ export function buildFoldDeltaOps(args: {
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
-        if (prevRow.bytes !== row.bytes) {
+        if (!egressFoldBytesContentEq(prevRow.bytes, row.bytes)) {
             const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
             if (row.role !== undefined) u.role = row.role;
             ops.push(u);
@@ -1821,11 +1861,13 @@ export function recordEgressFoldDelta(args: {
         updated: args.updated,
         ridHighWater,
     });
-    // The gated chain (recordEgressTurn's armed shape): tag-only-U filter →
-    // citation stamp+invariant → armed per-op U-gate. The view-level
-    // full-duplicate assertion is deliberately absent — there is no view
-    // product to inspect (see the doc above).
-    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    // The gated chain (recordEgressTurn's armed shape): citation
+    // stamp+invariant → armed per-op U-gate. NO tag-only-U filter (#9603):
+    // the delta mapper's content comparison (egressFoldBytesContentEq)
+    // strips the tag layer before deciding, so a tag-only U is never
+    // emitted in the first place — the recorder records, it does not
+    // filter. The view-level full-duplicate assertion is deliberately
+    // absent — there is no view product to inspect (see the doc above).
     stampEgressOpCitations(args.sessionId, ops);
     assertEgressCitationInvariant(args.sessionId, ops);
     assertEgressOpsInvariants(args.sessionId, prev, [], ops, false, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
