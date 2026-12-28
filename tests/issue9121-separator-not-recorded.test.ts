@@ -31,12 +31,8 @@ import type { CoreMessage } from "acp-kernel";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
-import { planEgressTurn,
-    recordEgressTurn,
-    EgressInvariantFaultError,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
 import { repairResponsesAssistantOrdering } from "../src/server/responses-ordering.ts";
 import { RESPONSES_TURN_SEPARATOR, isSeparatorCarrier } from "../src/server/responses-separator.ts";
 import { RESPONSES_TURN_SEPARATOR_ID_PREFIX, isResponsesTurnSeparatorId, withoutTurnSeparators } from "../src/turn-separator.ts";

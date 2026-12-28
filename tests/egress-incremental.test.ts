@@ -26,7 +26,8 @@ import {
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import * as fs from "node:fs";

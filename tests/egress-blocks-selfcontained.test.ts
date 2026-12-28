@@ -27,7 +27,8 @@ import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.js";
 import { UnifiedStore, sha256Hex } from "../src/storage/store.ts";
 import type { BlockRow, IngestSessionInput } from "../src/storage/store.ts";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";;
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-blocks-selfcontained-hermetic-"));

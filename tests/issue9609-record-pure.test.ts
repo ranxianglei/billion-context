@@ -1,8 +1,13 @@
 // #9609 — recordEgressTurn/Delta 纯净化:记录腿只写上游下发的 ops(只记录+
-// 检测),增删改的推导全部在 planEgressTurn(上游决策腿)。本测试钉死三件事:
+// 检测),增删改的推导全部在 planEgressTurn(上游决策腿,src/server/
+// egress-turn-planner.ts)。本测试钉死五件事:
 //   1. plan 不写库,record 写的就是 plan 下发的东西(不重推导);
 //   2. record 对下发的 D 原样执行(不会因为"没推导出来"而忽略);
-//   3. armed 冻结校验(#8098/#9591)在纯净化后依然生效。
+//   3. armed 冻结校验(#8098/#9591)在纯净化后依然生效;
+//   4. 记录腿唯一的判断(owner ruling 2026-12-28):上游报的 I 撞已有 rid
+//      → 其实是 U → 拒绝(不改判、不重推导),unarmed 也生效;
+//   5. 批内 D 先行:撞 rid 判断按批内最新状态解析;spent-rid 重用归 store
+//      的 one-shot 规则管(#9612 系列),记录腿不越权改判。
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
@@ -18,7 +23,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
-import { planEgressTurn, recordEgressTurn, EgressInvariantFaultError } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, EgressInvariantFaultError, EgressStateCorruptError } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 type SessionStoreType = InstanceType<typeof SessionStore>;
 
 function openStore(dir: string): SessionStoreType {
@@ -137,6 +143,84 @@ test("#9609 the frozen armed gates still fire after purification", () => {
             (err: unknown) => err instanceof EgressInvariantFaultError && /accepted bytes are frozen/.test((err as Error).message),
             "armed record still rejects an unauthorized U",
         );
+    } finally {
+        closeStore(store, dir);
+    }
+});
+
+test("#9609 the ONE judgement: an upstream I on a live rid is rejected as a disguised U", () => {
+    const dir = mkdtempSync(join(tmpdir(), "9609-ivu-"));
+    const store = openStore(dir);
+    try {
+        const sid = "9609-ivu";
+        const ustore = store.egressOpLogStore()!;
+        recordEgressTurn(planEgressTurn({ store: ustore, sessionId: sid, prev: undefined, conversation: TURN2, systemText: "sys", nowMs: 1_000_000 }));
+        const prev = ustore.egressStateView(sid);
+        assert.deepEqual(flowRids(prev), [1, 2]);
+        // Upstream reports rid 1 as an INSERT — but rid 1 is already alive:
+        // the report is really a U. The record leg's one and only judgement.
+        // It does NOT relabel (silently rewriting an I into a U would hide a
+        // caller bug — no-fallback rule): it rejects, unarmed or not, with
+        // the same verdict the ledger replay would reach.
+        for (const armed of [false, true]) {
+            assert.throws(
+                () => recordEgressTurn({
+                    store: ustore, sessionId: sid, prev, next: prev,
+                    ops: [{ type: "I", msgid: "r1", rid: 1, after: null, tokens: 3, typeTag: "user", bytes: "{}" }],
+                    nowMs: 2_000_000, systemText: "sys", armed,
+                }),
+                (err: unknown) => err instanceof EgressStateCorruptError && /duplicate row id 1/.test((err as Error).message) && /it is a U/.test((err as Error).message),
+                `armed=${armed}: I-on-live-rid rejected as a disguised U`,
+            );
+        }
+        // Neither rejection wrote anything.
+        assert.deepEqual(flowRids(ustore.egressStateView(sid)), [1, 2], "the rejection wrote nothing");
+    } finally {
+        closeStore(store, dir);
+    }
+});
+
+test("#9609 in-batch D resolves first; spent-rid reuse stays the store's one-shot call", () => {
+    const dir = mkdtempSync(join(tmpdir(), "9609-rebuild-"));
+    const store = openStore(dir);
+    try {
+        const sid = "9609-rebuild";
+        const ustore = store.egressOpLogStore()!;
+        recordEgressTurn(planEgressTurn({ store: ustore, sessionId: sid, prev: undefined, conversation: TURN2, systemText: "sys", nowMs: 1_000_000 }));
+        const prev = ustore.egressStateView(sid);
+        const row1 = prev.find((r) => r.rid === 1)!;
+        // The booked write nonce (_wn, #9612) must not ride along — an
+        // incoming op carrying it is the read-back tripwire.
+        const { _wn: _bookedNonce, ...rec } = JSON.parse(row1.bytes) as { text?: string; _wn?: number };
+        const rebornBytes = JSON.stringify(rec);
+        // (a) D-then-I on the SAME rid: the record leg's collision check sees
+        // the in-batch D first (the row no longer "already exists" → not a
+        // disguised U), so it does NOT fire its own verdict — the write goes
+        // down and the STORE's one-shot rule issues the rejection. The record
+        // leg neither relabels nor pre-empts a rule it does not own.
+        assert.throws(
+            () => recordEgressTurn({
+                store: ustore, sessionId: sid, prev, next: prev,
+                ops: [
+                    { type: "D", start: 1, end: 1 },
+                    { type: "I", msgid: "r1", rid: 1, after: null, tokens: 3, typeTag: "user", bytes: rebornBytes },
+                ],
+                nowMs: 2_000_000, systemText: "sys",
+            }),
+            (err: unknown) => err instanceof EgressStateCorruptError && /rids are one-shot/.test((err as Error).message),
+            "the store's one-shot rule — not the record leg's U verdict — rejects spent-rid reuse",
+        );
+        // (b) D-then-I on a FRESH rid: fully legal, lands as handed down.
+        const view = recordEgressTurn({
+            store: ustore, sessionId: sid, prev, next: prev,
+            ops: [
+                { type: "D", start: 1, end: 1 },
+                { type: "I", msgid: "r1b", rid: 3, after: 2, tokens: 3, typeTag: "user", bytes: rebornBytes },
+            ],
+            nowMs: 3_000_000, systemText: "sys",
+        });
+        assert.deepEqual(flowRids(view), [2, 3], "delete rid1 + insert rid3 went through");
+        assert.deepEqual(flowRids(ustore.egressStateView(sid)), [2, 3], "and landed in the store");
     } finally {
         closeStore(store, dir);
     }

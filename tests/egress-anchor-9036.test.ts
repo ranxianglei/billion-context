@@ -39,7 +39,8 @@ import {
 import { appendAnchorToWire } from "../src/server/acp-tag-wire.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
 import { registerEgressPending, type EgressPendingTurn } from "../src/server/egress-pending.ts";
 import { runCompressLoop, createOpenaiAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";

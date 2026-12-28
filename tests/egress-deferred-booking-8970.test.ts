@@ -22,7 +22,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import {
     clearEgressPending,

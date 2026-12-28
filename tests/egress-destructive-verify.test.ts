@@ -40,13 +40,9 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressRowHighWater, rebuildEgressStateFromFlow, EgressStateCorruptError } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { egressBlockAppend, egressBlockView, EgressBlockCorruptError, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
-import { planEgressTurn,
-    recordEgressTurn,
-    recordEgressTurnDelta,
-    LEADING_ACP_TAG_RE,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressTurnDelta, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";;
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";

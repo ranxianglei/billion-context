@@ -19,7 +19,8 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
 

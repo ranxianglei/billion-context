@@ -28,7 +28,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { activeThrottleHolds, _resetUpstreamThrottleForTest } from "../src/upstream-throttle.ts";
-import { LEADING_ACP_TAG_RE } from "../src/storage/egress-record.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";;
 import { ANCHOR_TAG_STRIP_RE } from "../src/server/egress-anchor.ts";
 
 // Render-tag pieces are assembled from hex escapes so no literal tag sequence

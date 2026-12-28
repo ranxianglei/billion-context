@@ -32,7 +32,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { getSession, _resetSessionsForTest, peekSession } from "../src/session.js";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";;
 import type { CoreMessage } from "acp-kernel";
 
 const M = (id: string, text: string, role: string = "user"): CoreMessage => ({ id, role, contentType: "text", text }) as CoreMessage;

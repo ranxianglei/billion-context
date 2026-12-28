@@ -32,14 +32,9 @@ import { createCore, createInitialState } from "acp-kernel";
 import type { Config, CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { planEgressTurn,
-    recordEgressTurn,
-    recordEgressGenerationOrphan,
-    recordEgressGenerationOrphanEx,
-    LEADING_ACP_TAG_RE,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, recordEgressGenerationOrphanEx, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";;
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
 import type { Session } from "../src/session.ts";

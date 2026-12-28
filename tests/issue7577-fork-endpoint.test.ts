@@ -32,7 +32,8 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // for some lazy paths; the constructor re-resolves, but keep it tidy).
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { createSession, _resetSessionsForTest, peekSession } from "../src/session.js";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";;
 import type { CoreMessage } from "acp-kernel";
 
 const M = (id: string, text: string, role: string = "user"): CoreMessage => ({ id, role, contentType: "text", text }) as CoreMessage;

@@ -21,7 +21,9 @@ import { join } from "node:path";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.js";
 import { migrateSchema } from "../src/storage/schema.js";
 import { egressAppendTurn, egressStateView, type EgressOp } from "../src/storage/egress-state.js";
-import { planEgressTurn, buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";
+import { buildEgressViewRows } from "../src/storage/egress-view.js";;
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.js";
 import { UnifiedStore } from "../src/storage/store.js";
 

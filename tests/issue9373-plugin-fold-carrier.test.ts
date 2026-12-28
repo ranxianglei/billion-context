@@ -36,7 +36,8 @@ import assert from "node:assert/strict";
 import { createCore, defaultConfig, createInitialState } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { planEgressTurn, recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
 import { egressOpLogSource, dropRedundantFoldCarriers } from "../src/plugin.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 

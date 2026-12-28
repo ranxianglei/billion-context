@@ -32,7 +32,8 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { SqliteBackend } from "../src/storage/backend.ts";
 import { renderSessionJsonlFromTables } from "../src/export.ts";
 import { rebuildCoreForExport } from "../src/storage/egress-serve.ts";
-import { planEgressTurn, recordEgressTurn } from "../src/storage/egress-record.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 
 function openStore(dir: string): InstanceType<typeof SessionStore> {
