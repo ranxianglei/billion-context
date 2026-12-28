@@ -298,6 +298,7 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         delete rec.wireIndex;
         delete rec.ts;
         delete rec.ledgerSeq;
+        delete rec._wn; // #9647: the booked side carries the write nonce — ledger-internal, not content
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
@@ -326,6 +327,7 @@ function egressRecordBytesContentEq(a: string, b: string): boolean {
     if (typeof pb !== "object" || pb === null || Array.isArray(pb)) return false;
     const normalize = (rec: Record<string, unknown>): Record<string, unknown> => {
         const out = { ...rec };
+        delete out._wn; // #9647: the booked side carries the write nonce — ledger-internal, not content
         const t = out.text;
         if (typeof t === "string") out.text = egressStripLeadingTagText(t);
         return out;

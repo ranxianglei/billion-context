@@ -49,7 +49,7 @@
  * corrupted/truncated log).
  */
 
-import { upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
+import { upsertEgressRows, egressReplay, egressBookedBytesEq, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -526,6 +526,9 @@ export function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[
     const newRest = { ...(newObj as Record<string, unknown>) };
     delete oldRest.id;
     delete newRest.id;
+    // #9647: the booked side carries the write nonce — ledger-internal, not content.
+    delete oldRest._wn;
+    delete newRest._wn;
     const stripTagLayer = (rec: Record<string, unknown>): Record<string, unknown> => {
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
@@ -562,6 +565,9 @@ export function isIdRemintU(op: EgressOp, prev: readonly EgressViewRow[]): boole
     const newRest = { ...(newObj as Record<string, unknown>) };
     delete oldRest.id;
     delete newRest.id;
+    // #9647: the booked side carries the write nonce — ledger-internal, not content.
+    delete oldRest._wn;
+    delete newRest._wn;
     const stripTagLayer = (rec: Record<string, unknown>): Record<string, unknown> => {
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
@@ -1050,7 +1056,8 @@ export function buildFoldDeltaOps(args: {
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
-        if (prevRow.bytes !== row.bytes) {
+        // #9647: the prev row's bytes carry the write nonce; compare CONTENT, not the raw string.
+        if (!egressBookedBytesEq(prevRow.bytes, row.bytes)) {
             const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
             if (row.role !== undefined) u.role = row.role;
             ops.push(u);
