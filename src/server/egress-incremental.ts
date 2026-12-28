@@ -56,7 +56,7 @@ import type { WireProtocol } from "../util.js";
 import { EgressFullTableLoadError, EgressStateCorruptError, type EgressViewRow } from "../storage/egress-state.js";
 
 /** A delta tail larger than this is not a "tail" — it is a full resend whose
- *  anchor went stale. Bail to the legacy full parse rather than build a huge
+ *  anchor went stale. Reject the resend loudly rather than build a huge
  *  assembled view from a suspect anchor. */
 export const INCR_MAX_TAIL_ELEMENTS = 2048;
 
@@ -382,9 +382,9 @@ function isToolCallElement(body: IncrBodySource, span: RawSpan): boolean {
  *  (prefill, injected history, a hardcoded test step) is structurally identical
  *  to a stamp-stripped model reply, and forking on it served an empty tail that
  *  silently dropped the client's new content (#9506). With no genuine reply to
- *  fork on, fork<0 -> the caller full-parses — the safe, non-dropping ruling
- *  (a first turn / fresh session is the correct first-booking full parse, not a
- *  silent fallback). */
+ *  fork on, fork<0 -> the caller bootstraps: the conversation itself books as
+ *  the first turn (#9633 — a first turn / fresh session is the correct
+ *  first-booking incremental bootstrap, not a silent full parse). */
 function findLastGenuineReplyIndex(spans: readonly RawSpan[], body: IncrBodySource): number {
     for (let i = spans.length - 1; i >= 0; i--) {
         if (extractResTagRid(body, spans[i]) !== undefined) return i;
@@ -459,7 +459,7 @@ function extractResTagRid(body: IncrBodySource, span: RawSpan): number | undefin
 }
 
 /** Extract the CURRENT body system prompt — what the client sent THIS turn — so
- *  the incr arm serves the same systemText the full parse would, NOT the
+ *  the incr arm serves the CURRENT body's systemText, NOT the
  *  ledger's system row (the previous turn's post-injection outbound, which
  *  would freeze a stale system and double-inject; reviewer A#F1 / B#3).
  *  openai rides the system in the messages array as the leading system/
@@ -468,7 +468,7 @@ function extractResTagRid(body: IncrBodySource, span: RawSpan): number | undefin
  *  anthropic (parsed.system) and responses (full-wire instructions) keep their
  *  live system in their own prepare leg and ignore this. Returns null when the
  *  decode is UNCERTAIN (a leading element fails to parse) — the caller then
- *  rejects to the legacy full parse rather than serve a wrong system. */
+ *  rejects the resend loudly rather than serve a wrong system. */
 function extractBodySystemText(
     protocol: WireProtocol,
     body: IncrBodySource,
@@ -486,7 +486,7 @@ function extractBodySystemText(
                 // run was parsed by pinLeadingRun before any slide, so the first
                 // element beyond the retained window ends the run exactly as
                 // parsing it would. A genuinely malformed element stays uncertain:
-                // reject to the legacy full parse.
+                // reject the resend loudly.
                 if (err instanceof DiscardedBodyError) break;
                 return null;
             }
@@ -598,7 +598,8 @@ export function probeFromScan(opts: {
      * REAL anchor; the legacy path hands over every scanned anchor and the
      * probe still only ever looks at the last). Empty when the body carries
      * no rendered anchor at all (a first turn, or a reply that booked no
-     * rows) — the only shape that may fall through to the full parse.
+     * rows) — the only shape that bootstraps (books the conversation itself as
+     * the first turn) rather than anchors.
      */
     readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
@@ -630,33 +631,6 @@ export function probeFromScan(opts: {
         throw new IncrementalResendError(
             `incremental resend: probe rejected body for protocol ${gate.protocol} — top-level fields did not synthesize (malformed document); refusing silent full parse (#9633)`,
         );
-    }
-
-    // #9214/#9633: a Claude Code threads CONTINUE — recognised from the
-    // top-level `thread` field (the probe is the ONLY arming point now: the
-    // handle.ts detection it used to ride on needed the full parse, which is
-    // retired). The tail is the delta messages themselves and the seed is the
-    // ENTIRE ledger (assembleThreadsView), so the hit bypasses the anchor
-    // machinery. A threads-CREATE is the full history and falls through to
-    // the normal probe (anchor / bootstrap).
-    if (gate.protocol === "anthropic") {
-        const threadSpan = view.fieldSpans.get("thread");
-        if (threadSpan !== undefined) {
-            let threadsContinue = false;
-            try {
-                const thread = JSON.parse(body.sliceText(threadSpan.start, threadSpan.end)) as { type?: unknown } | null;
-                threadsContinue = thread !== null && typeof thread === "object" && thread.type === "continue";
-            } catch { /* an undecodable thread field is not a threads body */ }
-            if (threadsContinue) {
-                const delta = parseTailElements(body, view.messageSpans, arrayKey);
-                if (delta === null) {
-                    throw new IncrementalResendError(
-                        "incremental resend: threads-continue probe — the delta messages did not parse into a JSON array",
-                    );
-                }
-                return { hit: threadsProbeHit(delta, extractSystem(synth.system as AnthropicRequestBody["system"]) ?? "", gate.protocol), synth };
-            }
-        }
     }
 
     // Anchor choice (#9051 server mirror): the LAST server-minted
@@ -692,6 +666,36 @@ export function probeFromScan(opts: {
         }
         const forkIndex = findLastGenuineReplyIndex(view.messageSpans, body);
         if (forkIndex < 0) {
+            // #9214/#9633: a Claude Code threads CONTINUE — recognised from the
+            // top-level `thread` field. It rides HERE (no anchor, no model
+            // reply to fork on) exactly where the old handle.ts detection fired
+            // (the probe used to return null for this shape, and the detection
+            // ran on that null — so an anchored threads body NEVER reached it).
+            // The tail is the delta messages themselves and the seed is the
+            // ENTIRE ledger (assembleThreadsView). A threads-continue body that
+            // DOES carry an anchor falls through to the anchored path (old
+            // precedence preserved: a stale anchor there is a loud rejection,
+            // not a silent threads re-seed); a threads-CREATE is the full
+            // history and bootstraps like any other no-anchor body.
+            if (gate.protocol === "anthropic") {
+                const threadSpan = view.fieldSpans.get("thread");
+                if (threadSpan !== undefined) {
+                    let threadsContinue = false;
+                    try {
+                        const thread = JSON.parse(body.sliceText(threadSpan.start, threadSpan.end)) as { type?: unknown } | null;
+                        threadsContinue = thread !== null && typeof thread === "object" && thread.type === "continue";
+                    } catch { /* an undecodable thread field is not a threads body */ }
+                    if (threadsContinue) {
+                        const delta = parseTailElements(body, view.messageSpans, arrayKey);
+                        if (delta === null) {
+                            throw new IncrementalResendError(
+                                "incremental resend: threads-continue probe — the delta messages did not parse into a JSON array",
+                            );
+                        }
+                        return { hit: threadsProbeHit(delta, extractSystem(synth.system as AnthropicRequestBody["system"]) ?? "", gate.protocol), synth };
+                    }
+                }
+            }
             // #9633: BOOTSTRAP. No anchor AND no model reply to fork on — a
             // first turn / fresh session / a body of only client turns. The
             // whole conversation is the incremental tail: tryAssembleIncrView

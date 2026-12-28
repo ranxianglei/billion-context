@@ -193,6 +193,7 @@ test("evaluateStreamCandidate: excludes each disqualifier", () => {
     assert.equal(mk({ declaredWire: "commandcode" }), false, "commandcode excluded");
     // #9633: the 1MiB size floor is retired — a small body is NOT a disqualifier
     // (it streams and probes like any other body).
+    assert.equal(mk({ contentLength: 1024 }), true, "a small body streams — the 1MiB floor is retired (#9633)");
     // issue #8966 direction 1: EVERY content-encoding streams — the gate no longer
     // inspects content-encoding at all (it is not a StreamCandidateInfo field). The
     // streamable/non-streamable decompress+scan property is verified end-to-end in
