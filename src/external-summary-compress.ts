@@ -1,4 +1,4 @@
-import { collectBlockContent } from "acp-kernel";
+import { collectBlockContent, type CompressionState } from "acp-kernel";
 import { blockContentSnapshot } from "./session.js";
 import { buildCompressSystemPrompt, parseCompressInput, type ParsedRange } from "./compress-tool.js";
 import { messageTimestampSections } from "./external-summary-surface.js";
@@ -34,6 +34,13 @@ function withOptionalSummaries(input: unknown): unknown {
     return Array.isArray(content) ? { ...object, content: content.map(fill) } : fill(object);
 }
 
+/** Fingerprint of the conversation's raw message ids. Catches in-place state
+ *  mutation (new message added/removed) without firing on bookkeeping
+ *  markDirty, which bumps revisionEpoch without touching messageRefs. (#7655) */
+function stateFingerprint(state: CompressionState): string {
+    return Object.keys(state.messageRefs.byRaw).sort().join("\n");
+}
+
 /** Called under the host session lock; generation is separate from kernel commit. */
 export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx, callId?: string, signal?: AbortSignal): Promise<ProxyToolResult> {
     if (signal?.aborted) return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
@@ -65,7 +72,7 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     const breaker = externalSummaryBreakerRefusal(ctx, plan.fingerprint, parsed.ranges);
     if (breaker) return compressResult(`[Compression FAILED: external summary requests paused. Nothing compressed.]${breaker}`, "refused", 0);
     const state = ctx.session.state;
-    const revision = ctx.session.revisionEpoch;
+    const fingerprint = stateFingerprint(state);
     const messages = (ctx.compressMessages ?? ctx.messages).map((message) => {
         const notes = imagePlaceholders(message);
         return notes.length > 0 ? { ...message, text: `${message.text ?? ""}\n${notes.join(" ")}` } : message;
@@ -123,27 +130,26 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
     }
     const batch = await plan.summarize(work, signal);
-    if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) {
-        // #8146: split the two reasons apart. A SESSION CHANGE (the revision
-        // moved under the summary) is benign — the conversation advanced, the
-        // model may legitimately retry on the new revision — so it keeps its
-        // receipt and stays OUT of the consecutive-failure count. A CALLER
-        // ABORT (the host gave up on this tool call — the OpenCode tool
-        // timeout shape) is not benign: a summary WAS dispatched and never
-        // arrived, the fold cannot land, and the receipt the caller would
-        // have read is undelivered. Counting it is what bounds the loop: the
-        // streak grows, the breaker arms, and the next call is refused BEFORE
-        // another dispatch instead of repeating forever. Nothing is folded
-        // either way — a cancelled summary is never applied (no stale summary
-        // reaches a newer revision).
-        const sessionMoved = ctx.session.state !== state || ctx.session.revisionEpoch !== revision;
+    if (signal?.aborted) {
+        // #8146: a CALLER ABORT (the host gave up on this tool call — the
+        // OpenCode tool timeout shape) is not benign: a summary WAS dispatched
+        // and never arrived, the fold cannot land, and the receipt the caller
+        // would have read is undelivered. Counting it is what bounds the loop:
+        // the streak grows, the breaker arms, and the next call is refused
+        // BEFORE another dispatch instead of repeating forever. A SESSION
+        // CHANGE is benign — the conversation advanced, the model may
+        // legitimately retry — so it stays OUT of the consecutive-failure
+        // count; the session-changed guard below reports it after the
+        // batch-failure receipt (#7655). Nothing is folded either way — a
+        // cancelled summary is never applied.
+        const sessionMoved = ctx.session.state !== state || stateFingerprint(ctx.session.state) !== fingerprint;
         const dispatched = batch.results.some((result) => result.attempts.length > 0);
-        if (!sessionMoved && signal?.aborted === true && dispatched) {
+        if (!sessionMoved && dispatched) {
             const advice = "the call that asked for the summary ended before the summary did, so the external-summary budget is longer than the caller's own timeout — raise the host's tool timeout or lower budget.targetTimeoutMs / budget.totalTimeoutMs; the fold cannot land until one of them fits";
             const guard = recordExternalSummaryFailure(ctx, parsed.ranges, advice);
             return compressResult(`[Compression FAILED: the caller cancelled while generating external summaries. Nothing compressed. ${advice}]${guard}`, "refused", 0);
         }
-        return compressResult("[Compression FAILED: cancelled or session changed while generating external summaries. Nothing compressed.]", "refused", 0);
+        return compressResult("[Compression FAILED: cancelled. Nothing compressed.]", "refused", 0);
     }
     const successful: ParsedRange[] = [];
     for (const [index, result] of batch.results.entries()) {
@@ -162,6 +168,10 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         const advice = externalSummaryFailureAdvice(batch);
         const guard = plan.stats.attempts > 0 ? recordExternalSummaryFailure(ctx, parsed.ranges, advice) : "";
         return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
+    }
+    if (ctx.session.state !== state || stateFingerprint(ctx.session.state) !== fingerprint) {
+        ctx.log("[external-summary] refused: session changed while generating external summaries");
+        return compressResult("[Compression FAILED: session changed while generating external summaries. Nothing compressed.]", "refused", 0);
     }
     const applied = applyRanges({ ...parsed, ranges: successful }, ctx);
     // Client call arguments carry only an optional hint, never the generated summary.
