@@ -103,10 +103,18 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
         // at append time. It is ledger-internal — strip it at the fold SOURCE so the
         // kernel never sees it and fold-delta U bytes come out clean (the write seam
         // stamps a fresh nonce; a replayed one trips the corruption tripwire). The
-        // substring guard skips the round-trip for nonce-free rows; a row that fails
-        // to parse throws here exactly where rebuildCoreFromLog would have thrown.
+        // substring guard skips the round-trip for nonce-free rows. A row whose bytes
+        // contain the substring but fail to parse is deferred to rebuildCoreFromLog
+        // AS-IS: that returns null (no source) for a damaged row and the fork degrades
+        // to a clean 409 — this module's documented contract. The strip must never
+        // turn a degradable row into a thrown 500.
         if (!r.bytes.includes("_wn")) return r;
-        const rec = JSON.parse(r.bytes) as Record<string, unknown>;
+        let rec: Record<string, unknown>;
+        try {
+            rec = JSON.parse(r.bytes) as Record<string, unknown>;
+        } catch {
+            return r;
+        }
         if (!Object.hasOwn(rec, "_wn")) return r;
         delete rec._wn;
         return { ...r, bytes: JSON.stringify(rec) };

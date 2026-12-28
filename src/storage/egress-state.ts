@@ -1596,7 +1596,8 @@ const EGRESS_WRITE_NONCE_KEY = "_wn";
  *  identical survivors; fold delta: the ghost U carries the stale nonce into the
  *  write seam and the tripwire rejects it). Same key-order contract as
  *  egressRecordBytesContentEq: parse both, compare as objects. Non-JSON bytes
- *  (system rows are raw text) fall back to raw equality. */
+ *  (system rows are raw text) can only compare equal via the byte-identical
+ *  fast path above — anything else that fails to parse is NOT equal. */
 export function egressBookedBytesEq(booked: string, fresh: string): boolean {
   if (booked === fresh) return true;
   let a: unknown;
@@ -1608,6 +1609,11 @@ export function egressBookedBytesEq(booked: string, fresh: string): boolean {
     return false;
   }
   if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+  // An array is never a record: spreading one would alias [1,2] to {"0":1,"1":2}
+  // and judge them equal. Booked rows are always record objects (every writer
+  // stringifies an object); this guard is defense-in-depth aligned with
+  // egressRecordBytesContentEq.
+  if (Array.isArray(a) || Array.isArray(b)) return false;
   const ao = { ...(a as Record<string, unknown>) };
   const bo = { ...(b as Record<string, unknown>) };
   delete ao[EGRESS_WRITE_NONCE_KEY];
