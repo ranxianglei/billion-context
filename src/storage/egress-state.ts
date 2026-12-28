@@ -686,7 +686,7 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
             // loop below.
             r.rid = prev[pi].rid;
             const old = prev[pi];
-            if (old.bytes !== r.bytes) {
+            if (!egressBookedBytesEq(old.bytes, r.bytes)) {
                 const u: UpdateOp = { type: "U", rid: old.rid!, bytes: r.bytes };
                 if (r.role !== undefined) u.role = r.role;
                 ops.push(u);
@@ -989,7 +989,7 @@ export function upsertEgressRows(
                 r.rid = boundRid;
                 consumed.add(boundRid);
                 last = boundRid;
-                if (existing.bytes !== r.bytes) {
+                if (!egressBookedBytesEq(existing.bytes, r.bytes)) {
                     const u: UpdateOp = { type: "U", rid: boundRid, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
@@ -1583,7 +1583,40 @@ export function egressConversationAtOpSeq(
  *  row (rid 0) is raw text, not JSON — never stamped; a row whose bytes are
  *  not a JSON object is left as-is (the nonce is a key INSIDE the JSON, and
  *  production message rows always are one). */
-const EGRESS_WRITE_NONCE_KEY = "_wn";
+export const EGRESS_WRITE_NONCE_KEY = "_wn";
+
+/** #9613: the write nonce is append-seam metadata, NOT message content.
+ *  Every CONTENT comparison in the record/storage layer (fold U diff, upsert
+ *  U diff, echo absorption, id-migration exemptions, twin content keys) must
+ *  be nonce-invariant: booked bytes carry `_wn`, fresh bytes never do, and a
+ *  raw comparison reads every unchanged booked row as "changed". Strip the
+ *  nonce before comparing; the read-back tripwire (stampEgressWriteNonce)
+ *  and the served-bytes-as-booked contract are unaffected — the nonce stays
+ *  IN the booked bytes, it just never counts as content. */
+export function egressStripWriteNonce(bytes: string): string {
+    let rec: unknown;
+    try {
+        rec = JSON.parse(bytes);
+    } catch {
+        return bytes;
+    }
+    if (rec === null || typeof rec !== "object" || Array.isArray(rec)) return bytes;
+    const o = rec as Record<string, unknown>;
+    if (!Object.hasOwn(o, EGRESS_WRITE_NONCE_KEY)) return bytes;
+    delete o[EGRESS_WRITE_NONCE_KEY];
+    return JSON.stringify(o);
+}
+
+/** #9613: booked-vs-fresh bytes comparison — true when the two agree after
+ *  the write nonce is removed from either side. The booked side carries the
+ *  nonce (stamped at the append seam); the fresh side (re-render, fold
+ *  source, client echo) never does. Non-JSON bytes fall back to raw equality
+ *  (the strip is identity on them). */
+export function egressBookedBytesEq(booked: string, fresh: string): boolean {
+    if (booked === fresh) return true;
+    const sb = egressStripWriteNonce(booked);
+    return sb === fresh || sb === egressStripWriteNonce(fresh);
+}
 
 function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
     for (const op of ops) {

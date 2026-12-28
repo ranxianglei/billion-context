@@ -49,7 +49,7 @@
  * corrupted/truncated log).
  */
 
-import { upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
+import { upsertEgressRows, egressReplay, egressBookedBytesEq, EGRESS_WRITE_NONCE_KEY, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -172,8 +172,10 @@ const EGRESS_CARRIER_LOGGED = new Set<string>();
 
 /** Volatile sidecar fields dropped by the h_ twin check (the record JSON's
  *  `id` plus the fields the kernel re-stamps per request — none of them is
- *  message content). */
-const EGRESS_SIDEKEY_DROP = new Set(["id", "wireIndex", "ts", "ledgerSeq"]);
+ *  message content). #9613: the write nonce is append-seam metadata too —
+ *  a content key that counted it would split one row's booked and fresh
+ *  bytes into two keys. */
+const EGRESS_SIDEKEY_DROP = new Set(["id", "wireIndex", "ts", "ledgerSeq", EGRESS_WRITE_NONCE_KEY]);
 function egressStableStringify(v: unknown): string {
     if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
     if (Array.isArray(v)) return `[${v.map(egressStableStringify).join(",")}]`;
@@ -526,6 +528,11 @@ export function isServerIdMigrationU(op: EgressOp, prev: readonly EgressViewRow[
     const newRest = { ...(newObj as Record<string, unknown>) };
     delete oldRest.id;
     delete newRest.id;
+    // #9613: the booked side carries the write nonce, the re-render does not
+    // — it is neither identity nor content; counting it would disable this
+    // exemption on every booked row.
+    delete oldRest[EGRESS_WRITE_NONCE_KEY];
+    delete newRest[EGRESS_WRITE_NONCE_KEY];
     const stripTagLayer = (rec: Record<string, unknown>): Record<string, unknown> => {
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
@@ -562,6 +569,11 @@ export function isIdRemintU(op: EgressOp, prev: readonly EgressViewRow[]): boole
     const newRest = { ...(newObj as Record<string, unknown>) };
     delete oldRest.id;
     delete newRest.id;
+    // #9613: the booked side carries the write nonce, the re-render does not
+    // — it is neither identity nor content; counting it would disable this
+    // exemption on every booked row.
+    delete oldRest[EGRESS_WRITE_NONCE_KEY];
+    delete newRest[EGRESS_WRITE_NONCE_KEY];
     const stripTagLayer = (rec: Record<string, unknown>): Record<string, unknown> => {
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
@@ -638,7 +650,6 @@ function egressParseOpRecord(sessionId: string, op: Extract<EgressOp, { type: "I
     }
     return parsed as Record<string, unknown>;
 }
-
 
 
 
@@ -1050,7 +1061,9 @@ export function buildFoldDeltaOps(args: {
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
-        if (prevRow.bytes !== row.bytes) {
+        // #9613: bytes-equal is nonce-invariant — booked rows carry the write
+        // nonce, re-renders do not; a raw compare U's every unchanged survivor.
+        if (!egressBookedBytesEq(prevRow.bytes, row.bytes)) {
             const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
             if (row.role !== undefined) u.role = row.role;
             ops.push(u);

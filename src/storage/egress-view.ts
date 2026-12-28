@@ -8,7 +8,7 @@
  * nothing here decides I/U/D; that is the planner's job.
  */
 
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, EGRESS_WRITE_NONCE_KEY, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
 import { refToIndex } from "../../kernel/src/refs.js";
@@ -298,6 +298,10 @@ export function egressEchoContentEq(a: string, b: string): boolean {
         delete rec.wireIndex;
         delete rec.ts;
         delete rec.ledgerSeq;
+        // #9613: the write nonce is append-seam metadata — a booked row
+        // carries it, the clean echo does not; counting it as drift would
+        // kill the #8908/#8953 absorption on every booked row.
+        delete rec[EGRESS_WRITE_NONCE_KEY];
         const t = rec.text;
         if (typeof t === "string") rec.text = egressStripLeadingTagText(t);
         return JSON.stringify(rec);
@@ -328,6 +332,9 @@ function egressRecordBytesContentEq(a: string, b: string): boolean {
         const out = { ...rec };
         const t = out.text;
         if (typeof t === "string") out.text = egressStripLeadingTagText(t);
+        // #9613: nonce-invariant content equality (booked side carries the
+        // write nonce, the fresh side does not).
+        delete out[EGRESS_WRITE_NONCE_KEY];
         return out;
     };
     return isDeepStrictEqual(normalize(pa as Record<string, unknown>), normalize(pb as Record<string, unknown>));

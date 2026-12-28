@@ -26,7 +26,7 @@
  */
 
 import { type BiliMessage } from "acp-kernel/wire";
-import { type EgressViewRow } from "./egress-state.js";
+import { EGRESS_WRITE_NONCE_KEY, type EgressViewRow } from "./egress-state.js";
 
 const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const;
 
@@ -49,6 +49,12 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
         if (typeof m !== "object" || m === null) return null;
         const c = m as { id?: unknown; role?: unknown; [k: string]: unknown };
         if (typeof c.id !== "string" || typeof c.role !== "string" || !(CORE_ROLES as readonly string[]).includes(c.role)) return null;
+        // #9613: the write nonce is append-seam metadata stamped into booked
+        // bytes — strip it so rebuilt cores (fold sources, swap input, served
+        // wire) never carry it. Booked bytes keep the nonce (the read-back
+        // tripwire's teeth); only the REBUILT core is clean, matching every
+        // fresh render byte-for-byte.
+        delete c[EGRESS_WRITE_NONCE_KEY];
         msgs.push(m as BiliMessage);
     }
     return msgs;
