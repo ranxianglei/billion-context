@@ -1884,7 +1884,13 @@ function forkChildHeldBySameParent(child: string, parent: string): boolean {
  *  same sink the birth path uses, and let the normal replay answer 200.
  *  Returns false — and changes nothing — unless the row carries a marker
  *  matching THIS request: no marker, a payload mismatch, a missing parent, or
- *  any unexpected failure keeps the documented 409 contract. */
+ *  any unexpected failure keeps the documented 409 contract.
+ *  Concurrency note: the re-driven receipt derives from the child's COLD
+ *  state. If the original request is somehow still alive and completes its
+ *  adoption concurrently, the two receipts can report different
+ *  childRevision values (seeded vs cold view); the end state converges to the
+ *  adoption receipt (last write wins) and every later replay stays
+ *  consistent. Millisecond window, self-correcting, no poison. */
 async function redrivePendingForkReceipt(existing: Session, request: ForkRequest, requestHash: string): Promise<boolean> {
     if (existing.metadata.publicForkReceipt !== undefined) return false; // complete — nothing to re-drive
     const pending = existing.metadata.forkPending as { requestHash?: unknown; forkOpSeq?: unknown; forkToNow?: unknown } | undefined;
@@ -1921,13 +1927,27 @@ async function redrivePendingForkReceipt(existing: Session, request: ForkRequest
         const metadata = { ...existing.metadata };
         delete metadata.forkPending;
         metadata.publicForkReceipt = { requestHash, response };
+        // Persist before the in-memory swap counts: replay() answers 200 from
+        // the in-memory receipt, so a write that lands nowhere must not leave
+        // one behind ("200 ⇒ persisted"). The envelope fallback serializes
+        // memory, so it has to see the new metadata; on any failure the
+        // previous object goes back and the documented 409 stands.
+        const previous = existing.metadata;
         existing.metadata = metadata;
-        if (!getStore().writeSessionMetadata(existing.id, metadata)) {
-            // !cloned degenerate fork: no unified row exists — the kernel
-            // envelope is the durable copy (loadSync organically imports it on
-            // the next cold load). Flush the receipt into the envelope so the
-            // retry heals there too.
-            if (!getStore().flushSync(existing)) return false;
+        let persisted = false;
+        try {
+            // !cloned degenerate fork: writeSessionMetadata finds no unified
+            // row — the kernel envelope is the durable copy (loadSync
+            // organically imports it on the next cold load). Flush the receipt
+            // into the envelope so the retry heals there too.
+            persisted = getStore().writeSessionMetadata(existing.id, metadata) || getStore().flushSync(existing);
+        } catch (err) {
+            existing.metadata = previous;
+            throw err;
+        }
+        if (!persisted) {
+            existing.metadata = previous;
+            return false;
         }
         loggerLog("warn", `[plugin] fork ${existing.id}: re-drove a pending fork receipt (#9676 commit/receipt window)`);
         return true;

@@ -111,6 +111,20 @@ async function turn(base: string, convId: string, messages: Array<Record<string,
     assert.equal(res.status, 200, `turn ${convId}: ${res.status} ${text.slice(0, 300)}`);
 }
 
+/** Like turn(), but returns the response instead of asserting 200 — for
+ *  asserting WHAT a (deliberately rejected) wire turn comes back as. */
+async function rawTurn(base: string, convId: string, messages: Array<Record<string, unknown>>): Promise<{ status: number; body: unknown }> {
+    const res = await fetch(base, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": convId },
+        body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages }),
+    });
+    const text = await res.text();
+    let body: unknown = null;
+    try { body = JSON.parse(text); } catch { body = text; }
+    return { status: res.status, body };
+}
+
 async function snapshot(origin: string, convId: string): Promise<Snap> {
     const res = await fetch(`${origin}/__bili/plugin/snapshot?conversationId=${convId}`);
     assert.equal(res.status, 200, `snapshot ${convId}: ${res.status}`);
@@ -236,6 +250,21 @@ test("#9676: fork-to-now crash in the commit/receipt window self-heals on retry 
         // The healed child serves: the snapshot endpoint re-derives through
         // forkSnapshot on the resolved (cold) child.
         await snapshot(h.origin, "c1");
+        // Routing equivalence (review A): the healed child resolves exactly
+        // like a cleanly-forked one. Both meet the SAME #9633 wire-anchor
+        // contract on a second turn — the stub client holds no think-channel
+        // <bili-anchor>, so a full-history resend is a bootstrap hit against a
+        // non-empty ledger. The assertion is the EQUIVALENCE: the request
+        // reaches each child's egress ledger (resolution + routing survived
+        // healing); the loud rejection is the egress plane's client protocol
+        // (#9633/#9471), identical for clean and healed children.
+        const clean = await postFork(h.origin, { parentConversationId: "p1", childConversationId: "c2", idempotencyKey: "fork:c2", forkPoint: { rid: nowRid } });
+        assert.equal(clean.status, 201, JSON.stringify(clean.body));
+        const healedTurn = await rawTurn(h.base, "c1", [...HISTORY, m("user", 6)]);
+        const cleanTurn = await rawTurn(h.base, "c2", [...HISTORY, m("user", 6)]);
+        assert.equal(healedTurn.status, cleanTurn.status, "healed and clean children route identically");
+        assert.equal(healedTurn.status, 500);
+        assert.equal((healedTurn.body as { error?: { type?: string } })?.error?.type, "egress_incremental_failed", "the request reached the child's egress ledger (#9633 contract, not a routing failure)");
         // And the parent is untouched by the whole episode.
         assert.deepEqual(peekSession("p1")!.state.blocks.map((b) => b.blockId), parentAfter.state.blocks.map((b) => b.blockId), "parent blocks untouched");
     } finally {
@@ -399,6 +428,60 @@ test("#9676: the clean fork path leaves no marker residue (receipt without pendi
         assert.equal(typeof readMeta(reloaded).publicForkReceipt?.requestHash, "string");
         assert.equal(readMeta(reloaded).publicForkReceipt?.response?.ok, true);
         assert.equal(logs.some((l) => l.includes("re-drove a pending fork receipt")), false, "a clean fork never re-drives");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
+test("#9676: a re-drive whose writes land nowhere keeps the 409 — no in-memory receipt leak", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        await turn(h.base, "p6", HISTORY);
+        await settle(h.store, "p6");
+        const snap = await snapshot(h.origin, "p6");
+        const nowRid = Math.max(...snap.orderedRids);
+        const forkBody = { parentConversationId: "p6", childConversationId: "c6", idempotencyKey: "fork:c6", forkPoint: { rid: nowRid } };
+
+        armCrashAtAdoption(h.store, "c6");
+        const crashed = await postFork(h.origin, forkBody);
+        assert.equal(crashed.status, 503, JSON.stringify(crashed.body));
+
+        // BOTH persistence sinks fail for the child: the re-drive must not
+        // answer 200 from an in-memory receipt it could not persist
+        // ("200 ⇒ persisted"), and the marker must survive for the next try.
+        const storeAny = h.store as unknown as {
+            writeSessionMetadata: (id: string, metadata: Record<string, unknown>) => boolean;
+            flushSync: (session: { id: string }) => boolean;
+        };
+        const origWSM = storeAny.writeSessionMetadata.bind(h.store);
+        const origFlush = storeAny.flushSync.bind(h.store);
+        let armed = true;
+        storeAny.writeSessionMetadata = (id, metadata) => (armed && id === "c6" ? false : origWSM(id, metadata));
+        storeAny.flushSync = (session) => (armed && session?.id === "c6" ? false : origFlush(session));
+        try {
+            const blocked = await postFork(h.origin, forkBody);
+            assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
+            assert.equal(blocked.body.code, "CHILD_CONFLICT");
+            const row = await h.store.loadAsync("c6");
+            assert(row, "the child row is still durable");
+            assert(typeof readMeta(row).forkPending === "object", "the marker survives the failed re-drive");
+            assert.equal(readMeta(row).publicForkReceipt, undefined, "nothing persisted, nothing answered");
+            assert.equal(logs.some((l) => l.includes("re-drove a pending fork receipt")), false, "a failed re-drive logs no success");
+        } finally {
+            armed = false;
+            storeAny.writeSessionMetadata = origWSM;
+            storeAny.flushSync = origFlush;
+        }
+
+        // With the sinks back, the very same retry heals.
+        const healed = await postFork(h.origin, forkBody);
+        assert.equal(healed.status, 200, JSON.stringify(healed.body));
+        assert.equal(healed.body.replayed, true);
+        const reloaded = await h.store.loadAsync("c6");
+        assert(reloaded);
+        assert.equal(readMeta(reloaded).forkPending, undefined);
+        assert.equal(typeof readMeta(reloaded).publicForkReceipt?.requestHash, "string");
     } finally {
         await h.close(h.store);
     }
