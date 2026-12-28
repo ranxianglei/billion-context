@@ -226,9 +226,11 @@ test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE ca
     (config2 as { preserveRecentMessages?: number }).preserveRecentMessages = 2;
     const foldSrc2 = egressOpLogSource(session);
     assert.ok(foldSrc2 && foldSrc2.length > 0, "foldSrc2 replayed from the op-log");
-    // Unconditional pin (review B2): b1's membership in fold-2's input is what
-    // keeps the D-run from retiring it by absence — pin it directly, not only
-    // transitively via the survival assertion below.
+    // Unconditional pin (review B2): b1 must be part of fold-2's replay input
+    // — the kernel's delta declarations live in that id space, and a carrier
+    // missing from it would desync the delta from the fold's input. (#9570
+    // note: the original B2 rationale — membership keeps the D-run from
+    // retiring b1 by absence — no longer applies; absence no longer retires.)
     assert.ok(foldSrc2.some((m) => m.id === "acp_summary_b1"),
         "fold-2's replay input carries carrier b1");
     const res2 = kernel.applyCompression({
@@ -254,6 +256,6 @@ test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE ca
     // Both bindings intact (#9004 record-time binding).
     assert.equal(session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(carrier1.rid as number));
     assert.equal(session.state.messageRefs.byRaw["acp_summary_b2"], indexToRef(carrier2.rid as number));
-    // Fold 1's carrier row survived the second delta (not retired by absence).
+    // Fold 1's carrier row survived the second delta (the kernel's declarations spare it; #9570: absence would not retire it either).
     assert.ok(view2.some((r) => r.msgid === "acp_summary_b1"), "carrier b1 still live after fold 2");
 });
