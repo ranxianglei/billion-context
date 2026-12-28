@@ -165,6 +165,14 @@ export interface EgressAuthorityOutcome {
      * nothing fresh — the lane must stay on the full pass. Absent on every
      * non-swap outcome. */
     tailFrom?: number;
+    /** #9606: true ONLY on the swap outcome when the client's history is a
+     * PURE RESEND — zero unpaired (fresh) rows, so tailFrom stayed at its
+     * initial -1 because there was nothing to pair, NOT because the pairing
+     * misaligned (interleaved). The record leg skips such a turn entirely
+     * (no-op — there is nothing new to record); the turn still serves from the
+     * kernel output. The interleaved -1 does NOT set this: that shape keeps
+     * the full pass until #9607 turns it into an explicit error. */
+    pureResend?: boolean;
 }
 
 /** The ONE arming rule of the authority seam — the plane is on for this
@@ -544,7 +552,13 @@ export function resolveEgressAuthority(args: {
         swapped.push(b);
     }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom };
+    // #9606: the two flavors of -1, told apart AT the swap layer. tailFrom < 0
+    // with zero unpaired rows = a pure resend (the client re-sent the history
+    // verbatim — nothing new to record). Interleaved pairing = misaligned
+    // (#8966/#9607) — also reported as -1, but NOT a pure resend: it keeps the
+    // full pass. The loop sets tailInterleaved only after a fresh row was seen
+    // (tailFrom >= 0), so the second term is belt-and-suspenders.
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom, pureResend: tailFrom < 0 && !tailInterleaved };
 }
 
 /** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
