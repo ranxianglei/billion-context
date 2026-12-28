@@ -289,7 +289,8 @@ export interface IncrGate {
     /** #7857: true when the request carries a client conversation identity
      *  header. false = un-identified — the probe gate-misses (unless a
      *  prompt_cache_key is present) and the legacy full parse serves it.
-     *  Optional: unit tests and the streaming path omit it and stay armed. */
+     *  Optional: only unit tests omit it and stay armed — both production
+     *  call sites (streaming and non-streaming) pass it. */
     readonly hasIdentity?: boolean;
 }
 
@@ -642,7 +643,7 @@ export function probeFromScan(opts: {
     // reads the parsed conversation (chain advisories, codex/DSh compaction
     // guards, foreign-ACP advisory). Deferring also breaks the content-
     // fingerprint identity for such clients. Strict === false so unit tests
-    // and the streaming path (which omit hasIdentity) stay armed.
+    // (which omit hasIdentity) stay armed; both production call sites pass it.
     if (gate.hasIdentity === false) {
         const pckSpan = view.fieldSpans.get("prompt_cache_key");
         let pck = "";
@@ -671,10 +672,23 @@ export function probeFromScan(opts: {
     // anchored body is a model echo / mid-history artifact, not the #1683
     // carrier case, so it must NOT gate-miss here.
     if (anchors.length === 0) {
-        const lastMsgSpan = view.messageSpans[view.messageSpans.length - 1];
-        if (lastMsgSpan !== undefined && body.sliceText(lastMsgSpan.start, lastMsgSpan.end).includes("<bili-chain")) {
-            loggerLog("warn", "[incr] body carries a <bili-chain> checkpoint carrier with no anchor — keeping the full-parse path so the chain check runs on the parsed conversation (#1683)");
-            return null;
+        // The carrier is the trailing element, EXCEPT a trailing
+        // compaction_trigger is transparent to the carrier slot — the stamp
+        // inserts BEFORE it (#283 keeps the trigger last), so recognition must
+        // look past it (mirrors trailingUserHitsResponses /
+        // insertCheckpointCarrier: responses `[… user(carrier), trigger]`).
+        // Checking the last two spans covers that shape for every protocol;
+        // the false-positive direction is safe — a literal <bili-chain on an
+        // ANCHORLESS body only means a full parse, which loses nothing (the
+        // prefix lives in the body, not a ledger, precisely because there is no
+        // anchor). An ANCHORED body never reaches here.
+        const carrierSpans = view.messageSpans;
+        for (let ci = Math.max(0, carrierSpans.length - 2); ci < carrierSpans.length; ci++) {
+            const cs = carrierSpans[ci];
+            if (cs !== undefined && body.sliceText(cs.start, cs.end).includes("<bili-chain")) {
+                loggerLog("warn", "[incr] body carries a <bili-chain> checkpoint carrier with no anchor — keeping the full-parse path so the chain check runs on the parsed conversation (#1683)");
+                return null;
+            }
         }
     }
 
