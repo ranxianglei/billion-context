@@ -327,7 +327,7 @@ async function harness() {
     return { dir, store, upstreamUrl, origin: `http://127.0.0.1:${paddr.port}`, close: async () => { store.cancelAll(); await closeServers([proxy, upstream], "fork-adopt harness"); } };
 }
 
-async function seedParent(h: Awaited<ReturnType<typeof harness>>, conversationId: string) {
+async function seedParent(h: Awaited<ReturnType<typeof harness>>, conversationId: string): Promise<{ replyContent: string; anchorRid: string | null }> {
     const seed = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conversationId },
@@ -338,7 +338,18 @@ async function seedParent(h: Awaited<ReturnType<typeof harness>>, conversationId
             { role: "user", content: "tail original" },
         ] }),
     });
-    assert.equal(seed.status, 200, await seed.text());
+    const seedText = await seed.text();
+    assert.equal(seed.status, 200, seedText);
+    // #9675: the server stamps every booked reply with its <bili-anchor> (openai
+    // wire: reasoning_content). A real host keeps the reply (anchor and all) in
+    // the conversation — the forked child inherits it and echoes the anchor on
+    // its first stamped request. Return it so the child-side replays can do the
+    // same (#9633 refuses anchor-less resends against a non-empty ledger).
+    const j = JSON.parse(seedText) as { choices?: { message?: { content?: string; reasoning_content?: string } }[] };
+    const replyContent = j.choices?.[0]?.message?.content ?? "";
+    const rc = j.choices?.[0]?.message?.reasoning_content ?? "";
+    const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(rc);
+    return { replyContent, anchorRid: m ? m[1] : null };
 }
 
 type RecordedTool = { name: string; parameters: unknown; execute: (id: string, params: Record<string, unknown>, signal: undefined, onUpdate: undefined, ctx: Record<string, unknown>) => Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> };
@@ -375,7 +386,8 @@ test("full chain: omp lane adopts behind its own identity register (#2399 stage 
     resetForkCapabilityCacheForTest();
     const h = await harness();
     try {
-        await seedParent(h, "parent-sid");
+        const seed = await seedParent(h, "parent-sid");
+        assert.ok(seed.anchorRid !== null, "the parent's booked reply must carry its egress anchor (#9633)");
         const pi = makeFakePi();
         createBiliPlugin("omp")(pi as never);
         const handler = pi.events.get("before_provider_request");
@@ -386,6 +398,12 @@ test("full chain: omp lane adopts behind its own identity register (#2399 stage 
             { role: "user", content: "first original ".repeat(250) },
             { role: "assistant", content: "second original ".repeat(250) },
             { role: "user", content: "tail original" },
+            // #9675: a forked child inherits the parent's conversation INCLUDING
+            // the parent's last stamped reply — a real host keeps it (anchor and
+            // all), and echoing the anchor on the child's first stamped request
+            // is what makes the resend an anchored incremental instead of a
+            // bootstrap re-book against the inherited (non-empty) ledger.
+            { role: "assistant", content: seed.replyContent, reasoning_content: `<bili-anchor rid="${seed.anchorRid}"></bili-anchor>` },
             { role: "user", content: "new fork tail" },
         ] };
         // registerTools (identity register for omp, WITH the parent) runs inside
@@ -399,7 +417,6 @@ test("full chain: omp lane adopts behind its own identity register (#2399 stage 
         assert.equal(childSnapshot.status, 200, childSnapshotText);
         const childBody = JSON.parse(childSnapshotText) as { orderedMessages: unknown[] };
         assert.equal(childBody.orderedMessages.length, 3, "child inherited the parent prefix");
-
         const replay = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bili-plugin": "omp", "x-bili-plugin-conversation": "child-sid" },

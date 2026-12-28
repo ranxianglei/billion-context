@@ -75,7 +75,18 @@ async function seedParent(h: Awaited<ReturnType<typeof harness>>, conversationId
             { role: "user", content: "tail original" },
         ] }),
     });
-    assert.equal(seed.status, 200, await seed.text());
+    const seedText = await seed.text();
+    assert.equal(seed.status, 200, seedText);
+    // #9675: the server stamps every booked reply with its <bili-anchor> (openai
+    // wire: reasoning_content). A real host keeps the reply (anchor and all) in
+    // the conversation — the forked child inherits it and echoes the anchor on
+    // its first stamped request. Return it so the child-side replay can do the
+    // same (#9633 refuses anchor-less resends against a non-empty ledger).
+    const j = JSON.parse(seedText) as { choices?: { message?: { content?: string; reasoning_content?: string } }[] };
+    const replyContent = j.choices?.[0]?.message?.content ?? "";
+    const rc = j.choices?.[0]?.message?.reasoning_content ?? "";
+    const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(rc);
+    return { replyContent, anchorRid: m ? m[1] : null };
 }
 
 type HookCb = (e: Record<string, unknown>) => void | Promise<void>;
@@ -126,18 +137,28 @@ function makeV2Ctx() {
     };
 }
 
-const childBody = { model: "claude-test", max_tokens: 1024, stream: false, messages: [
-    { role: "system", content: "system prompt" },
-    { role: "user", content: "first original ".repeat(250) },
-    { role: "assistant", content: "second original ".repeat(250) },
-    { role: "user", content: "tail original" },
-    { role: "user", content: "new fork tail" },
-] };
+// #9675: a forked child inherits the parent's conversation INCLUDING the
+// parent's last stamped reply — a real host keeps it (anchor and all), and
+// echoing the anchor on the child's first stamped request is what makes the
+// resend an anchored incremental instead of a bootstrap re-book against the
+// inherited (non-empty) ledger.
+function childBodyFor(seed: { replyContent: string; anchorRid: string | null }): Record<string, unknown> {
+    return { model: "claude-test", max_tokens: 1024, stream: false, messages: [
+        { role: "system", content: "system prompt" },
+        { role: "user", content: "first original ".repeat(250) },
+        { role: "assistant", content: "second original ".repeat(250) },
+        { role: "user", content: "tail original" },
+        { role: "assistant", content: seed.replyContent, reasoning_content: `<bili-anchor rid="${seed.anchorRid}"></bili-anchor>` },
+        { role: "user", content: "new fork tail" },
+    ] };
+}
 
 test("v2 lane adopts a UI user fork announced via session.forked (#5509)", async () => {
     const h = await harness();
     try {
-        await seedParent(h, "oc-parent");
+        const seed = await seedParent(h, "oc-parent");
+        assert.ok(seed.anchorRid !== null, "the parent's booked reply must carry its egress anchor (#9633)");
+        const childBody = childBodyFor(seed);
         const fake = makeV2Ctx();
         const dispose = await createOpencodeV2Setup()(fake.ctx as never);
         // User forks store parent_id NULL — session.created never carries them;
