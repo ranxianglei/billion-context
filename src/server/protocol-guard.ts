@@ -77,13 +77,11 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // x-client-platform / x-client-version are produced by dsh-deepseek-account
     // clientIdentityHeaders(), x-dsh-auth-token is the account token credential
     // header (ACCOUNT_TOKEN_HEADER) and rides every account-authenticated model
-    // request; dsh-llm-deepseek stamps x-deepseek-harness-user-id on every call.
+    // request. The x-deepseek-harness-* family (compact, session-id, user-id, ...)
+    // is covered by PROTOCOL_HEADER_ALLOWLIST_PREFIXES below.
     "x-client-platform",
     "x-client-version",
     "x-dsh-auth-token",
-    "x-deepseek-harness-compact",
-    "x-deepseek-harness-session-id",
-    "x-deepseek-harness-user-id",
     // --- client-provided conversation identity ladder (src/session-id.ts) ---
     "x-session-id",
     "x-session-affinity",
