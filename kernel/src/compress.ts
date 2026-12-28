@@ -1350,6 +1350,12 @@ export function createCore(ports: Ports = {}): CompressionCore {
         // against the kernel's own input, excludes the decoration at the
         // source: the host books declarations, it does not re-derive them.
         const inputMsg = inputById.get(m.id);
+        // inputMsg is never undefined here: m.id passed the inputIdSet.has()
+        // check above, and inputById is keyed off the same input.messages, so
+        // the key always exists. The undefined arm is a type-narrowing
+        // necessity (Map.get returns CoreMessage | undefined), NOT a fallback —
+        // were it ever reachable, declaring updated would fault loudly at the
+        // host's armed U-gate (no provenance) rather than pass silently.
         if (inputMsg === undefined || foldSurvivorContentChanged(inputMsg, m)) {
           updated.push({ id: m.id, message: m });
         }
