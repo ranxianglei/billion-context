@@ -246,6 +246,51 @@ export interface IncrProbeHit {
      *  gate is the real bound, and the old full-parse bootstrap had no cap
      *  either). */
     readonly bootstrap?: boolean;
+    /** #5527 × #9633: the client's `input[].type === "additional_tools"` preamble
+     *  items, decoded out of the deferred body. The synth body deliberately
+     *  carries a NULL conversation array, so this wire declaration channel —
+     *  and with it tool reachability on codex/pi-ai-shaped hosts — would be
+     *  invisible to the lane-decision surface and the nudge/standing prompt
+     *  would never arm (the #5527 regression, on the egress plane). Only these
+     *  small configuration items are decoded in the probe; the conversation
+     *  tail is decoded later by the lane. Empty on every other wire. */
+    readonly preambleToolItems?: readonly Record<string, unknown>[];
+}
+
+/** #5527 × #9633: collect the Responses `additional_tools` preamble items out of
+ *  the deferred body without parsing the conversation. A span is decoded only
+ *  when its raw text mentions the item type, so the cost is the preamble items
+ *  themselves, never the conversation. */
+function collectPreambleToolItems(body: IncrBodySource, spans: readonly RawSpan[], protocol: WireProtocol): Record<string, unknown>[] {
+    if (protocol !== "responses") return [];
+    const out: Record<string, unknown>[] = [];
+    for (const sp of spans) {
+        let text: string;
+        try {
+            text = body.sliceText(sp.start, sp.end);
+        } catch (err) {
+            // Same shape as extractBodySystemText: a discarded window is a
+            // known range fact, not a corrupt body. The leading declaration run
+            // is pinned by the discard controller (pinLeadingRun), so a span
+            // that is gone here sits outside the declaration head.
+            if (err instanceof DiscardedBodyError) continue;
+            throw err;
+        }
+        if (!text.includes("\"additional_tools\"")) continue;
+        // The span is a scanner-derived JSON element; a decode failure here is a
+        // malformed document, which the lane's tail decode reports on its own
+        // path — this observation never invents a declaration.
+        let item: unknown;
+        try {
+            item = JSON.parse(text);
+        } catch {
+            continue;
+        }
+        if (item !== null && typeof item === "object" && (item as Record<string, unknown>)["type"] === "additional_tools") {
+            out.push(item as Record<string, unknown>);
+        }
+    }
+    return out;
 }
 
 /** The synthetic top-level body the probe hands back in place of a full
@@ -633,6 +678,11 @@ export function probeFromScan(opts: {
         );
     }
 
+    // #5527 × #9633: the synth null-marks the conversation array, so the
+    // Responses preamble declarations are lifted out of the body here and
+    // handed to the lane decision alongside it (see IncrProbeHit.preambleToolItems).
+    const preambleToolItems = collectPreambleToolItems(body, view.messageSpans, gate.protocol);
+
     // Anchor choice (#9051 server mirror): the LAST server-minted
     // `<bili-anchor>` ONLY. The res-tag split fallback is RETIRED: the client
     // (#9051) now truncates only at an anchor and sends the whole conversation
@@ -716,6 +766,7 @@ export function probeFromScan(opts: {
                     protocol: gate.protocol,
                     bodySystemText: forkSystemText,
                     bootstrap: true,
+                    preambleToolItems,
                 },
                 synth,
             };
@@ -738,6 +789,7 @@ export function probeFromScan(opts: {
                 protocol: gate.protocol,
                 bodySystemText: forkSystemText,
                 anchorLost: true,
+                preambleToolItems,
                 anchorLostRid: extractResTagRid(body, view.messageSpans[forkIndex]),
             },
             synth,
@@ -816,6 +868,7 @@ export function probeFromScan(opts: {
             imageProbeHit,
             protocol: gate.protocol,
             bodySystemText,
+            preambleToolItems,
         },
         synth,
     };

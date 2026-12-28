@@ -62,11 +62,20 @@ interface WireObservation {
     readonly billingBlockObserved: boolean;
 }
 
-function observeDeclaredTools(parsed: unknown, protocol: LaneProtocol): ReadonlySet<string> {
+function observeDeclaredTools(parsed: unknown, protocol: LaneProtocol, deferredPreambleItems?: readonly unknown[]): ReadonlySet<string> {
     const out = new Set<string>();
     // #5527: every wire declaration location (top-level tools + Responses
     // input[].additional_tools), not only the top-level array.
-    for (const t of declaredToolEntries(parsed, protocol)) {
+    const entries = declaredToolEntries(parsed, protocol);
+    // #5527 × #9633: on the egress plane `parsed` is the probe synth, whose
+    // conversation array is null-marked by design — the Responses preamble
+    // items live only in the wire body, so the probe lifts them out and the
+    // lane reads them here. Without this the preamble channel silently
+    // disappears exactly when the egress plane is on.
+    if (deferredPreambleItems !== undefined && deferredPreambleItems.length > 0) {
+        entries.push(...declaredToolEntries({ input: deferredPreambleItems }, protocol));
+    }
+    for (const t of entries) {
         if (t === null || typeof t !== "object") continue;
         const rec = t as Record<string, unknown>;
         if (typeof rec["name"] === "string" && biliToolsDeclaredOnWire({ tools: [t] }, protocol, rec["name"])) out.add(rec["name"]);
@@ -254,6 +263,12 @@ interface LaneDecisionInput {
      * uninstalled/crashed) — those rounds must keep the nudge/self-heal
      * probe alive or degrade-to-proxy can never fire. */
     readonly pluginHeaderPresent?: boolean;
+    /** #5527 × #9633: Responses preamble declarations (`input[].type ===
+     * "additional_tools"`) lifted out of the wire body by the egress probe
+     * (IncrProbeHit.preambleToolItems) — the synth body's conversation array
+     * is null-marked, so `parsed` alone cannot carry them on the egress
+     * plane. Empty on every other wire and on the full-parse path. */
+    readonly deferredPreambleItems?: readonly unknown[];
 }
 // ④ nudgeOn — the ONE nudge-injection gate (#3482 Step 2.5). The four
 // prepares used to carry four hand-copied conjunctions that drifted (#3293:
@@ -417,7 +432,7 @@ export function computeNudgeDecision(args: NudgeDecisionArgs): NudgeDecisionResu
  * profile default lands there as a positive+negative row pair (#3617). */
 export function resolveLaneDecisions(input: LaneDecisionInput): LaneDecisions {
     const profile = hostProfileFor(input.pluginAgent);
-    const declaredTools = observeDeclaredTools(input.parsed, input.protocol);
+    const declaredTools = observeDeclaredTools(input.parsed, input.protocol, input.deferredPreambleItems);
     // #6958: hosts may ANNOUNCE a bili tool as deferred (Claude Code's
     // ToolSearch block in the messages) instead of declaring it in tools[] —
     // "the host has this tool" means declared OR announced. Observed from
