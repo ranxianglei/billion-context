@@ -1,5 +1,4 @@
 import type { CompressionState, CoreMessage, NudgeDecision } from "./types.js";
-import type { ProtectedSetSnapshot } from "./protected.js";
 
 export interface PipelineContext {
   readonly config: import("./types.js").Config;
@@ -14,9 +13,6 @@ export interface PipelineContext {
    *  nodes (recommend) judge foldability on — set by processTurnIncremental
    *  only. undefined = judge on the node's own input (the full pass). */
   readonly ledgerView?: CoreMessage[];
-  /** #9160: pre-computed protection snapshot for assign-refs (incremental
-   *  pass only). undefined = the node scans its input arrays. */
-  readonly protectedSnapshot?: ProtectedSetSnapshot;
 }
 
 export interface NodeEffects {

@@ -987,6 +987,37 @@ export function egressPlaneGateOn(): boolean {
     return true;
 }
 
+/** #9484 (owner ruling 2026-12-26): the render-tag echo filter (#206 family,
+ *  src/loop/tag-echo-filter.ts) is a SHAPE-GUESSING stripper — it counts
+ *  quote parity and scans attribute columns for `<` to decide which spans
+ *  are the model imitating render tags. Under the egress plane that guessing
+ *  has no job left (the plane holds every message's exact rid and identity
+ *  binding) and its false positives eat real reply bytes (#9465: a truncated
+ *  real kernel-tag echo swallowed 612 chars of prose, leaving a 16-char
+ *  husk). So: plane ON ⇒ the machine is DISABLED by default; this knob is
+ *  the escape hatch — env BILI_ROLLOUT_TAG_ECHO_IN_EGRESS ("0"/"false"=off,
+ *  anything set = on) or rollout.features.tagEchoInEgress (true/false, or
+ *  {enabled: true} — an empty object stays OFF). DEFAULT is the opposite of
+ *  the plane's: unset means OFF.
+ *  "Res-only" holds structurally in every mode: every application site is a
+ *  model-OUTPUT stream (res adapters / output rewriters); request (req)
+ *  bytes are never the filter's input — render tags on req are system-stamped
+ *  and exact, and the inbound raw stage keeps foreign literals byte-intact
+ *  (#1357). Tiering mirrors egressPlaneGateOn (env force, then explicit
+ *  config), minus install-id bucketing. */
+export function tagEchoInEgress(): boolean {
+    const envRaw = process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS;
+    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
+    const raw = loadConfigFile().rollout?.features?.tagEchoInEgress;
+    if (raw === false) return false;
+    if (raw === true) return true;
+    // review m1 (#9484): only an EXPLICIT enabled:true arms — {} /
+    // {enabled: undefined} must land on the OFF default, not silently ON
+    // the way egressPlaneGateOn's "!== false" reading would.
+    if (typeof raw === "object" && raw !== null) return raw.enabled === true;
+    return false;
+}
+
 export function fileStorageJsonWriter(): string | undefined {
     const v = loadConfigFile().storage?.jsonWriter;
     return typeof v === "string" ? v : undefined;

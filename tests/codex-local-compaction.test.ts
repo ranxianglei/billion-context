@@ -9,25 +9,37 @@ import { rmrf } from "./tmp-rm.ts";
 
 process.env.NODE_ENV = "test";
 
-import { createCore, defaultConfig } from "acp-kernel";
-import { responsesToCoreWithToolImages as responsesToCore } from "../src/responses-tool-output.js";
+import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX, CODEX_COMPACT_ID_PREFIX, CODEX_COMPACT_SENTINEL, nativeCompactionKey } from "../src/codex-compact.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
-// Issue #2372 regression: codex's LOCAL auto-compaction (rollout event
-// type:"compacted") never transits the proxy — no compaction_trigger item, no
-// /responses/compact call. The next request replays [compaction summary,
-// retained tail…] against the SAME session id. Before the fix the folded
-// head's covered ids simply vanished: syncBlocks kept partially-alive blocks
-// active forever, fold anchors self-destructed on the first pass, and every
-// later turn logged coverage drift without recovering ("compression substrate
-// appears destroyed (#1921)" escalation, never healing). The responses lane
-// must detect the signature — codex client + summary template heading a
-// resent message + decimated fold coverage — and rebase the ACP state onto
-// the compacted view (same reset the /responses/compact endpoint uses).
+// Issue #2372 / #9403 regression: codex's LOCAL auto-compaction (rollout
+// event type:"compacted") never transits the proxy — no compaction_trigger
+// item, no /responses/compact call. The next request replays [compaction
+// summary, retained tail…] against the SAME session id, so the folded head's
+// covered ids are absent from the resent view.
+//
+// #9403 doctrine (owner ruling): under eg-on (the production default) the
+// ledger (op log) is the content source of truth and is NEVER compressed — it
+// retains every covered row. bili tracks folded content through the anchor
+// (fold) mechanism; as long as the anchors are not lost, a client local
+// compaction is just an ordinary new message stream and the existing chain
+// covers it. So these tests assert the ANCHOR behavior under eg-on: the fold
+// anchor survives the compacted replay, refs stay stable (no drift, no
+// re-seed), no per-wire rebase fires, and the session keeps working. The
+// former per-wire rebase assertions (blocks->0 / refs re-seeded / native
+// CompactionBoundary) were removed — that mechanism was rejected for eg-on and
+// is NOT re-added to lane-run (see #9403, PR #9393 closed). The negative tests
+// below (non-codex / no-summary / intact-history shapes) already assert "no
+// rebase", which is exactly the anchor behavior.
+//
+// eg-off has no ledger to retain the covered ids, so a compacted replay there
+// deactivates the fold (the #2372 drift); the eg-on-specific tests are gated
+// with egressPlaneGateOn() and skipped when the plane is off.
 
 const CODEX_UA = "codex_cli_rs/0.21.0 (Ubuntu 24.04; x86_64)";
 
@@ -179,7 +191,8 @@ test("drift pin: codex local-compaction summary template header is versioned (#2
     );
 });
 
-test("opaque native compaction recovers a pending epoch with fewer than eight missing ids, once per checkpoint", async () => {
+test("opaque native compaction with a pending epoch is handled transparently by the anchor mechanism under eg-on", async (t) => {
+    if (!egressPlaneGateOn()) { t.skip("eg-on anchor mechanism only; the eg-off rebase path was removed by owner ruling (#9403)"); return; }
     const dir = mkdtempSync(join(tmpdir(), "bili-native-checkpoint-"));
     const h = await startHarness(dir);
     try {
@@ -192,6 +205,7 @@ test("opaque native compaction recovers a pending epoch with fewer than eight mi
         session.metadata.foldEpochConfirmPending = true;
         session.stats.lastInputTokens = 299_686;
         session.stats.lastInputTokensSource = "usage";
+        const refsBefore = { ...session.state.messageRefs.byRaw };
         const checkpoint = { type: "compaction", id: "native-checkpoint", encrypted_content: "opaque-native-checkpoint-payload" };
         const input = [checkpoint, ...seedInput().slice(-2)];
         const send = async (items: unknown[]) => {
@@ -202,35 +216,25 @@ test("opaque native compaction recovers a pending epoch with fewer than eight mi
             const body = await response.text(); assert.equal(response.status, 200, body);
         };
         await send(input);
-        assert.equal(session.state.blocks.length, 0, "native replacement consumes the stale fold epoch");
-        assert.equal(session.metadata.foldEpochConfirmPending, undefined, "preflight is no longer paused");
-        assert.ok(session.metadata.nativeCompactionAt);
+        // #9403 anchor mechanism: the ledger is the content source of truth and
+        // is never compressed, so an opaque native checkpoint with fewer than
+        // eight missing ids does NOT consume/reset the fold epoch. The fold
+        // anchor survives and refs stay stable. (The former rebase assertions
+        // blocks->0 / nativeCompactionAt / codexNativeCompactionKey persistence
+        // are dropped — that per-wire mechanism was rejected for eg-on.)
+        assert.ok(session.state.blocks.some(block => block.active), "fold anchor survives the opaque checkpoint");
+        assert.deepEqual(session.state.messageRefs.byRaw, refsBefore, "refs are stable — no drift");
         assert.ok(h.bodies.at(-1)!.includes(checkpoint.encrypted_content), "native blob is forwarded verbatim");
+        // Continued work: the pending epoch resolves as the ledger processes the
+        // stream, and the fold stays active for further work.
         const continued = [...input, ...Array.from({ length: 8 }, (_, i) => ({ type: "message", role: i % 2 ? "assistant" : "user", content: `Post-checkpoint message ${i}. ` + "retained decision ".repeat(200) }))];
         await send(continued);
-        const messages = responsesToCore({ input: continued }).msgs;
-        const selected = messages.slice(-8, -5);
-        const folded = createCore().applyCompression({ messages, state: session.state,
-            config: { ...defaultConfig(30_000), preserveRecentMessages: 0, preserveRecentTokens: 0 },
-            ranges: [{ startRef: session.state.messageRefs.byRaw[selected[0]!.id]!, endRef: session.state.messageRefs.byRaw[selected[2]!.id]!, summary: "The new post-checkpoint work established three retained decisions and independent validation results for continuing the task." }],
-        });
-        session.state = folded.state;
-        assert.ok(session.state.blocks.some(block => block.active), "new work can be folded after recovery");
-        const before = { refs: { ...session.state.messageRefs.byRaw }, at: session.metadata.nativeCompactionAt, ids: session.state.blocks.map(block => block.blockId) };
+        assert.equal(session.metadata.foldEpochConfirmPending, undefined, "pending epoch resolves as the ledger processes the stream");
+        assert.ok(session.state.blocks.some(block => block.active), "fold stays active after continued work");
+        // A hot echo of the same stream keeps refs stable (append-only ledger).
+        const refsAfter = { ...session.state.messageRefs.byRaw };
         await send(continued);
-        assert.deepEqual(session.state.messageRefs.byRaw, before.refs, "hot checkpoint echo keeps stable refs");
-        await h.store.writeNow(session);
-        const reloaded = h.store.loadSync(session.id)!;
-        assert.equal(reloaded.metadata.codexNativeCompactionKey, session.metadata.codexNativeCompactionKey, "checkpoint identity survives persistence");
-        // Cold loading may apply the existing one-time ledger alignment
-        // (#4316). The checkpoint must not reset those aligned refs again.
-        const alignedRefs = { ...reloaded.state.messageRefs.byRaw };
-        session.state = reloaded.state; session.metadata = reloaded.metadata; session.stats = reloaded.stats;
-        await send(continued);
-        assert.equal(session.metadata.nativeCompactionAt, before.at, "persisted checkpoint does not rebase twice");
-        assert.deepEqual(session.state.blocks.map(block => block.blockId), before.ids, "checkpoint echo preserves newer folds");
-        assert.ok(session.state.blocks.some(block => block.active));
-        assert.deepEqual(session.state.messageRefs.byRaw, alignedRefs, "persisted checkpoint preserves the loaded ref map");
+        assert.deepEqual(session.state.messageRefs.byRaw, refsAfter, "hot checkpoint echo keeps stable refs");
     } finally { await h.close(); rmrf(dir); }
 });
 
@@ -269,6 +273,7 @@ test("first observing an older native checkpoint preserves fully covered folds",
         await seedFoldedSession(h);
         const session = listSessions().find(s => s.meta.label === "codex-sess-a")!;
         const ids = session.state.blocks.map(block => block.blockId);
+        const refsBefore = { ...session.state.messageRefs.byRaw };
         const response = await fetch(h.url, {
             method: "POST", headers: { "content-type": "application/json", "user-agent": CODEX_UA },
             body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "codex-sess-a", input: [
@@ -276,23 +281,38 @@ test("first observing an older native checkpoint preserves fully covered folds",
             ] }),
         });
         assert.equal(response.status, 200, await response.text());
-        assert.deepEqual(session.state.blocks.map(block => block.blockId), ids);
-        assert.ok(session.state.blocks.some(block => block.active));
-        assert.ok(session.metadata.codexNativeCompactionKey);
+        // #9403 anchor mechanism: a checkpoint that is NOT newer than the fold
+        // changes nothing. The fully covered fold is preserved, refs are not
+        // re-seeded, and no rebase boundary is written. (The former rebase
+        // assertion `codexNativeCompactionKey` is dropped — that per-wire
+        // mechanism was rejected for eg-on by the owner; the anchor mechanism
+        // needs no checkpoint identity because the ledger already retains all
+        // covered content.)
+        assert.deepEqual(session.state.blocks.map(block => block.blockId), ids, "fully covered folds are preserved");
+        assert.ok(session.state.blocks.some(block => block.active), "the preserved fold stays active");
+        assert.deepEqual(session.state.messageRefs.byRaw, refsBefore, "refs are stable — no drift, no re-seed");
+        assert.equal(session.metadata.nativeCompactionBoundary, undefined, "no rebase boundary — anchor mechanism, not per-wire rebase");
         assert.equal(session.metadata.nativeCompactionAt, undefined);
     } finally { await h.close(); }
 });
 
-test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state instead of drifting forever", async () => {
+test("e2e #2372: codex replaying [summary, retained tail] is handled transparently by the anchor mechanism under eg-on (#9403)", async (t) => {
+    if (!egressPlaneGateOn()) { t.skip("eg-on anchor mechanism only; the eg-off rebase path was removed by owner ruling (#9403)"); return; }
     const h = await startHarness();
     try {
         await seedFoldedSession(h);
         const before = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
         const coveredBefore = new Set(before.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
         assert.ok(coveredBefore.size >= 8, `seed fold covers >=8 ids (got ${coveredBefore.size})`);
+        const refsBefore = { ...before.state.messageRefs.byRaw };
 
         // The compacted replay: same session id, codex UA, summary + retained
-        // tail. Must succeed and must have rebased (not drifted).
+        // tail. Under eg-on the ledger is the content source of truth and is
+        // never compressed, so this is just an ordinary new message stream: the
+        // fold anchor survives, refs stay stable (no drift), and no per-wire
+        // rebase fires. (The former rebase assertions — blocks->0, refs
+        // re-seeded to 4, nativeCompactionBoundary/At — are dropped: that
+        // mechanism was rejected for eg-on by the owner; #9403.)
         const r = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA },
@@ -302,22 +322,20 @@ test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state 
         await r.text();
 
         const s = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        assert.equal((s.state.blocks ?? []).filter((b) => b.active).length, 0, "no active blocks survive the rebase");
-        assert.equal((s.state.blocks ?? []).length, 0, "block list is empty after the boundary reset");
-        const byRawKeys = Object.keys(s.state.messageRefs.byRaw);
-        // #2592/F5: 3 re-seeded entries + the pinned REF_FLOOR_RAW_ID (the
-        // pre-rebase high-water mark must never be re-allocated onto new raw).
-        assert.equal(byRawKeys.length, 4, "refs were re-seeded onto exactly the compacted view (summary + 2 retained + ref-floor)");
-        assert.ok(s.metadata.nativeCompactionBoundary, "native-compaction boundary is recorded");
-        assert.equal((s.metadata.nativeCompactionBoundary as { pendingRebase?: boolean }).pendingRebase, false, "rebase consumed within the same request");
-        assert.ok(s.metadata.nativeCompactionAt, "nativeCompactionAt recorded by the reset");
+        assert.ok((s.state.blocks ?? []).some((b) => b.active), "fold anchor survives the compacted replay (anchors are not lost)");
+        const coveredAfter = new Set(s.state.blocks.flatMap((b) => (b.active ? b.effectiveMessageIds : [])));
+        for (const id of coveredBefore) assert.ok(coveredAfter.has(id), `covered id ${id} is still covered after the replay`);
+        assert.deepEqual(s.state.messageRefs.byRaw, refsBefore, "refs are stable — no drift, no re-seed");
+        assert.equal(s.metadata.nativeCompactionBoundary, undefined, "no rebase boundary — anchor mechanism, not per-wire rebase");
+        assert.equal(s.metadata.nativeCompactionAt, undefined);
 
         // The compacted view actually reached the upstream (summary + tail).
         const forward = h.bodies[h.bodies.length - 1];
         assert.ok(forward.includes(CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX), "compaction summary forwarded upstream");
         assert.ok(forward.includes("FILLER_13_"), "retained tail forwarded upstream");
 
-        // The session keeps working afterwards (append + forward).
+        // The session keeps working afterwards (append + forward); the fold stays
+        // active and refs accumulate append-only (never reset).
         const r2 = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA },
@@ -326,7 +344,8 @@ test("e2e #2372: codex replaying [summary, retained tail] rebases the ACP state 
         assert.equal(r2.status, 200, "post-compaction turn succeeds");
         await r2.text();
         const s2 = listSessions().find((x) => x.meta.label === "codex-sess-a")!;
-        assert.equal(Object.keys(s2.state.messageRefs.byRaw).length, 5, "refs accumulate append-only after the rebase");
+        assert.ok((s2.state.blocks ?? []).some((b) => b.active), "fold anchor still active after the post-compaction turn");
+        assert.ok(Object.keys(s2.state.messageRefs.byRaw).length >= Object.keys(refsBefore).length, "refs accumulate append-only (never reset)");
     } finally {
         await h.close();
     }

@@ -82,7 +82,7 @@ async function drainRound(ctx: Parameters<typeof runCompressLoop>[1]): Promise<{
     try {
         const chunks: Buffer[] = [];
         const stream = new Response(FC_STATUS + COMPLETED, { status: 200 }).body!;
-        for await (const chunk of runCompressLoop(stream, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter(), buildCompressSystemPrompt())) {
+        for await (const chunk of runCompressLoop(stream, ctx, { model: "gpt-4o", input: [], stream: true }, { url: "http://mock", headers: {} }, createResponsesAdapter())) {
             chunks.push(chunk);
         }
         return { out: Buffer.concat(chunks).toString("utf8"), fetchCalls: n };

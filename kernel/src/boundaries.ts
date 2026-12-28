@@ -1,6 +1,6 @@
 import { activeBlocks, blockById } from "./state.js";
 import { isRenderedSummaryMessage, summaryMessageId } from "./prune.js";
-import { BLOCKED_REF, highestUsedIndex, refToIndex } from "./refs.js";
+import { highestUsedIndex, refToIndex } from "./refs.js";
 import type {
   CompressionBlock,
   CompressionState,
@@ -418,8 +418,9 @@ function inheritedContentIds(
 
 // Ref numbers are assigned in session order and never recycled, so the visible
 // list is an order-preserving subsequence: nearest-by-ref-number ==
-// nearest-by-position. Synthetic summary messages carry no ref and
-// protected ones hold BLOCKED_REF, so both are skipped here. Returns the
+// nearest-by-position. Synthetic summary messages carry no ref and legacy
+// BLOCKED rows (pre-#9575) don't parse to a ref number, so both are skipped
+// here; protected messages carry real refs post-#9575 and are valid candidates. Returns the
 // anchor's stored ref text as well: the phantom-frontier clamp needs it to
 // record the effective endpoint instead of the phantom request.
 function snapToNeighborVisible(
@@ -432,7 +433,7 @@ function snapToNeighborVisible(
   let bestRef: number | null = null;
   for (const [rawId, index] of indexByMessageId) {
     const refText = state.messageRefs.byRaw[rawId];
-    if (!refText || refText === BLOCKED_REF) continue;
+    if (!refText) continue;
     const ref = refToIndex(refText);
     if (ref === null) continue;
     const inFrontier = endpoint === "start" ? ref > refNumber : ref < refNumber;

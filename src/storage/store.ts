@@ -31,8 +31,9 @@ import {
     egressStateRead,
     egressStateView,
     egressRowHighWater,
-    egressFork,
     egressMessageHighWater,
+    egressResolveForkOpSeq as egressResolveForkOpSeqInDb,
+    egressConversationAtOpSeq as egressConversationAtOpSeqInDb,
     EgressStateCorruptError,
     EgressFullTableLoadError,
     type EgressOp,
@@ -46,7 +47,8 @@ import {
     diffBlockSet,
     egressBlockAppend,
     egressBlockView,
-    egressPointFork,
+    egressForkAtOpSeq,
+    KSTATE_CONSTANTS_KEY,
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "./egress-block.js";
@@ -74,6 +76,13 @@ import {
     type EgressUsageEvent,
     type EgressUsageRow,
 } from "./egress-usage.js";
+import {
+    PROXY_STATE_KEY,
+    readProxyState,
+    writeProxyState,
+    writeProxyStateBestEffort,
+    type ProxyStateValue,
+} from "./proxy-state.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
@@ -433,6 +442,11 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** #9438: egress-on sessions mirror the bounded kernel constants into
+     *  session_ext "kstate:constants" at ingest time (the fold-time write in
+     *  egressAppendFoldTurn stays authoritative). Set by planIngest for
+     *  egress-on plans only; absent/empty → no write. */
+    kstateConstants?: Record<string, unknown>;
 }
 
 /** Extension-namespace guards (#3069): keys/namespaces are non-empty
@@ -1333,6 +1347,40 @@ export class UnifiedStore {
         return null;
     }
 
+    /** #9438: the bounded kernel constants get a durable home at EVERY
+     *  unified ingest of an egress-on session — not just at fold time
+     *  (#9151 wrote session_ext "kstate:constants" only atomically with a
+     *  fold). Without this, a persisted-but-never-folded parent forks a
+     *  stateless child: the fork's cold load serves the unified side (the
+     *  #4323 richness rule), which the #9151 kstate gate kept state-poorer,
+     *  silently dropping nudge/stats/terminalStreak/nextRuleId/
+     *  timestampsHighWaterRefSeq/refLedgerAligned. The fold-time write
+     *  (egressAppendFoldTurn) stays authoritative — this only keeps the row
+     *  fresh between folds, in the SAME transaction as the sessions upsert.
+     *  Envelope imports follow the #7156 discipline: a foreign envelope must
+     *  not regress stored lifetime counters (same stats.requests guard as
+     *  the stats_json CASE in the upserts; any missing side → overwrite,
+     *  mirroring SQL's NULL comparison). */
+    private applyKstateConstants(s: SessionRow, input: IngestSessionInput, opts?: { envelopeImport?: boolean }): void {
+        const constants = input.kstateConstants;
+        if (constants === undefined || Object.keys(constants).length === 0) return;
+        if (opts?.envelopeImport === true) {
+            const stored = this.getSessionExt(s.sessionId, KSTATE_CONSTANTS_KEY);
+            if (stored !== null && stored !== undefined && typeof stored === "object") {
+                const requestsOf = (v: unknown): number | null => {
+                    const stats = (v as Record<string, unknown>).stats;
+                    if (stats === null || stats === undefined || typeof stats !== "object") return null;
+                    const n = (stats as Record<string, unknown>).requests;
+                    return typeof n === "number" && Number.isFinite(n) ? n : null;
+                };
+                const storedReq = requestsOf(stored);
+                const incomingReq = requestsOf(constants);
+                if (storedReq !== null && incomingReq !== null && storedReq >= incomingReq) return;
+            }
+        }
+        this.setSessionExt(s.sessionId, KSTATE_CONSTANTS_KEY, constants);
+    }
+
     /** #6785 step 8: row-backed CompressionState fields — one row per field,
      *  upserted only on change (a steady-state flush writes zero rows) and
      *  a row for a row-backed field that becomes undefined is DROPPED (the
@@ -1553,6 +1601,9 @@ export class UnifiedStore {
                     lastIngestedSeq: null,
                     orphansJson,
                 });
+
+            // #9438: the bounded constants ride the same tx (7-table shape).
+            this.applyKstateConstants(s, input, opts);
         });
         return true;
     }
@@ -1929,6 +1980,10 @@ export class UnifiedStore {
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
             this.applyStateFields(s.sessionId, input.stateFields ?? {});
+
+            // #9438: the bounded constants ride the same tx for egress-on
+            // plans (the fold-time write stays authoritative — see planIngest).
+            this.applyKstateConstants(s, input, opts);
 
             // Identity index (#2960 R2.1): claim (namespace, conversation_id)
             // → session_id. ON CONFLICT DO NOTHING — first claimant wins; while
@@ -2981,6 +3036,21 @@ export class UnifiedStore {
         return egressStateRead(this.db, sessionId);
     }
 
+    /** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a
+     *  client anchor {rid?, time?} (rid wins when both). null = stale anchor
+     *  (the fork route fails loud, never silently repositions). */
+    egressResolveForkOpSeq(sessionId: string, anchor: { rid?: number; time?: number }): number | null {
+        return egressResolveForkOpSeqInDb(this.db, sessionId, anchor);
+    }
+
+    /** #9355 op_seq fork: replay the flow prefix (op_seq <= watermark) into a
+     *  view - the conversation as it stood at the fork point. The in-memory
+     *  source for the fork route's child construction (the DB-level child
+     *  state is rebuilt by egressForkAtOpSeq). */
+    egressConversationAtOpSeq(sessionId: string, watermark: number): EgressViewRow[] {
+        return egressConversationAtOpSeqInDb(this.db, sessionId, watermark);
+    }
+
     // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed
     //    eg_debug→egress_debug 2026-11-30) ─────────────────────────────────
     // ONE row per forwarded request: inc_headers = client→bili as received,
@@ -3078,7 +3148,6 @@ export class UnifiedStore {
                 AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
                 AND msgid NOT GLOB 'acp_summary_*'
                 AND msgid NOT GLOB 'acp_turn_sep_*'
-                AND direction <> 'res'
               LIMIT 1`,
         ).get(sessionId);
         return row !== undefined;
@@ -3102,16 +3171,6 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
-    /** Ruling 7439 (fork = whole-table copy): copy the parent's entire egress
-     *  record (flow AND materialized state, every row) to the child session_id
-     *  inside the CALLER's transaction — the child inherits the parent's full
-     *  canonical number space and retired marks, so its next number continues
-     *  where the parent stopped and nothing is ever re-issued across the
-     *  fork. No-op (false) when the parent has no egress rows. */
-    egressForkSession(parentId: string, childId: string): boolean {
-        return egressFork(this.db, parentId, childId) > 0;
-    }
-
     /** #7398: delete the session's egress op-log rows (state AND flow AND
      *  the usage event stream). Egress rows are self-contained (ruling
      *  7439-1: the bytes live in the rows) — there is no content-CAS to
@@ -3125,6 +3184,8 @@ export class UnifiedStore {
             // egress_usage event stream + its materialized stats row.
             egressUsageDelete(this.db, sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, USAGE_STAT_KEY);
+            // #9413: the proxy-state snapshot row rides the same session.
+            this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, PROXY_STATE_KEY);
         });
     }
 
@@ -3153,6 +3214,21 @@ export class UnifiedStore {
         return writeUsageStatsBestEffort(this.db, sessionId, json, log);
     }
 
+    /** #9413: the proxy-state snapshot row (session_ext "bili:state",
+     *  <=512 chars — the usage anchor + self-heal record that the frozen
+     *  eg sessions row cannot carry; the live session is truth, the row is
+     *  a derived fast read re-written on every settlement). */
+    readProxyState(sessionId: string): ProxyStateValue | null {
+        return readProxyState(this.db, sessionId);
+    }
+
+    writeProxyState(sessionId: string, value: ProxyStateValue): void {
+        writeProxyState(this.db, sessionId, value);
+    }
+
+    writeProxyStateBestEffort(sessionId: string, value: ProxyStateValue, log: (msg: string) => void): boolean {
+        return writeProxyStateBestEffort(this.db, sessionId, value, log);
+    }
 
     /** #7577: EGRESS BLOCK LIFECYCLE LOG — the store surface over
      *  src/storage/egress-block.ts (dual table: materialized live block view +
@@ -3167,33 +3243,19 @@ export class UnifiedStore {
         return egressBlockView(this.db, sessionId);
     }
 
-    /** #7577 D5: point fork — copy the parent's egress + block op logs up to
-     *  (and including) FLOW watermark wm to the child (one transaction; the
-     *  child inherits the parent's number space). Block rows are selected by
-     *  their flow_op_seq pointer. wm = egressStateMaxSeq is the whole-copy
-     *  special case. */
-    egressPointForkSession(parentId: string, childId: string, wm: number): boolean {
-        return egressPointFork(this.db, parentId, childId, wm) > 0;
-    }
-
-    /** #7577 (b): tsStamps for an egress-on session is NOT persisted (the
-     *  write path trims it — see ingest.ts KSTATE_TRIM_FIELDS); it is DERIVED
-     *  from the live egress view, where each row's msgid IS the kernel raw
-     *  message id and ts is the first-observed wall clock. Returns null when
-     *  the session has no egress rows (egress-off) or a corrupt log. */
-    egressTsStamps(sessionId: string): Record<string, number> | null {
-        try {
-            const view = egressStateView(this.db, sessionId);
-            const out: Record<string, number> = {};
-            for (const row of view) {
-                if (row.ts !== undefined) out[row.msgid] = row.ts;
-            }
-            return Object.keys(out).length > 0 ? out : null;
-        } catch (err) {
-            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
-            if (err instanceof EgressFullTableLoadError) throw err;
-            return null;
-        }
+    /** #7577 D5 / #9302 / #9355: fork copy — copy the parent's egress + block op logs
+     *  to the child (one transaction). forkOpSeq is the op_seq watermark that defines
+     *  the fork point: null → whole-table copy (fork-to-now); a number W → POINT fork,
+     *  the child inherits the parent's ledger AS IT STOOD AT op_seq W. The flow prefix
+     *  (op_seq <= W) is copied verbatim — the parent's op_seq is dense (#7574), so the
+     *  prefix is contiguous and every I anchor resolves on replay — then the state is
+     *  REGENERATED by replaying that flow (the state tables are live snapshots of the
+     *  flow, ruling 7773 — never cut directly). Historical-fork semantic: W picks an
+     *  exact write-order position, so a fork at W taken BEFORE a compaction fold yields
+     *  the conversation AS IT WAS pre-fold (the fold's D ops live above W and are not
+     *  copied). Block rows align on the same watermark via their flow_op_seq pointer. */
+    egressForkAtOpSeqSession(parentId: string, childId: string, forkOpSeq: number | null): boolean {
+        return egressForkAtOpSeq(this.db, parentId, childId, forkOpSeq) > 0;
     }
 
     /** Delete the session's block op-log rows (state AND flow). Runs inside
@@ -5254,7 +5316,7 @@ export class UnifiedStore {
      *  so neither ledger rows nor a half-initialized child survive failure.
      *  An unmirrored parent with initial still creates that snapshot and
      *  returns true, without inventing ledger lineage or copied rows. */
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): boolean {
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkOpSeq?: number | null): boolean {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         return this.db.transaction(() => {
@@ -5275,7 +5337,10 @@ export class UnifiedStore {
                     // A legacy-only parent has no ledger to clone. Still
                     // create the prepared child atomically rather than
                     // falling back to an unchecked upsert after releasing
-                    // this transaction.
+                    // this transaction. #9302: completeLog below is a no-op
+                    // here — nothing was copied, so the historian sweep has
+                    // nothing to retire (the main path uses {} for the same
+                    // reason: the fork child's plan is its complete log).
                     if (!initial) return false;
                     if (!this.ingestSession(initial, undefined, { completeLog: true })) throw new Error("cloneSessionRows: initial child ingest failed");
                     return true;
@@ -5319,16 +5384,16 @@ export class UnifiedStore {
                     .prepare(
                         `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
                          SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                         WHERE session_id = ? AND seq <= ?`,
+                         WHERE session_id = ?`,
                     )
-                    .run(childId, parentId, throughSeq);
+                    .run(childId, parentId);
                 this.db
                     .prepare(
                         `INSERT INTO message_media (session_id, seq, media_hash)
                          SELECT ?, seq, media_hash FROM message_media
-                         WHERE session_id = ? AND seq <= ?`,
+                         WHERE session_id = ?`,
                     )
-                    .run(childId, parentId, throughSeq);
+                    .run(childId, parentId);
                 // One refcount bump per COPIED ROW — the same discipline as the
                 // insert path (putContent per landed row) and every release path
                 // (deleteSession/gc/retire release per row). DISTINCT here
@@ -5348,24 +5413,27 @@ export class UnifiedStore {
                     .all(childId) as Record<string, unknown>[];
                 for (const row of media) this.putContentRef(row.h as string);
             }
-            // Ruling 7439 (fork = whole-table copy): the egress op log is
-            // self-contained (bytes + canonical numbers in its own tables),
-            // so the fork copies BOTH tables wholesale in this same
-            // transaction — the child inherits the parent's full number
-            // space and retired marks, nothing is re-issued across the
-            // fork, and no other logic changes. No-op when the parent has
-            // no egress rows (proxy-mode / egress-off sessions).
-            // #7577 (dual clocks, owner ruling 2026-11-24): the watermark is
-            // the FLOW clock (egressStateMaxSeq — the flow table keeps its
-            // exclusive number pool). The point fork copies ALL FOUR tables
-            // (egress_state, egress_flow, egress_block_state, egress_block_flow):
-            // block rows align on wm via their flow_op_seq pointer, so the
-            // child inherits the parent's block set as of that flow point.
-            this.egressPointForkSession(parentId, childId, this.egressStateMaxSeq(parentId));
-            // #7658: record the egress fork point next to the (often NULL)
-            // unified fork_point_seq — the FLOW watermark the four tables
-            // were copied at. NULL when the parent has no egress rows.
-            const egressWatermark = this.egressStateMaxSeq(parentId) > 0 ? this.egressStateMaxSeq(parentId) : null;
+            // #7577 (dual clocks, owner ruling 2026-11-24) / #9302 / #9355: the fork
+            // copies the parent's egress ledger up to the fork point. forkOpSeq is the
+            // op_seq watermark that defines it; null/undefined → whole-table copy
+            // (fork-to-now, or an egress-off parent). egressForkAtOpSeq copies the flow
+            // prefix (op_seq <= W) verbatim and REGENERATES the child's state by replay
+            // (the parent's op_seq is dense #7574, so the prefix is contiguous and every
+            // I anchor resolves). Historical-fork semantic: W picks an exact write-order
+            // position, so a fork at W taken before a compaction fold yields the
+            // conversation as it was pre-fold. Block rows align on the same watermark.
+            const parentEgressMax = this.egressStateMaxSeq(parentId);
+            const cutForkOpSeq = forkOpSeq ?? null;
+            this.egressForkAtOpSeqSession(parentId, childId, cutForkOpSeq);
+            // #7658: record the egress fork point next to the (often NULL) unified
+            // fork_point_seq — the FLOW op_seq at which the copied prefix completes
+            // (the fork point for a point cut; the parent's high water for a
+            // whole-copy). NULL when the parent has no egress rows. For a point cut
+            // the child's own flow I-MAX(op_seq) IS that completion point.
+            const forkWatermark = cutForkOpSeq !== null
+                ? (this.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND row_type = 'I'").get(childId) as { m: number }).m
+                : parentEgressMax;
+            const egressWatermark = parentEgressMax > 0 ? forkWatermark : null;
             this.db
                 .prepare(
                     `INSERT INTO sessions (session_id, created_at, updated_at, parent_session_id, fork_point_seq, fork_egress_watermark)
@@ -5383,7 +5451,7 @@ export class UnifiedStore {
                     throughSeq,
                     egressWatermark,
                 );
-            if (initial && !this.ingestSession(initial, undefined, { completeLog: true })) throw new Error("cloneSessionRows: initial child ingest failed");
+            if (initial && !this.ingestSession(initial, undefined, {})) throw new Error("cloneSessionRows: initial child ingest failed");
             return true;
         });
     }

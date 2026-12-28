@@ -1,12 +1,12 @@
-// #7574 (review of PR #6785), end to end with a live proxy. The single
-// egress channel change (2026-12-18) removed the proxy/idless authority
-// lane: ONLY the pinned plugin lane arms the egress authority now. A plain
-// (anonymous proxy / idless) session is record-only again — a damaged log
-// does NOT cost its turn (the record degrades to the client's bytes) and it
-// is never latched. The pinned plugin lane keeps ruling 7439-5 (never
-// silently serve from client bytes): a damaged log costs the turn. What
-// #7574 pinned still holds for the authority lane: the operator has a way
-// out — `GET /__bili/egress/latches` lists the stuck sessions,
+// #7574 (review of PR #6785), end to end with a live proxy. #8964
+// (2026-12-20) unified plugin and proxy onto the same egress seam: BOTH the
+// pinned plugin lane AND the plain (anonymous proxy / idless) lane are
+// authority lanes — ruling 7439-5 (never silently serve from client bytes)
+// holds for both, so a damaged op-log costs the turn on either and the
+// session latches. (The 2026-12-18 single-channel change had demoted the
+// proxy lane to record-only; #8964 reversed that.) What #7574 pinned still
+// holds for the authority lanes: the operator has a way out —
+// `GET /__bili/egress/latches` lists the stuck sessions,
 // `POST /__bili/egress/reset` drops the damaged log, and the next turn
 // starts a fresh one from the client's conversation.
 
@@ -54,11 +54,19 @@ test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the 
             req.on("data", () => undefined);
             req.on("end", () => {
                 res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({
-                    id: "chatcmpl-test", object: "chat.completion", model: MODEL,
-                    choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
-                    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-                }));
+                // The mock must answer in the wire's OWN shape: the anthropic
+                // lane parses an anthropic message body, the OpenAI lane a
+                // chat.completion. A cross-wire body is not parsed and the turn
+                // is never recorded (#9434: the plain anthropic turn used to get
+                // a chat.completion and silently recorded nothing).
+                const body = (req.url ?? "").includes("/v1/messages")
+                    ? { id: "msg_test", type: "message", role: "assistant", model: MODEL,
+                        content: [{ type: "text", text: "ok" }], stop_reason: "end_turn",
+                        usage: { input_tokens: 10, output_tokens: 5 } }
+                    : { id: "chatcmpl-test", object: "chat.completion", model: MODEL,
+                        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+                        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } };
+                res.end(JSON.stringify(body));
             });
         });
         upstream.listen(0, "127.0.0.1");
@@ -136,11 +144,10 @@ test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the 
             }
         };
 
-        // 1. a plain (anonymous proxy / idless) session on the anthropic wire:
-        //    the single-channel change REMOVED the proxy authority lane — it is
-        //    record-only now. A damaged op-log does NOT cost the turn (the
-        //    record degrades to the client's bytes) and the session is never
-        //    latched. Only the pinned plugin lane below is an authority lane.
+        // 1. a plain (anonymous proxy / idless) session on the anthropic wire.
+        //    #8964 (2026-12-20) put the proxy lane back on the authority seam,
+        //    so a damaged op-log costs the turn here too and the session latches
+        //    — the same operator path as the plugin lane below recovers it.
         const a1 = await postAnthropic("an-plain", [msg("user", 0)]);
         assert.equal(a1.status, 200, `plain anthropic turn (got ${a1.status}: ${a1.text.slice(0, 200)})`);
         await settle("an-plain");
@@ -148,14 +155,14 @@ test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the 
         await corrupt("an-plain");
         logs.length = 0;
         const a2 = await postAnthropic("an-plain", [msg("user", 0), msg("assistant", 1), msg("user", 2)]);
-        assert.equal(a2.status, 200, `the record-only plain turn is NOT cost by a damaged log — the proxy authority channel is gone (got ${a2.status}: ${a2.text.slice(0, 200)})`);
-        assert.ok(!logs.some((l) => l.includes("an-plain") && l.includes("refusing to run on client bytes")), "no authority refusal — the plain lane is record-only, not an authority lane");
+        assert.notEqual(a2.status, 200, `the plain turn on a damaged log is cost too — the proxy lane is an authority lane again (#8964) (got ${a2.status}: ${a2.text.slice(0, 200)})`);
         const list0 = await admin("GET", "/__bili/egress/latches");
         assert.equal(list0.status, 200);
-        assert.deepEqual(list0.json.latched.map((l: { sessionId: string }) => l.sessionId), [], "the record-only plain session is never latched");
+        assert.deepEqual(list0.json.latched.map((l: { sessionId: string }) => l.sessionId), ["an-plain"], "the plain session latches like the plugin lane");
 
-        // 1b. the operator can still reset the plain session's damaged log:
-        //     the rows are dropped and the record-only lane keeps recording.
+        // 1b. the operator resets the plain session's damaged log: the rows are
+        //     dropped and the lane rebuilds a fresh log from the client's
+        //     conversation (same operator path as the plugin lane).
         const resetPlain = await admin("POST", "/__bili/egress/reset", { sessionId: "an-plain" });
         assert.equal(resetPlain.status, 200, JSON.stringify(resetPlain.json));
         assert.deepEqual(resetPlain.json, { ok: true, hadLog: true, sessionLoaded: true });
@@ -164,7 +171,7 @@ test("#7574 a damaged op log costs the turn on the plugin (authority) lane; the 
         const a3 = await postAnthropic("an-plain", [msg("user", 0), msg("assistant", 1), msg("user", 2)]);
         assert.equal(a3.status, 200, `the plain turn after the reset succeeds (got ${a3.status}: ${a3.text.slice(0, 200)})`);
         await settle("an-plain");
-        assert.ok(flowRows("an-plain") >= 1, "the record-only lane keeps recording after the reset");
+        assert.ok(flowRows("an-plain") >= 1, "the lane keeps recording after the reset");
 
         // 2. a pinned session: the log IS its authority — the turn fails and
         //    the session shows up on the operator's list.

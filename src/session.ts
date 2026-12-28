@@ -1,4 +1,4 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, summaryBlockIdOf, type CompressionState, type Config, type CoreMessage, type NudgeDecision } from "acp-kernel";
+import { BLOCKED_REF, assignRefs, createInitialState, defaultConfig, highestUsedIndex, indexToRef, summaryBlockIdOf, type CompressionState, type Config, type CoreMessage, type NudgeDecision } from "acp-kernel";
 import type { EgressViewRow } from "./storage/egress-state.js";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
@@ -1511,13 +1511,13 @@ const publishingForks = new Set<string>();
 
 // #4942: async — the existence probe must reach the DB on network storage
 // backends, or a fork could silently clobber a DB-only child row.
-export async function publishForkSession(session: Session, parentId: string): Promise<void> {
+export async function publishForkSession(session: Session, parentId: string, forkOpSeq?: number | null): Promise<void> {
     if (publishingForks.has(session.id)) throw new Error("child fork publication in progress");
     if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
     publishingForks.add(session.id);
     try {
         makeResidentRoom(sessionWeight(session));
-        await getStore().persistForkSession(parentId, session);
+        await getStore().persistForkSession(parentId, session, forkOpSeq);
         session.persisted = getStore().enabled;
         sessions.set(session.id, session);
     } finally {
@@ -1715,6 +1715,7 @@ export function markDirty(session: Session): void {
 
 /**
  * #9004: write the egress plane's booked carrier rid back onto the block.
+ * #9514: AND issue the carrier its ref AT RECORD TIME.
  *
  * The fold books the summary carrier (acp_summary) with a fresh rid; the
  * kernel re-renders that carrier every turn from the block's stored summary.
@@ -1723,18 +1724,31 @@ export function markDirty(session: Session): void {
  * so the record leg binds the carrier BY RID ALONE — the carrier's msgid-keyed
  * lookup (#9016's last one) is retired; the carrier is an ordinary flow row.
  *
+ * The kernel's ref invariant is universal: every message the ledger records
+ * gets ref m<rid> (refs.ts ledgerSeq channel). The fold turn's own kernel
+ * pass cannot number the carrier — prune renders it AFTER assignRefs — so
+ * before #9514 its ref only existed after a later full-pass ledgerView scan,
+ * and the fork/snapshot paths papered over the gap with a permanent null ref
+ * (a hole in the child's ref space, and a type-based special case at every
+ * consumer). Here the ref is issued the moment the row is recorded: the same
+ * kernel allocator, the same m<rid> numbering, keyed by the carrier's msgid
+ * handle (acp_summary_bN) exactly as stampFlowNumbers leaves it. No consumer
+ * needs a type special case any more: byRaw[msgid] IS the carrier's ref.
+ *
  * Called after every recordEgressTurn that can book a carrier: the fold that
  * creates the block, and the main turn that first records a legacy block's
  * carrier (pre-carrierRid blocks book fresh, then get backfilled here). The
  * view is the (projected or stamped) ledger view recordEgressTurn returns;
  * each acp_summary row carrying a rid names its block via summaryBlockIdOf
  * (msgid). Idempotent — a block whose carrierRid already equals the booked rid
- * is left untouched, so repeat turns are no-ops.
+ * and a carrier whose ref already equals m<rid> are left untouched, so repeat
+ * turns are no-ops.
  */
 export function syncCarrierRidsFromLedger(session: Session, view: readonly EgressViewRow[]): void {
     if (view.length === 0) return;
     const byId = new Map(session.state.blocks.map((b) => [b.blockId, b] as const));
     let changed = false;
+    const carrierRows: { msgid: string; rid: number }[] = [];
     for (const row of view) {
         if (row.type !== "acp_summary" || typeof row.rid !== "number" || row.rid < 1) continue;
         const blockId = summaryBlockIdOf(row.msgid);
@@ -1742,6 +1756,43 @@ export function syncCarrierRidsFromLedger(session: Session, view: readonly Egres
         const block = byId.get(blockId);
         if (block !== undefined && block.carrierRid !== row.rid) {
             block.carrierRid = row.rid;
+            changed = true;
+        }
+        carrierRows.push({ msgid: row.msgid, rid: row.rid });
+    }
+    // #9514: record-time ref issuance. The invariant is unconditional —
+    // byRaw[handle] === m<rid> for every live carrier row. A held binding
+    // that disagrees means the carrier was re-booked at a new rid (the #9004
+    // test's re-fold shape): retire the stale binding (tombstone the old ref
+    // so the deadRef machinery treats it as what it is — a BLOCKED binding
+    // never entered byRef, so there is nothing to tombstone there) and
+    // re-issue below.
+    const refs = session.state.messageRefs;
+    const pending: { msgid: string; rid: number }[] = [];
+    for (const c of carrierRows) {
+        const held = refs.byRaw[c.msgid];
+        if (held === undefined) {
+            pending.push(c);
+            continue;
+        }
+        if (held !== indexToRef(c.rid)) {
+            delete refs.byRaw[c.msgid];
+            if (held !== BLOCKED_REF) {
+                delete refs.byRef[held];
+                const dead = new Set(session.state.deadRefs ?? []);
+                dead.add(held);
+                session.state.deadRefs = [...dead].sort();
+            }
+            pending.push(c);
+        }
+    }
+    if (pending.length > 0) {
+        const refResult = assignRefs(
+            pending.map((c): CoreMessage => ({ id: c.msgid, role: "system", contentType: "text", text: "", ledgerSeq: c.rid })),
+            { existing: refs, nextIndex: highestUsedIndex(refs) + 1, egressPlaneOn: true },
+        );
+        if (refResult.newlyAssigned > 0) {
+            session.state.messageRefs = refResult.map;
             changed = true;
         }
     }

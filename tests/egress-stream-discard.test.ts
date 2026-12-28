@@ -331,20 +331,38 @@ test("readable malformed anchor (close-tag mismatch) in a server-reply element: 
     // would slide - this asserts full retention, giving the check teeth.
     const Q = String.fromCharCode(34);
     const malformed = "<bili-anchor rid=" + Q + "8" + Q + "></not-the-close-tag>";
+    // #9506: a genuine server-reply element carries the record-time res stamp;
+    // the malformed anchor coexists in the same content (it is V_SKIP'd, never a
+    // slide target). The anchor-lost fork arms from the reply's res stamp, NOT
+    // from the element's role — a bare assistant turn with neither stamp nor
+    // tool call is a CLIENT turn and must not fork (#9506).
+    const replyContent = acpTag(indexToRef(7), 1, "assistant", undefined, "res") + NL + malformed;
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
-        { role: "assistant", content: malformed },
+        { role: "assistant", content: replyContent },
         { role: "user", content: "third" },
     ]);
     const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
     assert.equal(streamed.residentBytes, streamed.decompressedBytes,
         "V_SKIP anchor never slides -> full retention");
     const scan = scanStreamed(streamed);
+    // #9496 / #9506: the malformed close tag is still V_SKIP'd (never a slide
+    // target -> full retention above is unchanged), but a GENUINE model-reply
+    // element IS present (it carries the res stamp), so the probe arms an
+    // ANCHOR-LOST fork at it instead of returning null. The fork comes from the
+    // reply's res stamp (#9506: stamped text reply OR tool call), NOT the
+    // malformed anchor and NOT the element's bare role; the ledger still rules
+    // the end-to-end parse (no issued anchor -> tryAssembleIncrView returns
+    // undefined -> caller full-parses), pinned in egress-anchor-9036.test.ts.
     const probe = probeStreamedBody(scan, streamed, "openai", baseGate({}));
-    assert.equal(probe, null, "probe null (malformed close tag is not armed)");
+    assert.ok(probe !== null, "#9506: a genuine (stamped) model-reply element arms an anchor-lost fork");
+    assert.equal(probe!.hit.anchorLost, true);
+    assert.equal(probe!.hit.anchorIndex, 2, "fork at the assistant (stamped + malformed-anchor) element");
+    assert.equal(probe!.hit.anchorLostRid, 7, "the fork's res stamp names its ledger rid");
     const legacy = probeIncrResend({ gate: baseGate({}), bodyText: bodyStr, gateOn: true });
-    assert.equal(legacy, null, "legacy probe agrees (no well-formed anchor)");
+    assert.ok(legacy !== null, "legacy probe agrees (#9496 anchor-lost fork)");
+    assert.equal(legacy!.hit.anchorLost, true);
     streamed.dispose();
 });
 
@@ -490,6 +508,34 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", hasIdentity: true }));
     assert.ok(probe !== null, "google probe arms");
     assert.equal(probe!.hit.anchorRid, 7);
+    streamed.dispose();
+});
+
+test("responses bare reasoning element: the discard role-gate mirror accepts it (#9470)", async () => {
+    // The two accept-set mirrors (egress-incremental anchorElementIsServerReply
+    // + body-stream DiscardController.elementIsServerReply) must stay in
+    // lockstep: a bare {type:"reasoning"} input item has NO role — only the
+    // type gate can accept it, on either side. This pins the body-stream side
+    // (the probe side is pinned in issue9470-anchor-reasoning.test.ts).
+    const input = [
+        { role: "user", content: "SYS" },
+        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { type: "reasoning", summary: [{ type: "summary_text", text: resContent(7, "world") }] },
+        { role: "user", content: "third" },
+    ];
+    const bodyStr = JSON.stringify({ model: "test-model", input });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }), "responses");
+    assert.equal(streamed.body.discardedBody, true, "responses+header: the reasoning element arms the discard (type-gate mirror)");
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "responses", baseGate({ protocol: "responses", hasIdentity: true }));
+    assert.ok(probe !== null, "responses probe arms on the reasoning-carried anchor");
+    assert.equal(probe!.hit.anchorRid, 7);
+    // The reasoning element itself survived the slide (readable at chunk
+    // granularity); the 1MiB pad below it was discarded.
+    const v = scan.view!;
+    assert.equal(streamed.body.sliceText(v.messageSpans[2].start, v.messageSpans[2].end), bodyStr.slice(v.messageSpans[2].start, v.messageSpans[2].end), "reasoning element readable (chunk granularity)");
+    assert.throws(() => streamed.body.sliceText(v.messageSpans[1].start, v.messageSpans[1].end), DiscardedBodyError, "pad discarded");
     streamed.dispose();
 });
 

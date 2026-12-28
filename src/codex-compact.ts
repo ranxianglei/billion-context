@@ -98,6 +98,39 @@ export function hasCompactionTrigger(input: unknown): boolean {
 // silently wrong).
 export const CODEX_COMPACT_PROMPT_ANCHOR = "You are performing a CONTEXT CHECKPOINT COMPACTION.";
 
+/** Flatten a Responses message content field (string | parts array) into text.
+ *  Only text-bearing parts count; images/files contribute nothing. */
+function messageItemText(content: unknown): string | undefined {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return undefined;
+    const parts: string[] = [];
+    for (const part of content) {
+        const p = part as { type?: unknown; text?: unknown } | null;
+        if (p && typeof p === "object" && typeof p.text === "string" &&
+            (p.type === "input_text" || p.type === "output_text" || p.type === "text" || p.type === undefined)) {
+            parts.push(p.text);
+        }
+    }
+    return parts.length > 0 ? parts.join("") : undefined;
+}
+
+// True when the LAST message item in input[] is a user message opening with
+// the built-in auto-compact template. Scanning backwards keeps mid-history
+// quotes out: only the final user message can be the live compaction turn
+// (the template is recorded as the last input item before the request is
+// sent). A trailing non-user message (assistant/developer) disqualifies.
+export function hasCompactionPrompt(input: unknown): boolean {
+    if (!Array.isArray(input)) return false;
+    for (let i = input.length - 1; i >= 0; i--) {
+        const item = input[i] as { type?: unknown; role?: unknown; content?: unknown } | undefined;
+        if (!item || typeof item !== "object" || item.type !== "message") continue;
+        if (item.role !== "user") return false;
+        const text = messageItemText(item.content);
+        return typeof text === "string" && text.trimStart().startsWith(CODEX_COMPACT_PROMPT_ANCHOR);
+    }
+    return false;
+}
+
 // #2372: codex's LOCAL auto-compaction (rollout event type:"compacted") never
 // transits the proxy — no compaction_trigger item, no /responses/compact
 // call. The proxy only sees the aftermath: the next request replays
@@ -105,18 +138,6 @@ export const CODEX_COMPACT_PROMPT_ANCHOR = "You are performing a CONTEXT CHECKPO
 // this fixed header (codex-rs core-coder); versioned here like the dsh
 // instruction prefix (#970) — the drift test pins the exact bytes.
 export const CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX = "Another language model started to solve this problem and produced a summary";
-
-// The #2372 signature is TWO content signals together: this template heading
-// a resent message AND the fold coverage decimated below. Either alone is
-// ambiguous (a user pasting template text, or ordinary #1195 churn); together
-// they mean codex replaced the folded head locally and the ACP substrate must
-// rebase onto the compacted view. 8 ≈ the resume-prefix floor; the majority
-// arm keeps small tail-only gaps (client deletion, #1195) out.
-export const CODEX_LOCAL_COMPACTION_MIN_MISSING = 8;
-
-export function carriesCodexLocalCompactionSummary(msgs: readonly { text?: unknown }[]): boolean {
-    return msgs.some((m) => typeof m.text === "string" && m.text.startsWith(CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX));
-}
 
 // Recognize a compaction item WE generated (id prefix or sentinel in the blob).
 // Codex echoes it back in the next request; stripping it keeps the summary

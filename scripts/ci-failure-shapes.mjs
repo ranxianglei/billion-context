@@ -15,7 +15,12 @@
 //                      `error: 'test failed'`: the child DIED silently (OOM kill,
 //                      worker death, race exit under concurrency) and node --test
 //                      collapsed it to one file-level entry with zero subtests.
-//                      Recoverable via isolated re-run + one full retry (#3029).
+//                      Recoverable via isolated re-run + one full retry (#3029)
+//                      — UNLESS every isolated re-run reproduced (or re-hung),
+//                      which fails hard WITHOUT the retry: a deterministic break
+//                      re-fails on the retry, so the second full shard window
+//                      only re-proves what the isolated re-runs already showed
+//                      (allIsolatedRunsDeterministic).
 //   'cancelled-drain'— TAP tail says fail=0 but cancelled>0: every loss is an
 //                      event-loop-drain cancellation ("Promise resolution is still
 //                      pending but the event loop has already resolved"). ZERO
@@ -290,4 +295,29 @@ export function describeRetryOutcome(verdict) {
         return `retry produced ${c.fail} concrete assertion failure(s) -> genuine failure, not a flake`;
     }
     return "retry failed without a recognizable TAP failure shape -> genuine failure, not a flake";
+}
+
+// The swallowed path's serial isolated re-runs are the ONLY evidence the runner
+// gets about WHY a file died (the phase TAP carries just 'test failed'). They
+// used to be purely informational — the bounded full-phase retry fired
+// unconditionally afterwards, so a deterministically broken shard paid a SECOND
+// full shard window (~7 min at 322 files; observed 2026-12-27: every red
+// windows leg paid it after its own diagnostics had printed REPRODUCED for all
+// ~30 files). This gate closes that hole: when EVERY isolated re-run reproduces
+// (nonzero exit) or re-hangs (watchdog; a re-run that exited 0 is a PASS even
+// if the watchdog fired racing a clean exit), the retry can only reproduce the
+// same failures -> fail hard WITHOUT it. Any PASSED file (load-dependent flake
+// candidate), spawn error (code -1, the file never ran), or signal kill outside
+// the watchdog stays inconclusive and KEEPS the bounded retry — the retry may
+// still go green. Both directions asserted in tests/ci-runner-failure-shapes.test.ts.
+export function allIsolatedRunsDeterministic(results) {
+    if (!Array.isArray(results) || results.length === 0) return false;
+    return results.every((r) => {
+        if (r === null || typeof r !== "object") return false;
+        // Hung again in isolation. The code guards exclude the watchdog/exit
+        // race where the child exited 0 just as the watchdog fired — a re-run
+        // that exited clean is a PASS, never a deterministic break.
+        if (r.watchdog?.stalled === true && r.code !== 0 && r.code !== -1) return true;
+        return typeof r.code === "number" && r.code !== 0 && r.code !== -1;
+    });
 }

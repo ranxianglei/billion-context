@@ -11,12 +11,13 @@ import { responsesToCoreWithToolImages as responsesToCore, patchResponsesInputWi
 import { imageTokensInParsedBody } from "../src/image-tokens.ts";
 import { imagePlaceholders } from "../src/image-note.ts";
 import { createResponsesAdapter } from "../src/loop/adapter-responses.ts";
-import { startServer } from "../src/server.ts";
+import { startServer, isPreflightFailFast } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { getSession, listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { makeFoldHarness } from "./helpers/preflight-fold.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -73,7 +74,7 @@ test("#4767: full encoding preserves one multi-image carrier instead of repeatin
         const projection = responsesToCore(body);
         assert.deepEqual(coreToResponses(projection.msgs, projection.customToolCallIds), body.input);
         for (const textProtocol of [false, true]) {
-            const request = createResponsesAdapter(textProtocol).buildRequest(projection.msgs, "", body);
+            const request = createResponsesAdapter(textProtocol).buildRequest(projection.msgs, body);
             assert.deepEqual((request.input as ResponseInputItem[]).filter((item) => item.role === "user"), body.input);
         }
     }
@@ -181,7 +182,7 @@ test("Responses rebuild patches tool text without losing images, metadata, or fo
         assert.deepEqual(patchResponsesInput(projection, updated), expected);
         assert.deepEqual(coreToResponses(updated, projection.customToolCallIds), expected);
         for (const layout of [projection, undefined]) {
-            const request = createResponsesAdapter(false, layout).buildRequest(updated, "instructions", body);
+            const request = createResponsesAdapter(false, layout).buildRequest(updated, body);
             const rebuilt = (request.input as ResponseInputItem[]).filter((item) => item.type === type);
             assert.deepEqual(rebuilt, expected);
         }
@@ -257,8 +258,31 @@ async function testProxy(window: number, run: (url: string, forwarded: RequestBo
 }
 
 test("a persisted partial compression block keeps its summary, correct live image and archived original on raw resends", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "bili-partial-block-"));
-    let store = new SessionStore({ enabled: true, dir });
+    // #9443: the fold below is built from a fresh `responsesToCore` projection (content-hash
+    // ids) and its range refs are resolved through `session.state.messageRefs.byRaw`. With the
+    // egress plane ON (default), the proxy stamps session messages as r<rid>, so the fresh
+    // projection's h_ ids never match the session's r<rid> keys and the range can't resolve
+    // (blocksCreated=0). The semantics under test — a persisted partial block keeping its
+    // summary, live image and archived original across resends — are gate-agnostic, so pin the
+    // plane OFF to put both sides in the h_ id space (test isolation; the plane-OFF pin is a
+    // supported config, cf. issue9501-fold-d-retire-wire-path.test.ts).
+    const prevEgressPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    // #9437 review-m4 pattern: restore the plane pin even if setup throws after the env write,
+    // so it can never leak into the rest of this file's tests.
+    const restoreEgressPlane = (): void => {
+        if (prevEgressPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevEgressPlane;
+    };
+    let dir!: string;
+    let store!: SessionStore;
+    try {
+        dir = mkdtempSync(join(tmpdir(), "bili-partial-block-"));
+        store = new SessionStore({ enabled: true, dir });
+    } catch (err) {
+        restoreEgressPlane();
+        throw err;
+    }
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const a = { type: "input_image", image_url: `data:image/png;base64,${png}`, detail: "low" };
     const b = { type: "input_image", image_url: `data:image/png;base64,${png}`, detail: "high" };
@@ -327,6 +351,7 @@ test("a persisted partial compression block keeps its summary, correct live imag
             await send(); check();
         }, store);
     } finally {
+        restoreEgressPlane();
         await store.closeQuietlyAsync();
         rmSync(dir, { recursive: true, force: true });
     }
@@ -364,25 +389,38 @@ test("host Responses path forwards tool screenshots without false preflight, in 
 });
 
 test("host preflight includes notes for mixed and image-only tool outputs without sending base64 to the summary model", async () => {
-    await testProxy(10_000, async (url, forwarded, summaries) => {
-        const input = screenshotItems();
-        for (let i = 0; i < 13; i++) {
-            input.push({ type: "message", role: i % 2 === 0 ? "assistant" : "user", content: `Diagnostic record ${i}. ${`MARKER_${i}_content_`.repeat(250)}` });
-        }
-        const response = await fetch(url, {
-            method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ model: "image-test", stream: true, session_id: "tool-image-summary", input }),
-        });
-        assert.equal(response.status, 200);
-        await response.text();
-        assert.ok(summaries.length > 0, "genuine text pressure triggers preflight");
-        const summaryInput = summaries.map((body) => JSON.stringify(body)).join("\n");
-        // #1995: summary notes now carry the ref ("... · mNNNNN") so the fold's
-        // own text points at the decompress imageRef restore channel.
+    // #9437: egress is default-ON, so a plain e2e request ALWAYS latches the
+    // session and preflight skips the fold by design. Drive the fold gate
+    // directly over a NON-latched session: genuine text pressure must trigger
+    // preflight, the summary model must receive image notes (never base64), and
+    // the turn must still forward once the fold lands.
+    const input = screenshotItems();
+    for (let i = 0; i < 13; i++) {
+        input.push({ type: "message", role: i % 2 === 0 ? "assistant" : "user", content: `Diagnostic record ${i}. ${`MARKER_${i}_content_`.repeat(250)}` });
+    }
+    const bodyObj = { model: "image-test", stream: true, store: false, session_id: "tool-image-summary", input, max_output_tokens: 1024 };
+    const projection = responsesToCore(bodyObj, {});
+    const h = await makeFoldHarness({
+        messages: projection.msgs,
+        mode: "overflow",
+        protocol: "responses",
+        model: "image-test",
+        fixedWindow: 10_000,
+        wireBodyFor: (msgs) => JSON.stringify({ ...bodyObj, input: patchResponsesInput(projection, msgs) }),
+        preparedExtra: { responsesProjection: projection },
+    });
+    try {
+        const outcome = await h.run();
+        assert.ok(!isPreflightFailFast(outcome), "the fold recovers the window and the turn forwards");
+        assert.ok(h.summaryCalls() > 0, "genuine text pressure triggers preflight");
+        const summaryInput = h.summaryRequests.join("\n");
+        // #1995: summary notes carry the ref ("... · mNNNNN") so the fold's own
+        // text points at the decompress imageRef restore channel.
         assert.equal((summaryInput.match(/\[image: png 2048x1152 · m\d+\]/g) ?? []).length, 2);
         assert.ok(summaryInput.includes("The screenshot shows a failure."));
         assert.ok(!summaryInput.includes("data:image"));
         assert.ok(!summaryInput.includes(imageUrl.slice(22, 80)));
-        assert.equal(forwarded.length, 1);
-    });
+    } finally {
+        await h.teardown();
+    }
 });

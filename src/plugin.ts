@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, isRenderedSummaryMessage, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, indexToRef, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -8,13 +8,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
-import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
-import { EgressFullTableLoadError } from "./storage/egress-state.js";
-import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, reasoningBlankRidsFromRefs } from "./server/egress-lane-io.js";
-import { renderAnchorTag } from "./server/egress-anchor.js";
-import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
-import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
+import { EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressFullTableLoadError, EgressStateCorruptError } from "./storage/egress-state.js";
+import { stampFlowNumbers } from "./server/egress-lane-io.js";
+import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { egressOpLogSource } from "./egress-fold-booking.js";
+export { egressOpLogSource };
+export { dropRedundantFoldCarriers } from "./egress-fold-booking.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
@@ -25,10 +25,10 @@ import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
-import { buildMessageItemSequence } from "./loop/adapter-responses.js";
+import { buildMessageItemSequence, buildReasoningItemSequence } from "./loop/adapter-responses.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilterGated, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, tagEchoStripArmed, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
@@ -37,7 +37,7 @@ import type { TruncationDiag } from "./stream-error.js";
 import { recordAttributionReport } from "./server/attribution-status.js";
 import type { HandoffReply } from "./server/handoff-response.js";
 import { captureHandoffJson, HANDOFF_REPLY_MAX_BYTES } from "./server/handoff-response.js";
-import { prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
+import { appendAnchorToWire, prependAcpTagToWire, prependResponsesTextTag, shiftResponsesCitation } from "./server/acp-tag-wire.js";
 
 /** #2328 Q2: what the pipes know about the upstream HTTP response whose body
  *  they are piping — threaded in by server.ts so the truncation diag can cite
@@ -72,6 +72,7 @@ function tailLooksTerminal(tail: string, protocol: WireProtocol | "responses"): 
         /"type"\s*:\s*"response\.(?:completed|failed|incomplete)"/.test(tail);
 }
 import { degenerateTurnWarning, endsWithAnnouncement, endsWithDraftClose, requestExpectsProseSummary } from "./degenerate-turn.js";
+import { noteZeroOutputTurn, clearZeroOutputTurn } from "./session-self-heal.js";
 import { getChangelog, latestChangelog, warmChangelogOnce } from "./web/changelog.js";
 import { warmBlogRefreshOnce } from "./web/blog-refresh.js";
 import { PANEL_BOX_FOOTER } from "./acp-panel.js";
@@ -187,6 +188,9 @@ const PLUGIN_FOLD_CALLID_PREFIX = "plugin_";
 export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
+
+// #9373 dropRedundantFoldCarriers moved to ./egress-fold-booking.ts (#9501
+// chokepoint); re-exported near the imports for callers that imported it here.
 
 // #7497: line-format compress args header — "m00150–m0220 optional topic" per
 // the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
@@ -1228,7 +1232,10 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
         // #2652: maxToolDurationMs = the budget's totalTimeoutMs ceiling, so agent-side
         // bridges size their compress-call HTTP wait to the real server bound instead of a
         // fixed constant. Absent when the chain is off (classic summaries commit locally).
-        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 2, acceptsProtocolVersions: [1, 2], endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
+        // #9355: fork protocol v3 anchors by forkPoint{rid,time}; the endpoint
+        // rejects any payload without a forkPoint regardless of version, so the
+        // manifest must not claim to accept the pre-#9355 v1/v2 shapes.
+        capabilities: { ...(externalSummary ? { externalSummary: { enabled: true, summaryOptional: true, submittedSummary: "hint", maxToolDurationMs: externalSummaryMaxToolDurationMs(config) } } : {}), fork: { protocolVersion: 3, endpoint: "/__bili/plugin/fork", snapshotEndpoint: "/__bili/plugin/snapshot" } },
     }));
 }
 
@@ -1309,23 +1316,18 @@ export function comparableHistory(value: unknown): boolean {
     if (part.parts !== undefined) return comparableHistory(part.parts);
     return typeof part.text === "string" || Array.isArray(part.tool_calls);
 }
+// #9355 op_seq fork: the client identifies the fork point by message rid
+// (the ledger's one-shot identity) and/or wall-clock time. The server
+// resolves them to an op_seq watermark (the ledger's append order) and cuts
+// the flow there — reproducing the conversation as it stood at that point,
+// including state from before any later compaction. rid wins when both are
+// present (a rid is exact; a timestamp only approximates a position).
+type ForkPoint = { rid?: number; time?: number };
 type ForkRequest = {
-    protocolVersion: 1 | 2;
     parentConversationId: string;
     childConversationId: string;
-    parentRevision: string;
-    branchPoint: { messageCount: number; orderHash: string };
-    orderedMessages: ForkIdentity[];
     idempotencyKey: string;
-    // #6262 principle 1 (msgid identity track, discussion #6262): the child's
-    // host-stable ids for the claimed prefix. A host-pinned parent exposes the
-    // host ids AS its snapshot rawIds, so the gate in handlePluginFork is rawId
-    // equality — no new validation copy (identifier() below is the SAME check
-    // every rawId already passes).
-    prefixMsgIds?: string[];
-    // Where the byte-verified prefix stopped and the identity track extended it.
-    // Only rides WITH prefixMsgIds; >= messageCount normalizes to "no drift".
-    driftFrom?: number;
+    forkPoint: ForkPoint;
 };
 
 function stableJson(value: unknown): string {
@@ -1546,71 +1548,6 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
     return out;
 }
 
-/** #7658 wiring 2: the egress op-log snapshot source. An egress-on
- *  session's unified leg is frozen, so once the in-memory raw snapshot is
- *  gone (dropOverCap under BILI_PUBLIC_SNAPSHOT_CAP_BYTES, or a cold
- *  process whose reconstruction only sees the frozen-at-arm-point rows)
- *  the flow is the ONLY place that still holds the full history — and it
- *  is the content authority by ruling 7439-5, same source the lane serves
- *  from. Last resort after the raw snapshot and the raw-tail
- *  reconstruction, so sessions where those still work keep today's
- *  behavior. */
-export function egressOpLogSource(session: Session): CoreMessage[] | null {
-    if (session.metadata.egressAuthority !== true) return null;
-    const st = getStore().egressOpLogStore();
-    if (!st) return null;
-    // The view read is a FLOW REPLAY — it throws EgressStateCorruptError on a
-    // damaged log (the same hard-fail the lanes hit every request). This
-    // helper runs in the fork route OUTSIDE its structured-error try, so a
-    // damaged parent must degrade to "no source" (a clean 409
-    // SNAPSHOT_UNAVAILABLE from forkSnapshot) rather than an unhandled 500.
-    // The child's own recovery walk decides the copied log's health.
-    let view;
-    try {
-        view = st.egressStateView(session.id);
-    } catch (err) {
-        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
-        if (err instanceof EgressFullTableLoadError) throw err;
-        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
-        return null;
-    }
-    // #8841: the fork source must be the kernel's DENSE conversation, aligned to
-    // the kernel's live ref map — not a direction-filtered subset. The kernel
-    // numbers EVERY conversation message by r<rid> (messageRefs: m0000N <-> rN),
-    // INCLUDING assistant replies the client echoed back (each occupies its own
-    // ref). The flow stores request rows with those stamped r<rid> ids, but
-    // capture rows (server replies recorded at generation time, #8452/#8751)
-    // store a content-hash id (h_...) instead, and an UN-echoed capture was never
-    // presented to the kernel so it has no r<rid> ref at all.
-    //
-    // The previous attempt dropped every 'res' row to dodge the byRaw 409 -- but
-    // an echoed assistant reply IS a kernel conversation message, so dropping it
-    // punched a hole in the ref sequence (m00001, m00003, m00005 ...) and every
-    // compress range spanning the hole died on "refs no longer back any visible
-    // message". Align instead of exclude: keep a flow row iff the kernel knows its
-    // r<rid> id, and re-key the row's id to that r<rid>. Un-echoed captures (no
-    // r<rid> ref) drop out; echoed replies stay as the dense conversation messages
-    // they are, so the ref sequence has no gaps.
-    const byRaw = session.state.messageRefs.byRaw;
-    // #8887: a rendered summary carrier (flow type "acp_summary", id acp_summary_bN) is a
-    // first-class member of a folded conversation, but assignRefs never issues it a ref
-    // (kernel assignRefs: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
-    // beside the ref-backed rows, else a folded parent loses its summary on the fork
-    // identity path (the carrier row would be filtered out and the fold invisible to fork).
-    // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
-    // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
-    // at the source so every consumer (fold/fork/compress) replays a clean
-    // conversation and the fold's full diff force-retires the stale rows.
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
-    if (conversation.length === 0) return null;
-    const rebuilt = rebuildCoreFromLog(conversation);
-    if (!rebuilt) return null;
-    // #9052: bake the flow's STRUCTURED rid (row.rid) onto the rebuilt
-    // conversation at source — the record leg binds rows BY RID and the
-    // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
-    return stampFlowNumbers(rebuilt, conversation);
-}
-
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
  *  child's inherited pluginSnapshot — the two must agree, so both ride
  *  this helper (the fork route used to compute the first two links on its
@@ -1657,13 +1594,12 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // publicSnapshotTextComparable === false) still refuses.
     if (session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
-        // #8887: a rendered summary carrier (acp_summary_bN, role "system") is a kernel
-        // view artifact — assignRefs never issues it a ref, so it is not
-        // citable and has no byRaw entry. It is a first-class member of a folded
-        // conversation; carry it with a null ref exactly like the BLOCKED_REF case.
-        if (isRenderedSummaryMessage(m)) {
-            return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
-        }
+        // #9514: summary carriers (acp_summary_bN) ride the SAME bidirectional
+        // check as every other message — their ref is issued at record time
+        // (syncCarrierRidsFromLedger) under their msgid handle, so byRaw always
+        // holds it and the carrier is citable like any row. The old #8887
+        // null-ref branch is gone: a carrier without a ref here means booking
+        // never ran, which must fail loudly, not fork a child with a hole.
         const ref = session.state.messageRefs.byRaw[m.id];
         // #2620: protected tool calls/results map to the kernel BLOCKED sentinel by design
         // (kernel assignRefs) — no numeric ref exists and byRef never holds it, so the
@@ -1682,7 +1618,31 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // the revision is only the cheap early-exit token.
     const activeBlockSet = session.state.blocks.filter((b) => b.active).map((b) => b.blockId).sort();
     const parentRevision = forkHash({ sessionId: session.id, seq: orderedMessages.length, blockSet: activeBlockSet });
-    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
+    // #9355: expose per-message first-observed wall clock (epoch ms) so the
+    // client can send forkPoint{rid, time}. Read from the egress ledger's ts
+    // column (authoritative, immutable, never renumbered #9013) - NOT from the
+    // message objects: stampFlowNumbers deliberately does not bake ts into the
+    // shared source (#9052: baking ts there desyncs the U-gate on compress /
+    // fold). Keyed by snapshot rawId (`r<rid>` for conversation rows) so the
+    // client reads timestamps[anchorRawId]. Rows without a numeric rid (summary
+    // carriers) are skipped - the client falls back to a rid-only anchor for
+    // those (the resolver keys on rid, which orderedRids still carries).
+    let timestamps: Record<string, number> = {};
+    if (session.metadata.egressAuthority === true) {
+        const tsStore = getStore().egressOpLogStore();
+        if (tsStore) {
+            try {
+                for (const row of tsStore.egressStateView(session.id)) {
+                    if (typeof row.ts !== "number" || typeof row.rid !== "number" || row.rid < 1) continue;
+                    timestamps[`r${row.rid}`] = row.ts;
+                }
+            } catch (err) {
+                if (err instanceof EgressFullTableLoadError) throw err;
+                loggerLog("warn", `[plugin] forkSnapshot anchor-ts view unreadable for ${session.id} - timestamps fall back to empty: ${String(err)}`);
+            }
+        }
+    }
+    return { protocolVersion: 2, status: "exact", sessionId: session.id, parentRevision, orderHash: forkOrderHash(orderedMessages), orderedMessages, orderedRids: messages.map((m) => m.ledgerSeq), timestamps, messages: messages.map((m, i) => ({ rawId: m.id, ref: orderedMessages[i]!.ref, role: m.role, text: m.text, toolName: m.toolName, toolCallId: m.toolCallId, contentType: m.contentType, toolIsError: forkToolIsError(m) })) };
 }
 
 /** #2671 Phase 2b transition digest: fork protocol v1 hashed the ENTIRE
@@ -1695,7 +1655,7 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
  *  effectively dead (a stale v1 revision always conflicts). Kept only to make
  *  the transition explicit; drop it (and the fallback) once no v1 client can
  *  exist. */
-export function forkParentRevisionLegacy(session: Session): string {
+function forkParentRevisionLegacy(session: Session): string {
     const messages = session.pluginSnapshot;
     if (!messages) throw new Error("raw snapshot unavailable");
     const state = { ...session.state };
@@ -1863,32 +1823,21 @@ function parseForkRequest(payload: string): ForkRequest {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected fork object");
     const b = value as Record<string, unknown>;
     const identifier = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && v.trim() === v && !/[\x00-\x1f\x7f]/.test(v);
-    const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
-    if (b.protocolVersion !== 1 && b.protocolVersion !== 2) throw new Error("unsupported fork protocolVersion (expected 1 or 2)");
-    if (!identifier(b.parentConversationId) || !identifier(b.childConversationId) || !identifier(b.idempotencyKey) || !hash(b.parentRevision)) throw new Error("invalid fork identity/revision");
+    if (!identifier(b.parentConversationId) || !identifier(b.childConversationId) || !identifier(b.idempotencyKey)) throw new Error("invalid fork identity");
     if (b.parentConversationId === b.childConversationId) throw new Error("parent and child must differ");
-    const point = b.branchPoint as Record<string, unknown> | null;
-    if (!point || !Number.isSafeInteger(point.messageCount) || (point.messageCount as number) < 0 || !hash(point.orderHash) || !Array.isArray(b.orderedMessages) || b.orderedMessages.length !== point.messageCount) throw new Error("invalid branchPoint/orderedMessages");
-    const orderedMessages = b.orderedMessages.map((v: unknown): ForkIdentity => {
-        if (!v || typeof v !== "object") throw new Error("invalid ordered identity");
-        const item = v as Record<string, unknown>;
-        // #2620: ref null = intentionally unaddressable (kernel-protected) prefix message.
-        if (!identifier(item.rawId) || !(item.ref === null || (typeof item.ref === "string" && /^m\d{5,}$/.test(item.ref))) || !hash(item.identityHash)) throw new Error("invalid raw/ref identity");
-        return { rawId: item.rawId, ref: item.ref, identityHash: item.identityHash };
-    });
-    // #6262 principle 1: optional msgid track. identifier() is REUSED, not copied —
-    // the same shape check every claimed rawId already passes above.
-    let prefixMsgIds: string[] | undefined;
-    if (b.prefixMsgIds !== undefined) {
-        if (!Array.isArray(b.prefixMsgIds) || b.prefixMsgIds.length !== (point.messageCount as number) || b.prefixMsgIds.some((v: unknown) => !identifier(v))) throw new Error("invalid prefixMsgIds");
-        prefixMsgIds = b.prefixMsgIds as string[];
-    }
-    let driftFrom: number | undefined;
-    if (b.driftFrom !== undefined) {
-        if (prefixMsgIds === undefined || !Number.isSafeInteger(b.driftFrom) || (b.driftFrom as number) < 0 || (b.driftFrom as number) > (point.messageCount as number)) throw new Error("invalid driftFrom");
-        driftFrom = (b.driftFrom as number) < (point.messageCount as number) ? (b.driftFrom as number) : undefined;
-    }
-    return { protocolVersion: b.protocolVersion, parentConversationId: b.parentConversationId, childConversationId: b.childConversationId, parentRevision: b.parentRevision, branchPoint: { messageCount: point.messageCount as number, orderHash: point.orderHash }, orderedMessages, idempotencyKey: b.idempotencyKey, ...(prefixMsgIds !== undefined ? { prefixMsgIds } : {}), ...(driftFrom !== undefined ? { driftFrom } : {}) };
+    const fp = b.forkPoint as Record<string, unknown> | null;
+    if (!fp || typeof fp !== "object" || Array.isArray(fp)) throw new Error("invalid forkPoint (expected {rid?, time?})");
+    const rid = fp.rid;
+    const time = fp.time;
+    if (rid === undefined && time === undefined) throw new Error("forkPoint needs at least one of rid / time");
+    if (rid !== undefined && (!Number.isSafeInteger(rid) || (rid as number) < 1)) throw new Error("invalid forkPoint.rid (expected a positive integer ledger number)");
+    if (time !== undefined && (!Number.isSafeInteger(time) || (time as number) < 0)) throw new Error("invalid forkPoint.time (expected a non-negative epoch ms)");
+    return {
+        parentConversationId: b.parentConversationId,
+        childConversationId: b.childConversationId,
+        idempotencyKey: b.idempotencyKey,
+        forkPoint: { ...(rid !== undefined ? { rid: rid as number } : {}), ...(time !== undefined ? { time: time as number } : {}) },
+    };
 }
 
 /** [#2399 stage 2] omp/pi identity-register their session ids at session_start
@@ -1932,38 +1881,176 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
         await withSessionLock(parent, async () => {
             if (await replay()) return;
             if (conversations.has(request.childConversationId) || pendingRegisters.some((r) => r.conversationId === request.childConversationId) || (registeredIds.has(request.childConversationId) && !forkChildHeldBySameParent(request.childConversationId, request.parentConversationId))) return forkReply(res, 409, { ok: false, code: "CHILD_CONFLICT", error: "child conversation already registered" });
-            // #5140 item 4: a cold non-retained parent has no resident snapshot;
-            // stand in with the verified unified raw tail (no fresh model call).
-            const source = forkSourceOf(parent);
-            let snapshot: ReturnType<typeof forkSnapshot>;
-            try { snapshot = forkSnapshot(parent, source); }
-            catch (err) { return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) }); }
-            if (snapshot.parentRevision !== request.parentRevision) {
-                // #2671 Phase 2b: accept a stale v1 revision (whole-store hash) from
-                // clients that snapshotted under an older proxy — one transition
-                // version, then the mismatch is a real conflict.
-                let legacy: string | null = null;
-                try { legacy = forkParentRevisionLegacy(parent); } catch { legacy = null; }
-                if (legacy !== request.parentRevision) return forkReply(res, 409, { ok: false, code: "PARENT_REVISION_CONFLICT", error: "parent revision changed" });
+            // #9355 op_seq fork: resolve the fork-point watermark (op_seq) from
+            // the client's rid/time anchor, then replay the flow PREFIX at that
+            // watermark to get the conversation the child inherits. The anchor
+            // IS the positioning proof - there is no client-claimed prefix to
+            // byte-compare (the server cuts its own fresh snapshot at the
+            // resolved watermark), so the parentRevision / orderedMessages gate
+            // is gone. rid wins over time when both are present.
+            const st = getStore().egressOpLogStore();
+            if (!st) return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_UNAVAILABLE", error: "parent has no egress ledger to fork (egress plane off)" });
+            const forkOpSeq = st.egressResolveForkOpSeq(parent.id, request.forkPoint);
+            if (forkOpSeq === null) {
+                // #9355 review-A #3: an EMPTY ledger (a parent that never had
+                // one - egress plane enabled after the session started, or a
+                // legacy-only session) is NOT a stale anchor; re-snapshotting
+                // can never help. Report the real precondition failure with a
+                // self-explanatory code instead of the misleading
+                // FORK_POINT_STALE ("re-snapshot and reposition").
+                if (st.egressStateMaxSeq(parent.id) === 0) {
+                    return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_UNSUPPORTED", error: "parent has no egress ledger; fork requires the egress plane (the parent never accumulated an op log)" });
+                }
+                // A null resolve on a NON-EMPTY ledger is EITHER a genuinely
+                // stale anchor (healthy ledger, the anchor message was never in
+                // it) OR a damaged ledger (the anchor's own I row was corrupted
+                // away, so the SELECT finds nothing). Distinguish by replaying
+                // the flow: a damaged ledger throws here (EgressStateCorruptError)
+                // and degrades to the structured 409 (#7658 T11 - a raw corruption
+                // error must never escape as a 503 FORK_FAILED); a healthy ledger
+                // means the anchor is truly stale.
+                try {
+                    st.egressConversationAtOpSeq(parent.id, st.egressStateMaxSeq(parent.id));
+                } catch (err) {
+                    if (err instanceof EgressStateCorruptError) {
+                        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id}: ${String(err)}`);
+                        return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt" });
+                    }
+                    throw err;
+                }
+                return forkReply(res, 409, { ok: false, status: "unavailable", code: "FORK_POINT_STALE", error: "fork point anchor matches nothing in the parent ledger (stale) - re-snapshot and reposition" });
             }
-            const prefix = snapshot.orderedMessages.slice(0, request.branchPoint.messageCount);
-            if (prefix.length !== request.branchPoint.messageCount || forkOrderHash(request.orderedMessages) !== request.branchPoint.orderHash || stableJson(prefix) !== stableJson(request.orderedMessages)) return forkReply(res, 409, { ok: false, code: "BRANCH_POINT_CONFLICT", error: "ordered prefix/hash does not match parent" });
-            // #6262 principle 1 (msgid identity track): the byte check above is
-            // final for the prefix AS CLAIMED (the client copies the parent's
-            // identities verbatim, including the drift region). When the client
-            // additionally claims host-stable ids for the prefix and every one
-            // equals the parent's rawId at its slot (host-pinned parents: the
-            // rawId IS the host id), the region [driftFrom, messageCount) is
-            // identity-stable byte drift — the host re-rendered those messages
-            // after the parent saw them but kept their ids. Blocks and refs are
-            // keyed by rawId, and the child's pinned ids match the parent's, so
-            // everything copied below stays valid in the child: accept and mark
-            // the receipt. Gate failure (parent not host-pinned — its rawIds are
-            // content digests, never host ids — or any id/length mismatch) → the
-            // byte-verified fork proceeds EXACTLY as before: strict, no 409.
-            let forkDriftFrom: number | undefined;
-            if (request.prefixMsgIds !== undefined && request.prefixMsgIds.length === prefix.length && request.prefixMsgIds.every((id, k) => id === prefix[k]!.rawId)) {
-                forkDriftFrom = request.driftFrom;
+            const byRawAtW = parent.state.messageRefs.byRaw;
+            // #9355 B1: byRaw is a PRUNABLE cache. Native compaction
+            // (applyCompactionArchive -> pruneRefsToLiveIds) drops the byRaw
+            // entries of folded rows and tombstones their refs into deadRefs.
+            // A historical fork replays the flow at W where those rows were
+            // live, so a row counts as a conversation row iff the kernel ever
+            // issued it a ref: live (byRaw) OR folded-then-tombstoned
+            // (deadRefs). #9533: capture rows (direction "res") now keep their
+            // kernel ref (no longer filtered out of the swap base), so a res row
+            // that was live at W IS cited here — the old "un-echoed captures never
+            // got a ref" premise (#8841 dense-conversation property) no longer
+            // holds; that is intended (the row was genuinely part of the flow).
+            // Caveat (review round 2): byRaw/deadRefs are the
+            // parent's state at REQUEST time, not at W — a capture booked <= W
+            // whose echo landed after W (ref issued between the watermark and
+            // this request) counts as cited here. Reachable only via time
+            // anchors or out-of-order echoes; the twin invariant is unaffected
+            // (the row is in the child's flow prefix, replay and snapshot agree).
+            const deadRefAtW = new Set(parent.state.deadRefs ?? []);
+            const isCitedRow = (r: { rid?: unknown; msgid: string }): boolean => {
+                if (typeof r.rid === "number" && Number.isInteger(r.rid) && r.rid >= 1 && r.rid <= 9_999_999) {
+                    if (byRawAtW[`r${r.rid}`] !== undefined || deadRefAtW.has(indexToRef(r.rid))) return true;
+                }
+                // #9514: summary carriers keep their msgid handle as the byRaw
+                // key (never re-keyed to r<rid>) and their ref is issued at
+                // record time — the handle lookup IS the citation check, with
+                // no flow-type special case. A carrier whose ref compaction
+                // tombstoned is covered by the deadRef arm above (rows are
+                // never pruned while live, so this is symmetry, not a hole).
+                return byRawAtW[r.msgid] !== undefined;
+            };
+            // #9355 / #7658 T11: a damaged ledger makes the flow replay throw
+            // (EgressStateCorruptError - a missing anchor / update target /
+            // duplicate rid). Degrade to the structured 409 (logged) instead of
+            // letting the raw DB-internal error escape the lock scope and surface
+            // as a 503 FORK_FAILED whose body leaks it to the client.
+            let conversationAtW;
+            try {
+                conversationAtW = st.egressConversationAtOpSeq(parent.id, forkOpSeq)
+                    .filter((r) => r.type !== "system" && isCitedRow(r) && !isResponsesTurnSeparatorId(r.msgid));
+            } catch (err) {
+                if (err instanceof EgressStateCorruptError) {
+                    loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at op_seq ${forkOpSeq}: ${String(err)}`);
+                    return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt at the fork point" });
+                }
+                throw err;
+            }
+            if (conversationAtW.length === 0) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "no conversation messages at the fork point" });
+            const rebuiltAtW = rebuildCoreFromLog(conversationAtW);
+            if (!rebuiltAtW) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the fork point" });
+            let source = stampFlowNumbers(rebuiltAtW, conversationAtW, byRawAtW, deadRefAtW);
+            // #9355: derive the fork identity prefix (rawId/ref) from a
+            // conversation source. The ref comes from each row's OWN rid - the
+            // egress-plane invariant ref = indexToRef(ledgerSeq), the same
+            // derivation rebuildEgressKstateOverlay applies when it rebuilds
+            // byRaw FROM the flow. The parent's byRaw is a prunable cache
+            // (compaction drops folded rids), so keying off it truncated the
+            // child (B1). A live BLOCKED binding (protected message) still maps
+            // to a null ref; everything else takes its rid-derived ref. Factored
+            // out so the fork-to-now rebuild below (review-A #2) derives the
+            // prefix identically.
+            const deriveForkPrefix = (src: typeof source): ForkIdentity[] =>
+                src.map((m): ForkIdentity => {
+                    // #9514: carriers take the rid-derived ref like every row
+                    // (stampFlowNumbers stamped their ledgerSeq = booked rid,
+                    // and the record-time issuance binds byRaw[handle]); the
+                    // #8887 null-ref branch is retired.
+                    const live = byRawAtW[m.id];
+                    if (live === BLOCKED_REF) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+                    const ref = typeof m.ledgerSeq === "number" && Number.isInteger(m.ledgerSeq) && m.ledgerSeq >= 1 ? indexToRef(m.ledgerSeq) : live;
+                    if (!ref) throw new Error(`cannot derive fork ref for msg ${m.id} (no ledgerSeq stamp, no live byRaw entry)`);
+                    return { rawId: m.id, ref, identityHash: forkMessageIdentityHash(m) };
+                });
+            // Derive the fork identity prefix from the source at the watermark -
+            // the same derivation forkSnapshot uses, so the block / ref / latch
+            // logic below keys off the conversation exactly as it stood at the
+            // fork point.
+            let prefix: ForkIdentity[];
+            try {
+                prefix = deriveForkPrefix(source);
+            } catch (err) {
+                return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) });
+            }
+            // fork-to-now: the child inherits the whole conversation and the
+            // ledger copies verbatim. Two ways to be "to now": the resolved
+            // watermark IS the flow high-water mark, OR the anchor points at the
+            // LAST message of the parent's current conversation. The anchor's
+            // birth op_seq alone is NOT the test - ops land after the last
+            // conversation message (echoed responses), so a last-message anchor
+            // still has birth < high-water and a naive `>=` test would mis-cut it
+            // as a point fork (dropping the tail ops). Detect "anchor is the last
+            // conversation message" by comparing its rid to the last rid of the
+            // conversation view replayed at the high-water mark (the same filter
+            // the snapshot endpoint uses, so echoed/separator rows never count).
+            const flowMax = st.egressStateMaxSeq(parent.id);
+            let forkToNow = forkOpSeq >= flowMax;
+            if (!forkToNow && request.forkPoint.rid !== undefined) {
+                let convAtMax;
+                try {
+                    convAtMax = st.egressConversationAtOpSeq(parent.id, flowMax)
+                        .filter((r) => r.type !== "system" && isCitedRow(r) && !isResponsesTurnSeparatorId(r.msgid));
+                } catch (err) {
+                    if (err instanceof EgressStateCorruptError) {
+                        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at high-water ${flowMax}: ${String(err)}`);
+                        return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt" });
+                    }
+                    throw err;
+                }
+                let lastConvRid = 0;
+                for (const r of convAtMax) if (typeof r.rid === "number" && r.rid > lastConvRid) lastConvRid = r.rid;
+                forkToNow = request.forkPoint.rid >= lastConvRid;
+                // #9355 review-A #2: the anchor is the LAST conversation
+                // message, so the child inherits the whole CURRENT conversation
+                // and publishForkSession copies the ledger VERBATIM (tail
+                // included). The source/prefix above are at the anchor's BIRTH
+                // op_seq, excluding ops that landed after it (echoed responses,
+                // U edits, folds). Copying a tail ledger under a pre-tail
+                // snapshot desyncs the child's two truth sources - first request
+                // serves the snapshot, restart rebuilds from the ledger - so the
+                // context would jump on restart. Rebuild source + prefix at the
+                // high-water mark so the snapshot and the verbatim ledger agree.
+                if (forkToNow) {
+                    const rebuiltAtMax = rebuildCoreFromLog(convAtMax);
+                    if (!rebuiltAtMax) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the high-water mark" });
+                    source = stampFlowNumbers(rebuiltAtMax, convAtMax, byRawAtW, deadRefAtW);
+                    try {
+                        prefix = deriveForkPrefix(source);
+                    } catch (err) {
+                        return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: String(err) });
+                    }
+                }
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
@@ -1980,12 +2067,24 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 child.state.blocks.push({ ...structuredClone(b), ...(expandedChildren.has(b.blockId) ? { active: false, expanded: true } : {}) });
                 child.blockContents.set(b.blockId, structuredClone(parent.blockContents.get(b.blockId)!));
             }
-            // Keep the issued ref namespace reserved, including dead refs, to prevent reuse.
-            child.state.messageRefs = structuredClone(parent.state.messageRefs);
+            // A cut (mid-history) EGRESS fork inherits only the prefix, so the
+            // parent's post-prefix refs would be stale: they collide with the child's
+            // divergent rid space and make the egress view filter retain the child's
+            // own response rows (the child's first response re-issues a rid the
+            // parent had spent on a message the child never received). Prune the ref
+            // namespace to the prefix for point cuts (!forkToNow). Everything
+            // else — egress-off forks and fork-to-now — keeps the parent's full
+            // namespace reserved: the child must never reuse a parent ref (#2620
+            // dead-ref reservation).
+            child.state.messageRefs = forkToNow
+                ? structuredClone(parent.state.messageRefs)
+                : { byRaw: {}, byRef: {} };
             for (const { rawId, ref } of prefix) {
-                // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
-                // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
-                // numeric-ref spaces and never see the sentinel.
+                // #2620/#9575: ref null only occurs for legacy rows persisted before the
+                // BLOCKED sentinel was retired — keep the raw id reserved under the kernel
+                // sentinel exactly as the parent holds it (assignRefs migrates them to numeric
+                // refs on a later turn). byRef/tokenSnapshot are numeric-ref spaces and never
+                // see the sentinel.
                 child.state.messageRefs.byRaw[rawId] = ref ?? BLOCKED_REF;
                 if (ref !== null) {
                     child.state.messageRefs.byRef[ref] = rawId;
@@ -2035,8 +2134,8 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.state.deadRefs = parent.state.deadRefs?.filter((ref) => !forkRefs.has(ref));
             child.state.stats.tokensCompressed = child.state.blocks.filter((b) => b.active).reduce((sum, b) => sum + b.compressedTokens, 0);
             child.state.stats.compressionCount = blocks.length;
-            if (prefix.length === snapshot.orderedMessages.length) child.state.nudge = structuredClone(parent.state.nudge);
-            child.pluginSnapshot = structuredClone(source!.slice(0, request.branchPoint.messageCount));
+            if (forkToNow) child.state.nudge = structuredClone(parent.state.nudge);
+            child.pluginSnapshot = structuredClone(source);
             const forkView = prune(child.pluginSnapshot, child.state);
             // Hiding the original pair is safe only if its summary survives the fork.
             child.state.absorbed = structuredClone(parent.state.absorbed?.filter((a) =>
@@ -2049,7 +2148,6 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.metadata.publicSnapshotTextComparable = true;
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
-            child.metadata.parentRevision = request.parentRevision;
             child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
             child.stats.contextTokensSource = "estimate";
             recordContextObservation(child, child.stats.contextTokens, "estimate");
@@ -2069,54 +2167,27 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // takes precedence immediately (#728 invariant), and every prepare*
             // overwrites it with the measured outbound each turn.
             child.stats.localInputEstimate = child.stats.contextTokens;
-            const response = { ok: true, status: forkDriftFrom !== undefined ? (crossing.length > 0 ? "expanded+drifted" : "drifted") : crossing.length > 0 ? "expanded" : "exact", protocolVersion: 2, parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, parentRevision: request.parentRevision, childRevision: forkSnapshot(child).parentRevision, branchPoint: request.branchPoint, ...(forkDriftFrom !== undefined ? { driftFrom: forkDriftFrom } : {}), expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
+            const response = { ok: true, status: crossing.length > 0 ? "expanded" : "exact", parentConversationId: request.parentConversationId, childConversationId: request.childConversationId, sessionId: child.id, forkOpSeq, childRevision: forkSnapshot(child).parentRevision, expandedBlocks: crossing.map((b) => b.blockId), inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })), replayed: false };
             child.metadata.publicForkReceipt = { requestHash, response };
-            await publishForkSession(child, parent.id);
-            // #8841: the child's envelope base is the FORK POINT, not the end of
-            // the copied parent flow. publishForkSession replicates the parent's
-            // WHOLE flow verbatim (ruling 7439), so without this the child's
-            // sessions.egress_base_rid stays NULL and its first `base` handshake
-            // falls back to currentBaseRid = the last copied row = the parent's
-            // TAIL. A mid-history fork's branch (fork prefix + new) is then
-            // shorter than the rebuilt prefix -> 400 envelope_base_mismatch
-            // ("prefix has N element(s) but branch has only M id-run(s)"). Seed
-            // the child's stored base at the last forked row so the handshake
-            // rebuilds exactly the fork prefix (the 'req' rows up to
-            // it) and the child's first turn retires the dropped
-            // tail — the self-heal the fork e2e describes. The fork point rid is
-            // read off the aligned source id (r<rid>, the kernel-numbered flow rid);
-            // a non-aligned fallback source (h_/host id) simply does not match and
-            // the base stays NULL (non-egress sessions never read it).
-            if (prefix.length > 0) {
-                const forkPointRawId = prefix[prefix.length - 1]!.rawId;
-                const ridMatch = typeof forkPointRawId === "string" ? /^r(\d+)$/.exec(forkPointRawId) : null;
-                if (ridMatch) {
-                    try {
-                        // The egress op-log store is keyed by CONVERSATION id
-                        // (the x-bili-plugin-conversation header / the id the
-                        // envelope handshake and egressStateView read), NOT the
-                        // child Session's internal UUID (child.id). recordPluginSession
-                        // maps childConversationId -> child.id; the sessions table
-                        // row (and its egress_base_rid) lives under the conversation
-                        // id. Seeding child.id would UPDATE 0 rows and the handshake
-                        // would fall back to currentBaseRid (the parent tail).
-                        getStore()?.egressOpLogStore()?.setEgressBaseRid(request.childConversationId, Number(ridMatch[1]));
-                    } catch (err) {
-                        loggerLog("warn", `fork ${request.childConversationId}: seeding child egress_base_rid at the fork point failed: ${err instanceof Error ? err.message : String(err)} — the child's first envelope handshake will fall back to the live view walk`);
-                    }
-                    // #9298: the child's first record leg no longer re-anchors — #8908's
-                    // forkFirstTurn reanchor is removed with the diff engine. It retired
-                    // the dropped tail lazily on the first turn, but it retired EVERY
-                    // untagged row, destroying the inherited prefix too (#7658 T2's
-                    // child-texts=[message-6] on master). Retiring just the tail is NOT
-                    // a blunt "rid > fork point" range: the fork point is the last PREFIX
-                    // conversation row, while the flow interleaves req/res rows, so a
-                    // mid-history fork's child would also drop the branch row's own res
-                    // (and fork-to-now would drop the parent's last answer). The egress
-                    // tail retirement the fork needs is a #9298 follow-up — the sweep
-                    // (completeLog) covers the UNIFIED leg only; the egress flow's post-
-                    // branch tail is still served to the child until it is folded away.
+            // #9355: publishForkSession cuts the egress ledger at the resolved
+            // fork-point watermark (forkOpSeq) for a point cut, or copies it
+            // verbatim for fork-to-now (null). The watermark cut copies the flow
+            // prefix and replays it into the child's state, so the child's ledger
+            // is exactly the conversation as it stood at the fork point.
+            // A point cut rebuilds the child's state from the copied flow, which
+            // surfaces a damaged ledger as EgressStateCorruptError. The child is
+            // unpublished and no receipt is written yet, so degrade to the
+            // structured 409 rather than let a raw corruption error escape the
+            // lock scope as a 503 FORK_FAILED whose body leaks it to the client.
+            try {
+                await publishForkSession(child, parent.id, forkToNow ? null : forkOpSeq);
+            } catch (err) {
+                if (err instanceof EgressStateCorruptError) {
+                    loggerLog("warn", `[plugin] fork ${request.childConversationId}: child ledger rebuild hit a corrupt op log at the fork point: ${String(err)}`);
+                    forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "egress op log is corrupt at the fork point" });
+                    return;
                 }
+                throw err;
             }
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
@@ -2135,7 +2206,10 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // #5140 item 4: only a SUCCESSFUL fork retains the verified source —
             // materialize the reconstructed tail on the parent so the flushSync
             // below persists the real raw copy for continuity (GET never does).
-            if (source && source !== parent.pluginSnapshot) parent.pluginSnapshot = structuredClone(source);
+            // The fork cuts at a historical watermark, so the PARENT's current
+            // snapshot (not the at-watermark source) is what gets retained.
+            const parentSource = forkSourceOf(parent);
+            if (parentSource && parentSource !== parent.pluginSnapshot) parent.pluginSnapshot = structuredClone(parentSource);
             parent.metadata.publicSnapshotRetained = true;
             if (!getStore().flushSync(parent)) loggerLog("warn", `fork ${request.childConversationId}: parent snapshot flush failed (${parent.id}); the debounced save will retry`);
             forkReply(res, 201, response);
@@ -2772,15 +2846,30 @@ export async function handlePluginTool(
                     // never fold against the processed outbound view, which on the
                     // Responses wire carries synthetic acp_turn_sep_* separators).
                     const egressSource = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
-                    if (session.metadata.egressAuthority === true && (!egressSource || egressSource.length === 0)) {
-                        // #9052: the raw window's pre-record hash-id rows carry no rid —
-                        // they stay unstamped, so any range spanning them stays unattested.
-                        // Make the degradation visible instead of silent (rule 0).
-                        deps.log("warn", `[${session.id}] [plugin] egress flow unavailable for the compress window — falling back to the raw plugin window; pre-record hash-id rows stay unstamped and ranges spanning them stay unattested`);
+                    if (session.metadata.egressAuthority === true) {
+                        // #9414: an egress session folds the rid-keyed normed flow,
+                        // NEVER the raw plugin window. The raw window (mem.original)
+                        // carries pre-record content-hash (h_) ids that never match
+                        // the rid-keyed flow, so folding it births blocks whose
+                        // coverage orphans the folded originals — the #9414
+                        // corruption. When the flow is empty there is nothing
+                        // canonical to fold: fold NOTHING this pass rather than
+                        // silently degrading to the hash-id window (rule 0 — no
+                        // silent fallback). The h_ block-coverage check
+                        // (egress-block.ts buildEgressBlockSnapshots) and the
+                        // birthed-without-D guard (egress-record.ts
+                        // recordEgressFoldDelta) are the write-boundary backstops.
+                        if (!egressSource || egressSource.length === 0) {
+                            deps.log("warn", `[${session.id}] [plugin] egress flow empty for an egress session — folding nothing this pass (#9414: no raw-window fallback; the h_ block-coverage guard is the backstop)`);
+                            return [];
+                        }
+                        // #9052: the egress flow has each row's STRUCTURED rid baked
+                        // at source (stampFlowNumbers), so it comes back numbered.
+                        return egressSource;
                     }
-                    const src = egressSource && egressSource.length > 0
-                        ? egressSource
-                        : (mem && mem.original.length > 0 ? mem.original : undefined);
+                    // Non-egress sessions keep the raw window (#2627 split: never
+                    // fold against the processed outbound view).
+                    const src = mem && mem.original.length > 0 ? mem.original : undefined;
                     if (!src || src.length === 0) return undefined;
                     // #9052: the egress flow has each row's STRUCTURED rid baked
                     // at source (stampFlowNumbers), so it comes back numbered.
@@ -2799,163 +2888,6 @@ export async function handlePluginTool(
                 // Credit was already applied to lastInputTokens by the tool; do not net it twice.
                 const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) : 0;
                 recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
-            }
-            // #8887: a compress on an egress-plane session folds the branch, but the fold must be
-            // booked into the flow table HERE — not deferred to the next model turn. The kernel
-            // updates session.state (applyCompression); #9232: the fold's ledger product is a
-            // DELTA computed from the same dense op-log source the fold ran against
-            // (computeFoldDelta — the full view is never rebuilt), landed now, atomically with the
-            // eg block ledger. The delta declares the D-run (retired cells) + the fresh summary I;
-            // U appears only when a row's bytes change. Without this the fold is invisible to the
-            // flow until a later turn resends the folded branch (which an envelope client never
-            // does), so the summary never lands.
-            if (session.metadata.egressAuthority === true
-                && (toolResult.outcome === "applied" || toolResult.outcome === "partial")
-                && (toolResult.blocksCreated ?? 0) > 0) {
-                const foldStore = getStore()?.egressOpLogStore();
-                const foldSrc = egressOpLogSource(session);
-                if (foldStore && foldSrc && foldSrc.length > 0) {
-                    // #9052: foldSrc comes from egressOpLogSource, which bakes the
-                    // flow's STRUCTURED rid at source (stampFlowNumbers) — the
-                    // kernel attests the fold block from those stamps, no table
-                    // and no id parsing.
-                    // #9121: egressOpLogSource already drops legacy acp_turn_sep_*
-                    // rows at the source, so foldSrc is a clean replay.
-                    // #9176: reasoning reclamation rides the fold — enable the kernel's
-                    // reasoning-blank node for THIS compress-time render so the closed-round
-                    // oversized reasoning is reclaimed here (the per-turn pass no longer
-                    // blanks; the incremental arm runs every turn and must not reclaim).
-                    const foldReasoningBlank = session.metadata.reasoningBlank as
-                        | { enabled?: boolean; threshold?: number; tail?: boolean }
-                        | undefined;
-                    // #9235: declare the egress plane on the fold-time kernel render —
-                    // SESSION-derived, not the rollout flag: this branch only runs for
-                    // egressAuthority sessions, and that stamp is set once at first
-                    // record and never re-evaluated, so a rollout flip-off must not
-                    // silently un-gate a committed plane session. Without this the fold
-                    // re-render could still clip (mid-history prefix-cache breaker) and
-                    // book a latch the #8921 U-gate has to exempt. foldSrc is
-                    // stampFlowNumbers-stamped (ledgerSeq on every row, legacy rows
-                    // dropped at source), so the #9029/#8797 tripwires pass by
-                    // construction — pinned in tests/egress-fold-booking-no-truncate.test.ts.
-                    const foldConfig = { ...effectiveConfig(session, deps.config), egressPlaneOn: true };
-                    // #9232: the fold's product is a DELTA, not a view.
-                    // computeFoldDelta runs the same all-phase pipeline the old
-                    // re-render ran and diffs its output against foldSrc in ID
-                    // space; the full view never crosses the boundary, so the
-                    // armed full-duplicate assertion (which inspects a full
-                    // VIEW) has nothing to reject here — and stays armed for
-                    // every view-producing path.
-                    const foldDelta = deps.core.computeFoldDelta({
-                        messages: foldSrc,
-                        state: session.state,
-                        config: foldReasoningBlank !== undefined ? { ...foldConfig, reasoningBlank: foldReasoningBlank } : foldConfig,
-                        tokenCount: statusInputBaseline(session),
-                        renderTags: "none",
-                    });
-                    session.state = foldDelta.state;
-                    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
-                    // #9232: the booking lands the delta through the gated
-                    // append — the armed U-gate (accepted bytes frozen except
-                    // provenance-exempt U) runs UNCHANGED; the view-level
-                    // full-duplicate assertion has no view to inspect and is
-                    // NOT skipped anywhere (it stays armed for every
-                    // view-producing path; #9244's skip-the-assertion approach
-                    // was closed for exactly this reason).
-                    // No try/catch here: a booking failure propagates to the
-                    // handler's outer catch and surfaces as a 500. Degrading
-                    // to the old deferred booking would hide a broken receipt
-                    // behind a warn — the fold is already committed in
-                    // session.state, so the error must be loud, not swallowed
-                    // (owner ruling 2026-12-19, AGENTS.md rule 0).
-                    const foldView = recordEgressFoldDelta({
-                        store: foldStore,
-                        sessionId: session.id,
-                        foldSrc,
-                        deletedIds: foldDelta.deletedIds,
-                        inserted: foldDelta.inserted,
-                        updated: foldDelta.updated,
-                        systemText,
-                        nowMs: Date.now(),
-                        blockLedger: egressBlockLedgerFor(session),
-                        // #8921: a clipped row's U is server-side rendering,
-                        // exempt by provenance (the latch's rids), never by
-                        // bytes. (#9235 gates emergency truncation OFF on the
-                        // egress plane, so this set is usually empty — the
-                        // exemption machinery stays for the latch's provenance
-                        // contract.)
-                        truncatedRids: egressTruncationRids(session.state),
-                        // #9176: the kernel's reasoning-blank node declared
-                        // which reasoning rows it blanked at fold time
-                        // (refs -> rids); the armed U-gate exempts exactly
-                        // those rows' U (fold reclaim provenance), so the
-                        // reclaimed reasoning's bytes change doesn't trip the
-                        // freeze.
-                        reasoningBlankRids: reasoningBlankRidsFromRefs(foldDelta.reasoningBlankRefs),
-                    });
-                    // #9004: persist the booked carrier rid onto the block so the
-                    // kernel stamps it as ledgerSeq on every re-render — the record
-                    // leg then binds the carrier by rid, retiring its msgid lookup.
-                    syncCarrierRidsFromLedger(session, foldView);
-                    // #9214: a threads session's ledger was just re-anchored by the
-                    // fold — stamp the re-anchor flag so the next threads-continue
-                    // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
-                    // stale upstream thread. The relay clears it at the CREATE's
-                    // res-done (handoff-response.ts); a failed forward leaves it set.
-                    // #9270: guarded like the anchor write below — on an instance with
-                    // no unified sidecar (persistence disabled, the sidecar closed, or
-                    // a proven-corrupt boot) setSessionExt throws
-                    // through liveShadow() and 500s the WHOLE fold. A failed stamp
-                    // costs the next continue its forced re-CREATE (it falls back to
-                    // the recorded tail / CREATE decision); the fold itself must never
-                    // die on it. Loud log, never silent (rule 0).
-                    try {
-                        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
-                    } catch (reanchorErr) {
-                        deps.log("error", `[${session.id}] [plugin] threads re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next threads-continue decides from the recorded tail instead of a forced re-CREATE`);
-                    }
-                    // #9076: the compress fold retires the ledger row the client's
-                    // incremental anchor points at, and the receipt below is the next
-                    // thing the client sees — so mint a fresh anchor ON the receipt and
-                    // persist it as the issued anchor. This deliberately breaks the
-                    // "an anchor is only ever written by save()" invariant
-                    // (handoff-response.ts): a fold happens mid-turn and the folding
-                    // turn never reaches save(), so without this the client keeps its
-                    // dead anchor and every resend 500s ("anchor rid N is not a res
-                    // row in the egress ledger"). The anchor rides the receipt text
-                    // (render-invisible HTML, "echoed never booked"); the client scans
-                    // tool-result elements for it (envelope-client findLastAnchorIndex).
-                    //
-                    // #9076 review: anchor on the LAST LIVE ledger row (any direction),
-                    // NOT the last RES row. The message that triggered compress is a REQ
-                    // (user) row booked AFTER the last res row; anchoring on the last res
-                    // row cuts the seed below it and the model silently loses the user's
-                    // message. The last live row is always at or after the triggering
-                    // message (that message is live), so it is the safe cut. Re-read the
-                    // view (op_seq ASC) so the anchor is chosen from exactly the rows
-                    // assembleIncrementalView will scan — never from a stale in-memory list.
-                    const postFoldView = foldStore.egressStateView(session.id);
-                    const liveRows = postFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1);
-                    if (liveRows.length > 0) {
-                        const anchorRid = liveRows[liveRows.length - 1]!.rid as number;
-                        try {
-                            getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
-                            toolResult.text = `${toolResult.text}\n${renderAnchorTag(anchorRid)}`;
-                        } catch (anchorErr) {
-                            // Mirror save()'s contract (handoff-response.ts): a failed ext
-                            // write suppresses THIS turn's anchor instead of half-committing
-                            // — the client keeps its previous anchor, which stays consistent
-                            // with the persisted ext value. Never silently best-effort
-                            // (AGENTS.md rule 0); the next fold/save re-mints.
-                            deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
-                        }
-                    } else {
-                        // Degenerate fold retired every numbered row — nothing live to
-                        // anchor. Loud, never silent (rule 0): the client keeps its
-                        // previous anchor; the next fold/save re-mints.
-                        deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
-                    }
-                }
             }
             return toolResult;
         });
@@ -3339,7 +3271,7 @@ export async function pipePluginChatWithStrip(
             // openai reasoning fields — the thinking channel is NEVER
             // rewritten, only the visible text channel is.
             const signedThinking = field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
-            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
+            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
             streams.set(key, s);
         }
         return s;
@@ -3822,29 +3754,34 @@ export async function pipePluginChatWithStrip(
         reply?.save();
     };
     // #9036 follow-up: the wire anchor frame, per protocol. Emitted exactly
-    // once per turn (the wasSaved gate at the terminal write). Anthropic gets
-    // a well-formed NEW text block at the next free index (blocksForwarded) —
-    // a bare delta at index 0 would land on an already-closed tool_use/thinking
-    // block and be dropped by strict hosts (mirrors core.ts emitText ->
-    // adapter-anthropic buildTextBlock). openai/google ride a single content
-    // frame; google omits finishReason — only the genuine held-tail flush
-    // re-stamps it (#9051 review).
+    // once per turn (the wasSaved gate at the terminal write). #9470: the
+    // anchor rides the REASONING channel on every wire — a text block renders
+    // as a separate visible entry that interleaves with the tool calls and
+    // breaks the host's auto-fold/grouping; the reasoning channel renders
+    // folded. Anthropic gets a well-formed NEW unsigned thinking block at the
+    // next free index (blocksForwarded) — a bare delta at index 0 would land
+    // on an already-closed tool_use/text block and be dropped by strict hosts
+    // (mirrors adapter-anthropic emitReasoning). openai rides a single
+    // reasoning_content delta; google a single thought part (no
+    // thoughtSignature — bili's own artifact, never signed). google omits
+    // finishReason — only the genuine held-tail flush re-stamps it (#9051
+    // review).
     const anchorFrame = (anchorTag: string): string => {
         if (protocol === "anthropic") {
             const idx = blocksForwarded;
             return `event: content_block_start\n` +
-                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: { type: "text", text: "" } })}\n\n` +
+                `data: ${JSON.stringify({ type: "content_block_start", index: idx, content_block: { type: "thinking", thinking: "" } })}\n\n` +
                 `event: content_block_delta\n` +
-                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: { type: "text_delta", text: anchorTag } })}\n\n` +
+                `data: ${JSON.stringify({ type: "content_block_delta", index: idx, delta: { type: "thinking_delta", thinking: anchorTag } })}\n\n` +
                 `event: content_block_stop\n` +
                 `data: ${JSON.stringify({ type: "content_block_stop", index: idx })}\n\n`;
         }
         if (protocol === "google") {
-            const candidate = { index: 0, content: { role: "model", parts: [{ text: anchorTag }] } };
+            const candidate = { index: 0, content: { role: "model", parts: [{ text: anchorTag, thought: true }] } };
             const frame = typeof lastChunkMeta["modelVersion"] === "string" ? { modelVersion: lastChunkMeta["modelVersion"], candidates: [candidate] } : { candidates: [candidate] };
             return `data: ${JSON.stringify(frame)}\n\n`;
         }
-        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: anchorTag } }] })}\n\n`;
+        return `data: ${JSON.stringify({ ...lastChunkMeta, object: "chat.completion.chunk", choices: [{ index: 0, delta: { reasoning_content: anchorTag } }] })}\n\n`;
     };
     const write = (s: string, terminal = false) => {
         if (reply && !firstReplyTextSeen) {
@@ -3932,7 +3869,18 @@ export async function pipePluginChatWithStrip(
             sawThinking,
             wire: `plugin-passthrough-${protocol}`,
         });
-        if (msg) loggerLog("warn", `${who}${msg}`);
+        // #9413: a zero-output terminal turn = the model never got the
+        // chance to act on the injected nudge — stamp it so the next
+        // self-heal evaluation holds the idle streak instead of booking an
+        // "ignored nudge" (the streak keeps its count, it just earns no
+        // credit). A healthy terminal clears the mark (covers the
+        // retry-succeeded shape).
+        if (msg) {
+            if (session) noteZeroOutputTurn(session);
+            loggerLog("warn", `${who}${msg}`);
+        } else if (session) {
+            clearZeroOutputTurn(session);
+        }
     };
     // #1368: parity with the proxy pipe's #361 detector (src/server.ts) — model
     // prose carrying tool-call-shaped XML (a call drafted as literal text) is
@@ -4734,8 +4682,8 @@ export async function pipePluginJsonlWithStrip(
         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
         log?.(`[tag-echo] ${head}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const textFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
-    const reasonFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
+    const textFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
+    const reasonFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
     let sawTerminal = false;
     let visibleTextChars = 0;
     let finalFinishReason: string | undefined;
@@ -4764,9 +4712,13 @@ export async function pipePluginJsonlWithStrip(
             sawThinking: false,
             wire: "plugin-passthrough-commandcode",
         });
+        // #9413: zero-output stamp — see the chat-pipe twin above.
         if (msg) {
+            if (session) noteZeroOutputTurn(session);
             loggerLog("warn", msg);
             log?.(msg);
+        } else if (session) {
+            clearZeroOutputTurn(session);
         }
     };
     // Write back whatever prose the filters are still holding as synthetic
@@ -5120,7 +5072,7 @@ export async function pipePluginResponsesWithStrip(
     };
     const tagFilter = composeStreamFilters(
         composeStreamFilters(
-            createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
+            createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText),
             createMarkerLineFilter((snippet) => {
                 loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
             }),
@@ -5383,7 +5335,13 @@ export async function pipePluginResponsesWithStrip(
             sawThinking: sawReasoning,
             wire: "plugin-passthrough-responses",
         });
-        if (msg) loggerLog("warn", `${who}${msg}`);
+        // #9413: zero-output stamp — see the chat-pipe twin above.
+        if (msg) {
+            if (session) noteZeroOutputTurn(session);
+            loggerLog("warn", `${who}${msg}`);
+        } else if (session) {
+            clearZeroOutputTurn(session);
+        }
     };
     // #2405(c): per-response strip total — see the chat-pipe twin above, incl.
     // the terminal/catch double-call guard.
@@ -5636,7 +5594,7 @@ export async function pipePluginResponsesWithStrip(
             for (const k of ["item_id", "output_index", "summary_index"]) {
                 if (ev[k] !== undefined) meta[k] = ev[k];
             }
-            s = { filter: composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
+            s = { filter: composeStreamFilters(createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
             argStreams.set(key, s);
         }
         return s;
@@ -5706,7 +5664,8 @@ export async function pipePluginResponsesWithStrip(
                     if (typeof ev["type"] === "string") diagPushType(ev["type"] as string);
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
-                    const type = ev["type"];
+                    // #9320: event-line wins, data JSON type is the fallback (#549).
+                    const type = sseEventLine(rawEvent) ?? ev["type"];
                     // #9054: track the highest output_index seen so the synthesized
                     // anchor message item lands AFTER every upstream item (next slot).
                     const outputIndexMeta = ev["output_index"];
@@ -5772,12 +5731,21 @@ export async function pipePluginResponsesWithStrip(
                         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        // #9484: while the SHAPE machine is disarmed (egress plane
+                        // on, switch off — the default) the echo-SHAPE flag and the
+                        // shape-driven rebuild must not fire on echo SHAPE alone; the
+                        // render-tag text rides through as visible prose and the
+                        // degenerate gate sees it there. The EXACT-grammar channels
+                        // (marker lines / bili artifacts) still strip and still set
+                        // the flag — streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const exactHit = !stripArmed && (containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr));
+                        const hadEchoText = (stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission)) || exactHit;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
-                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
+                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText, !stripArmed);
                         rewriteRetryIds(evOut);
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
@@ -5804,11 +5772,16 @@ export async function pipePluginResponsesWithStrip(
                     }
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        // #9484: see the done-family twin above — disarmed machine ⇒
+                        // no echo-SHAPE rebuild, no "stripped" claim; the exact-
+                        // grammar channels still strip and still set the flag.
+                        const stripArmed = tagEchoStripArmed();
+                        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const exactHit = !stripArmed && (containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr));
+                        const hadEchoText = (stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission)) || exactHit;
                         if (hadEchoText) sawStrippedEcho = true;
                         let rebuild = hadEchoText || retryRewritePending();
-                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText) : ev;
+                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText, !stripArmed) : ev;
                         const response = evOut.response as Record<string, unknown> | undefined;
                         // Some providers send answer prose only in the final projection.
                         if (type === "response.completed" && !answerProse.trim() && Array.isArray(response?.output)) {
@@ -5904,13 +5877,17 @@ export async function pipePluginResponsesWithStrip(
                         if (type === "response.completed" && !replySaved) {
                             replySaved = true;
                             reply?.save();
-                            // #9054: the wire anchor rides its own message item just BEFORE
+                            // #9054: the wire anchor rides its own item just BEFORE
                             // the terminal event, so the client's incremental cut forks at the
                             // ledger's real last row whatever the reply's content type. A reply
                             // ending on a tool-call / reasoning part carries no text and no res
                             // tag, so without this anchor the next request's probe forks stale
                             // (the res tag sticks on the last TEXT row — stale-anchor 500 on
-                            // every resend). Mirrors core.ts streaming emitText(anchorTag) and
+                            // every resend). #9470: the anchor rides a REASONING item (folded
+                            // thinking pane) — a message item renders as a separate visible
+                            // entry interleaving with the tool calls and breaks the host's
+                            // auto-fold/grouping. Mirrors core.ts streaming
+                            // emitReasoning(anchorTag) and
                             // the chat pipe's synthetic tail (#9051); this responses plugin pipe
                             // was the one STREAMING emission site #9041 missed (the
                             // non-streaming pipePluginJson path carries a parallel
@@ -5922,7 +5899,7 @@ export async function pipePluginResponsesWithStrip(
                             if (!replyDropped && !reply?.discarded) {
                                 const anchorTag = reply?.anchorTag() ?? null;
                                 if (anchorTag !== null) {
-                                    await write(buildMessageItemSequence(`msg-bili-anchor-${Date.now()}`, maxOutputIndex + 1, anchorTag).toString("utf8"), false);
+                                    await write(buildReasoningItemSequence(`rs_bili-anchor_${Date.now()}`, maxOutputIndex + 1, anchorTag).toString("utf8"), false);
                                 }
                             }
                         }
@@ -6059,6 +6036,24 @@ export async function pipePluginResponsesWithStrip(
     }
 }
 
+// #9320: the Responses SSE frame parser must read the `event:` line. The
+// OpenAI Responses wire signals every frame (including the terminal) via the
+// SSE `event:` field, and the data JSON on those frames carries NO `type`
+// field. Reading only `data:` (the old behavior) made every event-line-only
+// upstream invisible: response.completed was never recognized, reply.save()
+// never fired, the deferred req batch was discarded by finalizeStream(false),
+// and the egress flow stayed empty — so the next turn's compress window fell
+// back to the raw pre-record (id="") rows and every range "cannot be anchored".
+// Mirrors the kernel loop's precedence (adapter-responses.ts extractEventType):
+// the explicit `event:` line wins; the data JSON `type` is the fallback for
+// pure-data frames (#549).
+function sseEventLine(rawEvent: string): string | null {
+    for (const l of rawEvent.split("\n")) {
+        if (l.startsWith("event:")) return l.slice(6).trim();
+    }
+    return null;
+}
+
 // The pipes can release a batch of synthetic tails, held snapshots and raw
 // events at once. Splice only at the final write, after filtering and retry
 // reframing, without changing the captured text or counting the tag as prose.
@@ -6112,7 +6107,7 @@ function rebuildEvent(rawEvent: string, ev: Record<string, unknown>): string {
 // `thought:true` reasoning parts share that one field. Mirrors
 // stripOpenaiChatText / stripAnthropicText; mutates in place (the returned
 // reference is the input's).
-function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string): T {
+function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
     const candidates = o["candidates"];
@@ -6135,7 +6130,7 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
                     return part["thought"] !== true
                         && !(typeof part["thoughtSignature"] === "string" && part["thoughtSignature"].length > 0)
                         && typeof part["text"] === "string"
-                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText) }
+                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText, exactOnly) }
                         : p;
                 }),
             },
@@ -6146,14 +6141,14 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
 
 // Without `alt=sse` a Gemini streaming response is a JSON ARRAY of the same
 // chunk objects, so the non-stream strip applies to each element as well.
-function stripGoogleText<T>(obj: T, drop: boolean = false, requestText?: string): T {
+function stripGoogleText<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (Array.isArray(obj)) {
         obj.forEach((c) => {
-            stripGoogleChunk(c, drop, requestText);
+            stripGoogleChunk(c, drop, requestText, exactOnly);
         });
         return obj;
     }
-    return stripGoogleChunk(obj, drop, requestText);
+    return stripGoogleChunk(obj, drop, requestText, exactOnly);
 }
 
 export async function pipePluginJson(
@@ -6248,17 +6243,24 @@ export async function pipePluginJson(
         // m00885: an absorb-instructed turn may answer with a whole-field
         // tool-call emission written as prose — the raw-body probe is
         // escape-tolerant so it fires on the serialized JSON too.
-        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
-        if (json && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+        // #9484: the whole-body strip rides the same gate as the streaming
+        // machine — disarmed (egress plane on, switch off) ⇒ the SHAPE machine
+        // is off (no emission probe, no render-tag guess — review n2), but the
+        // exact-grammar channels (marker lines / bili artifacts) still strip,
+        // streaming parity.
+        const stripArmed = tagEchoStripArmed();
+        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(text);
+        if (json && ((stripArmed && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) || (!stripArmed && (containsMarkerLineText(text) || containsBiliInternalText(text))))) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in
         // place, so this composes with the #408 usage backfill above — one
         // parse, one reserialize.
-        json = protocol === "responses" ? stripResponsesText(json, dropEmission, requestText)
-            : protocol === "anthropic" ? stripAnthropicText(json, dropEmission, requestText)
-            : protocol === "google" ? stripGoogleText(json, dropEmission, requestText)
-            : stripOpenaiChatText(json, dropEmission, requestText);
+        const exactOnly = !stripArmed;
+        json = protocol === "responses" ? stripResponsesText(json, dropEmission, requestText, exactOnly)
+            : protocol === "anthropic" ? stripAnthropicText(json, dropEmission, requestText, exactOnly)
+            : protocol === "google" ? stripGoogleText(json, dropEmission, requestText, exactOnly)
+            : stripOpenaiChatText(json, dropEmission, requestText, exactOnly);
         mutated = true;
     }
     if (json && !res.destroyed) {
@@ -6266,6 +6268,14 @@ export async function pipePluginJson(
         reply?.save();
         const tag = reply?.citation();
         if (tag && prependAcpTagToWire(json, protocol, tag)) mutated = true;
+        // #9336: the non-streaming twin of the streaming pipe's terminal write
+        // (and of relay.ts's non-streaming branch) must append the wire anchor too.
+        // Without it a non-streaming plugin-lane client never gets a fork point:
+        // its warm resend has nothing to echo, so it can never take the
+        // incremental path — on affected server versions this 500s and wedges
+        // the session (on master it falls back to full parse instead).
+        const anchor = reply?.anchorTag();
+        if (anchor != null && appendAnchorToWire(json, protocol, anchor)) mutated = true;
     }
     if (mutated && json) {
         res.end(Buffer.from(JSON.stringify(json), "utf8"));

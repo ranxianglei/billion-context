@@ -120,8 +120,9 @@ test("T2->T3 escalation: compressing a T2 block yields T3 and consumes the T2", 
 test("compressibleRanges use real assigned refs, not array-index arithmetic", () => {
   const core = createCore();
   const state = createInitialState();
-  // A protected tool-call sits in the middle: it gets BLOCKED and skips a
-  // number, so c's real ref is m00002 (not m00003 as index arithmetic gives).
+  // #9575: the protected tool-call (p) now carries a REAL ref (m00002) instead
+  // of BLOCKED, so it consumes a slot and splits the compressible ranges —
+  // refs are still real assigned refs, not array-index arithmetic.
   const messages = [
     msg("a", "alpha content"),
     toolCall("p", "skill"),
@@ -146,21 +147,27 @@ test("compressibleRanges use real assigned refs, not array-index arithmetic", ()
 
   assert.equal(result.nudge!.shouldInject, true);
   const ranges = result.nudge!.compressibleRanges;
-  assert.ok(ranges.length >= 1, "compressible ranges reported");
+  assert.ok(ranges.length >= 2, "compressible ranges reported");
 
-  // Protected tool messages are classified separately, not into compressibleMsgs.
-  // So compressible a,c,d,e,g form ranges with REAL assigned refs:
-  // a=m00001, c=m00002, d=m00003, e=m00004. (f=m00005 is last user msg, protected by Rule 3.)
-  const range = ranges[0]!;
+  // REAL assigned refs (#9575): a=m00001, p=m00002 (protected tool, splits the
+  // range), c=m00003, d=m00004, e=m00005. f=m00006 is the last user msg
+  // (Rule 3) and g is in the recent window — both protected. So a forms its own
+  // range (m00001), and c,d,e form m00003-m00005.
   assert.equal(
-    range.startRef,
+    ranges[0]!.startRef,
     "m00001",
-    "startRef must be a's real assigned ref",
+    "a is its own range (protected p splits it off)",
+  );
+  assert.equal(ranges[0]!.endRef, "m00001", "a's real assigned ref");
+  assert.equal(
+    ranges[1]!.startRef,
+    "m00003",
+    "c,d,e carry their REAL assigned refs",
   );
   assert.equal(
-    range.endRef,
-    "m00004",
-    "endRef must be e's real assigned ref (f protected)",
+    ranges[1]!.endRef,
+    "m00005",
+    "e's real assigned ref (f protected)",
   );
 });
 

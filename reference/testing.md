@@ -50,10 +50,11 @@ into your real machine state — prefer the preload chain.
 
 The main CI `test` job does not run the flat `npm test` glob — it runs
 `node scripts/run-ci-tests.mjs`, which runs the same top-level suites with an
-explicit `--test-concurrency=4`. Baseline logs prove the old runner default
+explicit `--test-concurrency` (default 6 since 2026-12-27, `CI_TEST_CONCURRENCY`
+knob; #2816 pinned it at 4). Baseline logs prove the old runner default
 (`availableParallelism()-1`) was already concurrent — the sum of per-test
 durations (~630s ubuntu / ~1110s windows) fits inside the step wall
-(373s / 688s) only if several files ran at once; pinning c=4 makes that
+(373s / 688s) only if several files ran at once; pinning c=4 made that
 explicit with one slot per core. A two-phase prototype (serial "live" phase +
 concurrent pool) was measured first and rejected: the serial phase idled the
 other cores for 3-4 min without buying stability, because live/process suites
@@ -63,22 +64,26 @@ flakes were loaded local sandboxes — gated by `ACP_TEST_CLAUDE_NATIVE`, not CI
 The script self-checks on every run: a new top-level `tests/*.test.ts` that
 matches a process-spawn pattern but is NOT registered in its `LIVE_FILES` list
 fails the job. When you add a suite that spawns processes, register it in
-`scripts/run-ci-tests.mjs` and review its concurrency assumptions (#1248:
-per-file XDG homes, `listen(0)` ports, no machine-global state) before it
-rides c=4 unreviewed.
+`scripts/live-files.mjs` (#3182) and review its concurrency assumptions
+(#1248: per-file XDG homes, `listen(0)` ports, no machine-global state)
+before it rides the default concurrency unreviewed.
 
 Scheduling only — same tests, same assertions, same env vars; local
 `npm test` is untouched.
 
-Since #3143 the `test` job also SHARDS across the matrix: each leg runs one of
-three balanced slices (`CI_TEST_SHARD="i/3"`), partitioned by
-`scripts/run-ci-tests.mjs` with deterministic LPT bin-packing over file size —
+Since #3143 the `test` job also SHARDS across the matrix: each leg runs one
+balanced slice (`CI_TEST_SHARD="i/N"`, N per OS — ubuntu /6, windows /10 since
+the 2026-12-27 re-shard #9534; was /3 + /5 before), partitioned by
+`scripts/run-ci-tests.mjs` with deterministic LPT bin-packing over measured
+per-file durations (`scripts/ci-shard-weights.json`, #4360) —
 total (union of shards == every file) and disjoint (no file in two shards), so no
 test is ever skipped and the LIVE_FILES tripwire still scans the full set in every
 shard. The suite had grown past one runner's ~c=4 ceiling (~656 files / ~190k LOC →
 ~20 min wall on windows), so sharding cut the wall ~3x (~7 min) at zero coverage
-cost. Tune by editing the `shard:` list in `.github/workflows/ci.yml` AND its `/3`
-denominator together (they must stay equal).
+cost. Tune by editing the `shard:` list in `.github/workflows/ci.yml` — each
+include carries its own `shardTotal` (there is no single global denominator
+since the 2026-12-27 re-shard; each per-OS N just has to match its include
+list).
 
 The `static-gates` job (same os×node matrix) runs typecheck + kernel suite +
 pi-subagents suite + build IN PARALLEL with the `test` job; they used to be

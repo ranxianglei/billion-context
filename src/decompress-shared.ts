@@ -470,6 +470,9 @@ function resolveDerivedDecompress(
         if (preCompactionArchiveOf(anc)[blockId] !== undefined) {
             return toolFail(`[decompress FAILED: block ${blockId} is a pre-compaction archive in derived session ${anc.id} — its content was replaced by the client's compaction summary and is no longer reachable.]`);
         }
+        if (hasRangeArgs(args)) {
+            return toolFail(`[decompress FAILED: range restore (startId/endId) of derived-parent blocks is not supported — decompress "${blockId}" without range args (#1333)]`);
+        }
         const full = args.full === true || args.full === "true";
         const cached = blockContentSnapshot(anc.blockContents, block);
         const view = cached ? (full ? cached.full : (cached.one ?? cached.full)) : undefined;

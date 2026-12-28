@@ -66,11 +66,12 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
 import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
+import { parseCompressResultRecord, type CompressResultRecord } from "../compress-result.js";
 
 /** #9151: the small, bounded CONSTANTS that survive an egress-on restart.
  *  They ride the `session_ext` KV store (one row per session) instead of the
@@ -183,6 +184,12 @@ export function parseKstateConstants(value: unknown): Record<string, unknown> {
 export type EgressBlockLedgerInput = {
     state: CompressionState;
     blockContents: Map<string, { one: unknown | null; full: unknown }>;
+    /** #9570: the compress attempt's machine-readable outcome, stamped on the
+     *  blocks THIS fold births (only the fold-booking path passes it — see
+     *  bookEgressCompressFold). A birth fact, carried forward from storage
+     *  like coveredRanges (#8242): the turn-pickup rebuild never re-derives
+     *  it, so it can neither drop (spurious U) nor back-fill an older block. */
+    compressResultStamp?: CompressResultRecord;
 };
 
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
@@ -219,8 +226,42 @@ export function buildEgressBlockSnapshots(
 ): Map<string, EgressBlockSnapshot> {
     const out = new Map<string, EgressBlockSnapshot>();
     for (const b of ledger.state.blocks) {
-        const c = ledger.blockContents.get(b.blockId);
         const carried = prev?.get(b.blockId);
+        // #9414: a block's coverage addresses the rid-keyed flow (r<rid>) —
+        // the egress plane's identity. A kernel content-hash id (h_) in block
+        // coverage means this fold ran against the raw plugin window (hash
+        // ids), not the normed flow: such blocks match no flow row, retire
+        // nothing, and orphan the folded originals (#9414). The flow-side h_
+        // defenses (the echo-stream check in egress-record, the I-op msgid
+        // check in egress-state) never see block coverage — enforce the
+        // identity HERE, the block-write chokepoint both computeFoldBlockPlan
+        // (fold) and ledgerEgressBlocks (turn pickup) ride through. Loud
+        // (rule 0): the whole write is rejected, nothing is recorded.
+        //
+        // #9414 review F1 (BLOCK): scoped to BIRTHED blocks only. A block
+        // already in the stored table (`carried`) was born under an earlier
+        // code state; re-faulting a STORED h_-coverage block on every turn
+        // would brick sessions already corrupted by #9414 (this PR ships no
+        // migration). New h_ coverage is caught at birth; stored h_ blocks
+        // stay functional pending a separate repair. This mirrors the
+        // birthed-only scoping of the birthed-without-D guard in
+        // recordEgressFoldDelta, so the two #9414 detectors agree on scope.
+        if (carried === undefined) {
+            for (const ids of [b.effectiveMessageIds, b.directMessageIds]) {
+                if (!Array.isArray(ids)) continue;
+                for (const id of ids) {
+                    if (typeof id !== "string") continue;
+                    const hashAt = id.indexOf("#");
+                    const base = hashAt === -1 ? id : id.slice(0, hashAt);
+                    if (EGRESS_H_ROOT_RE.test(base)) {
+                        throw new EgressIdentityFaultError(
+                            `#9414: block ${b.blockId} coverage carries a content-hash id (${id}) — an h_ id is a fingerprint, not an identity; the egress plane's identity is the server-issued r<rid>. This fold ran against the raw plugin window, not the normed flow, so its blocks would retire nothing and orphan the folded originals. The write is rejected; nothing is recorded.`,
+                        );
+                    }
+                }
+            }
+        }
+        const c = ledger.blockContents.get(b.blockId);
         // #8312 (phenomenon 1, owner-approved fix): when the live blockContents
         // map is EMPTY for this block — a restart, where blockContents is not
         // persisted for egress sessions — CARRY the stored content (the I/U
@@ -281,6 +322,14 @@ export function buildEgressBlockSnapshots(
             // topic / retired / generation ("young"|"old") ride through a
             // restart untouched (the curated-field class dropped all of them).
             block: b,
+            // #9570: the compress outcome's machine-readable record. Birthed
+            // blocks take the fold's stamp (ledger.compressResultStamp — the
+            // fold-booking path only); carried blocks keep their STORED record
+            // (a birth fact, same carry-forward rule as coveredRanges #8242),
+            // so the turn-pickup rebuild neither drops it (spurious-U class,
+            // #8312) nor retro-stamps an older block. A block whose stamp is
+            // absent reads undefined — pre-#9570 rows simply lack the field.
+            compressResult: carried !== undefined ? carried.compressResult : ledger.compressResultStamp,
         });
     }
     return out;
@@ -300,8 +349,14 @@ export function buildEgressBlockSnapshots(
  *    inert but present, same as the #3573 no-persisted-blocks shape);
  *  - messageRefs derived from the LIVE message-flow rows (row.msgid IS the
  *    kernel raw id, row.ref the padded ref; num 0 = not numbered yet);
- *  - tsStamps from the flow rows' first-observed ts (#7577 D3, the same
- *    derivation as store.egressTsStamps).
+ *  - tsStamps is NOT rebuilt (#9332): deriving it from row.ts — the LEDGER
+ *    clock (#7577 D3, the append's nowMs), not the kernel's render clock
+ *    frozen into the row's bytes — made the kernel's stamp node see stamps
+ *    disagree with the bytes and rewrite every row above the persisted
+ *    high-water mark (byte drift on frozen rows → the U gate rejected the
+ *    cold restart's first fold). The stamp node's carried branch re-fills
+ *    every stamp from the message's own frozen bytes.ts (byte-identical), so
+ *    the load leaves the field CLEARED and the kernel restores it.
  *  The bounded CONSTANTS (KSTATE_SESSION_CONSTANTS) are NOT touched here —
  *  they ride session_ext and are applied by the caller after this overlay.
  *  lastPassIds is deliberately
@@ -323,6 +378,17 @@ export function rebuildEgressKstateOverlay(
     for (const field of KSTATE_RETIRED_FIELDS) {
         out[field] = undefined;
     }
+    // #9332: tsStamps is CLEARED here, never rebuilt. The old #7577 (b)
+    // derivation keyed stamps by row.ts (the ledger clock), so the kernel's
+    // stamp node re-stamped every live row above the persisted high-water
+    // mark with a clock that disagrees with the frozen bytes — a byte-changing
+    // U on rows the gate freezes, faulting the cold restart's first fold. The
+    // stamp node re-fills each stamp from the message's own bytes.ts on the
+    // first pass (carried branch, byte-identical), so the load restores the
+    // runtime state directly from the frozen tables and leaves stamps to the
+    // kernel. Clearing (not omitting) also wipes any stale value from a
+    // frozen legacy column — same discipline as the retired fields above.
+    out["tsStamps"] = undefined;
     if (blocks.size > 0) {
         out["blocks"] = [...blocks.entries()].map(([blockId, s]) => {
             // #8312 (B2, owner-approved): new rows carry the kernel
@@ -362,7 +428,6 @@ export function rebuildEgressKstateOverlay(
     }
     const byRaw: Record<string, string> = {};
     const byRef: Record<string, string> = {};
-    const tsStamps: Record<string, number> = {};
     // 2026-12-21 (#9013 follow-up): every "" row — capture-time reply rows
     // (assistant text/reasoning) and tool-continuation rows alike — is keyed by
     // the core id recorded in its BYTES. #8751 used to hold a host session's
@@ -453,13 +518,8 @@ export function rebuildEgressKstateOverlay(
             if (!(serverId in byRaw)) byRaw[serverId] = ref;
             byRef[ref] = serverId;
         }
-        if (row.ts !== undefined) {
-            if (!(idKey in tsStamps)) tsStamps[idKey] = row.ts;
-            if (row.partNum !== undefined) tsStamps[wireId] = row.ts;
-        }
     }
     if (Object.keys(byRaw).length > 0) out["messageRefs"] = { byRaw, byRef };
-    if (Object.keys(tsStamps).length > 0) out["tsStamps"] = tsStamps;
     return out;
 }
 
@@ -516,6 +576,12 @@ export interface EgressBlockSnapshot {
      *  fields above stay for pre-#8312 rows only (probe-first read tolerance;
      *  pre-GA tables are drop-rebuilt, so no migration is owed). */
     block?: CompressionBlock | null | undefined;
+    /** #9570: the compress attempt's machine-readable outcome (code /
+     *  counters / toolCallId / reason / at) — stamped on the blocks the fold
+     *  BIRTHED, carried forward from storage thereafter. Success/failure is a
+     *  payload read (`compressResult.code`), never a receipt-text match.
+     *  Probe-first: pre-#9570 rows lack it (parseSnapshot reads null). */
+    compressResult?: CompressResultRecord | null | undefined;
 }
 
 interface EgressBlockInsertOp {
@@ -594,7 +660,8 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && a.survivedCount === b.survivedCount
         && sameJson(a.generation, b.generation)
         && a.expanded === b.expanded
-        && sameJson(a.block ?? null, b.block ?? null);
+        && sameJson(a.block ?? null, b.block ?? null)
+        && sameJson(a.compressResult ?? null, b.compressResult ?? null);
 }
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads
@@ -669,6 +736,10 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         block: typeof p.block === "object" && p.block !== null && !Array.isArray(p.block)
             ? (p.block as CompressionBlock)
             : null,
+        // #9570: the birth-stamped compress outcome record. Probe-first like
+        // every optional snapshot field; malformed reads as null (the writer
+        // side is typed + loud, so a corrupt read degrades to "no record").
+        compressResult: parseCompressResultRecord(p.compressResult),
     };
 }
 
@@ -831,35 +902,37 @@ export function egressBlockView(db: SqliteDatabase, sessionId: string): Map<stri
     return blocks;
 }
 
-/** Point fork (#7577 D5, dual-clock ruling; owner ruling 2026-12-23 — a fork is
- *  a pure SQL insert...select): copy the parent's four egress tables
- *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its
- *  whole usage stream to the child session_id inside ONE transaction. op_seq/rid
- *  are preserved verbatim, so the child inherits the parent's number space
- *  (nothing re-issued across the fork). `wm` must cover the parent's flow high
- *  water (the fork-to-now shape — the only one production uses); a true point
- *  fork (wm < flow high water) would need the child's state materialized by
- *  replaying the flow, and that replay path was removed (no in-JS
- *  materialization on the fork path). Pre-existing child rows are replaced (an
- *  idempotent re-fork of the same parent pair). Returns the number of egress_flow
- *  rows copied. */
-export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSessionId: string, wm: number): number {
-    if (fromSessionId === toSessionId) throw new Error("egressPointFork: conflicting fork lineage (child equals parent)");
+/** Fork by op_seq watermark (#7577 D5, dual-clock ruling; owner ruling 2026-12-23 —
+ *  a fork is a pure SQL insert...select): copy the parent's four egress tables
+ *  (egress_flow, egress_block_flow, egress_state, egress_block_state) and its whole
+ *  usage stream to the child session_id inside ONE transaction. forkOpSeq is the
+ *  op_seq watermark that defines the fork point: null → whole-table copy (fork-to-now
+ *  — the child inherits the parent's full ledger); a number W → POINT fork: the child
+ *  inherits the parent's ledger AS IT STOOD AT op_seq W. The flow prefix (op_seq <= W)
+ *  is copied VERBATIM — the parent's op_seq is dense (#7574: every op occupies exactly
+ *  one op_seq, no gaps), so the prefix is contiguous and every I anchor resolves on
+ *  replay — then egress_state is REGENERATED by replaying that flow (the state tables
+ *  are live snapshots of the flow, ruling 7773 — never cut directly). This is the
+ *  historical-fork semantic: W picks an exact write-order position, so a fork at W
+ *  taken BEFORE a compaction fold yields the conversation AS IT WAS pre-fold (the
+ *  fold's D ops live above W and are not copied). The child keeps the parent's op_seq
+ *  (never renumbered), so a copied block's flow_op_seq pointer (<= W) still addresses
+ *  a live child message op — no gen-2 remap, no LAG re-anchor, no membership assertion.
+ *  Pre-existing child rows are replaced (an idempotent re-fork of the same parent
+ *  pair). Returns the number of egress_flow rows copied. */
+export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toSessionId: string, forkOpSeq: number | null): number {
+    if (fromSessionId === toSessionId) throw new Error("egressForkAtOpSeq: conflicting fork lineage (child equals parent)");
     return db.transaction(() => {
-        // Fork-to-now (the only supported shape): when wm covers the parent's
-        // flow high water, every block row (whose flow_op_seq pointer <= flow
-        // MAX by construction) is in scope, and BOTH state replicas are already
-        // the parent's exact materialized views — copy all four tables straight
-        // by SQL. A true point fork (wm < flow high water) would need the
-        // child's egress_state materialized by replaying the flow; that replay
-        // path was removed (owner ruling: a fork is a pure insert...select, no
-        // in-JS materialization), so it is an explicit error, not a silent
-        // full copy.
-        const parentFlowMax = (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { m: number }).m;
-        if (wm < parentFlowMax) {
-            throw new Error(`egressPointFork: true point fork (wm=${wm} < flow high water=${parentFlowMax}) is not supported — the state-materialization replay was removed; fork-to-now only`);
+        // A fork copies the parent's ledger up to the op_seq watermark forkOpSeq.
+        // null → whole-table copy (fork-to-now). A number W → POINT fork: the child
+        // inherits the ledger as it stood at op_seq W (the flow prefix op_seq <= W,
+        // copied verbatim, then the state regenerated by replay — owner ruling
+        // 2026-12-23: pure SQL insert...select, no in-JS materialization of the STATE).
+        if (forkOpSeq !== null && forkOpSeq < 0) {
+            // A negative op_seq watermark is not a valid fork point — refuse loudly
+            // rather than silently whole-copying the parent (no-fallback discipline).
+            throw new Error("egressForkAtOpSeq: negative op_seq watermark is not a valid fork point");
         }
-        const n = db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(fromSessionId) as { c: number };
         db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(toSessionId);
         db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(toSessionId);
@@ -867,22 +940,81 @@ export function egressPointFork(db: SqliteDatabase, fromSessionId: string, toSes
         // Usage stream (8th egress table): the child inherits the parent's WHOLE
         // usage stream (owner ruling: one usage stream per session).
         egressUsageForkCopy(db, fromSessionId, toSessionId);
-        db.prepare(
-            `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-             SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
-        ).run(toSessionId, fromSessionId);
-        db.prepare(
-            `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
-             SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
-        ).run(toSessionId, fromSessionId);
-        db.prepare(
-            `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
-             SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
-        ).run(toSessionId, fromSessionId);
-        db.prepare(
-            `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
-             SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
-        ).run(toSessionId, fromSessionId);
-        return Number(n.c);
+        if (forkOpSeq === null) {
+            // fork-to-now: verbatim whole-table copy of all four tables (the child
+            // inherits the parent's full ledger; no cut).
+            db.prepare(
+                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+            ).run(toSessionId, fromSessionId);
+            db.prepare(
+                `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
+                 SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at FROM egress_block_flow WHERE session_id = ?`,
+            ).run(toSessionId, fromSessionId);
+            db.prepare(
+                `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at)
+                 SELECT ?, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at FROM egress_state WHERE session_id = ?`,
+            ).run(toSessionId, fromSessionId);
+            db.prepare(
+                `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
+                 SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
+            ).run(toSessionId, fromSessionId);
+        } else {
+            // POINT fork at op_seq W. egress_flow: copy the prefix (op_seq <= W)
+            // VERBATIM, preserving the parent's op_seq. The parent's op_seq is dense
+            // (#7574), so the prefix is contiguous 1..W and every I op's after anchor
+            // (a rid inserted at a lower op_seq) is inside the prefix — the anchor chain
+            // resolves on replay with no re-anchoring. U ops carry their own role/sysIn/
+            // bytes in the payload, so the replay is faithful under edits with no
+            // typed-column re-stamp (the membership path's LAG rebuild + gen-2 remap +
+            // membership assertion are all unnecessary for a contiguous prefix cut).
+            db.prepare(
+                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at
+                 FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
+            ).run(toSessionId, fromSessionId, forkOpSeq);
+            // egress_state: REGENERATE by replaying the copied flow (I/U/D). firstOpSeq=1
+            // lands each state row the op_seq of the I/U op that last wrote it; the prefix
+            // is dense 1..W, so state.op_seq == MAX(flow I/U op_seq per rid) — the twin
+            // invariant (assertStateTwinOfFlow) holds by construction.
+            rebuildEgressStateFromFlow(db, toSessionId, Date.now());
+            // egress_block_flow: block ops whose flow_op_seq pointer is at or before W
+            // (dual clocks, #7577), copied VERBATIM preserving op_seq + flow_op_seq. The
+            // child's message clock IS the parent's prefix 1..W (no renumbering), so a
+            // copied block's flow_op_seq (<= W) still points at a live child message op —
+            // no gen-2 remap (that was only needed when the membership path densified the
+            // message clock away from the parent's). A block I/U/D with flow_op_seq > W is
+            // excluded (the block was not live at the fork point).
+            db.prepare(
+                `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
+                 SELECT ?, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at
+                 FROM egress_block_flow WHERE session_id = ? AND flow_op_seq <= ?`,
+            ).run(toSessionId, fromSessionId, forkOpSeq);
+            // egress_block_state: replay the copied block-flow (last I/U per block wins,
+            // D drops, pos re-densified in birth order; birth_op_seq = MAX I so a
+            // reaped-then-reborn block lands at its live tail — egressBlockAppendBody
+            // parity). The child's block-flow is already filtered to flow_op_seq <= W, so
+            // no further filter is needed here.
+            db.prepare(
+                `INSERT INTO egress_block_state
+                    (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
+                 SELECT ranked.session_id, ranked.block_id,
+                        ROW_NUMBER() OVER (ORDER BY ranked.birth_op_seq) - 1,
+                        ranked.op_seq, ranked.flow_op_seq, ranked.payload, ranked.kstate_json, ranked.created_at
+                 FROM (
+                     SELECT f.session_id, f.block_id, f.op_seq, f.flow_op_seq, f.payload, f.kstate_json, f.created_at, f.row_type,
+                            (SELECT MAX(ib.op_seq) FROM egress_block_flow ib
+                              WHERE ib.session_id = f.session_id AND ib.block_id = f.block_id AND ib.row_type = 'I') AS birth_op_seq,
+                            ROW_NUMBER() OVER (PARTITION BY f.block_id ORDER BY f.op_seq DESC) AS last_rn
+                     FROM egress_block_flow f
+                     WHERE f.session_id = ?
+                 ) ranked
+                 WHERE ranked.last_rn = 1 AND ranked.row_type <> 'D'`,
+            ).run(toSessionId);
+        }
+        // Return the number of egress_flow rows copied to the child (the function's
+        // contract: rows copied). The point-cut copies a flow prefix, so count the
+        // child's flow rows after the copy.
+        return Number((db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(toSessionId) as { c: number }).c);
     });
 }

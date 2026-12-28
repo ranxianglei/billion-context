@@ -20,6 +20,16 @@ import type { Session } from "../src/session.js";
 import { contentStoreTokens, gcConfigFromEnv, gcSessionFiles, isGcEligible, viewFromParsed } from "../src/session-gc.js";
 import { restoreExportDirName } from "../src/image-restore.js";
 
+// #9559: the #1082 round-trip this suite pins is the LEGACY JSON-envelope
+// storage — per-turn rawInputTokens lands in the session file and the GC sweep
+// reads those files. Since ruling 7474 P2b-ext (d28d9ff3a) an egress-on
+// session's JSON envelope is FROZEN (save legs route into the index-only
+// branch; the canonical transcript lives in egress_state/egress_flow), so a
+// fresh egress session writes no file at all and findSessionFile stays null.
+// The subject here is legacy-envelope persistence + GC — pin the plane OFF (the
+// egress persistence shape has its own net, tests/issue7474-egress-lazy-restart.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const DAY = 86_400_000;
 
 function tmpDir(prefix: string): string {

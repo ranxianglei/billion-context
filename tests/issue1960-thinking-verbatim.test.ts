@@ -145,7 +145,7 @@ async function runLoop(): Promise<{ out: string; bodies: string[]; calls: number
                 return [...t.messages, ...records];
             },
         };
-        for await (const c of runCompressLoop(new Response(round1(compressArgs), { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt(config as unknown as Prompts))) {
+        for await (const c of runCompressLoop(new Response(round1(compressArgs), { status: 200 }).body!, ctx, body, { url: "http://mock", headers: {} }, adapter)) {
             out += c.toString("utf8");
         }
     } finally {
@@ -196,7 +196,7 @@ test("#1960 anthropic: the client-visible stream carries the SAME verbatim think
 
 test("#1960 google: thought parts quoting a render tag reach reasoning VERBATIM with their signature", async () => {
     const gThought = `Plan: fold ${TAG} now.`;
-    const adapter = createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview");
+    const adapter = createGoogleAdapter({}, undefined, "gemini-3-pro-preview");
     let deltas = "";
     let signature: string | undefined;
     let rawText = "";

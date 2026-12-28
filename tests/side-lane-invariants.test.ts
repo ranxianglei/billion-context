@@ -35,6 +35,11 @@ import { outputBudgetField as budgetFieldFromSide, readOutputBudget as readFromS
 //   (C) split-session canary unit: the #2165 detection helper fires only on a
 //       genuinely live split.
 process.env.NODE_ENV = "test";
+// #9444: e2e runs on the egress plane (default-on); #9434 fails loud on absent
+// op-log store. Enable a real store (#9441 pattern), no eg=0 pin.
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-side-inv-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
@@ -45,7 +50,7 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 60000 });
     _setStoreForTest(store);
     _setForTest({});
     const forwarded: Record<string, unknown>[] = [];
@@ -295,7 +300,9 @@ test("(E2) empty-persona dsh traffic rides the raw key — no persona machine, n
 test("(F) extracted protocol modules keep the side-lane boundary (#1440 P2 cut 2)", () => {
     const mod = (name: string) => readFileSync(fileURLToPath(new URL(`../src/server/${name}`, import.meta.url)), "utf8");
     const laneInternals = /\bfrom\s*["'](?:\.\.?\/)*side-request\.js["']|\bresolveSideLane\b|\bdemoteGate\b|\bSideLaneDecision\b|\bdemotedSide\b|\bsideRequestLike\b|\bSIDE_REQUEST_MAX_TOKENS\b/;
-    for (const f of ["prepare-anthropic.ts", "prepare-openai.ts", "prepare-google.ts", "prepare-responses.ts", "inject.ts"]) {
+    // The four prepare-* modules were replaced by the unified lane skeleton
+    // (e587da7bc); the boundary now lives on the lane modules themselves.
+    for (const f of ["lane-run.ts", "lane-converters.ts", "lane-runtime.ts", "inject.ts"]) {
         assert.doesNotMatch(mod(f), laneInternals, `${f} must stay decoupled from the side-lane engine`);
     }
 });

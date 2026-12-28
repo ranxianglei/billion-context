@@ -90,7 +90,6 @@ async function drain(stream: ReadableStream<Uint8Array>, ctx: ReturnType<typeof 
         { model: "gpt-test", input: [] },
         { url: "http://mock", headers: {} },
         createResponsesAdapter(textProtocol),
-        SYS_PROMPT,
     )) {
         chunks.push(chunk);
     }

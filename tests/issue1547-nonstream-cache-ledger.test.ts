@@ -1,3 +1,11 @@
+// #9558: the egress plane is DEFAULT-ON (2026-12-09 owner ruling) and #9434
+// refuses a turn with no op-log backend (rule 0: no silent degradation). The
+// old `SessionStore({ enabled: false })` harness therefore 500s every request
+// before the cache ledger ever settles. Migrate to the real hermetic store
+// shape used by tests/proxy-noinject-tag-strip.test.ts and the stamp-handling
+// pattern from tests/issue8932-plugin-res-acp-e2e.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+process.env.NODE_ENV = "test";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -10,6 +18,12 @@ import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { getSession } from "../src/session.ts";
 import { buildSessionCacheReport, getCacheLedger, settleUsageReport } from "../src/cache-ledger.ts";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-record.ts";
+
+const harnessDir = mkdtempSync(join(tmpdir(), "bili-1547-ledger-"));
 
 function listen(server: http.Server): Promise<void> {
     if (server.listening) return Promise.resolve();
@@ -21,7 +35,7 @@ function close(server: http.Server): Promise<void> {
 }
 
 test("issue #1547: non-streaming rewriter turns settle into the cache ledger", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ dir: join(harnessDir, "sessions"), enabled: true, debounceMs: 15 }));
     setRegistryForTest({});
 
     let turn = 0;
@@ -92,7 +106,11 @@ test("issue #1547: non-streaming rewriter turns settle into the cache ledger", a
         const resp1 = await post();
         assert.equal(resp1.status, 200);
         const body1 = (await resp1.json()) as { choices?: { message?: { content?: string } }[] };
-        assert.equal(body1.choices?.[0]?.message?.content, "hi 1");
+        // #9558: the egress plane prepends the res citation tag to the reply
+        // (owner ruling: it rides verbatim, the host strips it at render). The
+        // cache ledger stores token stats, not wire text, so strip the stamp
+        // before the content assertion — the ledger settle is what this test pins.
+        assert.equal((body1.choices?.[0]?.message?.content ?? "").replace(LEADING_ACP_TAG_RE, ""), "hi 1");
 
         const s = getSession(sessionId);
         assert.equal(s.stats.inputTokens, 2000);

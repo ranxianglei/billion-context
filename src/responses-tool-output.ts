@@ -35,19 +35,37 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
     // The layout supplies exact source ownership, including duplicate images.
     // Keep it on the core while it survives rendering; never guess ownership
     // later from text equality or the first image in a multipart carrier.
-    const byId = new Map(projection.msgs.map(message => [message.id, message]));
+    // #9493: address the produced msgs POSITIONALLY, never by id. On the
+    // egress plane the codec mints no ids (KDD #28) — every projection msg
+    // carries the "" marker, so an id-keyed map collapses every slot's
+    // bindings onto one message. The codec emits each slot's produced msgs
+    // contiguously in msgs order, so a cursor over the layout, advanced by
+    // the slot's produced count (coreIds/coreId — exact even when the ids
+    // themselves are unusable), addresses them exactly.
+    let cursor = 0;
     for (const slot of projection.layout) {
+        const produced = slot.coreIds ? slot.coreIds.length : ("coreId" in slot ? 1 : 0);
+        if (produced === 0) continue;
         const source = slot.original;
-        if (source.role !== "user" || !Array.isArray(source.content)) continue;
-        const parts = source.content as ResponseContentPart[];
-        if (!parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) continue;
-        const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
         const ids = slot.coreIds ?? (slot.coreId ? [slot.coreId] : []);
-        if (ids.length !== emitted.length) continue;
-        ids.forEach((id, index) => {
-            const message = byId.get(id) as PartBoundMessage | undefined;
-            if (message) message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
-        });
+        if (source.role === "user" && Array.isArray(source.content) && ids.length === produced) {
+            const parts = source.content as ResponseContentPart[];
+            if (parts.every(part => part.type === "input_image" || part.type === "input_text" || part.type === "output_text")) {
+                const emitted = parts.filter(part => part.type === "input_image" || (typeof part.text === "string" && part.text.length > 0));
+                if (ids.length === emitted.length) {
+                    ids.forEach((id, index) => {
+                        const message = projection.msgs[cursor + index] as PartBoundMessage | undefined;
+                        // The codec emits each slot's produced msgs contiguously, so
+                        // the cursor must always land on a real message. A miss means
+                        // the codec's layout/msgs invariant broke — fail loudly rather
+                        // than silently drop the binding (No-Fallback Discipline).
+                        if (!message) throw new Error(`#9493: layout cursor invariant violated — expected a projection msg at index ${cursor + index}`);
+                        message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
+                    });
+                }
+            }
+        }
+        cursor += produced;
     }
     for (const message of projection.msgs) {
         const parts = responsesToolImageParts(message.rawResponsesItem);
@@ -177,7 +195,12 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
         for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
         return groups.map(group => {
             for (const message of group) {
-                const source = sources.get(message[responsesPartBinding]!.sourceId);
+                // #9493: re-key by the message's CURRENT id, not the codec-era
+                // sourceId. The egress plane syncs the projection to the
+                // stamped r<rid> ids (lane-run #9493), so message.id resolves
+                // against `sources`; the codec-era sourceId stays "" there
+                // and would never match. Off-plane both are the same h_ id.
+                const source = sources.get(message.id);
                 if (source) rebound.push({ ...source, id: message.id, text: message.text });
             }
             const ids = group.map(message => message.id);
@@ -190,9 +213,39 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
     return { ...projection, layout, msgs: [...projection.msgs.filter(message => !replaced.has(message.id)), ...rebound] };
 }
 
+// #9493: lane-run syncs the stamped r<rid> ids into projection.msgs in place
+// (the stamp is a positional 1:1 map over its input), but the layout slots
+// still point at codec-era ids — the "" marker on the egress plane. A split
+// slot whose coreIds never match cannot reconcile: every entry misses
+// sourceById and nextById, and the kernel drops the slot — silently losing
+// the client message (worse than the duplication this fix removed). Re-key
+// the layout positionally instead: each slot's produced msgs are the
+// contiguous run the codec emitted for it, and the synced ids now live on
+// those msgs. Idempotent off-plane (the ids already match) and a no-op when
+// the msgs still carry codec-era ids (authority swap, snapshot corner).
+function rekeyProjectionLayout(projection: ResponsesProjection): ResponsesProjection {
+    let cursor = 0;
+    const layout = projection.layout.map(slot => {
+        const produced = slot.coreIds ? slot.coreIds.length : ("coreId" in slot ? 1 : 0);
+        if (produced === 0) return slot;
+        const ids = projection.msgs.slice(cursor, cursor + produced).map(m => m.id);
+        // The codec emits each slot's produced msgs as one contiguous run, so a
+        // short run means the layout/msgs invariant broke. Fail loudly instead
+        // of re-keying a partial slot — ids[0] would be undefined and the slot
+        // would silently downgrade to a verbatim push (No-Fallback Discipline,
+        // same stance as the binding cursor above).
+        if (ids.length !== produced) {
+            throw new Error(`#9493: rekey layout cursor invariant violated — slot at cursor ${cursor} expected ${produced} msgs, got ${ids.length}`);
+        }
+        cursor += produced;
+        return { ...slot, coreId: ids[0]!, ...(slot.coreIds ? { coreIds: ids } : {}) };
+    });
+    return { ...projection, layout };
+}
+
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
     const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
-    const input = patchResponsesInput(boundProjection(projection, voiced), voiced);
+    const input = patchResponsesInput(boundProjection(rekeyProjectionLayout(projection), voiced), voiced);
     if (typeof input === "string") return input;
     const byOriginal = new Map<unknown, ResponseInputItem>();
     const byCall = new Map<string, ResponseInputItem>();
