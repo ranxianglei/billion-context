@@ -154,6 +154,17 @@ export function recordEgressLaneTurn(args: {
 }): EgressViewRow[] | null {
     const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
+    // #9606: PURE RESEND — the swap layer found ZERO fresh rows (tailFrom < 0
+    // with no unpaired rows; the interleaved -1 — misaligned pairing — does not
+    // set pureResend and keeps the full path until #9607). There is nothing new
+    // to record, so the record leg is a NO-OP: return null like the #7574 gate
+    // above — the turn serves from the kernel output (serveFromLedger returns
+    // null on an unrecorded turn), no ack header rides the response, and the
+    // reply capture books the new res row on its own.
+    if (egressAuth?.pureResend === true) {
+        log("info", `[${sessionId}] egress-authority: pure resend — zero fresh rows, record leg is a no-op (nothing recorded this turn)`);
+        return null;
+    }
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,
