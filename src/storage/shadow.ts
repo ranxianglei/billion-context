@@ -1919,6 +1919,19 @@ export class UnifiedShadow {
         });
     }
 
+    /** #9658: write a session's metadata_json verbatim. Fork publication
+     * writes the birth-ingest row (metadata_json) BEFORE adoption derives the
+     * fork receipt, and the retry/idempotency path reads metadata_json — not
+     * the kernel envelope (resolveForkConversation goes through the lazy
+     * metadata proxy; recoverCompletedFork reads viewForAsync). So the receipt
+     * derived in postClone must be written back here, or a retried fork 409s
+     * with CHILD_CONFLICT instead of replaying. Fork publication runs on the
+     * sync (UnifiedStore) shadow SessionStore opens; a backend-mode shadow
+     * does not publish forks, so the write is a no-op there. */
+    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): void {
+        this.sync?.setSessionMetadata(sessionId, metadata);
+    }
+
     setSessionExtAsync(sessionId: string, key: string, value: unknown): Promise<void> {
         return this.viaAsync(undefined, () => this.setSessionExt(sessionId, key, value), () => this.enqueue(() => this.backend!.setSessionExt(sessionId, key, value)).then(() => undefined));
     }
