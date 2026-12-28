@@ -1888,9 +1888,10 @@ function forkChildHeldBySameParent(child: string, parent: string): boolean {
  *  Concurrency note: the re-driven receipt derives from the child's COLD
  *  state. If the original request is somehow still alive and completes its
  *  adoption concurrently, the two receipts can report different
- *  childRevision values (seeded vs cold view); the end state converges to the
- *  adoption receipt (last write wins) and every later replay stays
- *  consistent. Millisecond window, self-correcting, no poison. */
+ *  childRevision values (seeded vs cold view); the end state converges to
+ *  whichever receipt lands last (both are valid for the same requestHash)
+ *  and every later replay stays consistent. Millisecond window,
+ *  self-correcting, no poison. */
 async function redrivePendingForkReceipt(existing: Session, request: ForkRequest, requestHash: string): Promise<boolean> {
     if (existing.metadata.publicForkReceipt !== undefined) return false; // complete — nothing to re-drive
     const pending = existing.metadata.forkPending as { requestHash?: unknown; forkOpSeq?: unknown; forkToNow?: unknown } | undefined;

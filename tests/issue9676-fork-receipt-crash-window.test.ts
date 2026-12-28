@@ -450,16 +450,40 @@ test("#9676: a re-drive whose writes land nowhere keeps the 409 — no in-memory
         // BOTH persistence sinks fail for the child: the re-drive must not
         // answer 200 from an in-memory receipt it could not persist
         // ("200 ⇒ persisted"), and the marker must survive for the next try.
+        // Two failure shapes: the sinks THROW (corrupt-DB shape — the inner
+        // catch restores memory and the outer catch keeps the 409) and the
+        // sinks return false (write-rejected shape).
         const storeAny = h.store as unknown as {
             writeSessionMetadata: (id: string, metadata: Record<string, unknown>) => boolean;
             flushSync: (session: { id: string }) => boolean;
         };
-        const origWSM = storeAny.writeSessionMetadata.bind(h.store);
-        const origFlush = storeAny.flushSync.bind(h.store);
-        let armed = true;
-        storeAny.writeSessionMetadata = (id, metadata) => (armed && id === "c6" ? false : origWSM(id, metadata));
-        storeAny.flushSync = (session) => (armed && session?.id === "c6" ? false : origFlush(session));
+        const origWSM = storeAny.writeSessionMetadata;
+        const origFlush = storeAny.flushSync;
+        let mode: "throw" | "false" | "off" = "throw";
+        storeAny.writeSessionMetadata = (id, metadata) => {
+            if (mode === "off" || id !== "c6") return origWSM.call(h.store, id, metadata);
+            if (mode === "throw") throw new Error("injected sink failure");
+            return false;
+        };
+        storeAny.flushSync = (session) => {
+            if (mode === "off" || session?.id !== "c6") return origFlush.call(h.store, session);
+            if (mode === "throw") throw new Error("injected sink failure");
+            return false;
+        };
         try {
+            // Phase 1 — throwing sinks: memory is restored, the 409 stands,
+            // and no in-memory receipt leaks into a later answer.
+            const thrown = await postFork(h.origin, forkBody);
+            assert.equal(thrown.status, 409, JSON.stringify(thrown.body));
+            assert.equal(thrown.body.code, "CHILD_CONFLICT");
+            const rowAfterThrow = await h.store.loadAsync("c6");
+            assert(rowAfterThrow, "the child row is still durable");
+            assert(typeof readMeta(rowAfterThrow).forkPending === "object", "the marker survives a throwing sink");
+            assert.equal(readMeta(rowAfterThrow).publicForkReceipt, undefined, "nothing persisted, nothing answered");
+
+            // Phase 2 — sinks returning false: same contract, and a failed
+            // re-drive must not log success.
+            mode = "false";
             const blocked = await postFork(h.origin, forkBody);
             assert.equal(blocked.status, 409, JSON.stringify(blocked.body));
             assert.equal(blocked.body.code, "CHILD_CONFLICT");
@@ -469,9 +493,11 @@ test("#9676: a re-drive whose writes land nowhere keeps the 409 — no in-memory
             assert.equal(readMeta(row).publicForkReceipt, undefined, "nothing persisted, nothing answered");
             assert.equal(logs.some((l) => l.includes("re-drove a pending fork receipt")), false, "a failed re-drive logs no success");
         } finally {
-            armed = false;
-            storeAny.writeSessionMetadata = origWSM;
-            storeAny.flushSync = origFlush;
+            mode = "off";
+            // Remove the injections entirely (they shadowed the prototype
+            // methods) rather than re-assigning bound copies over them.
+            delete (storeAny as unknown as Record<string, unknown>).writeSessionMetadata;
+            delete (storeAny as unknown as Record<string, unknown>).flushSync;
         }
 
         // With the sinks back, the very same retry heals.
