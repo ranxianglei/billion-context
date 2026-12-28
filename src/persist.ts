@@ -4054,6 +4054,15 @@ export class SessionStore {
         // here keeps the durable-with-ledger property — the flush is still the
         // single point where the receipt becomes durable, exactly as before).
         if (postClone) await postClone(session);
+        // #9658: adoption (postClone) derived the fork receipt from the ADOPTED
+        // (ledger) state and set it on session.metadata — but the birth ingest
+        // inside createForkAsync above already wrote metadata_json without it,
+        // and the retry/idempotency path reads metadata_json (not the kernel
+        // envelope: resolveForkConversation goes through the lazy metadata
+        // proxy, recoverCompletedFork reads viewForAsync). Write the adopted
+        // metadata back so a retried fork replays instead of 409ing. Must run
+        // before dropResidentMetadata swaps session.metadata for the lazy proxy.
+        this.shadow?.setSessionMetadata(session.id, session.metadata);
         const record = buildRecord(session, this.liveStorageStamp);
         await this.maybeCutForkBaseAsync(session);
         // A failure here leaves a COMPLETE durable fork receipt in the DB.

@@ -2051,6 +2051,15 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // #9355: fork-to-now inherits the parent's live nudge state (the
             // ledger copy is verbatim, so the nudge is the parent's current one).
             if (forkToNow) child.state.nudge = structuredClone(parent.state.nudge);
+            // #9658: fork-to-now inherits the parent's ref mapping VERBATIM — a
+            // wholesale copy of the parent's messageRefs, NOT the retired rawIds
+            // matching. On the normal path (a cloned store) adoptForkedChild
+            // below replaces child.state with the ledger-loaded state, so this is
+            // only load-bearing for the degenerate !cloned path (a disabled store
+            // has no ledger to adopt from — persistForkSession flushes the birth
+            // state as-is). Without it a !cloned child serves an empty messageRefs
+            // and forkSnapshot rejects it ("raw/ref mapping inconsistent").
+            if (forkToNow) child.state.messageRefs = structuredClone(parent.state.messageRefs);
             // #9438/#9658: the remaining bounded session constants ride the
             // birth ingest's session_ext row (applyKstateConstants) so the
             // fork child's cold load restores them. Without refLedgerAligned
@@ -2062,18 +2071,22 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             if (parent.state.refLedgerAligned !== undefined) child.state.refLedgerAligned = parent.state.refLedgerAligned;
             if (parent.state.terminalStreak !== undefined) child.state.terminalStreak = parent.state.terminalStreak;
             if (parent.state.stats !== undefined) child.state.stats = structuredClone(parent.state.stats);
-            // #9658: seed the birth child with the parent's compression blocks,
-            // VERBATIM (folded/retired-row blocks included — unlike the retired
-            // rawIds matching). The ledger copy (egressForkAtOpSeq) already
-            // carries them and the forkBirth ingest gate skips the block-ledger
-            // reconcile, so the copied ledger stands. This is BIRTH SEED, not the
-            // child's runtime state: adoptForkedChild below replaces child.state
-            // with the ledger-loaded state (main load path). The seed (a) fills
-            // the unified leg's block table at birth and (b) backs the !cloned
-            // fallback in persistForkSession, where postClone does not run and
-            // the child carries its birth state.
-            child.state.blocks = structuredClone(parent.state.blocks);
-            child.blockContents = structuredClone(parent.blockContents);
+            // #9658: fork-to-now seeds the parent's compression blocks VERBATIM —
+            // a wholesale copy, NOT the retired rawIds matching. On the normal
+            // path (a cloned store) the ledger copy (egressForkAtOpSeq) carries
+            // them and adoptForkedChild below loads the child through the MAIN
+            // LOAD PATH, so this seed is only load-bearing for the degenerate
+            // !cloned path (a disabled store has no ledger to adopt from —
+            // persistForkSession flushes the birth state as-is). A POINT fork
+            // must NOT seed: the copied ledger prefix predated the fold, so
+            // seeding the parent's post-fold blocks would fabricate post-cut
+            // state the durable ledger does not hold (receipt drift) — a point
+            // child legitimately has no folded blocks at the cut, and adoption
+            // (cloned) leaves its block set empty.
+            if (forkToNow) {
+                child.state.blocks = structuredClone(parent.state.blocks);
+                child.blockContents = structuredClone(parent.blockContents);
+            }
             // The raw snapshot the birth ingest freezes into the unified leg
             // (tail_json). Read from the op log (egressOpLogSource), not a
             // fabricated view — this is the fork-point prefix, verbatim.
@@ -2083,14 +2096,13 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.metadata.publicSnapshotTextComparable = true;
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
-            // #728 nudge sizing: seed the child's exact next outbound view
-            // estimate so the nudge is live from turn 1 (a real usage report
-            // takes precedence immediately and every prepare* overwrites it
-            // with the measured outbound). The birth seed above already carries
-            // the inherited blocks, so prune() folds their covered ranges out
-            // of the fork-point snapshot — the estimate is the child's post-fold
-            // outbound view (point-cut safe: post-cut ranges name rids outside
-            // the prefix snapshot, so they hide nothing there).
+            // #728 nudge sizing: seed the child's next outbound view estimate so
+            // the nudge is live from turn 1 (a real usage report takes precedence
+            // immediately and every prepare* overwrites it with the measured
+            // outbound). prune() folds the blocks the birth state carries: a
+            // fork-to-now child has the seeded parent blocks (a post-fold estimate);
+            // a point child has no blocks at the cut, so the full-snapshot estimate
+            // is exact. (#9658: a point fork never hand-seeds blocks.)
             child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
             child.stats.contextTokensSource = "estimate";
             recordContextObservation(child, child.stats.contextTokens, "estimate");
@@ -2152,10 +2164,30 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 }
                 throw err;
             }
-            // Rule 0: the egress fork path always reaches the adoption hook. A
-            // null receipt here means the child was not loaded through the main
-            // load path — refuse to serve a fabricated response.
-            if (!adoptionResponse) throw new Error(`fork ${request.childConversationId}: adoption did not run`);
+            if (!adoptionResponse) {
+                // #9658: !cloned — a disabled store has no ledger to adopt from,
+                // so persistForkSession flushed the (seeded) birth state and the
+                // adoption hook never ran. Build the receipt from that state so the
+                // fork's idempotency contract (replay) still holds. This is the
+                // degenerate fallback; the normal path adopts the ledger-loaded
+                // state in the hook above. adoptionResponse === null IFF the child
+                // was not cloned (a cloned store always runs the hook), so this
+                // never masks a silently-skipped adoption.
+                loggerLog("warn", `[plugin] fork ${request.childConversationId}: store not cloneable, serving the birth state (no ledger adoption)`);
+                adoptionResponse = {
+                    ok: true,
+                    status: "exact",
+                    parentConversationId: request.parentConversationId,
+                    childConversationId: request.childConversationId,
+                    sessionId: child.id,
+                    forkOpSeq,
+                    childRevision: forkSnapshot(child).parentRevision,
+                    expandedBlocks: [],
+                    inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })),
+                    replayed: false,
+                };
+                child.metadata.publicForkReceipt = { requestHash, response: adoptionResponse };
+            }
             recordPluginSession(request.childConversationId, child.id);
             // [#2399 stage 2] the host's session_start identity register claimed
             // this id with the same parent (see forkChildHeldBySameParent) — the

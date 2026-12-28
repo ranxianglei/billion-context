@@ -5211,6 +5211,16 @@ export class UnifiedStore {
         return row?.metadata_json ?? null;
     }
 
+    // #9658: write a session's metadata_json verbatim (the retry/idempotency path
+    // reads it back through the lazy metadata proxy and recoverCompletedFork's
+    // viewForAsync, so the fork receipt must live HERE — the kernel envelope is
+    // not what resolveForkConversation reads). Used to merge the fork receipt into
+    // the birth-ingest row, which was written before adoption derived it.
+    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): void {
+        this.db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?")
+            .run(JSON.stringify(metadata), sessionId);
+    }
+
     getOrphansJson(sessionId: string): string | null {
         const row = this.db.prepare("SELECT orphans_json FROM sessions WHERE session_id = ?")
             .get(sessionId) as { orphans_json: string | null } | undefined;

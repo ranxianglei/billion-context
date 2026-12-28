@@ -211,8 +211,8 @@ test("#9658: a forked child inherits the parent's FOLDED (active) compression bl
         assert.ok(child.blockContents.size >= 1, `child blockContents populated (got ${child.blockContents.size})`);
         for (const id of parentBlockIds) {
             assert.ok(child.blockContents.has(id), `child carries blockContents for ${id} (decompress capability, #395)`);
-            const childBlk = child.state.blocks.find((b) => b.blockId === id);
-            const parentBlk = parentBlocks.find((b) => b.blockId === id);
+            const childBlk: (typeof parentBlocks)[number] | undefined = child.state.blocks.find((b) => b.blockId === id);
+            const parentBlk: (typeof parentBlocks)[number] | undefined = parentBlocks.find((b) => b.blockId === id);
             assert.ok(childBlk && parentBlk, `both parent and child have block ${id}`);
             assert.equal(parentBlk!.summary, BLOCK_SUMMARY, `parent block ${id} carries the fold summary (sanity)`);
             assert.equal(childBlk!.summary, BLOCK_SUMMARY, `child block ${id} carries the fold summary (copy-on-fork fidelity)`);
@@ -259,7 +259,7 @@ test("#9658: a forked child inherits the parent's FOLDED (active) compression bl
     }
 });
 
-test("#9658: a mid-history (point-cut) fork inherits the prefix's folded block and serves prefix+new", async () => {
+test("#9658: a mid-history (point-cut) fork cut BEFORE the fold gets the pre-fold prefix and does NOT inherit the folded block", async () => {
     const logs: string[] = [];
     const h = await harness(logs);
     try {
@@ -267,34 +267,49 @@ test("#9658: a mid-history (point-cut) fork inherits the prefix's folded block a
         await settle(h.store, "p2");
         const ustore = h.store.egressOpLogStore()!;
 
-        // Fold the middle cells, then fork at a point AFTER the fold so the
-        // folded block is inside the cut prefix.
+        // Fold the middle cells (r2-r4 -> b1). The fold books the summary carrier
+        // I + the covered cells' D-run into the parent flow AND the eg block
+        // ledger, atomically.
         const snapPre = await snapshot(h.origin, "p2");
         await compressTool(h.origin, "p2", snapPre.orderedMessages[1]!.ref!, snapPre.orderedMessages[3]!.ref!, BLOCK_SUMMARY, "call-p2-b1");
         await settle(h.store, "p2");
         const parentAfter = peekSession("p2")!;
-        const parentBlockIds = parentAfter.state.blocks.filter((b) => b.active).map((b) => b.blockId);
+        const foldedBlockIds = parentAfter.state.blocks.filter((b) => b.active).map((b) => b.blockId);
+        assert.ok(foldedBlockIds.length >= 1, "the fold booked an active block");
 
-        const snapPost = await snapshot(h.origin, "p2");
-        const cutAt = Math.max(1, snapPost.orderedMessages.length - 1);
+        const parentSnapPost = await snapshot(h.origin, "p2");
+        // Cut at the LAST wire message (r5). The fold carrier got a NEWER rid than
+        // the last wire message, so lastConvRid (the carrier rid) > r5's rid — this
+        // is a GENUINE point cut (forkOpSeq < flowMax AND rid < lastConvRid), NOT
+        // fork-to-now. The fold was booked AFTER r5, so it is OUTSIDE the cut
+        // prefix: the child must inherit the pre-fold prefix (middle cells LIVE) and
+        // must NOT inherit the folded block. (This is the path the old hand-built
+        // seed got wrong — it fabricated the post-cut block into the child.)
+        const cutAt = parentSnapPost.orderedMessages.length;
         const { status, body } = await postFork(h.origin, {
             parentConversationId: "p2", childConversationId: "c2", idempotencyKey: "fork:c2",
-            forkPoint: forkPointFor(snapPost, cutAt),
+            forkPoint: forkPointFor(parentSnapPost, cutAt),
         });
         assert.equal(status, 201, JSON.stringify(body));
 
+        // The child must NOT inherit the post-cut folded block (the ledger prefix
+        // predates the fold; adoption is the sole state source, no hand-built seed).
         const inherited = (body.inheritedBlocks as Array<{ id: string; active: boolean }>) ?? [];
-        for (const id of parentBlockIds) {
-            assert.ok(inherited.some((b) => b.id === id && b.active), `point-cut child must inherit active block ${id} (got ${JSON.stringify(inherited)})`);
+        for (const id of foldedBlockIds) {
+            assert.ok(!inherited.some((b) => b.id === id), `point-cut child must NOT inherit the post-cut block ${id} (got ${JSON.stringify(inherited)})`);
         }
         const child = peekSession("c2");
         assert(child, "point-cut child resident");
         assert.equal(child.metadata.egressAuthority, true, "point-cut child inherits the egressAuthority latch");
-        // The child's flow is the PREFIX (<= cut rid), not the whole parent flow.
+        assert.equal(child.state.blocks.filter((b) => b.active).length, 0, "point-cut child carries no active folded block (the fold postdates the cut)");
+
+        // The child's flow is the PREFIX: the middle cells stay LIVE (unfolded), so
+        // the child holds MORE conversation rows than the folded parent.
         const childView = ustore.egressStateView("c2");
         const parentView = ustore.egressStateView("p2");
-        assert.ok(childView.length <= parentView.length, `child flow is the prefix (child ${childView.length} <= parent ${parentView.length})`);
-        assert.ok(childView.length >= 1, "child flow holds the prefix cells");
+        assert.ok(childView.length > parentView.length, `point-cut child keeps the pre-fold middle cells live (child ${childView.length} > folded parent ${parentView.length})`);
+        const childSnap = await snapshot(h.origin, "c2");
+        assert.ok(childSnap.orderedMessages.length > parentSnapPost.orderedMessages.length, `point-cut child serves the pre-fold prefix (child ${childSnap.orderedMessages.length} > parent ${parentSnapPost.orderedMessages.length})`);
     } finally {
         await h.close(h.store);
     }
