@@ -1398,6 +1398,168 @@ function assembleBootstrapView(opts: {
 }
 
 
+/** #9604 root-fix helper: strip rendered ACP/DCP reference tags from an echoed
+ *  element's text carrier so a client re-send that carries the citation tags
+ *  back (#9604-2: `<acp tokens=".." type="text">m00001</acp>\n`, or a res stamp
+ *  `<acp dir="res" ..>m5</acp>`) compares equal to the booked row, whose bytes
+ *  carry NO leading citation (the proxy stamps citations on the OUTBOUND, the
+ *  record leg stores the lane-neutral content — buildEgressViewRows). The write
+ *  nonce (`_wn`, #9612) is a top-level bytes key OUTSIDE `.content`, so
+ *  textCarrier never surfaces it and the comparison stays nonce-free. */
+function stripEchoRefs(text: string): string {
+    return text
+        .replace(/<acp\b[^>]*>[^<]*<\/acp>\s*/g, "")
+        .replace(/<dcp-message-id\b[^>]*>[^<]*<\/dcp-message-id>\s*/g, "")
+        .trim();
+}
+
+/** #9604 root-fix helper: text carrier for BOTH shapes an echo can arrive in.
+ *  - a booked ledger row's bytes are the FLAT core form `{id, role, contentType,
+ *    text, _wn}` (single text part — the write nonce `_wn` (#9612) rides along);
+ *  - a live wire element is the protocol form `{role, content}` (string or
+ *    `[{type:text}]` / `{parts}`), which textCarrier already reads.
+ *  Read the flat `.text` first, then fall back to the wire carrier. */
+function echoText(el: unknown): string | null {
+    if (el === null || typeof el !== "object") return null;
+    const o = el as { text?: unknown; contentType?: unknown };
+    if (typeof o.text === "string" && (o.contentType === "text" || o.contentType === undefined)) return o.text;
+    return textCarrier(el);
+}
+
+/** #9604 root-fix: assemble a BOOTSTRAP probe hit against a NON-EMPTY ledger as
+ *  a CONTINUATION instead of (a) rejecting it blanket (#9636 over-correction —
+ *  a stateless client's faithful full-history re-send 500'd) or (b) silently
+ *  re-booking it (pre-#9636 — the original #9604 silent full-write).
+ *
+ *  A stateless client re-sends its whole conversation every turn. When that body
+ *  is a faithful echo of what the ledger already booked, the correct response is
+ *  to keep the ledger prefix as the seed and decode ONLY the unmatched suffix:
+ *   - pure echo (empty suffix)  -> no-op (#9606);
+ *   - echo + fresh tail         -> book only the tail (#9604-3, the coords shape).
+ *  The obstacle was that a FOLD retires rows from the LIVE view
+ *  (egressStateView), so a re-send of the "pre-fold original" carries rows the
+ *  live view can no longer see; matching against the live view alone would treat
+ *  those as fresh and re-book them (the #9604 silent full-write). The match
+ *  source is therefore the FULL flow (st.egressFlowConversation, skip-D), which
+ *  keeps every rid ever booked visible while the SEED stays the live (post-fold)
+ *  ledger — so folded rows are recognised-and-dropped, never re-booked.
+ *
+ *  Rules (rule 0 — every failure is loud, never a silent fallback):
+ *   - body message elements match booked conversation rows by (role + content);
+ *   - a fresh session (no element recognized, M===0) fails loud;
+ *   - a DIVERGED body fails loud: a recognized row arriving AFTER an unmatched
+ *     one (echoes and fresh turns do not interleave in a real conversation —
+ *     #8966/#9607);
+ *   - everything else is an echo + fresh tail: full pre-fold resend (#9604),
+ *     windowed post-fold view (summary + recent tail), or plain continuation.
+ *     #9633's "refusing to re-book a diverged conversation" guarantee HOLDS via
+ *     the two loud guards above, NOT a blanket M===K reject (which would also
+ *     reject the legitimate windowed resend);
+ *   - res rows, fold carriers (acp_summary) and the system row are never part of
+ *     the echo contract, so they are excluded from the match pool. */
+function assembleBootstrapContinuation(opts: {
+    readonly hit: IncrProbeHit;
+    readonly st: EgressOpLogStore;
+    readonly sessionId: string;
+    readonly log: (level: string, msg: string) => void;
+}): IncrAssembledView {
+    const { hit, st, sessionId, log } = opts;
+    if (hit.body.discardedBody === true) {
+        throw new DiscardedBodyError("incremental resend: the body prefix was discarded, so a bootstrap continuation cannot be re-assembled from it");
+    }
+    // SEED = the LIVE (post-fold) ledger — what the model must keep seeing.
+    const liveView = st.egressStateView(sessionId);
+    const seed = rebuildCoreFromLog(liveView);
+    if (seed === null) {
+        throw new IncrementalResendError("incremental resend: bootstrap continuation against a corrupt live ledger — refusing to assemble (rule 0: never a silent empty seed)");
+    }
+    // MATCH SOURCE = the FULL flow (skip-D) so fold-retired rows stay visible.
+    const flowView = st.egressFlowConversation ? st.egressFlowConversation(sessionId) : liveView;
+    type FlowSig = { role: string; text: string; consumed: boolean };
+    const matchPool: FlowSig[] = [];
+    for (const row of flowView) {
+        if (row.type === "system" || row.type === "acp_summary") continue;
+        if (row.direction !== undefined && row.direction !== "req") continue; // res rows: the body never echoes them
+        if (typeof row.bytes !== "string" || row.bytes === "") continue;
+        let core: unknown;
+        try { core = JSON.parse(row.bytes); } catch { continue; }
+        if (core === null || typeof core !== "object") continue;
+        const role = typeof (core as { role?: unknown }).role === "string" ? (core as { role: string }).role : (row.role ?? "");
+        const t = echoText(core);
+        if (t === null) continue; // a row with no text carrier is not a matchable echo here
+        matchPool.push({ role, text: stripEchoRefs(t), consumed: false });
+    }
+    // Decode the whole body once; matching is in element (span) order.
+    const spans = hit.elementSpans;
+    const rawAll = parseTailElements(hit.body, spans, hit.arrayKey);
+    if (rawAll === null) {
+        throw new IncrementalResendError("incremental resend: bootstrap continuation could not decode the body's conversation elements");
+    }
+    // #9633 "red-first, fix-one-by-one" continuation arm: a stateless client
+    // resends whatever view it holds — the FULL pre-fold conversation (#9604),
+    // a WINDOWED post-fold view (summary + recent tail, coords turn 3), or a
+    // plain continuation (echo + fresh turns). Every element is matched against
+    // the FULL flow (retired rows stay visible, so #9604's folded content is
+    // consumed and never re-booked); unmatched elements are the FRESH tail the
+    // record leg books. The one shape we refuse is a DIVERGED body: a recognized
+    // (matched) row arriving AFTER an unmatched one — echoes and fresh turns do
+    // not interleave in a real conversation, so a match-after-fresh means the
+    // client is replaying a different history than the ledger holds (#8966/#9607).
+    const fresh: unknown[] = [];
+    let matched = 0;
+    let seenMatch = false;
+    let gapAfterMatch = false;
+    for (let i = 0; i < spans.length; i++) {
+        const el = rawAll[i];
+        const role =
+            el !== null && typeof el === "object" && typeof (el as { role?: unknown }).role === "string"
+                ? (el as { role: string }).role
+                : "";
+        if (role === "system" || role === "developer") continue; // head run, rides the head — never fresh
+        const wireText = el !== null && typeof el === "object" ? echoText(el) : null;
+        const sig =
+            wireText === null
+                ? undefined
+                : matchPool.find((f) => !f.consumed && f.role === role && f.text === stripEchoRefs(wireText));
+        if (sig === undefined) {
+            // Not a recognized echo: it is fresh content (or a non-text/tool element).
+            if (seenMatch) gapAfterMatch = true;
+            fresh.push(el);
+            continue;
+        }
+        if (gapAfterMatch) {
+            throw new IncrementalResendError(
+                "incremental resend: bootstrap continuation body is interleaved — a recognized ledger row follows a row the ledger does not recognize, i.e. a diverged re-send rather than an echo + fresh tail; the full-history path is retired (#9633), refusing to re-book"
+            );
+        }
+        sig.consumed = true;
+        matched++;
+        seenMatch = true;
+    }
+    const M = matched;
+    if (M === 0) {
+        throw new IncrementalResendError("incremental resend: bootstrap hit against a NON-EMPTY ledger whose body carries no message the ledger recognizes — a fresh session or a diverged re-send; the full-history path is retired (#9633), refusing to re-book");
+    }
+    // Fresh tail = the unmatched elements in body order (empty for a pure echo -> no-op).
+    const tailConv = fresh.length === 0 ? { msgs: [] as CoreMessage[], systemText: "" } : convertTail(hit.protocol, fresh);
+    if (tailConv === null) {
+        throw new IncrementalResendError("incremental resend: bootstrap continuation's fresh tail failed to decode");
+    }
+    if (tailConv.systemText !== "") {
+        throw new IncrementalResendError("incremental resend: bootstrap continuation's tail carried system content mid-conversation — refusing (system rides the head only)");
+    }
+    const rekeyed = rekeyWindowCores(tailConv.msgs, seed.length, seed);
+    log("info", `egress: bootstrap continuation matched ${M} booked message(s), tail=${fresh.length} fresh element(s) (seed=${seed.length})`);
+    return {
+        core: [...seed, ...rekeyed],
+        seed,
+        systemText: hit.bodySystemText,
+        tailArray: fresh,
+        tailCount: fresh.length,
+        seedCount: seed.length,
+    };
+}
+
 /**
  * Lane-side entry: assemble the incremental view for a probe hit. Returns
  * undefined ONLY for an internalFallback lane (a payload that is NOT the
@@ -1492,12 +1654,16 @@ export function tryAssembleIncrView(opts: {
     }
     if (incrHit.bootstrap === true) {
         if (ledgerEmpty === false) {
-            // #9633: a bootstrap hit (no anchor, no model reply to fork on)
-            // against a ledger we KNOW is non-empty — the client re-sent a
-            // full history the ledger already holds differently (or the body
-            // is a whole-resend from a diverged peer). The retired full parse
-            // would silently re-book it; rule 0: fail loud.
-            throw new IncrementalResendError("incremental resend: bootstrap hit (no anchor, no model reply) against a NON-EMPTY egress ledger — the full-history path is retired (#9633); refusing to re-book a diverged conversation");
+            // #9604 root-fix: a bootstrap hit (no anchor, no model reply to fork
+            // on) against a ledger we KNOW is non-empty. Pre-#9633 this silently
+            // re-booked the whole body (the original #9604); #9636 rejected it
+            // blanket (over-correction: a stateless client's faithful full-history
+            // re-send 500'd, breaking egress-fold-coords-e2e turn 2). Resolve it as
+            // a CONTINUATION: match the body against the FULL flow (skip-D, so
+            // fold-retired rows stay visible) — a clean echo keeps the live ledger
+            // as seed and decodes only the fresh suffix; a diverged / windowed /
+            // fresh-session body still fails loud (#9633's guarantee holds).
+            return assembleBootstrapContinuation({ hit: incrHit, st, sessionId, log });
         }
         // Ledger unreadable: assembleBootstrapView re-reads and throws loudly.
         return assembleBootstrapView({ hit: incrHit, st, sessionId, log });

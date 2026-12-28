@@ -385,6 +385,14 @@ export interface EgressOpLogStore {
      *  live view only (a retired rid then re-anchors — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
+    /** #9604 根治: the FULL booked conversation including fold-retired rows —
+     *  flow replay skipping the D ops (egressStateView is the LIVE projection
+     *  and hides them). The bootstrap-continuation assembler matches a
+     *  stateless client's pre-fold echo against this so the retired rows are
+     *  recognized (no-op) instead of re-booked. Optional: a shim without it
+     *  falls back to the live view (retired rows then re-book — the old
+     *  behavior); the production UnifiedStore implements it. */
+    egressFlowConversation?(sessionId: string): EgressViewRow[];
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */

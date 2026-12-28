@@ -185,7 +185,10 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         // client set is exactly c0..c3 (rids 1-4) + d15..d29 (rids 21-35): d0..d14
         // (rids 6-20) are gone. This is the rid-space proof the fold retired exactly
         // the d0..d14 interval the kernel attests below.
-        const v3 = live().filter((v) => v.direction === "req" && v.type !== "system");
+        // The fold's summary carrier (#9556) is also a direction="req" row, but it is a
+        // server-rendered summary — NOT a live client row — so exclude it from the
+        // client-set enumeration below (it is asserted separately via the block).
+        const v3 = live().filter((v) => v.direction === "req" && v.type !== "system" && v.type !== "acp_summary");
         assert.deepEqual(
             v3.map((v) => v.rid),
             [1, 2, 3, 4, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],

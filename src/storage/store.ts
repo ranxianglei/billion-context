@@ -34,6 +34,7 @@ import {
     egressMessageHighWater,
     egressResolveForkOpSeq as egressResolveForkOpSeqInDb,
     egressConversationAtOpSeq as egressConversationAtOpSeqInDb,
+    egressFlowConversation as egressFlowConversationInDb,
     EgressStateCorruptError,
     EgressFullTableLoadError,
     type EgressOp,
@@ -3049,6 +3050,14 @@ export class UnifiedStore {
      *  state is rebuilt by egressForkAtOpSeq). */
     egressConversationAtOpSeq(sessionId: string, watermark: number): EgressViewRow[] {
         return egressConversationAtOpSeqInDb(this.db, sessionId, watermark);
+    }
+
+    /** #9604 根治: the FULL booked conversation including fold-retired rows
+     *  (flow replay skipping D). The bootstrap-continuation matcher needs this
+     *  to recognize a stateless client's pre-fold echo instead of re-booking
+     *  it (egressStateView alone hides the retired rows). */
+    egressFlowConversation(sessionId: string): EgressViewRow[] {
+        return egressFlowConversationInDb(this.db, sessionId);
     }
 
     // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed

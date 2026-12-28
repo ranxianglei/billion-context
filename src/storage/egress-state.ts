@@ -1530,6 +1530,43 @@ export function egressResolveForkOpSeq(
     return null;
 }
 
+/** #9604 根治: the FULL booked conversation INCLUDING fold-retired rows —
+ *  replay every flow op EXCEPT the retirements (D). egressStateView is the
+ *  LIVE projection (a fold's D removes its rows), so a stateless client that
+ *  resends "the pre-fold original" carries rows the live view can no longer
+ *  see; matching against the live view alone would treat those echoes as fresh
+ *  and re-book them (the original #9604 silent full-write). This read is the
+ *  matching source for the bootstrap-continuation assembler: it returns every
+ *  rid the session ever booked, with its final content (U applied), in flow
+ *  order. Read-only — pure in-memory replay from an empty view, exactly like
+ *  egressConversationAtOpSeq. A fold's summary-carrier rows ride along too;
+ *  the caller matches by content and simply never matches them. */
+export function egressFlowConversation(
+    db: SqliteDatabase,
+    sessionId: string,
+): EgressViewRow[] {
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes
+               FROM egress_flow
+              WHERE session_id = ?
+              ORDER BY op_seq ASC`,
+        )
+        .all(sessionId) as {
+        row_type: "I" | "D" | "U";
+        rid: number | null;
+        msgid: string | null;
+        part_num: number | null;
+        type: string | null;
+        direction: string | null;
+        payload: string;
+        bytes: string | null;
+    }[];
+    if (rows.length === 0) return [];
+    const ops: EgressOp[] = rows.filter((r) => r.row_type !== "D").map(flowRowToOp);
+    return egressReplay([], ops, sessionId);
+}
+
 /** #9355 op_seq fork: replay the parent's flow PREFIX (op_seq <= watermark)
  *  into a view - the conversation as it stood at the fork point. Pure
  *  in-memory replay from an empty view (egressReplay); the contiguous prefix
