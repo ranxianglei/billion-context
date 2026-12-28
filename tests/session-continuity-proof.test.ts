@@ -264,7 +264,11 @@ for (const wire of WIRES) test(`scenario A (${wire}): a model switch (header + s
         ];
         // #9633: the full-history path is retired — a warm resend must echo the probe
         // anchor on the last server-reply element so the probe seeds from the ledger
-        // and books only the post-anchor tail.
+        // and books only the post-anchor tail. Harness approximation: the anchor is
+        // attached to the last assistant element of the COMPACTED history (turns[5]),
+        // not to the reply it was stamped on — after compaction that element is the
+        // last server reply the client still has, and the probe validates rid +
+        // server-reply shape, not positional identity.
         await h.dshChat(conv, "glm-5.3", SYSTEM_B, withEchoAnchor(compacted, anchorTag(Number(anchor))));
         assert.equal(resolveConversation(conv).session!.id, conv, "the absorbed switch must keep the RAW key");
         assert.deepEqual(subForkOf(conv), [], "no |sub: fork may be minted by a corroborated model switch");

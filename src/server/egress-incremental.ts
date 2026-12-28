@@ -261,12 +261,13 @@ export interface IncrProbeHit {
  *  of the deferred body without parsing the conversation.
  *
  *  Only the LEADING declaration run is scanned — the same run the discard
- *  controller keeps in memory (`pinLeadingRun`) and the only place the
- *  Responses wire allows the preamble (a developer message may precede it).
- *  The scan stops at the first element that is neither `additional_tools` nor
- *  a system/developer message, so the probe never decodes the conversation
- *  tail: the cost is the head items, not the body. An item outside the run is
- *  not collected here, exactly as it is not pinned there. */
+ *  controller keeps in memory (`pinLeadingRun`). That is where the wire says
+ *  the preamble lives: kernel/src/wire/responses.ts:97-101 keeps
+ *  `additional_tools` at input[0] verbatim ("MUST stay at input[0]") and
+ *  responses.ts:650-660 treats it as head-neutral, so a system/developer
+ *  message may precede it but conversation history may not. The scan stops at
+ *  the first element that is neither, so the probe never decodes the
+ *  conversation tail: the cost is the head items, not the body. */
 function collectPreambleToolItems(body: IncrBodySource, spans: readonly RawSpan[], protocol: WireProtocol): Record<string, unknown>[] {
     if (protocol !== "responses") return [];
     const out: Record<string, unknown>[] = [];
@@ -284,10 +285,11 @@ function collectPreambleToolItems(body: IncrBodySource, spans: readonly RawSpan[
         try {
             item = JSON.parse(text);
         } catch {
-            // Malformed document: the lane's own tail decode reports that on its
-            // path — this observation never invents a declaration, and nothing
-            // past a malformed element can still be trusted as the head.
-            break;
+            // Scanner-derived element that does not decode = malformed document.
+            // The full-parse path rejects the body outright; the probe refuses
+            // the same way instead of reading it as "no declaration" (#5527 ×
+            // #9633 — a silent skip here is the very bug class this bridge fixes).
+            throw new IncrementalResendError("incremental resend: probe rejected body for protocol responses — the leading declaration run did not decode (malformed document); refusing silent full parse (#9633)");
         }
         if (item === null || typeof item !== "object") break;
         const rec = item as Record<string, unknown>;

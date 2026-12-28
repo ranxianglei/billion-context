@@ -334,9 +334,11 @@ const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; t
     // that is NOT the omnibus and NOT compress stays a true negative
     // (#3177 preset-standard shape keeps its suppression).
     { name: "dsh single non-omnibus tool still drops the surface (precision retained)", lane: "dsh", tools: ["get_weather"], expect: () => ({ nudge: false, standingPrompt: false }) },
-    // A tools-only acp_status body is a #388 SIDE request (src/server/side-request.ts
-    // isServerToolUtilityCall): the kernel never engages and the reply is relayed
-    // untouched — no booking, no egress anchor (#9538 loop after the first send).
+    // A tools-only acp_status body is a #388 SIDE request: src/server/handle.ts
+    // classifies it via pluginAgentHeader + sideAgent !== "main" +
+    // hasLeakedBiliToolsOnly(parsed) (src/server/side-request.ts) + no ACP
+    // artifacts on the wire — the kernel never engages and the reply is relayed
+    // untouched, so there is no booking and no egress anchor to echo.
     { name: "dsh acp_status-only drops the surface (named-tool precision target)", lane: "dsh", tools: ["acp_status"], sideRequest: true, expect: () => ({ nudge: false, standingPrompt: false }) },
     // #5527 FIX ROWS (dsh, responses wire only): DSH's pi-ai codex path declares
     // the model-visible bili tools in an input[].type==="additional_tools"
