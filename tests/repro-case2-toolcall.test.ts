@@ -18,6 +18,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
@@ -80,7 +81,7 @@ test("compress tool-call: does the receipt anchor leave a dangling tool_use?", a
         ctx.session.metadata["egressAuthority"] = true;
         const ustore = () => store.egressOpLogStore()!;
 
-        const row1 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
         await store.writeNow(persistable(ctx, ctx.messages));
         const view1 = ustore().egressStateView(sid);
         const tcRow = view1.find((r) => r.rid === 80);

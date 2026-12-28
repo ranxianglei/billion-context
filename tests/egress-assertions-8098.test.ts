@@ -63,6 +63,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurnDelta, recordEgressFoldDelta, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { buildEgressBlockSnapshots, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
@@ -105,7 +106,7 @@ function turn(
     // #9232 (turn-delta): the helper records through the production seam's
     // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
     // armed U-gate (provenance or fault) is the guard, not the view assertion.
-    return recordEgressTurnDelta({
+    return recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -116,7 +117,7 @@ function turn(
         blockLedger: opts.blockLedger,
         armed: opts.armed ?? true,
         reanchor: opts.reanchor ?? false,
-    });
+    }));
 }
 const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n);

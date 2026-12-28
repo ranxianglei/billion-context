@@ -20,6 +20,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
 
@@ -62,11 +63,11 @@ function cleanup(H: { store: UnifiedStore; db: ReturnType<typeof openSqliteDatab
 test("snapPinLiveIds: op-log authority, system row excluded, order = rid", () => {
     const H = openStore();
     try {
-        let view = recordEgressTurn({ store: H.adapter, sessionId: "s1", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.adapter, sessionId: "s1", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 }));
         // #8908: the steady turn re-sends the log-rebuilt requestCore (which carries
         // the record-time rid tag) plus the new row — bare client-ids carry no rid
         // signal and would re-enter fresh under rid-only binding (idless case #8908 defers).
-        view = recordEgressTurn({ store: H.adapter, sessionId: "s1", prev: view, conversation: [...(rebuildCoreFromLog(view) ?? [M("m1", "alpha")]), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        view = recordEgressTurn(planEgressTurn({ store: H.adapter, sessionId: "s1", prev: view, conversation: [...(rebuildCoreFromLog(view) ?? [M("m1", "alpha")]), M("m2", "beta")], systemText: "sys", nowMs: 2 }));
         assert.deepEqual(H.store.snapPinLiveIds("s1"), ["m1", "m2"]);
         assert.deepEqual(H.store.snapMsgIdLiveIds("s1"), [], "the messages projection is untouched by egress recording");
     } finally {
@@ -109,8 +110,8 @@ test("snapPinLiveIds: a session without an op log reads the messages ledger unch
 test("snapPinLiveIds: a corrupt egress state propagates loudly — no silent self-heal, no messages-ledger degrade (#9072-A11, rule 0)", () => {
     const H = openStore();
     try {
-        let view = recordEgressTurn({ store: H.adapter, sessionId: "s3", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.adapter, sessionId: "s3", prev: view, conversation: [...(rebuildCoreFromLog(view) ?? [M("m1", "alpha")]), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.adapter, sessionId: "s3", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 }));
+        view = recordEgressTurn(planEgressTurn({ store: H.adapter, sessionId: "s3", prev: view, conversation: [...(rebuildCoreFromLog(view) ?? [M("m1", "alpha")]), M("m2", "beta")], systemText: "sys", nowMs: 2 }));
         // A ghost state row breaks the pos density, so the serving read notices.
         // The old contract self-healed the copy from the intact log — or, when
         // the log was corrupt too, degraded to the messages ledger and never
@@ -135,8 +136,8 @@ test("snapPinLiveIds: with the plane switched off the op log is not consulted, e
     const H = openStore();
     const saved = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     try {
-        let view = recordEgressTurn({ store: H.adapter, sessionId: "s4", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.adapter, sessionId: "s4", prev: view, conversation: [...(rebuildCoreFromLog(view) ?? [M("m1", "alpha")]), M("m2", "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.adapter, sessionId: "s4", prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 }));
+        view = recordEgressTurn(planEgressTurn({ store: H.adapter, sessionId: "s4", prev: view, conversation: [...(rebuildCoreFromLog(view) ?? [M("m1", "alpha")]), M("m2", "beta")], systemText: "sys", nowMs: 2 }));
         assert.deepEqual(H.store.snapPinLiveIds("s4"), ["m1", "m2"], "plane on: ids from the op log");
         // the plane is turned off (an install that rolls the feature back):
         // the session goes back to the messages ledger like any other.

@@ -124,6 +124,12 @@ const WAIVERS = new Map([
     // consume them through applyEgressTransforms' parameter types); keep the
     // exports so the user-plugin contract stays named at its definition site.
     ["src/egress-transforms.ts", new Set(["EgressTransformMatch", "EgressTransformCtx", "EgressTransformResult", "EgressTransformModule"])],
+    // #9609 plan/record split (post-surgery): EgressTurnPlanArgs names the
+    // planner leg's input in src/server/egress-turn-planner.ts; same pattern
+    // as #6003 egress-transforms above — keep the export so the plan/record
+    // contract stays nameable at its definition site. EgressRecordArgs needs
+    // no entry: the planner imports it by name.
+    ["src/server/egress-turn-planner.ts", new Set(["EgressTurnPlanArgs"])],
     // #8732 review lane: IdRun is the element-run id shape returned by the
     // EXPORTED runsOfIds(); stage0.ts and tests/opencode2-run-seam.test.ts
     // consume it structurally off the return value (no nominal import of IdRun

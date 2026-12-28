@@ -31,12 +31,8 @@ import type { CoreMessage } from "acp-kernel";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
-import {
-    recordEgressTurn,
-    EgressInvariantFaultError,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { repairResponsesAssistantOrdering } from "../src/server/responses-ordering.ts";
 import { RESPONSES_TURN_SEPARATOR, isSeparatorCarrier } from "../src/server/responses-separator.ts";
 import { RESPONSES_TURN_SEPARATOR_ID_PREFIX, isResponsesTurnSeparatorId, withoutTurnSeparators } from "../src/turn-separator.ts";
@@ -90,14 +86,14 @@ test("#9121 guard: a separator row reaching recordEgressTurn throws EgressInvari
     try {
         // A real turn first: the ledger is healthy, the separator rides a
         // caller that forgot to strip (the #9121 leak shape).
-        const v1 = recordEgressTurn({ store: H.store, sessionId: sid, prev: undefined, conversation: [M("u1", "hello")], systemText: "SYS", nowMs: 1_000 });
+        const v1 = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: sid, prev: undefined, conversation: [M("u1", "hello")], systemText: "SYS", nowMs: 1_000 }));
         assert.equal(v1.length, 2, "system + u1");
         assert.throws(
-            () => recordEgressTurn({
+            () => recordEgressTurn(planEgressTurn({
                 store: H.store, sessionId: sid, prev: v1,
                 conversation: [M("u1", "hello"), M(`${RESPONSES_TURN_SEPARATOR_ID_PREFIX}1`, RESPONSES_TURN_SEPARATOR, "user"), M("a2", "answer", "assistant")],
                 systemText: "SYS", nowMs: 2_000,
-            }),
+            })),
             (err: unknown) => err instanceof EgressInvariantFaultError && /turn separator row acp_turn_sep_1 reached the flow writer/.test(String(err)),
             "the guard names the offending row and the contract it broke",
         );
@@ -117,11 +113,11 @@ test("#9121 guard: the separator is caught even as a #pN part row (elementOfCore
     const sid = "s-9121-guard-part";
     try {
         assert.throws(
-            () => recordEgressTurn({
+            () => recordEgressTurn(planEgressTurn({
                 store: H.store, sessionId: sid, prev: undefined,
                 conversation: [M(`${RESPONSES_TURN_SEPARATOR_ID_PREFIX}1#p2`, RESPONSES_TURN_SEPARATOR, "user")],
                 systemText: undefined, nowMs: 1_000,
-            }),
+            })),
             (err: unknown) => err instanceof EgressInvariantFaultError && /acp_turn_sep_1/.test(String(err)),
         );
     } finally {
@@ -138,8 +134,8 @@ test("#9121 clean path: a separator-free conversation records normally — the g
     const H = open();
     const sid = "s-9121-clean";
     try {
-        const v1 = recordEgressTurn({ store: H.store, sessionId: sid, prev: undefined, conversation: [M("u1", "hello")], systemText: "SYS", nowMs: 1_000 });
-        const v2 = recordEgressTurn({ store: H.store, sessionId: sid, prev: v1, conversation: [M("u1", TAG(1) + "hello"), M("a2", "answer", "assistant")], systemText: "SYS", nowMs: 2_000 });
+        const v1 = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: sid, prev: undefined, conversation: [M("u1", "hello")], systemText: "SYS", nowMs: 1_000 }));
+        const v2 = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: sid, prev: v1, conversation: [M("u1", TAG(1) + "hello"), M("a2", "answer", "assistant")], systemText: "SYS", nowMs: 2_000 }));
         assert.equal(v2.length, 3, "system + u1 + a2 — the tagged echo binds by rid, no duplicate");
         assert.ok(v2.every((r) => !isResponsesTurnSeparatorId(r.msgid)), "no row carries a separator msgid");
     } finally {
@@ -237,11 +233,11 @@ test("#9121 legacy heal: a fold over a dirty ledger force-retires the separator 
         // The fold booking (plugin.ts) hands processTurn's output through
         // withoutTurnSeparators first; the full diff force-retires everything
         // not in the fresh conversation — the separator rows die with it.
-        const turn = recordEgressTurn({
+        const turn = recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: sid, prev: undefined,
             conversation: [M("u1", "hello"), M("a2", "answer", "assistant")],
             systemText: "SYS", nowMs: 2_000, armed: true, fold: true,
-        });
+        }));
         assert.ok(turn.length > 0);
         assert.ok(turn.every((r) => !isResponsesTurnSeparatorId(r.msgid)), "the booked view is separator-free");
         const replay = H.store.egressStateView(sid);

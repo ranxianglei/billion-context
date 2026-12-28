@@ -52,7 +52,9 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
-import { recordEgressTurn, buildEgressViewRows } from "../src/storage/egress-record.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
@@ -158,7 +160,7 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         ctx.session.metadata["egressAuthority"] = true;
         const ustore = () => store.egressOpLogStore();
 
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, ctx.messages));
 
@@ -229,7 +231,7 @@ test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanish
 
         // pre-arm: a plain legacy session with a folded block covering
         // b1..b2 — the table space is still the source (b1=seq 0, b2=seq 1).
-        const rowPre = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: cores, systemText: "sys", nowMs: 1_000_000 });
+        const rowPre = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: cores, systemText: "sys", nowMs: 1_000_000 }));
         ctx.session.state.blocks = [mkBlock("b-pre", 0, 1, ["c6-b1", "c6-b2"])];
         await store.writeNow(persistable(ctx, ctx.messages));
         let pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number } | undefined;
@@ -241,7 +243,7 @@ test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanish
         ctx.session.metadata["egressAuthority"] = true;
         const c5 = bm("c6-b5");
         ctx.messages = [...ctx.messages, c5];
-        recordEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 });
+        recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 }));
         await store.writeNow(persistable(ctx, ctx.messages));
         pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number };
         assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "arm marker present: the pre-arm block keeps its frozen-table numbers (b1=0, b2=1) - the flow-view bridge is retired (2026-12-21, owner ruling: egress-on does not support pre-arm/legacy sessions; off-to-on auto-migration is deferred)");

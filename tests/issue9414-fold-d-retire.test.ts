@@ -29,6 +29,7 @@ import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap 
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, recordEgressFoldDelta, EgressInvariantFaultError, EgressIdentityFaultError } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { buildEgressBlockSnapshots } from "../src/storage/egress-block.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -83,7 +84,7 @@ async function setupRidFlow(sid: string) {
     session.state.messageRefs = assignRefs(msgs, { existing: emptyRefMap(), nextIndex: 0 }).map;
     const warm = kernel.processTurn({ messages: msgs, state: session.state, config, tokenCount: 800, tokenCountSource: "usage" });
     session.state = warm.state;
-    recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: msgs, systemText: "sys", nowMs: 5_000_000 });
+    recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: msgs, systemText: "sys", nowMs: 5_000_000 }));
 
     const foldSrc = egressOpLogSource(session as never);
     assert.ok(foldSrc && foldSrc.length > 0, "normed rid foldSrc is non-empty");

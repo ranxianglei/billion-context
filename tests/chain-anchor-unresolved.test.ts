@@ -45,12 +45,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurn,
-    EGRESS_SYSTEM_MSGID,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 
@@ -83,7 +79,7 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean; chainDeclared?: boolean; prev?: EgressViewRow[] } = {},
 ) {
-    return recordEgressTurn({
+    return recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: opts.prev !== undefined ? opts.prev : st.egressStateView(sid),
@@ -93,7 +89,7 @@ function turn(
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
         chainDeclared: opts.chainDeclared ?? false,
-    });
+    }));
 }
 const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     (db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n;

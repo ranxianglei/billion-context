@@ -29,11 +29,8 @@ import * as path from "node:path";
 import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurn,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import type { Session } from "../src/session.ts";
 
@@ -74,7 +71,7 @@ test("#9235: the fold booking's armed re-render passes the tripwires and never c
     const sid = "s-fold-9235";
     // Record a realistic conversation: the big row sits mid-history (outside
     // the protectRecentMessages tail), as the #8921 incident's oversized row did.
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -90,7 +87,7 @@ test("#9235: the fold booking's armed re-render passes the tripwires and never c
         systemText: "SYS",
         nowMs: 1_000,
         armed: false,
-    });
+    }));
     // The kernel render that populates session.state.messageRefs — the main
     // lane shape: stamped rows (r<rid> id + ledgerSeq), plane declared.
     const core = createCore();

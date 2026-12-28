@@ -27,17 +27,9 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurn,
-    recordEgressGenerationOrphan,
-    stampEgressOpCitations,
-    assertEgressCitationInvariant,
-    EgressInvariantFaultError,
-    isEgressRecordingFault,
-    LEADING_ACP_TAG_RE,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, stampEgressOpCitations, assertEgressCitationInvariant, EgressInvariantFaultError, isEgressRecordingFault, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
 import { EGRESS_SYSTEM_MSGID, type EgressOp } from "../src/storage/egress-state.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
@@ -77,7 +69,7 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean } = {},
 ): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -86,7 +78,7 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 /** Flow rows for a session, in op order (with bytes). */
 const flowRows = (st: EgressOpLogStore, sid: string) =>
