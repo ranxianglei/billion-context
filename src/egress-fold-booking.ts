@@ -307,8 +307,9 @@ export function bookEgressCompressFold(args: {
     // tool-result elements for it (envelope-client findLastAnchorIndex).
     //
     // #9076 review: anchor on the LAST LIVE ledger row (any direction),
-    // NOT the last RES row. Re-read the view (op_seq ASC) so the anchor is
-    // chosen from exactly the rows assembleIncrementalView will scan.
+    // NOT the last RES row. Re-read the view (materialized pos ASC — the
+    // serving read, egress-state.ts ORDER BY pos) so the anchor is chosen
+    // from exactly the rows assembleIncrementalView will scan.
     //
     // #9603 case-2: re-mint ONLY when the client's current anchor no
     // longer points at a live row. save() anchors the reply that carries

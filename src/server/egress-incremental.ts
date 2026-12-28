@@ -999,7 +999,7 @@ export function assembleIncrementalView(opts: {
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // Locate the anchor row + the ledger's last res rid (view is op_seq ASC).
+    // Locate the anchor row + the ledger's last res rid (view is materialized pos ASC).
     // The systemText is NOT read from the ledger's system row here: that row is
     // the previous turn's post-injection outbound, and serving it would freeze a
     // stale system prompt and double-inject (A#F1 / B#3). The probe decoded the
@@ -1129,7 +1129,7 @@ export function assembleIncrementalView(opts: {
     let reconcileAnchorRid: number | undefined;
     if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
-        // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
+        // is materialized pos ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
         // record leg retires them: the reconcile turn records through
         // buildReconcileOps, which D-retires exactly the orphan band after the anchor
