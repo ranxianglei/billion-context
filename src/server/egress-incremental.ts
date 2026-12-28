@@ -1437,7 +1437,7 @@ export function assembleBootstrapView(opts: {
         // concurrent-writer race — another turn commits rows between the caller's
         // ledgerEmpty read and this re-read. Proceed with a loud warn: the resent
         // conversation re-books over the concurrent rows (the #9604 fold-echo
-        // exposure, addressed on branch fix/9604-fold-echo-incremental).
+        // exposure, addressed on PR #9644 (bootstrap-continuation)).
         log("warn", "[incr] bootstrap against a non-empty ledger (" + view.length + " row) — concurrent-writer race; recording the resent conversation as a continuation, re-book exposure auditable via #9604");
     }
     const rawTailArray = parseTailElements(hit.body, hit.elementSpans, hit.arrayKey);
@@ -1570,7 +1570,7 @@ export function tryAssembleIncrView(opts: {
         // genuinely EMPTY ledger is handled above (assembleBootstrapView; the
         // first-booking ruling stays intact). A DISCARDED body fails closed in
         // the full parse too (its bytes are gone there as well).
-        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does not bypass the egress ledger, so fold-retired echoes can re-book under new rids (#9604) — the fix lives on unmerged branch fix/9604-fold-echo-incremental; until it lands this exposure is auditable only via this warn.");
+        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does not bypass the egress ledger, so fold-retired echoes can re-book under new rids (#9604) — the fix lives on PR #9644 (bootstrap-continuation); until it lands this exposure is auditable only via this warn.");
         return undefined;
     }
     // #9496/#8994 rule 0: an anchored or anchor-lost body against a NON-empty
