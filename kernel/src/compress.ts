@@ -182,13 +182,17 @@ export interface FoldDeltaInput {
   config: Config;
   tokenCount: number;
   /** Render strategy for the internal pass; defaults to "none" — the fold
-   *  booking never re-renders acp tags (tags are ingress stamps). */
+   *  booking never re-renders acp tags (tags are ingress stamps). #9621:
+   *  the fold delta never renders regardless; kept for input-shape
+   *  compatibility and ignored. */
   renderTags?: RenderStrategy;
 }
 export interface FoldDeltaResult {
   /** Post-fold state — the same mutation surface the old re-render
-   *  committed (viewLatches, lastPassIds, nudge stamps, survival
-   *  advance, ...). */
+   *  committed (viewLatches, lastPassIds, survival advance, ...). #9621:
+   *  the advisory nudge stamps are NOT recomputed by the fold (the nudge
+   *  scan is skipped); they ride through from the input state and the next
+   *  real turn recomputes them. */
   state: CompressionState;
   /** Input ids that disappeared from the output view (folded, hidden or
    *  retired), in input order. */
@@ -1261,24 +1265,67 @@ export function createCore(ports: Ports = {}): CompressionCore {
     };
   }
 
-  /** #9232: the fold booking runs the FULL all-phase pipeline (the exact
-   *  node list the old re-render ran — processTurn with renderTags "none")
-   *  and then diffs its output against its input IN ID SPACE. The delta IS
-   *  the product: deleted ids become retire ops, insertions/survivors
-   *  become I/U ops. The full view is never produced — that is the
-   *  structural fix for #9232: the armed full-duplicate assertion inspects
-   *  a full VIEW, and a fold that re-renders one can never satisfy it, so
-   *  the fold stops producing views and the host lands the declared delta
-   *  through the gated append chain instead (the assertion itself is
-   *  untouched — it keeps guarding every view-producing path). */
+  /** #9232: the fold booking diffs the pipeline output against its input IN
+   *  ID SPACE. The delta IS the product: deleted ids become retire ops,
+   *  insertions/survivors become I/U ops. The full view is never produced —
+   *  that is the structural fix for #9232: the armed full-duplicate assertion
+   *  inspects a full VIEW, and a fold that re-renders one can never satisfy
+   *  it, so the fold stops producing views and the host lands the declared
+   *  delta through the gated append chain instead (the assertion itself is
+   *  untouched — it keeps guarding every view-producing path).
+   *  #9621: compress produces the delta DIRECTLY — this runs the fold itself
+   *  (prune: covered rows out, carriers in at their anchors) plus the fold's
+   *  own view/state close-out: reasoning reclamation and consumed-compress-call
+   *  retirement (the two survivor byte-changers), the view-latch refresh that
+   *  rides every fold boundary (#3939 ⑤ — the fold is exactly where latches
+   *  refresh), sync-blocks survival and the finalize-pass tombstones/lastPassIds.
+   *  The turn pipeline is NOT run: the advisory recommend/nudge token scans over
+   *  the whole ledger history — the "full recompute" this issue names — are
+   *  absent, as are the gated-off absorb/filter/emergency nodes. Survivor
+   *  declaration stays byte-for-byte the #9232 shape: EVERY survivor is declared,
+   *  and the host's ledger comparison stays the gate that decides which become U
+   *  ops (untouched). */
   function computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult {
-    const result = processTurn({
-      messages: input.messages,
-      state: input.state,
+    const configErrors = validateConfig(input.config);
+    if (configErrors.length > 0) {
+      warn(
+        `[acp-kernel] Config validation warnings: ${configErrors.join("; ")}. Thresholds may not fire correctly.`,
+      );
+    }
+    const ctx: PipelineContext = {
       config: input.config,
       tokenCount: input.tokenCount,
-      renderTags: input.renderTags ?? "none",
-    });
+      countTokens,
+    };
+    const initial: NodeIO = {
+      messages: input.messages,
+      state: input.state,
+      effects: {},
+    };
+    // #9621: the fold's own operations, in pipeline order — NOT the turn
+    // pipeline. reconcile-live-ids keeps echoed rows addressable; sync-blocks
+    // advances survival; prune IS the fold (covered rows → carriers at their
+    // anchors); pre-transform-snapshot + view-latch refresh the view latch at
+    // this fold boundary (#3939 ⑤ — the fold is exactly where latches refresh,
+    // so this is the fold's own close-out, not a turn-pipeline concern);
+    // reasoning-blank reclaims oversized reasoning (the only survivor
+    // byte-change); hide-compress-calls retires consumed compress pairs. The
+    // advisory recommend/nudge token scans (the "full recompute" this issue
+    // names) and the gated-off absorb/filter/emergency nodes are absent.
+    const nodes: PipelineNode[] = [
+      reconcileLiveIdsNode,
+      syncBlocksNode,
+      pruneNode,
+      preTransformSnapshotNode,
+      reasoningBlankNode,
+      hideCompressCallsNode,
+      viewLatchNode,
+    ];
+    // #462: snapshot the raw inbound ids BEFORE any node runs — same
+    // discipline as processTurn (echo continuity + this pass's snapshot).
+    const inboundIds = input.messages.map((m) => m.id);
+    const result = runPipeline(nodes, initial, ctx);
+    const state = finalizePassState(result.state, inboundIds);
     const inputIdSet = new Set(input.messages.map((m) => m.id));
     const outputIdSet = new Set(result.messages.map((m) => m.id));
     const deletedIds: string[] = [];
@@ -1297,11 +1344,11 @@ export function createCore(ports: Ports = {}): CompressionCore {
       prevOutId = m.id;
     }
     return {
-      state: result.state,
+      state,
       deletedIds,
       inserted,
       updated,
-      reasoningBlankRefs: result.reasoningBlankRefs,
+      reasoningBlankRefs: result.effects.reasoningBlankRefs,
     };
   }
 
