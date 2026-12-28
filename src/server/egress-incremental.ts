@@ -333,6 +333,18 @@ function threadsProbeHit(deltaMessages: readonly unknown[], systemText: string, 
     };
 }
 
+/** #9667 (review B1): can the spine's fresh re-parse + authority-seam route
+ *  handle a corrupt-ledger failure on this probe hit? The threads-continue
+ *  shape cannot: its body is "" (legacyIncrBodySource — nothing to re-parse),
+ *  and its typed EgressStateCorruptError may be the #9214 M2 policy reject on
+ *  a READABLE (empty) ledger, which must stay loud (the pre-fix behavior)
+ *  rather than crash the re-parse into an opaque 502. The spine consumes this
+ *  as an opaque fact — the threads vocabulary stays in this module (lane
+ *  spine hygiene: protocol-shaped knowledge lives where the protocol lives). */
+export function incrHitIsSeamReparsable(hit: IncrProbeHit): boolean {
+    return hit.threads === undefined;
+}
+
 /** Coarse gate inputs the caller (handle) resolves; the probe itself stays
  *  free of request/header plumbing. */
 export interface IncrGate {

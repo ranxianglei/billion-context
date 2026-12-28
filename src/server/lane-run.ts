@@ -46,7 +46,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
+import { tryAssembleIncrView, incrHitIsSeamReparsable, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
@@ -199,18 +199,20 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // the log itself and decides: armed → latch + EgressAuthorityRejectError
                 // (the #7574 operator path, loud 500 egress_flow_unreadable);
                 // unarmed → "turn not recorded", the turn still serves (record-only).
-                // threads-continue exception (review B1): a threads hit's body is
-                // "" (legacyIncrBodySource) — nothing to re-parse — and its typed
-                // error may be the #9214 M2 policy reject on a READABLE (empty)
-                // ledger. Swallowing it would crash the re-parse into an opaque
-                // 502 and lose the descriptive message; rethrow = the pre-fix
-                // loud behavior. Latching corrupt threads hits needs new machinery
-                // (tracked in #9667, not this commit).
+                // Reparsability exception (review B1): incrHitIsSeamReparsable
+                // answers whether this hit's body can feed the fresh re-parse
+                // below. The threads-continue shape cannot (body "" — nothing
+                // to re-parse) and its typed error may be the #9214 M2 policy
+                // reject on a READABLE (empty) ledger; swallowing it would
+                // crash the re-parse into an opaque 502 and lose the
+                // descriptive message. Rethrow = the pre-fix loud behavior.
+                // Latching corrupt threads hits needs new machinery (tracked
+                // in #9667, not this commit).
                 // title-gen exception: the seam gate below (`!isTitleGen`) skips
                 // side requests — they are never recorded, so on a corrupt ledger
                 // they serve from this re-parsed body instead of base's bare 500;
                 // the corruption still latches on the next authority turn.
-                if (!(err instanceof EgressStateCorruptError) || incrHit.threads !== undefined) throw err;
+                if (!(err instanceof EgressStateCorruptError) || !incrHitIsSeamReparsable(incrHit)) throw err;
                 incrView = undefined;
             }
             if (incrView === undefined) {
