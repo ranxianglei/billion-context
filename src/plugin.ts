@@ -2049,38 +2049,29 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 }
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
-            // #9526: a fold's D-run physically retires the covered rows from
-            // the wire view, but the kernel keeps citing them (the compress tool
-            // keeps folded refs in byRaw; native compaction tombstones them into
-            // deadRefs). The #9355 B1 rule - a row counts as a conversation row
-            // iff the kernel ever issued it a ref (isCitedRow above) - applies to
-            // block matching too: a block whose coverage is entirely cited belongs
-            // to the conversation the child inherits. Matching on the view prefix
-            // alone silently dropped every folded block from a fork-to-now child:
-            // the parent's compressed state (blocks + contents + guard refs)
-            // never rode the fork (#629/#2620).
-            const citedIds = new Set(rawIds);
-            // #9526 review: the citedIds extension must stay W-scoped. The
-            // request-time byRaw/deadRefs equal the watermark state only when
-            // the child is rebuilt at the high-water mark (forkToNow). A point
-            // cut seeds the child's ref namespace from the prefix alone, so
-            // folding in post-cut refs would inherit blocks whose coverage
-            // dangles - a summary of content the child never received, with
-            // coverage refs that dangle once the child's own ledger replays
-            // (the fold op never entered the child's published flow). Point
-            // cuts keep the rawIds-only match (pre-#9526 behavior); pinned by
-            // the point-cut-after-fold regression in
-            // tests/egress-fork-host-e2e.test.ts.
-            if (forkToNow) {
-                for (const key of Object.keys(parent.state.messageRefs.byRaw)) if (/^r\d+$/.test(key)) citedIds.add(key);
-                for (const ref of parent.state.deadRefs ?? []) {
-                    const n = ref.startsWith("m") ? Number(ref.slice(1)) : Number.NaN;
-                    if (Number.isInteger(n) && n >= 1 && n <= 9_999_999) citedIds.add("r" + n);
-                }
-            }
+            // #9526 (root fix): fork-to-now means the child inherits the WHOLE
+            // current conversation, so it must be EQUIVALENT to the parent at
+            // fork time. messageRefs is already cloned verbatim for forkToNow
+            // (below); the blocks and their contents must ride along the same
+            // way. The old approach re-derived inheritance by matching each
+            // block's coverage against the rebuilt prefix - that was the bug: a
+            // fold's D-run physically retires the covered rows from the prefix,
+            // so a folded block's coverage never matched and the whole block was
+            // silently dropped (#629/#2620 - the parent's compressed state never
+            // reached the child). fork-to-now needs no matching: copy the
+            // parent's blocks verbatim. Matching is only meaningful for a point
+            // cut, where the child inherits a strict prefix; there we keep the
+            // pre-#9526 rawIds-only match (a folded block is deliberately NOT
+            // inherited there - the fold op never enters the child's published
+            // flow, so its coverage would dangle). Pinned by the point-cut-after-
+            // fold regression in tests/egress-fork-host-e2e.test.ts.
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
-            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => citedIds.has(id)) && !b.effectiveMessageIds.every((id) => citedIds.has(id)));
-            const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => citedIds.has(id)));
+            const crossing: typeof parent.state.blocks = forkToNow
+                ? []
+                : parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
+            const blocks: typeof parent.state.blocks = forkToNow
+                ? parent.state.blocks
+                : parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
             const blockIds = new Set(blocks.map((b) => b.blockId));
             const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
             for (const b of [...blocks, ...crossing]) {
