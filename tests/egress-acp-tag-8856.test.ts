@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
+import { planEgressTurn,
     recordEgressTurn,
     recordEgressGenerationOrphan,
     stampEgressOpCitations,
@@ -77,7 +77,7 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean } = {},
 ): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -86,7 +86,7 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 /** Flow rows for a session, in op order (with bytes). */
 const flowRows = (st: EgressOpLogStore, sid: string) =>

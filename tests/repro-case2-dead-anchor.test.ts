@@ -17,7 +17,7 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
@@ -90,7 +90,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         const ustore = () => store.egressOpLogStore()!;
 
         // ---- turn 1: record the conversation (req rows + res rows) ----
-        const row1 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
         await store.writeNow(persistable(ctx, ctx.messages));
         const view1 = ustore().egressStateView(sid);
         const resRows1 = view1.filter((r) => r.direction === "res");

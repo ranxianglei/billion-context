@@ -13,7 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { assembleIncrementalView, EGRESS_LAST_ANCHOR_KEY } from "../src/server/egress-incremental.ts";
 import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
@@ -52,7 +52,7 @@ test("#9301 reconcile: the reconciled turn retires the orphan rows and keeps the
         const ustore = () => store.egressOpLogStore()!;
 
         // ---- turn 1: book rows rid1..rid4 ----
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: TURN1, systemText: "sys", nowMs: 1_000_000 });
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: TURN1, systemText: "sys", nowMs: 1_000_000 }));
         const view1 = ustore().egressStateView(sid);
         const live1 = view1.map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1).sort((a, b) => a - b);
         console.log("[turn1] live rids =", live1.join(","));
@@ -82,7 +82,7 @@ test("#9301 reconcile: the reconciled turn retires the orphan rows and keeps the
             { id: "u3-retry", role: "user", text: "tool-result-3-retry" },                    // fresh tail
             { id: "a4-regen", role: "assistant", text: "regenerated-reply", direction: "res" }, // fresh reply
         ] as unknown as CoreMessage[];
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: reconcileConv, systemText: "sys", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 2 });
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: reconcileConv, systemText: "sys", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 2 }));
 
         // ---- assert: orphans retired, prefix kept, regenerated reply fresh ----
         const view2 = ustore().egressStateView(sid);
@@ -116,7 +116,7 @@ test("#9301 reconcile: TAIL-ONLY record (production shape) keeps the prefix, ret
         const ustore = () => store.egressOpLogStore()!;
 
         // ---- turn 1: book rows rid1..rid4 ----
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: TURN1, systemText: "sys", nowMs: 1_000_000 });
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: TURN1, systemText: "sys", nowMs: 1_000_000 }));
 
         // ---- client received the reply at rid2 (anchor 2); server issued anchor 4 ----
         store.setSessionExt(sid, EGRESS_LAST_ANCHOR_KEY, 4);
@@ -128,7 +128,7 @@ test("#9301 reconcile: TAIL-ONLY record (production shape) keeps the prefix, ret
             { id: "u3-retry", role: "user", text: "tool-result-3-retry" },                     // fresh tail req
             { id: "a4-regen", role: "assistant", text: "regenerated-reply", direction: "res" }, // fresh regenerated reply
         ] as unknown as CoreMessage[];
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: tailOnlyConv, systemText: "sys", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 2 });
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: tailOnlyConv, systemText: "sys", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 2 }));
 
         // ---- assert: orphans retired, PREFIX KEPT and IN ORDER at the head ----
         const view2 = ustore().egressStateView(sid);
@@ -157,7 +157,7 @@ test("#9301 reconcile on a chain-declared session: reanchor=true exempts the #87
         const sid = "9301-chain";
         const ustore = () => store.egressOpLogStore()!;
 
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: TURN1, systemText: "sys", nowMs: 1_000_000 });
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: TURN1, systemText: "sys", nowMs: 1_000_000 }));
         store.setSessionExt(sid, EGRESS_LAST_ANCHOR_KEY, 4);
 
         const tailOnlyConv = [
@@ -166,7 +166,7 @@ test("#9301 reconcile on a chain-declared session: reanchor=true exempts the #87
         ] as unknown as CoreMessage[];
         // chainDeclared:true would 400 a client-driven retire; reanchor:true (set by the
         // reconcile path) exempts it. If the exemption were lost this would throw.
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: tailOnlyConv, systemText: "sys", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 2, chainDeclared: true });
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: tailOnlyConv, systemText: "sys", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 2, chainDeclared: true }));
 
         const view2 = ustore().egressStateView(sid);
         const order2 = view2.map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1);

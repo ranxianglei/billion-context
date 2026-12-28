@@ -54,7 +54,7 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { createSession } from "../src/session.ts";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView, EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
 import { egressBlockView } from "../src/storage/egress-block.ts";
@@ -127,7 +127,7 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         assert.ok(ustore(), "unified store reachable");
 
         // ---------------- turn 1: plain messages ---------------------------
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(row1.length, 81, "system row + 80 messages");
         await store.writeNow(persistable(ctx.session, ctx.messages));
         const wm1 = ustore()!.egressStateMaxSeq(sid);
@@ -201,7 +201,7 @@ test("dual-clock e2e: real fold on an isolated DB survives save, restart, and po
         // the last flow row and every read from here on threw.)
         const mNext: CoreMessage = { id: "raw80", role: "user", text: "and one more turn" } as CoreMessage;
         ctx.messages = [...foldedStamped, mNext];
-        const row3 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row2, conversation: ctx.messages, systemText: "sys", nowMs: 1_010_000 });
+        const row3 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: row2, conversation: ctx.messages, systemText: "sys", nowMs: 1_010_000 }));
         assert.equal(row3.length, 52);
         await store.writeNow(persistable(ctx.session, ctx.messages));
 

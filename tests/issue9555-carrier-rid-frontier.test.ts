@@ -33,7 +33,7 @@ import * as path from "node:path";
 import { createCore, defaultConfig, createInitialState, indexToRef } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { bookEgressCompressFold } from "../src/egress-fold-booking.ts";
@@ -107,7 +107,7 @@ function setup(withInflight: boolean) {
     const stamped = ingressEgressRows(st as never, sid, msgs0 as never, SYSTEM, {});
     const state = createInitialState();
     const t1 = kernel.processTurn({ messages: stamped as never, state, config, tokenCount: 800 });
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -116,7 +116,7 @@ function setup(withInflight: boolean) {
         systemText: SYSTEM,
         nowMs: 1_000,
         armed: false,
-    });
+    }));
     let turnState = t1.state;
     if (withInflight) {
         const fresh = [

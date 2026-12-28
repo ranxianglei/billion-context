@@ -43,7 +43,7 @@ import type { CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressFoldDelta } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, recordEgressFoldDelta } from "../src/storage/egress-record.ts";
 import { syncCarrierRidsFromLedger } from "../src/session.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
@@ -114,7 +114,7 @@ test("#9332: cold restart — the first compress re-fills stamps from the frozen
         // before its first fold.
         const warm = kernel.processTurn({ messages: msgs1, state: session.state, config, tokenCount: 800, tokenCountSource: "usage" });
         session.state = warm.state;
-        const row1 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: msgs1, systemText: "sys", nowMs: T_BOOK1 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: msgs1, systemText: "sys", nowMs: T_BOOK1 }));
         assert.equal(row1.length, 11, "system row + 10 messages");
         // 1. the production shape: every live row carries TWO clocks that disagree
         for (const row of row1) {
@@ -159,12 +159,12 @@ test("#9332: cold restart — the first compress re-fills stamps from the frozen
         // #8908 pt 3: the fold is the ONE writer that retires rows — fold:true
         // keeps diffEgressView's full diff (the D-run for r2..r5 + the fresh
         // summary carrier I); a normal turn's per-row upsert would not retire.
-        const row2 = recordEgressTurn({
+        const row2 = recordEgressTurn(planEgressTurn({
             store: ustore(), sessionId: sid, prev: row1,
             conversation: folded, systemText: "sys", nowMs: T_BOOK2,
             fold: true,
             blockLedger: { state: foldState, blockContents: session.blockContents },
-        });
+        }));
         assert.equal(row2.length, 8, "system row + 6 survivors + carrier");
         const constants = parseKstateConstants(ustore().getSessionExt(sid, KSTATE_CONSTANTS_KEY));
         assert.equal(constants.timestampsHighWaterRefSeq, hwm, "the fold persisted the high-water mark to session_ext");
@@ -185,7 +185,7 @@ test("#9332: cold restart — the first compress re-fills stamps from the frozen
         // (ids r12..r16 = the rids the diff allocates: the carrier takes 11)
         const msgs2 = Array.from({ length: 5 }, (_, i) => msg(12 + i, i % 2 ? "assistant" : "user"));
         const conversation2 = [...folded, ...msgs2];
-        const row3 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: row2, conversation: conversation2, systemText: "sys", nowMs: T_BOOK3 });
+        const row3 = recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: row2, conversation: conversation2, systemText: "sys", nowMs: T_BOOK3 }));
         assert.equal(row3.length, 13, "system row + 7 + 5");
         const turn2Rows = row3.filter((r) => r.rid !== undefined && r.rid >= 12);
         assert.equal(turn2Rows.length, 5, "the five new rows");

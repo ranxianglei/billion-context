@@ -35,7 +35,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, buildEgressViewRows, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, buildEgressViewRows, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { EGRESS_SYSTEM_MSGID, type EgressOp } from "../src/storage/egress-state.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
@@ -205,10 +205,10 @@ test("NEW idless session (bytes.id already r<rid>): restart stays stable; r<rid>
         const st1 = store1.egressOpLogStore();
         assert.ok(st1, "unified egress op-log store present");
         const born = [M("r1", "hello"), M("r2", "hi there", "assistant")];
-        const view = recordEgressTurn({
+        const view = recordEgressTurn(planEgressTurn({
             store: st1, sessionId: SID, prev: undefined,
             conversation: born, systemText: "SYS", nowMs: 1_000,
-        });
+        }));
         assert.deepEqual(
             view.map((r) => [r.msgid, r.rid]),
             [["egress-system", 0], ["", 1], ["", 2]],

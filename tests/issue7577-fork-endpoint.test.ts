@@ -32,7 +32,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 // for some lazy paths; the constructor re-resolves, but keep it tidy).
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { createSession, _resetSessionsForTest, peekSession } from "../src/session.js";
-import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
 import type { CoreMessage } from "acp-kernel";
 
 const M = (id: string, text: string, role: string = "user"): CoreMessage => ({ id, role, contentType: "text", text }) as CoreMessage;
@@ -68,7 +68,7 @@ test("(c) forkEgressSnapshot: egress-on parent forks to now — loadable, conten
 
         };
         const msgs: CoreMessage[] = [M("m1", "hello world"), M("m2", "hi there", "assistant")];
-        const recorded = recordEgressTurn({ store: ops, sessionId: "parent-eg", prev: undefined, conversation: msgs, systemText: "sys", nowMs: 1000 });
+        const recorded = recordEgressTurn(planEgressTurn({ store: ops, sessionId: "parent-eg", prev: undefined, conversation: msgs, systemText: "sys", nowMs: 1000 }));
         // the view carries the system row too; assert the two message rows are present
         assert.ok(recorded.some((r) => r.msgid === "m1") && recorded.some((r) => r.msgid === "m2"), "m1 and m2 recorded on the parent");
         // #7577 (dual clocks, owner ruling 2026-11-24): the fork watermark

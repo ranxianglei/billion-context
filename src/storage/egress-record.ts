@@ -1204,8 +1204,16 @@ export function assertEgressCitationInvariant(sessionId: string, ops: readonly E
  * nothing numbers a message anywhere else). The client-built `next` is
  * diff input only. `baseSeq` belongs with a caller-supplied `prev` (the
  * op_seq that view was read at); without it the guard is off
- * (single-writer callers). */
-export function recordEgressTurn(args: {
+ * (single-writer callers).
+ *
+ * #9609 (owner ruling — 记录函数只负责记录,增删改由上游精确下发): this entry
+ * is now the PLANNER leg — the decision half of the old recordEgressTurnCore
+ * (view build, separator gate, echo reconciliation, I/U/D dispatch, chain
+ * guard, tag-only-U filter) lives here; the record leg ({@link recordEgressTurn})
+ * records + detects only. planEgressTurn + recordEgressTurn together are the
+ * old recordEgressTurn. The dead `refMap` field is dropped.
+ */
+export type EgressTurnPlanArgs = {
     store: EgressOpLogStore;
     sessionId: string;
     prev: EgressViewRow[] | undefined;
@@ -1221,7 +1229,6 @@ export function recordEgressTurn(args: {
      *  `sys_in` is left unwritten, never overwritten with the assembled text. */
     systemInput?: string;
     nowMs: number;
-    refMap?: EgressRefMap;
     /** #7664 (PR-A): when present (the egress-on latch is set), the
      *  in-memory kernel block set is diffed into the block ledger AFTER the
      *  flow append — the unified-leg recorder's twin, which egress-on
@@ -1314,25 +1321,71 @@ export function recordEgressTurn(args: {
         ledger: EgressBlockLedgerInput | undefined;
         projected: EgressViewRow[];
     }) => void;
-}): EgressViewRow[] {
-    return recordEgressTurnCore(args);
-}
+};
 
-/**
- * #9232 (turn-delta half): the per-turn recording entry — the DELTA contract.
- *
- * Same pipeline as recordEgressTurn (separator gate, echo reconciliation,
- * chain guard, citation invariant, the armed U-gate with its provenance
- * exemptions) AND the armed full-duplicate-write assertion: 2026-12-27
- * (owner directive) removed the `if (!deltaMode)` gate that #9232 used to
- * exempt this entry from assertNoFullDuplicateWrites. The assertion now runs
- * on every armed record, the delta path included — no bypass.
- */
-export function recordEgressTurnDelta(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
-    return recordEgressTurnCore(args);
-}
+/** #9609 (owner ruling — "记录函数只负责记录,增删改由上游精确下发"): the
+ * pure RECORD leg's input — {@link planEgressTurn}'s output. Nothing here is
+ * derived from the conversation: the view, the diff, the dispatch all happen
+ * upstream; what lands here are resolved facts the caller hands down. */
+export type EgressRecordArgs = {
+    store: EgressOpLogStore;
+    sessionId: string;
+    /** This turn's starting point — the planner resolved it (the caller's
+     *  `prev`, or the one-shot hydrate from the tables). The record leg
+     *  never re-reads. */
+    prev: EgressViewRow[];
+    /** The op_seq `prev` was read at (enables the moved-log guard). */
+    baseSeq?: number;
+    /** The conversation view — the planner built it; the record leg passes it
+     *  to the armed invariants (the #9591 frozen block) and nothing else. */
+    next: EgressViewRow[];
+    /** The sparse I/U/D ops to write — the planner computed them. The record
+     *  leg writes exactly these; it never re-derives them. */
+    ops: EgressOp[];
+    nowMs: number;
+    /** The assembled outbound system text — the sys_in fallback stamp
+     *  (#9275): the system row carries `systemInput ?? systemText`. */
+    systemText: string | undefined;
+    /** #9275: the client's RAW system (A) — the sticky `sys_in` copy. Full
+     *  contract: EgressTurnPlanArgs.systemInput. */
+    systemInput?: string;
+    /** #8098: armed turns run the frozen hard gates (see the CALL block in
+     *  recordEgressTurnCore — #9591, bytes frozen). */
+    armed?: boolean;
+    /** #8098: this turn is a REANCHOR (the frozen U-gate's reanchor shape). */
+    reanchor?: boolean;
+    /** #7664 (PR-A): the in-memory kernel block set, diffed into the block
+     *  ledger after the flow append. */
+    blockLedger?: EgressBlockLedgerInput;
+    /** #8921: kernel-declared truncated rids — U-gate provenance exemption. */
+    truncatedRids?: ReadonlySet<number>;
+    /** #9176: kernel-declared reasoning-blanked rids — U-gate provenance exemption. */
+    reasoningBlankRids?: ReadonlySet<number>;
+    /** #8908 pt 3: compress-fold booking — exempts the defer flush (a fold's
+     *  booking must not be rollbackable). */
+    fold?: boolean;
+    /** #8970 (deferred req booking): when present (and the turn is not a
+     *  fold), the append does NOT run — the batch is handed to the callback
+     *  and the PROJECTED view returned instead. Full contract:
+     *  EgressTurnPlanArgs.deferTo. */
+    deferTo?: (batch: {
+        ops: EgressOp[];
+        baseSeq: number | undefined;
+        nowMs: number;
+        prev: EgressViewRow[];
+        ledger: EgressBlockLedgerInput | undefined;
+        projected: EgressViewRow[];
+    }) => void;
+};
 
-function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): EgressViewRow[] {
+/** #9609 (owner ruling — "记录函数只负责记录,增删改由上游精确下发"): the
+ * DECISION leg — the whole "which rows get added / deleted / updated"
+ * computation, moved here from the old recordEgressTurnCore: hydrate
+ * `prev`, build the view, run the separator gate + echo reconciliation,
+ * dispatch I/U/D (reconcile / reanchor / fold / upsert), enforce the chain
+ * guard, drop tag-only U. Writes NOTHING — returns the resolved record-leg
+ * input for {@link recordEgressTurn}. */
+export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
     const { store, sessionId, conversation, systemText, nowMs } = args;
     let prev = args.prev;
     let baseSeq = args.baseSeq;
@@ -1523,6 +1576,57 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
     // ruling ①. A pure h_→r<rid> id migration is also not content-equal, so it
     // survives to the armed gate, where isIdRemintU exempts it (#9013).
     ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+
+    return {
+        store,
+        sessionId,
+        prev,
+        baseSeq,
+        next,
+        ops,
+        nowMs,
+        systemText,
+        systemInput: args.systemInput,
+        armed: args.armed,
+        reanchor: args.reanchor,
+        blockLedger: args.blockLedger,
+        truncatedRids: args.truncatedRids,
+        reasoningBlankRids: args.reasoningBlankRids,
+        fold: args.fold,
+        deferTo: args.deferTo,
+    };
+}
+
+/** #9609: the pure RECORD leg — record + detect ONLY. It writes the ops the
+ * upstream planner ({@link planEgressTurn}) handed down verbatim: stamp the
+ * citation invariants, run the armed gates (FROZEN — #9591), stamp ts/sys_in,
+ * then append (or defer the batch). No view build, no diff, no filter —
+ * nothing is derived from the conversation.
+ *
+ * Returns the STAMPED view — the replay of the log as the tables now hold it,
+ * whose rows carry their rids (2026-11-28: the rids ARE the message numbers —
+ * the model-visible tag is "m" + rid, derived at render time). */
+export function recordEgressTurn(args: EgressRecordArgs): EgressViewRow[] {
+    return recordEgressTurnCore(args);
+}
+
+/**
+ * #9232 (turn-delta half): the per-turn recording entry — the DELTA contract.
+ *
+ * Same pipeline as recordEgressTurn (separator gate, echo reconciliation,
+ * chain guard, citation invariant, the armed U-gate with its provenance
+ * exemptions) AND the armed full-duplicate-write assertion: 2026-12-27
+ * (owner directive) removed the `if (!deltaMode)` gate that #9232 used to
+ * exempt this entry from assertNoFullDuplicateWrites. The assertion now runs
+ * on every armed record, the delta path included — no bypass.
+ */
+export function recordEgressTurnDelta(args: EgressRecordArgs): EgressViewRow[] {
+    return recordEgressTurnCore(args);
+}
+
+function recordEgressTurnCore(args: EgressRecordArgs): EgressViewRow[] {
+    const { store, sessionId, prev, next, ops, nowMs, systemText, baseSeq } = args;
+
     // #8856 (owner ruling 2026-12-18): mint the citation tag into the batch's
     // recorded bytes and assert the owner's two invariants BEFORE any write —
     // the tag's rid IS this diff's rid (the issue's stamped-vs-recorded

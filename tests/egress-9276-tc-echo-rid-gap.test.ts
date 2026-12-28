@@ -35,7 +35,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurnDelta, recordEgressGenerationOrphanEx, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurnDelta, recordEgressGenerationOrphanEx, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -70,7 +70,7 @@ test("#9276 echoed tool-call rows bind to their ledger rids — the flow stays r
     const user = { id: "", role: "user", contentType: "text", text: "review this diff" };
     const stampedUser = stampEgressRids(st, sid, [user] as unknown as BiliMessage[], "SYS", {}) as Array<{ ledgerSeq?: number }>;
     assert.equal(stampedUser[0]!.ledgerSeq, 1, "turn-1 user takes the first rid");
-    recordEgressTurnDelta({
+    recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -79,7 +79,7 @@ test("#9276 echoed tool-call rows bind to their ledger rids — the flow stays r
         systemText: "SYS",
         nowMs: (now += 1_000),
         armed: false,
-    });
+    }));
 
     const tc1 = recordEgressGenerationOrphanEx({
         store: st,
@@ -137,7 +137,7 @@ test("#9276 echoed tool-call rows bind to their ledger rids — the flow stays r
 
     // The record leg lands the kernel tail (the seed is the server's own view,
     // never re-recorded); the flow stays rid-dense from 1.
-    recordEgressTurnDelta({
+    recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -146,7 +146,7 @@ test("#9276 echoed tool-call rows bind to their ledger rids — the flow stays r
         systemText: undefined,
         nowMs: (now += 1_000),
         armed: false,
-    });
+    }));
     const rids = dbOf(st)
         .prepare("SELECT DISTINCT rid FROM egress_flow WHERE session_id = ? AND rid >= 1 ORDER BY rid")
         .all(sid)
@@ -161,12 +161,12 @@ test("#9276 a third turn keeps binding — the hole count does not grow with ech
     // Turn 1: user + one tool-call reply.
     const user = { id: "", role: "user", contentType: "text", text: "go" };
     const stampedUser = stampEgressRids(st, sid, [user] as unknown as BiliMessage[], "SYS", {}) as Array<{ ledgerSeq?: number }>;
-    recordEgressTurnDelta({
+    recordEgressTurnDelta(planEgressTurn({
         store: st, sessionId: sid,
         prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid),
         conversation: stampedUser as unknown as EgressSourceMsg[],
         systemText: "SYS", nowMs: (now += 1_000), armed: false,
-    });
+    }));
     recordEgressGenerationOrphanEx({
         store: st, sessionId: sid,
         message: { id: "", role: "assistant", contentType: "tool-call", text: '{"path":"y"}', toolName: "read", toolCallId: "call_9" } as EgressSourceMsg,
@@ -181,12 +181,12 @@ test("#9276 a third turn keeps binding — the hole count does not grow with ech
     const stamped2 = stampEgressRids(st, sid, [...seed2, tr] as unknown as BiliMessage[], undefined, { incrementalResend: true }) as Array<{ ledgerSeq?: number }>;
     assert.equal(stamped2[1]!.ledgerSeq, 2, "the echoed tool call keeps rid 2");
     assert.equal(stamped2[seed2.length]!.ledgerSeq, 3, "the tool result takes rid 3");
-    recordEgressTurnDelta({
+    recordEgressTurnDelta(planEgressTurn({
         store: st, sessionId: sid,
         prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid),
         conversation: stamped2.slice(seed2.length) as unknown as EgressSourceMsg[],
         systemText: undefined, nowMs: (now += 1_000), armed: false,
-    });
+    }));
     recordEgressGenerationOrphanEx({
         store: st, sessionId: sid,
         message: { id: "", role: "assistant", contentType: "tool-call", text: '{"command":"pwd"}', toolName: "shell", toolCallId: "call_10" } as EgressSourceMsg,
@@ -206,12 +206,12 @@ test("#9276 a third turn keeps binding — the hole count does not grow with ech
     assert.deepEqual(seedRids, [1, 2, 3, 4], "every echoed row binds to its ledger rid (user 1, tc 2, tr 3, tc 4)");
     assert.equal(stamped3[seed3.length]!.ledgerSeq, 5, "the fresh tool result takes rid 5");
 
-    recordEgressTurnDelta({
+    recordEgressTurnDelta(planEgressTurn({
         store: st, sessionId: sid,
         prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid),
         conversation: stamped3.slice(seed3.length) as unknown as EgressSourceMsg[],
         systemText: undefined, nowMs: (now += 1_000), armed: false,
-    });
+    }));
     const rids = dbOf(st)
         .prepare("SELECT DISTINCT rid FROM egress_flow WHERE session_id = ? AND rid >= 1 ORDER BY rid")
         .all(sid)
@@ -226,12 +226,12 @@ test("#9276 negative direction — a DRIFTED echo of a tool call still fails lou
     // Turn 1: user + one tool-call reply.
     const user = { id: "", role: "user", contentType: "text", text: "go" };
     const stampedUser = stampEgressRids(st, sid, [user] as unknown as BiliMessage[], "SYS", {}) as Array<{ ledgerSeq?: number }>;
-    recordEgressTurnDelta({
+    recordEgressTurnDelta(planEgressTurn({
         store: st, sessionId: sid,
         prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid),
         conversation: stampedUser as unknown as EgressSourceMsg[],
         systemText: "SYS", nowMs: (now += 1_000), armed: false,
-    });
+    }));
     recordEgressGenerationOrphanEx({
         store: st, sessionId: sid,
         message: { id: "", role: "assistant", contentType: "tool-call", text: '{"path":"y"}', toolName: "read", toolCallId: "call_9" } as EgressSourceMsg,
@@ -254,12 +254,12 @@ test("#9276 negative direction — a DRIFTED echo of a tool call still fails lou
     // conversation — this is where a drifted echo meets the record leg.
     assert.throws(
         () =>
-            recordEgressTurnDelta({
+            recordEgressTurnDelta(planEgressTurn({
                 store: st, sessionId: sid,
                 prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid),
                 conversation: stamped as unknown as EgressSourceMsg[],
                 systemText: undefined, nowMs: (now += 1_000), armed: true,
-            }),
+            })),
         /Egress|frozen|invariant/i,
         "an armed lane refuses the drifted rewrite — loud, nothing written",
     );

@@ -42,7 +42,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
+import { planEgressTurn,
     recordEgressTurnDelta,
     recordEgressFoldDelta,
     EgressInvariantFaultError,
@@ -90,7 +90,7 @@ function turn(
     // #9232 (turn-delta): the helper records through the production seam's
     // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
     // armed U-gate (provenance or fault) is the guard, not the view assertion.
-    return recordEgressTurnDelta({
+    return recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -102,7 +102,7 @@ function turn(
         reanchor: opts.reanchor ?? false,
         chainDeclared: opts.chainDeclared,
         truncatedRids: opts.truncatedRids,
-    });
+    }));
 }
 const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     (db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string }>);

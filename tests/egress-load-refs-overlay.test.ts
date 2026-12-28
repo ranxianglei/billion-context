@@ -33,7 +33,7 @@ import assert from "node:assert/strict";
 import { assignRefs, createInitialState, emptyRefMap, type CoreMessage } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 
 type Db = SqliteDatabase;
@@ -89,7 +89,7 @@ test("load: the egress-on kstate rebuild IS the rid citation space (system row i
         // sentinel rid 0, the five messages rids 1..5 (the same numbers the
         // kernel's live counter already minted).
         const u = store.egressOpLogStore();
-        const rows = recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        const rows = recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(rows.length, 6, "system row + 5 messages");
         assert.deepEqual(rows.map((r) => r.rid), [0, 1, 2, 3, 4, 5], "system sentinel 0, messages dense 1..5");
         await store.writeNow(persistable(session, msgs));

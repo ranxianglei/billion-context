@@ -59,7 +59,7 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn } from "../src/storage/egress-record.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
@@ -194,7 +194,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         assert.equal(L1_COUNT(vd(), sid), 1, "the turn-1 legacy l1 row (dormant — never routed again once the flow row exists)");
 
         // turn 1 save: the op log lands
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(row1.length, 6, "system row + 5 messages");
         await store.writeNow(persistable(ctx, ctx.messages));
 
@@ -220,7 +220,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         assert.equal(d3.decision.mode, "anchor");
         assert.deepEqual(d3.decision.newIdPos, [{ id: "m6", pos: 6 }], "the new id's position comes from MAX(rid)");
         assert.equal(d3.decision.window.maxPos, 6);
-        const row3 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: msgs3 as unknown as CoreMessage[], systemText: "sys", nowMs: 1_005_000 });
+        const row3 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: msgs3 as unknown as CoreMessage[], systemText: "sys", nowMs: 1_005_000 }));
         assert.equal(row3.length, 7);
         await store.writeNow(persistable(ctx, msgs3));
 
@@ -274,7 +274,7 @@ test("C: after a REAL kernel fold the position frontier is MAX(rid), not the liv
         const t1 = ctx.core.processTurn({ messages: stamped as never, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" });
         ctx.session.state = t1.state;
 
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: stamped as never, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: stamped as never, systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, stamped as unknown as CoreMessage[]));
 
@@ -412,7 +412,7 @@ test("E: GC and manual archive — the idle egress-on session with a recent op l
         assert.ok(ustore(), "unified store ready");
         // idle egress-on: the sessions row is 40 days old, the OP LOG is fresh
         vd().prepare("INSERT INTO sessions (session_id, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?)").run(eSid, OLD, OLD, JSON.stringify({ egressAuthority: true }));
-        recordEgressTurn({ store: ustore()!, sessionId: eSid, prev: undefined, conversation: [bm("e1")] as unknown as CoreMessage[], systemText: "sys", nowMs: now });
+        recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: eSid, prev: undefined, conversation: [bm("e1")] as unknown as CoreMessage[], systemText: "sys", nowMs: now }));
         // legacy twins: 40 days old, no op log, a couple of content rows each
         const contentHash = (s: string) => {
             const bytes = Buffer.from(`${s} body`);

@@ -17,7 +17,7 @@ import * as path from "node:path";
 process.env.NODE_ENV = "test";
 
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { recordEgressTurn, EgressInvariantFaultError, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, EgressInvariantFaultError, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { readFlowSystem } from "../src/storage/egress-serve.ts";
 import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
 import { shouldBookSystemHead, resolveFlowSystemFromTable } from "../src/server/lane-run.ts";
@@ -85,7 +85,7 @@ test("#9376 a large multi-byte (CJK) head survives the table byte-exact (recordE
     assert.ok(big.length > 100_000, `head is >100k chars (got ${big.length})`);
     const M = (id: string, text: string): EgressSourceMsg =>
         ({ id, role: "user", contentType: "text", text }) as EgressSourceMsg;
-    const view = recordEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation: [M("m1", "q1")], systemText: big, nowMs: 1000 });
+    const view = recordEgressTurn(planEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation: [M("m1", "q1")], systemText: big, nowMs: 1000 }));
     assert.equal(readFlowSystem(view), big, "the table carries the head byte-exact");
     const row = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
     assert.ok(row !== undefined && row.rid === 0 && row.bytes === big, "the system row is rid 0 and its bytes are the head verbatim");

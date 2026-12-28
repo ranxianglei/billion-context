@@ -27,7 +27,7 @@ import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.js";
 import { UnifiedStore, sha256Hex } from "../src/storage/store.ts";
 import type { BlockRow, IngestSessionInput } from "../src/storage/store.ts";
-import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-blocks-selfcontained-hermetic-"));
@@ -160,7 +160,7 @@ test("the msgid coordinate lane is retired (#9120): start_msgid/end_msgid stay N
         // per-id resolution on save).
         const ops = opsFor(store);
         const M = (id: string, text: string) => ({ id, role: "user" as const, contentType: "text" as const, text });
-        recordEgressTurn({ store: ops, sessionId: "sess-flow", prev: undefined, conversation: [M("h_msg1", "a"), M("h_msg2", "b"), M("h_msg3", "c")], systemText: "sys", nowMs: 1000 });
+        recordEgressTurn(planEgressTurn({ store: ops, sessionId: "sess-flow", prev: undefined, conversation: [M("h_msg1", "a"), M("h_msg2", "b"), M("h_msg3", "c")], systemText: "sys", nowMs: 1000 }));
         assert.ok(store.ingestSession(ingestInput("sess-flow", ["h_msg1", "h_msg2", "h_msg3"]), undefined, { completeLog: true }));
         const flowRow = blockRowRaw(db, "sess-flow");
         assert.ok(flowRow.start_msgid === null, "retired lane: start_msgid stays NULL even with a recorded flow");

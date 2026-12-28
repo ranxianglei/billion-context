@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.js";
 import { migrateSchema } from "../src/storage/schema.js";
 import { egressAppendTurn, egressStateView, type EgressOp } from "../src/storage/egress-state.js";
-import { buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn, buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.js";
 import { UnifiedStore } from "../src/storage/store.js";
 
@@ -59,9 +59,9 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
         // edit — under #8908 rid-only binding these host-id rows carry no rid,
         // so each turn's rows re-enter fresh (I); the edit lands as its own row
         // and the accepted bytes are never overwritten (append-only).
-        let view = recordEgressTurn({ store: ops, sessionId: sid, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1000 });
-        view = recordEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 2000 });
-        view = recordEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha!"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 3000 });
+        let view = recordEgressTurn(planEgressTurn({ store: ops, sessionId: sid, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1000 }));
+        view = recordEgressTurn(planEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 2000 }));
+        view = recordEgressTurn(planEgressTurn({ store: ops, sessionId: sid, prev: view, conversation: [M("m1", "alpha!"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>beta</summary>" }], systemText: "sys", nowMs: 3000 }));
         assert.ok(view.every((r) => typeof r.bytes === "string" && r.bytes.length > 0), "every row carries its bytes inline");
         const rebuilt = rebuildCoreFromLog(view);
         assert.ok(rebuilt !== null, "the in-turn view rebuilds");

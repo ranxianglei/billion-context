@@ -9,7 +9,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressFork, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { egressForkAtOpSeq } from "../src/storage/egress-block.ts";
-import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { biliStructKeys, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 
 const quiet = () => {};
@@ -92,14 +92,14 @@ function deletesCovering(rows: ReturnType<typeof readFlow>, rid: number) {
 }
 
 function recordTurn(store: EgressOpLogStore, sessionId: string, conversation: BiliMessage[], systemText = "sys") {
-    return recordEgressTurn({
+    return recordEgressTurn(planEgressTurn({
         store,
         sessionId,
         prev: undefined,
         conversation,
         systemText,
         nowMs: Date.now(),
-    });
+    }));
 }
 
 // The record step in the shape the LANES use it (post-#8312: the lanes call
@@ -221,11 +221,11 @@ test("#8351 flow type is populated for I, U and single-type D", () => {
     const taggedUser = message("m1", "user", "text", ridTag + "hello");
     try {
         recordTurn(H.store, sessionId, [taggedUser]);
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [taggedUser], systemText: "sys-updated", nowMs: Date.now() });
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [taggedUser], systemText: "sys-updated", nowMs: Date.now() }));
         // #8908: the record path (upsert) never emits D — retirement rides the
         // compress fold or a reanchor turn. This test pins the D TYPE, so its
         // retiring turn must reanchor (the user row leaves the view).
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: "sys-updated", reanchor: true, nowMs: Date.now() });
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: "sys-updated", reanchor: true, nowMs: Date.now() }));
 
         const flow = readFlow(H.db, sessionId);
         const insertTypes = flow.filter((row) => row.row_type === "I").map((row) => row.type);
@@ -247,7 +247,7 @@ test("#8351 mixed-type D remains NULL instead of guessing one type", () => {
         recordTurn(H.store, sessionId, [t.user, t.call, t.receipt]);
         // #8908: D is produced only by the fold or a reanchor turn (the record
         // path upserts, never retires) — the empty turn here must reanchor.
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: undefined, reanchor: true, nowMs: Date.now() });
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: undefined, reanchor: true, nowMs: Date.now() }));
         const deleted = readFlow(H.db, sessionId).find((row) => row.row_type === "D");
         assert.ok(deleted);
         assert.equal(deleted.type, null);

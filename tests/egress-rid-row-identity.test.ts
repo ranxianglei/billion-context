@@ -28,7 +28,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { buildFoldOps, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
-import { recordEgressTurn, recordEgressTurnDelta, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, recordEgressTurnDelta, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { stampEgressRids, stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -69,7 +69,7 @@ function turn(
 ): void {
     // delta contract (recordEgressTurnDelta) — the production seam records a fresh tail via the
     // delta API; view-mode full-duplicate assertion does not apply (#9260).
-    recordEgressTurnDelta({
+    recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -78,7 +78,7 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 /** Flow rows for a session, in op order (now including the direction column). */
 const flowRows = (st: EgressOpLogStore, sid: string) =>
@@ -580,7 +580,7 @@ test("chain guard: the server-driven reanchor round is exempt — a create carry
     // a server-internal artifact (round 1 was never served; the guard's
     // recovery is unactionable on a create anyway — the fence rejects the
     // resend). The guard now exempts reanchor turns.
-    const view = recordEgressTurn({
+    const view = recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -591,7 +591,7 @@ test("chain guard: the server-driven reanchor round is exempt — a create carry
         armed: true,
         reanchor: true,
         chainDeclared: true,
-    });
+    }));
     // The system carrier survives by position (rid 0); the conversation rows
     // re-enter with FRESH rids (force-retire). No fault.
     assert.deepEqual(
@@ -622,7 +622,7 @@ test("chain guard still fires on a CLIENT-driven chain turn: an append declaring
     // is the live one and the 2026-12-10 ruling still stands for it.
     assert.throws(
         () =>
-            recordEgressTurn({
+            recordEgressTurn(planEgressTurn({
                 store: st,
                 sessionId: sid,
                 prev: st.egressStateView(sid),
@@ -633,7 +633,7 @@ test("chain guard still fires on a CLIENT-driven chain turn: an append declaring
                 armed: false,
                 reanchor: false,
                 chainDeclared: true,
-            }),
+            })),
         EgressChainAnchorError,
         "the chain declaration is unverifiable and the record would rewrite a ledger row",
     );

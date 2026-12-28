@@ -32,7 +32,7 @@ import { createCore, createInitialState } from "acp-kernel";
 import type { Config, CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
+import { planEgressTurn,
     recordEgressTurn,
     recordEgressGenerationOrphan,
     recordEgressGenerationOrphanEx,
@@ -74,7 +74,7 @@ const orphan = (id: string, text: string, role: "assistant" = "assistant") =>
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 let now = 1_000;
 function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: { systemText?: string; armed?: boolean } = {}): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -83,7 +83,7 @@ function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: 
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 const flowRows = (st: EgressOpLogStore, sid: string) =>
     dbOf(st)

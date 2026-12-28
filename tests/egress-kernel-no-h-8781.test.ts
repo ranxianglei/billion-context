@@ -29,7 +29,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../src/storage/egress-state.ts";
-import {
+import { planEgressTurn,
     buildEgressViewRows,
     recordEgressTurn,
     EgressChainAnchorError,
@@ -68,7 +68,7 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean } = {},
 ): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -77,7 +77,7 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 const stateRows = (st: EgressOpLogStore, sid: string) =>
     dbOf(st)
@@ -159,7 +159,7 @@ test("chain guard: content drift under an unverifiable chain anchor still faults
     turn(st, sid, [M("r1", "q")]);
     assert.throws(
         () =>
-            recordEgressTurn({
+            recordEgressTurn(planEgressTurn({
                 store: st,
                 sessionId: sid,
                 prev: st.egressStateView(sid),
@@ -170,7 +170,7 @@ test("chain guard: content drift under an unverifiable chain anchor still faults
                 armed: false,
                 reanchor: false,
                 chainDeclared: true,
-            }),
+            })),
         EgressChainAnchorError,
         "content drift under an unverifiable anchor still faults",
     );

@@ -54,7 +54,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
 import { stampEgressRids, stampFlowNumbers, recordEgressReply } from "../src/server/egress-lane-io.ts";
@@ -91,7 +91,7 @@ const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user
 
 let now = 5_000;
 function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: { systemText?: string; armed?: boolean } = {}) {
-    return recordEgressTurn({
+    return recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -100,7 +100,7 @@ function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: 
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 const flowOps = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     (db.prepare("SELECT row_type, rid, msgid FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as Array<{ row_type: string; rid: number | null; msgid: string | null }>);

@@ -40,7 +40,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressRowHighWater, rebuildEgressStateFromFlow, EgressStateCorruptError } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { egressBlockAppend, egressBlockView, EgressBlockCorruptError, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
-import {
+import { planEgressTurn,
     recordEgressTurn,
     recordEgressTurnDelta,
     LEADING_ACP_TAG_RE,
@@ -117,12 +117,12 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         const logLines: string[] = [];
         const log = (level: string, msg: string) => { logLines.push(`${level}: ${msg}`); };
         // Turn 1 — bootstrap: the client bytes land exactly once.
-        const v1 = recordEgressTurn({
+        const v1 = recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [M("u1", "hello world"), M("a1", "hi there", "assistant")],
             systemText: "", nowMs: 1_000, armed: true,
-        });
+        }));
         assert.equal(v1.length, 2);
         // Baseline: serve from the table.
         const base0 = rebuildCoreFromLog(egressStateRead(H.db, S));
@@ -148,12 +148,12 @@ test("#8312-D1: tamper the live view's bytes → the served content follows the 
         // The kernel's output is recorded; the SERVE follows the table.
         // delta contract (#9260): the seam records the swapped core via the delta API — the
         // view-mode full-duplicate assertion does not apply to a swapped/re-recorded core.
-        const recorded = recordEgressTurnDelta({
+        const recorded = recordEgressTurnDelta(planEgressTurn({
             store: H.store, sessionId: S,
             prev: outcome.base, baseSeq: outcome.baseSeq,
             conversation: outcome.swappedCore,
             systemText: "", nowMs: 2_000, blockLedger: emptyLedger, armed: true,
-        });
+        }));
         const served = rebuildCoreFromLog(recorded);
         assert.ok(served !== null);
         assert.equal(textOf(served[0]), "TAMPERED-BY-SQL", "the emitted content follows the table");
@@ -175,12 +175,12 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         const logLines: string[] = [];
         const log = (level: string, msg: string) => { logLines.push(`${level}: ${msg}`); };
         // Turn 1 — bootstrap: three user rows land exactly once.
-        const v1 = recordEgressTurn({
+        const v1 = recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [M("u1", "AAA-first"), M("u2", "BBB-second"), M("u3", "CCC-third")],
             systemText: "", nowMs: 1_000, armed: true,
-        });
+        }));
         assert.equal(v1.length, 3);
 
         // Turn 2 — the client resends a FRONT-SHIFTED history (every kept row
@@ -208,12 +208,12 @@ test("#8312-D5: window-shaped divergence → TABLE wins at every paired slot (si
         // echo of the TABLE view must serve it unchanged.
         // delta contract (#9260): swapped core recorded via the delta API; view-mode
         // full-duplicate assertion does not apply.
-        const recorded = recordEgressTurnDelta({
+        const recorded = recordEgressTurnDelta(planEgressTurn({
             store: H.store, sessionId: S,
             prev: outcome.base, baseSeq: outcome.baseSeq,
             conversation: outcome.swappedCore as BiliMessage[],
             systemText: "", nowMs: 2_000, blockLedger: emptyLedger, armed: true,
-        });
+        }));
         const served = rebuildCoreFromLog(recorded);
         assert.ok(served !== null);
         assert.deepEqual((served as unknown as { text?: string }[]).map(textOf), [`<acp dir="req" tokens="3" type="text">m00001</acp>\nAAA-first`, `<acp dir="req" tokens="3" type="text">m00002</acp>\nBBB-second`, `<acp dir="req" tokens="3" type="text">m00003</acp>\nCCC-third`, `<acp dir="req" tokens="3" type="text">m00004</acp>\nEEE-fifth`], "the next faithful echo serves the recorded bytes — the fresh tail is stamped with its own rid on record (#8856)");
@@ -228,12 +228,12 @@ test("#8312-D2: wipe the materialized view → the serving read fails loudly; th
     const H = open();
     try {
         const S = "s-destructive-wipe";
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [M("u1", "hello world"), M("a1", "hi there", "assistant")],
             systemText: "", nowMs: 1_000, armed: true,
-        });
+        }));
         // ── 手动破坏: wipe the DERIVED view with raw SQL. ──
         H.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(S);
         // The serving read FAILS LOUDLY on the divergence (the twin check:
@@ -261,12 +261,12 @@ test("#8312-D2: wipe the materialized view → the serving read fails loudly; th
         // full-duplicate assertion, 2026-12-22 owner ruling) — production's
         // armed turns record through the delta API (D1/D5 above), never by
         // re-writing the full view.
-        const v2 = recordEgressTurn({
+        const v2 = recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [...(core as BiliMessage[]), M("u2", "again")],
             systemText: "", nowMs: 2_000, armed: false,
-        });
+        }));
         assert.equal(v2.length, 3);
         assert.equal(
             egressStateRead(H.db, S).map((r) => r.rid).join(","), "1,2,3",
@@ -287,20 +287,20 @@ test("#8312-D3 (inverted per rule 0, 2026-12-22): corrupt the BLOCK state → th
         // #8908, mirrors production requestCore (egress-lane-io.ts).
         const coreOf = () => (rebuildCoreFromLog(egressStateRead(H.db, S)) ?? []) as BiliMessage[];
         // Turn 1: two messages + a fold ledger — the block lands via diff.
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [M("u1", "alpha"), M("a1", "beta", "assistant")],
             systemText: "", nowMs: 1_000, blockLedger: ledger, armed: false,
-        });
+        }));
         assert.equal(blockStateCount(H.db, S), 1, "the block landed");
         // Turn 2: a new message, same ledger — the block persists.
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [...coreOf(), M("u2", "gamma")],
             systemText: "", nowMs: 2_000, blockLedger: ledger, armed: false,
-        });
+        }));
         // ── 手动破坏: corrupt the block state payload (the stamp changes →
         // the view cache misses → the parse throws). ──
         H.db.prepare(`UPDATE egress_block_state SET payload = '{"corrupt":', op_seq = op_seq + 1000 WHERE session_id = ?`).run(S);
@@ -311,23 +311,23 @@ test("#8312-D3 (inverted per rule 0, 2026-12-22): corrupt the BLOCK state → th
         // "message plane keeps recording (the degrade ladder)" contract is
         // retired.
         assert.throws(
-            () => recordEgressTurn({
+            () => recordEgressTurn(planEgressTurn({
                 store: H.store, sessionId: S,
                 prev: undefined,
                 conversation: [...coreOf(), M("u3", "delta")],
                 systemText: "", nowMs: 3_000, blockLedger: ledger, armed: false,
-            }),
+            })),
             (err: unknown) => err instanceof EgressBlockCorruptError,
         );
         // Repair (NOT silent self-heal): an operator drops the damaged copy;
         // the next diff re-I's the block from the kernel's ledger.
         H.db.prepare("DELETE FROM egress_block_state WHERE session_id = ?").run(S);
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [...coreOf()],
             systemText: "", nowMs: 4_000, blockLedger: ledger, armed: false,
-        });
+        }));
         assert.equal(blockStateCount(H.db, S), 1, "the block re-landed via the next diff after repair");
         assert.ok(egressBlockView(H.db, S).has("blk1"));
     } finally {
@@ -339,12 +339,12 @@ test("#8312-D4: record-only (unarmed) never swaps — the table is write-only fo
     const H = open();
     try {
         const S = "s-destructive-recordonly";
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S,
             prev: undefined,
             conversation: [M("u1", "hello world")],
             systemText: "", nowMs: 1_000, armed: false,
-        });
+        }));
         // Tamper the table anyway.
         const row = H.db.prepare("SELECT bytes FROM egress_state WHERE session_id = ? AND rid = 1").get(S) as { bytes: string };
         const tampered = JSON.parse(row.bytes) as { text?: string };
@@ -371,11 +371,11 @@ test("#8880-D6 (migrated to #8908): record-only (anonymous) turns NEVER mutate t
     try {
         const S = "s-destructive-anon-edit";
         // Turn 1 — bootstrap (record-only, armed:false): three rows land once.
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S, prev: undefined,
             conversation: [M("u1", "AAA-original"), M("a1", "BBB-reply", "assistant"), M("u2", "CCC-third")],
             systemText: "", nowMs: 1_000, armed: false,
-        });
+        }));
         let served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
         assert.deepEqual(served.map(bare), ["AAA-original", "BBB-reply", "CCC-third"]);
@@ -389,11 +389,11 @@ test("#8880-D6 (migrated to #8908): record-only (anonymous) turns NEVER mutate t
         // applied to the existing row nor dropped: the client's bytes land as
         // fresh rows (rids 4-7) and the ledger's original bytes (rids 1-3)
         // stay intact.
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S, prev: undefined,
             conversation: [M("u1", "AAA-EDITED"), M("a1", "BBB-reply", "assistant"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
             systemText: "", nowMs: 2_000, armed: false,
-        });
+        }));
         served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
         assert.equal(bare(served[0]), "AAA-original", "the ledger's original bytes are intact (the edit did NOT touch rid 1)");
@@ -405,11 +405,11 @@ test("#8880-D6 (migrated to #8908): record-only (anonymous) turns NEVER mutate t
         // #8908 — D is compress-fold-only), so the resend re-enters fresh
         // (rids 8-10) and BBB-reply (rid 2) REMAINS. Row retirement is a
         // fold-time operation (buildFoldOps), not a record-time one.
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S, prev: undefined,
             conversation: [M("u1", "AAA-original"), M("u2", "CCC-third"), M("u3", "DDD-fresh")],
             systemText: "", nowMs: 3_000, armed: false,
-        });
+        }));
         served = rebuildCoreFromLog(egressStateRead(H.db, S));
         assert.ok(served !== null);
         assert.ok(served.some((m) => bare(m) === "BBB-reply"), "the mid-list delete is NOT served by record — retirement is fold-only (#8908)");

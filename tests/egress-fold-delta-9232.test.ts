@@ -26,7 +26,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
+import { planEgressTurn,
     recordEgressTurn,
     recordEgressFoldDelta,
     buildFoldDeltaOps,
@@ -130,7 +130,7 @@ function setup(scenario: "plain" | "reasoning") {
     const stamped = ingressEgressRows(st as never, sid, msgs0 as never, SYSTEM, {});
     const state = createInitialState();
     const t1 = kernel.processTurn({ messages: stamped as never, state, config, tokenCount: 800 });
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -139,7 +139,7 @@ function setup(scenario: "plain" | "reasoning") {
         systemText: SYSTEM,
         nowMs: 1_000,
         armed: false,
-    });
+    }));
     const prevView = st.egressStateView(sid);
     const session = { id: sid, metadata: { egressAuthority: true }, state: t1.state } as never;
     const foldSrc = egressOpLogSource(session);
@@ -257,7 +257,7 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
     const st = openStore();
     const sid = "s-armed-guard";
     const turn = (msgs: EgressSourceMsg[], opts: { armed?: boolean; truncatedRids?: ReadonlySet<number> } = {}) =>
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: st,
             sessionId: sid,
             prev: st.egressStateView(sid),
@@ -267,7 +267,7 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
             nowMs: (now += 1_000),
             armed: opts.armed ?? true,
             truncatedRids: opts.truncatedRids,
-        });
+        }));
     turn([M("a1", TAG(1) + "alpha")], { armed: false });
     // The U-gate exemption passes (provenance declared) — but the VIEW
     // assertion still rejects the rewrite of the accepted rid.
@@ -288,7 +288,7 @@ test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded)
     // still in flight, not yet echoed), breaking the [tool_call, tool_result]
     // pair and making the upstream model re-send the compress call forever.
     // The delta must leave it alone.
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -297,7 +297,7 @@ test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded)
         systemText: SYSTEM,
         nowMs: 1_500,
         armed: false,
-    });
+    }));
     const prevView2 = st.egressStateView(sid);
     const stray = prevView2.find((r) => r.msgid === "c9");
     assert.ok(stray, "the stray row is in the view");

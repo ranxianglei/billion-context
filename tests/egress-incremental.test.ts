@@ -26,7 +26,7 @@ import {
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
-import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import * as fs from "node:fs";
@@ -1166,7 +1166,7 @@ function recordTurn1(H: Harness, S: string): number {
         { id: "u1", role: "user", contentType: "text", text: "hello" } as BiliMessage,
         { id: "a2", role: "assistant", contentType: "text", text: "world", direction: "res" } as BiliMessage,
     ];
-    const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1000 });
+    const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1000 }));
     let lastResRid = -1;
     for (const r of view) if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) lastResRid = r.rid;
     assert.ok(lastResRid >= 1, "the recorded turn must have issued a res rid");
