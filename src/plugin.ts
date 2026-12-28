@@ -1328,13 +1328,16 @@ type ForkRequest = {
 
 /** #9658: the public fork receipt. Built from the ADOPTED (ledger-derived)
  * child state after the main load path runs, so the response and the status
- * poll (`forkSnapshot`) can never drift. `status` is always "exact" and
- * `expandedBlocks` always empty under the ledger model — the crossing/expanded
- * notion was an artifact of the retired hand-built state; per-block
- * active/expanded flags now come from the ledger itself. */
+ * poll (`forkSnapshot`) can never drift. Block INHERITANCE is ledger-derived
+ * (egressForkAtOpSeq copies the blocks verbatim; viewFor loads them), but
+ * `status`/`expandedBlocks` still report the #9526 crossing fact: a parent
+ * block covering rawIds on BOTH sides of the cut cannot ride the fork (its
+ * fold op landed after the cut), so it is not inherited and the fork is
+ * "expanded" with those block ids listed. fork-to-now copies the whole
+ * ledger, so nothing crosses and status is "exact". */
 type ForkResponse = {
     ok: true;
-    status: "exact";
+    status: "exact" | "expanded";
     parentConversationId: string;
     childConversationId: string;
     sessionId: string;
@@ -2123,15 +2126,30 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 child.blockContents = loaded.blockContents;
                 if (loaded.pluginSnapshot !== undefined) child.pluginSnapshot = loaded.pluginSnapshot;
                 if (loaded.lastMessages !== undefined) child.lastMessages = loaded.lastMessages;
+                // #9658/#9526: a parent block CROSSES the cut when it covers
+                // rawIds on both sides of the fork point — some the child holds
+                // (the copied prefix), some it does not (the fold op landed
+                // after the cut). Such a block cannot ride the fork, so it is
+                // not inherited and the fork reports "expanded" with the block
+                // ids listed. The child's adopted messageRefs.byRaw is the
+                // rawId set it actually holds — NOT the retired hand-built
+                // prefix. fork-to-now copies the whole ledger: nothing crosses.
+                const heldRawIds = new Set(Object.keys(child.state.messageRefs.byRaw));
+                const crossing = forkToNow
+                    ? []
+                    : parent.state.blocks.filter((b) => {
+                        const held = b.effectiveMessageIds.filter((id) => heldRawIds.has(id));
+                        return held.length > 0 && held.length < b.effectiveMessageIds.length;
+                    });
                 adoptionResponse = {
                     ok: true,
-                    status: "exact",
+                    status: crossing.length > 0 ? "expanded" : "exact",
                     parentConversationId: request.parentConversationId,
                     childConversationId: request.childConversationId,
                     sessionId: child.id,
                     forkOpSeq,
                     childRevision: forkSnapshot(child).parentRevision,
-                    expandedBlocks: [],
+                    expandedBlocks: crossing.map((b) => b.blockId),
                     inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })),
                     replayed: false,
                 };
@@ -2174,15 +2192,22 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 // was not cloned (a cloned store always runs the hook), so this
                 // never masks a silently-skipped adoption.
                 loggerLog("warn", `[plugin] fork ${request.childConversationId}: store not cloneable, serving the birth state (no ledger adoption)`);
+                const heldRawIds = new Set(Object.keys(child.state.messageRefs.byRaw));
+                const crossing = forkToNow
+                    ? []
+                    : parent.state.blocks.filter((b) => {
+                        const held = b.effectiveMessageIds.filter((id) => heldRawIds.has(id));
+                        return held.length > 0 && held.length < b.effectiveMessageIds.length;
+                    });
                 adoptionResponse = {
                     ok: true,
-                    status: "exact",
+                    status: crossing.length > 0 ? "expanded" : "exact",
                     parentConversationId: request.parentConversationId,
                     childConversationId: request.childConversationId,
                     sessionId: child.id,
                     forkOpSeq,
                     childRevision: forkSnapshot(child).parentRevision,
-                    expandedBlocks: [],
+                    expandedBlocks: crossing.map((b) => b.blockId),
                     inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })),
                     replayed: false,
                 };
