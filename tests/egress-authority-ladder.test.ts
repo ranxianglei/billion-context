@@ -381,8 +381,9 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
 // (processTurnIncremental) feeds the kernel ONLY the tail and judges the seed
 // prefix from the ledger view — the boundary is the first index the swap could
 // not pair with a ledger row. A contiguous suffix reports that index; a pure
-// echo (nothing fresh) and an interleaved insert (no contiguous suffix) report
-// -1, keeping the full pass.
+// echo (nothing fresh) reports -1, keeping the full pass. #9607: an interleaved
+// insert no longer reports -1 — it throws EgressAuthorityRejectError (pinned in
+// its own test below).
 test("egress-lane-io: the swap reports a contiguous fresh-tail boundary (#9160)", () => {
     const H = open();
     const session = { metadata: {} } as unknown as Session;
@@ -410,7 +411,12 @@ test("egress-lane-io: the swap reports a contiguous fresh-tail boundary (#9160)"
     }
 });
 
-test("egress-lane-io: an interleaved insert has no contiguous suffix — boundary -1 (#9160)", () => {
+// #9607: the misaligned resend is a LOUD reject, never a silent full pass.
+// The old behavior (report -1, stay full) re-rendered the whole history and
+// wrote it back into the ledger — the duplicate-write storm the frozen
+// dupwrite gate had to catch. Now: the turn fails, the ledger is untouched,
+// and no latch is set (a later conforming turn still swaps).
+test("egress-lane-io: an interleaved insert is a loud reject, not a silent full pass (#9607)", () => {
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
@@ -419,13 +425,53 @@ test("egress-lane-io: an interleaved insert has no contiguous suffix — boundar
         const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
         assert.equal(a1.bootstrapping, true);
         recordOutcome(H.store, S, a1);
+        const seqAfterBootstrap = H.store.egressStateMaxSeq(S);
+        assert.ok(seqAfterBootstrap > 0, "the bootstrap actually wrote ledger rows — otherwise the not-advanced assertion below is vacuous");
         // turn 2: echo u1, INSERT a fresh user row BEFORE the echoed tool row —
-        // the user group exhausts (the insert is unpaired) but the tool group
-        // still pairs after it: no contiguous suffix, the full pass stays.
+        // u2 is a row the ledger has never seen (no structural group → fresh),
+        // but the tool row still pairs with the ledger after it: the resend
+        // does not line up.
         const c2 = [M("u1", "alpha"), M("u2", "beta"), toolMsg("", "toolA")];
+        assert.throws(
+            () => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true }),
+            (err: unknown) => err instanceof EgressAuthorityRejectError,
+            "an interleaved resend is a loud reject (#9607) — not a silent -1 / full pass",
+        );
+        // #9607: the refused turn leaves the ledger untouched — no re-rendered
+        // history is written back, so the duplicate-write path never runs.
+        assert.equal(H.store.egressStateMaxSeq(S), seqAfterBootstrap, "the flow was NOT advanced by a refused turn");
+        // No latch: the flow itself is healthy — a conforming resend still swaps.
+        const a3 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("u1", "alpha"), toolMsg("", "toolA"), M("u2", "beta")], log: quiet, armed: true });
+        assert.ok(a3.swappedCore !== null, "a later conforming turn still swaps (no latch)");
+        assert.equal(a3.tailFrom, 2, "the appended row is a contiguous suffix once the resend lines up");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// #9607 boundary, pinned: extra copies of a structurally identical ledger row
+// BEYOND the count the ledger holds are booked as fresh rows, not rejected.
+// The occurrence model counts per key; a legitimate append of a second idless
+// tool row shares the key and content-equality guessing is forbidden (#9533),
+// so only a paired row reappearing while its group still has an occurrence
+// left (the misalignment above) is a reject.
+test("egress-lane-io: extra copies of a paired row beyond the ledger count stay fresh — no throw (permissive occurrence model)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // bootstrap: one user row + one idless tool row (the ledger holds ONE toolA).
+        const c1 = [M("u1", "alpha"), toolMsg("", "toolA")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        recordOutcome(H.store, S, a1);
+        // resend carries THREE toolA rows with a fresh row mid-view: the 2nd and
+        // 3rd find the toolA group exhausted (occ >= group.length) → booked
+        // fresh, never a reject. u2 (no group) is the fresh tail start.
+        const c2 = [M("u1", "alpha"), toolMsg("", "toolA"), M("u2", "beta"), toolMsg("", "toolA"), toolMsg("", "toolA")];
         const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
-        assert.ok(a2.swappedCore !== null, "the interleaved echo still swaps (paired slots serve the log bytes)");
-        assert.equal(a2.tailFrom, -1, "a paired row after the first unpaired row means no contiguous suffix");
+        assert.ok(a2.swappedCore !== null, "the resend still swaps");
+        assert.equal(a2.tailFrom, 2, "the fresh tail starts at the first row the ledger has never seen");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
@@ -449,7 +495,7 @@ test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing,
     // negative — each conjunct alone flips it off:
     assert.equal(egressIncrementalPassEligible({ ...base, egressArmed: false }), false, "unarmed stays full");
     assert.equal(egressIncrementalPassEligible({ ...base, egressSwapApplied: false }), false, "no swap stays full");
-    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: -1 }), false, "interleaved / pure echo stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: -1 }), false, "a pure echo stays full (#9607: an interleaved resend throws at the swap, never reaches the gate)");
     assert.equal(egressIncrementalPassEligible({ ...base, snapshotRenderTailStart: 3 }), false, "D-lane render stays full");
     // degenerate boundary: the whole view is fresh (tailFrom 0) — eligible.
     assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: 0 }), true, "a whole-view-fresh tail is eligible");

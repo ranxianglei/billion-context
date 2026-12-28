@@ -263,7 +263,7 @@ export interface IncrProbeResult {
  *  over verbatim and the anchor fields are dummies that assembleThreadsView
  *  ignores. `systemText` is the body's current system prompt (the continue body
  *  may omit it; the ledger system row is authoritative on the egress plane). */
-export function threadsProbeHit(deltaMessages: readonly unknown[], systemText: string, protocol: WireProtocol): IncrProbeHit {
+function threadsProbeHit(deltaMessages: readonly unknown[], systemText: string, protocol: WireProtocol): IncrProbeHit {
     return {
         anchorRid: 0,
         anchorIndex: -1,
@@ -1428,7 +1428,7 @@ function assembleThreadsView(opts: {
  *  the ledger would need, so fail closed with DiscardedBodyError (loud 400,
  *  non-retryable — the bytes are gone; retrying can never succeed). Same
  *  ruling as the caller's fullText() threw before #9633. */
-export function assembleBootstrapView(opts: {
+function assembleBootstrapView(opts: {
     readonly hit: IncrProbeHit;
     readonly st: EgressOpLogStore;
     readonly sessionId: string;

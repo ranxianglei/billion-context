@@ -1,6 +1,7 @@
 /** #9606 — a PURE RESEND (the client re-sent the history verbatim, zero fresh
- * rows) is a NO-OP in the record leg, and the swap layer tells it apart from
- * the MISALIGNED -1 (interleaved pairing, #8966/#9607) at the source.
+ * rows) is a NO-OP in the record leg. The MISALIGNED shape it used to be
+ * conflated with (interleaved pairing, #8966) is now a loud reject: #9607
+ * turns it into an explicit EgressAuthorityRejectError at the pairing loop.
  *
  * The authority seam reported ONE -1 for two different shapes: "no fresh rows"
  * (a pure resend — nothing new to record) and "pairing misaligned" (a real
@@ -15,8 +16,8 @@
  *
  * Pinned at both layers the fix touches:
  *  1. resolveEgressAuthority sets pureResend ONLY on the zero-fresh-rows swap
- *     outcome; the interleaved -1 keeps pureResend falsy — #9607's hook to turn
- *     that shape into an explicit error without conflating the two again.
+ *     outcome; the interleaved shape no longer reaches this layer at all —
+ *     #9607 made it throw EgressAuthorityRejectError in the pairing loop.
  *  2. recordEgressLaneTurn lands ZERO ops on a pureResend outcome (view
  *     byte-identical, no pending batch booked), while a turn with fresh rows
  *     still records — the skip is surgical, not a new full-path bypass. */
@@ -32,7 +33,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { resolveEgressAuthority } from "../src/server/egress-lane-io.ts";
 import { recordEgressLaneTurn, serveFromLedger } from "../src/server/core-pipeline.ts";
-import type { EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { EgressAuthorityRejectError, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 
 const quiet = () => {};
 
@@ -103,7 +104,7 @@ function flushDefer(store: EgressOpLogStore, sessionId: string) {
     };
 }
 
-test("the swap layer tells the two -1s apart: pure resend vs misaligned (#9606)", () => {
+test("pure resend is marked; a misaligned resend is a loud reject (#9606/#9607)", () => {
     const H = open();
     const sessionId = "authority-9606";
     // syncCarrierRidsFromLedger (run after every successful record) reads
@@ -130,12 +131,15 @@ test("the swap layer tells the two -1s apart: pure resend vs misaligned (#9606)"
         assert.equal(append.tailFrom, 2, "the fresh tail is found at its index");
         assert.equal(append.pureResend, false, "an append is not a pure resend");
 
-        // 3. MISALIGNED — a paired row AFTER a fresh row: the SAME tailFrom -1
-        //    as the pure resend, but NOT pureResend. This is #9607's shape; the
-        //    distinction #9606 demands exists at the swap layer, not by guess.
-        const misaligned = resolveEgressAuthority({ session, st: H.store, sessionId, core: [u1, fresh, a1], log: quiet, armed: true });
-        assert.equal(misaligned.tailFrom, -1, "the misaligned shape also reports tailFrom -1");
-        assert.equal(misaligned.pureResend, false, "misaligned is NOT a pure resend — the two -1s are told apart");
+        // 3. MISALIGNED — a paired row AFTER a fresh row (#9607's shape): no
+        //    longer a second flavor of -1. #9607 turns it into an explicit
+        //    EgressAuthorityRejectError at the pairing loop — the turn fails
+        //    loudly and the ledger is NOT advanced (no silent full rewrite).
+        assert.throws(
+            () => resolveEgressAuthority({ session, st: H.store, sessionId, core: [u1, fresh, a1], log: quiet, armed: true }),
+            (err: unknown) => err instanceof EgressAuthorityRejectError,
+            "a misaligned resend throws EgressAuthorityRejectError (#9607)",
+        );
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
