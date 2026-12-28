@@ -10,11 +10,12 @@
 //
 // What stays in the lanes (deliberately):
 //   - the wire→core parse and the core→wire render (inbound/outbound),
-//   - the openai record leg, which is a DIFFERENT shape (recordEgressTurn
-//     direct + serveOpenaiOutbound + egressServedFromLog + an inner
-//     try/catch) — it reuses makeEgressDeferHandler but keeps its own body,
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
+//
+// (The openai record leg once kept its OWN inline body — a different shape with
+// its own try/catch. That shape is retired: prepare-openai.ts is gone and all
+// four wires converge on the same runLane → this seam.)
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
@@ -98,13 +99,12 @@ export function makeEgressDeferHandler(args: {
 //    in one call (onRebuilt), so "recording" secretly did outbound work too —
 //    exactly the write/read tangle #9174 untangles.
 //
-//    Form A (google/anthropic/responses) uses the pair below. openai's leg is a
-//    different shape (recordEgressTurn direct + an inner try/catch + a loud
-//    null-rebuild fault) and stays inline, but its read half now replays through
-//    the SAME rebuildCoreFromLog (see serveOpenaiOutbound in prepare-openai).
+//    All four wires (openai/anthropic/google/responses) converge on the pair
+//    below — openai's old inline record body is retired (prepare-openai.ts is
+//    gone; serveOpenaiOutbound in lane-converters has no production caller).
 // ---------------------------------------------------------------------------
 
-/** WRITE half (form A): book this turn's IUD rows into the egress op-log (the
+/** WRITE half: book this turn's IUD rows into the egress op-log (the
  *  "flow table") and backfill the carrier rids from the booked ledger (#9004:
  *  the carrier binds by rid, not msgid). Returns the booked rows, or null when
  *  the turn was NOT recorded.
@@ -185,7 +185,7 @@ export function recordEgressLaneTurn(args: {
     return recorded;
 }
 
-/** READ half (form A): replay the booked rows back into core and hand the lane
+/** READ half: replay the booked rows back into core and hand the lane
  *  the SOURCE OF TRUTH to render (owner ruling 2026-12-24: ④ write-table →
  *  ⑤ read-table → ③ render — the render CONSUMES the table read, it never
  *  precedes it). Returns the rebuilt core for an authoritative turn (swap
@@ -196,9 +196,8 @@ export function recordEgressLaneTurn(args: {
  *  An authoritative turn whose rebuild returns null is a LOUD fault (#9160
  *  exit-control hole): the ledger and the outbound would desync, so this throws
  *  EgressInvariantFaultError (loud 500, rule 0) rather than silently serving the
- *  kernel output beside the ledger. Gated on egressArmed && swap — the same
- *  authoritative gate the openai leg uses (prepare-openai.ts serveOpenaiOutbound
- *  null branch). */
+ *  kernel output beside the ledger. Gated on egressArmed && swap — the one
+ *  authoritative gate, on the shared seam every lane's record leg rides. */
 export function serveFromLedger(
     recorded: EgressViewRow[] | null,
     egressSwapApplied: boolean,
