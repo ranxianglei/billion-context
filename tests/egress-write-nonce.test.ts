@@ -1,16 +1,18 @@
 /**
  * Write nonce (owner request 2026-12-28, #9612 — the duplicate-write assertion aid):
  * every booked message row's bytes JSON carries ONE random number (`_wn`),
- * minted at the FINAL write seam (egressAppendTurnBody, right before the
- * flow/state INSERT). Pinned here:
+ * minted at the write seam — egressAppendTurnBody stamps BEFORE the batch is
+ * judged (#9656: stamp first, judge after). Pinned here:
  *  - booked rows carry the nonce in BOTH egress_flow.bytes and
  *    egress_state.bytes, byte-identical per op;
  *  - every observable read (egressStateView, egressConversationAtOpSeq)
- *    serves the bytes AS BOOKED — nonce included; that is the assertion's
- *    teeth: a read-back replay cannot hide behind a clean-looking payload;
+ *    serves the bytes AS BOOKED — nonce included, so every read shows the
+ *    identity the write minted;
  *  - the system row (rid 0, raw text) and non-JSON rows are never stamped;
- *  - the read-back tripwire: an op already carrying the nonce is refused —
- *    aligning to the database's bytes to mask a full write is impossible;
+ *  - #9656 (replaces the old read-back tripwire): a stale nonce on an
+ *    incoming op is FORCE-STRIPPED and a fresh one minted — a read-back
+ *    write never books the nonce it read back; intercepting booked-rid
+ *    rewrites is the one-shot rid check (I) and the armed U-gate (U)'s job;
  *  - same-content rows still get distinct nonces (crafting identical rows
  *    cannot pass for an incremental append);
  *  - fork/rebuild copies keep the nonce in the tables; every read serves it.
@@ -123,8 +125,8 @@ test("observable reads serve the booked bytes as-is — the nonce is part of wha
         const flow = flowRows(H.db, sid);
         assert.ok(flow[0].bytes.includes('"_wn"'), "flow bytes carry the nonce");
         // Every observable read serves the bytes AS BOOKED — nonce included.
-        // A writer that read them back and replayed them is refused (the
-        // tripwire below); the nonce cannot be hidden behind a clean payload.
+        // A writer that read them back and replayed them books a FRESH nonce
+        // (#9656: the stale one is stripped, never content — see below).
         const view = egressStateView(H.db, sid);
         assert.equal(view.find((r) => r.rid === 1)!.bytes, flow[0].bytes, "egressStateView serves rid 1 as booked");
         assert.equal(view.find((r) => r.rid === 2)!.bytes, flow[1].bytes, "egressStateView serves rid 2 as booked");
@@ -161,27 +163,59 @@ test("the system row (rid 0, raw text) and non-JSON rows are never stamped", () 
     } finally { close(H); }
 });
 
-test("read-back tripwire: an op already carrying the booked nonce is refused, nothing written", () => {
+test("#9656 read-back replay: the stale nonce is force-stripped and re-minted — the booked bytes never carry the nonce that was read back", () => {
     const H = open();
     try {
-        const sid = "s-nonce-tripwire";
+        const sid = "s-nonce-readback";
         seedAppend(H.db, sid, [I(1, "m-a", null, JSON.stringify({ id: "a" }))], 1_000);
-        const before = flowRows(H.db, sid).length;
-        // the attack shape: read the booked bytes BACK out of the table and
-        // replay them as a new write — the bytes align with the DB by
-        // construction, masking a full write as incremental.
+        // the read-back shape: take the booked bytes BACK out of the table
+        // (nonce included) and replay them — the bytes align with the DB by
+        // construction. #9656: the stale nonce is never content; the write
+        // force-strips it and mints a fresh one. (Interception of booked-rid
+        // rewrites is NOT the nonce's job — the one-shot rid check and the
+        // armed U-gate in the record leg do that; the fold leak that used to
+        // fault here is pinned by tests/egress-fold-delta-9232.test.ts.)
         const booked = JSON.parse(flowRows(H.db, sid)[0].bytes) as Record<string, unknown>;
         assert.ok("_wn" in booked, "the booked row carries the nonce");
+        const bookedNonce = booked._wn;
+
+        // an I replay on a FRESH rid lands (rid 2 is above the one-shot
+        // frontier) — but it books a FRESH nonce, never the one read back;
+        // and the returned view is the CONTENT contract — the nonce stripped
+        // back out (#9656).
+        const returnedI = egressAppendTurn(H.db, sid, [I(2, "m-replay", 1, JSON.stringify(booked))], 2_000, { baseSeq: maxSeq(H.db, sid) });
+        const flow = flowRows(H.db, sid);
+        assert.equal(flow.length, 2, "the read-back I on a fresh rid is booked");
+        const replayedI = JSON.parse(flow[1].bytes) as Record<string, unknown>;
+        assert.equal(replayedI.id, "a", "content keys preserved verbatim");
+        assert.notEqual(replayedI._wn, bookedNonce, "the booked nonce did NOT ride along — a fresh one was minted");
+        const returnedIBytes = JSON.parse(returnedI.find((r) => r.rid === 2)!.bytes) as Record<string, unknown>;
+        assert.equal(returnedIBytes.id, "a", "the returned view keeps the content");
+        assert.ok(!("_wn" in returnedIBytes), "the returned view strips the nonce — content contract");
+
+        // a U replay against a BOOKED rid: at this (store) seam the stale
+        // nonce is stripped and re-minted the same way — refusing booked-rid
+        // rewrites is the armed U-gate's job upstream (record leg), which the
+        // stamp must not preempt or second-guess.
+        const returnedU = egressAppendTurn(H.db, sid, [{ type: "U", rid: 1, bytes: JSON.stringify(booked) }], 3_000, { baseSeq: maxSeq(H.db, sid) });
+        const flow2 = flowRows(H.db, sid);
+        const uRow = flow2.find((r) => r.row_type === "U")!;
+        assert.ok(uRow, "the U landed");
+        const restamped = JSON.parse(uRow.bytes) as Record<string, unknown>;
+        assert.equal(restamped.id, "a", "U content preserved");
+        assert.notEqual(restamped._wn, bookedNonce, "the U books a fresh nonce — the read-back one never lands");
+        const returnedUBytes = JSON.parse(returnedU.find((r) => r.rid === 1)!.bytes) as Record<string, unknown>;
+        assert.ok(!("_wn" in returnedUBytes), "the U's returned view strips the nonce — content contract");
+        assert.equal(stateRows(H.db, sid).find((r) => r.rid === 1)!.bytes, uRow.bytes, "flow and state book byte-identical bytes");
+
+        // the interception half (#9656 point 3): replaying a BOOKED rid as an
+        // I is refused by the ONE-SHOT rid check — the ledger never re-issues
+        // a number, stale nonce or not. Nothing is written by the refusal.
+        const before = flowRows(H.db, sid).length;
         assert.throws(
-            () => seedAppend(H.db, sid, [I(2, "m-replay", 1, JSON.stringify(booked))], 2_000),
-            (err: unknown) => err instanceof EgressStateCorruptError && /read back from the ledger and replayed/.test((err as Error).message),
-            "replaying booked bytes is refused",
-        );
-        // a U op replaying booked bytes is refused the same way
-        assert.throws(
-            () => seedAppend(H.db, sid, [{ type: "U", rid: 1, bytes: JSON.stringify(booked) }], 3_000),
-            EgressStateCorruptError,
-            "a U op carrying the nonce is refused",
+            () => egressAppendTurn(H.db, sid, [I(1, "m-replay", null, JSON.stringify(booked))], 4_000, { baseSeq: maxSeq(H.db, sid) }),
+            (err: unknown) => err instanceof EgressStateCorruptError && /rids are one-shot/.test((err as Error).message),
+            "a booked rid replayed as I is refused by the one-shot check",
         );
         assert.equal(flowRows(H.db, sid).length, before, "the refused batch wrote nothing (transaction rolled back)");
     } finally { close(H); }

@@ -130,8 +130,9 @@ test("#9609 the frozen armed gates still fire after purification", () => {
         const tagged = String(rec.text ?? "");
         const closeIdx = tagged.indexOf("</acp>");
         const tamperedText = closeIdx >= 0 ? tagged.slice(0, closeIdx + 6) + "tampered-by-hand" : tagged + " tampered-by-hand";
-        // The booked write nonce (_wn, #9612) must NOT ride along — an incoming
-        // op carrying it is the read-back tripwire (egress-state stampEgressWriteNonce).
+        // The booked write nonce (_wn, #9612) is a write-time marker, never
+        // content — the write seam strips and re-mints it (#9656). This test
+        // builds clean tamper bytes without it.
         const tamperedBytes = JSON.stringify({ ...rec, text: tamperedText });
         assert.notEqual(tamperedBytes, row1.bytes, "tamper actually changes the bytes");
         // unarmed: no gate — the write goes through (baseline).
@@ -189,8 +190,8 @@ test("#9609 in-batch D resolves first; spent-rid reuse stays the store's one-sho
         recordEgressTurn(planEgressTurn({ store: ustore, sessionId: sid, prev: undefined, conversation: TURN2, systemText: "sys", nowMs: 1_000_000 }));
         const prev = ustore.egressStateView(sid);
         const row1 = prev.find((r) => r.rid === 1)!;
-        // The booked write nonce (_wn, #9612) must not ride along — an
-        // incoming op carrying it is the read-back tripwire.
+        // The booked write nonce (_wn, #9612) is stripped and re-minted at
+        // the write seam (#9656) — this test builds clean bytes without it.
         const { _wn: _bookedNonce, ...rec } = JSON.parse(row1.bytes) as { text?: string; _wn?: number };
         const rebornBytes = JSON.stringify(rec);
         // (a) D-then-I on the SAME rid: the record leg's collision check sees
