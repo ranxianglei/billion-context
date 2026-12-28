@@ -3984,10 +3984,25 @@ async function handleRequest(
                 // (#332). The lane spine stays protocol-agnostic; the entry
                 // publishes the detected form for LaneArgs.compactionForm and
                 // owns the forge-answer / verbatim-forward decision.
+                // #9636 follow-up (issue3477): the incremental probe armed this
+                // body — `parsed` is the synth and its conversation array is the
+                // null marker. The entry's text-driven detection (the codex
+                // compaction FORM: the #3477 boundary guard and the #332
+                // trigger/prompt forge dispatch) must read the REAL request or
+                // every armed turn reads as an ordinary one and consumes the
+                // announced compaction boundary. The real bytes sit in
+                // bodyBuffer on every non-streamed path (the tunnel/plugin
+                // shapes that carry compaction forms); the streamed armed path
+                // keeps its baseline marker reading (bytes stay off-heap).
+                let entryParsed = parsed as Record<string, unknown>;
+                if (bodyParseDeferred && incrHit !== undefined && protocol === "responses" &&
+                    bodyBuffer.length > 0 && (entryParsed as { input?: unknown }).input === null) {
+                    entryParsed = JSON.parse(bodyBuffer.toString("utf8")) as Record<string, unknown>;
+                }
                 const clientEntry = await runClientEntry({
                     protocol,
                     responsesCompact,
-                    parsed: parsed as Record<string, unknown>,
+                    parsed: entryParsed,
                     bodyBuffer,
                     req,
                     session,
