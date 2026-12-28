@@ -16,7 +16,7 @@ const messages: CoreMessage[] = [
 
 test.beforeEach(() => {
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ dir: join(tmpdir(), "bili-wire-metadata-disabled"), enabled: false }));
+    _setStoreForTest(new SessionStore({ dir: join(tmpdir(), "bili-wire-metadata-disabled"), enabled: true }));
 });
 test.afterEach(() => _resetSessionsForTest());
 

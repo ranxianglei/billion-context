@@ -117,7 +117,7 @@ for (const pluginMode of [false, true]) {
 // pre-migration file (review M1: it was dropped with no replacement coverage;
 // grep measureWireTokens tests/ had zero hits before this restore).
 test("wire projection savings remain foldable while epoch confirmation is pending", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const core = createCore();
     const messages: CoreMessage[] = Array.from({ length: 24 }, (_, index) => ({
         id: `wire-message-${index}`, role: index % 2 ? "assistant" : "user", contentType: "text",

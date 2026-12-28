@@ -196,7 +196,7 @@ async function runScenario(sc: Scenario): Promise<ProbeResult> {
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const ctx = 400_000;
         const opts: ProxyOptions = {

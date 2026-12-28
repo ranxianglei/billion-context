@@ -149,7 +149,7 @@ after(() => {
     if (prevStateHome === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = prevStateHome;
     if (gcStateRoot) rmSync(gcStateRoot, { recursive: true, force: true });
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
 });
 
     test("isGcEligible: age + never-compressed + size gates all required", () => {
@@ -703,7 +703,7 @@ test("records rawInputTokens per turn and persists it (#1082)", async () => {
         } finally {
             await closeServer(proxy);
             await closeServer(upstream);
-            _setStoreForTest(new SessionStore({ enabled: false }));
+            _setStoreForTest(new SessionStore({ enabled: true }));
         }
     });
 });

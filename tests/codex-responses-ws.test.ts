@@ -32,7 +32,7 @@ const user = (text: string): Item => ({ type: "message", role: "user", content: 
 // full-history frame per turn. Codex never sends previous_response_id.
 async function fixture() {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-codex-ws-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const rows: Array<{ request: Item; headers: http.IncomingHttpHeaders }> = [];
     const upstreamConnections: http.IncomingHttpHeaders[] = [];
@@ -206,7 +206,7 @@ test("codex WS chain: A→B stack keeps single-layer processing over one upstrea
     // Stacked proxies over the WS lane: client → A → B → mock LLM. A processes
     // (stamps x-bili-hop on its upstream handshake); B must see that marker on
     // EVERY frame — probe included — skip processing, and pass through verbatim.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const logs: { level: string; msg: string }[] = [];
     setLogCapture((level, msg) => logs.push({ level, msg }));

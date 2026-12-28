@@ -161,7 +161,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
     // #4204: the 429-hold table is process-global (keyed by origin+credential); clear it per fixture so a prior test's hold cannot answer this fixture's first turn locally when the OS reuses the same ephemeral port (#4945 CI flake).
     _resetUpstreamThrottleForTest();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-responses-ws-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const rows: Array<{ request: Item; full: Item[]; headers: http.IncomingHttpHeaders }> = [];
     const snapshots = new Map<string, Item[]>();

@@ -195,7 +195,7 @@ async function runDerivedForkScenario(): Promise<ScenarioResult> {
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "derived-fork-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);
@@ -404,7 +404,7 @@ function seedParentRefs(parent: Session, ids: string[]): void {
 }
 
 test("#3351: weak-link gate stays OPEN when the registered parent has no blocks at first contact", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const { parsed, ids } = sharedWireBody();
     const [idA] = [ids[0]!, ids[1]!];
     assert.ok(ids[0] && ids[1] && ids[0] !== ids[1], "core message ids must be distinct");
@@ -423,7 +423,7 @@ test("#3351: weak-link gate stays OPEN when the registered parent has no blocks 
 });
 
 test("#3351: weak-link gate CLOSES when the registered parent has fully-present blocks", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const { parsed, ids } = sharedWireBody();
 
     const parent = blankSession("P");
@@ -466,7 +466,7 @@ test("eg adoption copies the parent egress ledger to the child (#9438)", async (
     const parentId = `${run}-LEDGER-P`;
     const childId = `${run}-LEDGER-C`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "derived-fork-ledger-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);

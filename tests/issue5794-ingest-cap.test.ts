@@ -93,7 +93,7 @@ function proxyOptions(routes: Record<string, object>, window = WINDOW): ProxyOpt
 type Ctx = { url: string; headers: Record<string, string> };
 
 async function setup(window = WINDOW): Promise<{ ctx: Ctx; calls: Call[]; close: () => void }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { server: upstream, calls } = makeUpstream();
     upstream.listen(0, "127.0.0.1");
@@ -264,7 +264,7 @@ test("e2e #6908/#7426: a RE-ARMED ingest band still refuses the re-send lanes (o
 test("e2e #6908: the /v1/responses lane ignores a RE-ARMED ingest band (exempt by protocol, even when the operator opted back in)", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bili-6908-"));
     const disarm = armIngestBand();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer((req, res) => {
         req.resume();

@@ -57,7 +57,7 @@ function sinkRes(): import("node:http").ServerResponse {
     return { write: () => true, end() {}, once() {}, destroyed: false, writableEnded: false } as unknown as import("node:http").ServerResponse;
 }
 
-beforeEach(() => _setStoreForTest(new SessionStore({ enabled: false })));
+beforeEach(() => _setStoreForTest(new SessionStore({ enabled: true })));
 
 test("plugin lane: an advisor reply sets the context to the last executor call, and bills the sum", async () => {
     const s = makeSession("advisor-plugin");

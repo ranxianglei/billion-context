@@ -60,7 +60,7 @@ test("#9434: egress gate ON + no op-log store → refuse the turn loudly (500 st
     // No store: enabled:false. The instance-level egressOpLogStore shadow returns null so
     // the test preload (which provisions an ephemeral store when the gate is ON) cannot
     // mask the fault — this test IS the gate-ON-no-store precondition.
-    const store = new SessionStore({ enabled: false });
+    const store = new SessionStore({ enabled: true });
     (store as unknown as { egressOpLogStore: () => null }).egressOpLogStore = () => null;
     _setStoreForTest(store);
     setRegistryForTest({});

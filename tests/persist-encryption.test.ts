@@ -78,7 +78,7 @@ test("a key in the environment refuses the store at construction (#9272)", () =>
             process.env.BILI_ENCRYPTION_KEY = key;
             try {
                 assert.throws(
-                    () => new SessionStore({ dir, debounceMs: 0, enabled: false }),
+                    () => new SessionStore({ dir, debounceMs: 0, enabled: true }),
                     /envelope encryption was retired/,
                     "key shape refused: " + key.slice(0, 6) + "...",
                 );

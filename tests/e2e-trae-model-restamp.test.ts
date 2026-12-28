@@ -180,7 +180,7 @@ function proxyOpts(relayUrl: string): ProxyOptions {
 
 test("proxy e2e: model-switch history re-stamp re-attaches the anonymous session and self-heals (#2265)", async () => {
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);

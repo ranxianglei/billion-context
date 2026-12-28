@@ -200,7 +200,7 @@ test("anonymous HTTP requests retain tool arguments and separate changed own JSO
     const upstreamAddress = upstream.address();
     assert.ok(upstreamAddress && typeof upstreamAddress !== "string");
     const origin = `http://127.0.0.1:${upstreamAddress.port}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let proxy: http.Server | undefined;
     try {

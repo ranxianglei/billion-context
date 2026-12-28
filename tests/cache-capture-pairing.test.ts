@@ -15,7 +15,7 @@ const priorData = process.env.XDG_DATA_HOME;
 const priorStorage = process.env.BILI_STORAGE_UNIFIED;
 process.env.XDG_DATA_HOME = testData;
 process.env.BILI_STORAGE_UNIFIED = "full";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 after(() => {
     if (priorData === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = priorData;

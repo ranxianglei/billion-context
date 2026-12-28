@@ -109,7 +109,7 @@ function makeRelay() {
 }
 
 async function startProxy(upstreamPort: number): Promise<{ proxy: http.Server; port: number }> {
-    const store = new SessionStore({ enabled: false });
+    const store = new SessionStore({ enabled: true });
     _setStoreForTest(store);
     setRegistryForTest({});
     const proxy = await startServer({

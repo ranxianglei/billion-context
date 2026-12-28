@@ -310,7 +310,7 @@ function planProxyMsgs(): Array<{ role: string; content: string }> {
 }
 
 test("e2e anthropic: plan-aware steering rides the search tool result; cache_control stays stable", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: string[] = [];
     const { proxyPort, upstreamPort, closeAll } = await startPlanProxy(captured, true);
@@ -340,7 +340,7 @@ test("e2e anthropic: plan-aware steering rides the search tool result; cache_con
 });
 
 test("e2e anthropic: planAware off (default) leaves the search output untouched", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: string[] = [];
     const { proxyPort, upstreamPort, closeAll } = await startPlanProxy(captured, false);

@@ -13,7 +13,7 @@ import { CALIBRATION_PROVENANCE_TEXT_ONLY } from "../src/util.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 afterEach(() => {
     assert.equal(_liveUpstreamTimersForTest(), 0);

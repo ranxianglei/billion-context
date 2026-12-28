@@ -583,7 +583,7 @@ async function withProxyT(
     const savedEnv: Record<string, string | undefined> = {};
     for (const [k, v] of Object.entries(opts.env ?? {})) { savedEnv[k] = process.env[k]; process.env[k] = v; }
     try {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         const proxyOpts: ProxyOptions = {
             port: 0,
             host: "127.0.0.1",
@@ -620,7 +620,7 @@ async function withProxyT(
         await closeT(upstream);
         for (const [k, v] of Object.entries(savedEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
         delete process.env.BILI_STORAGE_UNIFIED;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
     }
 }
 

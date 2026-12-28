@@ -127,7 +127,7 @@ async function runCase(opts: { anonymous: boolean }): Promise<{
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({
@@ -287,7 +287,7 @@ async function runImageCase(): Promise<Array<{ stream: boolean; body: string }>>
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({

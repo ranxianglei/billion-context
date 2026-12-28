@@ -76,7 +76,7 @@ async function startRig(inputTokens = 500, log = false): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const proxy = await startServer({
         port: 0,
         host: "127.0.0.1",

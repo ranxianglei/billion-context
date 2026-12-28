@@ -244,7 +244,7 @@ async function readResponsesStream(res: Response): Promise<StreamResult> {
 type HistoryItem = Record<string, unknown>;
 
 test("plugin-lane grow-and-compress: MCP host loop folds via /__bili/plugin/tool and keeps upstream bounded", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     resetToolRingForTest();

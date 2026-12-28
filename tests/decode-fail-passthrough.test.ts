@@ -38,7 +38,7 @@ function close(server: http.Server): Promise<void> {
 // bili, handles the failure. (Egress plane ON is a strict 400; see the sibling
 // file tests/eg-mode-strict-decode.test.ts.)
 test("undecodable content-encoding body is forwarded verbatim instead of 400 (egress plane OFF)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {
@@ -110,7 +110,7 @@ test("undecodable content-encoding body is forwarded verbatim instead of 400 (eg
 // #619 gap: the decompression-bomb size guard must survive the decode-failure
 // passthrough - an oversized DECOMPRESSED body is rejected 413 by bili, never relayed.
 test("oversized decompressed body is rejected 413 and not forwarded", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {
@@ -180,7 +180,7 @@ test("oversized decompressed body is rejected 413 and not forwarded", async () =
 // #677: unknown paths never attempt a decode, so their encoded bodies hit the
 // same verbatim passthrough - the encoding marker must survive the forward too.
 test("unknown-path passthrough keeps content-encoding on the forwarded request", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {
@@ -252,7 +252,7 @@ test("unknown-path passthrough keeps content-encoding on the forwarded request",
 // #677: the strip stays direction-specific - upstream RESPONSE encodings are
 // still removed (Node fetch already decoded them) while requests pass through.
 test("response content-encoding is stripped when forwarding upstream responses", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { gzipSync } = await import("node:zlib");
     const upstream = http.createServer((req, res) => {

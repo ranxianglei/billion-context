@@ -66,7 +66,7 @@ async function startUpstream(mode: "slow" | "fast", silenceMs: number): Promise<
 }
 
 async function startHarness(upstreamPort: number): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

@@ -210,7 +210,7 @@ test("ordinary JSON tool outputs retain their existing projection and are not ch
 
 type RequestBody = { stream?: boolean; input?: ResponseInputItem[] };
 
-async function testProxy(window: number, run: (url: string, forwarded: RequestBody[], summaries: RequestBody[]) => Promise<void>, store = new SessionStore({ enabled: false })): Promise<void> {
+async function testProxy(window: number, run: (url: string, forwarded: RequestBody[], summaries: RequestBody[]) => Promise<void>, store = new SessionStore({ enabled: true })): Promise<void> {
     const forwarded: RequestBody[] = [];
     const summaries: RequestBody[] = [];
     const upstream = http.createServer((req, res) => {

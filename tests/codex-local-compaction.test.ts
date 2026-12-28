@@ -126,7 +126,7 @@ async function startHarness(dir?: string): Promise<Harness> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    const store = new SessionStore({ dir, enabled: dir !== undefined });
+    const store = new SessionStore({ dir, enabled: true });
     _setStoreForTest(store);
     setRegistryForTest({});
     _resetSessionsForTest();

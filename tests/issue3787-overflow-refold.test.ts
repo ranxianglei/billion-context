@@ -104,7 +104,7 @@ test("e2e #3787: the agnes/cch numberless context_limit 400 is recognized — eg
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // Declared window far above the payload's true size: preflight skips the
     // first turn entirely (nothing over 100K), the gateway 400s the RAW body

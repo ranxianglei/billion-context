@@ -84,7 +84,7 @@ test("#1592 chat fold round-2 renders the next turn's shape (no run separators, 
     await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
     const upPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({} as never);
     const ctx = 60 * 1024;
     const server = await startServer({

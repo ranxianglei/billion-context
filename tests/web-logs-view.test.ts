@@ -53,7 +53,7 @@ test("e2e: session requests are log-tagged; /__bili/logs serves ctx + win views"
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-weblogs-"));
     const logFile = path.join(dir, "bili.log");
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

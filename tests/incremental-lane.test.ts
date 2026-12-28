@@ -49,7 +49,7 @@ async function harness(storageMode: "full" | "legacy", opts: { upstreamDelayMs?:
     _resetPluginStateForTest();
     resetToolRingForTest();
     __resetIncrementalLaneForTests();
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: storageMode !== "legacy", debounceMs: opts.debounceMs ?? 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: opts.debounceMs ?? 60000 });
     _setStoreForTest(store);
     _setForTest({});
     const forwarded: Record<string, unknown>[] = [];

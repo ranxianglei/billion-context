@@ -85,7 +85,7 @@ test("#1026: exhausted refs do not blindly recommend an active-block merge", () 
 });
 
 test("#1026: no-valid-ranges receipt carries the live span", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeFoldedCtx();
     const out = applyRanges(parseCompressInput({ content: [{ summary: "no bounds" }] }), ctx).text;
     assert.ok(out.startsWith("[Compression FAILED"), `failure receipt: ${out}`);
@@ -93,7 +93,7 @@ test("#1026: no-valid-ranges receipt carries the live span", () => {
 });
 
 test("#1026: blocksCreated=0 receipt carries the live span", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeFoldedCtx();
     // stale refs (never assigned) → kernel rejects the range → 0 blocks
     const out = applyRanges(parseCompressInput({ content: [{ startId: "m09999", endId: "m09999", summary: "s" }] }), ctx).text;
@@ -132,7 +132,7 @@ test("#2362: an all-dead span says there are no live raw refs and drops the retr
 });
 
 test("#2362: failure receipts advertise the dead-subtracted span", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeFoldedCtx();
     ctx.session.state.deadRefs = ["m00041", "m00042", "m00055"];
     ctx.messages = ctx.messages.filter((m) => !ctx.session.state.deadRefs!.includes(ctx.session.state.messageRefs.byRaw[m.id]!));

@@ -86,7 +86,7 @@ function spanOf(state: CompressionState, blockId: string): [string, string] | nu
 }
 
 test("#1294 P1: long two-section summary yields an exact fingerprint line", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "A historical exchange covering setup steps."],
@@ -124,7 +124,7 @@ test("#1294 P1: long two-section summary yields an exact fingerprint line", () =
 });
 
 test("#1294 P1: short summary — unlabeled excerpt line", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "tiny fold" }] }), ctx).text;
@@ -132,7 +132,7 @@ test("#1294 P1: short summary — unlabeled excerpt line", () => {
 });
 
 test("#1294 P1: mixed CJK/Latin summary keeps its flattened excerpts without labels", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "配置说明与 discussion"], ["assistant", "z".repeat(500)]]);
     const summary = "第一段中文摘要：记录了构建流程。\n第二段 mixed Latin and 中文 continuation padding to cross the thirty character head boundary clearly.";
@@ -144,7 +144,7 @@ test("#1294 P1: mixed CJK/Latin summary keeps its flattened excerpts without lab
 });
 
 test("#1294 P1: one fingerprint line per created block in a multi-range call", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],
@@ -162,7 +162,7 @@ test("#1294 P1: one fingerprint line per created block in a multi-range call", (
 });
 
 test("#1294 P1: a failed re-compress emits no fingerprint lines and keeps its receipt shape", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const ok = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "one" }] }), ctx).text;
@@ -176,7 +176,7 @@ test("#1294 P1: a failed re-compress emits no fingerprint lines and keeps its re
 });
 
 test("#1294 P2: inline decompress ends with the frozen re-fold hint and exact K1 refs", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "setup steps discussed early"], ["assistant", "a".repeat(400)]]);
     const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Early history covered the initial setup conversation between user and assistant." }] }), ctx).text;
@@ -188,7 +188,7 @@ test("#1294 P2: inline decompress ends with the frozen re-fold hint and exact K1
 });
 
 test("#1294 P2: spans that are not derivable degrade to the generic hint (no refs)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Short stored summary for the degraded-hint path." }] }), ctx).text;
@@ -205,7 +205,7 @@ test("#1294 P2: spans that are not derivable degrade to the generic hint (no ref
 });
 
 test("#1294 P2: large bodies spill to a temp file and carry NO re-fold hint", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "big payload"], ["assistant", "q".repeat(12000)]]);
     const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Large assistant output folded away; see the block for the full body when needed again." }] }), ctx).text;
@@ -216,7 +216,7 @@ test("#1294 P2: large bodies spill to a temp file and carry NO re-fold hint", ()
 });
 
 test("#1718: receipt keeps the full fingerprint, the LOG line carries length only", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "A historical exchange covering setup steps."],
@@ -235,7 +235,7 @@ test("#1718: receipt keeps the full fingerprint, the LOG line carries length onl
 });
 
 test("#1718: first msg ids logged per-process salted — raw ids absent, joins stable within a run", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const turns: Array<[string, string]> = [
         ["user", "A historical exchange covering setup steps."],
         ["assistant", "x".repeat(3000)],
@@ -276,7 +276,7 @@ function hasUnpairedSurrogate(s: string): boolean {
 test("#1615: surrogate-pair summary — the head window cut stays pair-clean (label-free format)", () => {
     // 30-unit head clamp would leave an UNPAIRED low half at the cut point —
     // must land on 29 with the pair intact.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const s = "x".repeat(29) + "\u{1F4E5}" + "y".repeat(5);
@@ -286,7 +286,7 @@ test("#1615: surrogate-pair summary — the head window cut stays pair-clean (la
 
 test("#1615: surrogate-pair summary — the tail window cut stays pair-clean (label-free format)", () => {
     // 100-unit tail clamp would split the pair that straddles the boundary.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const s = "\u{1F4E5}" + "x".repeat(99);
@@ -295,7 +295,7 @@ test("#1615: surrogate-pair summary — the tail window cut stays pair-clean (la
 });
 
 test("#1615: surrogate pairs fully inside a window stay intact (label-free format)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const s = "a".repeat(27) + "\u{1F4E5}" + "b".repeat(60) + "\u{1F4E5}" + "c".repeat(30);
@@ -305,7 +305,7 @@ test("#1615: surrogate pairs fully inside a window stay intact (label-free forma
 });
 
 test("#1615: lone surrogates in the input summary get scrubbed from both excerpts (label-free format)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     // A model can emit unpaired halves via JSON \uXXXX escapes; they survive
@@ -320,7 +320,7 @@ test("#1615: lone surrogates in the input summary get scrubbed from both excerpt
 const STEERING_2544 = "Every summary is stored in full — to retrieve a specific detail from a new block, call search_context({ query }) first; decompress only if that doesn't answer it.";
 
 test("#2544: receipt states summaries are stored in full and steers to search_context before decompress", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],

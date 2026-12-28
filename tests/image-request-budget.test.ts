@@ -29,7 +29,7 @@ process.env.XDG_CONFIG_HOME = join(isolation, "config");
 test.after(() => rmSync(isolation, { recursive: true, force: true }));
 
 async function fixture(run: (base: string, opts: ProxyOptions, calls: Buffer[]) => Promise<void>): Promise<void> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const calls: Buffer[] = [];
     const upstream = http.createServer((req, res) => {

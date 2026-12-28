@@ -118,7 +118,7 @@ const messageStop = ev("message_stop", { type: "message_stop" });
 let logs: string[] = [];
 
 beforeEach(() => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     logs = [];
     setLogCapture((level, msg) => logs.push(`${level} ${msg}`));
 });

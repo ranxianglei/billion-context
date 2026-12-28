@@ -15,7 +15,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 const SUMMARY = "SUMMARY: preserve the task goal, exact acceptance criteria and next step; the repeated fixture output is disposable.";
 
 afterEach(() => {

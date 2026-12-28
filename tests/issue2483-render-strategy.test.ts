@@ -91,7 +91,7 @@ function upstreamServer(onBody: (path: string, body: unknown) => void): Promise<
 interface Harness { port: number; stop: () => Promise<void>; cleanup: () => void }
 
 async function startProxy(upstream: http.Server, injectTool: boolean): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-2483-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     const biliConfig = path.join(root, "billion-context.json");

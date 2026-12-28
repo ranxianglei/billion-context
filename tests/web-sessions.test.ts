@@ -145,7 +145,7 @@ withSessionsDir("buildSessionList merges the live pool with the disk store", asy
     await store.writeNow(b);
     setSavedAt(dir, "disk-b", Date.now() - 7_200_000);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const live = getSession("live-1", { protocol: "openai", label: "live-label" });
     live.stats.requests = 9;
     live.stats.inputTokens = 500;
@@ -155,7 +155,7 @@ withSessionsDir("buildSessionList merges the live pool with the disk store", asy
     live.lastSeen = Date.now();
 
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const list = await buildSessionList();
     assert.equal(list.length, 3);
     assert.deepEqual(list.map((s) => s.id), ["live-1", "disk-a", "disk-b"], "newest activity first");
@@ -188,7 +188,7 @@ withSessionsDir("hostTitle round-trips through persistence and wins display prec
     await store.writeNow(makeSession("ht-2322", { protocol: "openai", title: "derived first message", hostTitle: "Named by host" }, { requests: 2, inputTokens: 10, contextTokens: 9 }));
     setSavedAt(dir, "ht-2322", Date.now() - 60_000);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const row = (await buildSessionList()).find((s) => s.id === "ht-2322");
     assert.equal(row?.title, "Named by host", "disk-scanned record restores hostTitle from the file");
@@ -207,7 +207,7 @@ withSessionsDir("buildOverview aggregates totals, hit rate and per-protocol rows
     await store.writeNow(makeSession("disk-b", { protocol: "anthropic" }, { requests: 1, inputTokens: 100, cachedTokens: 50, contextTokens: 90 }));
     setSavedAt(dir, "disk-b", Date.now() - 7_200_000);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const live = getSession("live-1", { protocol: "openai" });
     live.stats.requests = 9;
     live.stats.inputTokens = 500;
@@ -253,7 +253,7 @@ withSessionsDir("buildSessionDetail returns blocks, ledger and rendered handoff"
     s.state.blocks.push(block);
     await store.writeNow(s);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const d = await buildSessionDetail("det-1");
     assert.ok(d);
@@ -295,7 +295,7 @@ withSessionsDir("tokensSaved derives from active blocks when the stat is dead (#
     s2.state.blocks.push(mk("b1", 100, true));
     await store.writeNow(s2);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const d = await buildSessionDetail("det-save");
     assert.ok(d);
@@ -313,7 +313,7 @@ withSessionsDir("session detail exposes decompress usage counters (#3671 directi
     const z = makeSession("det-dec-zero", { protocol: "openai" });
     await store.writeNow(z);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const d = await buildSessionDetail("det-dec");
     assert.ok(d);
@@ -347,7 +347,7 @@ withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)
         setEnv(saved);
     }
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     assert.equal((await buildSessionDetail("sm-default"))?.storageMode, "shadow", "explicit shadow stamps shadow");
     assert.equal((await buildSessionDetail("sm-full"))?.storageMode, "full");
@@ -355,7 +355,7 @@ withSessionsDir("session detail surfaces the per-file storage-mode stamp (#2671)
 
 withSessionsDir("#3093: live (never-persisted) sessions carry the provenance stamps", async (_dir) => {
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     // The disabled store (enabled:false) has no live sidecar, so the live
     // session stamps the "legacy" posture (no unified index).
     const live = getSession("live-stamp", { protocol: "openai" });
@@ -368,7 +368,7 @@ withSessionsDir("#3093: live (never-persisted) sessions carry the provenance sta
 });
 
 withSessionsDir("egress-on sessions report the op-log carrier, not the legacy fallback", async (_dir) => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     // An egress-on session skips the per-turn unified ingest (KDD #23) and its
     // identity-row metadata whitelist (KDD #25) carries no storageMode stamp,
@@ -404,7 +404,7 @@ withSessionsDir("buildSessionDetail flags externally-summarized blocks", async (
     s.state.blocks.push(extBlock, modelBlock);
     await store.writeNow(s);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const d = await buildSessionDetail("det-ext");
     assert.ok(d);
@@ -457,7 +457,7 @@ test("web endpoints serve overview, session list and per-session detail", async 
     const store = new SessionStore({ dir: root, debounceMs: 0, enabled: true });
     await store.writeNow(makeSession("ep-1", { protocol: "openai", label: "ep" }, { requests: 2, inputTokens: 800, cachedTokens: 200, contextTokens: 300 }));
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const opts: ProxyOptions = {
@@ -743,7 +743,7 @@ test("#1535: web UI stays aligned with the model-switch column", async () => {
     await store.writeNow(sw);
     await store.writeNow(makeSession("plain-1", { protocol: "openai" }, { requests: 3, inputTokens: 1000, cachedTokens: 500, contextTokens: 800 }));
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const opts: ProxyOptions = {
@@ -853,7 +853,7 @@ withSessionsDir("#1937: warm scans decode zero files; detail decodes only its ow
         await store.writeNow(bloat(makeSession(`bulk-${i}`, { protocol: "openai" }, { requests: 2, inputTokens: 100, cachedTokens: 40, contextTokens: 50 })));
     }
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
 
     const first = await buildSessionList();
     assert.equal(first.length, 5);
@@ -923,7 +923,7 @@ for (const tieSavedAt of [false, true]) {
         utimesSync(stalePath, staleMtime, staleMtime);
         _resetSessionsForTest();
         _resetDiskCacheForTest();
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
 
         const list = await buildSessionList();
         assert.equal(list.length, 1, "duplicate files represent one session");
@@ -953,7 +953,7 @@ withSessionsDir("#1937: corrupt and content-store files never block or poison th
     writeFileSync(path.join(dir, path.dirname(okFile), "twin.content-store.json"), JSON.stringify({ version: 1, payload: { env: { blob: "x".repeat(64 * 1024) } } }), "utf8");
 
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const list = await buildSessionList();
     assert.deepEqual(list.map((s) => s.id), ["ok-1"], "valid session still served next to garbage");
     const st = _diskScanStatsForTest();
@@ -967,7 +967,7 @@ withSessionsDir("#1937 review: .tmp- mid-name (host label) stays indexed — ker
     const files = readdirSync(dir, { recursive: true }) as string[];
     const f = files.find((x) => x.endsWith(".json") && !x.endsWith(".content-store.json"))!;
     assert.ok(f.includes(".tmp-") && !f.startsWith(".tmp-"), "fixture name contains .tmp- mid-string only");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const list = await buildSessionList();
     assert.deepEqual(list.map((s) => s.id), ["host-tmp"], "kernel loads this file at boot, so the index must too");
@@ -979,7 +979,7 @@ withSessionsDir("#1937/#2180: vanished dir serves stale snapshot; explicit missi
     const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
     await store.writeNow(makeSession("seed-1", { protocol: "openai" }, { requests: 2, inputTokens: 10, contextTokens: 9 }));
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     assert.equal((await buildSessionList()).length, 1);
 
     rmrf(dir);
@@ -988,7 +988,7 @@ withSessionsDir("#1937/#2180: vanished dir serves stale snapshot; explicit missi
 
     process.env.BILI_SESSIONS_DIR = path.join(dir, "gone-subdir");
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     await assert.rejects(buildSessionList(), "no prior snapshot → reject (→ HTTP 500), never silent empty");
 });
 
@@ -1020,7 +1020,7 @@ function withPristineEnv<T>(name: string, fn: (xdg: string) => Promise<T>): void
 }
 
 withPristineEnv("#2180: fresh install (data root never created) serves empty data, not 500", async (xdg) => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     assert.deepEqual(await buildSessionList(), [], "pristine default layout resolves to an empty list");
     assert.equal((await buildOverview()).sessions, 0, "overview aggregates zero sessions instead of 500ing");
@@ -1037,7 +1037,7 @@ withPristineEnv("#2180/#1937: data root holding FOREIGN content stays loud", asy
     mkdirSync(dataDir(), { recursive: true });
     writeFileSync(path.join(dataDir(), "stray-file.json"), "{}");
     _resetDiskCacheForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     await assert.rejects(buildSessionList(), "non-infra content under the data root must reject loudly (#1937)");
 });
 
@@ -1046,14 +1046,14 @@ withPristineEnv("#2180/#1937: data root holding FOREIGN content stays loud", asy
 // sessions subdir and 500'd until the first session was persisted.
 withPristineEnv("#2260(F): fresh install after proxy start (data root holds only ca/) serves empty data, not 500", async (xdg) => {
     mkdirSync(path.join(dataDir(), "ca"), { recursive: true });
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     assert.deepEqual(await buildSessionList(), [], "ca/ alone is bili infra — pristine, empty list");
     assert.equal((await buildOverview()).sessions, 0, "overview aggregates zero sessions instead of 500ing");
 });
 
 withPristineEnv("#2180/#1937: data root deleted AFTER sessions existed serves stale snapshot, not empty", async (xdg) => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const sessDir = path.join(dataDir(), "sessions");
     const store = new SessionStore({ dir: sessDir, debounceMs: 0, enabled: true });
@@ -1073,7 +1073,7 @@ withSessionsDir("#1937: /__bili/sessions supports server-side paging & search", 
         const label = i % 2 === 0 ? `Alpha ${i}` : `Beta ${i}`;
         await store.writeNow(makeSession(`pg-${i}`, { protocol: "openai", label }, { requests: 2, inputTokens: 10, cachedTokens: 4, contextTokens: 5 }));
     }
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     setRegistryForTest({});
 
@@ -1153,7 +1153,7 @@ withSessionsDir("session filters compose before paging and drive the real client
         if (i < 2) session.metadata = { ...(session.metadata ?? {}), derivedFromSessionId: "filter-root" };
         await store.writeNow(session);
     }
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const live = getSession("live-codex", { protocol: "anthropic", label: "Live Codex" });
     live.metadata = { clientHint: "codex" };
     live.stats.requests = 3;
@@ -1353,7 +1353,7 @@ test("#1937: buildSessionPage filters stubs first so hiddenEmpty keeps its meani
         for (let i = 0; i < 4; i++) {
             await store.writeNow(makeSession(`stub-${i}`, { protocol: "openai" }));
         }
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         _resetDiskCacheForTest();
         const page = await buildSessionPage({ pageSize: 25, page: 1 });
         assert.equal(page.total, 60, "stubs excluded from total");
@@ -1413,7 +1413,7 @@ withSessionsDir("R2.2 parity: full-mode list from the unified index matches the 
     await store.writeNow(s);
     store.closeQuietly();
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const legacyList = await buildSessionList();
     assert.equal(legacyList.length, 1, "legacy walk baseline");
@@ -1471,7 +1471,7 @@ withFullMode("R2.2 file-less rows: web list and detail survive a vanished legacy
             try { rmSync(path.join(dir, f), { force: true }); } catch { /* gone */ }
         }
     }
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
 
     const list = await buildSessionList();
@@ -1500,7 +1500,7 @@ withSessionsDir("subagent dispatch titles fall back to the first block topic", a
     await store.writeNow(s);
     store.closeQuietly();
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const list = await buildSessionList();
     const row = list.find((x) => x.id === "subagent-title");
@@ -1520,7 +1520,7 @@ withSessionsDir("subagent dispatch title fallback: a normal title is not replace
     await store.writeNow(s);
     store.closeQuietly();
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const list = await buildSessionList();
     const row = list.find((x) => x.id === "normal-title");
@@ -1539,7 +1539,7 @@ withSessionsDir("subagent dispatch title fallback: a host-provided title wins", 
     await store.writeNow(s);
     store.closeQuietly();
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const list = await buildSessionList();
     const row = list.find((x) => x.id === "host-title");
@@ -1557,7 +1557,7 @@ withSessionsDir("subagent dispatch title fallback: no block topic keeps the stor
     await store.writeNow(s);
     store.closeQuietly();
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const list = await buildSessionList();
     const row = list.find((x) => x.id === "no-block");
@@ -1578,7 +1578,7 @@ withSessionsDir("#5796: slow-session flag fires at/above threshold and stays off
     await store.writeNow(short);
     setSavedAt(dir, "fast-5796", Date.now() - 7_200_000);
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const list = await buildSessionList();
     const slowRow = list.find((s) => s.id === "slow-5796");
@@ -1594,7 +1594,7 @@ withSessionsDir("#5796: slow-session flag fires at/above threshold and stays off
 
 withSessionsDir("session pages split top-level and child sessions", async () => {
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
     const parent = getSession("tree-parent", { protocol: "openai", label: "Parent" });
     parent.stats.requests = 4;

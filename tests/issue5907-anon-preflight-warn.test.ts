@@ -30,7 +30,7 @@ import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch
 // while the actual payload (~4k tokens) FITS the 40k window, so preflight
 // exits at the round boundary with ZERO folds and forward-once applies.
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 afterEach(() => {
     assert.equal(_liveUpstreamTimersForTest(), 0);

@@ -162,7 +162,7 @@ test("Google array response reaches the actual HTTP compression loop", { timeout
     await once(upstream, "listening");
     const upstreamAddress = upstream.address();
     assert.ok(upstreamAddress && typeof upstreamAddress === "object");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0, host: "127.0.0.1", upstream: `http://127.0.0.1:${upstreamAddress.port}`,

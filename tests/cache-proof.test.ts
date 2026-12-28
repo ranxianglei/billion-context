@@ -824,7 +824,7 @@ async function driveProof(wire: Wire, sessionId: string, ctx: number): Promise<{
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer(proofProxyOptions(upstreamPort, ctx, true));
         await listen(proxy);
@@ -1099,7 +1099,7 @@ test("cache proof (degenerate refetch, chat wire): re-request is a pure tail app
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer(proofProxyOptions(upstreamPort, 200_000, false));
         await listen(proxy);
@@ -1167,7 +1167,7 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         // Not proofProxyOptions: this scenario needs the aggressive nudge
         // cadence (nudgeGrowthTokens 500, as the plugin suite drives) so the
@@ -1514,7 +1514,7 @@ async function driveRefoldChain(wire: Wire, ctx: number): Promise<void> {
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer({
             ...proofProxyOptions(upstreamPort, ctx, true),

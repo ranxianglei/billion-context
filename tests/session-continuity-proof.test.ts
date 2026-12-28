@@ -96,7 +96,7 @@ async function harness(wire: Wire) {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     setRegistryForTest({});
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 60000 });
     _setStoreForTest(store);
     const forwarded: string[] = [];
     const upstream = http.createServer((req, res) => {

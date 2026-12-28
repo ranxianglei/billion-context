@@ -19,7 +19,7 @@ import { METADATA_DRIFT_ESCALATED } from "../src/fold-reconcile.ts";
 // substrate destruction (host-native compaction landed outside bili's
 // knowledge — this incident's root cause).
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "summary ".repeat(20);
 

@@ -93,7 +93,7 @@ function makeStandardUpstream(calls: Call[], replyText = "hello from standard go
 }
 
 function startProxyWith(upstreamPort: number, v1internalEgress?: "cloudcode" | "standard"): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const route: { models: Record<string, { context: number }>; v1internalEgress?: "cloudcode" | "standard" } = { models: { [MODEL]: { context: 10_000 } } };
     if (v1internalEgress !== undefined) route.v1internalEgress = v1internalEgress;
