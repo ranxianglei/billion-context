@@ -32,7 +32,6 @@ const GT = "\x3e";
 const anchor = (rid: number) => renderAnchorTag(rid);
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    hasIdentity: true,
     pfOwned: false,
     responsesCompact: false,
     ...over,

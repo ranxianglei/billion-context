@@ -656,9 +656,19 @@ const responsesAdapter: WireLaneAdapter = {
         const idlessProjection = projection != null
             && projection.msgs.length > 0
             && projection.msgs.every((m) => !m.id);
+        // #9556: the egress-plane path renders straight from core (no
+        // projection), and a summary carrier/anchor is a role:"system" core
+        // message. coreToResponses would render a mid-history system message as
+        // a mid-history developer item, which a strict upstream rejects (system/
+        // developer must lead). Re-voice the rendered summary carrier to user
+        // first — the same policy the chat wire applies via systemToUser after
+        // coreToOpenai, and the gate-OFF path applies inside
+        // patchResponsesInputWithToolImages — so the carrier rides legally.
+        // isRenderedSummaryMessage matches ONLY our own acp_summary carriers,
+        // never a client's own system/developer message.
         let rebuiltInput: string | ResponseInputItem[] = projection && !idlessProjection
             ? patchResponsesInput(projection, core)
-            : coreToResponses(core, new Set<string>());
+            : coreToResponses(systemToUser(core, (m) => isRenderedSummaryMessage(m)), new Set<string>());
         if (typeof rebuiltInput === "string") {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
@@ -818,20 +828,6 @@ const responsesAdapter: WireLaneAdapter = {
 // ===========================================================================
 // helpers (non-lane; kept home for tests / handle.ts / server.ts)
 // ===========================================================================
-
-/** #7398 deferred body: preserve the wire key order (duplicate keys keep their
- *  first occurrence, exactly as JSON.parse does) and swap only the conversation
- *  array back in. Every OTHER field is carried over by reference, byte-identical.
- *  handle.ts calls this before the single runLane call when it deferred the parse. */
-export function materializeDeferredBody(parsed: OpenAIRequestBody, wireOrder: Iterable<string>, messages: unknown): OpenAIRequestBody {
-  const top = parsed as unknown as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of wireOrder) {
-    if (key === "messages") out[key] = messages;
-    else if (key in top) out[key] = top[key];
-  }
-  return out as unknown as OpenAIRequestBody;
-}
 
 /** The /responses/compact endpoint. #2372/#332: the endpoint form of codex's
  *  native compaction — when the gate passes, run the same fold pipeline as a

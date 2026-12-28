@@ -805,14 +805,20 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // #8887: NO model turn has run since the compress — the booking must
         // already be in the flow + block ledger.
         const flowAfter = ustore.egressStateView("p12");
-        // #9373: in plugin mode the `acp_summary` carrier is a SECOND copy of
-        // the summary (it already rides the wire on the client's compress
-        // tool-call pair), so the fold booking drops it. The #8887 invariant —
-        // the fold is booked AT COMPRESS TIME, not deferred to a later turn —
-        // is carried by the covered-cell D-run and the eg block ledger below,
-        // not by a carrier row.
+        // #9556 (supersedes #9373): the fold booking ALWAYS lands the
+        // `acp_summary` carrier row. #9373 dropped it in plugin mode on the
+        // theory that the summary already rides the client's compress
+        // tool-call pair — but a PRUNED client folds and never echoes the pair
+        // back, so for it the carrier is the summary's only landing point, and
+        // dropping it cost the block its sole visibility signal (the summary
+        // vanished from the wire). The double-visibility concern is handled at
+        // RENDER time (prune's #4311 exemption + rebuildMessages dropping the
+        // already-rendered copy), not booking time. The #8887 invariant — the
+        // fold is booked AT COMPRESS TIME, not deferred to a later turn — is
+        // now carried by the carrier row itself, the covered-cell D-run, and
+        // the eg block ledger below.
         const carrier = flowAfter.find((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_"));
-        assert(!carrier, "the plugin-mode fold booking drops the redundant summary carrier (#9373)");
+        assert(carrier, "the plugin-mode fold booking lands the summary carrier (#9556: the pruned client's summary's only landing point)");
 
         // The covered cells (message-2/3/4) are retired; head/tail survive.
         const liveBytes = flowAfter.map((r) => r.bytes ?? "");
@@ -835,12 +841,11 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // The host-observed snapshot now shows the folded conversation.
         const snapAfter = await snapshotFull(h.origin, "p12");
         assert.ok(snapAfter.orderedMessages.length < snap0.orderedMessages.length, `the snapshot shrank after the compress-time fold (${snap0.orderedMessages.length} -> ${snapAfter.orderedMessages.length})`);
-        // #9373: in plugin mode the summary rides the wire on the client's
-        // compress tool-call pair, NOT an acp_summary carrier message, so the
-        // host snapshot does not render it as a message. The fold is still
-        // visible and booked at compress time: the covered cells are retired and
-        // the head/tail survive (asserted below), and the eg block ledger holds
-        // the block for decompress.
+        // #9556: the fold booking lands the acp_summary carrier row (the pruned
+        // client's summary's only landing point), so the summary is booked at
+        // compress time like any other row. The fold is visible and booked at
+        // compress time: the covered cells are retired and the head/tail survive
+        // (asserted below), and the eg block ledger holds the block for decompress.
         const snapTexts = snapAfter.messages.map((mm) => bareText(mm.text ?? ""));
         assert(!snapTexts.includes(HISTORY[1]!.content), "the snapshot shows the covered cell retired");
         assert(snapTexts.includes(HISTORY[0]!.content) && snapTexts.includes(HISTORY[4]!.content), "the snapshot shows head/tail live");

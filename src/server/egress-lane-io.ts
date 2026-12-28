@@ -60,7 +60,7 @@ import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { withoutTurnSeparators } from "../turn-separator.js";
+import { withoutTurnSeparators, isFoldCarrierId } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
@@ -483,6 +483,18 @@ export function resolveEgressAuthority(args: {
     // the base are still retired by the diff, never copied into the swap identity.
     const forkPointRid = st.getEgressBaseRid?.(sessionId) ?? null;
     const swapBaseView = base0.view.filter((r) => {
+        // #9556: the acp_summary carrier is a fold-booked ledger row whose rid
+        // lands ABOVE the client's ack watermark — the fold runs in its own
+        // request context and never calls buildAck, so egress_base_rid still
+        // points at the pre-fold high-water. The watermark cap exists to hide
+        // post-fork-point rows from a forked session, but the carrier is this
+        // session's OWN fold artifact and a pruned client never echoes it;
+        // capping it dropped the summary and killed the block. Carriers are
+        // always legitimate visibility signal, so let them through the cap.
+        // (#9533 removed the direction==="res" filter above this line; the
+        // carrier is type-matched, not direction-matched, so the two are
+        // independent.)
+        if (r.type === "acp_summary") return true;
         if (forkPointRid !== null && forkPointRid > 0 && (r.rid ?? 0) > forkPointRid) return false;
         return true;
     });
@@ -552,6 +564,17 @@ export function resolveEgressAuthority(args: {
         // the host echoing the server's conversation, so a divergent slot is
         // server-side drift (a tampered or lagging view), not a client edit.
         swapped.push(b);
+    }
+    // #9556: the pairing loop above only walks CLIENT rows, so a ledger-only
+    // row that no client row pairs with is silently dropped. The acp_summary
+    // carrier is exactly that — a pruned client folds but never echoes the
+    // carrier back, so nothing pairs with it and the loop would drop it, the
+    // block's sole visibility signal. Push any carrier the pairing never
+    // consumed. Carriers are never client-matched (no client row carries their
+    // structural identity), so this is precisely the set the loop missed; it
+    // keeps the kernel's stillPresent signal-② alive across a pruned resend.
+    for (const b of base) {
+        if (isFoldCarrierId(b.id)) swapped.push(b);
     }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     // #9606: the two flavors of -1, told apart AT the swap layer. tailFrom < 0

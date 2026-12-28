@@ -15,9 +15,9 @@
  * applyRanges' success path (the single chokepoint every compress path funnels
  * through) closes that gap; the plugin handler now delegates here too.
  *
- * Also hosts egressOpLogSource (the rid-keyed flow-replay fold source) and
- * dropRedundantFoldCarriers (#9373), moved here so both the booking and the
- * plugin handler share one implementation with no import cycle.
+ * Also hosts egressOpLogSource (the rid-keyed flow-replay fold source),
+ * moved here so the booking and the plugin handler share one implementation
+ * with no import cycle.
  */
 import { type FoldDeltaResult, type CoreMessage, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
@@ -106,28 +106,6 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     // conversation at source — the record leg binds rows BY RID and the
     // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
     return stampFlowNumbers(rebuilt, conversation, byRaw, new Set(session.state.deadRefs ?? []));
-}
-
-/** #9373: the acp_summary carrier row exists for WIRE visibility — in plugin
- *  mode the summary already rides the client's compress tool-call pair
- *  (reconcile binds the block's compressCallId to the client's toolCallId, and
- *  prune's #4311 exemption keeps the kernel anchor out of every render), so
- *  booking it into the flow as well stores the same summary twice. The model
- *  lane stamps the decided channel into `sessions.metadata.compressChannel`
- *  every turn; ONLY an explicit "plugin" decision drops the carrier. Proxy —
- *  and any session that predates the stamp and never decided — keeps booking
- *  it: in proxy mode the carrier is the summary's ONLY landing point, so this
- *  is the conservative path that never loses a summary. The D-run, U ops, and
- *  the block ledger are booked either way (#8887: the fold must stay visible
- *  to the flow). Structural generic so the caller's FoldDeltaInsertion[] flows
- *  through untouched. */
-export function dropRedundantFoldCarriers<T extends { message: { id: string } }>(
-    inserted: T[],
-    compressChannel: unknown,
-): T[] {
-    return compressChannel === "plugin"
-        ? inserted.filter((ins) => !ins.message.id.startsWith("acp_summary_"))
-        : inserted;
 }
 
 /**
@@ -219,18 +197,21 @@ export function bookEgressCompressFold(args: {
         foldDelta.reasoningBlankRefs,
         foldDelta.updated,
     );
-    // #9373: the acp_summary carrier row exists for WIRE visibility —
-    // in plugin mode the summary already rides the client's compress
-    // tool-call pair, so booking an acp_summary row too stores the
-    // same summary twice. ONLY an explicit "plugin" decision skips
-    // the carrier — any other value (proxy, or a session that predates
-    // the stamp) keeps booking it, the conservative path that never
-    // loses the summary. The D-run, U ops, and the block ledger are
+    // #9556: the acp_summary carrier row is the summary's ONLY landing
+    // point for a pruned client — one that folds but never echoes the
+    // compress tool-call pair back. #9373 dropped it on the plugin channel
+    // on the theory that the summary always rides the echoed pair, but a
+    // pruned client echoes no pair, so dropping the carrier lost the summary
+    // entirely: the block lost its visibility signal, died, and the summary
+    // never reached the wire. Book the carrier unconditionally. The
+    // double-visibility concern (echoed pair AND carrier) is a RENDER-time
+    // problem, not a booking-time one: when the client DOES echo the pair
+    // with a real receipt, reconcile binds the block's compressCallId and
+    // prune's #4311 exemption suppresses the kernel anchor; the booked
+    // carrier row itself is dropped by rebuildMessages as an
+    // already-rendered copy. The D-run, U ops, and the block ledger were
     // booked either way (#8887).
-    const foldInserted = dropRedundantFoldCarriers(
-        foldDelta.inserted,
-        session.metadata.compressChannel,
-    );
+    const foldInserted = foldDelta.inserted;
     // #9555: the rid frontier the store knows is STALE mid-turn — this
     // turn's fresh rows were stamped by ingressEgressRows (ledgerSeq +
     // r<rid> id, the kernel's byRaw already carries their m<rid> refs)
