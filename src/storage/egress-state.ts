@@ -127,6 +127,7 @@
  */
 
 import { randomInt } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { SqliteDatabase } from "./driver.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 
@@ -686,7 +687,8 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
             // loop below.
             r.rid = prev[pi].rid;
             const old = prev[pi];
-            if (old.bytes !== r.bytes) {
+            // #9647: booked bytes carry the write nonce; compare CONTENT, not the raw string.
+            if (!egressBookedBytesEq(old.bytes, r.bytes)) {
                 const u: UpdateOp = { type: "U", rid: old.rid!, bytes: r.bytes };
                 if (r.role !== undefined) u.role = r.role;
                 ops.push(u);
@@ -989,7 +991,8 @@ export function upsertEgressRows(
                 r.rid = boundRid;
                 consumed.add(boundRid);
                 last = boundRid;
-                if (existing.bytes !== r.bytes) {
+                // #9647: booked bytes carry the write nonce; compare CONTENT, not the raw string.
+                if (!egressBookedBytesEq(existing.bytes, r.bytes)) {
                     const u: UpdateOp = { type: "U", rid: boundRid, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
@@ -1584,6 +1587,33 @@ export function egressConversationAtOpSeq(
  *  not a JSON object is left as-is (the nonce is a key INSIDE the JSON, and
  *  production message rows always are one). */
 const EGRESS_WRITE_NONCE_KEY = "_wn";
+
+/** #9647: compare booked (nonce-bearing) vs freshly built row bytes by CONTENT.
+ *  stampEgressWriteNonce appends "_wn" to every booked message row's bytes; a
+ *  row rebuilt from conversation/kernel content never carries it, so raw string
+ *  comparison reports a phantom difference on EVERY row — including byte-identical
+ *  survivors — which used to emit ghost U ops (turn delta: frozen-bytes fault on
+ *  identical survivors; fold delta: the ghost U carries the stale nonce into the
+ *  write seam and the tripwire rejects it). Same key-order contract as
+ *  egressRecordBytesContentEq: parse both, compare as objects. Non-JSON bytes
+ *  (system rows are raw text) fall back to raw equality. */
+export function egressBookedBytesEq(booked: string, fresh: string): boolean {
+  if (booked === fresh) return true;
+  let a: unknown;
+  let b: unknown;
+  try {
+    a = JSON.parse(booked);
+    b = JSON.parse(fresh);
+  } catch {
+    return false;
+  }
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+  const ao = { ...(a as Record<string, unknown>) };
+  const bo = { ...(b as Record<string, unknown>) };
+  delete ao[EGRESS_WRITE_NONCE_KEY];
+  delete bo[EGRESS_WRITE_NONCE_KEY];
+  return isDeepStrictEqual(ao, bo);
+}
 
 function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
     for (const op of ops) {
