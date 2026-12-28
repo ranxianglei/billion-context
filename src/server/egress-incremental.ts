@@ -1497,6 +1497,13 @@ export function tryAssembleIncrView(opts: {
             // full history the ledger already holds differently (or the body
             // is a whole-resend from a diverged peer). The retired full parse
             // would silently re-book it; rule 0: fail loud.
+            //
+            // #9604 owner ruling (2026-12-28): recognizing such an echo by CONTENT
+            // is unreliable and violates #8953 (identity-only absorption, no content
+            // guessing) — so we ERROR here rather than guess. The real fix is a
+            // client identity channel (rid/anchor on the re-send) making recognition
+            // 100% certain; until then a no-identity re-send against a non-empty
+            // ledger throws (pinned in tests/egress-incremental.test.ts, #9604).
             throw new IncrementalResendError("incremental resend: bootstrap hit (no anchor, no model reply) against a NON-EMPTY egress ledger — the full-history path is retired (#9633); refusing to re-book a diverged conversation");
         }
         // Ledger unreadable: assembleBootstrapView re-reads and throws loudly.
