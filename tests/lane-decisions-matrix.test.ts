@@ -210,14 +210,12 @@ async function harness(wire: Wire, lane: Lane, toolNames: string[], injectTool =
     assert(paddr && typeof paddr === "object");
     const origin = `http://127.0.0.1:${paddr.port}`;
 
-    // `declared` lets a row send a DIFFERENT tool table on its first turn (the
-    // zombie row arms the surface with a bridge before the headerless round).
-    const buildBody = (texts: string[], declared: string[] = toolNames) => {
+    const buildBody = (texts: string[]) => {
         const roles = texts.map((_, i) => (i % 2 === 0 ? "user" : "assistant"));
         if (wire === "google") {
             return {
                 contents: texts.map((text, i) => ({ role: i % 2 === 0 ? "user" : "model", parts: [{ text }] })),
-                ...(declared.length > 0 ? { tools: wireTools("google", declared) } : {}),
+                ...(toolNames.length > 0 ? { tools: wireTools("google", toolNames) } : {}),
                 generationConfig: { maxOutputTokens: 1024 },
             };
         }
@@ -225,26 +223,26 @@ async function harness(wire: Wire, lane: Lane, toolNames: string[], injectTool =
             const items = texts.map((text, i) => ({ role: roles[i], content: [{ type: i % 2 === 0 ? "input_text" : "output_text", text }] }));
             // #5527: Codex-shaped hosts (DSH pi-ai codex path) declare the model-visible
             // tools in an input[] preamble item and send NO top-level `tools` (issue shape).
-            const preamble = declared.length > 0 && location === "additional"
-                ? [{ type: "additional_tools", role: "developer", tools: wireTools("responses", declared) }]
+            const preamble = toolNames.length > 0 && location === "additional"
+                ? [{ type: "additional_tools", role: "developer", tools: wireTools("responses", toolNames) }]
                 : [];
             return {
                 model: "model-test",
                 input: [...preamble, ...items],
-                ...(declared.length > 0 && location !== "additional" ? { tools: wireTools("responses", declared) } : {}),
+                ...(toolNames.length > 0 && location !== "additional" ? { tools: wireTools("responses", toolNames) } : {}),
                 max_output_tokens: 1024, stream: false,
             };
         }
         return {
             model: "model-test",
             messages: texts.map((text, i) => ({ role: roles[i], content: text })),
-            ...(declared.length > 0 ? { tools: wireTools(wire, declared) } : {}),
+            ...(toolNames.length > 0 ? { tools: wireTools(wire, toolNames) } : {}),
             max_tokens: 64_000, stream: false,
         };
     };
     const endpoint = wire === "anthropic" ? "/v1/messages" : wire === "openai" ? "/v1/chat/completions" : wire === "responses" ? "/v1/responses" : "/v1beta/models/model-test:generateContent";
-    const send = async (texts: string[], opts?: { headerless?: boolean; anchor?: string; tools?: string[] }) => {
-        const body = buildBody(texts, opts?.tools);
+    const send = async (texts: string[], opts?: { headerless?: boolean; anchor?: string }) => {
+        const body = buildBody(texts);
         if (opts?.anchor !== undefined) withEchoAnchor(body, wire, opts.anchor);
         const r = await fetch(`${origin}/bili/${upstreamUrl}${endpoint}`, {
             method: "POST",
@@ -310,7 +308,7 @@ function outcome(wire: Wire, sentCount: number, forwarded: Record<string, unknow
     return { nudge, standingPrompt: sys.includes(STANDING_MARKER) };
 }
 
-const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; teach?: number; headerlessProbe?: boolean; turn1Tools?: string[]; sideRequest?: boolean; location?: "top" | "additional"; onlyWires?: readonly Wire[]; expect: (w: Wire) => RowOutcome }[] = [
+const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; teach?: number; headerlessProbe?: boolean; sideRequest?: boolean; location?: "top" | "additional"; onlyWires?: readonly Wire[]; expect: (w: Wire) => RowOutcome }[] = [
     { name: "omp control keeps the surface", lane: "omp", tools: [], expect: () => ({ nudge: true, standingPrompt: true }) },
     { name: "dsh no-tools drops the surface (#3177)", lane: "dsh", tools: [], expect: () => ({ nudge: false, standingPrompt: false }) },
     // #3401 FIX ROW: dsh with compress actually declared on
@@ -394,9 +392,12 @@ const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; t
     // headerless plugin-bound round keeps the surface ON; the #4344 silent
     // bridge (header PRESENT, tools empty — row above) keeps going silent.
     // #9538 egress: the head is sticky once established (#9376/#9275 — an omission
-    // turn never re-books), so the first turn must carry the bridge for the head to
-    // BE the standing prompt; the headerless round then keeps it (nudge is per-turn).
-    { name: "zcode headerless zombie round keeps the surface (#2155 probe must stay armed)", lane: "zcode", tools: [], headerlessProbe: true, turn1Tools: ["compress", "get_weather"], expect: () => ({ nudge: true, standingPrompt: true }) },
+    // turn never re-books), so this row's first turn (no declared tool) books the
+    // ACP-tags-only head and the headerless round arms the nudge against it. Under
+    // the egress plane the row is RED on purpose: the nudge arms while the served
+    // head carries no ACP contract. That divergence is the #9538 finding, not a
+    // row to bend — see the PR body.
+    { name: "zcode headerless zombie round keeps the surface (#2155 probe must stay armed)", lane: "zcode", tools: [], headerlessProbe: true, expect: () => ({ nudge: true, standingPrompt: true }) },
     // Dialect reachability is lane-independent: any host-scoped lane whose
     // wire carries the MCP-prefixed compress reads reachable, same as #3401's
     // bare-name observation on dsh.
@@ -419,7 +420,7 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as const) {
                 // usage 50k / 64k = 78%. The warm resend then echoes the anchor
                 // the server stamped onto that reply (#9633): the ledger prefix
                 // is served from the op-log, the new trailing turn is the delta.
-                const firstReply = await h.send(historyTexts(), { tools: row.turn1Tools });
+                const firstReply = await h.send(historyTexts());
                 const anchor = parseReplyAnchor(wire, firstReply);
                 if (row.sideRequest === true) {
                     // Side requests are relayed verbatim (no kernel turn, no booking),
