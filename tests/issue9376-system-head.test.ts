@@ -18,7 +18,7 @@ process.env.NODE_ENV = "test";
 
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, EgressInvariantFaultError, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { readFlowSystem } from "../src/storage/egress-serve.ts";
 import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
 import { shouldBookSystemHead, resolveFlowSystemFromTable } from "../src/server/lane-run.ts";

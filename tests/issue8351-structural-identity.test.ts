@@ -10,7 +10,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressFork, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { egressForkAtOpSeq } from "../src/storage/egress-block.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { biliStructKeys, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 
 const quiet = () => {};

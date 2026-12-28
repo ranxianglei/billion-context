@@ -30,7 +30,7 @@ import { createCore, createInitialState, defaultConfig, type CoreMessage } from 
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import type { Session } from "../src/session.ts";
 

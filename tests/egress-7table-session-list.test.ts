@@ -26,7 +26,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 
 function openStore(dir: string): InstanceType<typeof SessionStore> {
     const s = new SessionStore({ enabled: true, dir, debounceMs: 60000 });

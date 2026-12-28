@@ -28,7 +28,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EgressInvariantFaultError, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { reasoningBlankRidsFromRefs } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";

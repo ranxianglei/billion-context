@@ -44,7 +44,7 @@ import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap 
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, recordEgressFoldDelta } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { syncCarrierRidsFromLedger } from "../src/session.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";

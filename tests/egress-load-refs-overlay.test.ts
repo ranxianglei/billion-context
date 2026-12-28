@@ -34,7 +34,7 @@ import { assignRefs, createInitialState, emptyRefMap, type CoreMessage } from "a
 import type { BiliMessage } from "acp-kernel/wire";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 
 type Db = SqliteDatabase;

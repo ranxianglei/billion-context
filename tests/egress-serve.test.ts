@@ -15,7 +15,7 @@ import { coreToOpenai, type BiliMessage } from "acp-kernel/wire";
 import { hardenOpenaiAssistantContent, systemToUser } from "../src/util.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { serveOpenaiOutbound } from "../src/server/lane-converters.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";

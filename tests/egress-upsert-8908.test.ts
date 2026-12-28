@@ -33,7 +33,7 @@ import {
     type UpdateOp,
     type DeleteOp,
 } from "../src/storage/egress-state.ts";
-import { isTagOnlyU } from "../src/storage/egress-view.ts";;
+import { isTagOnlyU } from "../src/storage/egress-view.ts";
 import { createSession, syncCarrierRidsFromLedger } from "../src/session.ts";
 import type { CompressionBlock } from "acp-kernel";
 

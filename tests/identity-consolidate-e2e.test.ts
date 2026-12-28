@@ -60,7 +60,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";

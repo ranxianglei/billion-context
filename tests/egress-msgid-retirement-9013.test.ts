@@ -30,7 +30,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { buildFoldOps, upsertEgressRows, egressAppendTurn, egressStateRead, egressStateView, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { recordEgressTurnDelta, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-9013-hermetic-"));

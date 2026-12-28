@@ -833,9 +833,11 @@ function recordEgressTurnCore(args: EgressRecordArgs): EgressViewRow[] {
     // would hide a caller bug behind a byte-legal op — no-fallback rule) and
     // does NOT re-derive anything: it rejects, with the same verdict the
     // ledger replay would reach ("duplicate row id"), but before any byte is
-    // stamped and with the verdict named. D legs resolve first, so a re-anchor
-    // delete-then-recreate of the same rid is a legal I. rid 0 (the system
-    // sentinel) is exempt — the store owns that row.
+    // stamped and with the verdict named. D legs resolve first (egressReplay's
+    // sequential semantics), so a same-batch delete empties the rid for THIS
+    // check; whether a spent rid may ever be re-issued is the store's one-shot
+    // call (egress-state.ts), not this check's. rid 0 (the system sentinel)
+    // is exempt — the store owns that row.
     {
         const liveRids = new Set<number>();
         for (const row of prev) if (typeof row.rid === "number" && row.rid !== 0) liveRids.add(row.rid);

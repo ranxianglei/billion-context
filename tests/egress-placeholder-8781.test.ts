@@ -12,7 +12,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 import { recordEgressTurnDelta, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { buildEgressViewRows } from "../src/storage/egress-view.ts";;
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { renderCoreId, elementOfCore } from "../src/msgid-pin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 

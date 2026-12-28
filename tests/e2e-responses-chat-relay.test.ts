@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";;
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startChatRelay } from "./e2e/chat-relay.ts";

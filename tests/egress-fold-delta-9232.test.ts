@@ -28,7 +28,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, recordEgressFoldDelta, buildFoldDeltaOps, stampEgressOpCitations, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { buildEgressViewRows, isTagOnlyU } from "../src/storage/egress-view.ts";;
+import { buildEgressViewRows, isTagOnlyU } from "../src/storage/egress-view.ts";
 import { buildFoldOps, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
 import { ingressEgressRows, reasoningBlankRidsFromRefs, egressTruncationRids, foldReasoningReclaimRids } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";

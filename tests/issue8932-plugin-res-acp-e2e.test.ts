@@ -16,7 +16,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";;
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
 import { HANDOFF_REPLY_MAX_BYTES } from "../src/server/handoff-response.ts";
 import { ANCHOR_TAG_STRIP_RE } from "../src/server/egress-anchor.ts";
 

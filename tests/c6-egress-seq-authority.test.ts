@@ -54,7 +54,7 @@ import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persi
 import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { buildEgressViewRows } from "../src/storage/egress-view.ts";;
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";

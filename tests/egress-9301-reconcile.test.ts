@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import type { CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
-import { planEgressTurn } from "../src/server/egress-turn-planner.ts";;
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { assembleIncrementalView, EGRESS_LAST_ANCHOR_KEY } from "../src/server/egress-incremental.ts";
 import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";

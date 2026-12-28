@@ -30,7 +30,7 @@ import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { egressBlockAppend, egressBlockView, EgressBlockCorruptError, type EgressBlockOp, type EgressBlockSnapshot, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import { EGRESS_SYSTEM_MSGID, recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { buildEgressViewRows } from "../src/storage/egress-view.ts";;
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-fold-hermetic-"));

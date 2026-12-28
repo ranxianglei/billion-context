@@ -29,7 +29,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, recordEgressGenerationOrphan, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { egressEchoContentEq } from "../src/storage/egress-view.ts";;
+import { egressEchoContentEq } from "../src/storage/egress-view.ts";
 import { EgressIdentityFaultError } from "../src/storage/egress-state.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
