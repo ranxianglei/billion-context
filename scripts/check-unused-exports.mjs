@@ -127,10 +127,10 @@ const WAIVERS = new Map([
     // #9609 plan/record split: EgressTurnPlanArgs names the planner leg's
     // input, EgressRecordArgs the record leg's resolved batch; callers
     // (egress-lane-io.ts, tests/) consume them through the EXPORTED
-    // planEgressTurn/recordEgressTurn parameter types, and both signatures
-    // need the names for declaration emit — same pattern as #6003
-    // egress-transforms above. Remove when either type gains a nominal
-    // cross-file import.
+    // planEgressTurn/recordEgressTurn parameter types — same pattern as
+    // #6003 egress-transforms above: keep the exports so the plan/record
+    // contract stays nameable at its definition site. Remove when either
+    // type gains a nominal cross-file import.
     ["src/storage/egress-record.ts", new Set(["EgressTurnPlanArgs", "EgressRecordArgs"])],
     // #8732 review lane: IdRun is the element-run id shape returned by the
     // EXPORTED runsOfIds(); stage0.ts and tests/opencode2-run-seam.test.ts

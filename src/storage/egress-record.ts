@@ -1565,9 +1565,10 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
 
     // #9609: hand-off to the record leg — a NEW field on EgressTurnPlanArgs
     // must be threaded through this return AND declared on EgressRecordArgs,
-    // or the record leg silently never sees it (tsc will not catch the
-    // omission: the return type only requires the fields RecordArgs
-    // declares). Keep the three in sync: PlanArgs / this return / RecordArgs.
+    // or the record leg silently never sees it (tsc only enforces the
+    // fields RecordArgs declares — a field left OPTIONAL there, or
+    // threaded via a spread, drops silently). Keep the three in sync:
+    // PlanArgs / this return / RecordArgs.
     return {
         store,
         sessionId,
