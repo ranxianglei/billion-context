@@ -209,6 +209,7 @@ export function bookEgressCompressFold(args: {
     // state invariant "no outbound-only turn-separator ids in coverage"
     // self-enforcing here instead of trusting the call ordering, against a
     // future refactor that moves the scrub back to post-clone.
+    scrubTurnSeparatorIds(session.state.blocks);
     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
     // #9362: complete the fold's reasoning-reclaim declaration —
     // every reasoning rid the delta carries, not just the ones the
