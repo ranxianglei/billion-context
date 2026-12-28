@@ -57,7 +57,6 @@ function makeTestOptions(port: number, upstream: string, extra: Partial<ProxyOpt
         autoUpdate: false,
         mitm: { enabled: false, domains: [] },
         promptCache: { routing: "disabled" },
-        stableSystemAnchor: true,
         compress: {
             injectTool: true,
             injectNudge: true,

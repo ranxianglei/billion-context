@@ -8,7 +8,7 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, egressIncrementalPassEligible, egressSpliceKernelView, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityProbe, egressIncrementalPassEligible, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -49,29 +49,25 @@ test("recoverEgressBase: healthy flow returns the current point (no degrade, no 
     }
 });
 
-test("recoverEgressBase: an unreplayable tail walks back to the newest healthy point and truncates past it", () => {
+test("recoverEgressBase: an unreplayable tail hard-fails to null (walk-back recovery removed, pending redesign)", () => {
     const H = open();
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
-        // damage the newest point so the serving read notices AND the
-        // full-history replay fails: the newest flow row (op_seq 3 = m2's
-        // I op — op_seq is the dense op page; the message number is the rid
-        // column) gets a payload that does not parse, and a stray
-        // state row without an I twin forces the read onto the rebuild path
+        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
+        recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
+        // damage the newest point so the serving read notices the corruption:
+        // the newest flow row (op_seq 3 = m2's I op) gets a payload that does
+        // not parse, and a stray state row without an I twin forces the read
+        // onto the rebuild path. The full-table-read machinery (walk back to the
+        // newest healthy point, truncate past it, re-materialize the state) was
+        // removed in d245355bf pending a redesign; recoverEgressBase now
+        // hard-fails to null so the caller latches and never serves client bytes
+        // over a log it cannot replay.
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND op_seq = 3`).run('{"x":1}', S);
         H.db.prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 9)`).run(S);
         const got = recoverEgressBase(H.store, S);
-        assert.ok(got !== null);
-        assert.equal(got.degraded, true);
-        assert.equal(got.seq, 2, "newest healthy point = before the corrupt row");
-        assert.equal(got.truncated, 1, "the corrupt row was removed from the flow; the state is re-materialized from the surviving prefix");
-        assert.equal(H.store.egressStateMaxSeq(S), 2, "flow max collapsed to the healthy point");
-        const stateIds = (H.db.prepare(`SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY pos`).all(S) as { msgid: string }[]).map((r) => r.msgid);
-        assert.deepEqual(stateIds, ["egress-system", "m1"], "the state is re-materialized clean — the ghost is gone");
-        // healthy replay still works and records can continue after recovery
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: got.view, conversation: [M("m1", TAG(1) + "alpha"), M("m3", TAG(2) + "gamma")], systemText: "sys", nowMs: 3 });
-        assert.equal(view.length, 3, "system + m1 + m3 after recovery");
+        assert.equal(got, null, "an unreplayable tail returns null — the caller hard-fails and latches; walk-back recovery was removed pending a redesign (d245355bf)");
+        // nothing is truncated — the corrupt rows stay for the operator
+        assert.equal(H.store.egressStateMaxSeq(S), 3, "nothing truncated — the corrupt rows remain for the operator");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
@@ -478,17 +474,4 @@ test("egressSwapConsume: all three branches (#9160)", () => {
     // tailFrom undefined on a byte-swap degrades to -1 (full pass).
     const noBoundary = egressSwapConsume({ swappedCore: [tail], tailFrom: undefined, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
     assert.equal(noBoundary.egTailFrom, -1);
-});
-
-test("egressSpliceKernelView: reattaches the untouched seed only when incremental (#9160)", () => {
-    const renderMsgs = [M("u1", "seed-1"), M("u2", "seed-2"), M("u3", "tail-3")];
-    const turnMessages = [M("u3-out", "tail-3 processed")];
-    // incremental: seed prefix [0,2) + the kernel's tail output.
-    const spliced = egressSpliceKernelView(renderMsgs, 2, true, turnMessages);
-    assert.equal(spliced.length, 3);
-    assert.equal(spliced[0].id, "u1");
-    assert.equal(spliced[1].id, "u2");
-    assert.equal(spliced[2].id, "u3-out", "the tail slot carries the kernel output");
-    // non-incremental: the kernel output passes through untouched.
-    assert.equal(egressSpliceKernelView(renderMsgs, 2, false, turnMessages), turnMessages);
 });

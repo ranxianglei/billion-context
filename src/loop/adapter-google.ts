@@ -2,7 +2,7 @@ import type { CoreMessage } from "acp-kernel";
 import { coreToGoogle } from "acp-kernel/wire";
 import type { GooglePart } from "acp-kernel/wire";
 import { buildVisibilityMarker } from "./core.js";
-import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilterGated } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
@@ -20,7 +20,7 @@ const PROXY_TOOL_SET = new Set([
     // here or their chunks raw-replay to the client as "real" calls. acp_cache
     // had the same gap before this change.
     "acp_retire", "acp_restore", "acp_rewrite", "acp_cache",
-    "acp_retrieve", "acp_rule", "acp_read_original_image",
+    "acp_rule", "acp_read_original_image",
     "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
 ]);
 
@@ -464,10 +464,9 @@ function createTurnBleedBreaker(): {
 
 export function createGoogleAdapter(
     requestBody: Record<string, unknown>,
-    clientSystem?: string,
     absorbName?: string,
     model?: string,
-    notes?: string[],
+    flowSystem: string = "",
 ): CompressLoopAdapter {
     // Gemini carries the model in the URL path, not the body, so the server
     // hands it in; the body lookup only covers hand-built requests.
@@ -495,11 +494,8 @@ export function createGoogleAdapter(
     };
 
     return {
-        buildRequest(coreMessages, systemPrompt, body) {
+        buildRequest(coreMessages, body) {
             const contents = coreToGoogle(coreMessages, { model: modelVersion });
-            if (notes && notes.length > 0) {
-                for (const text of notes) contents.push({ role: "user", parts: [{ text }] });
-            }
             const rebuilt: Record<string, unknown> = { ...body, contents };
             // The model lives in the URL path, `alt=sse` in the query, and the
             // output cap in generationConfig.maxOutputTokens — a body carrying
@@ -507,10 +503,12 @@ export function createGoogleAdapter(
             delete rebuilt.model;
             delete rebuilt.stream;
             delete rebuilt.max_tokens;
-            const parts = [clientSystem, systemPrompt]
-                .filter((p): p is string => typeof p === "string" && p.length > 0)
-                .map((text) => ({ text }));
-            if (parts.length > 0) rebuilt.systemInstruction = { parts };
+            // #9229/#9376: flow-table authority — the system head renders as
+            // the single systemInstruction part the steady wire sent
+            // (byte-identical head across main and fold round, #6922 seam
+            // parity). No dynamic fallback: "" (the table's truth: no system)
+            // leaves the request without one.
+            if (flowSystem.length > 0) rebuilt.systemInstruction = { parts: [{ text: flowSystem }] };
             return rebuilt;
         },
 
@@ -537,7 +535,7 @@ export function createGoogleAdapter(
             const requestText = JSON.stringify(requestBody);
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
-                    createTagEchoFilter((snippet, duringDrain) => {
+                    createTagEchoFilterGated((snippet, duringDrain) => {
                         const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
                         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }, (snippet) => {

@@ -275,3 +275,44 @@ test("v2: the conversation sentinel is a MAIN turn, not a side request", async (
         await h.close();
     }
 });
+
+test("the dsh adapter's x-deepseek-harness-compact header declares a compaction on the pipeline lane", async () => {
+    const h = await harness();
+    try {
+        // dsh's llm adapter stamps x-deepseek-harness-compact: 1 whenever the
+        // dispatch purpose is compaction (stable across 0.2.x → 0.4.0). The
+        // pipeline lane reads it as a DECLARED compaction even when the
+        // instruction text is untracked and no purpose header is present —
+        // the #6880 identification no longer depends on any instruction wording.
+        const body = { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: MAIN_SYSTEM }, { role: "user", content: "old work" }, { role: "assistant", content: "ok" }, { role: "user", content: "Please compress the prior conversation into a handoff for the next model." }] };
+        const resp = await h.send("conv9", body, { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv9", "x-deepseek-harness-compact": "1" });
+        const r = { status: resp.status, body: (await resp.json()) as Record<string, unknown> };
+        assert.equal(r.status, 422, "the declared header refuses like the purpose twin");
+        const err = r.body?.error as { code?: string };
+        assert.equal(err?.code, "dsh_compaction_refused");
+        assert.equal(h.forwarded.length, 0, "the refused call never reaches the upstream");
+    } finally {
+        await h.close();
+    }
+});
+
+test("the x-deepseek-harness-compact header declares a compaction on the pipeline lane even WITHOUT the x-bili-plugin marker", async () => {
+    const h = await harness();
+    try {
+        // Trust asymmetry, pinned deliberately: the #6880 purpose header only
+        // counts behind the x-bili-plugin marker (it can flip the lane, so it
+        // keeps the trust gate), while the adapter's compact header is a pure
+        // declaration — the worst case of a forgery is the sender 422-ing its
+        // OWN request. It must also cover dsh's agentless callers (#2709's
+        // core scenario), which carry no plugin marker at all.
+        const body = { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: MAIN_SYSTEM }, { role: "user", content: "old work" }, { role: "assistant", content: "ok" }, { role: "user", content: "Please compress the prior conversation into a handoff for the next model." }] };
+        const resp = await h.send("conv10", body, { "x-deepseek-harness-compact": "1" });
+        const r = { status: resp.status, body: (await resp.json()) as Record<string, unknown> };
+        assert.equal(r.status, 422, "the markerless declared call still refuses on the pipeline lane");
+        const err = r.body?.error as { code?: string };
+        assert.equal(err?.code, "dsh_compaction_refused");
+        assert.equal(h.forwarded.length, 0, "the refused call never reaches the upstream");
+    } finally {
+        await h.close();
+    }
+});

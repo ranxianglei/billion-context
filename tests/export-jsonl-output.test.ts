@@ -18,15 +18,14 @@ function session(): Session {
     return {
         id: "jsonl-output", meta: { title: "Export output", protocol: "responses" },
         stats: { requests: 1, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 0,
-            cacheSamples: 0, lastInputTokens: 10, contextTokens: 10, compressCreditTokens: 0,
-            retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-        metadata: {}, createdAt: 1, lastSeen: 2, state: createInitialState(), pendingRetrievals: [],
+            cacheSamples: 0, lastInputTokens: 10, contextTokens: 10, compressCreditTokens: 0 },
+        metadata: {}, createdAt: 1, lastSeen: 2, state: createInitialState(),
         blockContents: new Map(), inFlight: 0, persisted: false, lastMessagesFolded: false,
         lastMessages: [{ id: "message", role: "user", contentType: "text", text: "original prompt" }],
     };
 }
 
-for (const mode of ["legacy", "full"]) {
+for (const mode of ["full"]) {
     test(`JSONL output writes exactly the exported records in ${mode} storage`, async () => {
         const previous = process.env.BILI_STORAGE_UNIFIED;
         process.env.BILI_STORAGE_UNIFIED = mode;

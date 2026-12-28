@@ -18,12 +18,17 @@ import {
 import { log as loggerLog } from "./logger.js";
 import { METADATA_CANONICAL_SYS_FP, METADATA_FOLD_COVERAGE, METADATA_LAST_RESPONSES_MODE, METADATA_SYSTEM_FP } from "./fold-reconcile.js";
 import { clearPostRebuildAnchor, markDirty, type Session } from "./session.js";
-import { isForeignMembership } from "./request-membership.js";
 import { billInputUsage } from "./billing.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./util.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
+import { emitProxyState } from "./proxy-state.js";
+
+// #9413: warn-once per session for last-resort emit failures (the settlement
+// guard in settleUsageReport); bounded with clear-on-full, the same
+// discipline as the storage-side warn-once.
+const proxyEmitWarned = new Set<string>();
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
@@ -2122,21 +2127,8 @@ export function settleUsageReport(
         session.stats.inputTokens += s.total;
         // #4899: USD spend ledger — input/cache-read/cache-write billed at the
         // per-request stamped price, in lockstep with the token counters above
-        // (foreign #4805 payloads bill too: the tokens were really spent, the
-        // gate only protects this conversation's anchor family).
+        // (foreign payloads bill too: the tokens were really spent).
         billInputUsage(session, { total: s.total, cached: s.reportedCached, creation: s.creation });
-        // #4805: id-membership gate — a report produced by a request whose
-        // message ids do not join this session's known id family is foreign
-        // billing data under a colliding session key (auxiliary host personas
-        // stamp the host conversation id on their own tiny payloads). It
-        // still counts toward cumulative usage, but it is not this
-        // conversation's truth and must not touch the anchor family. Abstain
-        // paths (no evidence / first turns / #2821 re-mints) settle exactly
-        // as before: the gate only ever refuses the clearly-foreign.
-        if (isForeignMembership(session.transient?.requestMembership)) {
-            const m = session.transient!.requestMembership!;
-            loggerLog("info", `[${session.id}] [membership] usage sample (total=${s.total}) refused anchor write: its request did not carry the conversation's latest message id (needle=${m.needle ?? "-"}) — foreign payload under a shared session id (#4805)`);
-        } else {
         // Net out this turn's compress credit: the post-compress re-request
         // re-sends the unfolded history, so its usage report over-reports the
         // context the NEXT request will actually carry (see stream.ts applyRanges).
@@ -2235,7 +2227,6 @@ export function settleUsageReport(
         // re-arms both in one event).
         delete session.stats.overflowArmTokens;
         delete session.stats.overflowArmCompletionReserve;
-        }
     }
     // #1933 F1: roll the pending pair forward to the current turn's value —
     // it will be consumed by the NEXT report (or cleared when the lane
@@ -2287,6 +2278,22 @@ export function settleUsageReport(
             const stats = usageStatsJson(led);
             if (stats !== null && usageStatsSink) {
                 try { usageStatsSink(session.id, stats); } catch { /* the stream is truth — the stats row degrades, never the request */ }
+            }
+        }
+        // #9413: this settlement just refreshed the usage anchor (and any
+        // self-heal transition rides along) — snapshot the proxy-owned state
+        // for restart survival. Same degradation class as the stats row:
+        // the live session is truth, the derived snapshot never gates the
+        // request.
+        try { emitProxyState(session); } catch (err) {
+            // #9413: last-resort guard — a throw from the seam or the sink
+            // closure (a future refactor) must never break the settlement,
+            // but must not vanish either: warn once per session, keyed apart
+            // from the storage-side warn-once so the two never double-fire.
+            if (!proxyEmitWarned.has(session.id)) {
+                if (proxyEmitWarned.size >= 4096) proxyEmitWarned.clear();
+                proxyEmitWarned.add(session.id);
+                loggerLog("warn", `[${session.id}] proxy-state emit failed (${err instanceof Error ? err.message : String(err)}) — the live session keeps the truth; the snapshot row degrades until a successful settle (#9413)`);
             }
         }
         emitUsageEvents(session, usageEvents);

@@ -1,10 +1,10 @@
-import type * as http from "node:http";
 import type { BiliMessage } from "acp-kernel/wire";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
 import { listSessions, type Session } from "../session.js";
 import { loadConfigFile } from "../config.js";
 import { resolveSnapshotShadow } from "../knobs.js";
+import type * as http from "node:http";
 import { createHash } from "node:crypto";
 
 /**

@@ -200,7 +200,7 @@ test("a retried parse in the same logical round clears the previous attempt's ma
 });
 
 test("legacy error completion does not report a previously observed custom stop", async () => {
-    const adapter = createAnthropicAdapter({}, undefined, undefined, "completion");
+    const adapter = createAnthropicAdapter({}, undefined, "completion");
     await render(adapter, textRound("stop_sequence", "<OLD>"));
     assert.deepEqual(terminal(adapter.emitError("upstream failed").toString("utf8")), { stop_reason: "end_turn", stop_sequence: null });
 });

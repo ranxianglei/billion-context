@@ -1,5 +1,3 @@
-import type { MessageContentStore } from "./content-store.js";
-
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
 export type MessageContentType =
@@ -208,10 +206,6 @@ export interface CompressionStats {
   compressionCount: number;
   /** Cumulative tokens reclaimed by absorb (instant tool-result hiding). Optional for pre-absorb persisted states. */
   absorbedTokens?: number;
-  /** Cumulative messages stored in the CCR content store. Optional for pre-CCR persisted states. */
-  storedCount?: number;
-  /** Cumulative successful acp_retrieve calls. Optional for pre-CCR persisted states. */
-  retrievalCount?: number;
 }
 
 /** View-latch entry shape (#3939 ⑤) — see CompressionState.viewLatches. */
@@ -291,23 +285,6 @@ export interface RulesConfig {
   enabled?: boolean;
   maxRules?: number;
   maxRuleChars?: number;
-}
-
-export interface CcrConfig {
-  enabled: boolean;
-  /** Model-facing retrieve tool name (adapters may rename, e.g. acp_retrieve). */
-  toolName: string;
-  /** Only tool results >= this many tokens are stored + replaced. 0 = all. */
-  minToolTokens: number;
-  /** Tool-name patterns (glob suffix allowed) never CCR-stored, independent of protectedTools. */
-  excludeTools: string[];
-  /** Max characters for the placeholder's head/command preview. */
-  maxHeadChars: number;
-  /** Retrieved originals below this many tokens are inlined into the
-   *  acp_retrieve tool result; at/above it they are exported to a file under
-   *  the host-provided export dir (pointer rides the tool result). Default
-   *  4000 (RETRIEVE_INLINE_TOKENS_DEFAULT). */
-  retrieveInlineTokens?: number;
 }
 
 export interface CompressionState {
@@ -423,8 +400,7 @@ export interface CompressionState {
    *  per-feature: every transform output is latched at first application and
    *  replays until the next successful fold (applyCompression resets the
    *  whole map — the refresh rides the fold's own history rewrite); new or
-   *  edited messages (new ref) latch fresh at their arrival boundary. ccr
-   *  needs no latch (replace-once-at-arrival, byte-stable by design #1460).
+   *  edited messages (new ref) latch fresh at their arrival boundary.
    *  Entry: text=null = passthrough (source bytes stand); text=string =
    *  transformed bytes; hidden=true = dropped from the view. Optional:
    *  absent until the first latched transform. */
@@ -578,6 +554,13 @@ export interface Config {
    *  rid-channel identity violation and fails loud. Unset/false = tripwire
    *  dormant (ledgerSeq may still ride h_ rows off the egress plane). */
   egressPlaneOn?: boolean;
+  /** Host-declared (#9235): disable emergency truncation on THIS feed WITHOUT
+   *  arming the tripwires. For plane feeds whose messages are not stamped at
+   *  source — e.g. the round-2 re-render, which may carry pre-upgrade log rows
+   *  the #9029 tripwire would fail loud on. The ruling "the egress plane never
+   *  emergency-truncates" is session-level; the main-lane paths declare
+   *  egressPlaneOn (node gate + tripwires), this is the node-only lever. */
+  emergencyTruncateDisabled?: boolean;
   // young→old promotion after N survivals (drives merge-blocks). Age-based
   // deactivation is GONE — blocks are never dropped for being old.
   promotionThreshold: number;
@@ -594,6 +577,16 @@ export interface Config {
    *  it (billion-context#2970). Unset = bare-name only (byte-identical to
    *  before). Must be pure and cheap: runs once per message per pass. */
   isCompressTool?: (toolName: string) => boolean;
+  /** #9176: reasoning-blank — the kernel-side twin of the host's #651
+   *  reasoning-drop. When `enabled`, blank (text -> "") the reasoning runs
+   *  attached to CLOSED `compress` turns (and, with `tail`, any closed round),
+   *  so the reclaim rides with the kernel output instead of a host post-pass.
+   *  A round is closed on round evidence: the compress tool-result arrived and
+   *  at least one message exists after it. Blanked messages stay in the view
+   *  (empty text) — unlike the host's drop, which removed them. The host gates
+   *  `enabled` per-request (strict-echo + signed-thinking are host-side signals
+   *  the kernel codec does not fully carry). Unset = pass dormant. */
+  reasoningBlank?: { enabled?: boolean; threshold?: number; tail?: boolean };
   /** Host-declared message-level hard protection (billion-context#2419):
    *  when set, ANY message for which the predicate returns true is excluded
    *  from compression exactly like a protectedTools hit — BLOCKED ref in
@@ -672,8 +665,6 @@ export interface Config {
   blockOps?: BlockOpsConfig;
   /** Persistent acp_rule reminders (see rules.ts). Absent/disabled = feature off. */
   rules?: RulesConfig;
-  /** Lossless content-cached retrieval for oversized tool results (see ccr.ts). Absent/disabled = feature off. */
-  ccr?: CcrConfig;
   messageFilters?: import("./filter/types.js").MessageFiltersConfig;
 }
 
@@ -883,10 +874,11 @@ export interface ProcessTurnResult {
   /** Set when emergency truncation ran at/above its threshold but reclaimed
    *  nothing — hosts should warn-log this (it was silent before, #300). */
   truncationSkipped?: string;
-  /** Per-session content store after this turn (pass back as input.contentStore
-   *  next turn and persist via the host's own mechanism). Always present;
-   *  empty until CCR stores something. */
-  contentStore: MessageContentStore;
+  /** #9176: refs (mNNNNN) of reasoning messages the reasoning-blank node blanked
+   *  this turn. The host fold booking maps these to rids and hands them to
+   *  recordEgressTurn so the frozen-row U ops the blanking produces are exempted
+   *  from the armed U-gate. Undefined when the node was disabled or blanked none. */
+  reasoningBlankRefs?: string[];
 }
 
 export interface StatusReport {

@@ -160,14 +160,16 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
             assert.equal(r.status, 200, `plugin tool channel fold -> ${r.status}: ${lastFoldText.slice(0, 300)}`);
             await settle();
         };
-        // #8751: "" rows are server-side capture replies (recorded at generation
-        // time in every mode), not client conversation — exclude from the live set.
-        const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.msgid !== "egress-system" && v.msgid !== "").map((v) => v.msgid);
-        const expectLive = (expected: string[], label: string): void => {
+        // #8804: under the egress plane the row identity is the server-issued rid,
+        // NOT the host biliMsgIds (those are a legacy carrier and are no longer
+        // pinned). "" msgid rows are server-side capture replies; direction "req"
+        // rows are the client conversation. Track the live set by rid.
+        const live = () => (store!.egressOpLogStore()?.egressStateView(SID) ?? []).filter((v) => v.direction === "req" && v.type !== "system").map((v) => v.rid).filter((r): r is number => r !== undefined).sort((a, b) => a - b);
+        const expectLive = (expected: number[], label: string): void => {
             const now = live();
             const missing = expected.filter((id) => !now.includes(id));
             const extra = now.filter((id) => !expected.includes(id));
-            assert.deepEqual(missing, [], `${label}: missing ids (live: ${now.join(",")})`);
+            assert.deepEqual(missing, [], `${label}: missing rids (live: ${now.join(",")})`);
             assert.deepEqual(extra, [], `${label}: undeleted rows (live: ${now.join(",")})`);
         };
         const switchLines = (mark: number): string[] => logs.slice(mark).filter((l) => l.includes("[lane-switch]") && l.includes(SID));
@@ -175,9 +177,13 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
 
         const short: Array<{ role: string; content: string }> = [];
         for (let i = 0; i < 4; i++) short.push({ role: i % 2 ? "assistant" : "user", content: `short ${i}: ${"a".repeat(1500)}` });
-        // F7 (review): one image rides the whole switch round — a host-side
-        // canary that the media sidecar re-renders natively on every wire:
-        // anthropic image block -> responses input_image -> chat image_url.
+        // One image rides the whole switch round. The F7 host->wire passthrough
+        // canary that asserted native re-render on every wire was retired with the
+        // passthrough sidecars themselves — image delivery is file-first now (see
+        // src/image-restore.ts: the model opens a host-readable path with its read
+        // tool; no per-protocol inline-image rendering), so the inline-image
+        // assertions below are dropped; the image message still rides the
+        // conversation (it is just not re-rendered inline on the wire).
         const IMG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         const long: Array<{ role: string; content: string }> = [];
         for (let i = 0; i < 30; i++) long.push({ role: i % 2 ? "assistant" : "user", content: `long ${i}: ${"x".repeat(500)} ${MARKERS.join(" ")}` });
@@ -188,24 +194,28 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         const r1 = await post("/v1/chat/completions", { model: MA, stream: false, max_tokens: 1024, messages: short, biliMsgIds: ["c0", "c1", "c2", "c3"] });
         assert.equal(r1.status, 200, `turn 1 -> ${r1.status}: ${r1.body.slice(0, 200)}`);
         await settle();
-        expectLive(["c0", "c1", "c2", "c3"], "after turn 1");
+        // c0..c3 = rids 1..4 (system row is sentinel rid 0).
+        expectLive([1, 2, 3, 4], "after turn 1");
 
         // ---- turn 2: 30 long marker-bearing d-messages --------------------
         const r2 = await post("/v1/chat/completions", { model: MA, stream: false, max_tokens: 1024, messages: [...short, ...long], biliMsgIds: ["c0", "c1", "c2", "c3", ...long.map((_, i) => `d${i}`)] });
         assert.equal(r2.status, 200, `turn 2 -> ${r2.status}: ${r2.body.slice(0, 200)}`);
         const turn2Body = lastUpstreamBody;
         await settle();
-        expectLive(["c0", "c1", "c2", "c3", ...long.map((_, i) => `d${i}`)], "after turn 2");
+        // c0..c3 = rids 1..4, d0..d29 = rids 6..35 (rid 5 is turn 1's reply row,
+        // direction "res", not in the client live set).
+        expectLive([1, 2, 3, 4, ...Array.from({ length: 30 }, (_, i) => i + 6)], "after turn 2");
         assert.equal(switchLines(0).length, 0, `model-only stays silent (no lane-switch lines: ${switchLines(0)})`);
 
         // ---- FOLD 1: d0..d14 (flow [6,20]) via the plugin channel ---------
         const refs2 = refsByMarkers(lastUpstreamBody, ["long 0: ", "long 14: "]);        assert.ok(refs2.get("long 0: ") && refs2.get("long 14: "), `refs for the fold ends rendered on the upstream body`);
         const m1 = switchMark();
         await fold(refs2.get("long 0: ")!, refs2.get("long 14: ")!, "pre-switch fold", summaryText("d0..d14"));
-        const peekBlocks = (): Array<{ blockId: string; startSeq?: number; endSeq?: number }> =>
-            (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; startSeq?: number; endSeq?: number }>;
-        const kf1 = peekBlocks().find((b) => b.startSeq === 6 && b.endSeq === 20);
-        assert.ok(kf1, `fold 1 attested [6,20] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => [b.startSeq, b.endSeq]))}) | fold resp: ${lastFoldText.slice(0, 500)} | logs: ${logs.filter((l) => /fold|compress|block|ingest|egress|ref|stamp/i.test(l)).slice(-16).join(" | ").slice(0, 2500)}`);
+        const peekBlocks = (): Array<{ blockId: string; coveredRanges?: Array<{ start: number; end: number }> }> =>
+            (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; coveredRanges?: Array<{ start: number; end: number }> }>;
+        const envOf = (b: { coveredRanges?: Array<{ start: number; end: number }> }): [number, number] => { const cr = b.coveredRanges ?? []; return cr.length === 0 ? [-1, -1] : [Math.min(...cr.map((r) => r.start)), Math.max(...cr.map((r) => r.end))]; };
+        const kf1 = peekBlocks().find((b) => envOf(b)[0] === 6 && envOf(b)[1] === 20);
+        assert.ok(kf1, `fold 1 attested [6,20] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => b.coveredRanges))}) | fold resp: ${lastFoldText.slice(0, 500)} | logs: ${logs.filter((l) => /fold|compress|block|ingest|egress|ref|stamp/i.test(l)).slice(-16).join(" | ").slice(0, 2500)}`);
         console.log(`  ✓ fold 1 (pre-switch) attested [6,20]`);
 
         // ---- turn 3: THE SWITCH — anthropic wire + model B, post-fold view -
@@ -223,8 +233,10 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         assert.equal(r3.status, 200, `switch turn (anthropic, MB) -> ${r3.status}: ${r3.body.slice(0, 300)}`);
         const turn3Body = lastUpstreamBody;
         await settle();
-        expectLive(["c0", "c1", "c2", "c3", "s0", "im0", ...tail.map((_, i) => `d${15 + i}`), "z0"], "after the switch turn (D-ops deleted d0..d14, c0..c3 survived fold 1)");
-        assert.ok(turn3Body.includes(`"type":"image"`) && turn3Body.includes(IMG_B64), `the image re-rendered natively on the anthropic wire (upstream body excerpt: ${turn3Body.slice(0, 200)})`);
+        // fold 1 retired d0..d14 (rids 6..20); c0..c3 (rids 1..4) survived; the
+        // switch turn adds s0/im0/z0 (rids 37/38/39) and re-binds d15..d29 (rids
+        // 21..35) to their existing rows.
+        expectLive([1, 2, 3, 4, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39], "after the switch turn (D-ops deleted d0..d14, c0..c3 survived fold 1)");
         assert.ok(r3.body.includes("MARKERS: 12"), `all 12 markers physically reached the anthropic wire (${r3.body.slice(0, 120)})`);
         const ls2 = switchLines(m2);
         assert.equal(ls2.length, 1, `exactly one [lane-switch] line for the switch turn: ${ls2}`);
@@ -236,8 +248,8 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         const refs3 = refsByMarkers(turn2Body, ["short 0: ", "short 3: "]);
         assert.ok(refs3.get("short 0: ") && refs3.get("short 3: "), `refs for c0..c3 rendered on the ANTHROPIC upstream body`);
         await fold(refs3.get("short 0: ")!, refs3.get("short 3: ")!, "post-switch fold", summaryText("c0..c3"));
-        const kf2 = peekBlocks().find((b) => b.startSeq === 1 && b.endSeq === 4);
-        assert.ok(kf2, `fold 2 (on pre-switch rows, post-switch lane) attested [1,4] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => [b.startSeq, b.endSeq]))}) | fold resp: ${lastFoldText.slice(0, 500)}`);
+        const kf2 = peekBlocks().find((b) => envOf(b)[0] === 1 && envOf(b)[1] === 4);
+        assert.ok(kf2, `fold 2 (on pre-switch rows, post-switch lane) attested [1,4] (kernel blocks: ${JSON.stringify(peekBlocks().map((b) => b.coveredRanges))}) | fold resp: ${lastFoldText.slice(0, 500)}`);
         console.log(`  ✓ fold 2 (post-switch, pre-switch rows) attested [1,4]`);
 
         // ---- turn 4: responses wire + model C, post-fold-2 view -----------
@@ -254,8 +266,16 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         const turn4Body = lastUpstreamBody;
         assert.equal(r4.status, 200, `second switch turn (responses, MC) -> ${r4.status}: ${r4.body.slice(0, 300)}`);
         await settle();
-        expectLive(["s1", "s0", "im0", ...tail.map((_, i) => `d${15 + i}`), "z0", "z1"], "after turn 4 (fold 2's D-ops deleted c0..c3)");
-        assert.ok(turn4Body.includes("input_image") && turn4Body.includes(IMG_B64), `the image re-rendered as input_image on the responses wire`);
+        // fold 2 covered c0..c3 (its block spans [1,4]); the switch turns added the
+        // two fold summaries (s1/s0) plus z1. NOTE: rid 1 (c0) is still live even
+        // though fold 2's span starts at [1] — c0 is the session's OPENING USER
+        // MESSAGE. The kernel's first-user pin (prune.ts #2733/#3642) keeps the
+        // opening message in every rendered view, and computeFoldDelta derives
+        // deletedIds as "input ids absent from the render output", so c0 is never in
+        // deletedIds: fold 2 deletes only c1..c3 (rids 2..4). This is the
+        // opening-message pin, NOT a "first row of any span" rule — fold 1 retired
+        // its own head (d0 = rid 6) because d0 is not the opening message.
+        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39, 41], "after turn 4 (fold 2 deleted c1..c3; c0 = opening message, first-user pin)");
         assert.ok(r4.body.includes("MARKERS: 12"), `markers survived onto the responses wire (${r4.body.slice(0, 120)})`);
         assert.equal(switchLines(m3).length, 1, `one [lane-switch] line for the second switch`);
 
@@ -275,8 +295,8 @@ test("switch + fold across three wires: exact live sets, folds before AND after 
         assert.equal(r5.status, 200, `third switch turn (back to chat) -> ${r5.status}: ${r5.body.slice(0, 300)}`);
         const turn5Body = lastUpstreamBody;
         await settle();
-        expectLive(["s1", "s0", "im0", ...tail.map((_, i) => `d${15 + i}`), "z0", "z1", "z2"], "after turn 5");
-        assert.ok(turn5Body.includes("image_url") && turn5Body.includes(IMG_B64), `the image re-rendered as image_url on the chat wire (round trip complete)`);
+        // turn 5 adds z2 (rid 43) on the chat wire; rid 1 (c0) still retained.
+        expectLive([1, ...Array.from({ length: 15 }, (_, i) => i + 21), 37, 38, 39, 41, 43], "after turn 5");
         assert.ok(r5.body.includes("MARKERS: 12"), `markers survived the round trip back to chat (${r5.body.slice(0, 120)})`);
         assert.equal(switchLines(m4).length, 1, `one [lane-switch] line for the third switch`);
         assert.equal(switchLines(0).length, 3, `exactly 3 lane-switch lines over the whole session: ${switchLines(0)}`);

@@ -7,7 +7,7 @@ import { SessionStore } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { exportSession, renderSessionJsonlFromTables, renderSessionJsonlFromSession } from "../src/export.ts";
 import { SqliteBackend } from "../src/storage/backend.ts";
-import { buildStoredPlaceholder, createInitialState } from "acp-kernel";
+import { createInitialState } from "acp-kernel";
 import { planIngest, type LegacySessionLike } from "../src/storage/ingest.ts";
 import type { Session } from "../src/session.ts";
 // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
@@ -33,7 +33,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere now resolves to the shadow DEFAULT (#2815 rollout flip);
 // this suite needs the explicit legacy baseline — per-test legs override it.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
 // `messages`); this JSONL export suite renders from the legacy unified tables,
 // so pin the plane OFF.
@@ -65,7 +65,7 @@ async function withMode<T>(mode: string, fn: () => Promise<T> | T): Promise<T> {
     } finally {
         // Restore the hermetic legacy baseline — deleting would land on the
         // shadow DEFAULT and flip later legs.
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
     }
 }
 
@@ -86,7 +86,7 @@ test("--jsonl renders from the unified tables: header, blocks, dead refs (folded
             const unified = UnifiedStore.open(path.join(dir, "folded", "index.db"));
             try {
                 assert.ok(unified.getSessionRow(session.id), "full mode must have ingested the session");
-                const lines = parseLines(await renderSessionJsonlFromTables(new SqliteBackend(unified), session.id, false));
+                const lines = parseLines(await renderSessionJsonlFromTables(new SqliteBackend(unified), session.id));
                 assert.equal(lines[0]!.type, "session");
                 assert.equal(lines[0]!.source, "unified");
                 assert.equal(lines[0]!.sessionId, session.id);
@@ -150,7 +150,7 @@ test("--jsonl includes retired (rewound) rows marked by retiredAt; live rows omi
             assert.equal(all.length, 3);
             assert.ok(all[0]!.retiredAt != null, "id-a is retired at the store level");
 
-            const lines = parseLines(await renderSessionJsonlFromTables(new SqliteBackend(store), "retired-1", false));
+            const lines = parseLines(await renderSessionJsonlFromTables(new SqliteBackend(store), "retired-1"));
             assert.equal(lines[0]!.type, "session");
             const msgsOut = lines.filter((l) => l.type === "message") as Record<string, unknown>[];
             assert.equal(msgsOut.length, 3, "the export must include the retired row (#4664)");
@@ -166,15 +166,23 @@ test("--jsonl includes retired (rewound) rows marked by retiredAt; live rows omi
     }
 });
 
-test("--jsonl falls back to the legacy tail when no index exists (deadrefs corpus)", async () => {
+test("--jsonl falls back to the legacy tail renderer when the index is unreadable (deadrefs corpus)", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jsonl-legacy-"));
     try {
         const session = await loadCorpusCase(dir, "deadrefs", "corpus-deadrefs", "anthropic");
-        const store = new SessionStore({ dir: path.join(dir, "deadrefs"), debounceMs: 1, enabled: true });
+        const store = new SessionStore({ dir: path.join(dir, "deadrefs"), debounceMs: 1, enabled: false });
         await store.writeNow(session);
         await store.flushAll(); // closes the unified handle (Windows: an open index.db blocks rmSync)
         store.cancelAll();
-        assert.ok(!fs.existsSync(path.join(dir, "deadrefs", "index.db")), "legacy dir must not grow an index");
+        // exportSession organic-imports under the unified baseline, so a merely
+        // missing index is rebuilt and served as "unified". The legacy-tail
+        // renderer is reached when the index is UNREADABLE — corrupt it to
+        // exercise that documented fallback (export.ts: the legacy-tail
+        // renderer runs "exactly like a corrupt index does").
+        for (const suffix of [".lock", ".chk", "-wal", "-shm"]) {
+            fs.rmSync(path.join(dir, "deadrefs", "index.db" + suffix), { force: true });
+        }
+        fs.writeFileSync(path.join(dir, "deadrefs", "index.db"), "this is not a sqlite database");
 
         const text = await exportSession(session.id, { dir: path.join(dir, "deadrefs"), jsonl: true });
         const lines = parseLines(text);
@@ -189,55 +197,7 @@ test("--jsonl falls back to the legacy tail when no index exists (deadrefs corpu
     }
 });
 
-test("--jsonl prefers the unified index when it exists (ccr corpus, --full dereferences CCR placeholders)", async () => {
-    await withMode("full", async () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jsonl-ccr-"));
-        try {
-            const session = await loadCorpusCase(dir, "ccr", "corpus-ccr", "responses");
-            // The ccr corpus pins the envelope (entries m00006/m00008) but its
-            // tail holds no placeholder; graft one on to exercise deref.
-            const placeholder = buildStoredPlaceholder({ ref: "m00001", kind: "file read", tokens: 5, head: "ORIGINAL HEAD", retrieveToolName: "acp_retrieve" });
-            session.lastMessages = [{ id: "msg-ccr-1", role: "user", contentType: "text", text: placeholder } as never];
-            session.contentStore = { version: 1, byHash: { h1: "THE ORIGINAL LONG TEXT" }, byRef: { m00001: { hash: "h1", rawId: "raw-1", kind: "file read", tokens: 5, chars: 22, head: "ORIGINAL HEAD" } } };
-            session.contentStoreDirty = true; // rewrite content-store.json so the disk sibling carries the graft
-            const store = new SessionStore({ dir: path.join(dir, "ccr"), debounceMs: 1, enabled: true });
-            await store.writeNow(session);
-            await store.flushAll(); // closes the unified handle (Windows: an open index.db blocks rmSync)
-            store.cancelAll();
 
-            // --full: placeholders in the tail dereference to their stored originals
-            const fullText = await exportSession(session.id, { dir: path.join(dir, "ccr"), jsonl: true, full: true });
-            const fullLines = parseLines(fullText);
-            assert.equal(fullLines[0]!.source, "unified", "index.db present + indexed → tables render");
-            const derefed = fullLines.filter((l) => l.type === "message" && (l.message as Record<string, unknown>).dereferencedFrom !== undefined);
-            assert.ok(derefed.length > 0, "ccr corpus tail holds placeholders that must dereference");
-            // every dereferenced text is non-empty
-            for (const m of derefed) assert.ok(((m.message as Record<string, unknown>).text as string).length > 0);
-
-            // without --full the placeholder ships verbatim
-            const plainText = await exportSession(session.id, { dir: path.join(dir, "ccr"), jsonl: true });
-            const plainLines = parseLines(plainText);
-            assert.equal(plainLines.filter((l) => l.type === "message" && (l.message as Record<string, unknown>).dereferencedFrom !== undefined).length, 0);
-        } finally {
-            try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* Windows: an ephemeral stray handle must not fail CI */ }
-        }
-    });
-});
-
-test("renderSessionJsonlFromSession dereferences via an injected content store", () => {
-    const session = {
-        id: "sess-jsonl-synthetic",
-        createdAt: 5,
-        lastSeen: 6,
-        meta: {},
-        stats: { requests: 1 },
-        state: { blocks: [], deadRefs: [] },
-        lastMessages: [{ id: "msg-1", role: "user", contentType: "text", text: "hello" }],
-    } as unknown as Session;
-    const lines = parseLines(renderSessionJsonlFromSession(session, false, null));
-    const msg = lines.find((l) => l.type === "message") as { message: { text: string } };
-    assert.equal(msg.message.text, "hello");
-});
 
 test("--jsonl enforces the backend selection at open time: the mysql stub fails with its documented error (#3932 review)", async () => {
     await withMode("full", async () => {

@@ -361,6 +361,14 @@ test("declared parent with NON-matching replay: no adoption, link-only fallback 
     const run = nextRunTag();
     const parentId = `${run}-parent`;
     const childId = `${run}-child`;
+    // #9438: pin the egress plane OFF for this test. It exercises the OFF-plane
+    // content-match link-only fallback (#1333/#1486): a declared fork whose replay
+    // does NOT match the parent must adopt nothing (lineage only). Under the egress
+    // plane adoption is wholesale (the rid is the identity, the declaration is
+    // authoritative), so this guard is superseded — the sibling tests above run
+    // under eg. egressPlaneGateOn() reads the env fresh per call (src/knobs.ts:980).
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const h = await startHarness();
     try {
         await growParent(h.url, run, parentId);
@@ -381,6 +389,8 @@ test("declared parent with NON-matching replay: no adoption, link-only fallback 
     } finally {
         await close(h.proxy);
         await close(h.relay);
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
     }
 });
 

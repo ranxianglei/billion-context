@@ -45,7 +45,7 @@ const mkSession = (id: string, msgs: CoreMsg[], lastSeen = 2_000): LegacySession
     lastMessages: msgs as unknown as LegacySessionLike["lastMessages"],
     lastMessagesFolded: false,
     pluginSnapshot: undefined,
-    contentStore: undefined,
+
 } as unknown as LegacySessionLike);
 
 const two = [mkMsg("m1", "one"), mkMsg("m2", "two")];

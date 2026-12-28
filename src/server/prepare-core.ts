@@ -1,60 +1,39 @@
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
-import { buildBlockOpsSystemPrompt, highestUsedIndex, renderNudgeText, viableRanges } from "acp-kernel";
+import { buildBlockOpsSystemPrompt, highestUsedIndex, renderNudgeText } from "acp-kernel";
 import { ClusterCounter, deriveCanonicalMessageId, imageMediaFingerprint, type BiliMessage } from "acp-kernel/wire";
-import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
-import { storeEffectiveBlockOps } from "../acp-block-ops.js";
-import { excludeDeadRefRanges } from "../acp-status.js";
+import { absorbToolName } from "../absorb.js";
 import { buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, withFirstSightDrain, withMarkerIntegrityNote, withProjectAttribution, withSummaryBudgetNote, withMcpDialectNote } from "../compress-tool.js";
 import type { ProxyOptions } from "../config.js";
-import { recordNudgeObservation } from "../context-analysis.js";
 import { durableMessageToolPaths, withDurableProtection } from "../durable-message-guards.js";
-import { filterDeadRanges } from "../dead-ranges.js";
-import { autoFoldEngaged, autoFoldFloor, conversationPromptSections, externalSummaryEnabled, growthFoldingArmed, messageTimestampSections } from "../external-summary-surface.js";
+import { conversationPromptSections, externalSummaryEnabled, messageTimestampSections } from "../external-summary-surface.js";
 import { noteSystemPromptFingerprint, reconcileFoldCoverage, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { detectGenerationBoundary, GENERATION_BOUNDARY_NOTE } from "../generation-boundary.js";
 import { egressPlaneGateOn, renderNone as knobRenderNone } from "../knobs.js";
 import { elementOfCore } from "../msgid-pin.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
-import { getStore, SessionStore } from "../persist.js";
+import { getStore } from "../persist.js";
 import { reconcilePluginFoldCallIds } from "../plugin.js";
 import { estimateCoreMessages, estimateCoreMessagesUpper } from "../preflight.js";
-import { rulesEnabled, storeEffectiveRules } from "../rules-feature.js";
-import { diagNudge, diagTagSummary, deriveTitle, effectiveTokenCount, isAutoInjectedNotification, reapOrphansLogged, stripKernelSummaries } from "../server.js";
+import { effectiveTokenCount, stripKernelSummaries } from "../server.js";
 import {
-    absorbAbortedTurnGrowth,
-    applyCompactionArchive,
     coveredRealHistoryIds,
-    detectUnannouncedHistoryRewrite,
-    foldCoverage,
-    markCompactionBoundary,
     markDirty,
-    nudgeStampsOf,
-    REWRITE_MIN_INCOMING_TOTAL,
-    restoreNudgeStamps,
-    snapshotMessages,
     storeEffectiveConfig,
     syncCarrierRidsFromLedger,
     type Session,
 } from "../session.js";
-import { nudgeSuppressed } from "../session-self-heal.js";
-import { isSubagentPrompt } from "../session-title.js";
-import { ccrLoopConfig, contentStoreOf, adoptContentStore } from "../store.js";
-import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { attachSubagentSessions } from "../subagent-sessions.js";
-import { yieldToEventLoop } from "../yield-loop.js";
-import { countSystemAndToolsTokens, emergencyNudgeArmed, emergencyNudgeForConfig } from "./budget.js";
-import { buildEgressIdentityInput, egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
-import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
+import { withBreakerRescueSuffix } from "../stream.js";
+import { countSystemAndToolsTokens } from "./budget.js";
+import { runCorePipeline } from "./core-pipeline.js";
+import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
+import type { LaneDecisions } from "./lane-decisions.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
-import { recordEgressTurn, EgressIdentityFaultError, EgressInvariantFaultError, LEADING_ACP_TAG_RE, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recordEgressTurnDelta, EgressIdentityFaultError, EgressInvariantFaultError, LEADING_ACP_TAG_RE, type EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EGRESS_R_ROOT_RE, type EgressViewRow } from "../storage/egress-state.js";
 import { noteOutboundContextEstimates } from "../cache-ledger.js";
-import { recordConflict } from "../conflict-watch.js";
-
-type LaneDecisions = ReturnType<typeof resolveLaneDecisions>;
 
 /** Per-session in-memory cache mapping client-supplied host IDs (e.g. `msg_*`,
  *  `msg_*#p1`) to their canonical egress-plane `r<rid>` core IDs. Rebuilt
@@ -134,6 +113,13 @@ interface LiveLedgerEntry {
     sig: string;
 }
 
+function stripBookedWriteNonce(msg: BiliMessage): BiliMessage {
+    if (!Object.hasOwn(msg, "_wn")) return msg;
+    const copy = { ...msg } as Record<string, unknown>;
+    delete copy["_wn"];
+    return copy as unknown as BiliMessage;
+}
+
 function canonicalLiveCoreForDirect(
     entry: LiveLedgerEntry,
     incomingWireIndex: number | undefined,
@@ -148,8 +134,9 @@ function canonicalLiveCoreForDirect(
     const nextText = !keepStoredTag && typeof entry.core.text === "string"
         ? stripLeadingAcpTags(entry.core.text)
         : entry.core.text;
+    const clean = stripBookedWriteNonce(entry.core);
     const out: BiliMessage = {
-        ...entry.core,
+        ...clean,
         id: entry.coreId,
         ...(nextText !== undefined ? { text: nextText } : {}),
     };
@@ -168,6 +155,9 @@ function alignDirectMessagesToEgress(args: {
 }): {
     aligned: BiliMessage[];
     foldedCoveredIndices: Set<number>;
+    freshIndices: Set<number>;
+    driftedFrozenIndices: Set<number>;
+    ledgerSeedView: BiliMessage[];
 } {
     const { session, st, sessionId, baseRows, msgs, incomingClientIds, renderStrategy } = args;
     const hostMap = hostIdMapFor(session);
@@ -177,14 +167,20 @@ function alignDirectMessagesToEgress(args: {
     const liveEntries: LiveLedgerEntry[] = [];
     const liveByRid = new Map<number, LiveLedgerEntry>();
     const liveByCoreId = new Map<string, LiveLedgerEntry>();
+    const baseSeedRows: Array<{ kind: "summary"; msg: BiliMessage } | { kind: "live"; entry: LiveLedgerEntry }> = [];
+
     for (const row of baseRows) {
-        if (row.type === "system" || row.type === "acp_summary") continue;
+        if (row.type === "system") continue;
         if (row.direction === "res") continue;
         if (typeof row.rid !== "number" || row.rid < 1) continue;
         if (forkPointRid !== null && forkPointRid > 0 && row.rid > forkPointRid) continue;
         const rebuilt = rebuildCoreFromLog([row]);
         const core = rebuilt?.[0];
         if (!core) continue;
+        if (row.type === "acp_summary") {
+            baseSeedRows.push({ kind: "summary", msg: stripBookedWriteNonce(core) });
+            continue;
+        }
         const coreId = EGRESS_R_ROOT_RE.test(elementOfCore(core.id).element)
             ? core.id
             : core.id || `r${row.rid}`;
@@ -195,21 +191,23 @@ function alignDirectMessagesToEgress(args: {
             sig: directContentSignature(core),
         };
         liveEntries.push(entry);
+        baseSeedRows.push({ kind: "live", entry });
         if (!liveByRid.has(row.rid)) liveByRid.set(row.rid, entry);
         if (!liveByCoreId.has(coreId)) liveByCoreId.set(coreId, entry);
     }
 
     const aligned: Array<BiliMessage | undefined> = new Array(msgs.length);
     const matchedLiveRidByIdx = new Map<number, number>();
+    const matchedWireIdxByRid = new Map<number, number | undefined>();
     const consumedLiveRids = new Set<number>();
     const foldedCoveredIndices = new Set<number>();
+    const driftedFrozenIndices = new Set<number>();
     const incomingSigs = msgs.map(directContentSignature);
 
     const bindLiveEntry = (ci: number, entry: LiveLedgerEntry): void => {
         consumedLiveRids.add(entry.rid);
         matchedLiveRidByIdx.set(ci, entry.rid);
-        // Align in-memory tsStamps to the frozen ledger bytes' ts so cold-reloaded
-        // op.ts vs processTurn-minted bytes.ts millisecond skew never triggers a U op.
+        matchedWireIdxByRid.set(entry.rid, msgs[ci]!.wireIndex);
         if (typeof entry.core.ts === "number" && session.state.tsStamps && session.state.tsStamps[entry.coreId] !== entry.core.ts) {
             session.state.tsStamps[entry.coreId] = entry.core.ts;
         }
@@ -227,11 +225,13 @@ function alignDirectMessagesToEgress(args: {
             if (incomingSigs[i] === live.sig) {
                 bindLiveEntry(i, live);
             } else {
-                // Content drifted on a known frozen row: preserve the row's server rid
-                // with the incoming text so recordEgressTurn's armed U-gate rejects the
-                // mutation (direct lane then fails open without corrupting the ledger).
+                // Content drifted on a known frozen row: keep the server rid with
+                // incoming text so recordEgressTurnDelta rejects the mutation and
+                // the direct lane fails open without corrupting the ledger.
                 consumedLiveRids.add(live.rid);
                 matchedLiveRidByIdx.set(i, live.rid);
+                matchedWireIdxByRid.set(live.rid, msgs[i]!.wireIndex);
+                driftedFrozenIndices.add(i);
                 aligned[i] = { ...msgs[i]!, id: live.coreId };
             }
             continue;
@@ -308,11 +308,7 @@ function alignDirectMessagesToEgress(args: {
         matchWindow(prevU, unmatchedCis.length, prevL, unconsumedLive.length);
     }
 
-    // Pass 3: Cold-restart folded-block gap recovery. Active blocks store their
-    // retired r<rid> IDs verbatim; when the unmatched incoming gap between two
-    // matched live rids equals the exact count of retired covered r<rid>s in that
-    // rid interval, restore those retired r<rid> IDs directly so prune folds them
-    // cleanly without consuming fresh rids.
+    // Pass 3: Cold-restart folded-block gap recovery.
     const retiredCovered: Array<{ id: string; rid: number }> = [];
     for (const coveredId of activeCoveredIds) {
         const rid = parseServerRid(coveredId);
@@ -356,13 +352,32 @@ function alignDirectMessagesToEgress(args: {
         recoverGap(prevCi, prevRid, msgs.length, Number.POSITIVE_INFINITY);
     }
 
-    // Pass 4: Remaining unmatched rows are fresh arrivals — emit "" (KDD #28) so
-    // stampEgressRids issues fresh dense r<rid> identities above the frontier.
+    // Pass 4: Remaining unmatched rows are fresh arrivals ("" birth handle, KDD #28).
+    const freshIndices = new Set<number>();
     const out: BiliMessage[] = new Array(msgs.length);
     for (let i = 0; i < msgs.length; i++) {
-        out[i] = aligned[i] ?? { ...msgs[i]!, id: "" };
+        if (aligned[i] === undefined) {
+            freshIndices.add(i);
+            out[i] = { ...msgs[i]!, id: "" };
+        } else {
+            out[i] = aligned[i]!;
+        }
     }
-    return { aligned: out, foldedCoveredIndices };
+
+    // Reconstruct the surviving ledger seed view (including acp_summary carriers at
+    // their exact ledger positions) with matched incoming wireIndices attached.
+    const ledgerSeedView: BiliMessage[] = [];
+    for (const item of baseSeedRows) {
+        if (item.kind === "summary") {
+            ledgerSeedView.push(item.msg);
+        } else if (consumedLiveRids.has(item.entry.rid)) {
+            ledgerSeedView.push(
+                canonicalLiveCoreForDirect(item.entry, matchedWireIdxByRid.get(item.entry.rid), renderStrategy),
+            );
+        }
+    }
+
+    return { aligned: out, foldedCoveredIndices, freshIndices, driftedFrozenIndices, ledgerSeedView };
 }
 
 export type PluginMessage = Pick<
@@ -572,6 +587,9 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
     let egressSwapApplied = false;
     let egressBootstrap = false;
     let foldedCoveredIndices = new Set<number>();
+    let freshIndices = new Set<number>();
+    let driftedFrozenIndices = new Set<number>();
+    let ledgerSeedView: BiliMessage[] = [];
 
     const egressStore = getStore()?.egressOpLogStore() ?? null;
     const egressArmed = egressAuthorityArmed({ sideRequest: false, internalFallback: false }) && egressStore !== null;
@@ -582,9 +600,8 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
         egressBaseSeq = auth.baseSeq;
         egressBootstrap = auth.bootstrapping;
         if (egressBootstrap) {
-            // Turn-1 egress bootstrap: strip host IDs to "" (KDD #28) so every row enters
-            // the egress plane with a server-issued r<rid> identity, identical to proxy lanes.
             msgs = msgs.map((m) => ({ ...m, id: "" }));
+            for (let i = 0; i < msgs.length; i++) freshIndices.add(i);
         } else {
             const alignedRes = alignDirectMessagesToEgress({
                 session,
@@ -597,81 +614,106 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
             });
             msgs = alignedRes.aligned;
             foldedCoveredIndices = alignedRes.foldedCoveredIndices;
+            freshIndices = alignedRes.freshIndices;
+            driftedFrozenIndices = alignedRes.driftedFrozenIndices;
+            ledgerSeedView = alignedRes.ledgerSeedView;
             egressSwapApplied = true;
         }
     }
 
-    let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+    let fullRenderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+    let nonFoldedRenderMsgs: BiliMessage[] = fullRenderMsgs;
+    let egTailFrom = -1;
+
     if (egressArmed && egressStore !== null) {
         const refFloor = egressBootstrap ? highestUsedIndex(session.state.messageRefs) : 0;
         if (egressBootstrap && refFloor > 0) {
-            // A pre-egress session carrying legacy h_ refs in session.state.messageRefs
-            // starts its bootstrap rids strictly above highestUsedIndex so #9029 stays armed
-            // and messageRefs/egress_state share one non-colliding rid space from turn 1.
+            // A pre-egress session carrying legacy h_ refs starts its bootstrap rids
+            // strictly above highestUsedIndex so #9029 stays armed with zero collision.
             let nextRid = refFloor;
-            renderMsgs = renderMsgs.map((m) => {
+            fullRenderMsgs = fullRenderMsgs.map((m) => {
                 const rid = ++nextRid;
                 return { ...m, id: `r${rid}`, ledgerSeq: rid };
             });
-        } else if (foldedCoveredIndices.size === 0) {
-            renderMsgs = stampEgressRids(egressStore, sessionId, renderMsgs, undefined);
+            nonFoldedRenderMsgs = fullRenderMsgs;
         } else {
-            // Only stamp non-folded rows so already-retired covered rows do not consume
-            // fresh rids above the frontier on every full-resend turn.
             const nonFolded: BiliMessage[] = [];
             const nonFoldedPositions: number[] = [];
-            for (let i = 0; i < renderMsgs.length; i++) {
+            for (let i = 0; i < fullRenderMsgs.length; i++) {
                 if (!foldedCoveredIndices.has(i)) {
-                    nonFolded.push(renderMsgs[i]!);
+                    nonFolded.push(fullRenderMsgs[i]!);
                     nonFoldedPositions.push(i);
                 }
             }
             const stampedNonFolded = stampEgressRids(egressStore, sessionId, nonFolded, undefined);
-            const merged = renderMsgs.slice();
+            const merged = fullRenderMsgs.slice();
             for (let k = 0; k < nonFoldedPositions.length; k++) {
                 merged[nonFoldedPositions[k]!] = stampedNonFolded[k]!;
             }
-            renderMsgs = merged;
+            fullRenderMsgs = merged;
+            nonFoldedRenderMsgs = stampedNonFolded;
+
+            // Compute contiguous fresh-tail boundary inside nonFoldedRenderMsgs for the
+            // shared #9160 incremental kernel pass when no frozen row drifted.
+            if (egressSwapApplied && driftedFrozenIndices.size === 0) {
+                if (freshIndices.size === 0) {
+                    // Pure resend (#9606): zero fresh rows -> tail starts at end (empty slice).
+                    egTailFrom = nonFoldedPositions.length;
+                } else {
+                    let firstFreshPos = -1;
+                    let contiguous = true;
+                    for (let k = 0; k < nonFoldedPositions.length; k++) {
+                        const isFresh = freshIndices.has(nonFoldedPositions[k]!);
+                        if (isFresh && firstFreshPos === -1) firstFreshPos = k;
+                        else if (!isFresh && firstFreshPos !== -1) { contiguous = false; break; }
+                    }
+                    if (contiguous && firstFreshPos >= 0) egTailFrom = firstFreshPos;
+                }
+            }
         }
     }
 
     const clientIdByCoreId = new Map<string, string>();
-    if (egressArmed && renderMsgs.length === incomingClientIds.length) {
+    const freshCoreIds = new Set<string>();
+    const driftedCoreIds = new Set<string>();
+    if (egressArmed && fullRenderMsgs.length === incomingClientIds.length) {
         const hostMap = hostIdMapFor(session);
-        for (let i = 0; i < renderMsgs.length; i++) {
-            const coreId = renderMsgs[i]!.id;
+        for (let i = 0; i < fullRenderMsgs.length; i++) {
+            const coreId = fullRenderMsgs[i]!.id;
             const cid = incomingClientIds[i] ?? "";
             if (cid && coreId) {
                 hostMap.set(cid, coreId);
                 clientIdByCoreId.set(coreId, cid);
             }
+            if (freshIndices.has(i) && coreId) freshCoreIds.add(coreId);
+            if (driftedFrozenIndices.has(i) && coreId) driftedCoreIds.add(coreId);
         }
     }
 
-    const originalMessages: BiliMessage[] = renderMsgs;
+    const originalMessages: BiliMessage[] = fullRenderMsgs;
     const knownRefsBefore = new Set(Object.keys(session.state.messageRefs.byRaw));
-    const imageTokens = estimateInlineImageTokens(renderMsgs);
-    const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, renderMsgs, imageTokens);
+    const imageTokens = estimateInlineImageTokens(fullRenderMsgs);
+    const { tokens: tokenCount, source: tokenCountSource } = effectiveTokenCount(session, fullRenderMsgs, imageTokens);
 
     const activeBefore = new Set(session.state.blocks.filter((b) => b.active).map((b) => b.blockId));
     const absorbBlock = effectiveAbsorbBlock(pluginMode, effectiveConfig, opts.compress.absorb);
-    const absorbActive = absorbBlock?.enabled === true;
+    const absorbActive = absorbBlock?.enabled === true && !egressArmed;
     const blockOpsActive = effectiveBlockOpsEnabled(pluginMode, effectiveConfig, opts.compress.blockOps);
-    const loopConfig = ccrLoopConfig(session, {
+    const loopConfig: Config = {
         ...effectiveConfig,
         absorb: absorbActive ? absorbBlock : undefined,
         egressPlaneOn: egressArmed,
-    });
+    };
 
-    if (pluginMode) reconcilePluginFoldCallIds(session, renderMsgs);
+    if (pluginMode) reconcilePluginFoldCallIds(session, fullRenderMsgs);
     const foldMode = resolveFoldReconcileMode(process.env, opts.compress.reconcile);
-    const reconcileOutcome = reconcileFoldCoverage(session, renderMsgs, {
+    const reconcileOutcome = reconcileFoldCoverage(session, fullRenderMsgs, {
         mode: foldMode,
         sessionId,
         log,
         markerStripped: 0,
-        inboundMessageCount: renderMsgs.length,
-        storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, renderMsgs),
+        inboundMessageCount: fullRenderMsgs.length,
+        storedMessages: foldMode === "off" ? undefined : storedMessagesFor(session, sessionId, fullRenderMsgs),
         storedRowLookup: foldMode === "off" ? undefined : storedRowLookupFor(sessionId),
     });
     noteSystemPromptFingerprint(session, systemText, { sessionId, log });
@@ -680,114 +722,44 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
         ? coveredRealHistoryIds(session.state.blocks)
         : null;
 
-    await yieldToEventLoop();
-    absorbAbortedTurnGrowth(session, tokenCount);
-    const nudgeStampsBefore = nudgeStampsOf(session);
-    const turn = core.processTurn({
-        messages: renderMsgs,
-        state: session.state,
-        config: loopConfig,
+    // Shared protocol-agnostic middle layer (#9174).
+    const pipeline = await runCorePipeline({
+        session,
+        log,
+        sessionId,
+        core,
+        config,
+        loopConfig,
+        renderMsgs: egTailFrom >= 0 ? nonFoldedRenderMsgs : fullRenderMsgs,
+        egTailFrom,
+        egressArmed,
+        egressSwapApplied,
+        msgs: fullRenderMsgs,
+        originalMessages,
         tokenCount,
         tokenCountSource,
-        renderTags: renderStrategy,
-        contentStore: contentStoreOf(session),
-    });
-    session.state = turn.state;
-    const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
-    if (nudgeHeldAfterReject) restoreNudgeStamps(session, nudgeStampsBefore);
-    adoptContentStore(session, turn.contentStore);
-
-    snapshotMessages(session, originalMessages);
-    session.lastMessagesFolded = false;
-    await SessionStore.flushOrSkip(session);
-    await yieldToEventLoop();
-
-    session.stats.compressCreditTokens = 0;
-    if (foldCoveredBefore !== null && renderMsgs.length >= REWRITE_MIN_INCOMING_TOTAL) {
-        const gap = foldCoverage(foldCoveredBefore, renderMsgs.map((m) => m.id));
-        if (gap) {
-            log("warn", `[${sessionId}] [acp-drift] fold coverage mismatch: ${gap.matched}/${gap.expected} covered message id(s) present in resent history`);
-        }
-    }
-
-    storeEffectiveAbsorb(session, loopConfig);
-    storeEffectiveBlockOps(session, loopConfig);
-    storeEffectiveRules(session, config);
-    turn.messages = applyAbsorbView(turn.messages, session.state, loopConfig, tokenCount);
-    turn.messages = attachSubagentSessions(turn.messages, session);
-
-    if (turn.nudge) {
-        turn.nudge.compressibleRanges = filterDeadRanges(
-            session,
-            excludeDeadRefRanges(viableRanges(turn.nudge.compressibleRanges), session.state.deadRefs),
-        );
-    }
-
-    session.stats.contextTokens = tokenCount;
-    session.stats.contextTokensSource = tokenCountSource;
-    if (!session.meta.title || isAutoInjectedNotification(session.meta.title) || isSubagentPrompt(session.meta.title)) {
-        const derived = deriveTitle(renderMsgs);
-        if (derived) session.meta.title = derived;
-    }
-
-    if (egressArmed && egressStore !== null && session.meta.title) {
-        try {
-            egressStore.ensureEgressIdentity?.(buildEgressIdentityInput(session));
-        } catch (err) {
-            log("warn", `[${sessionId}] egress: turn-1 title re-upsert failed: ${String((err as { message?: unknown })?.message ?? err).slice(0, 200)}`);
-        }
-    }
-
-    log("info", diagTagSummary(turn.messages, sessionId, renderStrategy));
-
-    const nudgeEmergency = turn.nudge === undefined || turn.nudge.shouldInject
-        ? false
-        : emergencyNudgeArmed(
-            session,
-            turn.nudge,
-            loopConfig.compress.minCompressRange,
-            tokenCount,
-            loopConfig.nudge.growthFloor,
-            loopConfig.nudge.maxContextLimitPct,
-        );
-    const modelWantsIt = turn.nudge !== undefined && (turn.nudge.shouldInject || nudgeEmergency);
-    const willInjectNudge = !nudgeHeldAfterReject && nudgeOn({
+        renderStrategy,
+        knownRefsBefore,
+        activeBefore,
+        reconcileOutcome,
+        foldCoveredBefore,
+        laneDecisions,
         injectNudge: opts.compress.injectNudge,
-        hasNudgePlan: !!turn.nudge,
-        compressSurfaceOn: laneDecisions.compressSurfaceOn,
-        compactionTrigger: false,
-        suppressionBypassed: !nudgeSuppressed(session),
-        breakerArmed: compressBreakerArmed(session),
-        breakerRescue: breakerRescueGrant(session, modelWantsIt),
-        autoFoldEngaged: autoFoldEngaged(loopConfig, session),
-        growthFoldingArmed: growthFoldingArmed(loopConfig, undefined, autoFoldFloor(session)),
-        modelWantsIt,
+        injectTool: opts.compress.injectTool,
+        modelForDiag: model,
+        pluginMode,
+        detectRewrite: { shouldRun: true, dshWitness: false },
+        foldWarnSuppressed: false,
+        lastMessagesFolded: false,
     });
 
-    const caLine = recordNudgeObservation(
-        sessionId,
-        turn,
-        tokenCount,
-        config.modelContextLimit,
-        willInjectNudge,
-        false,
-        surfaceOffDetail(laneDecisions, opts.compress.injectTool),
-    );
-    if (caLine) log("info", caLine);
-    log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, false, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
+    const { turn, egIncremental, willInjectNudge } = pipeline;
 
-    const processedMessages = stripKernelSummaries(turn.messages as BiliMessage[], turn.state);
-
-    const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, renderMsgs.map((m) => m.id), reconcileOutcome);
-    if (rewrite.churnExplained) {
-        recordConflict(session, "id-churn-adoption", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known; fold-reconcile re-anchored every covered id`);
-    } else if (rewrite.detected) {
-        recordConflict(session, "unannounced-rewrite", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming carry pre-turn refs of ${rewrite.knownBefore} known`);
-        markCompactionBoundary(session);
-    }
-
-    applyCompactionArchive(session, activeBefore, new Set(renderMsgs.map((m) => m.id)), log);
-    reapOrphansLogged(session, renderMsgs, log, sessionId);
+    // Reconstruct the full surviving view for downstream host splice & pluginSnapshot.
+    const rawSurviving: BiliMessage[] = egIncremental
+        ? [...ledgerSeedView, ...(pipeline.processedMessages as BiliMessage[])]
+        : (pipeline.processedMessages as BiliMessage[]);
+    const processedMessages = stripKernelSummaries(rawSurviving, turn.state);
 
     const sysAppendParts = buildAcpSystemAppend({
         session,
@@ -806,24 +778,43 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
     const systemAppend = sysAppendParts.length > 0 ? sysAppendParts.join("\n\n") : undefined;
     const outboundSystem = [systemText, ...sysAppendParts].filter((s) => s.length > 0).join("\n\n");
 
-    if (egressArmed && egressStore !== null && (egressSwapApplied || egressBootstrap)) {
+    // Egress delta record leg (#9232 / #9590 / #9606 / #9612):
+    // - Pure resend (zero fresh rows, zero drifted frozen rows): no-op (#9606).
+    // - Bootstrap (empty prev): record all surviving rows.
+    // - Steady-state: record ONLY fresh delta rows (never re-writing accepted prev rids
+    //   or booked _wn nonces). Drifted frozen rows intentionally ride through so the
+    //   armed U-gate rejects them loudly and the direct lane fails open cleanly.
+    const pureResend = egressArmed && egressSwapApplied && freshCoreIds.size === 0 && driftedCoreIds.size === 0;
+    if (egressArmed && egressStore !== null && (egressSwapApplied || egressBootstrap) && !pureResend) {
         try {
-            const recordConv = processedMessages.length > 0 ? processedMessages : renderMsgs;
-            const freshStampedTs = recordConv.find((m) => !knownRefsBefore.has(m.id) && typeof m.ts === "number")?.ts;
-            const recorded = recordEgressTurn({
-                store: egressStore,
-                sessionId,
-                prev: egressBaseRows ?? undefined,
-                baseSeq: egressBaseSeq,
-                conversation: recordConv,
-                systemText: outboundSystem,
-                nowMs: freshStampedTs ?? Date.now(),
-                blockLedger: egressBlockLedgerFor(session),
-                armed: true,
-                reanchor: false,
-                truncatedRids: egressTruncationRids(session.state),
-            });
-            syncCarrierRidsFromLedger(session, recorded);
+            let recordConv: BiliMessage[];
+            if (egressBootstrap) {
+                recordConv = processedMessages.length > 0 ? processedMessages : fullRenderMsgs;
+            } else if (driftedCoreIds.size > 0) {
+                recordConv = processedMessages.filter((m) => driftedCoreIds.has(m.id) || freshCoreIds.has(m.id));
+            } else if (egIncremental) {
+                recordConv = pipeline.egressMessages as BiliMessage[];
+            } else {
+                recordConv = processedMessages.filter((m) => freshCoreIds.has(m.id));
+            }
+            if (recordConv.length > 0) {
+                const freshStampedTs = recordConv.find((m) => !knownRefsBefore.has(m.id) && typeof m.ts === "number")?.ts;
+                const recorded = recordEgressTurnDelta({
+                    store: egressStore,
+                    sessionId,
+                    prev: egressBaseRows ?? undefined,
+                    baseSeq: egressBaseSeq,
+                    conversation: recordConv,
+                    systemText: outboundSystem,
+                    systemInput: systemText,
+                    nowMs: freshStampedTs ?? Date.now(),
+                    blockLedger: egressBlockLedgerFor(session),
+                    armed: true,
+                    reanchor: false,
+                    truncatedRids: egressTruncationRids(session.state),
+                });
+                syncCarrierRidsFromLedger(session, recorded);
+            }
         } catch (err) {
             if (err instanceof EgressIdentityFaultError) {
                 log("warn", `[${sessionId}] plugin-prepare egress record skipped (identity): ${err.message}`);
@@ -851,7 +842,7 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
                     ),
                 );
                 const severity: "soft" | "medium" | "hard" | "emergency" =
-                    turn.nudge.breakdown.emergencyOverride === 1 || nudgeEmergency
+                    turn.nudge.breakdown.emergencyOverride === 1 || pipeline.emergencyPressureHeld
                         ? "emergency"
                         : (turn.nudge.tier ?? 1) >= 2
                             ? "hard"

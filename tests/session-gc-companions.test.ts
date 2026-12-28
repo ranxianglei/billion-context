@@ -10,7 +10,7 @@ const now = 1_800_000_000_000;
 const day = 86_400_000;
 const root = mkdtempSync(path.join(tmpdir(), "bili-gc-suffix-"));
 const env = {
-    BILI_CONFIG_FILE: path.join(root, "no-config.json"), BILI_STORAGE_UNIFIED: "legacy",
+    BILI_CONFIG_FILE: path.join(root, "no-config.json"), BILI_STORAGE_UNIFIED: "full",
     BILI_PERSIST_ZSTD: "0", BILI_SESSION_GC: "1", BILI_SESSION_GC_MAX_AGE_DAYS: "7",
     BILI_SESSION_GC_MAX_TOKENS: "1000000",
 };

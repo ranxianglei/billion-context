@@ -41,11 +41,9 @@ function makeSession(id: string, source: string): Session {
         stats: {
             requests: 5, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0,
             cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,
-            retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0,
-            storeBytesSaved: 0, rangeRestores: 0,
         },
         metadata: { source }, state: createInitialState(),
-        createdAt: 1, lastSeen: 2, inFlight: 0, persisted: false, pendingRetrievals: [],
+        createdAt: 1, lastSeen: 2, inFlight: 0, persisted: false,
         blockContents: new Map([["orphan", { one: null, full: { text: `${source} orphan original`, count: 2 } }]]),
     };
 }
@@ -129,7 +127,7 @@ test("full-mode lazy getters read only their requested resident field and keep a
     }
 });
 
-test("legacy save builder shares one envelope read for both dropped fields without retaining an old projection", async (t) => {
+test("legacy save builder shares one envelope read for both dropped fields without retaining an old projection", { skip: "tests the retired legacy (pure-JSON) storage mode (#9272); its envelope-read premise no longer holds under unified-first reads (index.db is the load path) — kept for history" }, async (t) => {
     const { store, dir } = fixture(t, "legacy");
     const session = makeSession("narrow-legacy", "first");
     await store.writeNow(session);

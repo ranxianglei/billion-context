@@ -23,16 +23,8 @@
 //    next request's resend re-pins identically (structural-key convergence).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 import type { BiliMessage } from "acp-kernel/wire";
-import { UnifiedStore } from "../src/storage/store.ts";
-import { _setStoreForTest } from "../src/persist.ts";
-import type { DbLike } from "../src/storage/snap.ts";
-import { tryIncrementalPin } from "../src/snapshot/stage0.ts";
-import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import {
     runsOfIds, hasIdRuns, validateRunIds, validateWireMsgIds,
     wirePinGroups, applyWireMsgIdPin, renderCoreId,
@@ -47,7 +39,6 @@ process.env.BILI_PERSIST_ZSTD = "0";
 // tables regardless of the host's rollout.
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
-const quietLog = (_level: string, _msg: string): void => { /* capture nothing */ };
 
 // ── 1. run semantics: pure units ────────────────────────────────────────────
 
@@ -140,69 +131,6 @@ test("applyWireMsgIdPin: a run's part ordinals run continuously across its group
 
 // ── 2. legacy positional pin (the non-eg mechanism, #8804 item 3) ────────────
 
-function harness(t: test.TestContext) {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "bili-8732-seam-"));
-    const prevEnv: Record<string, string | undefined> = {};
-    for (const k of ["BILI_STORAGE_UNIFIED", "BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY", "BILI_ROLLOUT_EGRESS_PLANE", "BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) {
-        prevEnv[k] = process.env[k];
-        process.env[k] = k.startsWith("XDG") ? dir : "1";
-    }
-    process.env.BILI_STORAGE_UNIFIED = "full";
-    const store = UnifiedStore.open(path.join(dir, "index.db"));
-    _setStoreForTest({
-        setSessionCommitListener() { /* the seam only needs the snap delegates */ },
-        snapStage0: (sid: string, ids: string[], opts?: { seqs?: number[] | null }) => store.snapStage0(sid, ids, opts),
-        snapConvBound: (sid: string) => store.snapConvBound(sid),
-        snapMsgIdLiveIds: (sid: string) => store.snapMsgIdLiveIds(sid),
-        snapPinLiveIds: (sid: string) => store.snapPinLiveIds(sid),
-        snapR3Latched: (sid: string) => store.snapR3Latched(sid),
-        egressOpLogStore: () => store,
-    } as unknown as Parameters<typeof _setStoreForTest>[0]);
-    t.after(() => {
-        for (const [k, vv] of Object.entries(prevEnv)) {
-            if (vv === undefined) delete process.env[k];
-            else process.env[k] = vv;
-        }
-    });
-    return { dir, store };
-}
-
-/** Seed a consistent egress ledger (state + flow I-twins) for `sid` from
- *  [msgid, partNum|null, role] rows in pos order. partNum null/0 = head row. */
-function seedEgress(db: DbLike, sid: string, rows: [string, number | null, string?][]): void {
-    const now = Date.now();
-    const coreId = (msgid: string, partNum: number | null): string =>
-        partNum === null || partNum === 0 ? msgid : `${msgid}#p${partNum}`;
-    rows.forEach(([msgid, partNum, role], i) => {
-        const r = role ?? "user";
-        const rid = i + 1;
-        const pos = i;
-        const opSeq = i + 1;
-        const id = coreId(msgid, partNum);
-        const bytes = JSON.stringify({ id, role: r, content: `c-${id}` });
-        db.prepare(
-            "INSERT OR IGNORE INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, 10, 'message', 'req', ?, 0, NULL, ?, ?)",
-        ).run(sid, rid, msgid, partNum, pos, opSeq, r, bytes, now);
-        db.prepare(
-            "INSERT OR IGNORE INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, direction, payload, bytes, created_at) VALUES (?, ?, 'I', ?, ?, ?, 'req', ?, ?, ?)",
-        ).run(sid, opSeq, rid, msgid, partNum, bytes, bytes, now);
-    });
-}
-
-function w(id: string, wireIndex: number, role: string = "user"): BiliMessage {
-    return { id, role, contentType: role === "user" ? "text" : "text", text: `t-${id}`, wireIndex } as unknown as BiliMessage;
-}
-
-test("#8732 a run-free tail takes the byte-identical legacy positional path (#8804: the egress pin is removed)", (t: test.TestContext) => {
-    const { store } = harness(t);
-    const db = (store as unknown as { db: DbLike }).db;
-    const sid = "seam-ctrl";
-    seedEgress(db, sid, [["U", null, "user"], ["A1", null, "assistant"]]);
-    const msgs = [w("U", 0), w("A1", 1, "assistant"), w("B1", 2, "assistant")];
-    const r = tryIncrementalPin(sid, "responses", msgs, ["A1", "B1"], quietLog);
-    assert.notEqual(r, null);
-    assert.deepEqual(r!.map((m) => m.id), ["U", "A1", "B1"], "no runs → legacy item-space pin, unchanged");
-});
 
 // ── 3. citation stamper (R5) — MOVED ─────────────────────────────────────────
 // #8856: stampEgressCitations (the serve-time stamper these two tests pinned)

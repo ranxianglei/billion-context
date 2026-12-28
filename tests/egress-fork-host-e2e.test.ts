@@ -9,17 +9,20 @@
 //   409 SNAPSHOT_UNAVAILABLE even though the op-log holds the full bytes; it
 //   flips to 201 when the forkSnapshot egress-on source lands.
 //
-// Invariants pinned here (from #7439/#7577 rulings):
+// Invariants pinned here (#9302 fork standardization, superseding the #7439
+// whole-table-copy ruling for mid-history forks):
 //   - a fork-to-now child inherits the parent's flow VERBATIM (numbers,
 //     retired marks, op order) in the same transaction as the session clone;
-//   - a mid-history fork self-heals: the child's first turn diffs its prefix
-//     against the copied parent view → one D-run covering the dropped tail,
-//     rid continues strictly above the parent's high water (never re-
-//     issued), and the probe passes without legacy downgrade;
-//   - the unified projection of the child is exactly the child's prefix
-//     (cloned rows beyond the branch point are retired by the completeLog
-//     historian sweep — children have no session_ext, so the sweep always
-//     runs for them).
+//   - a mid-history fork CUTS the egress ledger at the fork point's message
+//     number (rid): the child inherits only the prefix (egress_state
+//     rid <= forkRid, the egress_flow prefix, blocks up to the prefix's flow
+//     completion) and its first turn appends after the cut — no D-run, no
+//     re-anchor, no parent tail; the child's rid continues from its own
+//     frontier (forkRid + 1), never the parent's high water;
+//   - an unattributable mid-history egress fork (host-pinned id or position-0)
+//     is refused 409 FORK_POINT_UNATTRIBUTABLE instead of copying the tail;
+//   - the child is served from its own cut egress ledger (prefix + new turns);
+//     the unified leg is a full inert copy (the egress ledger is the authority).
 
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -38,7 +41,7 @@ import { _resetSessionsForTest, peekSession } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { setLogCapture } from "../src/logger.ts";
-import { forkOrderHashOf, tryForkAdoption } from "../src/agent/fork-adopt.ts";
+import { tryForkAdoption } from "../src/agent/fork-adopt.ts";
 
 const MODEL = "claude-test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-7658-fork-"));
@@ -67,7 +70,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 // snapshot/fork turns below.
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 
-type Snap = { parentRevision: string; orderHash: string; orderedMessages: Array<{ rawId: string; ref: string | null; identityHash: string }> };
+type Snap = { parentRevision: string; orderHash: string; orderedMessages: Array<{ rawId: string; ref: string | null; identityHash: string }>; orderedRids: number[]; timestamps: Record<string, number> };
 
 async function harness(logs: string[]) {
     const dir = mkdtempSync(join(testRoot, "run-"));
@@ -178,6 +181,17 @@ async function snapshotFull(origin: string, convId: string): Promise<FullSnap> {
     return snap;
 }
 
+/** #9355 op_seq fork: build the forkPoint anchor (rid + optional first-observed
+ *  time) for the prefix ending at message `count`. The snapshot's orderedRids
+ *  and timestamps carry the egress ledger's per-message rid + wall clock; the
+ *  server resolves rid to its birth op_seq (egressResolveForkOpSeq). */
+const forkPointFor = (snap: { orderedRids?: number[]; orderedMessages?: Array<{ rawId: string }>; timestamps?: Record<string, number> }, count: number): { rid: number; time?: number } => {
+    const rid = snap.orderedRids![count - 1]!;
+    const rawId = snap.orderedMessages![count - 1]?.rawId;
+    const time = rawId === undefined ? undefined : snap.timestamps?.[rawId];
+    return time === undefined ? { rid } : { rid, time };
+};
+
 /** Read the raw egress tables straight off the index (same seam as T1). */
 async function rawBlockRows(dir: string, convId: string, table: "egress_block_state" | "egress_block_flow"): Promise<unknown[]> {
     const { DatabaseSync } = await import("node:sqlite");
@@ -219,8 +233,8 @@ test("#7658 T1: fork-to-now — egress-on parent, child flow is the verbatim who
 
         const snap = await snapshot(h.origin, "p1");
         const { status, body } = await postFork(h.origin, {
-            protocolVersion: 2, parentConversationId: "p1", childConversationId: "c1", parentRevision: snap.parentRevision,
-            branchPoint: { messageCount: snap.orderedMessages.length, orderHash: snap.orderHash }, orderedMessages: snap.orderedMessages, idempotencyKey: "fork:c1",
+            parentConversationId: "p1", childConversationId: "c1", idempotencyKey: "fork:c1",
+            forkPoint: forkPointFor(snap, snap.orderedMessages.length),
         });
         assert.equal(status, 201, JSON.stringify(body));
         assert.equal(body.status, "exact");
@@ -256,7 +270,7 @@ test("#7658 T1: fork-to-now — egress-on parent, child flow is the verbatim who
     }
 });
 
-test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid never re-issues", async () => {
+test("#7658 T2: mid-history fork — child inherits the fork-point prefix, serves prefix+new with no parent tail (#9302)", async () => {
     const logs: string[] = [];
     const h = await harness(logs);
     try {
@@ -264,10 +278,9 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         await settle(h.store, "p2");
         const snap = await snapshot(h.origin, "p2");
         assert.equal(snap.orderedMessages.length, 5);
-        const prefix = snap.orderedMessages.slice(0, 3);
         const { status, body } = await postFork(h.origin, {
-            protocolVersion: 2, parentConversationId: "p2", childConversationId: "c2", parentRevision: snap.parentRevision,
-            branchPoint: { messageCount: 3, orderHash: forkOrderHashOf(prefix) }, orderedMessages: prefix, idempotencyKey: "fork:c2",
+            parentConversationId: "p2", childConversationId: "c2", idempotencyKey: "fork:c2",
+            forkPoint: forkPointFor(snap, 3),
         });
         assert.equal(status, 201, JSON.stringify(body));
         // #7658 wiring 1: the egressAuthority latch rides the fork
@@ -275,30 +288,31 @@ test("#7658 T2: mid-history fork — child's first turn converges one D-run, rid
         // its first turn instead of being served from its own copied flow.
         assert.equal(peekSession("c2")!.metadata.egressAuthority, true, "child inherits the egressAuthority latch");
 
-        // #8841 behavioral contract: what the client observes is the child's
-        // conversation, not the internal flow layout (msgid/rid/D-run are
-        // internal mechanics left to the kernel unit tests). The child's
-        // first turn carries the fork prefix plus its new message; the
-        // dropped parent tail self-heals away.
+        // #9302 fork standardization (cut at the fork point): a fork copies the
+        // parent's ledger up to the fork point — the child inherits the PREFIX
+        // (the first messageCount messages), NOT the parent's post-branch tail.
+        // The child is served from its own copied ledger through the ordinary
+        // load path. So the host's conversation after the fork is the prefix
+        // plus its new message, and the served view is exactly that: the parent
+        // tail never enters the child, so it can never mis-pair with the child's
+        // divergent first turn (the data-loss shape a whole-table copy caused).
         const childMsgs = [...HISTORY.slice(0, 3), m("user", 6)];
-        const childIds = ["p2-id-0", "p2-id-1", "p2-id-2", "c2-new-0"];
-        await turn(h.base, "c2", childMsgs, childIds);
+        await turn(h.base, "c2", childMsgs);
+        await settle(h.store, "c2");
         const childTexts = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts, [
-            HISTORY[0]!.content, HISTORY[1]!.content, HISTORY[2]!.content, m("user", 6).content,
-        ], "the child's conversation is the fork prefix plus its new message");
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content,
+        ], "the child serves the fork-point prefix plus its new message");
 
         // Parent isolation: the child's turns must not touch the parent.
         const parentTexts = (await snapshotFull(h.origin, "p2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(parentTexts, HISTORY.map((msg) => msg.content), "the parent's conversation is untouched by the child's turns");
 
-        // Second turn: the child is served from its own flow (no legacy
-        // downgrade — a probe failure would leave the conversation exactly as
-        // the first turn left it) and grows by one cell.
-        await turn(h.base, "c2", [...childMsgs, m("assistant", 7)], [...childIds, "c2-new-1"]);
+        // Second turn: the child is served from its own flow and grows by one cell.
+        await turn(h.base, "c2", [...childMsgs, m("assistant", 7)]);
         const childTexts2 = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts2, [
-            HISTORY[0]!.content, HISTORY[1]!.content, HISTORY[2]!.content, m("user", 6).content, m("assistant", 7).content,
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content, m("assistant", 7).content,
         ], "the child's second turn adds one cell");
     } finally {
         await h.close(h.store);
@@ -320,8 +334,8 @@ test("#7658 T3: cold parent — restart, snapshot via reconstruction, fork still
         const snap = await snapshot(h.origin, "p3");
         assert.equal(snap.orderedMessages.length, 5, "cold parent snapshot serves the full 5-cell history (envelope/raw-tail reconstruction)");
         const { status, body } = await postFork(h.origin, {
-            protocolVersion: 2, parentConversationId: "p3", childConversationId: "c3", parentRevision: snap.parentRevision,
-            branchPoint: { messageCount: 5, orderHash: snap.orderHash }, orderedMessages: snap.orderedMessages, idempotencyKey: "fork:c3",
+            parentConversationId: "p3", childConversationId: "c3", idempotencyKey: "fork:c3",
+            forkPoint: forkPointFor(snap, 5),
         });
         assert.equal(status, 201, JSON.stringify(body));
         assert.deepEqual(store2.egressOpLogStore()!.egressStateView("c3"), parentView, "cold fork still copies the flow verbatim");
@@ -358,7 +372,7 @@ test("#7658 T4: capped egress-on parent — snapshot and fork serve from the op 
         // still holds the full canonical history — the snapshot route falls
         // back to it (forkSnapshot's egressOpLogSource) instead of 409ing.
         assert.equal(snapAfter.status, 200, `capped egress-on parent snapshot must serve from the op log (got ${snapAfter.status})`);
-        const snapAfterBody = (await snapAfter.json()) as { ok?: boolean; parentRevision?: string; orderHash?: string; orderedMessages?: { rawId: string; ref: number | null; identityHash: string }[] };
+        const snapAfterBody = (await snapAfter.json()) as { ok?: boolean; parentRevision?: string; orderHash?: string; orderedMessages?: { rawId: string; ref: number | null; identityHash: string }[]; orderedRids?: number[]; timestamps?: Record<string, number> };
         assert.equal(snapAfterBody.orderedMessages?.length, 5);
 
         // #8841 behaviour: the egress op log is the single canonical fork
@@ -370,15 +384,15 @@ test("#7658 T4: capped egress-on parent — snapshot and fork serve from the op 
         // CONFLICT-409 asserted the pre-#8832 world where the fork source was
         // the capped pluginSnapshot itself.)
         const staleFork = await postFork(h.origin, {
-            protocolVersion: 2, parentConversationId: "p4", childConversationId: "c4-stale", parentRevision: snap.parentRevision,
-            branchPoint: { messageCount: snap.orderedMessages.length, orderHash: snap.orderHash }, orderedMessages: snap.orderedMessages, idempotencyKey: "fork:c4-stale",
+            parentConversationId: "p4", childConversationId: "c4-stale", idempotencyKey: "fork:c4-stale",
+            forkPoint: forkPointFor(snap, snap.orderedMessages.length),
         });
         assert.equal(staleFork.status, 201, JSON.stringify(staleFork.body));
 
         // The real host flow: re-snapshot, then fork with the fresh cells.
         const fork = await postFork(h.origin, {
-            protocolVersion: 2, parentConversationId: "p4", childConversationId: "c4", parentRevision: snapAfterBody.parentRevision!,
-            branchPoint: { messageCount: snapAfterBody.orderedMessages!.length, orderHash: snapAfterBody.orderHash! }, orderedMessages: snapAfterBody.orderedMessages!, idempotencyKey: "fork:c4",
+            parentConversationId: "p4", childConversationId: "c4", idempotencyKey: "fork:c4",
+            forkPoint: forkPointFor(snapAfterBody, snapAfterBody.orderedMessages!.length),
         });
         assert.equal(fork.status, 201, JSON.stringify(fork.body));
         // The child got the verbatim whole-table copy — number space intact.
@@ -409,8 +423,8 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
 
         const snap = await snapshot(h.origin, "p5");
         const { status, body } = await postFork(h.origin, {
-            protocolVersion: 2, parentConversationId: "p5", childConversationId: "c5", parentRevision: snap.parentRevision,
-            branchPoint: { messageCount: snap.orderedMessages.length, orderHash: snap.orderHash }, orderedMessages: snap.orderedMessages, idempotencyKey: "fork:c5",
+            parentConversationId: "p5", childConversationId: "c5", idempotencyKey: "fork:c5",
+            forkPoint: forkPointFor(snap, snap.orderedMessages.length),
         });
         assert.equal(status, 201, JSON.stringify(body));
 
@@ -452,6 +466,87 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
 
         // Parent isolation holds through the child's fold.
         assert.deepEqual(ustore.egressStateView("p5"), parentView, "parent flow untouched by the child fold");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
+test("#9514: a fold issues the carrier's ref AT RECORD TIME (ref = m<rid>), and a fork carries it verbatim", async () => {
+    // #9514: the summary carrier is a first-class member of the reference
+    // space. The fold books its flow row at compress time, and the same
+    // record-time issuance binds byRaw[handle] = m<rid> — so the snapshot
+    // shows the carrier CITABLE, and a fork of the folded conversation
+    // inherits the carrier with the SAME ref (no null-ref hole, no flow-type
+    // special case anywhere on the identity path).
+    //
+    // The fold runs on the FORKED CHILD (T5's shape): the child's channel is
+    // undecided, so #9373 keeps booking the carrier — the summary's landing
+    // point — and the parent stays the plugin-channel session whose fold
+    // drops the carrier as redundant (pinned by issue9373-plugin-fold-carrier).
+    const logs: string[] = [];
+    const SUM = "9514 folded summary: the child compressed its inherited prefix. " + "y".repeat(64);
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "p9514");
+        await settle(h.store, "p9514");
+        const ustore = h.store.egressOpLogStore()!;
+        const parentView = ustore.egressStateView("p9514");
+        const parentHighWater = Math.max(...parentView.map((r) => r.rid!));
+
+        const snap = await snapshot(h.origin, "p9514");
+        const { status: forkStatus } = await postFork(h.origin, {
+            parentConversationId: "p9514", childConversationId: "c9514", idempotencyKey: "fork:c9514",
+            forkPoint: forkPointFor(snap, snap.orderedMessages.length),
+        });
+        assert.equal(forkStatus, 201);
+
+        // The child compresses its OWN inherited middle cells through the real
+        // tool channel — the fold books at compress time, and #9514's
+        // record-time issuance fires in the same booking.
+        const snapC5 = await snapshotFull(h.origin, "c9514");
+        const startRef = snapC5.orderedMessages[1]!.ref!;
+        const endRef = snapC5.orderedMessages[3]!.ref!;
+        await compressTool(h.origin, "c9514", startRef, endRef, SUM, "call-c9514-b1");
+        await settle(h.store, "c9514");
+
+        // The carrier's flow row carries the booked rid; the ref IS m<rid>.
+        const childView = ustore.egressStateView("c9514");
+        const summaryRow = childView.find((r) => (r.bytes ?? "").includes(SUM));
+        assert(summaryRow, `the fold summary rides its own flow row in the child (logs: ${logs.filter((l) => l.includes("NOT booked")).join("; ")})`);
+        assert(summaryRow!.rid! > parentHighWater, `summary number ${summaryRow!.rid} continues above the parent high water ${parentHighWater}`);
+        const expected = "m" + String(summaryRow!.rid!).padStart(5, "0");
+        const snapAfter = await snapshotFull(h.origin, "c9514");
+        const carrierMsg = snapAfter.messages.find((mm) => (mm.text ?? "").includes(SUM));
+        assert(carrierMsg, "the child snapshot shows the carrier live");
+        assert.equal(carrierMsg!.ref, expected, `the carrier's ref is m<rid> at record time (got ${carrierMsg!.ref}, want ${expected})`);
+        const orderedCarrier = snapAfter.orderedMessages.find((om) => om.rawId.startsWith("acp_summary_"));
+        assert(orderedCarrier, "the carrier rides the ordered citation space");
+        assert.equal(orderedCarrier!.ref, expected, "the ordered carrier ref matches");
+
+        // A fork of the FOLDED child inherits the carrier with the SAME ref —
+        // the #8887 null-ref branch is retired; the identity path has no
+        // flow-type special case (the handle arm of isCitedRow keeps the
+        // carrier row in the fork source).
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "c9514", childConversationId: "g9514", idempotencyKey: "fork:g9514",
+            // #9514: anchor on the carrier's OWN rid. The fold booked a fresh
+            // rid above the tail cell, so a tail anchor cannot express
+            // "fork to now" (the handler compares the anchor rid against the
+            // conversation's last rid - the carrier's - and would cut before
+            // the fold). The real client anchors on the receipt's re-cast
+            // anchor (#9076), which is this carrier rid.
+            forkPoint: { rid: summaryRow!.rid! },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+        const snapGrand = await snapshotFull(h.origin, "g9514");
+        const grandCarrier = snapGrand.messages.find((mm) => (mm.text ?? "").includes(SUM));
+        assert(grandCarrier, "the grandchild snapshot shows the inherited carrier");
+        assert.equal(grandCarrier!.ref, expected, "the grandchild carries the carrier's ref verbatim (#9514 fork identity)");
+        const grandOrdered = snapGrand.orderedMessages.find((om) => om.rawId.startsWith("acp_summary_"));
+        assert(grandOrdered && grandOrdered.ref === expected, `the grandchild's ordered carrier ref matches (got ${grandOrdered?.ref})`);
+
+        // Parent isolation holds through both forks.
+        assert.deepEqual(ustore.egressStateView("p9514"), parentView, "parent flow untouched by the forks");
     } finally {
         await h.close(h.store);
     }
@@ -537,8 +632,8 @@ test("#7658 T7: fork then compress — the child's fold stays independent of the
     // Fork the unfolded parent, then the child folds its OWN inherited range.
     const snap = await snapshot(h.origin, "p7");
     const body = await postFork(h.origin, {
-      protocolVersion: 2, parentConversationId: "p7", childConversationId: "c7", parentRevision: snap.parentRevision,
-      branchPoint: { messageCount: snap.orderedMessages.length, orderHash: snap.orderHash }, orderedMessages: snap.orderedMessages, idempotencyKey: "fork:c7",
+      parentConversationId: "p7", childConversationId: "c7", idempotencyKey: "fork:c7",
+      forkPoint: forkPointFor(snap, snap.orderedMessages.length),
     });
     assert.equal(body.status, 201, JSON.stringify(body.body));
 
@@ -668,8 +763,8 @@ test("#7658 T11: the fork route must not leak a raw corruption error as FORK_FAI
         // Post-fix egressOpLogSource degrades to "no source" and the route's
         // own try produces the diagnosable 409 SNAPSHOT_UNAVAILABLE.
         const fork = await postFork(h.origin, {
-            protocolVersion: 2, parentConversationId: "p11", childConversationId: "c11", parentRevision: snap.parentRevision,
-            branchPoint: { messageCount: snap.orderedMessages.length, orderHash: snap.orderHash }, orderedMessages: snap.orderedMessages, idempotencyKey: "fork:c11",
+            parentConversationId: "p11", childConversationId: "c11", idempotencyKey: "fork:c11",
+            forkPoint: forkPointFor(snap, snap.orderedMessages.length),
         });
         assert.equal(fork.status, 409, JSON.stringify(fork.body));
         assert.equal(fork.body.code, "SNAPSHOT_UNAVAILABLE", `a damaged op log degrades to the structured 409, not an unhandled 500 (${JSON.stringify(fork.body).slice(0, 200)})`);
@@ -710,9 +805,14 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // #8887: NO model turn has run since the compress — the booking must
         // already be in the flow + block ledger.
         const flowAfter = ustore.egressStateView("p12");
+        // #9373: in plugin mode the `acp_summary` carrier is a SECOND copy of
+        // the summary (it already rides the wire on the client's compress
+        // tool-call pair), so the fold booking drops it. The #8887 invariant —
+        // the fold is booked AT COMPRESS TIME, not deferred to a later turn —
+        // is carried by the covered-cell D-run and the eg block ledger below,
+        // not by a carrier row.
         const carrier = flowAfter.find((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_"));
-        assert(carrier, "the summary carrier is booked into the flow at compress time (no turn ran)");
-        assert((carrier!.bytes ?? "").includes(SUMMARY), "the carrier row carries the summary bytes");
+        assert(!carrier, "the plugin-mode fold booking drops the redundant summary carrier (#9373)");
 
         // The covered cells (message-2/3/4) are retired; head/tail survive.
         const liveBytes = flowAfter.map((r) => r.bytes ?? "");
@@ -723,16 +823,24 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
 
         // The eg block ledger booked the block at the SAME time (atomic with the flow).
-        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        assert(ledger.some((r) => r.row_type === "I" && r.block_id === "b1"), "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string; payload?: string }>;
+        const b1 = ledger.find((r) => r.row_type === "I" && r.block_id === "b1");
+        assert(b1, "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        // #9373 dropped the redundant acp_summary carrier, so the summary must still
+        // be RETAINED by the block ledger itself (the decompress source). Pin the
+        // CONTENT, not just the block id: a retention regression that lost the
+        // summary text would otherwise stay green.
+        assert.ok(b1.payload && b1.payload.includes(SUMMARY), `the block ledger payload retains the summary content (decompress source), not just the block id — payload: ${(b1.payload ?? "").slice(0, 300)}`);
 
         // The host-observed snapshot now shows the folded conversation.
         const snapAfter = await snapshotFull(h.origin, "p12");
         assert.ok(snapAfter.orderedMessages.length < snap0.orderedMessages.length, `the snapshot shrank after the compress-time fold (${snap0.orderedMessages.length} -> ${snapAfter.orderedMessages.length})`);
-        // The summary is live in the snapshot, wrapped in the kernel's
-        // "[Compressed conversation section]" header — substring, not element
-        // equality (the carrier text is acp-tagged + headered, not bare SUMMARY).
-        assert(snapAfter.messages.some((mm) => (mm.text ?? "").includes(SUMMARY)), "the snapshot shows the fold summary live");
+        // #9373: in plugin mode the summary rides the wire on the client's
+        // compress tool-call pair, NOT an acp_summary carrier message, so the
+        // host snapshot does not render it as a message. The fold is still
+        // visible and booked at compress time: the covered cells are retired and
+        // the head/tail survive (asserted below), and the eg block ledger holds
+        // the block for decompress.
         const snapTexts = snapAfter.messages.map((mm) => bareText(mm.text ?? ""));
         assert(!snapTexts.includes(HISTORY[1]!.content), "the snapshot shows the covered cell retired");
         assert(snapTexts.includes(HISTORY[0]!.content) && snapTexts.includes(HISTORY[4]!.content), "the snapshot shows head/tail live");
@@ -786,6 +894,145 @@ test("#8994 incremental [anchor+delta] — the echoed anchor is absorbed, the de
         const rawIds = snap.orderedMessages.map((mm) => mm.rawId);
         assert.equal(new Set(rawIds).size, rawIds.length, "the snapshot carries no duplicated cell");
         assert.ok(snap.messages.some((mm) => (mm.text ?? "").includes(m("user", 3).content)), "the snapshot shows the delta");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
+test("#9355 B1: fork a pre-fold rid on a COMPACTED parent — child must get the full pre-fold prefix, never a silently truncated one", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "pb1");
+        await settle(h.store, "pb1");
+
+        const snapBefore = await snapshotFull(h.origin, "pb1");
+        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells");
+        // Fold the head (rid 1-2) through the real tool channel — this is the
+        // compaction that prunes the parent's byRaw to live ids (r3..r5 + summary).
+        const foldStart = snapBefore.orderedMessages[0]!.ref!;
+        const foldEnd = snapBefore.orderedMessages[1]!.ref!;
+        await compressTool(h.origin, "pb1", foldStart, foldEnd, "B1 folded the head cells. " + "b".repeat(64), "call-pb1-fold");
+        await settle(h.store, "pb1");
+
+        // Informational: does the compress-tool fold prune the folded head ref
+        // from the parent's byRaw? (Empirically NO — the kernel compress tool
+        // keeps folded refs citable; only NATIVE compaction's pruneRefsToLiveIds
+        // drops them. So the fork byRaw filter still sees the folded rid.)
+        const parentAfter = peekSession("pb1")!;
+        const headRid = snapBefore.orderedRids![0]!;
+        const headRefAfterFold = parentAfter.state.messageRefs.byRaw[`r${headRid}`];
+        logs.push(`B1-PROBE head rid ${headRid} byRaw after fold = ${String(headRefAfterFold)}`);
+
+        // Fork at rid 4 — a tail message whose PREFIX (rid 1-4) spans the fold.
+        // The resolver finds rid 4's birth I-op; the at-W view is the pre-fold
+        // conversation [m1..m4]. The child must inherit ALL of it.
+        const forkRid = snapBefore.orderedRids![3]!; // rid 4
+        const anchorRawId = snapBefore.orderedMessages![3]!.rawId;
+        const forkTime = snapBefore.timestamps?.[anchorRawId];
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "pb1", childConversationId: "cb1", idempotencyKey: "fork:cb1",
+            forkPoint: forkTime === undefined ? { rid: forkRid } : { rid: forkRid, time: forkTime },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+
+        // The child's served conversation must be the FULL pre-fold prefix
+        // [m1..m4], not a silent truncation to the still-live tail [m3, m4].
+        const childSnap = await snapshotFull(h.origin, "cb1");
+        const childTexts = childSnap.messages.map((msg) => bareText(msg.text));
+        assert.deepEqual(childTexts, HISTORY.slice(0, 4).map((msg) => msg.content),
+            "child must serve the full pre-fold prefix [m1..m4]; a truncated prefix is the B1 silent-data-loss bug");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
+
+// #9355 B1 (deadRefs path): native compaction prunes folded rows from byRaw and
+// tombstones their refs into deadRefs (pruneRefsToLiveIds). Real native
+// compaction needs >=20 known refs plus an active block (REWRITE_MIN_KNOWN_REFS
+// = 20), so it cannot be driven through this 5-cell harness. Instead we
+// hand-build the EXACT post-compaction state - drop the byRaw/byRef entry of the
+// head row and tombstone its ref into deadRefs - and assert the fork still
+// carries it. This pins the deadRefs branch of isCitedRow: without it the head
+// row is silently truncated out of the child (the B1 data-loss bug).
+test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must still fork into the child prefix", async () => {
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "pb1");
+        await settle(h.store, "pb1");
+
+        const snapBefore = await snapshotFull(h.origin, "pb1");
+        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells");
+
+        // Hand-build the post-native-compaction state for the head row.
+        const parent = peekSession("pb1")!;
+        const head = snapBefore.orderedMessages[0]!;
+        const headRawId = head.rawId;
+        const headRef = head.ref!;
+        assert.equal(parent.state.messageRefs.byRaw[headRawId], headRef, "precondition: head row is cited before the simulated prune");
+        delete parent.state.messageRefs.byRaw[headRawId];
+        delete parent.state.messageRefs.byRef[headRef];
+        parent.state.deadRefs = [...(parent.state.deadRefs ?? []), headRef];
+        assert.equal(parent.state.messageRefs.byRaw[headRawId], undefined, "the simulated prune dropped the head row from byRaw");
+
+        // Fork at the same point as the compress-tool B1 test - the prefix spans
+        // the pruned head row. The child must still serve the FULL prefix.
+        const forkRid = snapBefore.orderedRids![3]!;
+        const anchorRawId = snapBefore.orderedMessages![3]!.rawId;
+        const forkTime = snapBefore.timestamps?.[anchorRawId];
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "pb1", childConversationId: "cb1", idempotencyKey: "fork:cb1",
+            forkPoint: forkTime === undefined ? { rid: forkRid } : { rid: forkRid, time: forkTime },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+
+        const childSnap = await snapshotFull(h.origin, "cb1");
+        const childTexts = childSnap.messages.map((msg) => bareText(msg.text));
+        assert.deepEqual(childTexts, HISTORY.slice(0, 4).map((msg) => msg.content),
+            "child must serve the full prefix [m1..m4] even though the head ref lives only in deadRefs");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
+// #9355 review fix: time-only anchor path (egressResolveForkOpSeq time branch)
+test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time", { timeout: 60_000 }, async () => {
+    // The time-only anchor path is for clients that don't have rid (e.g., external systems).
+    // egressResolveForkOpSeq(time) → MAX(op_seq) WHERE created_at <= time
+    const logs: string[] = [];
+    const h = await harness(logs);
+    try {
+        // Seed a parent with two turns at different times
+        await turn(h.base, "parent", HISTORY.slice(0, 3));
+        await settle(h.store, "parent");
+
+        // Wait a bit to ensure time advances
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const midTime = Date.now();
+
+        await turn(h.base, "parent", HISTORY.slice(0, 5));
+        await settle(h.store, "parent");
+
+        // Fork with time-only anchor (no rid) - should fork at midTime
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "parent",
+            childConversationId: "child-time",
+            childModel: MODEL,
+            forkPoint: { time: midTime },  // time-only, no rid
+            idempotencyKey: "fork-time-anchor-test",
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+        assert.ok(body.forkOpSeq, "forkOpSeq should be set");
+        
+        // Verify the child got only the first turn (3 messages) at midTime, not all 5
+        const childSnap = await snapshotFull(h.origin, "child-time");
+        assert.deepEqual(
+            childSnap.messages.map(m => bareText(m.text)),
+            HISTORY.slice(0, 3).map(m => m.content),
+            "child must serve only the prefix at midTime (first turn), not the full history"
+        );
     } finally {
         await h.close(h.store);
     }

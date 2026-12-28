@@ -82,7 +82,7 @@ const mkLegacy = (id: string, msgs: CoreMsg[], lastSeen: number): LegacySessionL
     lastMessages: msgs as unknown as LegacySessionLike["lastMessages"],
     lastMessagesFolded: false,
     pluginSnapshot: undefined,
-    contentStore: undefined,
+
 } as unknown as LegacySessionLike);
 
 /** DB-direct seeding (no JSON files). */

@@ -136,8 +136,10 @@ Two lanes, same plugin (#941):
     auto-compaction is OFF in these profiles too (and `/compact` is
     unavailable there — that is EXPECTED, not a bug (#4002): bili owns
     compression on the lane, so the preset's compact command and its
-    auto-compaction are both stood down deliberately; there is no
-    re-enable switch by design (#3651/#3666), see configuration.md);
+    auto-compaction are both stood down deliberately (#3651/#3666);
+    `BILI_DSH_NATIVE_COMPACTION=1` is the re-enable switch — it re-mounts the
+    compact command and routes a manual `/compact` through the engine while the
+    automatic listener stays suppressed, see configuration.md);
     ACP compression is unaffected. Since #4147 the overlay matches
     STRUCTURALLY — any entry whose resolved `config.plugins` nests
     `compaction-basic`/`command-compact` rows gets them disabled, custom

@@ -159,7 +159,7 @@ test("#4816 shadow: throwing corruption leaves every file UNTOUCHED and boots WI
     const dir = tmpDir();
     // The wire reason below resolves `requested` from the REAL process env
     // (runtime-status records it only via SessionStore), and the CI baseline
-    // preload pins BILI_STORAGE_UNIFIED=legacy for the non-storage corpus
+    // preload pins BILI_STORAGE_UNIFIED=shadow for the non-storage corpus
     // (#2815) — pin full to match the mode maybeOpen is asked for; restore
     // afterwards.
     const prevUnified = process.env.BILI_STORAGE_UNIFIED;

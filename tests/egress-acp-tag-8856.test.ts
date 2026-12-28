@@ -12,7 +12,7 @@
  *  - issue 2 (idless-row exemption starved the stamper): the record-layer
  *    stamper keys on the op's rid — an idless row's empty msgid is irrelevant.
  *  - issue 3 (stamped rid vs recorded rid off-by-one): the tag is minted from
- *    the SAME diffEgressView that issued the row's rid — a message's
+ *    the SAME buildFoldOps that issued the row's rid — a message's
  *    lookahead ledgerSeq can never leak into the tag.
  *
  * The system row (sentinel rid 0, raw text bytes, not addressable — the

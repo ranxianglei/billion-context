@@ -12,6 +12,7 @@
 ## 基本原理
 
 - **一条管道、四种 wire。** Anthropic、OpenAI chat-completions、Responses、Google 各有 `prepare-*` 与 `stream-*` 适配器，中段共享。任何改动必须同时推理两种压缩模式（AGENTS.md §6）——单模式正确可能弄坏另一个（#377）。
+- **唯一的共享中段。** 四条车道的协议无关编排统一收口进 `runCorePipeline`（`src/server/core-pipeline.ts`）、不再四份拷贝（#9174，三层拆分）：内核 pass、快照、absorb、标题、唯一的 nudge 决策（`src/server/lane-decisions.ts`，`computeNudgeDecision`）、archive、reap——以及 reasoning drop、历史改写检测、native-compaction 检测作为每车道钩子。记录缝（`recordEgressLaneTurn` + `makeEgressDeferHandler`）与 wire↔core 转换同样共享。由此入站适配器 → 共享内核中段 → 出站适配器，入站与出站因此可以不同。留在车道里的是协议专属部分：wire 渲染与 system/tools/nudge 注入，以及真正 wire 专属的簿记（anthropic cache marks、responses 排序修复、responses wire 级图像重缩放）。
 - **唯一的可折叠定义。** 一个区间能否折叠由内核 `projectUnit` 判定、apply 侧逐字节一致地执行（KDD #12，#3236）——推荐与执行永不分歧。
 - **该精确处逐字节。** tool-call 参数是用户意图，只转发不过滤（#1039）；thinking 族块签名验证、永不改写（#1960）——散文过滤器只作用于文本通道。
 
@@ -19,7 +20,7 @@
 
 **入站。** marker strip（`src/marker/`）是有序管道，按 wire 识别并剥掉 ACP 渲染标签。`handle.ts` 分诊路由、检测 wire、交给对应的 `prepare-*`。
 
-**准备（按 wire 与直连插件）。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` 把请求转成 canonical cores（宿主 msgid 等 in-flight 信封字段在此剥掉——见 [identity](./identity.zh-CN.md)），跑折叠→重建→注入，把 system 与 nudge 落到该 wire 要求的位置。对于模型 HTTP 流量不经过 `/bili/` 代理转发的直连插件车道，`src/plugin-prepare.ts`（`POST /__bili/plugin/prepare` 与 `POST /__bili/plugin/usage`）委托给 `src/server/prepare-core.ts` 的协议无关核心，复用同一套 `PluginMessage` 投影、`r<rid>` egress 账本与用量结算。
+**准备（按 wire 与直连插件）。** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` 把请求转成 canonical cores（宿主 msgid 等 in-flight 信封字段在此剥掉——见 [identity](./identity.zh-CN.md)），跑折叠→重建→注入，把 system 与 nudge 落到该 wire 要求的位置。对于模型 HTTP 流量不经过 `/bili/` 代理转发的直连插件车道，`src/plugin-prepare.ts`（`POST /__bili/plugin/prepare` 与 `POST /__bili/plugin/usage`）委托给 `src/server/prepare-core.ts` 并直接复用共享的 `runCorePipeline`（`src/server/core-pipeline.ts`），共用同一套 `PluginMessage` 投影、增量 `r<rid>` egress 账本与用量结算。
 
 **内核。** canonical cores 加会话的 `CompressionState` 进 acp-kernel，判定与产物回来——见 [kernel 模块](./kernel.zh-CN.md)。
 
@@ -31,7 +32,7 @@
 
 ## 关键入口
 
-`src/server/handle.ts`（分诊） · `src/server/prepare-*.ts`（按 wire 请求准备） · `src/marker/`（入站剥标签） · `src/loop/`（统一核心+适配器） · `src/server/stream-*.ts`（按 wire 出站） · `src/egress-transforms.ts`（用户出站体改写插件，#6003） · `src/server/preflight.ts` · `src/server/exit-matrix.ts`
+`src/server/handle.ts`（分诊） · `src/server/prepare-*.ts`（按 wire 请求准备） · `src/marker/`（入站剥标签） · `src/loop/`（统一核心+适配器） · `src/server/stream-*.ts`（按 wire 出站） · `src/egress-transforms.ts`（用户出站体改写插件，#6003） · `src/server/preflight.ts` · `src/server/exit-matrix.ts` · `src/server/core-pipeline.ts`（共享记录缝 + 跨协议组合） · `src/server/lane-decisions.ts`（共享 nudge 决策）
 
 ## 相关
 

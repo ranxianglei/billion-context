@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -40,7 +46,7 @@ function forwarded(events: ParsedStreamEvent[]): string {
 
 async function collect(values: Array<Record<string, unknown>>, mode: "sse" | "array" = "sse"): Promise<ParsedStreamEvent[]> {
     const wire = mode === "sse" ? values.map(sse).join("") : JSON.stringify(values);
-    const adapter = createGoogleAdapter({}, undefined, undefined, "gemini-test");
+    const adapter = createGoogleAdapter({}, undefined, "gemini-test");
     const events: ParsedStreamEvent[] = [];
     for await (const event of adapter.parseStream(new Response(wire).body!, 1)) events.push(event);
     return events;

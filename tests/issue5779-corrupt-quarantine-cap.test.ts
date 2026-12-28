@@ -26,7 +26,7 @@ import { rmrf } from "./tmp-rm.ts";
  *  served from index.db and a corrupt JSON envelope is never even probed, so
  *  pin the same tier the CI non-storage corpus baseline uses
  *  (tests/preload-storage-baseline.mjs). */
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 
 type LogLine = { level: string; msg: string };
 
@@ -34,7 +34,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: { protocol: "openai", upstreamOrigin: "http://upstream" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -42,7 +42,7 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 

@@ -23,7 +23,7 @@
  *   409 — { error: "seq-mismatch" | "turn-in-flight", serverSeq } — the client
  *         MUST recover with a full resync turn (resync: true, full messages[]).
  *   503 — storage.unified unavailable: the canonical log lives in the unified
- *         messages table (shadow | full); legacy-only lanes cannot serve it.
+ *         messages table (shadow | full); a lane without a sidecar cannot serve it.
  *
  * Canonical history model:
  *   - Canonical form = kernel BiliMessage (core). The delta (anthropic wire)
@@ -230,7 +230,7 @@ function laneSessionId(conversationId: string): string {
 }
 
 /** Rebuild the canonical prefix from the unified messages table. `unavailable`
- *  means storage.unified is off (legacy-only lane → 503); `bad` means the
+ *  means storage.unified is off (no sidecar → 503); `bad` means the
  *  rows exist but do not parse (→ 409 client resync, never a silently-
  *  truncated history). */
 function readCanonicalFromStore(sessionId: string): { kind: "ok"; msgs: BiliMessage[] } | { kind: "unavailable" } | { kind: "bad"; err: string } {
@@ -763,7 +763,7 @@ export const INCREMENTAL_TURN_MARKER_HEADER = "x-bili-plugin-turn";
 
 /** Effective gate for the marker path + probe: the rollout feature must be
  *  enabled for this install AND the unified sidecar must be live (shadow or
- *  full both feed the canonical table; legacy-only cannot serve rebuilds). */
+ *  full both feed the canonical table; no sidecar cannot serve rebuilds). */
 export function incrementalTurnsEnabled(): boolean {
     if (!featureEnabled("pluginIncrementalTurns")) return false;
     try {
@@ -912,7 +912,7 @@ export async function handleIncrementalTurn(
             // (rawTail ingest), so a mode switch needs no ceremony.
             const rebuilt = readCanonicalFromStore(sessionId);
             if (rebuilt.kind === "unavailable") {
-                return jsonReply(res, 503, { error: "incremental lane requires storage.unified (shadow or full); this lane runs legacy-only" });
+                return jsonReply(res, 503, { error: "incremental lane requires storage.unified (shadow or full); this lane runs without a unified store" });
             }
             if (rebuilt.kind === "bad") {
                 log("warn", `[incremental] canonical rebuild failed for ${sessionId}: ${rebuilt.err} — requesting client resync`);

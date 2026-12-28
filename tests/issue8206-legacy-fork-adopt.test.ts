@@ -110,23 +110,6 @@ function makePersistedSession(opts: {
     s.createdAt = opts.updatedAt - 60_000;
     s.lastSeen = opts.updatedAt;
     if (opts.id.includes("|sub:")) s.metadata.personaNamespace = true;
-    if (opts.withCcr) {
-        s.contentStore = {
-            version: 1,
-            byHash: { h1: "stored-original-payload-for-ccr" },
-            byRef: {
-                m00001: {
-                    hash: "h1",
-                    rawId: opts.messages[0]?.id ?? "raw-1",
-                    kind: "tool output",
-                    tokens: 50,
-                    chars: 31,
-                    head: "stored-original",
-                },
-            },
-        };
-        s.contentStoreDirty = true;
-    }
     return s;
 }
 
@@ -193,7 +176,6 @@ test("adopts newer continued two-segment legacy lane, preserves legacy row, and 
         assert.equal(loaded.state.blocks.length, 5);
         assert.equal(loaded.blockContents.size, 5);
         assert.equal(loaded.metadata.personaNamespace, undefined);
-        assert.ok(loaded.contentStore?.byHash.h1 === "stored-original-payload-for-ccr");
 
         assert.equal(logs.length, 1);
         assert.equal(logs[0]!.level, "warn");

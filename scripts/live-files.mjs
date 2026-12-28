@@ -39,7 +39,6 @@ export const LIVE_FILES = [
     "tests/opencode-native.test.ts",
     "tests/overlay-busy-lock.test.ts",
     "tests/pi-native.test.ts",
-    "tests/plugin-fork.test.ts",
     "tests/port-zone-live.test.ts",
     "tests/port-zone.test.ts",
     "tests/release-ci-gate.test.ts",
@@ -186,6 +185,49 @@ export const LIVE_FILES = [
     // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
     // tripwire alone, like #5631's restart-survival rows.
     "tests/egress-restart-e2e.test.ts",
+    // #7819 stopgap: CI hang watchdog + --test-timeout unit coverage
+    // (scripts/ci-watchdog.mjs). E2E cases spawn short-lived sleeper children
+    // and SIGKILL their own tree — registered for the SPAWN_RE tripwire alone,
+    // no zone band needed (nothing listens; kill targets only own children).
+    "tests/ci-watchdog.test.ts",
+    // #9327: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (fixed-hash PASS case + control-DB FAIL case).
+    // The child binds no ports, starts no servers — registered for the
+    // SPAWN_RE tripwire alone, like #7819's ci-watchdog rows.
+    "tests/gate-egress-db-assert-9327.test.ts",
+    // #9361: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (M1 active-flip DB + M3 claim-theft DB, both
+    // PASS cases). The child binds no ports, starts no servers —
+    // registered for the SPAWN_RE tripwire alone, like the #9327 row.
+    "tests/gate-egress-db-assert-9361.test.ts",
+    // #9368: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (three detail-list-cap planes: dangling=25,
+    // live-rids-missing=25, msgid-mismatch=25 — each pins the 20-entry
+    // display cap + "(+N more)" marker with full counts). The child binds
+    // no ports, starts no servers — registered for the SPAWN_RE tripwire
+    // alone, like the #9327/#9361 rows.
+    "tests/gate-egress-db-assert-9368.test.ts",
+    // gate eg-mode-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/eg-mode-assert.mjs --json` child against a mkdtemp
+    // synthetic index.db (the user-enumerated eg-on invariant planes: eg<->state
+    // join, post-compression summary, nudge sanity, rid/op_seq density, U audit,
+    // misc reconciliation; raw-SQL precedent gate-egress-db-assert-9327/9361).
+    // The child binds no ports, starts no servers — registered for the SPAWN_RE
+    // tripwire alone, like the rows above.
+    "tests/gate-eg-mode-assert.test.ts",
+    // #9368: gate egress-db-assert detail-cap e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against mkdtemp synthetic
+    // index.db planes (raw SQL, precedent 9327/9361); the child binds no ports,
+    // starts no servers — registered for the SPAWN_RE tripwire alone, like the
+    // rows above. Late addition: #9431 merged without this row, leaving the CI
+    // test-leg tripwire red on master; registered under #9435.
+    "tests/gate-egress-db-assert-9368.test.ts",
+    // #9591: hash-guard CLI smoke spawns the guard script (zero deps, binds
+    // no ports); zone band is belt-and-braces — the entry is for the tripwire
+    "tests/egress-dupwrite-guard.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

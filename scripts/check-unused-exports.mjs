@@ -130,6 +130,24 @@ const WAIVERS = new Map([
     // itself), so the export stays for declaration emit. Remove when IdRun
     // gains a nominal cross-file import.
     ["src/msgid-pin.ts", new Set(["IdRun"])],
+    // #9258: ThreadsRelayDecision is the decision shape returned by the
+    // EXPORTED resolveThreadsRelay() (lane-run.ts imports it and consumes the
+    // result structurally off the return value); no nominal import of the
+    // interface itself exists in src/, so the export stays for declaration
+    // emit — same pattern as IdRun / EnvelopeLane above. Pre-existing since
+    // #9240; waived here to unblock the gate. Remove if the interface gains a
+    // nominal cross-file import.
+    ["src/server/threads-lane.ts", new Set(["ThreadsRelayDecision"])],
+    // #9355 fork-parent-revision: forkParentRevisionLegacy is the legacy v1-era
+    // fork digest. Its own doc comment (src/plugin.ts) keeps it "only to make
+    // the transition explicit; drop it (and the fallback) once no v1 client can
+    // exist" — dead-but-deliberate since the op_seq watermark fork replaced
+    // rid-membership (#9228 dropped contentStore, so the v1 digest can no longer
+    // reproduce a v1-era token). No callers. Pre-existing on master since #9355;
+    // waived here to unblock the unused-export gate (which skip-scopes the whole
+    // test matrix when red) — same intent as ThreadsRelayDecision above. Remove
+    // when the v1 fallback is deleted.
+    ["src/plugin.ts", new Set(["forkParentRevisionLegacy"])],
 ]);
 
 const findings = [];

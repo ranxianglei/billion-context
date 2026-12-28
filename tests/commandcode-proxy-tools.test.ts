@@ -19,7 +19,7 @@ const stream = (lines: string[]) => new Response(lines.join("\n") + "\n").body!;
 
 async function parse(lines: string[], round = 1, absorbName?: string): Promise<ParsedStreamEvent[]> {
     const events: ParsedStreamEvent[] = [];
-    const adapter = createCommandcodeAdapter({ model: "commandcode-test", messages: [] }, undefined, absorbName);
+    const adapter = createCommandcodeAdapter({ model: "commandcode-test", messages: [] }, absorbName);
     for await (const event of adapter.parseStream(stream(lines), round)) events.push(event);
     return events;
 }
@@ -73,10 +73,9 @@ function context(name: string, enabled = true): LoopCtx {
         session: {
             id: `commandcode-proxy-${name}-${enabled}`, meta: { protocol: "openai" },
             stats: { requests: 1, tokensSaved: 0, inputTokens: 100, cachedTokens: 0, outputTokens: 50,
-                cacheSamples: 1, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0,
-                retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+                cacheSamples: 1, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0 },
             metadata: {}, createdAt: now, lastSeen: now, state: createInitialState(),
-            blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+            blockContents: new Map(), inFlight: 0, persisted: false,
         },
         protocol: "openai", visibilityMarkers: false, log: () => {},
     };
@@ -114,7 +113,7 @@ async function runLoop(name: string, input: Record<string, unknown>, ctx: LoopCt
         for await (const chunk of runCompressLoop(
             stream([callLine(name, input), finishLine]), ctx, requestBody,
             { url: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/alpha/generate`, headers: {} },
-            createCommandcodeAdapter(requestBody), buildCompressSystemPrompt(),
+            createCommandcodeAdapter(requestBody),
         )) chunks.push(chunk);
         const raw = Buffer.concat(chunks).toString("utf8");
         const events = raw.trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);

@@ -220,7 +220,6 @@ test("egress plane bench: growing pinned session stays within 20% of baseline (#
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) delete process.env[key];
     process.env.BILI_STORAGE_UNIFIED = "full";
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-    process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK = "1";
     setRegistryForTest({});
 
     const p50s: number[] = [];

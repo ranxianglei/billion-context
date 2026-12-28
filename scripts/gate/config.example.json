@@ -21,7 +21,8 @@
   "npmRegistry": "https://registry.npmjs.org",
 
   "turnTimeoutMs": 300000,
-  "agents": ["dsh", "pi", "codex", "opencode", "claude"],
+  "agents": ["dsh", "pi", "codex", "opencode", "claude", "compress-health"],
+  "_doc_compress_health": "compress-health is a long-context compression canary lane (reuses the opencode v1 host with a longer marathon). In the default set so every gate flies it; remove it to opt out. Tune its length with GATE_COMPRESS_CHUNKS (env, default 48; falls back to GATE_MARATHON_CHUNKS).",
   "_doc_agentsR": "restart-lane agents, comma list or array. Default dsh,pi; use dsh,pi,claude to also run the anthropic-wire restart lane (prefix topology, harness-managed proxy).",
   "agentsR": "dsh,pi",
   "_doc_snapBase": "P/R/W lanes only: run the candidate's EGRESS op-log plane ON in the gate's bili.json (writes rollout.features.egressPlane=true — `storage.snapBase` was retired in bc51c9445; the plane has no per-protocol cohort, one switch for all lanes). Any on-value = on; absent or \"off\" = off (byte-identical gate). For candidate-branch verification (e.g. #6785).",

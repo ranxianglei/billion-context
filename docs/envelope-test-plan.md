@@ -26,7 +26,7 @@
 | **Anchor** | `anchorRid` (server rid, **preferred**, #8716) · `anchorId` (legacy msgid, `""` allowed, rides only for the stage-0 pin handoff) | `src/server/envelope.ts` (`resolveAnchorIndexByRid`) |
 | **Ack** | `x-bili-ack: <base_rid>` — `base_rid` = rid of the last non-system ledger element **in view order** (NOT the max rid); #8753 ④ removed the `count` field (a server view observation the client never consumed); the client cuts its tail at its **own** branch length (#8718) | `src/server/envelope.ts` (`buildAck`) |
 | **Attach path** | envelope (`x_bili_env`) · legacy stamp (`x-bili-msg-ids`) · plain proxy (no id channel) | per-host seams, spec §4 / §6 |
-| **Record gate** | `rollout.features.{pluginEnvelope, egressPlane, pluginMsgIdIncremental, pluginFullResendWatermark}` | `~/system/billion-context` profile config |
+| **Record gate** | `rollout.features.{pluginEnvelope, egressPlane, pluginMsgIdIncremental}` | `~/system/billion-context` profile config |
 | **Recovery** | NONE inside the protocol since 2026-12-15: `create` is the first-message bootstrap only and is fenced on a live ledger; the `disabled`-set legacy escape was retired 2026-12-04. A session that loses its acked boundary (or takes a terminal 400) is spent — a new sid is the only way forward | spec §3 |
 
 **The two client seams** (spec §1) are the only host-specific code: (1) branch

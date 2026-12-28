@@ -88,7 +88,7 @@ function session(): CoreMessage[] {
   ];
 }
 
-test("#4289 failed compress exchange gets foldable refs; successful stays BLOCKED", () => {
+test("#4289 failed and successful compress exchanges both get numeric refs; protection is fold-time (#9575)", () => {
   const core = createCore();
   const turn = core.processTurn({
     messages: session(),
@@ -100,8 +100,8 @@ test("#4289 failed compress exchange gets foldable refs; successful stays BLOCKE
   const byRaw = turn.state.messageRefs.byRaw;
   assert.notEqual(byRaw["fc1"], BLOCKED_REF, "failed compress CALL must get a numeric ref");
   assert.notEqual(byRaw["fr1"], BLOCKED_REF, "failed compress RESULT must get a numeric ref");
-  assert.equal(byRaw["sc1"], BLOCKED_REF, "successful compress CALL stays BLOCKED");
-  assert.equal(byRaw["sr1"], BLOCKED_REF, "successful compress RESULT stays BLOCKED");
+  assert.notEqual(byRaw["sc1"], BLOCKED_REF, "successful compress CALL gets a numeric ref (#9575: protection is fold-time)");
+  assert.notEqual(byRaw["sr1"], BLOCKED_REF, "successful compress RESULT gets a numeric ref (#9575: protection is fold-time)");
 });
 
 test("#4289 failed compress exchange folds; successful exchange stays visible in the same range", () => {
@@ -134,7 +134,7 @@ test("#4289 failed compress exchange folds; successful exchange stays visible in
   assert.ok(!block.effectiveMessageIds.includes("sr1"), "successful compress result stays visible");
 });
 
-test("#4289 pending compress call (no result yet) stays protected", () => {
+test("#4289 pending compress call (no result yet) gets a numeric ref; ALWAYS protection is fold-time (#9575)", () => {
   const core = createCore();
   const messages = [user("u1"), call("pc1", "call-pending", "{}"), user("u2")];
   const turn = core.processTurn({
@@ -145,7 +145,7 @@ test("#4289 pending compress call (no result yet) stays protected", () => {
   });
 
   const ref = turn.state.messageRefs.byRaw["pc1"];
-  assert.equal(ref, BLOCKED_REF, "a call with no result yet keeps ALWAYS protection (outcome unknown)");
+  assert.notEqual(ref, BLOCKED_REF, "a call with no result yet gets a numeric ref (#9575); ALWAYS protection (outcome unknown) is enforced fold-time");
 });
 
 test("#4289 partial receipt starts with [Compressed and stays protected", () => {
@@ -164,46 +164,34 @@ test("#4289 partial receipt starts with [Compressed and stays protected", () => 
   });
 
   const byRaw = turn.state.messageRefs.byRaw;
-  assert.equal(byRaw["pc1"], BLOCKED_REF, "partial compress call stays protected — its args cover the range that DID fold");
-  assert.equal(byRaw["pr1"], BLOCKED_REF, "partial compress result stays protected");
+  assert.notEqual(byRaw["pc1"], BLOCKED_REF, "partial compress call gets a numeric ref (#9575); stays protected fold-time — its args cover the range that DID fold");
+  assert.notEqual(byRaw["pr1"], BLOCKED_REF, "partial compress result gets a numeric ref (#9575); protected fold-time");
 });
 
 test("#4289 legacy BLOCKED refs from before the fix self-heal to numeric on the next assignRefs", () => {
   const core = createCore();
   const messages = session();
-  // Simulate pre-#4289 state: every compress exchange was assigned BLOCKED.
-  const legacy = core.processTurn({
-    messages: [user("u1")],
-    state: createInitialState(),
-    config: cfg({ protectedTools: ["nomatch-*"] }),
-    tokenCount: 1000,
-  });
-  // Force the old shape by pre-seeding refs through a fully-protected pass:
-  const oldStyleConfig = cfg();
-  const oldTurn = createCore().processTurn({
-    messages,
-    state: legacy.state,
-    config: {
-      ...oldStyleConfig,
-      // Pre-fix behavior: pretend every compress exchange is protected.
-      isMessageProtected: (m) => m.toolName === "compress",
-    },
-    tokenCount: 1000,
-  });
-  assert.equal(oldTurn.state.messageRefs.byRaw["fc1"], BLOCKED_REF, "fixture sanity: failed call was BLOCKED pre-fix");
+  // Simulate pre-#9575 state: every compress exchange was assigned BLOCKED.
+  // Seed the marker directly — assignRefs no longer mints BLOCKED (#9575), so
+  // the old isMessageProtected-hook fixture can no longer produce it.
+  const seeded = createInitialState();
+  for (const id of ["fc1", "fr1", "sc1", "sr1"]) {
+    seeded.messageRefs.byRaw[id] = BLOCKED_REF;
+  }
+  assert.equal(seeded.messageRefs.byRaw["fc1"], BLOCKED_REF, "fixture sanity: failed call was BLOCKED pre-fix");
 
-  // The next turn with post-fix code re-runs assignRefs and must migrate the
-  // failed exchange off BLOCKED (refs.ts BLOCKED→numeric migration, #2607).
+  // The next turn re-runs assignRefs and must migrate EVERY BLOCKED → numeric
+  // (refs.ts BLOCKED→numeric migration, #2607; #9575 makes it unconditional).
   const healed = core.processTurn({
     messages,
-    state: oldTurn.state,
+    state: seeded,
     config: cfg(),
     tokenCount: 1000,
   });
 
   assert.notEqual(healed.state.messageRefs.byRaw["fc1"], BLOCKED_REF, "failed call must migrate BLOCKED → numeric");
   assert.notEqual(healed.state.messageRefs.byRaw["fr1"], BLOCKED_REF, "failed result must migrate BLOCKED → numeric");
-  assert.equal(healed.state.messageRefs.byRaw["sc1"], BLOCKED_REF, "successful exchange stays BLOCKED");
+  assert.notEqual(healed.state.messageRefs.byRaw["sc1"], BLOCKED_REF, "successful exchange also migrates BLOCKED → numeric (#9575: protection is fold-time)");
 });
 
 test("#4289 unit shapes: isFailedCompressResult / collectFailedCompressCallIds / collectProtectedToolCallIds", () => {
@@ -270,8 +258,8 @@ test("#4289 path-pattern protectedTools shape: failed exchange still foldable on
   const byRaw = turn.state.messageRefs.byRaw;
   assert.notEqual(byRaw["fc1"], BLOCKED_REF, "path-pattern shape: failed CALL gets a numeric ref");
   assert.notEqual(byRaw["fr1"], BLOCKED_REF, "path-pattern shape: failed RESULT gets a numeric ref");
-  assert.equal(byRaw["sc1"], BLOCKED_REF, "successful exchange unaffected");
-  assert.equal(byRaw["sr1"], BLOCKED_REF, "successful exchange unaffected");
+  assert.notEqual(byRaw["sc1"], BLOCKED_REF, "successful exchange gets a numeric ref (#9575)");
+  assert.notEqual(byRaw["sr1"], BLOCKED_REF, "successful exchange gets a numeric ref (#9575)");
 });
 
 const MCP_TOOL = "mcp__bili__compress";
@@ -295,7 +283,7 @@ function mcpSession(): CoreMessage[] {
   ];
 }
 
-test("#4289 MCP dialect: failed mcp__bili__compress exchange foldable and advertised; successful pinned", () => {
+test("#4289 MCP dialect: failed mcp__bili__compress exchange foldable and advertised; successful gets a numeric ref (#9575)", () => {
   const core = createCore();
   const messages = mcpSession();
   const config = cfg(mcpHooks());
@@ -308,8 +296,8 @@ test("#4289 MCP dialect: failed mcp__bili__compress exchange foldable and advert
   const byRaw = turn.state.messageRefs.byRaw;
   assert.notEqual(byRaw["fc1"], BLOCKED_REF, "MCP failed CALL gets a numeric ref");
   assert.notEqual(byRaw["fr1"], BLOCKED_REF, "MCP failed RESULT gets a numeric ref");
-  assert.equal(byRaw["sc1"], BLOCKED_REF, "MCP successful receipt keeps protection");
-  assert.equal(byRaw["sr1"], BLOCKED_REF, "MCP successful receipt keeps protection");
+  assert.notEqual(byRaw["sc1"], BLOCKED_REF, "MCP successful receipt gets a numeric ref (#9575); protection is fold-time");
+  assert.notEqual(byRaw["sr1"], BLOCKED_REF, "MCP successful receipt gets a numeric ref (#9575); protection is fold-time");
 
   const ranges = buildCompressibleRanges(messages, turn.state, config);
   assert.ok(
@@ -334,8 +322,8 @@ test("#4289 MCP name WITHOUT the isCompressTool recognizer stays conservatively 
     tokenCount: 1000,
   });
   const byRaw = turn.state.messageRefs.byRaw;
-  assert.equal(byRaw["fc1"], BLOCKED_REF, "unidentifiable dialect: host hard-protection hook wins, no risky exemption");
-  assert.equal(byRaw["fr1"], BLOCKED_REF, "unidentifiable dialect: host hard-protection hook wins, no risky exemption");
+  assert.notEqual(byRaw["fc1"], BLOCKED_REF, "unidentifiable dialect gets a numeric ref (#9575); host hard-protection hook still wins fold-time, no risky exemption");
+  assert.notEqual(byRaw["fr1"], BLOCKED_REF, "unidentifiable dialect gets a numeric ref (#9575); host hard-protection hook still wins fold-time");
 });
 
 test("#4289 dialect-aware recognition units: bare always counts, recognizer extends", () => {
@@ -376,7 +364,7 @@ const refusedSession = (): CoreMessage[] => [
   user("u4"),
 ];
 
-test("#4307 refused compress exchanges get foldable refs; successful stays BLOCKED", () => {
+test("#4307 refused and successful compress exchanges both get numeric refs; protection is fold-time (#9575)", () => {
   const core = createCore();
   const turn = core.processTurn({
     messages: refusedSession(),
@@ -390,8 +378,8 @@ test("#4307 refused compress exchanges get foldable refs; successful stays BLOCK
   assert.notEqual(byRaw["rr1"], BLOCKED_REF, "refused compress RESULT must get a numeric ref");
   assert.notEqual(byRaw["rc2"], BLOCKED_REF, "coverage-regression refused CALL must get a numeric ref");
   assert.notEqual(byRaw["rr2"], BLOCKED_REF, "coverage-regression refused RESULT must get a numeric ref");
-  assert.equal(byRaw["sc1"], BLOCKED_REF, "successful compress CALL stays BLOCKED");
-  assert.equal(byRaw["sr1"], BLOCKED_REF, "successful compress RESULT stays BLOCKED");
+  assert.notEqual(byRaw["sc1"], BLOCKED_REF, "successful compress CALL gets a numeric ref (#9575: protection is fold-time)");
+  assert.notEqual(byRaw["sr1"], BLOCKED_REF, "successful compress RESULT gets a numeric ref (#9575: protection is fold-time)");
 });
 
 test("#4307 refused compress exchanges fold; successful exchange stays visible in the same range", () => {

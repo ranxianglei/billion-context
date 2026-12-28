@@ -1,3 +1,5 @@
+import { CODEX_COMPACT_PROMPT_ANCHOR } from "../codex-compact.js";
+
 /**
  * #1729: dsh native compaction-call guard.
  *
@@ -51,9 +53,27 @@
  * ("step compaction failed: <message>; continuing the turn").
  */
 
-/** Stable opening sentence of dsh's COMPACTION_INSTRUCTION template
- * (verbatim from @deepseek-ai/dsh-compaction-basic, tracked per dsh release
- * like MAIN_SYSTEM_PREFIXES tracks Claude Code's system prompts, #970). */
+/** Stable opening sentences of dsh's COMPACTION_INSTRUCTION template, tracked
+ * per dsh release like MAIN_SYSTEM_PREFIXES tracks Claude Code's system
+ * prompts (#970). dsh REWROTE the instruction in 0.3.0 ("CONTEXT CHECKPOINT
+ * COMPACTION", verbatim from @deepseek-ai/dsh-compaction-basic summarizer.ts,
+ * unchanged through 0.4.0) — a single tracked prefix then goes permanently
+ * silent on every 0.3.0+ install: the #2193 failure mode (a reworded template
+ * blinds a text-only guard) re-armed by an upstream reword. The list tracks
+ * EVERY known wording; declared fields (dshCompactHeaderDeclared / the
+ * post-#6880 purpose stamp) lead identification on every lane and this text
+ * list is the fallback for installs that stamp nothing. */
+export const DSH_COMPACTION_INSTRUCTION_PREFIXES: readonly string[] = [
+    // 0.2.x wording (verified byte-exact through 0.2.3-alpha.3, the last 0.2.x)
+    "You are now acting as a compaction engine for this AI coding assistant",
+    // 0.3.0+ wording (rewritten in 0.3.0; unchanged through 0.4.0)
+    "You are performing a CONTEXT CHECKPOINT COMPACTION",
+];
+
+/** Back-compat alias: the FIRST tracked wording (0.2.x), kept ONLY for the
+ * existing test imports (#970 pin, the guard suite) — every src/ lane uses
+ * DSH_COMPACTION_INSTRUCTION_PREFIXES / DSH_COMPACTION_MARKER_SNIFFS; new
+ * code must never key off this. */
 export const DSH_COMPACTION_INSTRUCTION_PREFIX =
     "You are now acting as a compaction engine for this AI coding assistant";
 
@@ -124,11 +144,40 @@ function lastResponsesInputUserText(parsed: unknown): string | undefined {
  * pre-#2360 whitelist returned false for the responses lane before the marker
  * was ever examined. */
 export function isDshCompactionCall(protocol: string | null, parsed: unknown): boolean {
+    return dshCompactionWordingIndex(protocol, parsed) !== undefined;
+}
+
+/** Index into DSH_COMPACTION_INSTRUCTION_PREFIXES the final user message starts
+ * with (undefined = no tracked wording). */
+function dshCompactionWordingIndex(protocol: string | null, parsed: unknown): number | undefined {
     let finalUser: string | undefined;
     if (protocol === "responses") finalUser = lastResponsesInputUserText(parsed);
     else if (protocol === "openai" || protocol === "anthropic") finalUser = lastUserMessageText(protocol, parsed);
-    if (finalUser === undefined) return false;
-    return finalUser.trimStart().startsWith(DSH_COMPACTION_INSTRUCTION_PREFIX);
+    if (finalUser === undefined) return undefined;
+    const trimmed = finalUser.trimStart();
+    const index = DSH_COMPACTION_INSTRUCTION_PREFIXES.findIndex((prefix) => trimmed.startsWith(prefix));
+    return index < 0 ? undefined : index;
+}
+
+/** #9389: POSITION in DSH_COMPACTION_INSTRUCTION_PREFIXES of the wording that
+ *  is codex's OWN built-in template
+ * (dsh 0.3.0 copied it byte-for-byte from @openai/codex). On codex's native
+ * wire (Responses) a request whose final user message starts with this wording
+ * cannot be identified as dsh from the text alone — codex itself sends it for
+ * auto-compaction. Every real dsh (>= 0.2.x) also declares the call with its
+ * own adapter header (x-deepseek-harness-compact: 1), so the text fallback
+ * loses nothing there. The 0.2.x wording and the declaration headers stay
+ * decisive everywhere. Derived BY TEXT from the list (never a hard-coded
+ * position): reordering the prefixes cannot silently re-open the 422. */
+export const DSH_CODEX_SHARED_WORDING_INDEX = DSH_COMPACTION_INSTRUCTION_PREFIXES.findIndex((prefix) => CODEX_COMPACT_PROMPT_ANCHOR.startsWith(prefix));
+
+/** Marker-decisive test for the refusal lanes (#9389): like
+ * isDshCompactionCall, except that the codex-shared wording alone is NOT
+ * decisive on the Responses wire. */
+export function isDshCompactionCallDecisive(protocol: string | null, parsed: unknown): boolean {
+    const index = dshCompactionWordingIndex(protocol, parsed);
+    if (index === undefined) return false;
+    return !(protocol === "responses" && index === DSH_CODEX_SHARED_WORDING_INDEX);
 }
 
 /** #2709: raw-ASCII sniff of the instruction marker — the first 48 bytes of
@@ -137,10 +186,47 @@ export function isDshCompactionCall(protocol: string | null, parsed: unknown): b
  * never pays a JSON.parse; a hit still goes through the full marker-decisive
  * check below, so a conversation that merely MENTIONS the instruction string
  * in ordinary text does not false-positive (the real check requires the final
- * user message to START with the prefix). Exported so the client-side fetch
- * patch (#2763) mirrors the EXACT same bytes instead of re-deriving the
- * length. */
+ * user message to START with the prefix). Back-compat alias with NO src/
+ * consumers left (every lane sniffs DSH_COMPACTION_MARKER_SNIFFS below);
+ * kept for the existing test imports (#2763/#2709 suites). */
 export const DSH_COMPACTION_MARKER_SNIFF = DSH_COMPACTION_INSTRUCTION_PREFIX.slice(0, 48);
+
+/** EVERY tracked wording's 48-byte sniff (#2709 prefilter, list form). All
+ * src/ lanes sniff against THIS list so a 0.3.0+ instruction (rewritten
+ * wording) still passes the prefilter; the singular alias above has no
+ * src/ consumers left — test imports only. */
+export const DSH_COMPACTION_MARKER_SNIFFS: readonly string[] =
+    DSH_COMPACTION_INSTRUCTION_PREFIXES.map((prefix) => prefix.slice(0, 48));
+
+/** Declared-field identification (dsh 0.3.0+): dsh's OWN llm adapter stamps
+ * `x-deepseek-harness-compact: 1` on every auxiliary call whose
+ * GenerateOptions.purpose is "compaction" (@deepseek-ai/dsh llm-deepseek
+ * adapter; stamped since 0.2.x, unchanged through 0.4.0, and OUTSIDE bili's
+ * reach — the client-side x-bili-* strip never touches it). The header is a
+ * documented reserved name for dsh compaction calls (see
+ * docs/client-session-id-survey.md). Post-#6880 plugin installs additionally
+ * carry `x-bili-plugin-purpose: compaction` (trust-gated behind x-bili-plugin
+ * by pluginPurposeHeader). Both are DECLARATIONS from dsh itself: checking
+ * them FIRST makes the guard independent of the INSTRUCTION wording — the
+ * #2193 lesson is that a reworded template goes silently blind and
+ * permanently loses the substrate. The text list above remains the fallback
+ * for installs that stamp no header at all — WITH ONE EXCEPTION (#9389): the
+ * 0.3.0 entry that codex copied byte-for-byte is not decisive on codex's own
+ * Responses wire (see DSH_CODEX_SHARED_WORDING_INDEX); everything else in the
+ * list still convicts on every wire. */
+export const DSH_COMPACT_HEADER = "x-deepseek-harness-compact";
+
+/** True when the request declares itself a dsh compaction call via dsh's own
+ * adapter header. Mirrors plugin.ts headerValue semantics (multi-value: first
+ * wins; trimmed; empty = absent) — the value must be exactly "1", the only
+ * value the adapter stamps. */
+export function dshCompactHeaderDeclared(
+    headers: Record<string, string | string[] | undefined>,
+): boolean {
+    const v = headers[DSH_COMPACT_HEADER];
+    const s = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined;
+    return s !== undefined && s.trim() === "1";
+}
 
 /** #2709 process-level count of passthrough-lane refusals (no session exists
  * on that lane, so the per-session #2490 ledger cannot record them). Exported
@@ -166,7 +252,7 @@ export async function detectPassthroughDshCompactionCall(
 ): Promise<boolean> {
     if (protocol === null) return false;
     let candidate: Buffer | undefined;
-    if (bodyBuffer.includes(DSH_COMPACTION_MARKER_SNIFF)) {
+    if (DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => bodyBuffer.includes(sniff))) {
         candidate = bodyBuffer;
     } else {
         // A declared content-encoding hides the marker from the raw sniff —
@@ -179,7 +265,7 @@ export async function detectPassthroughDshCompactionCall(
         } catch {
             return false;
         }
-        if (!decoded.includes(DSH_COMPACTION_MARKER_SNIFF)) return false;
+        if (!DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => decoded.includes(sniff))) return false;
         candidate = decoded;
     }
     let parsed: unknown;
@@ -188,7 +274,10 @@ export async function detectPassthroughDshCompactionCall(
     } catch {
         return false;
     }
-    return isDshCompactionCall(protocol, parsed);
+    // #9389: same narrowing as the refusal lanes — on the Responses wire the
+    // codex-shared wording alone cannot identify dsh (codex sends that exact
+    // template), and a real dsh declares the call anyway.
+    return isDshCompactionCallDecisive(protocol, parsed);
 }
 
 // #2432: dsh compaction-basic's CHECKPOINT FRAMING — the single replacement
@@ -203,7 +292,7 @@ export const DSH_CHECKPOINT_PREAMBLE_PREFIX =
     "This is an automatically generated checkpoint condensing an earlier span of the conversation";
 
 // #2432: floor on decimated fold coverage for local-compaction detection — the
-// same bar as codex's CODEX_LOCAL_COMPACTION_MIN_MISSING (#2373): below it,
+// same bar as codex's local-compaction floor (#2373): below it,
 // missing ids are ordinary drift (edit/truncate), not a region replacement.
 export const DSH_LOCAL_COMPACTION_MIN_MISSING = 8;
 

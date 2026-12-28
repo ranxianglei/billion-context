@@ -3,17 +3,18 @@ import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
-import { computeProtectedSetSnapshot } from "../src/protected.js";
 import { syncBlocks } from "../src/sync.js";
-import { BLOCKED_REF } from "../src/refs.js";
 import type { CompressionBlock, CompressionState, CoreMessage } from "../src/types.js";
 
 // #9160: the incremental pass hands the TAIL to the transforms and judges
-// foldability on the FULL ledger view (ledgerView) with the host's stage-1
-// protection snapshot. These tests pin the three hand-off surfaces:
+// foldability on the FULL ledger view (ledgerView). #9575 retired the
+// stage-1 protection snapshot (assign-refs no longer marks BLOCKED); seed
+// protection (pairing/failed-compress/latest) now reaches the tail-only
+// pass through the ledger-view judgment. These tests pin the hand-off
+// surfaces:
 //   1. ref assignment identity (tail refs identical to the full pass)
-//   2. the protection snapshot is the ONLY carrier of seed-scanning
-//      protection (pairing/failed-compress/latest) into the tail-only pass
+//   2. seed protection enforced on the ledger view (paired result halves
+//      stay protected, never offered as compressible)
 //   3. the global modules (prune) are excluded from the incremental pass
 // plus the #8797 tripwire holding on the incremental path.
 
@@ -74,7 +75,6 @@ describe("#9160 incremental pass", () => {
     const inc = core.processTurnIncremental({
       messages: tail,
       ledgerView: [...seed, ...tail],
-      protectedSnapshot: computeProtectedSetSnapshot([...seed, ...tail], cfg),
       state: structuredClone(pass1.state),
       config: cfg,
       tokenCount: 200,
@@ -97,55 +97,73 @@ describe("#9160 incremental pass", () => {
     }
   });
 
-  it("carries seed-scanning path protection into the tail via the stage-1 snapshot only", () => {
+  it("protects the seed's paired result half via the full ledger view (#9160/#9575)", () => {
     const core = createCore();
-    const cfg = { ...defaultConfig(100_000), protectedTools: ["skill/catalog"] };
+    // Pressure band so the nudge fires and the recommendation becomes
+    // observable through the public result surface.
+    const cfg = {
+      ...defaultConfig(2_000),
+      protectedTools: ["skill/catalog"],
+      preserveRecentTokens: 1,
+    };
     const seedCall = msg("s-call", "assistant", "tool-call", "call", {
       toolName: "skill/catalog",
       toolCallId: "c_seed",
     });
+    const filler = Array.from({ length: 8 }, (_, i) =>
+      msg(`s${i + 1}`, "user", "text", `seed ${i + 1} ${"x".repeat(6000)}`),
+    );
+    const seed = [seedCall, ...filler];
     // The result half carries NO toolName — the only protection path is the
-    // toolCallId pairing set, which the tail-only scan cannot see.
+    // toolCallId pairing with the seed's path-protected call.
     const tailResult = msg("t-res", "user", "tool-result", "result body", {
       toolCallId: "c_seed",
     });
+    const view = [...seed, tailResult];
 
     const pass1 = core.processTurn({
-      messages: [seedCall],
+      messages: seed,
       state: createInitialState(),
       config: cfg,
       tokenCount: 100,
       tokenCountSource: "usage",
     });
-    assert.equal(pass1.state.messageRefs.byRaw["s-call"], BLOCKED_REF);
-
-    const withSnap = core.processTurnIncremental({
-      messages: [tailResult],
-      ledgerView: [seedCall, tailResult],
-      protectedSnapshot: computeProtectedSetSnapshot([seedCall, tailResult], cfg),
+    const full = core.processTurn({
+      messages: view,
       state: structuredClone(pass1.state),
       config: cfg,
-      tokenCount: 100,
+      tokenCount: 1800,
       tokenCountSource: "usage",
     });
-    assert.equal(
-      withSnap.state.messageRefs.byRaw["t-res"],
-      BLOCKED_REF,
-      "the snapshot's path-protected call set must pair the seed's result half",
+    const inc = core.processTurnIncremental({
+      messages: [tailResult],
+      ledgerView: view,
+      state: structuredClone(pass1.state),
+      config: cfg,
+      tokenCount: 1800,
+      tokenCountSource: "usage",
+    });
+
+    // #9575: the paired result half gets a real ref (no BLOCKED marker) ...
+    assert.match(inc.state.messageRefs.byRaw["t-res"], /^m\d+$/);
+    // ... and protection is enforced at the recommend layer on the FULL
+    // ledger view: the incremental pass judges the SAME ranges as the full
+    // pass, and the seed's paired result half is never offered as foldable.
+    assert.ok(
+      full.nudge?.compressibleRanges.length,
+      "pressure band must offer compressible ranges",
     );
-
-    const noSnap = core.processTurnIncremental({
-      messages: [tailResult],
-      ledgerView: [seedCall, tailResult],
-      state: structuredClone(pass1.state),
-      config: cfg,
-      tokenCount: 100,
-      tokenCountSource: "usage",
-    });
-    assert.notEqual(
-      noSnap.state.messageRefs.byRaw["t-res"],
-      BLOCKED_REF,
-      "without the snapshot the tail-only scan sees no protected call — the counterexample proving the snapshot is load-bearing",
+    assert.deepEqual(
+      inc.nudge?.compressibleRanges,
+      full.nudge?.compressibleRanges,
+      "the incremental pass must judge the SAME ranges on the ledger view",
+    );
+    const offeredRefs = new Set(
+      (inc.nudge?.compressibleRanges ?? []).flatMap((r) => [r.startRef, r.endRef]),
+    );
+    assert.ok(
+      !offeredRefs.has(inc.state.messageRefs.byRaw["t-res"]),
+      "the seed's paired result half must stay protected (never compressible)",
     );
   });
 
@@ -179,7 +197,6 @@ describe("#9160 incremental pass", () => {
     const inc = core.processTurnIncremental({
       messages: tail,
       ledgerView: view,
-      protectedSnapshot: computeProtectedSetSnapshot(view, cfg),
       state: structuredClone(pass1.state),
       config: cfg,
       tokenCount: 1800,
@@ -228,7 +245,6 @@ describe("#9160 incremental pass", () => {
     const inc = core.processTurnIncremental({
       messages: [s1, t1],
       ledgerView: [s1, t1],
-      protectedSnapshot: computeProtectedSetSnapshot([s1, t1], cfg),
       state: structuredClone(state),
       config: cfg,
       tokenCount: 100,
@@ -276,7 +292,6 @@ describe("#9160 incremental pass", () => {
     const inc = core.processTurnIncremental({
       messages: tail,
       ledgerView: [...seed, ...tail],
-      protectedSnapshot: computeProtectedSetSnapshot([...seed, ...tail], cfg),
       state: structuredClone(state),
       config: cfg,
       tokenCount: 100,

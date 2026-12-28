@@ -107,8 +107,10 @@ test("Bug 1: protected tool messages are filtered (no summary inflation)", () =>
     config,
   );
 
+  // #9575: protected messages now consume ref indices, so the range that once
+  // spanned a..d as m1..m3 (b/c were BLOCKED) is now m1..m4.
   const result = core.applyCompression({
-    ranges: [{ startRef: "m00001", endRef: "m00003", summary: "short" }],
+    ranges: [{ startRef: "m00001", endRef: "m00004", summary: "short" }],
     messages,
     state,
     config,
@@ -194,7 +196,7 @@ test("Bug 3: defaultConfig deep-merges nested config objects", () => {
   assert.equal(config.compress.maxSummaryLength, 20000);
 });
 
-test("Bug 4: assignRefsNode marks wildcard-matched tools as BLOCKED", () => {
+test("Bug 4: wildcard-matched protected tools get a real ref; protection is enforced at fold time (#9575)", () => {
   const core = createCore();
   const messages: CoreMessage[] = [
     msg("a", "hello"),
@@ -224,12 +226,15 @@ test("Bug 4: assignRefsNode marks wildcard-matched tools as BLOCKED", () => {
     countTokens: defaultCountTokens,
   });
 
-  assert.equal(result.state.messageRefs.byRaw["b"], "BLOCKED");
+  // #9575: assignRefs no longer marks protected tools BLOCKED — every message
+  // gets a numeric ref. The wildcard predicate is still honored by the fold
+  // gate (filterProtectedToolMessages), not the ref layer.
+  assert.equal(result.state.messageRefs.byRaw["b"], "m00002");
   assert.equal(result.state.messageRefs.byRaw["a"], "m00001");
-  assert.equal(result.state.messageRefs.byRaw["c"], "m00002");
+  assert.equal(result.state.messageRefs.byRaw["c"], "m00003");
 });
 
-test("Bug 4: assignRefsNode marks predicate-matched tools as BLOCKED", () => {
+test("Bug 4: predicate-matched protected tools get a real ref; protection is enforced at fold time (#9575)", () => {
   const core = createCore();
   const messages: CoreMessage[] = [
     msg("a", "hello"),
@@ -260,7 +265,9 @@ test("Bug 4: assignRefsNode marks predicate-matched tools as BLOCKED", () => {
     countTokens: defaultCountTokens,
   });
 
-  assert.equal(result.state.messageRefs.byRaw["b"], "BLOCKED");
+  // #9575: protected tools get a real ref; the isToolProtected predicate is
+  // honored by the fold gate, not the ref layer.
+  assert.equal(result.state.messageRefs.byRaw["b"], "m00002");
   assert.equal(result.state.messageRefs.byRaw["a"], "m00001");
-  assert.equal(result.state.messageRefs.byRaw["c"], "m00002");
+  assert.equal(result.state.messageRefs.byRaw["c"], "m00003");
 });

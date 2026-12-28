@@ -232,7 +232,7 @@ export function rebuildAppendPrefix(sessionId: string, anchorRid: number | undef
  *  (the lane converter shares one wireIndex across a split element's
  *  sibling cores — per-core stamping would fan one agentic entry out into
  *  separate elements and break the tail count). Mutates + returns. */
-export function restampTailCores(tail: BiliMessage[], base: number): BiliMessage[] {
+function restampTailCores(tail: BiliMessage[], base: number): BiliMessage[] {
     const restamped = new Map<number, number>();
     for (const m of tail) {
         const wi = typeof m.wireIndex === "number" ? m.wireIndex : 0;

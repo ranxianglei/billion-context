@@ -41,7 +41,6 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
 import { buildAbsorbSystemPrompt, ABSORB_TOOL_NAME } from "../src/compress-tool.ts";
 import { GENERATION_BOUNDARY_NOTE } from "../src/generation-boundary.ts";
-import { RESPONSES_SYSTEM_SECTION_SEPARATOR } from "../src/responses-system-sections.ts";
 
 type Item = Record<string, unknown>;
 type Wire = "responses" | "chat" | "anthropic" | "google";
@@ -725,10 +724,11 @@ test("cache-friendly proxy (anthropic swallow/back-to-back): superset replaces, 
     }
 });
 
-// #6922: these runs have no prefix-refresh feature: the standing developer
-// bytes must survive ordinary -> compress re-request (round-2) -> ordinary
-// transitions on their own. The round-2 rebuild (relay.ts) and the steady
-// prepare path (prepare-responses.ts) now share joinResponsesSystemSections,
+// #6922/#9376: these runs have no prefix-refresh feature: the standing
+// developer bytes must survive ordinary -> compress re-request (round-2) ->
+// ordinary transitions on their own. #9376 made the flow table the sole
+// system-head authority — every render emits the table's flat string as-is
+// ("\n\n"-joined sections; the historical "---" section divider is gone),
 // so the developer item must be BYTE-identical across every fold — pinned
 // here per fold cycle and across the whole session.
 for (const sections of [false, true]) test(`Responses generation-boundary developer stays byte-identical across folds (sections=${sections})`, { timeout: 120_000 }, async () => {
@@ -739,13 +739,13 @@ for (const sections of [false, true]) test(`Responses generation-boundary develo
     assert.ok(first, "real Responses encoder emitted the developer head");
     assert.ok(JSON.stringify(first).includes(JSON.stringify(GENERATION_BOUNDARY_NOTE).slice(1, -1)), "standing note was actually detected");
     const content = typeof first.content === "string" ? first.content : asArr(first.content).map(part => part.text).join("");
-    assert.ok(content.includes(`repo at /workspace.${RESPONSES_SYSTEM_SECTION_SEPARATOR}Additional client instructions.`), "client sections use the shared section separator");
+    assert.ok(content.includes("repo at /workspace.\n\nAdditional client instructions."), "client sections join on the flat table-head separator (#9376)");
     const noteAt = content.indexOf(GENERATION_BOUNDARY_NOTE);
-    assert.equal(content.slice(noteAt - RESPONSES_SYSTEM_SECTION_SEPARATOR.length, noteAt), RESPONSES_SYSTEM_SECTION_SEPARATOR, "generation note sits on the shared section separator");
+    assert.equal(content.slice(noteAt - 2, noteAt), "\n\n", "generation note sits on the flat join (#9376)");
     if (sections) {
         assert.ok(JSON.stringify(first).includes("[ACP absorb]"), "absorb section enabled");
         assert.ok(JSON.stringify(first).includes("BLOCK-LIFECYCLE MANAGEMENT"), "block-ops section enabled");
-        assert.ok(content.endsWith([GENERATION_BOUNDARY_NOTE, buildAbsorbSystemPrompt(ABSORB_TOOL_NAME), buildBlockOpsSystemPrompt("function")].join(RESPONSES_SYSTEM_SECTION_SEPARATOR)), "generation, absorb and block-ops sections sit on exactly the shared separator");
+        assert.ok(content.endsWith([GENERATION_BOUNDARY_NOTE, buildAbsorbSystemPrompt(ABSORB_TOOL_NAME), buildBlockOpsSystemPrompt("function")].join("\n\n")), "generation, absorb and block-ops sections sit on the flat table-head join (#9376)");
     }
     for (const body of parsed) assert.deepEqual(developer(body), first, "complete developer item must remain identical, including separators (steady AND round-2)");
     runChecks("responses", bodies);

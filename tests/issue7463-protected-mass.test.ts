@@ -40,7 +40,7 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
         session: {
             id: "issue7463-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100000, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -48,7 +48,7 @@ function makeCtx(messages: CoreMessage[], overrides?: Record<string, unknown>): 
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -143,6 +143,35 @@ test("#7463 P1b: hard-protected messages never leak into the uncovered runs (no 
         const a = Number(r.startRef.replace(/\D/g, ""));
         const b = Number(r.endRef.replace(/\D/g, ""));
         assert.ok(!(a <= num && num <= b), `blocked message inside run ${r.startRef}..${r.endRef}`);
+    }
+});
+
+test("#7463 P1c: config-protected messages (numeric ref post-#9575) are tallied as hard mass, never leaked into runs", () => {
+    // #9575: protected messages now carry a real ref (the BLOCKED sentinel is
+    // retired), so the hard bucket must key on the protection predicate, not the
+    // sentinel. Without the predicate leg, a fresh session's protected mass is
+    // missed by the hard bucket AND leaks into the uncovered runs with protected
+    // refs as endpoints — the exact shape Review B flagged (src/uncovered.ts F1).
+    const ctx = withRefs(makeCtx(buildSession(12, 8000, "bash"), {
+        preserveRecentMessages: 3,
+        preserveRecentTokens: 100,
+        protectedTools: ["bash"],
+    }));
+    const audit = auditOf(ctx);
+    assert.ok(audit.mass.hardCount >= 1, "config-protected bash messages are tallied as hard via the predicate (#9575)");
+    assert.ok(audit.mass.hardTokens >= 500, "protected messages carry real mass");
+    // No run may carry a protected ref as an endpoint.
+    const protectedRefs = new Set<string>();
+    for (const msg of ctx.messages) {
+        if (msg.toolName === "bash") {
+            const ref = ctx.session.state.messageRefs.byRaw[msg.id];
+            if (ref) protectedRefs.add(ref);
+        }
+    }
+    assert.ok(protectedRefs.size >= 1, "test setup must produce protected bash refs");
+    for (const r of audit.runs) {
+        assert.ok(!protectedRefs.has(r.startRef), `protected ref ${r.startRef} leaked as a run startRef`);
+        assert.ok(!protectedRefs.has(r.endRef), `protected ref ${r.endRef} leaked as a run endRef`);
     }
 });
 

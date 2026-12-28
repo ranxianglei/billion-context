@@ -124,7 +124,7 @@ test("#8453: an egress-only session exports its conversation from the op log (no
         const egress = await backend.getEgressExportMessages?.(sid);
         assert.ok(egress && egress.length === 2, "getEgressExportMessages returns both conversation messages");
 
-        const lines = parseLines(await renderSessionJsonlFromTables(backend, sid, false));
+        const lines = parseLines(await renderSessionJsonlFromTables(backend, sid));
         assert.equal(lines[0]!.type, "session");
         assert.equal(lines[0]!.sessionId, sid);
         const msgs = lines.filter((l) => l.type === "message");

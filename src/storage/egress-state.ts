@@ -126,6 +126,7 @@
  * other lane's "any doubt, fall back whole-turn" rule.
  */
 
+import { randomInt } from "node:crypto";
 import type { SqliteDatabase } from "./driver.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 
@@ -479,7 +480,16 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
     return view;
 }
 
-/** Deterministic diff between two consecutive views (owner design, 4 upper
+/** #9298: the COMPRESS-FOLD retirement builder — the bind-based view diff that
+ * retires covered cells and re-enters fresh rows. This is the former
+ * `diffEgressView`, narrowed to its one remaining job after the owner ruling
+ * (2026-12-25): the create/reanchor path no longer runs a structural diff (it
+ * emits an explicit D+range via `buildCreateReanchorOps`), and the fork child's
+ * first turn no longer re-anchors at all (the clone-time completeLog historian
+ * sweep retires the dropped tail). Only the test-only `fold:true` view path and
+ * any future caller that genuinely needs bind-based retirement use this.
+ *
+ * Deterministic diff between two consecutive views (owner design, 4 upper
  * cases: tail append / nudge appear+vanish / fold replace / content edit).
  * The diff keys on RID identity (the server-issued row number) + bytes.
  * Ruling 2026-12-18 (egress rid-only): rid IS the row identity. A next row
@@ -508,7 +518,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
 // rebuilt ledger rows. Its #8351 guarantees (toolCallId family split,
 // single-vs-split shape) live on there.
 
-export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
+export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHighWater = 0, opts?: { reanchor?: boolean; matchCutoffRid?: number }): EgressOp[] {
     // RID ALLOCATION (2026-11-27; 2026-11-28: = message numbers; 2026-11-29:
     // the system row takes the sentinel rid 0). Every row that ENTERS the
     // log gets a fresh rid — dense from 1 over ADDRESSABLE messages, strictly
@@ -547,103 +557,99 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     // structural pairing left, for serving fresh client bytes onto rebuilt
     // ledger rows.
     //
-    // FORCE-RETIRE (create semantics, #8774 point 3): a create/reanchor turn
-    // that declares NO row identities (no next row carries a rid tag) retires
-    // every existing row — the create IS the new truth — and enters every
-    // next row fresh (I). The system row is the carrier, never retired: it
-    // still matches positionally (a changed system text emits its U, which
-    // the armed gate allows for rid 0). A create WITH rid tags takes the
-    // rid-first pass: tagged rows keep their identity ("create 有 rid→更新
-    // rid"); old rows the create does not cite retire via the D-run.
-    const forceRetire = opts?.reanchor === true
-        && !next.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.declaredRid !== undefined);
+    // CREATE / REANCHOR SEMANTICS (#8774 point 3): a create turn's rows bind by
+    // the rid their tags declare. A create WITH rid tags keeps those rows'
+    // identity ("create 有 rid→更新 rid"); old rows it does not cite retire via
+    // the D-run. A create/reanchor that declares NO row identities (no next row
+    // carries a rid tag) binds nothing — every next row enters fresh (I) and
+    // every prev row retires via the D-run (the create IS the new truth). The
+    // system row is the carrier, never retired: it matches positionally below
+    // and the D-run exempts it (#9275). The former separate force-retire branch
+    // was removed as redundant — the rid-only pass yields the identical op set
+    // (owner ruling 2026-12-25).
     const spinePrev = new Map<number, number>();
     const consumed = new Set<number>();
-    if (forceRetire) {
-        for (let j = 0; j < next.length; j++) {
-            if (next[j].msgid !== EGRESS_SYSTEM_MSGID) continue;
-            for (let i = 0; i < prev.length; i++) {
-                if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
-                    spinePrev.set(j, i);
-                    consumed.add(i);
-                    break;
-                }
-            }
-        }
-    } else {
-        const prevByRid = new Map<number, number>();
-        for (let i = 0; i < prev.length; i++) {
-            const r = prev[i];
-            if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) prevByRid.set(r.rid, i);
-        }
-        // [rid-only ruling 2026-12-18] occurrence-rank maps removed with the
-        // structural spine — rid is the identity, there is no rank to check.
-        // RID-ONLY binding (ruling 2026-12-18): a declared rid binds the prev
-        // row with that rid — rid IS the identity. The structural-key spine,
-        // occurrence-rank guard and monotonicity repair are REMOVED: those were
-        // fallbacks that let a row bind WITHOUT a declared rid and masked a
-        // missing identity. A consumed row never binds twice (bijection).
-        // Untagged rows (declaredRid undefined) do not bind here — they enter
-        // fresh (I) below and their prev counterpart retires (D). The #8841
-        // direction and fork-cutoff guards are KEPT: they prevent a WRONG bind
-        // (cross-direction / post-fork-point), they are not identity fallbacks.
-        // They narrow WHERE a declared rid may bind; they never create a bind.
-        // #9014: the fork cutoff and its view position are loop-invariant —
-        // hoist the lookup out of the per-candidate loop (mirrors upsertEgressRows).
-        const cut = opts?.matchCutoffRid;
-        const cutPos = cut !== undefined && cut > 0 ? prevByRid.get(cut) : undefined;
-        for (let j = 0; j < next.length; j++) {
-            const r = next[j];
-            if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
-            const bindRid = r.declaredRid ?? r.rid;
-            if (bindRid === undefined) continue;
-            const i = prevByRid.get(bindRid);
-            if (i === undefined || consumed.has(i)) continue;
-            // #9013 (rid authority): the rid IS the identity — a tag whose rid
-            // hits a live row binds it, full stop. The retired msgid-agreement
-            // guard existed to keep a U's msgid column consistent with its rid
-            // (egressReplay used to cross-check them and rejected the mismatch,
-            // wedging the ledger); a U carries no msgid now, so there is
-            // nothing to contradict.
-            // #8841: never bind to an occurrence from a different direction.
-            const pd = prev[i].direction;
-            if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
-            // #8841: a fork child never binds a fresh row onto a post-fork-point
-            // occurrence (the parent's tail is not the child's lineage).
-            // #9014: evaluated BY VIEW POSITION, not by numeric rid —
-            // egress_base_rid (the tail) deliberately skips higher-numbered
-            // mid-view rows (fold carriers, re-inserted rows) that sit EARLIER in
-            // the view, so a numeric `prev[i].rid > cut` rejects them and
-            // re-mints them every turn. cutPos = the cutoff row's view position;
-            // a row at or before it binds. When the cutoff row is not in prev
-            // (retired), the numeric compare is the fallback. Mirrors
-            // upsertEgressRows' guard exactly.
-            if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number") {
-                if (cutPos !== undefined ? i > cutPos : prev[i].rid! > cut) continue;
-            }
-            spinePrev.set(j, i);
-            consumed.add(i);
-        }
-        // System row (rid 0): positional carrier match — it is never retired and
-        // declares no rid, so the rid pass above skips it.
-        for (let j = 0; j < next.length; j++) {
-            const r = next[j];
-            if (r.msgid !== EGRESS_SYSTEM_MSGID || spinePrev.has(j)) continue;
-            for (let i = 0; i < prev.length; i++) {
-                if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
-                    spinePrev.set(j, i);
-                    consumed.add(i);
-                    break;
-                }
-            }
-        }
-        // [rid-only ruling 2026-12-18] TWO-PASS spine matching (bytes-equal pin +
-        // positional fallback) REMOVED — a row binds only by its declared rid now.
-        // [rid-only ruling 2026-12-18] composite-spine monotonicity repair REMOVED.
-        // Binding follows rid VALUE, not position, so a reordered next view binds to
-        // a non-monotonic spine and the ledger keeps its canonical order — reorder
-        // is an accepted edge case under rid-only, not repaired (see module doc).
+    const prevByRid = new Map<number, number>();
+    for (let i = 0; i < prev.length; i++) {
+        const r = prev[i];
+        if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) prevByRid.set(r.rid, i);
     }
+    // [rid-only ruling 2026-12-18] occurrence-rank maps removed with the
+    // structural spine — rid is the identity, there is no rank to check.
+    // RID-ONLY binding (ruling 2026-12-18): a declared rid binds the prev
+    // row with that rid — rid IS the identity. The structural-key spine,
+    // occurrence-rank guard and monotonicity repair are REMOVED: those were
+    // fallbacks that let a row bind WITHOUT a declared rid and masked a
+    // missing identity. A consumed row never binds twice (bijection).
+    // Untagged rows (declaredRid undefined) do not bind here — they enter
+    // fresh (I) below and their prev counterpart retires (D). The #8841
+    // direction and fork-cutoff guards are KEPT: they prevent a WRONG bind
+    // (cross-direction / post-fork-point), they are not identity fallbacks.
+    // They narrow WHERE a declared rid may bind; they never create a bind.
+    // #9014: the fork cutoff and its view position are loop-invariant —
+    // hoist the lookup out of the per-candidate loop (mirrors upsertEgressRows).
+    const cut = opts?.matchCutoffRid;
+    const cutPos = cut !== undefined && cut > 0 ? prevByRid.get(cut) : undefined;
+    for (let j = 0; j < next.length; j++) {
+        const r = next[j];
+        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        const bindRid = r.declaredRid ?? r.rid;
+        if (bindRid === undefined) continue;
+        const i = prevByRid.get(bindRid);
+        if (i === undefined || consumed.has(i)) continue;
+        // #9013 (rid authority): the rid IS the identity — a tag whose rid
+        // hits a live row binds it, full stop. The retired msgid-agreement
+        // guard existed to keep a U's msgid column consistent with its rid
+        // (egressReplay used to cross-check them and rejected the mismatch,
+        // wedging the ledger); a U carries no msgid now, so there is
+        // nothing to contradict.
+        // #8841: never bind to an occurrence from a different direction.
+        // #9276: the bindById relaxation (ingressEgressRows / upsertEgressRows)
+        // deliberately does NOT apply here. This guard's only live entries are
+        // reanchor (envelope create — fenced on non-empty ledgers; an untagged
+        // create binds nothing and enters fresh) and fold:true view-diff (no production
+        // caller): the production fold is the id-space delta path
+        // (buildFoldDeltaOps), which resolves updates by row id and never
+        // consults direction. If a future caller revives the view-diff path,
+        // untagged res tool-call rows (derived "req" vs ledger "res") would
+        // churn there — relax at THAT call site, not here.
+        const pd = prev[i].direction;
+        if (pd !== undefined && r.direction !== undefined && pd !== r.direction) continue;
+        // #8841: a fork child never binds a fresh row onto a post-fork-point
+        // occurrence (the parent's tail is not the child's lineage).
+        // #9014: evaluated BY VIEW POSITION, not by numeric rid —
+        // egress_base_rid (the tail) deliberately skips higher-numbered
+        // mid-view rows (fold carriers, re-inserted rows) that sit EARLIER in
+        // the view, so a numeric `prev[i].rid > cut` rejects them and
+        // re-mints them every turn. cutPos = the cutoff row's view position;
+        // a row at or before it binds. When the cutoff row is not in prev
+        // (retired), the numeric compare is the fallback. Mirrors
+        // upsertEgressRows' guard exactly.
+        if (cut !== undefined && cut > 0 && typeof prev[i].rid === "number") {
+            if (cutPos !== undefined ? i > cutPos : prev[i].rid! > cut) continue;
+        }
+        spinePrev.set(j, i);
+        consumed.add(i);
+    }
+    // System row (rid 0): positional carrier match — it is never retired and
+    // declares no rid, so the rid pass above skips it.
+    for (let j = 0; j < next.length; j++) {
+        const r = next[j];
+        if (r.msgid !== EGRESS_SYSTEM_MSGID || spinePrev.has(j)) continue;
+        for (let i = 0; i < prev.length; i++) {
+            if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
+                spinePrev.set(j, i);
+                consumed.add(i);
+                break;
+            }
+        }
+    }
+    // [rid-only ruling 2026-12-18] TWO-PASS spine matching (bytes-equal pin +
+    // positional fallback) REMOVED — a row binds only by its declared rid now.
+    // [rid-only ruling 2026-12-18] composite-spine monotonicity repair REMOVED.
+    // Binding follows rid VALUE, not position, so a reordered next view binds to
+    // a non-monotonic spine and the ledger keeps its canonical order — reorder
+    // is an accepted edge case under rid-only, not repaired (see module doc).
     const matchedPrev = new Set<number>();
     for (const i of spinePrev.values()) matchedPrev.add(i);
     const ops: EgressOp[] = [];
@@ -651,6 +657,16 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     let runEnd: EgressViewRow | null = null;
     for (let i = 0; i < prev.length; i++) {
         const r = prev[i];
+        // #9275 / #9294: the system row (rid 0) is the carrier — NEVER retired.
+        // A write-skip reanchor (next carries no system row) must not let the D-run
+        // reach it; close any open run at the carrier and exempt the row itself.
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            if (runStart !== null) {
+                ops.push({ type: "D", start: runStart.rid!, end: runEnd!.rid! });
+                runStart = runEnd = null;
+            }
+            continue;
+        }
         if (!matchedPrev.has(i)) {
             if (runStart === null) runStart = r;
             runEnd = r;
@@ -711,7 +727,124 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
     return ops;
 }
 
-/** #8908: the record path's per-row upsert — REPLACES diffEgressView's full
+/** #9298: the CREATE / REANCHOR retirement — explicit, no structural diff. A
+ * create re-prepare is the client's fresh truth: the caller (recordCore) KNOWS
+ * it retires the whole previous round, so it emits the retirement itself — one
+ * D+range over the non-system prev rows (the system carrier rid 0 is never in
+ * the span, #9275) — then enters the create's rows. The fresh rows are upserted
+ * against a SYSTEM-ONLY prev so they chain within `next` (each `after` = the
+ * preceding next row) instead of anchoring to a just-retired row (#9174's
+ * prevFrontierRid would dangle off a deleted rid and wedge egressReplay).
+ * Untagged creates bind nothing here by construction; a create that DOES carry
+ * rid tags is handled by the upsert binding the system row + any tag hits. */
+export function buildCreateReanchorOps(
+    prev: EgressViewRow[],
+    next: EgressViewRow[],
+    ridHighWater = 0,
+): EgressOp[] {
+    const ops: EgressOp[] = [];
+    // Allocate prev rids first so the D+range endpoints are real (a prev row
+    // missing a rid — test shim — gets one from the same counter, mirroring
+    // buildFoldOps/upsertEgressRows). The system row takes the sentinel rid 0.
+    let rid = Math.max(ridHighWater, 0);
+    for (const r of prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            r.rid = 0;
+        } else if (typeof r.rid !== "number" || r.rid < 1) {
+            rid += 1;
+            r.rid = rid;
+        } else if (r.rid > rid) {
+            rid = r.rid;
+        }
+    }
+    // One D+range over the non-system prev span. prev is the live view: the
+    // system row (if any) sits at pos 0 and every message row is contiguous after
+    // it, so [firstNonSystem.rid, last.rid] deletes by pos span exactly the
+    // non-system rows and nothing else. Retired rids interleaved in the span are
+    // already gone from the table and do not widen the deletion.
+    const firstNonSystem = prev.find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    const lastRow = prev.length > 0 ? prev[prev.length - 1] : undefined;
+    if (firstNonSystem !== undefined && lastRow !== undefined
+        && typeof firstNonSystem.rid === "number" && typeof lastRow.rid === "number") {
+        ops.push({ type: "D", start: firstNonSystem.rid, end: lastRow.rid });
+    }
+    // Enter the create's rows against a system-only prev: the system row binds
+    // positionally (U if its bytes changed, never retired); message rows enter
+    // fresh (I) chained within `next`. matchCutoffRid is undefined — a create is
+    // not a client ack bind, the fork cutoff does not apply.
+    const prevSystemOnly = prev.filter((r) => r.msgid === EGRESS_SYSTEM_MSGID);
+    // Pass the ALLOCATED frontier (rid), not the original high-water: the prior
+    // round's rids were just retired by the D+range and are never re-issued, so
+    // the fresh rows must start strictly above them (upsert re-walks the
+    // system-only prev, whose max rid is 0, so rid is the only correct floor).
+    ops.push(...upsertEgressRows(prevSystemOnly, next, rid, { matchCutoffRid: undefined }));
+    return ops;
+}
+
+/** #9301: an explicit, caller-shaped retirement for a RECONCILE turn. When a reply's
+ *  delivery was lost, the client's anchor (anchorRid) sits BEHIND the last anchor the
+ *  server issued — the rows booked after it (the lost reply's rows) are ORPHANS the
+ *  client never received. This turn is served from the client's anchor and the
+ *  regenerated reply replaces the orphans: retire exactly the orphan band (the
+ *  non-system rows AFTER the anchor) and keep the prefix (the system row + everything
+ *  up to and including the anchor) the client still holds. Unlike
+ *  buildCreateReanchorOps (a whole-round re-anchor that drops the prefix) or
+ *  upsertEgressRows (emits no D, so the orphans would poison every future seed), this
+ *  retires ONLY the orphans — the prefix survives and the regenerated tail chains
+ *  after the anchor. The caller knows WHY this round retires rows (a lost delivery,
+ *  not a client trim or a fold), which is exactly the #9298 principle: retirement is
+ *  explicit and shaped by the caller's knowledge, not a positional diff. */
+export function buildReconcileOps(
+    prev: EgressViewRow[],
+    next: EgressViewRow[],
+    ridHighWater: number,
+    anchorRid: number,
+): EgressOp[] {
+    const ops: EgressOp[] = [];
+    // Allocate prev rids first so the D+range endpoints and the kept-prev frontier are
+    // real (a prev row missing a rid — test shim — gets one from the same counter,
+    // mirroring buildCreateReanchorOps). The system row takes the sentinel rid 0.
+    let rid = Math.max(ridHighWater, 0);
+    for (const r of prev) {
+        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+            r.rid = 0;
+        } else if (typeof r.rid !== "number" || r.rid < 1) {
+            rid += 1;
+            r.rid = rid;
+        } else if (r.rid > rid) {
+            rid = r.rid;
+        }
+    }
+    // The anchor is the client's last-received row — a LIVE ledger row (the caller
+    // validated it). If it is not here, the caller's premise is broken; refuse to
+    // retire anything rather than guess a boundary (rule 0: fail loud, no silent
+    // fallback).
+    const anchorPos = prev.findIndex((r) => r.rid === anchorRid);
+    if (anchorPos < 0) {
+        throw new Error(`buildReconcileOps: anchor rid ${anchorRid} is not a live ledger row — cannot scope the retire`);
+    }
+    // The orphan band = the non-system rows AFTER the anchor (the view is op_seq ASC and
+    // rids rise with it, so these all carry rid > anchorRid). One D+range over
+    // [firstOrphan.rid, last.rid] retires exactly that span; the system row (rid 0) and
+    // the prefix are outside it and survive. Retired rids interleaved in the span are
+    // already gone and do not widen the deletion (mirrors buildCreateReanchorOps).
+    const firstOrphan = prev.slice(anchorPos + 1).find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    const lastRow = prev.length > 0 ? prev[prev.length - 1] : undefined;
+    if (firstOrphan !== undefined && lastRow !== undefined
+        && typeof firstOrphan.rid === "number" && typeof lastRow.rid === "number") {
+        ops.push({ type: "D", start: firstOrphan.rid, end: lastRow.rid });
+    }
+    // keptPrev = the system row + the prefix up to and including the anchor. The
+    // regenerated tail (next) enters fresh against it: upsert's prevFrontierRid is the
+    // anchor's rid, so the first tail row chains AFTER the anchor (not after the system
+    // header, #9174) and the rest chain within `next`. Fresh rids start strictly above
+    // the allocated frontier — the retired orphans' rids are never re-issued.
+    const keptPrev = prev.slice(0, anchorPos + 1);
+    ops.push(...upsertEgressRows(keptPrev, next, rid, { matchCutoffRid: undefined }));
+    return ops;
+}
+
+/** #8908: the record path's per-row upsert — REPLACES the former diffEgressView's full
  *  structural diff on the persistence leg. Each next row binds to its prev
  *  counterpart BY RID ALONE (the leading acp tag's declared rid first, else the
  *  server-issued r<rid> the ingress leg stamped onto the row): a bound row whose
@@ -726,10 +859,12 @@ export function diffEgressView(prev: EgressViewRow[], next: EgressViewRow[], rid
  *
  *  Per-row upsert SEMANTICS, batched execution: the caller appends the whole
  *  op list in ONE transaction (egressAppendTurn / egressAppendFold), never one
- *  DB round-trip per row. The rid allocation + the two binding guards (#8841
- *  direction, #8841 fork cutoff) mirror diffEgressView exactly so the two
- *  paths can never diverge on WHICH row a rid binds. #9013 retired the third
- *  (msgid agreement) — the rid is the sole identity on both paths. */
+ *  DB round-trip per row. The rid allocation + the binding guard (#8841
+ *  direction) mirror diffEgressView exactly so the two paths can never
+ *  diverge on WHICH row a rid binds. #9013 retired msgid agreement (the rid
+ *  is the sole identity); #9350 retired the #8841 fork cutoff — inert for
+ *  forks since #9302 made them membership-based, and its only live effect was
+ *  rejecting a booked echo's re-entry on an anchor-less resend. */
 export function upsertEgressRows(
     prev: EgressViewRow[],
     next: EgressViewRow[],
@@ -758,29 +893,34 @@ export function upsertEgressRows(
         if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid > rid) rid = r.rid;
     }
     let prevSystem: EgressViewRow | undefined;
+    // #9174: the ledger frontier — the last non-system prev row (prev is in pos
+    // order). A tail-append records ONLY the increment (next = [system?, tail]),
+    // so no bound row establishes an anchor between the system row and a fresh
+    // tail row; without this, the fresh row anchors after the system (pos 1)
+    // instead of after the ledger. Fresh rows with no bound-row anchor (last is
+    // null/0) fall back to this frontier.
+    let prevFrontierRid: number | undefined;
+    for (const r of prev) {
+        if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid >= 1) prevFrontierRid = r.rid;
+    }
     const prevByRid = new Map<number, EgressViewRow>();
-    // #9014: view position of each addressable prev row. The fork cutoff is
-    // evaluated BY POSITION, not by numeric rid: egress_base_rid (the tail)
-    // deliberately skips higher-numbered mid-view rows — fold carriers,
-    // re-inserted rows — that sit EARLIER in the view, so a numeric
-    // `existing.rid <= cut` rejects them and re-mints them every turn.
-    const prevPosByRid = new Map<number, number>();
-    for (const [pi, r] of prev.entries()) {
+    for (const r of prev) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             if (prevSystem === undefined) prevSystem = r;
         } else if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
             prevByRid.set(r.rid, r);
-            prevPosByRid.set(r.rid, pi);
         }
     }
     const consumed = new Set<number>();
     const ops: EgressOp[] = [];
     let last: number | null = null;
-    // #9014: the #8841 fork cutoff row's view position (undefined when the
-    // cutoff row is not in prev — retired — and the numeric compare is the
-    // fallback inside the bind guard).
-    const cut = opts?.matchCutoffRid;
-    const cutPos = cut !== undefined && cut >= 1 ? prevPosByRid.get(cut) : undefined;
+    // #9350: the #8841/#9014 fork cutoff (matchCutoffRid) is REMOVED from this
+    // bind leg — see the note in ingressEgressRows. #9302 made forks
+    // membership-based (a child's egress_base_rid is NULL, so the gate was
+    // inert there); on a normal session the gate rejected the res echo a raw
+    // client replays and re-minted it every turn (#9350). Binding now relies on
+    // dirOk plus the content-confirm and armed U-gate. `opts` is retained for
+    // signature compatibility; matchCutoffRid is no longer read here.
     for (const r of next) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             // System row (rid 0): the positional carrier, never retired. A
@@ -829,22 +969,22 @@ export function upsertEgressRows(
             // consistent with its rid; a U carries no msgid now. The #8841
             // guards below narrow WHERE a rid may bind — they never create
             // a bind.
-            // #8841: never bind across directions; never bind a fresh row
-            // onto a post-fork-point occurrence (the parent's tail is not
-            // the child's lineage).
+            // #8841: never bind across directions. The #8841 fork-cutoff guard is
+            // GONE (#9350): #9302 made forks membership-based (a child's
+            // egress_base_rid is NULL → the cutoff was already inert at fork
+            // time) and its only live effect was rejecting a booked echo's
+            // re-entry on an anchor-less resend.
             const pd = existing.direction;
-            const dirOk = pd === undefined || r.direction === undefined || pd === r.direction;
-            // #9014: the #8841 fork cutoff is evaluated BY VIEW POSITION, not by
-            // numeric rid. egress_base_rid (the tail) deliberately skips
-            // higher-numbered mid-view rows — fold carriers, re-inserted rows —
-            // that sit EARLIER in the view, so a numeric `existing.rid <= cut`
-            // rejects them and re-mints them every turn. cutPos = the cutoff
-            // row's view position; a row at or before it binds. When the cutoff
-            // row is not in prev (retired), the numeric compare is the fallback.
-            const existingPos = prevPosByRid.get(existing.rid!);
-            const cutOk = cut === undefined || cut <= 0 || typeof existing.rid !== "number"
-                || (cutPos !== undefined ? existingPos !== undefined && existingPos <= cutPos : existing.rid <= cut);
-            if (dirOk && cutOk) {
+            // #9276: a bind keyed by the server-issued r<rid> IS the row's
+            // identity (#9013) — the derived direction (an untagged row
+            // defaults to "req"; res tool-call rows are never tagged, #8856)
+            // is a recording hint, not evidence, and must never reject the
+            // row's explicit rid claim. Mirrors ingressEgressRows.
+            const bindById = r.rid !== undefined;
+            const dirOk = bindById || pd === undefined || r.direction === undefined || pd === r.direction;
+            // #9350: the fork cutoff (cutOk) is gone — see the note above. A
+            // direction-consistent bind takes the row's existing rid.
+            if (dirOk) {
                 const boundRid = existing.rid!;
                 r.rid = boundRid;
                 consumed.add(boundRid);
@@ -909,7 +1049,13 @@ export function upsertEgressRows(
         // #9021 (NIT-1): claim the number so a SECOND row stamped with the same
         // rid this pass cannot fresh-I it too (egressReplay would see a duplicate).
         consumed.add(insRid);
-        const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
+        // #9174: anchor a fresh row after the last anchored row; when none was
+        // anchored in this pass (last is null — first row — or 0 — the system
+        // row just processed) and the ledger already has rows, anchor after the
+        // ledger frontier so a tail-append lands AFTER the existing flow, not
+        // after the system header.
+        const anchorRid: number | null = (last !== null && last !== 0) ? last : (prevFrontierRid ?? last);
+        const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: anchorRid, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
         if (r.role !== undefined) ins.role = r.role;
         if (r.partNum !== undefined) ins.partNum = r.partNum;
         ops.push(ins);
@@ -1172,7 +1318,6 @@ export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressVi
     });
 }
 
-
 /** Apply a VALIDATED op batch to the materialized state (7773: the state
  * takes the same ops the flow just took, in place — I inserts at the
  * anchor's pos with a suffix shift, U edits the row in place, D physically
@@ -1248,6 +1393,222 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
     }
 }
 
+/** #9302 fork standardization: convert a stored egress_flow row back into the
+ *  op that produced it (the inverse of writeFlowOps). I: the payload carries
+ *  {after,tokens,type,role,ts,sysIn?} and the row columns carry rid/msgid/
+ *  part_num/type/direction/bytes. U: the payload carries {role,sysIn?} and
+ *  bytes is the new content (no msgid — #9013, the rid is the sole address).
+ *  D: the payload carries {start,end} (the retired rid range). */
+function flowRowToOp(row: {
+    row_type: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    part_num: number | null;
+    type: string | null;
+    direction: string | null;
+    payload: string;
+    bytes: string | null;
+}): EgressOp {
+    const payload = JSON.parse(row.payload) as Record<string, unknown>;
+    if (row.row_type === "I") {
+        return {
+            type: "I",
+            msgid: row.msgid as string,
+            rid: row.rid as number,
+            after: (payload["after"] as number | null) ?? null,
+            tokens: Number(payload["tokens"]) || 0,
+            typeTag: row.type as string,
+            bytes: row.bytes as string,
+            role: payload["role"] as string | undefined,
+            partNum: row.part_num ?? undefined,
+            ts: payload["ts"] as number | undefined,
+            sysIn: payload["sysIn"] as string | undefined,
+            direction: row.direction === "res" ? "res" : "req",
+        };
+    }
+    if (row.row_type === "U") {
+        return {
+            type: "U",
+            rid: row.rid as number,
+            bytes: row.bytes as string,
+            role: payload["role"] as string | undefined,
+            sysIn: payload["sysIn"] as string | undefined,
+        };
+    }
+    return { type: "D", start: Number(payload["start"]), end: Number(payload["end"]) };
+}
+
+/** #9302 fork standardization: regenerate a session's materialized egress_state
+ *  by replaying its egress_flow from empty. The state table is a LIVE SNAPSHOT
+ *  of the flow (single source of truth, 7773) — it is never copied or cut
+ *  independently of the flow. A fork's point-cut copies the parent's flow
+ *  prefix (a contiguous op_seq range, so every I anchor resolves) and then
+ *  calls this to rebuild the child's state by I/U/D replay, so the child's
+ *  state is by construction a faithful projection of the child's flow: the
+ *  serving read (egressStateView) and the twin invariant (state.op_seq ==
+ *  MAX(flow I/U op_seq per rid)) both hold without any special-casing.
+ *
+ *  For a fork the caller has copied the parent's flow prefix VERBATIM (the
+ *  parent's op_seq values preserved, no renumbering). The density invariant
+ *  (#7574: no gaps, no single-row deletes - the only DELETE FROM egress_flow is
+ *  whole-session cleanup) guarantees the prefix is contiguous 1..W, so applying
+ *  the ops with firstOpSeq=1 lands each state row back on the parent's op_seq of
+ *  the I/U op that last wrote it. If the prefix ever had a gap, the child's twin
+ *  check (assertStateTwinOfFlow) throws loudly on the next serving read - never
+ *  silent (rule 0). The caller must have cleared the child's egress_state first
+ *  (the fork DELETEs it); this builds it from nothing. */
+export function rebuildEgressStateFromFlow(db: SqliteDatabase, sessionId: string, nowMs: number): void {
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes
+               FROM egress_flow
+              WHERE session_id = ?
+              ORDER BY op_seq ASC`,
+        )
+        .all(sessionId) as {
+        row_type: "I" | "D" | "U";
+        rid: number | null;
+        msgid: string | null;
+        part_num: number | null;
+        type: string | null;
+        direction: string | null;
+        payload: string;
+        bytes: string | null;
+    }[];
+    if (rows.length === 0) return;
+    const ops: EgressOp[] = rows.map(flowRowToOp);
+    // applyOpsToState applies the ops straight to egress_state (its `stamped`
+    // argument is unused by the function — it applies, it does not read back).
+    applyOpsToState(db, sessionId, ops, [], 1, nowMs);
+}
+
+/** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a
+ *  client-supplied anchor {rid?, time?}. rid WINS when both are present
+ *  (a rid is the ledger's exact one-shot identity; a timestamp only
+ *  approximates a position). Returns the op_seq to fork at, or null when
+ *  the anchor matches nothing (stale - the caller fails loud, never
+ *  silently repositions).
+ *
+ *  rid -> the message's BIRTH I-op op_seq (the single I row that created
+ *  it; a rid is immutable and is never renumbered, #9013). Birth - not the
+ *  last write - is the correct watermark: a U edit on the anchor (reasoning
+ *  reclaim, a system change) can land at an op_seq ABOVE later tail rows,
+ *  so MAX(op_seq WHERE rid) would inflate the watermark past the tail and
+ *  leak it into the child (the #9302 review-B1 shape). The birth op_seq is
+ *  a clean historical point: flow <= birth reproduces the conversation as
+ *  it stood when the anchor arrived, excluding the anchor's own later edits
+ *  and everything after it. (To fork at a LATER state, pass a higher
+ *  op_seq / time, or fork-to-now.)
+ *  time -> MAX(op_seq) of flow rows with created_at <= time. */
+export function egressResolveForkOpSeq(
+    db: SqliteDatabase,
+    sessionId: string,
+    anchor: { rid?: number; time?: number },
+): number | null {
+    if (anchor.rid !== undefined) {
+        // Birth I-op: each rid has exactly one I row (immutable, never
+        // renumbered). ORDER BY op_seq LIMIT 1 is defensive; the I row is
+        // unique per rid in a well-formed ledger.
+        const row = db
+            .prepare(
+                `SELECT op_seq AS m FROM egress_flow
+                  WHERE session_id = ? AND rid = ? AND row_type = 'I'
+                  ORDER BY op_seq LIMIT 1`,
+            )
+            .get(sessionId, anchor.rid) as { m: number | null } | undefined;
+        return row?.m ?? null;
+    }
+    if (anchor.time !== undefined) {
+        const row = db
+            .prepare(
+                `SELECT MAX(op_seq) AS m FROM egress_flow
+                  WHERE session_id = ? AND created_at <= ?`,
+            )
+            .get(sessionId, anchor.time) as { m: number | null } | undefined;
+        return row?.m ?? null;
+    }
+    return null;
+}
+
+/** #9355 op_seq fork: replay the parent's flow PREFIX (op_seq <= watermark)
+ *  into a view - the conversation as it stood at the fork point. Pure
+ *  in-memory replay from an empty view (egressReplay); the contiguous prefix
+ *  keeps every I's anchor resolvable. This is the IN-MEMORY source for the
+ *  fork route's child construction; the DB-level child state is rebuilt
+ *  separately by egressForkAtOpSeq. */
+export function egressConversationAtOpSeq(
+    db: SqliteDatabase,
+    sessionId: string,
+    watermark: number,
+): EgressViewRow[] {
+    const rows = db
+        .prepare(
+            `SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes
+               FROM egress_flow
+              WHERE session_id = ? AND op_seq <= ?
+              ORDER BY op_seq ASC`,
+        )
+        .all(sessionId, watermark) as {
+        row_type: "I" | "D" | "U";
+        rid: number | null;
+        msgid: string | null;
+        part_num: number | null;
+        type: string | null;
+        direction: string | null;
+        payload: string;
+        bytes: string | null;
+    }[];
+    if (rows.length === 0) return [];
+    const ops: EgressOp[] = rows.map(flowRowToOp);
+    return egressReplay([], ops, sessionId);
+}
+
+/** Write nonce (owner request 2026-12-28, #9612 — the duplicate-write assertion aid).
+ *  Every booked message row's bytes JSON carries ONE random number, minted at
+ *  the FINAL write — the last seam before the flow/state INSERT/UPDATE
+ *  (egressAppendTurnBody stamps each op once, so the flow row and the state
+ *  row of the same op book byte-identical bytes). Two effects, both aimed at
+ *  full writes masked as incremental ones:
+ *  - booked rows are never byte-identical: two rows with the same content
+ *    still differ in their nonce, so "crafting identical rows" cannot pass
+ *    for an incremental append;
+ *  - a writer that read booked bytes BACK out of the ledger and replayed them
+ *    (aligning to the DB's bytes to hide a full rewrite) is refused: an
+ *    incoming op already carrying the nonce is a read-back tripwire.
+ *  The nonce is part of the booked bytes and stays there: every read of the
+ *  tables (egressStateView, egressConversationAtOpSeq) serves it as booked.
+ *  That is the assertion's teeth — a writer that read booked bytes back out
+ *  and replayed them cannot hide the replay behind a clean-looking payload,
+ *  because the payload it would have to forge carries the nonce. The system
+ *  row (rid 0) is raw text, not JSON — never stamped; a row whose bytes are
+ *  not a JSON object is left as-is (the nonce is a key INSIDE the JSON, and
+ *  production message rows always are one). */
+const EGRESS_WRITE_NONCE_KEY = "_wn";
+
+function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
+    for (const op of ops) {
+        // D carries no bytes; rid 0 is the system sentinel (raw text, never JSON).
+        if (op.type === "D" || op.rid === 0) continue;
+        let rec: unknown;
+        try {
+            rec = JSON.parse(op.bytes);
+        } catch {
+            // Not JSON — there is no object to carry a nonce. Production message
+            // rows are always JSON (buildEgressViewRows stringifies the record);
+            // non-JSON ledger bytes are corruption, which the read layer already
+            // fails loud on — the stamp does not second-guess it.
+            continue;
+        }
+        if (rec === null || typeof rec !== "object" || Array.isArray(rec)) continue;
+        const o = rec as Record<string, unknown>;
+        if (Object.hasOwn(o, EGRESS_WRITE_NONCE_KEY)) {
+            throw new EgressStateCorruptError(sessionId, `write op rid ${op.rid} carries the booked write nonce "${EGRESS_WRITE_NONCE_KEY}" — the batch was read back from the ledger and replayed; booked bytes are frozen, only fresh incremental content is written`);
+        }
+        o[EGRESS_WRITE_NONCE_KEY] = randomInt(1, 2 ** 31);
+        op.bytes = JSON.stringify(o);
+    }
+}
+
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
  *   1. reads the log's cursors,
  *   2. refuses the batch when the log moved since the caller read its
@@ -1259,7 +1620,9 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
  *      (single source of truth, 7773 — there is no compaction step; a D
  *      deletes its range physically and the flow keeps every row forever).
  * `ops` must be non-empty (the caller returns its own view for an empty
- * diff). Returns the stamped view the tables now hold. */
+ * diff). Returns the replayed view — the pure content JSON the batch
+ * carried; the tables book the same rows with the write nonce stamped in
+ * (see stampEgressWriteNonce). */
 export function egressAppendTurn(
     db: SqliteDatabase,
     sessionId: string,
@@ -1297,6 +1660,10 @@ export function egressAppendTurnBody(
         }
     }
     const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
+    // The FINAL write seam: stamp the write nonce AFTER the replay (the
+    // returned view stays what the batch carried) and BEFORE both tables —
+    // one nonce per op, so flow and state book byte-identical bytes.
+    stampEgressWriteNonce(sessionId, ops);
     writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
     applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
     const n = db

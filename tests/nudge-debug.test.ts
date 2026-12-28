@@ -17,10 +17,20 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
+// #9444: run the e2e in egress mode (the production default since 3da8707ea).
+// #9434 (6dc2c3f6d) made an absent op-log store a loud 500, so the harness
+// enables a real store (#9441 pattern): egress assigns refs, the kernel pass
+// survives, the nudge is judged/injected. The emit regression (1578d3fa8
+// dropping emitNudgeInjected call sites) is fixed separately in lane-run.ts.
+// Do NOT pin the plane off — that masked this real requirement.
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _resetStoreForTest, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { emitNudgeInjected, onNudgeInjected, _resetNudgeDebugForTest, nudgeDebugMeta, nudgeTurnKey, type NudgeDebugEvent } from "../src/nudge-debug.ts";
 import { debugEnabled } from "../src/knobs.ts";
@@ -238,7 +248,8 @@ async function startHarness(wire: "anthropic" | "openai"): Promise<Harness> {
     await once(upstream, "listening");
     const upstreamUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-nudge-debug-store-"));
+    _setStoreForTest(new SessionStore({ dir: path.join(storeDir, "sessions"), enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -270,6 +281,8 @@ async function startHarness(wire: "anthropic" | "openai"): Promise<Harness> {
             upstream.close();
             upstream.closeIdleConnections?.();
             await once(upstream, "close");
+            _resetStoreForTest();
+            fs.rmSync(storeDir, { recursive: true, force: true });
         },
     };
 }

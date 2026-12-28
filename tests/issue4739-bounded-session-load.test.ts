@@ -22,7 +22,7 @@ process.env.BILI_CONFIG_FILE = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "bili-4739-hermetic-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
 // any self-generated h_ id fails the egress_flow write). This bounded-load
 // suite exercises the legacy storage tier, not the egress plane — pin it OFF.
@@ -35,7 +35,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: { label: id, protocol: "openai", upstreamOrigin: "http://up:1" },
-        stats: { requests: 3, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 5, cacheSamples: 0, lastInputTokens: 10, contextTokens: 1000, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 3, tokensSaved: 0, inputTokens: 10, cachedTokens: 0, outputTokens: 5, cacheSamples: 0, lastInputTokens: 10, contextTokens: 1000, compressCreditTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now() - 1000,
@@ -43,7 +43,7 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 

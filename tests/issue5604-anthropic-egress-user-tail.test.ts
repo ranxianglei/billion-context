@@ -10,7 +10,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { ensureUserTail, TRAILING_ASSISTANT_NUDGE } from "../src/server/prepare-anthropic.ts";
+import { ensureUserTail, TRAILING_ASSISTANT_NUDGE } from "../src/server/lane-converters.ts";
 
 // #5604 (second mechanism): a preflight overflow fold can take the trailing
 // tool pair (here a `Read` listed in neverPreserveRecentTools, the same shape

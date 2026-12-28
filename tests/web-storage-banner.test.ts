@@ -1,4 +1,4 @@
-// #3040 web surface: SQLite unified storage degrades to legacy-only through
+// #3040 web surface: SQLite unified storage degrades to running without the unified store through
 // several fail-open paths (#2825 contract): engine ladder exhausted,
 // self-download blocked in cooldown, non-corruption index-open failures,
 // 3-strike sidecar disable (a corrupt index.db since #4626-era policy degrades
@@ -9,7 +9,7 @@
 //   1. PARITY (#2152 lesson): /__bili/status and /__bili/overview share one
 //      storageStatusWire() payload — byte-identical on both surfaces.
 //   2. degraded=true iff a unified mode was requested AND not intentionally
-//      opted out (BILI_ENCRYPTION_KEY) AND the sidecar carries no data;
+//      opted out (persistence disabled) AND the sidecar carries no data;
 //      explicit legacy or a healthy sidecar → false (banner stays hidden).
 //   3. the generic diagnostics endpoint (/__bili/diagnostics?topic=…) serves
 //      a copyable blob + a prefilled GitHub issues/new URL whose body decodes
@@ -147,7 +147,7 @@ test("#3040 failed-open surface: status+overview report degraded; diagnostics bl
             assert.ok(d.blob.includes("engine bootstrap: failed"), "blob carries the ladder outcome");
             assert.ok(d.blob.includes("BILI_STORAGE_UNIFIED: (unset)"), "blob carries the raw knob values");
             assert.ok(d.blob.includes("sessions on disk:"), "blob carries the session count");
-            assert.ok(d.title.startsWith("SQLite unified storage degraded to legacy-only"), "title names the condition");
+            assert.ok(d.title.startsWith("SQLite unified storage degraded — running without the unified store"), "title names the condition");
             assert.ok(d.title.includes(`${process.platform}-${process.arch}`), "title carries the environment");
             assert.ok(d.url.startsWith("https://github.com/ranxianglei/billion-context/issues/new?title="), "url targets issues/new");
             const u = new URL(d.url);
@@ -202,17 +202,20 @@ test("#3040 healthy sidecar and explicit legacy: no degraded flag (banner stays 
             assert.equal(o.storage.reason, null);
             assert.ok(o.storage.engine && o.storage.engine.name.length > 0 && o.storage.engine.source.length > 0, "engine reported when the sidecar is live");
 
-            // explicit opt-out to legacy: requested === effective by choice
+            // explicit opt-out (persistence disabled): the resolved mode stays,
+            // the effective posture is the no-sidecar "legacy" label, and it is
+            // intentional — never a degrade warning (the lane itself is retired, #9272).
             resetSeams();
-            process.env.BILI_STORAGE_UNIFIED = "0";
+            process.env.BILI_STORAGE_UNIFIED = "full";
             const legacyDir = path.join(base, "sessions-legacy");
             mkdirSync(legacyDir, { recursive: true });
             legacyStore = new SessionStore({ dir: legacyDir, enabled: false });
             _setStoreForTest(legacyStore);
             o = await fetchJson<{ storage: StorageWire }>(port, "/__bili/overview");
-            assert.equal(o.storage.requested, "legacy");
+            assert.equal(o.storage.requested, "full");
             assert.equal(o.storage.effective, "legacy");
-            assert.equal(o.storage.degraded, false, "explicit legacy never warns");
+            assert.equal(o.storage.degraded, false, "intentional opt-out never warns");
+            assert.equal(o.storage.intentionalOptOut, true);
             assert.equal(o.storage.engine, null);
         } finally {
             await close(proxy);
@@ -226,34 +229,20 @@ test("#3040 healthy sidecar and explicit legacy: no degraded flag (banner stays 
     }
 });
 
-test("#3040 BILI_ENCRYPTION_KEY opt-out is intentional: reported, never warned", async () => {
+test("#3040 BILI_ENCRYPTION_KEY is refused: the store refuses to start (encryption retired, #9272)", async () => {
     const snap = saveEnv();
     const base = mkdtempSync(path.join(tmpdir(), "bili-storage-banner-"));
-    let store: SessionStore | null = null;
     try {
         isolate(base);
         resetSeams();
         process.env.BILI_STORAGE_UNIFIED = "1";
         process.env.BILI_ENCRYPTION_KEY = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
-        store = new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true });
-        _setStoreForTest(store);
-        const upstreamPort = await freePort();
-        const proxy = await startServer(makeOpts(upstreamPort));
-        await once(proxy, "listening");
-        const port = (proxy.address() as { port: number }).port;
-        try {
-            const o = await fetchJson<{ storage: StorageWire }>(port, "/__bili/overview");
-            assert.equal(o.storage.requested, "shadow");
-            assert.equal(o.storage.effective, "legacy");
-            assert.equal(o.storage.intentionalOptOut, true, "encryption block is reported as intentional");
-            assert.equal(o.storage.degraded, false, "intentional opt-out must NOT raise the warning");
-            assert.equal(o.storage.reason, null);
-        } finally {
-            await close(proxy);
-        }
+        assert.throws(
+            () => new SessionStore({ dir: process.env.BILI_SESSIONS_DIR, enabled: true }),
+            /envelope encryption was retired/,
+        );
     } finally {
         resetSeams();
-        store?.closeQuietly();
         rmrf(base);
         restoreEnv(snap);
     }

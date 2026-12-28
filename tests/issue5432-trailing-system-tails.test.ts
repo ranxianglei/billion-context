@@ -7,7 +7,8 @@
 //       (sysNotes/nudge/decide/statusLine/retrieval notes) AFTER coreToAnthropic's
 //       position heal;
 //   (B) the round-2 compress-loop adapter (adapter-anthropic) did the same with
-//       its notes;
+//       its notes — retired with #9229 (system anchor patch removal), so the
+//       adapter-layer pins are gone together with the producer;
 //   (C) wire-body appendTrailingUserText (fake-completion hint / degenerate-turn
 //       retry nudge) pushed a user after whatever ended the ALREADY assembled
 //       body;
@@ -16,10 +17,9 @@
 //       (#1395/#1421) recognizes carriers only in the TRAILING USER run, and
 //       appending after the run was the exact 400 shape. Now returns null →
 //       relay forwards unstamped (best-effort).
-// Pinned through all layers: the ordering helper itself, the adapter's
-// buildRequest, both post-hoc body-mutation functions, and the REAL steady
-// path via the hermetic server harness (client history ending in a system + an
-// armed over-limit nudge). Bidirectional discipline (#3617): the
+// Pinned through all layers: the ordering helper itself, both post-hoc
+// body-mutation functions, and the REAL steady path via the hermetic server
+// harness (client history ending in a system + an armed over-limit nudge). Bidirectional discipline (#3617): the
 // no-trailing-system negative cases pin that the legacy tail-append behavior
 // is UNCHANGED when nothing follows.
 import assert from "node:assert/strict";
@@ -30,8 +30,7 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
-import { anthropicToCore, insertBeforeTrailingSystemRun, type AnthropicWireMessage } from "acp-kernel/wire";
-import { createAnthropicAdapter } from "../src/loop/index.ts";
+import { insertBeforeTrailingSystemRun, type AnthropicWireMessage } from "acp-kernel/wire";
 import { insertCheckpointCarrier } from "../src/chain-checkpoint.ts";
 import { appendTrailingUserText } from "../src/wire-body.ts";
 import { startServer } from "../src/server.ts";
@@ -90,52 +89,6 @@ test("#5432 helper: sequential batches keep their relative order before the run"
         msgs.map((m) => `${m.role}:${String(m.content)}`),
         ["user:q", "user:first", "user:second", "system:sys"],
     );
-});
-
-// --- round-2 adapter layer -------------------------------------------------
-
-const ADAPTER_TRAILING_SYSTEM = "The user hasn't heard from you in a while; continue working.";
-
-function coreEndingInSystem(): ReturnType<typeof anthropicToCore>["msgs"] {
-    // #5438 landed on master: the kernel heal now enforces BOTH sides of the
-    // rule, so the trailing system must FOLLOW a user (or a server-tool-result
-    // assistant) or the kernel demotes it before the host helper runs. q2
-    // makes the fixture legal-follow, matching real Claude Code requests.
-    return anthropicToCore({
-        messages: [
-            { role: "user", content: [{ type: "text", text: "q1" }] },
-            { role: "assistant", content: [{ type: "text", text: "a1" }] },
-            { role: "user", content: [{ type: "text", text: "q2" }] },
-            { role: "system", content: [{ type: "text", text: ADAPTER_TRAILING_SYSTEM }] },
-        ],
-    } as never).msgs;
-}
-
-function coreNoTrailingSystem(): ReturnType<typeof anthropicToCore>["msgs"] {
-    return anthropicToCore({
-        messages: [
-            { role: "user", content: [{ type: "text", text: "q1" }] },
-            { role: "assistant", content: [{ type: "text", text: "a1" }] },
-        ],
-    } as never).msgs;
-}
-
-test("#5432 adapter: notes insert before the trailing client system, which stays verbatim and last", () => {
-    const adapter = createAnthropicAdapter({ model: "claude-test", max_tokens: 10 }, undefined, ["ADAPTER-NOTE"]);
-    const req = adapter.buildRequest(coreEndingInSystem(), "top-system", { model: "claude-test", max_tokens: 10 }) as { messages: Msg[] };
-    const msgs = req.messages;
-    assert.equal(msgs[msgs.length - 1]!.role, "system", "the client's trailing system must still end the array");
-    assert.equal(textOf(msgs[msgs.length - 1]!), ADAPTER_TRAILING_SYSTEM, "the trailing system stays verbatim");
-    assert.equal(msgs[msgs.length - 2]!.role, "user", "the note lands immediately before the trailing system");
-    assert.equal(textOf(msgs[msgs.length - 2]!), "ADAPTER-NOTE");
-});
-
-test("#5432 adapter negative: no trailing system → note still lands dead-last (legacy behavior)", () => {
-    const adapter = createAnthropicAdapter({ model: "claude-test", max_tokens: 10 }, undefined, ["ADAPTER-NOTE"]);
-    const req = adapter.buildRequest(coreNoTrailingSystem(), "top-system", { model: "claude-test", max_tokens: 10 }) as { messages: Msg[] };
-    const msgs = req.messages;
-    assert.equal(msgs[msgs.length - 1]!.role, "user");
-    assert.equal(textOf(msgs[msgs.length - 1]!), "ADAPTER-NOTE");
 });
 
 // --- post-hoc body-mutation paths (fake-completion / degenerate retry) -----

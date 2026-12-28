@@ -36,7 +36,7 @@ process.env.BILI_CONFIG_FILE = path.join(
 );
 // Absent everywhere resolves to the shadow DEFAULT (#2815 rollout flip); pin
 // the explicit legacy baseline — legs flip per test.
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
 // any self-generated h_ id fails the egress_flow write). This suite exercises
 // web overview cold-scan row adoption (#3199), not the egress plane — pin it OFF.
@@ -51,17 +51,11 @@ interface Stats {
     cacheSamples: number;
     lastInputTokens: number;
     contextTokens: number;
-    retrieveCalls: number;
-    retrieveHits: number;
-    retrieveMisses: number;
-    storedBytes: number;
-    storeBytesSaved: number;
     compressCreditTokens: number;
-    rangeRestores: number;
 }
 
 function zeroStats(): Stats {
-    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, compressCreditTokens: 0, rangeRestores: 0 };
+    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0 };
 }
 
 function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stats> = {}, lastSeen = Date.now()): Session {
@@ -76,7 +70,7 @@ function makeSession(id: string, meta: Session["meta"] = {}, patch: Partial<Stat
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 

@@ -51,8 +51,8 @@ function makeLoopCtx(): {
         session: {
             id: "openai-in-band-error-loop",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
+
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -103,7 +103,6 @@ test("openai loop: in-band error emits protocol error without completion", async
             { model: "gpt", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "gpt" }),
-            buildCompressSystemPrompt(),
         )) chunks.push(chunk);
         const output = Buffer.concat(chunks).toString("utf8");
         assert.equal(retryFetches, 1, "zero-byte in-band errors get the existing single invisible retry");
@@ -355,7 +354,6 @@ test("openai loop: same-frame compress args execute, not missing-content (#1306)
             { model: "gpt", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "gpt" }),
-            buildCompressSystemPrompt(),
         )) chunks.push(chunk);
         const output = Buffer.concat(chunks).toString("utf8");
         assert.match(output, /Compressed m00001/, "same-frame compress actually compressed");
@@ -431,7 +429,6 @@ test("openai loop: nameless upstream tool call is dropped, not forwarded (#1484)
             { model: "gpt", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "gpt" }),
-            buildCompressSystemPrompt(),
         )) chunks.push(chunk);
         const output = Buffer.concat(chunks).toString("utf8");
         assert.doesNotMatch(output, /"tool_calls":\[/, "no client-bound tool_call frame for the nameless call");
@@ -483,7 +480,6 @@ test("openai loop: nameless sibling cannot block the compress re-request (#1484)
             { model: "gpt", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "gpt" }),
-            buildCompressSystemPrompt(),
         )) chunks.push(chunk);
         const output = Buffer.concat(chunks).toString("utf8");
         assert.match(output, /Compressed m00001/, "compress executed despite the nameless sibling");

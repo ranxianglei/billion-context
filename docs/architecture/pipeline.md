@@ -12,6 +12,7 @@ Every model-traffic request that reaches the proxy passes through this module: i
 ## Principles
 
 - **One pipeline, four wires.** Anthropic, OpenAI chat-completions, Responses, and Google each get a `prepare-*` and a `stream-*` adapter; the middle is shared. A change must be reasoned in both compression modes (AGENTS.md §6) — correct-in-one-mode can break the other (#377).
+- **One shared middle.** The protocol-agnostic orchestration of all four lanes runs through `runCorePipeline` (`src/server/core-pipeline.ts`), not four copies (#9174, the three-layer split): kernel pass, snapshot, absorb, title, the one nudge decision (`src/server/lane-decisions.ts`, `computeNudgeDecision`), archive, reap — plus reasoning drop, history-rewrite detection, and native-compaction detection as per-lane hooks. The record seam (`recordEgressLaneTurn` + `makeEgressDeferHandler`) and the wire↔core conversions are shared too. That makes inbound adapter → shared kernel middle → outbound adapter, so inbound and outbound can differ. What stays in the lanes is the protocol-specific part: the wire render and system/tools/nudge injection, plus the genuinely wire-specific bookkeeping (anthropic cache marks, responses ordering repair, responses wire-level image rescale).
 - **One foldability definition.** Whether a range is foldable is decided by the kernel's `projectUnit` and applied byte-identically (KDD #12, #3236) — recommend and apply never disagree.
 - **Byte-exact where it counts.** Tool-call arguments are user intent and are forwarded byte-exact, never filtered (#1039); thinking-family blocks are signature-verified and NEVER rewritten (#1960) — the prose filters are text-channel only.
 
@@ -19,7 +20,7 @@ Every model-traffic request that reaches the proxy passes through this module: i
 
 **Inbound.** The marker strip (`src/marker/`) is an ordered pipeline that recognizes and removes ACP render tags, per wire. `handle.ts` triages the route, detects the wire, and hands off to the matching `prepare-*`.
 
-**Prepare (per-wire & direct-plugin).** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` convert the request to canonical cores (in-flight envelope fields such as host msgids are stripped here — see [identity](./identity.md)), run the fold→rebuild→injection sequence, and place the system message and the nudge where that wire requires it. For direct-plugin lanes that never proxy model HTTP traffic through `/bili/`, `src/plugin-prepare.ts` (`POST /__bili/plugin/prepare` and `POST /__bili/plugin/usage`) delegates to the protocol-agnostic core in `src/server/prepare-core.ts`, sharing the same `PluginMessage` projection, `r<rid>` egress ledger, and usage settlement.
+**Prepare (per-wire & direct-plugin).** `prepare-anthropic` / `prepare-openai` / `prepare-responses` / `prepare-google` convert the request to canonical cores (in-flight envelope fields such as host msgids are stripped here — see [identity](./identity.md)), run the fold→rebuild→injection sequence, and place the system message and the nudge where that wire requires it. For direct-plugin lanes that never proxy model HTTP traffic through `/bili/`, `src/plugin-prepare.ts` (`POST /__bili/plugin/prepare` and `POST /__bili/plugin/usage`) delegates to `src/server/prepare-core.ts` on top of the shared `runCorePipeline` (`src/server/core-pipeline.ts`), sharing the same `PluginMessage` projection, delta `r<rid>` egress ledger, and usage settlement.
 
 **Kernel.** The canonical cores plus the session's `CompressionState` go to acp-kernel; the decision and its artifacts come back — see the [kernel module](./kernel.md).
 
@@ -31,7 +32,7 @@ Every model-traffic request that reaches the proxy passes through this module: i
 
 ## Key entries
 
-`src/server/handle.ts` (triage) · `src/server/prepare-*.ts` (per-wire request prep) · `src/marker/` (inbound tag strip) · `src/loop/` (unified core + adapters) · `src/server/stream-*.ts` (per-wire egress) · `src/egress-transforms.ts` (user egress body-rewrite plugins, #6003) · `src/server/preflight.ts` · `src/server/exit-matrix.ts`
+`src/server/handle.ts` (triage) · `src/server/prepare-*.ts` (per-wire request prep) · `src/marker/` (inbound tag strip) · `src/loop/` (unified core + adapters) · `src/server/stream-*.ts` (per-wire egress) · `src/egress-transforms.ts` (user egress body-rewrite plugins, #6003) · `src/server/preflight.ts` · `src/server/exit-matrix.ts` · `src/server/core-pipeline.ts` (shared record seam + cross-protocol composition) · `src/server/lane-decisions.ts` (shared nudge decision)
 
 ## Related
 

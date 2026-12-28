@@ -43,7 +43,8 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import {
-    recordEgressTurn,
+    recordEgressTurnDelta,
+    recordEgressFoldDelta,
     EgressInvariantFaultError,
     EgressChainAnchorError,
     type EgressOpLogStore,
@@ -86,7 +87,10 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean; reanchor?: boolean; chainDeclared?: boolean; truncatedRids?: ReadonlySet<number> } = {},
 ) {
-    return recordEgressTurn({
+    // #9232 (turn-delta): the helper records through the production seam's
+    // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
+    // armed U-gate (provenance or fault) is the guard, not the view assertion.
+    return recordEgressTurnDelta({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -199,23 +203,25 @@ test("#8921-5: egressTruncationRids maps the kernel's truncation latch refs to r
     assert.equal(egressTruncationRids(undefined).size, 0);
 });
 
-// — The issue's OWN reproduction path: the COMPRESS FOLD BOOKING (src/plugin.ts,
-// armed:true, fold:true, prev:undefined) re-renders the folded conversation
-// through the kernel and books the diff. The kernel's re-render clips old large
-// tool outputs (the latch), so the booking's diff carries a truncation U on a
-// live row — the exact 500 the issue reports. plugin.ts must pass the latch rids
-// down (egressTruncationRids(session.state)); these two cases pin the wiring's
+// — The issue's OWN reproduction path: the COMPRESS FOLD BOOKING (src/plugin.ts)
+// lands the kernel fold's DELTA (#9232 — no full-view re-render): the kernel's
+// fold clips old large tool outputs (the latch), so the delta carries a
+// truncation U on a live row. plugin.ts must pass the latch rids down
+// (egressTruncationRids(session.state)); these two cases pin the wiring's
 // call shape AND the fail-closed half (no declaration → still a fault).
+// Pre-#9232 this was a recordEgressTurn(fold:true) full re-record — the full-
+// duplicate view assertion made the shape impossible (the issue's 500).
 const foldBooking = (st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], truncatedRids?: ReadonlySet<number>) =>
-    recordEgressTurn({
+    recordEgressFoldDelta({
         store: st,
         sessionId: sid,
-        prev: undefined, // the fold booking reads the cursor itself
-        conversation: msgs,
+        // the ledger's current bytes for the row (what the fold started from)
+        foldSrc: [M("a1", TAG(1) + LONG)],
+        deletedIds: [],
+        inserted: [],
+        updated: msgs.map((m) => ({ id: m.id, message: m })),
         systemText: "SYS",
         nowMs: (now += 1_000),
-        armed: true,
-        fold: true,
         truncatedRids,
     });
 

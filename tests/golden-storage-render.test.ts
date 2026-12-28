@@ -31,6 +31,14 @@ process.env.BILI_SNAPSHOT_SHADOW = "0";
 // the CI preload chain (tests/preload-test-env.mjs), so bare local runs
 // stay green too (#5402).
 process.env.BILI_MESSAGE_TIMESTAMPS = "0";
+// #9439: the egress plane is OFF for this corpus — the goldens pin
+// RENDER/STORAGE fidelity (kernel as rendering authority), and the egress
+// plane's ledger authority is owned by the egress suites (scoping precedent
+// eccdddc37; same env pin as tests/storage-engine-proofs.test.ts). #9295's
+// legacy->full storage switch lit the plane up as a side effect and the
+// drive's dumb client cannot survive the ledger-authority swap (#9321 fold
+// booking unmerged; 7439-5 drops dumb-client edits by design).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 
 const GOLDEN_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "golden", "storage-render");
