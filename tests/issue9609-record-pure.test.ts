@@ -1,6 +1,6 @@
 // #9609 — recordEgressTurn/Delta 纯净化:记录腿只写上游下发的 ops(只记录+
 // 检测),增删改的推导全部在 planEgressTurn(上游决策腿,src/server/
-// egress-turn-planner.ts)。本测试钉死五件事:
+// egress-turn-planner.ts)。本测试钉死六件事:
 //   1. plan 不写库,record 写的就是 plan 下发的东西(不重推导);
 //   2. record 对下发的 D 原样执行(不会因为"没推导出来"而忽略);
 //   3. armed 冻结校验(#8098/#9591)在纯净化后依然生效;
@@ -8,6 +8,8 @@
 //      → 其实是 U → 拒绝(不改判、不重推导),unarmed 也生效;
 //   5. 批内 D 先行:撞 rid 判断按批内最新状态解析;spent-rid 重用归 store
 //      的 one-shot 规则管(#9612 系列),记录腿不越权改判。
+//   6. #9656:armed 门禁对带读回 nonce 的 booked-rid U 照样拒绝——剥离重打
+//      发生在写入缝,豁免只认 rid 身份,伪造 nonce 换不来任何放行。
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 process.env.BILI_TEST_FORCE_FULL_DDL = "1";
@@ -144,6 +146,32 @@ test("#9609 the frozen armed gates still fire after purification", () => {
             (err: unknown) => err instanceof EgressInvariantFaultError && /accepted bytes are frozen/.test((err as Error).message),
             "armed record still rejects an unauthorized U",
         );
+    } finally {
+        closeStore(store, dir);
+    }
+});
+
+test("#9656 the armed gate refuses a booked-rid U that carries a read-back nonce — a forged identity buys no exemption", () => {
+    const dir = mkdtempSync(join(tmpdir(), "9656-forge-"));
+    const store = openStore(dir);
+    try {
+        const sid = "9656-forge";
+        const ustore = store.egressOpLogStore()!;
+        recordEgressTurn(planEgressTurn({ store: ustore, sessionId: sid, prev: undefined, conversation: TURN2, systemText: "sys", nowMs: 1_000_000 }));
+        const prev = ustore.egressStateView(sid);
+        const row1 = prev.find((r) => r.rid === 1)!;
+        // Read-back replay: the writer echoes the BOOKED bytes verbatim —
+        // nonce and all. #9656 moved the strip + re-mint to the write seam, so
+        // the seam no longer refuses by nonce; refusing a booked-rid rewrite
+        // is the armed U-gate's job, and the nonce buys NO exemption: the gate
+        // judges rid identity, never the nonce value.
+        assert.match(row1.bytes, /"_wn":\s*\d+/, "the booked row carries its write nonce");
+        assert.throws(
+            () => recordEgressTurn({ store: ustore, sessionId: sid, prev, next: prev, ops: [{ type: "U", rid: 1, bytes: row1.bytes }], nowMs: 2_000_000, systemText: "sys", armed: true }),
+            (err: unknown) => err instanceof EgressInvariantFaultError && /accepted bytes are frozen/.test((err as Error).message),
+            "the armed gate refuses the read-back U on the booked rid — the stale nonce forges no identity",
+        );
+        assert.deepEqual(ustore.egressStateView(sid), prev, "the refusal wrote nothing");
     } finally {
         closeStore(store, dir);
     }
