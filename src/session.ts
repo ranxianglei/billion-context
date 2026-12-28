@@ -804,7 +804,24 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
         const live = liveFileOverlayConfig(fallback);
         const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
         const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live;
+        // #9557: re-resolve UNCONDITIONALLY — key on the lane classifier, never
+        // on messagePathOf surviving the overlay. applyCompressSettings can
+        // REPLACE protectedLatestTools with a non-durable file policy
+        // (`s.protectedLatestTools ?? base...`) while the fallback's
+        // messagePathOf function survives; the old guard then skipped
+        // re-enrichment and returned the classifier WITHOUT the host default.
+        // The kernel matches each message's virtual path (messagePathOf)
+        // against protectedLatestTools: a baseline classified
+        // "durable/agents-md" matches no pattern in a file policy like
+        // ["Read"], so a durable baseline silently loses latest-protection and
+        // becomes foldable. (#9557 originally surfaced this as the BLOCKED ref
+        // migrating to a numeric ref; #9575 retired BLOCKED, so today the same
+        // degraded read drops protection without a visible migration.) The wire
+        // path never diverges this way: handle.ts enriches the file-resolved request
+        // config with withDurableProtection, so durable/* is the host floor ON
+        // TOP of any file policy, never replaceable by one (#2446 contract:
+        // every consumer sees the protection the wire used this turn).
+        return classifier ? withDurableProtection(live, classifier) : live;
     }
     const base = stored && typeof stored === "object" ? { ...fallback, ...(stored as Partial<Config>) } : fallback;
     // #2446 follow-up (CI regression): the per-lane durable classifier is a
@@ -814,10 +831,26 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
     // re-resolve the classifier AND the default `durable/*` policy from it at
     // read time; every consumer (plugin tool, nudge panel) then sees the same
     // protection the wire path used this turn.
+    // #9557: the re-resolution must be UNCONDITIONAL. The stamp is written
+    // BEFORE the wire path enriches (handle.ts stamps the clone-safe config,
+    // then adds `durable/*`), so its protectedLatestTools never carries the
+    // policy — and the merge above lets the stamp's data field win over the
+    // fallback. On a second application (the fold path: plugin.ts hands
+    // bookEgressCompressFold an already-enriched config) the old guard saw the
+    // fallback's surviving messagePathOf function, skipped re-enrichment, and
+    // returned the classifier WITHOUT the policy — the kernel then read zero
+    // protectedLatestTools and a durable baseline silently lost its fold-time
+    // protection. (Pre-#9575 the same degraded read migrated the BLOCKED stamp
+    // to a foldable numeric ref — the #9557 e2e signature in
+    // tests/issue9335-egress-midhistory-durable.test.ts; #9575 retired BLOCKED,
+    // so the degradation is now latent, but the reader contract is still broken.)
+    // withDurableProtection is idempotent: an existing durable pattern takes
+    // the classified branch (classifier re-stamp only), so re-applying to an
+    // already-enriched config changes nothing.
     const restored = restoreProtectedUserPatterns(base);
     const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
     const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored;
+    return classifier ? withDurableProtection(restored, classifier) : restored;
 }
 
 /** Rebuild the host isMessageProtected predicate from the clone-safe
