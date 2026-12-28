@@ -53,9 +53,8 @@ export interface EgressFoldBlockWrite {
 /** One transaction, both planes: the message batch (`ops`, may be empty)
  *  followed by the block batch (`block`, null or empty ops = nothing to do).
  *  `guard.baseSeq` is the op_seq the caller's message view was at — same
- *  contract as egressAppendTurn. Returns the message view under the CONTENT
- *  contract — the write nonce stripped back out (same as egressAppendTurn,
- *  #9656); the tables book the stamped bytes. */
+ *  contract as egressAppendTurn. Returns the stamped message view the tables
+ *  now hold (same as egressAppendTurn). */
 export function egressAppendFoldTurn(
     db: SqliteDatabase,
     sessionId: string,

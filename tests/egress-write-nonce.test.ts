@@ -180,18 +180,15 @@ test("#9656 read-back replay: the stale nonce is force-stripped and re-minted �
         const bookedNonce = booked._wn;
 
         // an I replay on a FRESH rid lands (rid 2 is above the one-shot
-        // frontier) — but it books a FRESH nonce, never the one read back;
-        // and the returned view is the CONTENT contract — the nonce stripped
-        // back out (#9656).
+        // frontier) — but it books a FRESH nonce, never the one read back
+        // (#9656: the write strips the stale nonce and mints a new one).
         const returnedI = egressAppendTurn(H.db, sid, [I(2, "m-replay", 1, JSON.stringify(booked))], 2_000, { baseSeq: maxSeq(H.db, sid) });
         const flow = flowRows(H.db, sid);
         assert.equal(flow.length, 2, "the read-back I on a fresh rid is booked");
         const replayedI = JSON.parse(flow[1].bytes) as Record<string, unknown>;
         assert.equal(replayedI.id, "a", "content keys preserved verbatim");
         assert.notEqual(replayedI._wn, bookedNonce, "the booked nonce did NOT ride along — a fresh one was minted");
-        const returnedIBytes = JSON.parse(returnedI.find((r) => r.rid === 2)!.bytes) as Record<string, unknown>;
-        assert.equal(returnedIBytes.id, "a", "the returned view keeps the content");
-        assert.ok(!("_wn" in returnedIBytes), "the returned view strips the nonce — content contract");
+        assert.equal(returnedI.find((r) => r.rid === 2)!.bytes, flow[1].bytes, "the returned view is the stamped bytes the tables now hold");
 
         // a U replay against a BOOKED rid: at this (store) seam the stale
         // nonce is stripped and re-minted the same way — refusing booked-rid
@@ -204,8 +201,7 @@ test("#9656 read-back replay: the stale nonce is force-stripped and re-minted �
         const restamped = JSON.parse(uRow.bytes) as Record<string, unknown>;
         assert.equal(restamped.id, "a", "U content preserved");
         assert.notEqual(restamped._wn, bookedNonce, "the U books a fresh nonce — the read-back one never lands");
-        const returnedUBytes = JSON.parse(returnedU.find((r) => r.rid === 1)!.bytes) as Record<string, unknown>;
-        assert.ok(!("_wn" in returnedUBytes), "the U's returned view strips the nonce — content contract");
+        assert.equal(returnedU.find((r) => r.rid === 1)!.bytes, uRow.bytes, "the U's returned view is the stamped bytes the tables now hold");
         assert.equal(stateRows(H.db, sid).find((r) => r.rid === 1)!.bytes, uRow.bytes, "flow and state book byte-identical bytes");
 
         // the interception half (#9656 point 3): replaying a BOOKED rid as an

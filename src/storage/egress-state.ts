@@ -1584,9 +1584,6 @@ export function egressConversationAtOpSeq(
  *    only keeps the identity marker honest.
  *  The nonce is part of the booked bytes and stays there: every read of the
  *  tables (egressStateView, egressConversationAtOpSeq) serves it as booked.
- *  The one exception is the RETURNED view of a write — egressAppendTurn
- *  strips it back out (content contract, #9656), so a view fed back as the
- *  next turn's prev diffs clean against freshly rendered bytes.
  *  The system row (rid 0) is raw text, not JSON — never stamped; a row whose
  *  bytes are not a JSON object is left as-is (the nonce is a key INSIDE the
  *  JSON, and production message rows always are one). */
@@ -1620,23 +1617,6 @@ function stampEgressWriteNonce(ops: EgressOp[]): void {
     }
 }
 
-/** The write nonce stripped from bytes for the returned-view contract
- *  (#9656). Nonce-free bytes and non-JSON rows pass through untouched — no
- *  re-serialization drift for rows that never carried the marker. */
-function egressContentBytes(bytes: string): string {
-    let rec: unknown;
-    try {
-        rec = JSON.parse(bytes);
-    } catch {
-        return bytes;
-    }
-    if (rec === null || typeof rec !== "object" || Array.isArray(rec)) return bytes;
-    const o = rec as Record<string, unknown>;
-    if (!Object.hasOwn(o, EGRESS_WRITE_NONCE_KEY)) return bytes;
-    delete o[EGRESS_WRITE_NONCE_KEY];
-    return JSON.stringify(o);
-}
-
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
  *   1. reads the log's cursors,
  *   2. refuses the batch when the log moved since the caller read its
@@ -1650,11 +1630,9 @@ function egressContentBytes(bytes: string): string {
  *      (single source of truth, 7773 — there is no compaction step; a D
  *      deletes its range physically and the flow keeps every row forever).
  * `ops` must be non-empty (the caller returns its own view for an empty
- * diff). Returns the replayed view as the CONTENT contract — with the write
- * nonce stripped back out (#9656): the tables book the stamped bytes, the
- * caller gets the content JSON. The stamp precedes the replay (judge after
- * stamping), so without this strip a nonce would ride along in the returned
- * view and phantom-diff every re-record fed from it as the next prev. */
+ * diff). Returns the replayed view — the stamped bytes the tables now hold
+ * (the stamp precedes the replay, #9656, so the returned view and both
+ * tables carry byte-identical bytes). */
 export function egressAppendTurn(
     db: SqliteDatabase,
     sessionId: string,
@@ -1705,12 +1683,6 @@ export function egressAppendTurnBody(
     if (Number(n.c) !== stamped.length) {
         throw new EgressStateCorruptError(sessionId, `state apply diverged: ${Number(n.c)} rows but the stamped view has ${stamped.length}`);
     }
-    // #9656: the returned view is the CONTENT contract — strip the nonce back
-    // out. Callers feed the returned view back as the next turn's prev (and
-    // shape assertions compare against it); a nonce riding along there would
-    // phantom-diff every identical re-record. The tables keep the stamped
-    // bytes; what the caller sees is the content JSON.
-    for (const row of stamped) row.bytes = egressContentBytes(row.bytes);
     return stamped;
 }
 

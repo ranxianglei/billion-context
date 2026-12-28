@@ -360,8 +360,7 @@ export interface EgressOpLogStore {
      *  materialized live view — in ONE transaction (see egressAppendTurn).
      *  Throws EgressConcurrentWriteError when the log moved past `baseSeq`
      *  (nothing written) and EgressStateCorruptError when the log or the
-     *  batch does not replay. Returns the replayed view as the CONTENT contract
-     *  — the write nonce stripped back out (#9656); the tables book the stamped bytes. */
+     *  batch does not replay. Returns the stamped view the tables now hold. */
     egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number): EgressViewRow[];
     egressStateView(sessionId: string): EgressViewRow[];
     /** Highest op_seq in the flow (0 = no rows). */
@@ -907,13 +906,11 @@ function recordEgressTurnCore(args: EgressRecordArgs): EgressViewRow[] {
     // #8970 (deferred req booking): when the caller armed a defer (and this
     // is not a compress fold — the fold's booking must never be rollbackable,
     // the compression already happened), the append does NOT run: the
-    // fully-computed batch (citation tags stamped; the write nonce is minted
-    // at flush, #9656) is handed to the callback (buffered as the session's
-    // pending turn — src/server/egress-pending.ts) and the PROJECTED view —
-    // the replay the append would have produced — is returned in its place,
-    // so the outbound rebuild consumes it exactly like a write's return
-    // (#9656: the content contract — the nonce lives only in the booked rows).
-    // The batch lands in the flow at res-done (the caller flushes it
+    // fully-computed, fully-stamped batch is handed to the callback (buffered
+    // as the session's pending turn — src/server/egress-pending.ts) and the
+    // PROJECTED view — the replay the append would have produced — is returned
+    // in its place, so the outbound rebuild consumes it exactly like a stamped
+    // view. The batch lands in the flow at res-done (the caller flushes it
     // from save()); an interrupted turn never lands, and a restart drops the
     // in-memory buffer with the process.
     if (args.deferTo !== undefined && args.fold !== true) {

@@ -261,8 +261,7 @@ export type EgressTurnPlanArgs = {
      *  buffers it as the session's pending turn (src/server/egress-pending.ts)
      *  — and the PROJECTED view (the replay the append would have produced)
      *  is returned in its place, so the outbound rebuild consumes it exactly
-     *  like a write's return (#9656: the content contract). The batch lands
-     *  in the flow when the turn's res
+     *  like a stamped view. The batch lands in the flow when the turn's res
      *  reaches done (the caller flushes from save()); an interrupted turn
      *  never lands, and a restart drops the in-memory buffer with the
      *  process. The compress fold (fold:true) is never deferred: the
