@@ -64,7 +64,7 @@ import {
     snapR3LatchedListOnSessions,
 } from "./snap.js";
 import { FoundationRejectError, stage0Decide, type Stage0Result } from "../snapshot/plane.js";
-import { EGRESS_SYSTEM_MSGID, type EgressIdentityInput } from "./egress-record.js";
+import { EGRESS_SYSTEM_MSGID, type EgressFlowRowBytes, type EgressIdentityInput } from "./egress-record.js";
 import {
     egressUsageAppend,
     egressUsageDelete,
@@ -3169,6 +3169,37 @@ export class UnifiedStore {
             .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
             .get(sessionId, rid) as { msgid: string | null } | undefined;
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
+    }
+
+    /** #9604: the last-written bytes per rid from the append-only flow — the
+     *  fold-retired rows' echo slots ("pruned ≠ gone", #8378). I/U rows only
+     *  (D rows carry NULL rid), last-write-wins by op_seq (a U edits its row
+     *  in place), rid then part_num ascending; unknown rids absent. Chunked
+     *  IN lists (the (session_id, rid) index serves each value). tokens are
+     *  not carried — the flow has no tokens column (they ride the I payload);
+     *  the echo-slot reader needs identity + bytes only. */
+    egressFlowRowsByRids(sessionId: string, rids: readonly number[]): EgressFlowRowBytes[] {
+        const unique = [...new Set(rids)].filter((rid) => Number.isInteger(rid) && rid > 0);
+        if (unique.length === 0) return [];
+        const wanted = new Set(unique);
+        const byKey = new Map<string, EgressFlowRowBytes>();
+        const CHUNK = 500;
+        for (let i = 0; i < unique.length; i += CHUNK) {
+            const chunk = unique.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            const rows = this.db
+                .prepare(`SELECT rid, part_num, type, bytes, op_seq FROM egress_flow
+                   WHERE session_id = ? AND rid IN (${ph}) AND row_type IN ('I', 'U')
+                   ORDER BY op_seq ASC`)
+                .all(sessionId, ...chunk) as { rid: number; part_num: number | null; type: string | null; bytes: string | null; op_seq: number }[];
+            for (const r of rows) {
+                if (!wanted.has(r.rid) || typeof r.bytes !== "string" || r.bytes.length === 0) continue;
+                // ASC scan + overwrite = last-write-wins by op_seq: a U edits
+                // its row in place; the newest write is the row's current bytes.
+                byKey.set(`${r.rid}\u0000${r.part_num ?? 0}`, { rid: r.rid, partNum: r.part_num, type: r.type ?? "text", bytes: r.bytes });
+            }
+        }
+        return [...byKey.values()].sort((a, b) => a.rid - b.rid || (a.partNum ?? 0) - (b.partNum ?? 0));
     }
 
     /** #7398: delete the session's egress op-log rows (state AND flow AND

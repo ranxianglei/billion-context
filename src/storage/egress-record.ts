@@ -712,6 +712,19 @@ export function buildEgressViewRows(
 }
 
 /** The storage seam (UnifiedStore today; keeps the recorder testable). */
+/** #9604: one flow row as the echo-slot reader needs it — the lean projection
+ *  of EgressViewRow that EgressOpLogStore.egressFlowRowsByRids returns. No
+ *  msgid/tokens/opSeq: the flow carries no tokens column (they ride the I
+ *  payload) and U rows write NULL msgid (#9013 — the rid IS the address). */
+export interface EgressFlowRowBytes {
+    rid: number;
+    /** INT ordinal for a split element's part (#8098); null = unsplit. */
+    partNum: number | null;
+    type: string;
+    /** The row's self-contained core JSON (ruling 7439-1). */
+    bytes: string;
+}
+
 export interface EgressOpLogStore {
     /** Record one turn: guarded, validated, appended, applied to the
      *  materialized live view — in ONE transaction (see egressAppendTurn).
@@ -742,6 +755,16 @@ export interface EgressOpLogStore {
      *  live view only (a retired rid then re-anchors — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
+    /** #9604: the last-written bytes per rid from the append-only flow — the
+     *  fold-retired rows' echo slots. "Pruned ≠ gone" (#8378/#4738): a fold
+     *  retires rows from the LIVE view but their I/U flow rows stay forever,
+     *  so the swap can rebuild them and recognise a stateless client's fold
+     *  echo (a full-history resend) without any content guessing. I/U rows
+     *  only (D rows carry NULL rid), last-write-wins by op_seq (a U edits its
+     *  row in place), rid then part_num ascending; unknown rids come back
+     *  absent. Optional: a shim without it keeps live-only pairing (the
+     *  production UnifiedStore implements it). */
+    egressFlowRowsByRids?(sessionId: string, rids: readonly number[]): EgressFlowRowBytes[];
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */

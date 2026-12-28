@@ -349,6 +349,57 @@ function buildEgressIdentityInput(session: Session): EgressIdentityInput {
     };
 }
 
+/** #9604: the fold-retired rows a resend can echo. A fold retires the rows a
+ *  block's covered ranges name — MINUS the rows still live (the kernel may
+ *  protect a row it covers) — into the block's summary; the retired rows keep
+ *  their I/U bytes in the append-only flow forever ("pruned ≠ gone", #8378/
+ *  #4738). Rebuild them from the flow's last-written bytes so the pairing can
+ *  offer them as ECHO slots: a stateless client's full-history resend then
+ *  pairs each echo with ITS retired slot and the echo is dropped (no-op)
+ *  instead of mis-consuming live slots across the fold gap and falling to
+ *  the tail as untagged births (the silent full write this issue removes).
+ *  Empty (=> the pairing stays live-only, byte-for-byte the old behaviour)
+ *  when no fold retired a row, or the store is a shim without the reads. */
+function egressFoldEchoSlots(args: {
+    sessionId: string;
+    st: EgressOpLogStore;
+    swapBaseView: readonly EgressViewRow[];
+    log: LaneLog;
+}): Array<{ rid: number; msg: BiliMessage }> {
+    const { sessionId, st, swapBaseView, log } = args;
+    if (typeof st.egressBlockView !== "function" || typeof st.egressFlowRowsByRids !== "function") return [];
+    const blocks = st.egressBlockView(sessionId);
+    if (blocks.size === 0) return [];
+    const liveRids = new Set<number>();
+    for (const r of swapBaseView) if (r.rid !== undefined) liveRids.add(r.rid);
+    const retired = new Set<number>();
+    for (const block of blocks.values()) {
+        for (const range of block.coveredRanges) {
+            // coveredRanges are inclusive rid intervals (#9120); a covered
+            // row that is STILL live is a live seed, never an echo slot.
+            for (let rid = range.start; rid <= range.end; rid++) {
+                if (!liveRids.has(rid)) retired.add(rid);
+            }
+        }
+    }
+    if (retired.size === 0) return [];
+    const rows = st.egressFlowRowsByRids(sessionId, [...retired].sort((a, b) => a - b));
+    // rebuildCoreFromLog is all-or-nothing and reads only type+bytes; the lean
+    // rows carry what it needs (msgid/tokens are not part of this read — the
+    // flow has no tokens column, they ride the I payload).
+    const nonSystem = rows.filter((r) => r.type !== "system");
+    const msgs = rebuildCoreFromLog(nonSystem.map((r) => ({ rid: r.rid, msgid: "", tokens: 0, type: r.type, bytes: r.bytes })));
+    if (msgs === null) {
+        // Unreachable in practice: the serving read's twin check throws loud on
+        // flow corruption before this point (recoverEgressBase replays the same
+        // flow). Loud, not silent — but a retired row's bytes must never block
+        // a turn, so the pairing degrades to live-only with the warning.
+        log("warn", `[${sessionId}] egress: a fold-retired row's flow bytes will not rebuild — echo slots skipped this turn (#9604 stays live-only pairing)`);
+        return [];
+    }
+    return nonSystem.map((r, i) => ({ rid: r.rid, msg: msgs[i]! }));
+}
+
 /** The single authority decision (ruling 7439-5): latch, recover,
  * hard-fail, classify (bootstrap / swapped / legacy). Lane-neutral —
  * OpenAI feeds the result as kernel input, the post-kernel lanes as the
@@ -518,40 +569,82 @@ export function resolveEgressAuthority(args: {
     // dsh-anthropic: every append 400'd on a two-text-part element).
     const baseKeys = biliStructKeys(base);
     const coreKeys = biliStructKeys(core);
-    const baseByKey = new Map<string, BiliMessage[]>();
-    for (let i = 0; i < base.length; i++) {
-        const k = baseKeys[i];
-        const group = baseByKey.get(k);
-        if (group) group.push(base[i]);
-        else baseByKey.set(k, [base[i]]);
-    }
+    // #9604: pairing slots carry their rid and a live/echo flag. A stateless
+    // client resends its WHOLE history, fold-covered originals included — the
+    // fold echoes. With live-only groups those echoes mis-pair across the fold
+    // gap (arrival order consumes the wrong live slots: the first echo takes
+    // the first survivor's slot, ...), every mispaired row falls to the tail,
+    // and the record leg BIRTHS the folded content under NEW rids — the frozen
+    // dup-write assertion only catches rewrites of EXISTING rids, a birth takes
+    // a new one. The fold-retired rids keep their I/U bytes in the append-only
+    // flow forever ("pruned ≠ gone", #8378): admit them as ECHO slots in the
+    // same structural groups, rid-ascending, so a rid-aligned resend pairs
+    // each echo with ITS retired slot and the echo is dropped (no-op) instead
+    // of falling to the tail. No fold (or a shim store without the reads) =>
+    // no echo slots => rid-ascending live slots == view order == the old
+    // arrival-order pairing, byte for byte.
+    const echoSlots = egressFoldEchoSlots({ sessionId, st, swapBaseView, log });
+    type PairSlot = { rid: number; live: boolean; msg: BiliMessage };
+    const slotsByKey = new Map<string, PairSlot[]>();
+    const addSlot = (key: string | undefined, slot: PairSlot): void => {
+        if (key === undefined) return;
+        const group = slotsByKey.get(key);
+        if (group) group.push(slot);
+        else slotsByKey.set(key, [slot]);
+    };
+    // Live slots: base[i] zips the non-system view row it was rebuilt from
+    // (rebuildCoreFromLog emits exactly one message per non-system row, in
+    // order — rebuildCoreForExport relies on the same zip).
+    const liveRows = swapBaseView.filter((r) => r.type !== "system");
+    for (let i = 0; i < base.length; i++) addSlot(baseKeys[i], { rid: liveRows[i]?.rid ?? 0, live: true, msg: base[i]! });
+    // Echo slots: keys computed on the retired batch as a whole
+    // (biliStructKeys' split detection is batch-scoped).
+    const echoKeys = biliStructKeys(echoSlots.map((s) => s.msg));
+    echoSlots.forEach((slot, i) => addSlot(echoKeys[i], { rid: slot.rid, live: false, msg: slot.msg }));
+    // Rid-ascending groups: a stateless full-history resend arrives in rid
+    // order, so occurrence pairing aligns echoes with THEIR slots instead of
+    // mis-consuming live ones across the fold gap.
+    for (const group of slotsByKey.values()) group.sort((a, b) => a.rid - b.rid);
     const baseCursor = new Map<string, number>();
     const swapped: BiliMessage[] = [];
+    let echoesDropped = 0;
     // #9160: track where the client's fresh (unpaired) rows begin. Steady
     // state is append-only — paired (seed) rows first, fresh rows after. A
     // paired row AFTER the first fresh row means the arrival-order pairing
     // misaligned (#8966): no clean seed/tail boundary — report tailFrom -1
     // so the lane stays on the full pass instead of guessing.
+    // #9604: the boundary is an index into `swapped`, not `core` — dropped
+    // echo slots keep the two spaces apart (the kernel slices renderMsgs).
     let tailFrom = -1;
     let tailInterleaved = false;
     for (let i = 0; i < core.length; i++) {
         const c = core[i]!;
         const k = coreKeys[i]!;
-        const group = baseByKey.get(k);
-        if (!group) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
+        const group = slotsByKey.get(k);
+        if (!group) { if (tailFrom < 0) tailFrom = swapped.length; swapped.push(c); continue; }
         const occ = baseCursor.get(k) ?? 0;
-        if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
-        if (tailFrom >= 0) tailInterleaved = true;
+        const slot = occ < group.length ? group[occ] : undefined;
+        if (slot === undefined) { if (tailFrom < 0) tailFrom = swapped.length; swapped.push(c); continue; }
         baseCursor.set(k, occ + 1);
-        const b = group[occ]!;
+        if (!slot.live) {
+            // #9604: the row IS a fold echo — it pairs with a retired slot.
+            // Drop it (no-op): the covered content is already represented by
+            // the block's summary. A drop AFTER the first fresh row is the
+            // same misalignment signal as a late pairing (#8966) — report -1
+            // and let the full pass re-judge.
+            if (tailFrom >= 0) tailInterleaved = true;
+            echoesDropped++;
+            continue;
+        }
+        if (tailFrom >= 0) tailInterleaved = true;
         // Ruling 7439-5: the served bytes follow the TABLE at every paired
         // slot. The divergence sampler above (egressAuthorityProbe) already
         // warned if the client's resend differs — a plugin client's resend is
         // the host echoing the server's conversation, so a divergent slot is
         // server-side drift (a tampered or lagging view), not a client edit.
-        swapped.push(b);
+        swapped.push(slot.msg);
     }
-    log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
+    log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${echoesDropped} fold echo(s) dropped, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     // #9606: the two flavors of -1, told apart AT the swap layer. tailFrom < 0
     // with zero unpaired rows = a pure resend (the client re-sent the history
     // verbatim — nothing new to record). Interleaved pairing = misaligned
@@ -577,12 +670,11 @@ export function resolveEgressAuthority(args: {
  *  - egressArmed && egressSwapApplied: the kernel input was ledger bytes
  *    (authoritative); only then is a tail-only pass sound;
  *  - egTailFrom >= 0: the swap found a contiguous fresh suffix. A fold-covered
- *    echo (a stateless client resending a folded original) arrives unpaired
- *    but MID-VIEW — paired ledger rows follow it, so the swap reports -1 and
- *    the full pass (whose prune drops the echoes) stays in control. The
- *    protected zone (preserveRecentTokens) is what guarantees folds never
- *    cover the recent tail, so a covered echo can never form a contiguous
- *    suffix. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
+ *    echo (a stateless client resending a folded original) is dropped at the
+ *    swap (#9604: it pairs with a retired slot and becomes a no-op), so it
+ *    never reaches the kernel as a fresh row; what remains is the genuine
+ *    tail, and -1 still means "no clean boundary" (pure echo / interleaved
+ *    insert). egTailFrom = 0 (whole view fresh) stays eligible and degenerates
  *    to a full input;
  *  - snapshotRenderTailStart === undefined: a D-lane render rewrote the view
  *    with a synthetic summary anchor — no clean boundary, stay full.
