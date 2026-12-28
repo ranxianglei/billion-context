@@ -286,6 +286,11 @@ export interface IncrGate {
     readonly pfOwned: boolean;
     /** true when this is the verbatim /responses/compact passthrough. */
     readonly responsesCompact: boolean;
+    /** #7857: true when the request carries a client conversation identity
+     *  header. false = un-identified — the probe gate-misses (unless a
+     *  prompt_cache_key is present) and the legacy full parse serves it.
+     *  Optional: unit tests and the streaming path omit it and stay armed. */
+    readonly hasIdentity?: boolean;
 }
 
 /** The anchor element must BE the server reply itself OR a tool_result element
@@ -527,6 +532,21 @@ function extractBodySystemText(
     return "";
 }
 
+/** Bootstrap-hit system text: the CLIENT's current system, decoded from the
+ *  synth stand-in. synthFromScan null-marks the conversation array but keeps
+ *  every other top-level field, so `system` (anthropic) / `instructions`
+ *  (responses) survive on the synth. extractBodySystemText returns "" for those
+ *  two wires because the INCREMENTAL arm rides the live system via the prepare
+ *  leg — but a BOOTSTRAP body has no prepare-leg history yet (empty ledger), so
+ *  the first-booking head must come from the body itself; without this the head
+ *  loses the client's system blocks (#1876→#9229). openai/google already decode
+ *  their body system in extractBodySystemText, so they keep forkSystemText. */
+function bootstrapSystemText(protocol: WireProtocol, forkSystemText: string, synth: Record<string, unknown>): string {
+    if (protocol === "anthropic") return extractSystem(synth.system as AnthropicRequestBody["system"]) ?? "";
+    if (protocol === "responses") return typeof synth.instructions === "string" ? synth.instructions : "";
+    return forkSystemText;
+}
+
 /** Binary-search the element span whose range contains `pos`. */
 function findElementIndex(spans: readonly RawSpan[], pos: number): number {
     let lo = 0;
@@ -611,14 +631,42 @@ export function probeFromScan(opts: {
 
     const arrayKey = incrArrayKey(gate.protocol);
 
-    // #9633: the #7857/#9072-H1 identity gate is REMOVED with the full-parse
-    // fallback. It existed to keep un-identified resends on the full-parse
-    // path (their synth null-markers broke content-fingerprint identity);
-    // with the egress plane ON, an anonymous conversation request never
-    // reaches a session lane at all — the anonymous gate in handle.ts refuses
-    // it with a loud 400 (#309 owner ruling 2026-12-14) before any ledger
-    // write. Identified clients carry their own stable session key, so
-    // deferring is safe for every request the probe can arm on.
+    // #7857/#9072-H1 identity gate (RESTORED by the #9633 follow-up). An
+    // un-identified resend — no client conversation header AND no top-level
+    // prompt_cache_key — keeps the legacy full-parse path. #9633 removed this
+    // gate arguing the #309 anonymous gate refuses every un-identified body
+    // before the probe, but a responses body carrying session_id passes #309
+    // while still lacking a conversation HEADER: it armed the probe, the synth
+    // null-marked the conversation array, and the request 502'd at the
+    // responses relay (getSessionExt) / starved every body-level consumer that
+    // reads the parsed conversation (chain advisories, codex/DSh compaction
+    // guards, foreign-ACP advisory). Deferring also breaks the content-
+    // fingerprint identity for such clients. Strict === false so unit tests
+    // and the streaming path (which omit hasIdentity) stay armed.
+    if (gate.hasIdentity === false) {
+        const pckSpan = view.fieldSpans.get("prompt_cache_key");
+        let pck = "";
+        if (pckSpan !== undefined) {
+            try {
+                const v = JSON.parse(body.sliceText(pckSpan.start, pckSpan.end));
+                if (typeof v === "string") pck = v;
+            } catch { /* not a decodable string — no identity */ }
+        }
+        if (pck.trim() === "") return null;
+    }
+
+    // #9633 follow-up (streaming arm): a body carrying a <bili-chain …> checkpoint
+    // carrier (#1683) must keep the full-parse path — the chain checkpoint
+    // evaluation (evaluateChain / extractChainCarriers, handle.ts) reads the parsed
+    // conversation array, which the probe's synth null-marks. The carrier is always
+    // the TRAILING element (stampOutbound appends/merges it into the last content),
+    // so the last message span is the only place to look — an O(1) slice, no
+    // whole-body scan. Gate-miss (return null) so the chain check runs on the full
+    // parse. The non-streaming arm sniffs the whole body in probeIncrResend.
+    const lastMsgSpan = view.messageSpans[view.messageSpans.length - 1];
+    if (lastMsgSpan !== undefined && body.sliceText(lastMsgSpan.start, lastMsgSpan.end).includes("<bili-chain")) {
+        return null;
+    }
 
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) {
@@ -714,7 +762,7 @@ export function probeFromScan(opts: {
                     body,
                     imageProbeHit,
                     protocol: gate.protocol,
-                    bodySystemText: forkSystemText,
+                    bodySystemText: bootstrapSystemText(gate.protocol, forkSystemText, synth),
                     bootstrap: true,
                 },
                 synth,
@@ -834,6 +882,13 @@ export function probeIncrResend(opts: {
     const { gate, bodyText, gateOn } = opts;
     if (!gateOn) return null;
     if (gate.pfOwned || gate.responsesCompact) return null;
+    // #9633 follow-up: a body carrying a <bili-chain …> checkpoint carrier
+    // (#1683) must keep the full-parse path — the chain checkpoint evaluation
+    // (evaluateChain / extractChainCarriers, handle.ts) reads the parsed
+    // conversation array, which the probe's synth null-marks. Gate-miss so the
+    // chain check runs on the full parse. A whole-conversation resend (which a
+    // stamped outbound always is) loses nothing by a full parse.
+    if (bodyText.includes("<bili-chain")) return null;
     const arrayKey = incrArrayKey(gate.protocol);
     const scan = scanMessagesSpans(bodyText, "all", arrayKey);
     // #9633: a non-conversation body (envelope lane, malformed document — no
@@ -1368,10 +1423,11 @@ export function assembleBootstrapView(opts: {
         throw new IncrementalResendError(`incremental bootstrap: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
     if (view.length !== 0) {
-        // Race guard: tryAssembleIncrView dispatched here on an empty-ledger
-        // read; a concurrent writer booked rows in between. Bootstrapping would
-        // re-book the whole conversation on top of them.
-        throw new IncrementalResendError(`incremental bootstrap: the egress ledger is NOT empty (${view.length} row) — bootstrapping would re-book the whole conversation on top of it (#9633)`);
+        // #9633 follow-up: reached on both a genuinely empty ledger and a
+        // continuation whose ledger already holds rows (the client rebuilt the
+        // full history without stamps). The record leg's rid-only upsert
+        // reconciles echoed rows; proceed and leave the audit trail loud.
+        log("warn", "[incr] bootstrap against a non-empty ledger (" + view.length + " row) — recording the resent conversation as a continuation (#9633 follow-up)");
     }
     const rawTailArray = parseTailElements(hit.body, hit.elementSpans, hit.arrayKey);
     if (rawTailArray === null) {
@@ -1491,16 +1547,20 @@ export function tryAssembleIncrView(opts: {
         return assembleBootstrapView({ hit: incrHit, st, sessionId, log });
     }
     if (incrHit.bootstrap === true) {
-        if (ledgerEmpty === false) {
-            // #9633: a bootstrap hit (no anchor, no model reply to fork on)
-            // against a ledger we KNOW is non-empty — the client re-sent a
-            // full history the ledger already holds differently (or the body
-            // is a whole-resend from a diverged peer). The retired full parse
-            // would silently re-book it; rule 0: fail loud.
-            throw new IncrementalResendError("incremental resend: bootstrap hit (no anchor, no model reply) against a NON-EMPTY egress ledger — the full-history path is retired (#9633); refusing to re-book a diverged conversation");
-        }
-        // Ledger unreadable: assembleBootstrapView re-reads and throws loudly.
-        return assembleBootstrapView({ hit: incrHit, st, sessionId, log });
+        // #9633 follow-up (#1637): a bootstrap hit against a NON-EMPTY (or
+        // unreadable) ledger — the client lost its anchor state (proxy restart)
+        // or rebuilds the whole history each turn without response stamps. The
+        // record leg's rid-only upsert (#8953: identity is the ONLY absorption
+        // channel) cannot reconcile un-stamped re-sent rows, so booking them as
+        // a tail would re-book every echoed row as new content and pollute the
+        // served history. Fall back to the legacy full-parse path — exactly what
+        // the probe returned pre-#9633 for this shape (fork<0 → gate miss) —
+        // with a loud warn, so the kernel serves the client's current bytes. A
+        // genuinely EMPTY ledger is handled above (assembleBootstrapView; the
+        // first-booking ruling stays intact). A DISCARDED body fails closed in
+        // the full parse too (its bytes are gone there as well).
+        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637)");
+        return undefined;
     }
     // #9496/#8994 rule 0: an anchored or anchor-lost body against a NON-empty
     // (or unreadable) ledger assembles against the CURRENT ledger — the anchor

@@ -43,7 +43,7 @@ export function artifactSeedHit(body: Buffer): boolean {
  *  client-authored context (AGENTS.md/CLAUDE.md/README quoting the wire
  *  format — the billion-context repo itself carries literal examples) and
  *  is not chain evidence. */
-export function detectAcpArtifacts(body: Buffer, parsed: unknown): AcpArtifactKind | null {
+export function detectAcpArtifacts(body: Buffer, parsed: unknown, opts?: { allowRawScan?: boolean }): AcpArtifactKind | null {
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         // Per-item scan with a literal gate: the legacy form joined EVERY
         // history text (often the whole conversation) and re-encoded the join
@@ -54,6 +54,14 @@ export function detectAcpArtifacts(body: Buffer, parsed: unknown): AcpArtifactKi
         // text on the literal seed and only then escape+regex the rare
         // candidate (#1197 history-only rule preserved by the walker).
         if (historyTextHasAcpTag(parsed as Record<string, unknown>)) return "tags";
+        // #1403/#1357 follow-up: the incremental lane hands this function a synth
+        // stand-in (conversation array = null), so the history scan above sees
+        // nothing. For a BOOTSTRAP body (no ledger rid echoed — a genuinely fresh
+        // conversation, not bili's own compression history) the caller enables
+        // allowRawScan and the raw bytes carry the artifact. Anchored /
+        // ledger-echoed bodies never set it (#8966: their artifacts are
+        // self-produced, so a foreign-chain verdict would be a false positive).
+        if (opts?.allowRawScan && body.includes("<acp ") && ACP_TAG_RE.test(body.toString("utf8"))) return "tags";
     } else if (body.includes("\x3cacp ") && ACP_TAG_RE.test(body.toString("utf8"))) {
         return "tags";
     }

@@ -1028,6 +1028,11 @@ async function handleRequest(
                     protocol,
                     pfOwned: pfProto && !egressPlaneGateOn(), // #8994: pf forced off under eg mode
                     responsesCompact,
+                    // #7857: header-based conversation identity. A responses
+                    // body carrying session_id but NO conversation header is
+                    // not identified here — it must keep the full-parse path
+                    // (the #309 anonymous gate does not catch it).
+                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                 },
                 bodyText,
                 gateOn: egressPlaneGateOn(),
@@ -2350,7 +2355,7 @@ async function handleRequest(
         // "foreign chain" verdict would be a false positive. The verdict is
         // advisory-only anyway (#1357: it never changes processing).
         if (artifactSeed) {
-            const artifactKind = detectAcpArtifacts(bodyBuffer, parsed);
+            const artifactKind = detectAcpArtifacts(bodyBuffer, parsed, { allowRawScan: bodyParseDeferred && incrHit !== undefined && incrHit.bootstrap === true });
             // #1197: a cooperative plugin announces itself with x-bili-plugin —
             // its protocol RE-SENDS bili's compression artifacts (the compress
             // tool call + result live in the agent's own re-sent history by
