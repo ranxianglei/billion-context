@@ -27,12 +27,14 @@ import { withBreakerRescueSuffix } from "../stream.js";
 import { countSystemAndToolsTokens } from "./budget.js";
 import { runCorePipeline } from "./core-pipeline.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
+import { planEgressTurn } from "./egress-turn-planner.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import type { LaneDecisions } from "./lane-decisions.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
-import { recordEgressTurnDelta, EgressIdentityFaultError, EgressInvariantFaultError, LEADING_ACP_TAG_RE, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recordEgressTurnDelta, EgressIdentityFaultError, EgressInvariantFaultError, type EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { EGRESS_R_ROOT_RE, type EgressViewRow } from "../storage/egress-state.js";
+import { LEADING_ACP_TAG_RE } from "../storage/egress-view.js";
 import { noteOutboundContextEstimates } from "../cache-ledger.js";
 
 /** Per-session in-memory cache mapping client-supplied host IDs (e.g. `msg_*`,
@@ -621,7 +623,7 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
         }
     }
 
-    let fullRenderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+    let fullRenderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, egressPlaneActive: egressArmed, log });
     let nonFoldedRenderMsgs: BiliMessage[] = fullRenderMsgs;
     let egTailFrom = -1;
 
@@ -799,7 +801,7 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
             }
             if (recordConv.length > 0) {
                 const freshStampedTs = recordConv.find((m) => !knownRefsBefore.has(m.id) && typeof m.ts === "number")?.ts;
-                const recorded = recordEgressTurnDelta({
+                const recorded = recordEgressTurnDelta(planEgressTurn({
                     store: egressStore,
                     sessionId,
                     prev: egressBaseRows ?? undefined,
@@ -812,7 +814,7 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
                     armed: true,
                     reanchor: false,
                     truncatedRids: egressTruncationRids(session.state),
-                });
+                }));
                 syncCarrierRidsFromLedger(session, recorded);
             }
         } catch (err) {
