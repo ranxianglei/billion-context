@@ -3,7 +3,7 @@ import { openaiToCore, anthropicToCore, detectWireFormat } from "acp-kernel/wire
 import type { CoreMessage } from "acp-kernel";
 import { stripRawStage } from "../marker/engine.js";
 import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
-import { hashId } from "../util.js";
+import { hashId, normalizeAcpText as normalizeAcpTextCore } from "../util.js";
 import { ACP_NAME_ALT } from "../loop/tag-echo-filter.js";
 
 /**
@@ -357,6 +357,19 @@ export function matchForkPrefix(core: CoreMessage[], identities: ForkIdentity[])
     return n;
 }
 
+/** #9438: the egress plane persists the RENDERED text of a turn (acp ref tags
+ *  wrapped around the body). A fresh child replay projects its body to RAW text
+ *  (the host sends original bytes, unaware of acp rendering), so a byte-exact
+ *  (role,text) compare mismatches at position 0 even when the child genuinely
+ *  inherits the parent's prefix — adoption degrades "no prefix match" and the
+ *  child never registers (404 PARENT_NOT_FOUND). Strip acp tags + trim on BOTH
+ *  sides before comparing. The tag-strip core is the shared normalizeAcpText in
+ *  src/util.ts, applied to BOTH the parent ledger rows and the child replay so
+ *  the two sides cannot drift. Null text stays null. */
+function normalizeAcpText(text: string | null | undefined): string | null {
+    return text == null ? null : normalizeAcpTextCore(text);
+}
+
 /** #5509: longest prefix of `core` matching the snapshot's per-message rows by
  *  (role, text), positionally. Strictly broader than matchForkPrefix — an
  *  identity-equal cell is (role,text)-equal, so the count is never smaller —
@@ -366,7 +379,12 @@ export function matchForkPrefix(core: CoreMessage[], identities: ForkIdentity[])
  *  inheritable blocks, never imports content the child does not replay. */
 export function matchForkTextPrefix(core: CoreMessage[], rows: Array<{ rawId: string; role: string; text: string | null }>): number {
     let n = 0;
-    while (n < core.length && n < rows.length && core[n]!.role === rows[n]!.role && (core[n]!.text ?? null) === rows[n]!.text) n += 1;
+    while (
+        n < core.length &&
+        n < rows.length &&
+        core[n]!.role === rows[n]!.role &&
+        normalizeAcpText(core[n]!.text) === normalizeAcpText(rows[n]!.text)
+    ) n += 1;
     return n;
 }
 

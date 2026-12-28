@@ -172,12 +172,12 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
         const rebuilt = rebuildCoreFromLog(conversation);
         assert.ok(rebuilt, "the recorded view rebuilds byte-exactly");
-        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
         assert.equal(stamped[0]!.ledgerSeq, 1, "the r1 row carries structured rid 1 (the system row is sentinel 0)");
         assert.equal(stamped[9]!.ledgerSeq, 10, "the row for ref m00010 carries flow rid 10");
         assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
-        const twice = stampFlowNumbers(stamped, conversation) as BiliMessage[];
+        const twice = stampFlowNumbers(stamped, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
         assert.equal(twice, stamped, "a no-op re-stamp returns the same array (reference contract)");
 
         // --- (2) the REAL fold attests its interval in FLOW number space
@@ -197,13 +197,14 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.deepEqual(blk.coveredRanges, [{ start: 10, end: 40 }], "the block's covered ranges = flow rids r10..r40 (m00010..m00040)");
 
         // --- (3) the flow bytes never carry a stamp
-        // #8908: recording the FOLDED view is the compress-fold booking — the
-        // ONE writer that retires rows — so it takes the diff path (fold:true);
-        // the normal per-row upsert emits no D and would leave the 31 folded-away
-        // rows live (82 rows instead of 51).
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
-        assert.equal(row2.length, 51, "system + 50 folded");
+        // #9553: applyRanges (#9501 bookEgressCompressFold) is the fold booker —
+        // the D-run retiring the 31 folded rows and the summary carrier I land in
+        // the SAME ledger write. The former recordEgressTurn(fold:true) here
+        // double-booked the fold off a stale prev and died on "delete start rid
+        // 10 missing"; read the booked view instead (only the fold booker emits
+        // D — the per-row upsert would leave the 31 folded rows live).
         const view = egressStateView(vd(), sid);
+        assert.equal(view.length, 51, "system + 50 folded");
         const firstRow = view.find((r) => r.rid === 1);
         assert.ok(firstRow, "the r1 row exists in the flow view (msgid demoted to \"\" — the rid is the address)");
         assert.ok(((firstRow as { bytes?: string }).bytes ?? "").includes("\"r1\""), "the row's recorded bytes carry the r<rid> id");

@@ -84,6 +84,7 @@ billion-context/
 │   ├── content-encoding.ts       # gzip/deflate decode + decompression-bomb guard (413)
 │   ├── wire-body.ts              # Trailing-user-turn append on assembled wire bodies
 │   ├── egress-transforms.ts      # User-registerable egress request-body rewrite pipeline (#6003)
+│   ├── egress-fold-booking.ts    #   Egress fold-booking chokepoint: the ONE place a compress fold is retired out of the egress op-log (applyRanges success path), shared by every compress path; also hosts egressOpLogSource + dropRedundantFoldCarriers (#9501, #9373, rollout egressPlane)
 │   ├── wire-drop-warn.ts         # Warn when a wire codec drops non-text parts (#1205)
 │   ├── commandcode-wire.ts       # commandcode CLI envelope codec: nested openai-completions request unwrap + bare JSONL response handling (#1295)
 │   ├── text-safe.ts              # Surrogate-safe string prefix helper
@@ -113,6 +114,7 @@ billion-context/
 │   ├── compress-settings.ts      # Three-level compress config merge (global→provider→model)
 │   ├── chat-pack.ts              # Bundled chat prompt pack: relationship-first compress philosophy (#5319)
 │   ├── compress-tool.ts          # ACP tool surface — thin re-export from acp-kernel
+│   ├── compress-result.ts        # Compress verdict record (#9570): the machine-readable applied/partial/refused code + block/token counts + wire callId riding the egress block-plane payload (success) and session_ext (every attempt), so a caller reads the table instead of matching receipt text
 │   ├── decompress-shared.ts      # Shared decompress logic + large-decompress tmp retention cap
 │   ├── fold-reconcile.ts         # Fold-anchor reconciliation for stable prefix cache
 │   ├── generation-boundary.ts    # Standing generation-boundary note for post-switch stale-ref residue (#4305)

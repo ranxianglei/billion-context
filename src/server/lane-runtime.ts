@@ -66,6 +66,13 @@ export interface LaneArgs {
      *  fact here, so the spine never reads a client marker header. Undefined
      *  for every ordinary client. */
     noToolInject?: boolean;
+    /** #4804 WS delta continuation: the tail identitySig the responses-WS
+     *  session layer stamped on its synthesized request (wsAnchoredPayload).
+     *  CLIENT-ENTRY fact: handle.ts resolves the wire-transport symbol and
+     *  publishes the sig here, so the protocol-agnostic spine never reads a
+     *  wire marker (#9559 review). Undefined for every other lane and every
+     *  ordinary turn. */
+    wsAnchoredTailSig?: string;
 }
 
 /** #1637/#6861: protocol-specific cache-control mark computation. Only the
@@ -219,6 +226,15 @@ export interface LanePreparedExtra {
     /** #1637/#6861/#2499: the cache-mark outcome handed to relay for the
      *  round-2 compress-loop rebuild (anthropic only). */
     cacheMarks?: CacheMarksOutcome;
+    /** #9443: protocol-specific state carried from toCore (responses has the
+     *  wire projection here); lets buildPreparedExtra surface it onto Prepared
+     *  without the spine naming a protocol. Undefined on the other lanes. */
+    laneState?: unknown;
+    /** #9441: opts + upstreamOrigin let the OUTBOUND adapter resolve the compress
+     *  protocol (marker vs tools) for its own text-coalescing decision, so the
+     *  spine never names a protocol (#9461 lane-spine hygiene). */
+    opts: ProxyOptions;
+    upstreamOrigin: string;
 }
 
 /** #9214/#9382: the outbound relay decision inputs (incremental-resend turns). */

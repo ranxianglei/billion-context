@@ -12,6 +12,13 @@
 // session. Their pins below now assert VERBATIM passthrough; the unsigned
 // channels (openai reasoning_content, responses reasoning summaries) keep
 // the #1881 strip.
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createOpenaiAdapter, createAnthropicAdapter, createResponsesAdapter, createGoogleAdapter } from "../src/loop/index.ts";

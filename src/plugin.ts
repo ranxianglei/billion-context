@@ -1,4 +1,4 @@
-import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, indexToRef, isRenderedSummaryMessage, prune } from "acp-kernel";
+import { ACP_RETIRE_TOOL_NAME, ACP_RESTORE_TOOL_NAME, ACP_REWRITE_TOOL_NAME, BLOCKED_REF, BLOCK_OP_TOOL_NAMES, COMPRESS_TOOL_NAME, type CompressionCore, type Config, type CoreMessage, type NudgeDecision, type ToolPrompts, applyAcpToolOverrides, countMessageTokens, indexToRef, prune } from "acp-kernel";
 import { egressPlaneGateOn, imageRescaleEnabled, publicSnapshotCapBytes } from "./knobs.js";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { fileURLToPath } from "node:url";
@@ -8,14 +8,13 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { CORRUPT_SIBLING_CAP, getStore, pruneCorruptSiblings, storageStatusLabel, kvStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EgressInvariantFaultError, recordEgressFoldDelta, EGRESS_SYSTEM_MSGID, isEgressRecordingFault } from "./storage/egress-record.js";
-import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
-import { RESPONSES_REANCHOR_KEY } from "./server/responses-delta-lane.js";
+import { EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
 import { EgressFullTableLoadError, EgressStateCorruptError } from "./storage/egress-state.js";
-import { stampFlowNumbers, egressBlockLedgerFor, egressTruncationRids, foldReasoningReclaimRids } from "./server/egress-lane-io.js";
-import { renderAnchorTag } from "./server/egress-anchor.js";
-import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
-import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, syncCarrierRidsFromLedger, withSessionLock, type Session } from "./session.js";
+import { stampFlowNumbers } from "./server/egress-lane-io.js";
+import { acquireInFlight, createSession, getSessionAsync, publishForkSession, diagnoseSuccessWithoutUsage, effectiveConfig, findSessionByCanonicalId, listSessions, markCompactionBoundary, markDirty, noteAbortedTurn, noteTruncatedUpstream, peekSession, releaseInFlight, releaseNudgeHold, statusInputBaseline, withSessionLock, type Session } from "./session.js";
+import { egressOpLogSource } from "./egress-fold-booking.js";
+export { egressOpLogSource };
+export { dropRedundantFoldCarriers } from "./egress-fold-booking.js";
 import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import { clientConversationHeader } from "./session-id.js";
 import { buildContextView } from "./context-view.js";
@@ -29,7 +28,7 @@ import { executeProxyToolAsync } from "./loop/core.js";
 import { buildMessageItemSequence, buildReasoningItemSequence } from "./loop/adapter-responses.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
-import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
+import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilterGated, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, tagEchoStripArmed, type TagEchoFilter } from "./loop/tag-echo-filter.js";
 import { log as loggerLog } from "./logger.js";
 import { scanModelOutputForPhantomAttachments } from "./phantom-attachment.js";
 import { formatProtectedMass, uncoveredAudit, type ProtectedMassLedger } from "./uncovered.js";
@@ -190,27 +189,8 @@ export function isPluginFoldCallId(callId: string | undefined): boolean {
     return typeof callId === "string" && callId.startsWith(PLUGIN_FOLD_CALLID_PREFIX);
 }
 
-/** #9373: in plugin mode the `acp_summary` carrier row is a SECOND copy of a
- *  summary that already rides the wire on the client's compress tool-call pair
- *  (reconcilePluginFoldCallIds binds the block's compressCallId to the client's
- *  toolCallId, and prune's #4311 exemption then keeps the kernel anchor out of
- *  every render), so booking it into the flow as well stores the same summary
- *  twice. The model lane stamps the decided channel into
- *  `sessions.metadata.compressChannel` every turn; ONLY an explicit "plugin"
- *  decision drops the carrier. Proxy — and any session that predates the stamp
- *  and never decided — keeps booking it: in proxy mode the carrier is the
- *  summary's ONLY landing point, so this is the conservative path that never
- *  loses a summary. The D-run, U ops, and the block ledger are booked either
- *  way (#8887: the fold must stay visible to the flow). Structural generic so
- *  the caller's FoldDeltaInsertion[] flows through untouched. */
-export function dropRedundantFoldCarriers<T extends { message: { id: string } }>(
-    inserted: T[],
-    compressChannel: unknown,
-): T[] {
-    return compressChannel === "plugin"
-        ? inserted.filter((ins) => !ins.message.id.startsWith("acp_summary_"))
-        : inserted;
-}
+// #9373 dropRedundantFoldCarriers moved to ./egress-fold-booking.ts (#9501
+// chokepoint); re-exported near the imports for callers that imported it here.
 
 // #7497: line-format compress args header — "m00150–m0220 optional topic" per
 // the kernel COMPRESS_TOOL contract. Mirrored from the kernel's parseLineEntry
@@ -1568,71 +1548,6 @@ function reconstructRawTailForFork(session: Session): CoreMessage[] | null {
     return out;
 }
 
-/** #7658 wiring 2: the egress op-log snapshot source. An egress-on
- *  session's unified leg is frozen, so once the in-memory raw snapshot is
- *  gone (dropOverCap under BILI_PUBLIC_SNAPSHOT_CAP_BYTES, or a cold
- *  process whose reconstruction only sees the frozen-at-arm-point rows)
- *  the flow is the ONLY place that still holds the full history — and it
- *  is the content authority by ruling 7439-5, same source the lane serves
- *  from. Last resort after the raw snapshot and the raw-tail
- *  reconstruction, so sessions where those still work keep today's
- *  behavior. */
-export function egressOpLogSource(session: Session): CoreMessage[] | null {
-    if (session.metadata.egressAuthority !== true) return null;
-    const st = getStore().egressOpLogStore();
-    if (!st) return null;
-    // The view read is a FLOW REPLAY — it throws EgressStateCorruptError on a
-    // damaged log (the same hard-fail the lanes hit every request). This
-    // helper runs in the fork route OUTSIDE its structured-error try, so a
-    // damaged parent must degrade to "no source" (a clean 409
-    // SNAPSHOT_UNAVAILABLE from forkSnapshot) rather than an unhandled 500.
-    // The child's own recovery walk decides the copied log's health.
-    let view;
-    try {
-        view = st.egressStateView(session.id);
-    } catch (err) {
-        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
-        if (err instanceof EgressFullTableLoadError) throw err;
-        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
-        return null;
-    }
-    // #8841: the fork source must be the kernel's DENSE conversation, aligned to
-    // the kernel's live ref map — not a direction-filtered subset. The kernel
-    // numbers EVERY conversation message by r<rid> (messageRefs: m0000N <-> rN),
-    // INCLUDING assistant replies the client echoed back (each occupies its own
-    // ref). The flow stores request rows with those stamped r<rid> ids, but
-    // capture rows (server replies recorded at generation time, #8452/#8751)
-    // store a content-hash id (h_...) instead, and an UN-echoed capture was never
-    // presented to the kernel so it has no r<rid> ref at all.
-    //
-    // The previous attempt dropped every 'res' row to dodge the byRaw 409 -- but
-    // an echoed assistant reply IS a kernel conversation message, so dropping it
-    // punched a hole in the ref sequence (m00001, m00003, m00005 ...) and every
-    // compress range spanning the hole died on "refs no longer back any visible
-    // message". Align instead of exclude: keep a flow row iff the kernel knows its
-    // r<rid> id, and re-key the row's id to that r<rid>. Un-echoed captures (no
-    // r<rid> ref) drop out; echoed replies stay as the dense conversation messages
-    // they are, so the ref sequence has no gaps.
-    const byRaw = session.state.messageRefs.byRaw;
-    // #8887: a rendered summary carrier (flow type "acp_summary", id acp_summary_bN) is a
-    // first-class member of a folded conversation, but assignRefs never issues it a ref
-    // (kernel assignRefs: "no ref is ever assigned"), so it has NO r<rid> entry in byRaw. Keep it
-    // beside the ref-backed rows, else a folded parent loses its summary on the fork
-    // identity path (the carrier row would be filtered out and the fold invisible to fork).
-    // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
-    // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
-    // at the source so every consumer (fold/fork/compress) replays a clean
-    // conversation and the fold's full diff force-retires the stale rows.
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary") && !isResponsesTurnSeparatorId(r.msgid));
-    if (conversation.length === 0) return null;
-    const rebuilt = rebuildCoreFromLog(conversation);
-    if (!rebuilt) return null;
-    // #9052: bake the flow's STRUCTURED rid (row.rid) onto the rebuilt
-    // conversation at source — the record leg binds rows BY RID and the
-    // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
-    return stampFlowNumbers(rebuilt, conversation);
-}
-
 /** #7658 wiring 2: ONE source chain for the snapshot identity AND the
  *  child's inherited pluginSnapshot — the two must agree, so both ride
  *  this helper (the fork route used to compute the first two links on its
@@ -1679,13 +1594,12 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // publicSnapshotTextComparable === false) still refuses.
     if (session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
-        // #8887: a rendered summary carrier (acp_summary_bN, role "system") is a kernel
-        // view artifact — assignRefs never issues it a ref, so it is not
-        // citable and has no byRaw entry. It is a first-class member of a folded
-        // conversation; carry it with a null ref exactly like the BLOCKED_REF case.
-        if (isRenderedSummaryMessage(m)) {
-            return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
-        }
+        // #9514: summary carriers (acp_summary_bN) ride the SAME bidirectional
+        // check as every other message — their ref is issued at record time
+        // (syncCarrierRidsFromLedger) under their msgid handle, so byRaw always
+        // holds it and the carrier is citable like any row. The old #8887
+        // null-ref branch is gone: a carrier without a ref here means booking
+        // never ran, which must fail loudly, not fork a child with a hole.
         const ref = session.state.messageRefs.byRaw[m.id];
         // #2620: protected tool calls/results map to the kernel BLOCKED sentinel by design
         // (kernel assignRefs) — no numeric ref exists and byRef never holds it, so the
@@ -2013,19 +1927,29 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // A historical fork replays the flow at W where those rows were
             // live, so a row counts as a conversation row iff the kernel ever
             // issued it a ref: live (byRaw) OR folded-then-tombstoned
-            // (deadRefs). Un-echoed captures never got a ref (their rid number
-            // is skipped in the ref space, e.g. a res row at rid 4 leaves
-            // m00004 unissued), so they stay out and the #8841 dense-conversation
-            // property holds. Caveat (review round 2): byRaw/deadRefs are the
+            // (deadRefs). #9533: capture rows (direction "res") now keep their
+            // kernel ref (no longer filtered out of the swap base), so a res row
+            // that was live at W IS cited here — the old "un-echoed captures never
+            // got a ref" premise (#8841 dense-conversation property) no longer
+            // holds; that is intended (the row was genuinely part of the flow).
+            // Caveat (review round 2): byRaw/deadRefs are the
             // parent's state at REQUEST time, not at W — a capture booked <= W
             // whose echo landed after W (ref issued between the watermark and
             // this request) counts as cited here. Reachable only via time
             // anchors or out-of-order echoes; the twin invariant is unaffected
             // (the row is in the child's flow prefix, replay and snapshot agree).
             const deadRefAtW = new Set(parent.state.deadRefs ?? []);
-            const isCitedRow = (rid: unknown): boolean => {
-                if (typeof rid !== "number" || !Number.isInteger(rid) || rid < 1 || rid > 9_999_999) return false;
-                return byRawAtW[`r${rid}`] !== undefined || deadRefAtW.has(indexToRef(rid));
+            const isCitedRow = (r: { rid?: unknown; msgid: string }): boolean => {
+                if (typeof r.rid === "number" && Number.isInteger(r.rid) && r.rid >= 1 && r.rid <= 9_999_999) {
+                    if (byRawAtW[`r${r.rid}`] !== undefined || deadRefAtW.has(indexToRef(r.rid))) return true;
+                }
+                // #9514: summary carriers keep their msgid handle as the byRaw
+                // key (never re-keyed to r<rid>) and their ref is issued at
+                // record time — the handle lookup IS the citation check, with
+                // no flow-type special case. A carrier whose ref compaction
+                // tombstoned is covered by the deadRef arm above (rows are
+                // never pruned while live, so this is symmetry, not a hole).
+                return byRawAtW[r.msgid] !== undefined;
             };
             // #9355 / #7658 T11: a damaged ledger makes the flow replay throw
             // (EgressStateCorruptError - a missing anchor / update target /
@@ -2035,7 +1959,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             let conversationAtW;
             try {
                 conversationAtW = st.egressConversationAtOpSeq(parent.id, forkOpSeq)
-                    .filter((r) => r.type !== "system" && (r.type === "acp_summary" || isCitedRow(r.rid)) && !isResponsesTurnSeparatorId(r.msgid));
+                    .filter((r) => r.type !== "system" && isCitedRow(r) && !isResponsesTurnSeparatorId(r.msgid));
             } catch (err) {
                 if (err instanceof EgressStateCorruptError) {
                     loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at op_seq ${forkOpSeq}: ${String(err)}`);
@@ -2046,7 +1970,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             if (conversationAtW.length === 0) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "no conversation messages at the fork point" });
             const rebuiltAtW = rebuildCoreFromLog(conversationAtW);
             if (!rebuiltAtW) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the fork point" });
-            let source = stampFlowNumbers(rebuiltAtW, conversationAtW);
+            let source = stampFlowNumbers(rebuiltAtW, conversationAtW, byRawAtW, deadRefAtW);
             // #9355: derive the fork identity prefix (rawId/ref) from a
             // conversation source. The ref comes from each row's OWN rid - the
             // egress-plane invariant ref = indexToRef(ledgerSeq), the same
@@ -2059,7 +1983,10 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // prefix identically.
             const deriveForkPrefix = (src: typeof source): ForkIdentity[] =>
                 src.map((m): ForkIdentity => {
-                    if (isRenderedSummaryMessage(m)) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
+                    // #9514: carriers take the rid-derived ref like every row
+                    // (stampFlowNumbers stamped their ledgerSeq = booked rid,
+                    // and the record-time issuance binds byRaw[handle]); the
+                    // #8887 null-ref branch is retired.
                     const live = byRawAtW[m.id];
                     if (live === BLOCKED_REF) return { rawId: m.id, ref: null, identityHash: forkMessageIdentityHash(m) };
                     const ref = typeof m.ledgerSeq === "number" && Number.isInteger(m.ledgerSeq) && m.ledgerSeq >= 1 ? indexToRef(m.ledgerSeq) : live;
@@ -2093,7 +2020,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 let convAtMax;
                 try {
                     convAtMax = st.egressConversationAtOpSeq(parent.id, flowMax)
-                        .filter((r) => r.type !== "system" && (r.type === "acp_summary" || isCitedRow(r.rid)) && !isResponsesTurnSeparatorId(r.msgid));
+                        .filter((r) => r.type !== "system" && isCitedRow(r) && !isResponsesTurnSeparatorId(r.msgid));
                 } catch (err) {
                     if (err instanceof EgressStateCorruptError) {
                         loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${parent.id} at high-water ${flowMax}: ${String(err)}`);
@@ -2117,7 +2044,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 if (forkToNow) {
                     const rebuiltAtMax = rebuildCoreFromLog(convAtMax);
                     if (!rebuiltAtMax) return forkReply(res, 409, { ok: false, status: "unavailable", code: "SNAPSHOT_UNAVAILABLE", error: "raw snapshot unavailable at the high-water mark" });
-                    source = stampFlowNumbers(rebuiltAtMax, convAtMax);
+                    source = stampFlowNumbers(rebuiltAtMax, convAtMax, byRawAtW, deadRefAtW);
                     try {
                         prefix = deriveForkPrefix(source);
                     } catch (err) {
@@ -2153,9 +2080,11 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 ? structuredClone(parent.state.messageRefs)
                 : { byRaw: {}, byRef: {} };
             for (const { rawId, ref } of prefix) {
-                // #2620: ref null = intentionally unaddressable; keep the raw id reserved under
-                // the kernel sentinel exactly as the parent holds it. byRef/tokenSnapshot are
-                // numeric-ref spaces and never see the sentinel.
+                // #2620/#9575: ref null only occurs for legacy rows persisted before the
+                // BLOCKED sentinel was retired — keep the raw id reserved under the kernel
+                // sentinel exactly as the parent holds it (assignRefs migrates them to numeric
+                // refs on a later turn). byRef/tokenSnapshot are numeric-ref spaces and never
+                // see the sentinel.
                 child.state.messageRefs.byRaw[rawId] = ref ?? BLOCKED_REF;
                 if (ref !== null) {
                     child.state.messageRefs.byRef[ref] = rawId;
@@ -2960,194 +2889,6 @@ export async function handlePluginTool(
                 const restoredTokens = restored ? countMessageTokens({ text: toolResult.text }) : 0;
                 recordContextObservation(session, Math.max(0, before.tokens - creditDelta) + restoredTokens, "estimate");
             }
-            // #8887: a compress on an egress-plane session folds the branch, but the fold must be
-            // booked into the flow table HERE — not deferred to the next model turn. The kernel
-            // updates session.state (applyCompression); #9232: the fold's ledger product is a
-            // DELTA computed from the same dense op-log source the fold ran against
-            // (computeFoldDelta — the full view is never rebuilt), landed now, atomically with the
-            // eg block ledger. The delta declares the D-run (retired cells) + the fresh summary I;
-            // U appears only when a row's bytes change. Without this the fold is invisible to the
-            // flow until a later turn resends the folded branch (which an envelope client never
-            // does), so the summary never lands.
-            if (session.metadata.egressAuthority === true
-                && (toolResult.outcome === "applied" || toolResult.outcome === "partial")
-                && (toolResult.blocksCreated ?? 0) > 0) {
-                const foldStore = getStore()?.egressOpLogStore();
-                const foldSrc = egressOpLogSource(session);
-                if (foldStore && foldSrc && foldSrc.length > 0) {
-                    // #9052: foldSrc comes from egressOpLogSource, which bakes the
-                    // flow's STRUCTURED rid at source (stampFlowNumbers) — the
-                    // kernel attests the fold block from those stamps, no table
-                    // and no id parsing.
-                    // #9121: egressOpLogSource already drops legacy acp_turn_sep_*
-                    // rows at the source, so foldSrc is a clean replay.
-                    // #9176: reasoning reclamation rides the fold — enable the kernel's
-                    // reasoning-blank node for THIS compress-time render so the closed-round
-                    // oversized reasoning is reclaimed here (the per-turn pass no longer
-                    // blanks; the incremental arm runs every turn and must not reclaim).
-                    const foldReasoningBlank = session.metadata.reasoningBlank as
-                        | { enabled?: boolean; threshold?: number; tail?: boolean }
-                        | undefined;
-                    // #9235: declare the egress plane on the fold-time kernel render —
-                    // SESSION-derived, not the rollout flag: this branch only runs for
-                    // egressAuthority sessions, and that stamp is set once at first
-                    // record and never re-evaluated, so a rollout flip-off must not
-                    // silently un-gate a committed plane session. Without this the fold
-                    // re-render could still clip (mid-history prefix-cache breaker) and
-                    // book a latch the #8921 U-gate has to exempt. foldSrc is
-                    // stampFlowNumbers-stamped (ledgerSeq on every row, legacy rows
-                    // dropped at source), so the #9029/#8797 tripwires pass by
-                    // construction — pinned in tests/egress-fold-booking-no-truncate.test.ts.
-                    const foldConfig = { ...effectiveConfig(session, deps.config), egressPlaneOn: true };
-                    // #9232: the fold's product is a DELTA, not a view.
-                    // computeFoldDelta runs the same all-phase pipeline the old
-                    // re-render ran and diffs its output against foldSrc in ID
-                    // space; the full view never crosses the boundary, so the
-                    // armed full-duplicate assertion (which inspects a full
-                    // VIEW) has nothing to reject here — and stays armed for
-                    // every view-producing path.
-                    const foldDelta = deps.core.computeFoldDelta({
-                        messages: foldSrc,
-                        state: session.state,
-                        config: foldReasoningBlank !== undefined ? { ...foldConfig, reasoningBlank: foldReasoningBlank } : foldConfig,
-                        tokenCount: statusInputBaseline(session),
-                        renderTags: "none",
-                    });
-                    session.state = foldDelta.state;
-                    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
-                    // #9362: complete the fold's reasoning-reclaim declaration —
-                    // every reasoning rid the delta carries, not just the ones the
-                    // kernel's blank node zeroed (the fold re-render also changes
-                    // other reasoning rows' bytes; see foldReasoningReclaimRids).
-                    const reasoningReclaimRids = foldReasoningReclaimRids(
-                        foldDelta.reasoningBlankRefs,
-                        foldDelta.updated,
-                    );
-                    // #9373: the acp_summary carrier row exists for WIRE visibility —
-                    // in plugin mode the summary already rides the client's compress
-                    // tool-call pair (reconcile binds the block's compressCallId to the
-                    // client's toolCallId, and prune's #4311 exemption then keeps the
-                    // anchor out of every render), so booking an acp_summary row too
-                    // stores the same summary twice in the flow. The channel stamp the
-                    // model lane writes (sessions.metadata.compressChannel) says which
-                    // world this session is in; ONLY an explicit "plugin" decision skips
-                    // the carrier — any other value (proxy, or a session that predates
-                    // the stamp and never decided) keeps booking it, the conservative
-                    // path that never loses the summary. The D-run, U ops, and the block
-                    // ledger are booked either way (#8887: the fold must be visible to
-                    // the flow — an envelope client never resends the folded branch).
-                    const foldInserted = dropRedundantFoldCarriers(
-                        foldDelta.inserted,
-                        session.metadata.compressChannel,
-                    );
-                    // #9232: the booking lands the delta through the gated
-                    // append — the armed U-gate (accepted bytes frozen except
-                    // provenance-exempt U) runs UNCHANGED; the view-level
-                    // full-duplicate assertion has no view to inspect and is
-                    // NOT skipped anywhere (it stays armed for every
-                    // view-producing path; #9244's skip-the-assertion approach
-                    // was closed for exactly this reason).
-                    // No try/catch here: a booking failure propagates to the
-                    // handler's outer catch and surfaces as a 500. Degrading
-                    // to the old deferred booking would hide a broken receipt
-                    // behind a warn — the fold is already committed in
-                    // session.state, so the error must be loud, not swallowed
-                    // (owner ruling 2026-12-19, AGENTS.md rule 0).
-                    const foldView = recordEgressFoldDelta({
-                        store: foldStore,
-                        sessionId: session.id,
-                        foldSrc,
-                        deletedIds: foldDelta.deletedIds,
-                        inserted: foldInserted,
-                        updated: foldDelta.updated,
-                        systemText,
-                        nowMs: Date.now(),
-                        blockLedger: egressBlockLedgerFor(session),
-                        // #8921: a clipped row's U is server-side rendering,
-                        // exempt by provenance (the latch's rids), never by
-                        // bytes. (#9235 gates emergency truncation OFF on the
-                        // egress plane, so this set is usually empty — the
-                        // exemption machinery stays for the latch's provenance
-                        // contract.)
-                        truncatedRids: egressTruncationRids(session.state),
-                        // #9176 + #9362: the kernel's reasoning-blank node
-                        // declared which reasoning rows it blanked at fold time,
-                        // PLUS every reasoning rid the delta carries (the fold
-                        // re-render's reclaim). The armed U-gate exempts exactly
-                        // those rows' U (fold reclaim provenance), so a reclaimed
-                        // reasoning's bytes change doesn't trip the freeze — and
-                        // the D-retirement + carrier land instead of leaking.
-                        reasoningBlankRids: reasoningReclaimRids,
-                    });
-                    // #9004: persist the booked carrier rid onto the block so the
-                    // kernel stamps it as ledgerSeq on every re-render — the record
-                    // leg then binds the carrier by rid, retiring its msgid lookup.
-                    syncCarrierRidsFromLedger(session, foldView);
-                    // #9214: a threads session's ledger was just re-anchored by the
-                    // fold — stamp the re-anchor flag so the next threads-continue
-                    // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
-                    // stale upstream thread. The relay clears it at the CREATE's
-                    // res-done (handoff-response.ts); a failed forward leaves it set.
-                    // #9270: guarded like the anchor write below — on an instance with
-                    // no unified sidecar (persistence disabled, the sidecar closed, or
-                    // a proven-corrupt boot) setSessionExt throws
-                    // through liveShadow() and 500s the WHOLE fold. A failed stamp
-                    // costs the next continue its forced re-CREATE (it falls back to
-                    // the recorded tail / CREATE decision); the fold itself must never
-                    // die on it. Loud log, never silent (rule 0).
-                    try {
-                        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
-                        // #9382: the responses delta lane re-anchors the same way —
-                        // a fold retires the ledger base, so the next responses delta
-                        // turn must re-CREATE (re-upload the folded view) instead of
-                        // CONTINUEing a stale upstream chain.
-                        getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
-                    } catch (reanchorErr) {
-                        deps.log("error", `[${session.id}] [plugin] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
-                    }
-                    // #9076: the compress fold retires the ledger row the client's
-                    // incremental anchor points at, and the receipt below is the next
-                    // thing the client sees — so mint a fresh anchor ON the receipt and
-                    // persist it as the issued anchor. This deliberately breaks the
-                    // "an anchor is only ever written by save()" invariant
-                    // (handoff-response.ts): a fold happens mid-turn and the folding
-                    // turn never reaches save(), so without this the client keeps its
-                    // dead anchor and every resend 500s ("anchor rid N is not a res
-                    // row in the egress ledger"). The anchor rides the receipt text
-                    // (render-invisible HTML, "echoed never booked"); the client scans
-                    // tool-result elements for it (envelope-client findLastAnchorIndex).
-                    //
-                    // #9076 review: anchor on the LAST LIVE ledger row (any direction),
-                    // NOT the last RES row. The message that triggered compress is a REQ
-                    // (user) row booked AFTER the last res row; anchoring on the last res
-                    // row cuts the seed below it and the model silently loses the user's
-                    // message. The last live row is always at or after the triggering
-                    // message (that message is live), so it is the safe cut. Re-read the
-                    // view (op_seq ASC) so the anchor is chosen from exactly the rows
-                    // assembleIncrementalView will scan — never from a stale in-memory list.
-                    const postFoldView = foldStore.egressStateView(session.id);
-                    const liveRows = postFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1);
-                    if (liveRows.length > 0) {
-                        const anchorRid = liveRows[liveRows.length - 1]!.rid as number;
-                        try {
-                            getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
-                            toolResult.text = `${toolResult.text}\n${renderAnchorTag(anchorRid)}`;
-                        } catch (anchorErr) {
-                            // Mirror save()'s contract (handoff-response.ts): a failed ext
-                            // write suppresses THIS turn's anchor instead of half-committing
-                            // — the client keeps its previous anchor, which stays consistent
-                            // with the persisted ext value. Never silently best-effort
-                            // (AGENTS.md rule 0); the next fold/save re-mints.
-                            deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
-                        }
-                    } else {
-                        // Degenerate fold retired every numbered row — nothing live to
-                        // anchor. Loud, never silent (rule 0): the client keeps its
-                        // previous anchor; the next fold/save re-mints.
-                        deps.log("error", `[${session.id}] [plugin] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
-                    }
-                }
-            }
             return toolResult;
         });
     } catch (err) {
@@ -3522,7 +3263,7 @@ export async function pipePluginChatWithStrip(
             // openai reasoning fields — the thinking channel is NEVER
             // rewritten, only the visible text channel is.
             const signedThinking = field === "thinking" || (protocol === "openai" && (field === "reasoning_content" || field === "reasoning"));
-            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
+            s = { filter: signedThinking ? createIdentityStreamFilter() : composeStreamFilters(composeStreamFilters(createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText, onTagDropVerdict), createMarkerLineFilter(onMarkerDrop)), createBiliArtifactFilter(onBiliDrop)), field, index };
             streams.set(key, s);
         }
         return s;
@@ -4936,8 +4677,8 @@ export async function pipePluginJsonlWithStrip(
         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
         log?.(`[tag-echo] ${head}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
     };
-    const textFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
-    const reasonFilter = composeStreamFilters(createTagEchoFilter(onStrip), createMarkerLineFilter());
+    const textFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
+    const reasonFilter = composeStreamFilters(createTagEchoFilterGated(onStrip), createMarkerLineFilter());
     let sawTerminal = false;
     let visibleTextChars = 0;
     let finalFinishReason: string | undefined;
@@ -5326,7 +5067,7 @@ export async function pipePluginResponsesWithStrip(
     };
     const tagFilter = composeStreamFilters(
         composeStreamFilters(
-            createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText),
+            createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText),
             createMarkerLineFilter((snippet) => {
                 loggerLog("warn", `${who}[marker-echo] stripped model-emitted ACP confirmation marker (plugin passthrough): ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
             }),
@@ -5848,7 +5589,7 @@ export async function pipePluginResponsesWithStrip(
             for (const k of ["item_id", "output_index", "summary_index"]) {
                 if (ev[k] !== undefined) meta[k] = ev[k];
             }
-            s = { filter: composeStreamFilters(createTagEchoFilter(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
+            s = { filter: composeStreamFilters(createTagEchoFilterGated(onTagDrop, onResidueWarn, absorbInstructed, requestText), createBiliArtifactFilter(onBiliDrop)), type, field, meta };
             argStreams.set(key, s);
         }
         return s;
@@ -5985,12 +5726,21 @@ export async function pipePluginResponsesWithStrip(
                         // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
                         // Whole-field tool-call emission (m00885) — an absorb-instructed
                         // turn may answer as prose; drop the span, not just the tags.
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        // #9484: while the SHAPE machine is disarmed (egress plane
+                        // on, switch off — the default) the echo-SHAPE flag and the
+                        // shape-driven rebuild must not fire on echo SHAPE alone; the
+                        // render-tag text rides through as visible prose and the
+                        // degenerate gate sees it there. The EXACT-grammar channels
+                        // (marker lines / bili artifacts) still strip and still set
+                        // the flag — streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const exactHit = !stripArmed && (containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr));
+                        const hadEchoText = (stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission)) || exactHit;
                         if (hadEchoText) sawStrippedEcho = true;
                         let evOut = ev;
                         let rebuild = hadEchoText || retryRewritePending();
-                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText);
+                        if (rebuild) evOut = stripResponsesText(ev, dropEmission, requestText, !stripArmed);
                         rewriteRetryIds(evOut);
                         const doneText = responsesEventText(evOut, true);
                         heldVisibleChars += doneText.length;
@@ -6017,11 +5767,16 @@ export async function pipePluginResponsesWithStrip(
                     }
                     if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
                         sawTerminal = true;
-                        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(jsonStr);
-                        const hadEchoText = containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission;
+                        // #9484: see the done-family twin above — disarmed machine ⇒
+                        // no echo-SHAPE rebuild, no "stripped" claim; the exact-
+                        // grammar channels still strip and still set the flag.
+                        const stripArmed = tagEchoStripArmed();
+                        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(jsonStr);
+                        const exactHit = !stripArmed && (containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr));
+                        const hadEchoText = (stripArmed && (containsRenderTagText(jsonStr) || containsMarkerLineText(jsonStr) || containsBiliInternalText(jsonStr) || containsEchoResidue(jsonStr) || dropEmission)) || exactHit;
                         if (hadEchoText) sawStrippedEcho = true;
                         let rebuild = hadEchoText || retryRewritePending();
-                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText) : ev;
+                        const evOut = rebuild ? stripResponsesText(ev, dropEmission, requestText, !stripArmed) : ev;
                         const response = evOut.response as Record<string, unknown> | undefined;
                         // Some providers send answer prose only in the final projection.
                         if (type === "response.completed" && !answerProse.trim() && Array.isArray(response?.output)) {
@@ -6347,7 +6102,7 @@ function rebuildEvent(rawEvent: string, ev: Record<string, unknown>): string {
 // `thought:true` reasoning parts share that one field. Mirrors
 // stripOpenaiChatText / stripAnthropicText; mutates in place (the returned
 // reference is the input's).
-function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string): T {
+function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (!obj || typeof obj !== "object") return obj;
     const o = obj as Record<string, unknown>;
     const candidates = o["candidates"];
@@ -6370,7 +6125,7 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
                     return part["thought"] !== true
                         && !(typeof part["thoughtSignature"] === "string" && part["thoughtSignature"].length > 0)
                         && typeof part["text"] === "string"
-                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText) }
+                        ? { ...part, text: stripAcpTags(part["text"], drop, requestText, exactOnly) }
                         : p;
                 }),
             },
@@ -6381,14 +6136,14 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
 
 // Without `alt=sse` a Gemini streaming response is a JSON ARRAY of the same
 // chunk objects, so the non-stream strip applies to each element as well.
-function stripGoogleText<T>(obj: T, drop: boolean = false, requestText?: string): T {
+function stripGoogleText<T>(obj: T, drop: boolean = false, requestText?: string, exactOnly = false): T {
     if (Array.isArray(obj)) {
         obj.forEach((c) => {
-            stripGoogleChunk(c, drop, requestText);
+            stripGoogleChunk(c, drop, requestText, exactOnly);
         });
         return obj;
     }
-    return stripGoogleChunk(obj, drop, requestText);
+    return stripGoogleChunk(obj, drop, requestText, exactOnly);
 }
 
 export async function pipePluginJson(
@@ -6483,17 +6238,24 @@ export async function pipePluginJson(
         // m00885: an absorb-instructed turn may answer with a whole-field
         // tool-call emission written as prose — the raw-body probe is
         // escape-tolerant so it fires on the serialized JSON too.
-        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
-        if (json && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+        // #9484: the whole-body strip rides the same gate as the streaming
+        // machine — disarmed (egress plane on, switch off) ⇒ the SHAPE machine
+        // is off (no emission probe, no render-tag guess — review n2), but the
+        // exact-grammar channels (marker lines / bili artifacts) still strip,
+        // streaming parity.
+        const stripArmed = tagEchoStripArmed();
+        const dropEmission = stripArmed && absorbInstructed === true && containsToolCallEmissionText(text);
+        if (json && ((stripArmed && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) || (!stripArmed && (containsMarkerLineText(text) || containsBiliInternalText(text))))) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in
         // place, so this composes with the #408 usage backfill above — one
         // parse, one reserialize.
-        json = protocol === "responses" ? stripResponsesText(json, dropEmission, requestText)
-            : protocol === "anthropic" ? stripAnthropicText(json, dropEmission, requestText)
-            : protocol === "google" ? stripGoogleText(json, dropEmission, requestText)
-            : stripOpenaiChatText(json, dropEmission, requestText);
+        const exactOnly = !stripArmed;
+        json = protocol === "responses" ? stripResponsesText(json, dropEmission, requestText, exactOnly)
+            : protocol === "anthropic" ? stripAnthropicText(json, dropEmission, requestText, exactOnly)
+            : protocol === "google" ? stripGoogleText(json, dropEmission, requestText, exactOnly)
+            : stripOpenaiChatText(json, dropEmission, requestText, exactOnly);
         mutated = true;
     }
     if (json && !res.destroyed) {

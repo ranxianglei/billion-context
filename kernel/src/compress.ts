@@ -22,16 +22,6 @@ import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
 import type { RenderStrategy } from "./render-refs.js";
-import {
-  collectFailedCompressCallIds,
-  collectLatestProtected,
-  collectProtectedToolCallIds,
-  hasUnrecoverableMediaPayload,
-  isMessageLatestProtected,
-  isMessageProtected,
-  isMessageProtectedWithPairing,
-  type ProtectedSetSnapshot,
-} from "./protected.js";
 import { isToolMessage } from "./message-kind.js";
 import {
   projectUnit,
@@ -220,19 +210,13 @@ export interface FoldDeltaResult {
  * caller has no ledger to seed from and must use `processTurn`. The host gate
  * (prepare-openai) only takes this path on an armed+swapped egress turn.
  */
-export interface ProcessTurnIncrementalInput extends ProcessTurnInput {
+export type ProcessTurnIncrementalInput = ProcessTurnInput & {
   /** The FULL authoritative view (ledger seed + tail) that the decision
    *  nodes (recommend) judge foldability on. Required — without it a
    *  tail-only pass advertises nothing (the tail alone is never
    *  foldable) and the nudge's recommendation is empty forever. */
   ledgerView: CoreMessage[];
-  /** #9160 stage-1: the protection sets assign-refs needs over the SEED
-   *  (a tail-only input carries none of it). The host computes it on its
-   *  ledger traversal (computeProtectedSetSnapshot) and never persists it.
-   *  Omit → assign-refs scans the input (only correct when `messages`
-   *  carries the full history). */
-  protectedSnapshot?: ProtectedSetSnapshot;
-}
+};
 
 export interface ApplyCompressionInput {
   ranges: {
@@ -1192,8 +1176,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
   // reprocess (the #9136 seed-echo family: every full reprocess of the seed
   // is a chance to drift the ledger's rows). Transform nodes run on the
   // tail; the decision nodes (recommend) judge on ctx.ledgerView (the full
-  // view); assign-refs reads ctx.protectedSnapshot for the seed's
-  // protection sets; the global modules (prune / pre-transform-snapshot /
+  // view); the global modules (prune / pre-transform-snapshot /
   // absorb-hide / absorb-prompt) are omitted — between folds they have no
   // work under the ledger.
   function processTurnIncremental(
@@ -1211,7 +1194,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       tokenCountSource: input.tokenCountSource,
       countTokens,
       ledgerView: input.ledgerView,
-      protectedSnapshot: input.protectedSnapshot,
     };
     const initial: NodeIO = {
       messages: input.messages,
@@ -1478,69 +1460,6 @@ const RESPONSES_TURN_SEPARATOR_ID_PREFIX = "acp_turn_sep_";
 const assignRefsNode: PipelineNode = {
   name: "assign-refs",
   run(io, ctx) {
-    // #9160: the incremental pass hands the tail to the transforms, so the
-    // seed-scanning collectors below have nothing to read — the host's
-    // stage-1 snapshot (computed over the full ledger view) is the hand-off.
-    // undefined = full pass: scan the input exactly as before.
-    const snap = ctx.protectedSnapshot;
-    const hasProtection =
-      snap !== undefined ||
-      ctx.config.protectedTools.length > 0 ||
-      !!ctx.config.isToolProtected ||
-      !!ctx.config.isMessageProtected ||
-      (ctx.config.protectedLatestTools?.length ?? 0) > 0;
-    const latest =
-      snap !== undefined
-        ? snap.latest
-        : hasProtection
-          ? collectLatestProtected(io.messages, ctx.config)
-          : undefined;
-    // Refs keep the exact pre-#1947 layout for name-only patterns (a
-    // protected call's unnamed result keeps a foldable ref; actual folding
-    // paths pair via filterProtectedToolMessages). #1947 path patterns
-    // ("skill/<name>") carry the skill identity in the CALL's input only, so
-    // with any "/" pattern the refs pair as well — no pre-#1947 config can
-    // contain "/", so the legacy layout stays byte-for-byte unchanged.
-    const hasPathPatterns = (ctx.config.protectedTools ?? []).some((p) =>
-      p.includes("/"),
-    );
-    // #4289: compress exchanges whose result applied ZERO ranges (receipt
-    // starts "[Compression FAILED") are refuse, not metadata — they fold like
-    // ordinary messages so a failing compress loop cannot permanently bloat
-    // context. Both halves are recognized here via the failed-call id set in
-    // BOTH ref layouts (direct and path-pattern pairing), dialect-aware
-    // through ctx.config.isCompressTool (MCP-lane forms).
-    const failedCompressCallIds =
-      snap !== undefined
-        ? snap.failedCompressCallIds
-        : collectFailedCompressCallIds(io.messages, ctx.config);
-    const pathProtectedCallIds =
-      snap !== undefined
-        ? snap.pathProtectedCallIds
-        : hasProtection && hasPathPatterns
-          ? collectProtectedToolCallIds(io.messages, ctx.config)
-          : undefined;
-    // Unrecoverable media (no stored bytes AND no re-access handle) rides
-    // outside msg.text; folding one destroys it permanently with no restore
-    // behind it (#1188/#2609), so those messages get a BLOCKED ref — never
-    // advertised, never folded. #5620: ref-based media (remote URL / file id)
-    // is NOT blocked — its handle rides the stored summary (media-refs.ts)
-    // and decompress restores the original. Archivable inline images fold
-    // like text and stay citable by their numeric ref for
-    // decompress({ imageRef }) (#2607).
-    const protectedFn = (m: CoreMessage) =>
-      hasUnrecoverableMediaPayload(m) ||
-      (hasProtection
-        ? (pathProtectedCallIds
-            ? isMessageProtectedWithPairing(
-                m,
-                ctx.config,
-                pathProtectedCallIds,
-                failedCompressCallIds,
-              )
-            : isMessageProtected(m, ctx.config, failedCompressCallIds)) ||
-          (latest ? isMessageLatestProtected(m, latest) : false)
-        : false);
     // #9310: the ref map MUST cover the same array the recommendation engine
     // scans. In the incremental pass that array is ctx.ledgerView (the FULL
     // ledger), not io.messages (the fresh tail). Assigning refs to the tail only
@@ -1559,7 +1478,6 @@ const assignRefsNode: PipelineNode = {
       existing: io.state.messageRefs,
       nextIndex: highestUsedIndex(io.state.messageRefs) + 1,
       egressPlaneOn: ctx.config.egressPlaneOn,
-      isProtected: protectedFn,
       // #8878: the outbound turn separator is never referenceable — it rides
       // the flow (occupies a rid) but carries no ref and no tag.
       shouldSkip: (m) =>

@@ -3,14 +3,16 @@
 // never resends it while its fingerprint is unchanged — folding it loses skill
 // visibility permanently. These tests pin the generic mechanism: any message
 // matching the host predicate is excluded from compression exactly like a
-// protectedTools hit, for every content type, in both the assignRefs path
-// (BLOCKED ref — never advertised) and the applyCompression path (excluded
-// from effectiveMessageIds — stays visible).
+// protectedTools hit, for every content type — it carries a real ref but is
+// never advertised as compressible (buildCompressibleRanges) and excluded from
+// effectiveMessageIds (applyCompression — stays visible). (#9575 retired the
+// old BLOCKED-ref marker; protection is enforced at fold/recommend time.)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { assignRefs, BLOCKED_REF } from "../src/refs.js";
+import { buildCompressibleRanges } from "../src/recommend.js";
 import { defaultConfig } from "../src/config.js";
 import type { Config, CoreMessage } from "../src/types.js";
 
@@ -138,7 +140,7 @@ test("isMessageProtected: without the predicate the same message folds normally"
   );
 });
 
-test("isMessageProtected: predicate-protected message gets a BLOCKED ref via processTurn (never advertised)", () => {
+test("isMessageProtected: predicate-protected message gets a real ref but is never advertised as compressible (#9575)", () => {
   const core = createCore();
   const messages = [
     msg("a", longText),
@@ -155,10 +157,13 @@ test("isMessageProtected: predicate-protected message gets a BLOCKED ref via pro
     tokenCount: 1000,
   });
 
-  assert.equal(
-    turn.state.messageRefs.byRaw["catalog"],
-    BLOCKED_REF,
-    "protected message must carry the BLOCKED ref (no mNNNNN allocated)",
+  // #9575: the predicate-protected message now carries a REAL ref —
+  // protection is enforced at fold/recommend time, not by withholding a ref.
+  const catalogRef = turn.state.messageRefs.byRaw["catalog"]!;
+  assert.match(
+    catalogRef,
+    /^m\d+$/,
+    "protected message carries a real ref (no longer BLOCKED)",
   );
   assert.notEqual(
     turn.state.messageRefs.byRaw["a"],
@@ -169,6 +174,16 @@ test("isMessageProtected: predicate-protected message gets a BLOCKED ref via pro
     turn.state.messageRefs.byRaw["d"],
     BLOCKED_REF,
     "unprotected message keeps a normal ref",
+  );
+
+  // ... but it is never advertised as a compressible range — it lands in the
+  // `protected` list instead.
+  const ranges = buildCompressibleRanges(messages, turn.state, config);
+  assert.ok(
+    ranges.protected.some(
+      (p) => p.startRef <= catalogRef && catalogRef <= p.endRef,
+    ),
+    `protected message listed under protected: ${JSON.stringify(ranges.protected)}`,
   );
 });
 

@@ -82,11 +82,11 @@ import { applyAbsorbView } from "../absorb.js";
 import { markDirty, snapshotMessages, type Session } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
-import { EgressStoreMissingError } from "../storage/egress-record.js";
+import { EgressStoreMissingError, egressStoreMissingMessage } from "../storage/egress-record.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
-import { effectivePromptCacheRouting } from "../config.js";
+import { effectivePromptCacheRouting, resolveCompressProtocol } from "../config.js";
 import { pckKeyAbated } from "../pck-probe.js";
 import { resolveThreadsRelay } from "./threads-lane.js";
 import { resolveResponsesRelay, resolveResponsesDelta } from "./responses-delta-lane.js";
@@ -193,6 +193,13 @@ export function prepareGoogleCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
+        // #9434 MINOR-1: a read-only preview must not answer over a broken identity
+        // model while the main lane refuses the same session. Gate ON + no store →
+        // refuse loudly, consistent with the lane (this guard makes the
+        // egressPlaneGateOn() reads below equivalent to the lane's plane-active).
+        if (egressPlaneGateOn() && getStore().egressOpLogStore() === null) {
+            throw new EgressStoreMissingError(egressStoreMissingMessage(sessionId, "count_tokens preview", getStore().sidecarDownReason()));
+        }
         const { msgs } = googleToCore(parsed, { egressPlaneOn: egressPlaneGateOn() });
         // Read-only preview: the store rides in so placeholder substitution is
         // counted, but nothing is adopted (state is discarded here too).
@@ -219,6 +226,9 @@ export function prepareGoogleCountTokens(
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9434 MINOR-1: the store-missing refusal is a hard fault too — propagate,
+        // never forward a preview computed over a broken identity model.
+        if (err instanceof EgressStoreMissingError) throw err;
         log("warn", `[${sessionId}] countTokens prune failed, forwarding unchanged: ${String(err)}`);
         return {
             body: JSON.stringify({ ...parsed }),
@@ -634,7 +644,19 @@ const responsesAdapter: WireLaneAdapter = {
             core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
         }
         // core -> responses wire input (projection rebuild, or the bare form).
-        let rebuiltInput: string | ResponseInputItem[] = projection
+        // #9438: when the egress plane is on, responsesToCore was built with
+        // egressPlaneOn=true, so deriveCanonicalMessageId returned "" for every
+        // projection message (the flow owns the ids, not the client body).
+        // patchResponsesInput then cannot match the egress-stamped core
+        // (r<rid>) against the idless projection and emits the conversation
+        // TWICE — the inserted core plus the layout slots. The doubled body
+        // scrambles the ref order the client reads back and breaks fold. Detect
+        // the idless projection and render straight from core (the flow
+        // authority) instead of patching a projection that cannot align.
+        const idlessProjection = projection != null
+            && projection.msgs.length > 0
+            && projection.msgs.every((m) => !m.id);
+        let rebuiltInput: string | ResponseInputItem[] = projection && !idlessProjection
             ? patchResponsesInput(projection, core)
             : coreToResponses(core, new Set<string>());
         if (typeof rebuiltInput === "string") {
@@ -778,6 +800,17 @@ const responsesAdapter: WireLaneAdapter = {
         return {
             renderTags: a.renderStrategy,
             reasoningBlank: a.reasoningBlank,
+            // #9441: the marker wire coalesces assistant text into a single delta
+            // (the compress-loop rebuild needs one complete text); native streams
+            // stay per-delta. Resolved here in the adapter from the route's declared
+            // compressProtocol so the spine never names a protocol (#9461).
+            responsesTextProtocol: FORCE_TEXT_PROTOCOL || resolveCompressProtocol(a.opts.routes, a.upstreamOrigin) === "marker",
+            // #9443: surface the wire projection toCore computed (carried on
+            // laneState) onto Prepared so the responses preflight meter, the
+            // image-reserve measure, and pickAdapter can read it. After #9174
+            // deleted the only assigner, image-bearing responses turns lost
+            // their foldability evidence and preflight 413'd them (#857-C).
+            responsesProjection: (a.laneState as ResponsesLaneState | undefined)?.projection,
         };
     },
 };
@@ -852,7 +885,7 @@ export function prepareResponsesCompact(
     // identical to the old behavior — no change on the normal path.
     const egressOpLog = getStore().egressOpLogStore();
     if (egressPlaneGateOn() && egressOpLog === null) {
-        throw new EgressStoreMissingError(`[${session.id}] codex compact: egress plane gated ON but no op-log store available — refusing to forge with a broken identity model (rule 0: no silent degradation; set BILI_ROLLOUT_EGRESS_PLANE=0 to disable the plane, or provide an op-log store) (#9434)`);
+        throw new EgressStoreMissingError(egressStoreMissingMessage(session.id, "codex compact", getStore().sidecarDownReason()));
     }
     const egressPlaneActive = egressPlaneGateOn() && egressOpLog !== null;
     // The state commit below is all-or-nothing: every non-forge path restores
@@ -868,6 +901,18 @@ export function prepareResponsesCompact(
         // #8949: codex is idless — the forged handoff must carry server-issued
         // r<rid> identity before the ARMED kernel (egressPlaneOn) sees it.
         const stampedMsgs = stampEgressRids(getStore()?.egressOpLogStore(), session.id, projection.msgs, undefined);
+        // #9493: flow the stamped r<rid> ids back into the projection in place
+        // (the stamp is a positional 1:1 map over projection.msgs) — the same
+        // sync lane-run does for the main path. Without it the projection keeps
+        // the codec's "" markers while the kernel output carries r<rid>, so the
+        // patchResponsesInput below reconciles projection↔core BY ID, every entry
+        // misses, and the forged handoff re-sends each client message (image
+        // copies amplified — worse than the duplication being removed). Id-only,
+        // in place; stampedMsgs are the objects the kernel mutates, so identity
+        // must not leak between the two views.
+        for (let i = 0; i < projection.msgs.length && i < stampedMsgs.length; i++) {
+            if (projection.msgs[i]!.id !== stampedMsgs[i]!.id) projection.msgs[i]!.id = stampedMsgs[i]!.id;
+        }
         const turn = core.processTurn({ messages: stampedMsgs, state: session.state, config: compactConfig, tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only" });
         session.state = turn.state;
         // Re-judge the gate on the REAL fold size (#332: pre-flight count is a

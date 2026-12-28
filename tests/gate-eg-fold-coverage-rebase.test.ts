@@ -24,9 +24,9 @@ import { checkFoldCoverage } from "../scripts/gate/eg-fold-coverage.mjs";
 // bytes must be valid JSON (safeJson(null) returns null, not {}, and the
 // residue/compress probes read core.contentType off it). "text" keeps the row out
 // of the compress-tool residue path.
-const iRow = (op, rid, after) => ({ op_seq: op, row_type: "I", rid, msgid: "", part_num: null, payload: JSON.stringify({ after }), bytes: JSON.stringify({ id: "", contentType: "text" }) });
-const dRow = (op, start, end) => ({ op_seq: op, row_type: "D", rid: null, msgid: null, part_num: null, payload: JSON.stringify({ start, end }), bytes: null });
-const blockI = (op, flowOp, blockId, effIds) => ({ op_seq: op, flow_op_seq: flowOp, row_type: "I", block_id: blockId, payload: JSON.stringify({ effectiveMessageIds: effIds, summaryText: "fold " + blockId, full: "full " + blockId, active: true }) });
+const iRow = (op: number, rid: number, after: number | null) => ({ op_seq: op, row_type: "I", rid, msgid: "", part_num: null, payload: JSON.stringify({ after }), bytes: JSON.stringify({ id: "", contentType: "text" }) });
+const dRow = (op: number, start: number, end: number) => ({ op_seq: op, row_type: "D", rid: null, msgid: null, part_num: null, payload: JSON.stringify({ start, end }), bytes: null });
+const blockI = (op: number, flowOp: number, blockId: string, effIds: string[]) => ({ op_seq: op, flow_op_seq: flowOp, row_type: "I", block_id: blockId, payload: JSON.stringify({ effectiveMessageIds: effIds, summaryText: "fold " + blockId, full: "full " + blockId, active: true }) });
 
 test("rebase D retiring an earlier fold's rids claims that coverage group (no false positive)", () => {
   // rid 2 and rid 3 are siblings (both after 1) so live order is 1,3,2 and the

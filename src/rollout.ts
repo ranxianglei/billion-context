@@ -131,6 +131,14 @@ export const ROLLOUT_FEATURES: Record<string, RolloutPlan> = {
     // install-id bucketing is unusable on the store-open path (KDD #25 wx
     // race), and two disagreeing gates manufacture mixed states.
     egressPlane: { percent: 0 },
+    // #9484 (owner ruling 2026-12-26): escape hatch for the egress plane's
+    // default-OFF render-tag echo filter — set true to keep the shape machine
+    // running while the plane is on (it then only ever sees model output;
+    // req bytes are never its input). Percent is structurally inert: the
+    // single gate tagEchoStripArmed in loop/tag-echo-filter.ts reads env
+    // BILI_ROLLOUT_TAG_ECHO_IN_EGRESS > this config key > default off,
+    // same tiering as egressPlaneGateOn, no bucketing.
+    tagEchoInEgress: { percent: 0 },
     // #8966 egress-plane incremental-resend arm (rid-anchored): the proxy
     // channel (no plugin, no envelope) re-sends the FULL conversation every
     // turn; on a 100MB-class body the server JSON.parses all of it each turn
@@ -470,7 +478,15 @@ export function warnRolloutConfigProblems(): void {
         // baked-in plan), so name it like every other ignored entry.
         if (raw === true || raw === false) continue;
         if (typeof raw === "number") {
-            if (percentBp(raw) !== undefined) continue;
+            if (percentBp(raw) !== undefined) {
+                // tagEchoInEgress has no percent plan (single side-effect-free
+                // gate, review m2): a bare number would be a valid percent but
+                // do nothing — name it instead of the silent continue.
+                if (name === "tagEchoInEgress") {
+                    problems.push(`${name} (no effect: the tag-echo gate ignores bucketing — a bare number is a percent plan; use enabled: true or BILI_ROLLOUT_TAG_ECHO_IN_EGRESS=1)`);
+                }
+                continue;
+            }
             problems.push(`${name} (ignored: must be a number 0–100, got ${JSON.stringify(raw)})`);
             continue;
         }
@@ -495,6 +511,12 @@ export function warnRolloutConfigProblems(): void {
         // inert entry instead of letting it silently no-op.
         if (name === "egressPlane" && raw.percent !== undefined && raw.enabled !== true) {
             problems.push(`${name}.percent (no effect: the egress plane's single gate ignores bucketing — use enabled: true or BILI_ROLLOUT_EGRESS_PLANE=1)`);
+        }
+        // tagEchoInEgress (#9484) rides the same single-gate pattern as
+        // egressPlane (tagEchoStripArmed in loop/tag-echo-filter.ts) — a
+        // percent-only override does nothing; name it instead of no-op'ing.
+        if (name === "tagEchoInEgress" && raw.percent !== undefined && raw.enabled !== true) {
+            problems.push(`${name}.percent (no effect: the tag-echo gate ignores bucketing — use enabled: true or BILI_ROLLOUT_TAG_ECHO_IN_EGRESS=1)`);
         }
     }
     if (problems.length === 0) return;

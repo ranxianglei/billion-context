@@ -113,7 +113,11 @@ test("#9434: egress gate ON + no op-log store → refuse the turn loudly (500 st
         const parsed = JSON.parse(raw) as { error?: { message?: string; type?: string } };
         assert.equal(parsed.error?.type, "egress_store_missing",
             `expected error.type egress_store_missing, got ${JSON.stringify(parsed).slice(0, 400)}`);
-        assert.match(parsed.error?.message ?? "", /no op-log store available/,
+        // #9434 MINOR-2: the refusal message now names WHICH half of the store is
+        // down (sidecar-missing vs sidecar-disabled) instead of prescribing "provide
+        // an op-log store". Pin the stable core (the refusal), not the volatile
+        // sidecar diagnostic.
+        assert.match(parsed.error?.message ?? "", /refusing to run with a broken identity model/,
             `expected the #9434 refusal message, got ${JSON.stringify(parsed).slice(0, 400)}`);
         assert.equal(captured.length, 0, "the turn must be refused BEFORE any upstream call");
     } finally {

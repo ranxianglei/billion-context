@@ -11,7 +11,7 @@ import { executeSearchContextTarget, resolveDecompress } from "./decompress-shar
 import { ONE_CALL_HINT } from "acp-kernel";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
-import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags, tagEchoStripArmed } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
@@ -20,6 +20,9 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import { bookEgressCompressFold } from "./egress-fold-booking.js";
+import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
+import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -46,9 +49,15 @@ export type RewriteCtx = {
 // path uses (loop/core.ts executeProxyTool). compress mutates context
 // (handled by applyRanges); the other three are read-only queries whose result
 // becomes a text block replacing the intercepted tool_use.
-export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx): ProxyToolResult {
+export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx, callId?: string): ProxyToolResult {
     if (toolName === COMPRESS_TOOL_NAME) {
-        return applyRanges(parseCompressInput(args), ctx);
+        // #9570: this sync lane bypasses the core dispatch chokepoint, so the
+        // attempt is recorded here. callId is threaded from the rewriter and
+        // handed to the parser — the kernel stamps it onto every parsed range,
+        // so the block birth gets the same toolCallId.
+        const result = applyRanges(parseCompressInput(args, callId), ctx);
+        recordCompressAttempt(ctx.session, callId, result);
+        return result;
     }
     if (toolName === "decompress") {
         return resolveDecompress(args, ctx);
@@ -1734,7 +1743,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 // loops persisted (#4521). eligibilityFailure stays guarded by
                 // compressionRecovery itself (never a guessed span).
                 const recovery = compressionRecovery(ctx);
-                return compressResult(`[Compression no-op: nothing was folded and nothing failed — ${warnText}${recovery.hint} Continue your current task.]`, "applied", 0, "noop");
+                // #9570 review (BLOCKER): the no-op carries the kernel's counter
+                // (always 0 here — nothing was folded). Omitting it made the
+                // loud recordCompressAttempt validation throw on EVERY no-op on
+                // egress sessions, crashing dispatch and resurrecting the #9570
+                // retry storm. The fix is at the source, never a writer coercion.
+                return compressResult(`[Compression no-op: nothing was folded and nothing failed — ${warnText}${recovery.hint} Continue your current task.]`, "applied", 0, "noop", r.tokensCompressed);
             }
             const errs = r.errors.join("; ") || "no blocks created";
             // #2362: machine-readable failure class for the [plugin] execution
@@ -2067,10 +2081,83 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         msg += tail;
         logMsg += tail;
         ctx.log(`[acp-proxy: ${logMsg}]`);
+        // #9501: book the committed fold into the egress op-log. The per-turn
+        // record seam never emits D (#9232: "fresh rows → I, bound-and-changed
+        // rows → U, unchanged → no op, never D"), so a fold that is never booked
+        // leaves its folded rids LIVE in the flow forever — the ledger diverges
+        // from the outbound view and the session only ever grows. applyRanges is
+        // the single chokepoint EVERY compress path funnels through (wire/loop,
+        // the JSON rewriters, and the plugin handler), so booking here retires
+        // the folded rids for ALL lanes — the wire/loop lanes (codex/claude)
+        // previously committed the fold here and never booked it (#9501). Gating:
+        // egress-authority session + the fold created >= 1 block (blocksCreated
+        // === 0 already returned refused/noop above; outcome here is always
+        // applied|partial). The receipt may gain a fresh incremental anchor tag
+        // (#9076).
+        //
+        // #9501 rule 0: a booking fault must propagate loudly (500), never be
+        // swallowed into an in-band "Compression FAILED" receipt. The fold is
+        // already committed in session.state, so a swallowed fault would (a) tell
+        // the model the fold failed when it committed, (b) leave the ledger with
+        // no D-run — the exact #9501 divergence this fix retires — (c) arm the
+        // compress breaker on a server-side fault, and (d) regress the plugin
+        // lane's former loud 500. Mark (idempotent: recordEgressFoldDelta marks
+        // its own append faults, but the #9414 guard and the flow-replay load
+        // throw BEFORE that catch) and rethrow past the catch-all below.
+        //
+        // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
+        // booking here advances the op-log seq MID-TURN, so the turn's deferred
+        // req batch (buffered at prepare time with the turn-start baseSeq) is
+        // refused by the CAS guard at res-done and dropped — the benign,
+        // self-healing path (#9061: a stale deferred turn is a designed outcome;
+        // the next turn's echo re-records it). The only loss window is a session
+        // that ENDS on a fold turn. Pre-flushing the deferred batch needs its
+        // handle plumbed into applyRanges — tracked as a follow-up; retiring the
+        // folded rids (#9501) is worth the narrow, self-healing tradeoff.
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
-        return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
+        const foldOutcome = dropped !== "" || r.errors.length > 0 ? "partial" : "applied";
+        if (ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0) {
+            // #9570: the fold's machine-readable outcome rides the block rows —
+            // success/failure becomes a payload read (compressResult.code),
+            // never a receipt-text match. The stamp lands on the blocks THIS
+            // fold births (bookEgressCompressFold → buildEgressBlockSnapshots);
+            // the toolCallId is the wire call the fold ran under (the kernel
+            // stamped it onto every parsed range — same id the block's
+            // compressCallId carries).
+            try {
+                // #9570 review (finding 3): built INSIDE the try so a
+                // record-construction fault is marked an egress recording fault
+                // (loud rethrow below) — never misattributed to the compress
+                // failure path (in-band refused receipt + breaker arming) when
+                // the fold is already committed.
+                const foldRecord = buildCompressResultRecord({
+                    code: foldOutcome,
+                    blocksCreated: r.blocksCreated,
+                    tokensCompressed: r.tokensCompressed,
+                    toolCallId: parsed.ranges[0]?.compressCallId,
+                });
+                msg = bookEgressCompressFold({
+                    session: ctx.session,
+                    config: ctx.config,
+                    core: ctx.core,
+                    receiptText: msg,
+                    compressResult: foldRecord,
+                });
+            } catch (bookErr) {
+                markEgressRecordingFault(bookErr);
+                throw bookErr;
+            }
+        }
+        return compressResult(msg, foldOutcome, r.blocksCreated, undefined, r.tokensCompressed);
     } catch (err) {
+        // #9501 rule 0: an egress booking fault rethrows loudly (500) instead of
+        // being converted into an in-band refused receipt + breaker arming (which
+        // would hide a committed-but-unbooked fold). Mirrors the relay's
+        // egress-fault rethrow and the plugin handler's outer catch. Booking
+        // faults are marked at the call site above; every other fault
+        // (applyCompression / gate) keeps the existing compress-failure handling.
+        if (isEgressRecordingFault(err)) throw err;
         ctx.log(`[acp-proxy: compress failed: ${String(err)}]`);
         const specKey = normalizedSpecKey(ranges);
         const repeatGuard = recordCompressFailure(ctx.session, specKey);
@@ -2095,13 +2182,18 @@ export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx, call.id).text);
 }
 
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => {
+        if (call.name !== COMPRESS_TOOL_NAME) return executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text;
+        // #9570: one-shot Anthropic rewriter lane — records here (bypasses the
+        // core dispatch chokepoint).
+        const result = await applyConfiguredCompression(call.args, ctx, call.id, signal);
+        recordCompressAttempt(ctx.session, call.id, result);
+        return result.text;
+    });
 }
 
 function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
@@ -2132,9 +2224,14 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
     let requestText: string | undefined;
     for (const blk of newContent) {
         const t = (blk as { type?: string; text?: string }).text;
-        if (typeof t === "string" && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
+        // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only
+        // (marker lines / bili artifacts), streaming parity.
+        const stripArmed = tagEchoStripArmed();
+        if (typeof t === "string"
+            && ((stripArmed && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t))))
+                || (!stripArmed && (containsMarkerLineText(t) || containsBiliInternalText(t))))) {
             ctx.log(`[tag-echo] stripped: non-stream model output ACP echo (render tags/markers/internal artifacts): ${t.slice(0, 120).replace(/\n/g, " ")}`);
-            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined);
+            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed && stripArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined, !stripArmed);
         }
     }
     return body;

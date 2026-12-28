@@ -27,3 +27,8 @@ export function describeDrainPass(
     cancelledTests: string[],
     eventName: string,
 ): string;
+export function allIsolatedRunsDeterministic(
+    results:
+        | Array<{ code: number | null; signal: string | null; watchdog: { stalled: boolean } } | null>
+        | undefined,
+): boolean;

@@ -35,6 +35,11 @@ import { outputBudgetField as budgetFieldFromSide, readOutputBudget as readFromS
 //   (C) split-session canary unit: the #2165 detection helper fires only on a
 //       genuinely live split.
 process.env.NODE_ENV = "test";
+// #9444: e2e runs on the egress plane (default-on); #9434 fails loud on absent
+// op-log store. Enable a real store (#9441 pattern), no eg=0 pin.
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-side-inv-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
@@ -45,7 +50,7 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 60000 });
     _setStoreForTest(store);
     _setForTest({});
     const forwarded: Record<string, unknown>[] = [];

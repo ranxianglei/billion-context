@@ -31,6 +31,7 @@ import { refToIndex } from "../../kernel/src/refs.js";
 import { coveredRangesOf } from "../../kernel/src/prune.js";
 import { sha256Hex, type BlockRow, type IngestSessionInput, type MessageRow, type RefRow, type SessionRow } from "./store.js";
 import { isEmptyStateValue, splitKstate } from "./slim.js";
+import { serializeKstateConstants } from "./egress-block.js";
 import { log as loggerLog } from "../logger.js";
 import { splitMediaContent, identityOfStoredContent } from "./identity.js";
 
@@ -610,6 +611,22 @@ function finishPlan(
     // each in state_fields (see splitKstate).
     const { column: kstateColumn, rows: stateFields } = splitKstate(MERGE_STATE_FIELDS, kstateRaw);
 
+    // #9438: egress-on sessions ALSO mirror the bounded constants into
+    // session_ext "kstate:constants" at ingest time — the fold-time write
+    // (egressAppendFoldTurn) stays authoritative, this keeps the row fresh
+    // between folds. Without it a persisted-but-never-folded parent forks a
+    // stateless child: the fork's cold load serves the unified side (#4323
+    // richness), which the #9151 gate above kept state-poorer, silently
+    // dropping nudge/stats/terminalStreak/nextRuleId/
+    // timestampsHighWaterRefSeq/refLedgerAligned.
+    const kstateConstants = egressOn
+        // session.state is the LegacySessionLike persistence view (index-signature
+        // shape), not the kernel's CompressionState interface; the two are
+        // structurally unrelated and the serializer only reads bounded constant
+        // fields off it, so the bridge cast is necessary and safe.
+        ? serializeKstateConstants(session.state as unknown as Parameters<typeof serializeKstateConstants>[0])
+        : undefined;
+
     const sessionRow: SessionRow = {
         sessionId: session.id,
         // #4390: fork lineage into the unified row — the envelope's
@@ -643,7 +660,7 @@ function finishPlan(
         tailJson: JSON.stringify({ pluginSnapshotSeqs, tailSeqs, tailFolded: session.lastMessagesFolded === true }),
     };
 
-    return { session: sessionRow, messages, blocks, deadRefs, refs, stateFields, pluginSnapshotSeqs, tailSeqs };
+    return { session: sessionRow, messages, blocks, deadRefs, refs, stateFields, pluginSnapshotSeqs, tailSeqs, kstateConstants };
 }
 
 /** Rebuilds the legacy load view from unified rows alone. */

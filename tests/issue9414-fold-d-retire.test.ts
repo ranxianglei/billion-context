@@ -1,7 +1,7 @@
 /**
  * #9414 regression: a fold that BIRTHS blocks must RETIRE the ledger rows it
  * covers (a D batch). The block plane and the message plane ride the same
- * write, but D-retirements come ONLY from the delta (deletedIds + absence).
+ * write, but D-retirements come ONLY from the delta's declared deletedIds (#9570: absence no longer retires).
  * When the compress tool's fold input diverges from the ledger's normed rid
  * flow (e.g. it folds the raw plugin window's content-hash ids), the new
  * blocks' coverage matches no flow row, the delta is empty, and the fold would
