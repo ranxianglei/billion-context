@@ -389,9 +389,11 @@ export interface EgressOpLogStore {
      *  flow replay skipping the D ops (egressStateView is the LIVE projection
      *  and hides them). The bootstrap-continuation assembler matches a
      *  stateless client's pre-fold echo against this so the retired rows are
-     *  recognized (no-op) instead of re-booked. Optional: a shim without it
-     *  falls back to the live view (retired rows then re-book — the old
-     *  behavior); the production UnifiedStore implements it. */
+     *  recognized (no-op) instead of re-booked. OPTIONAL on the interface (so
+     *  unrelated shims still compile), but REQUIRED at the bootstrap-continuation
+     *  call site, which throws loudly if a store lacks it — the live view hides
+     *  fold-retired rows and would re-book them (#9604), so there is NO silent
+     *  fallback. The production UnifiedStore implements it. */
     egressFlowConversation?(sessionId: string): EgressViewRow[];
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:

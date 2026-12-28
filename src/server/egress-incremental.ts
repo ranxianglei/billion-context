@@ -1401,11 +1401,12 @@ function assembleBootstrapView(opts: {
 /** #9604 root-fix helper: strip rendered ACP/DCP reference tags from an echoed
  *  element's text carrier so a client re-send that carries the citation tags
  *  back (#9604-2: `<acp tokens=".." type="text">m00001</acp>\n`, or a res stamp
- *  `<acp dir="res" ..>m5</acp>`) compares equal to the booked row, whose bytes
- *  carry NO leading citation (the proxy stamps citations on the OUTBOUND, the
- *  record leg stores the lane-neutral content — buildEgressViewRows). The write
- *  nonce (`_wn`, #9612) is a top-level bytes key OUTSIDE `.content`, so
- *  textCarrier never surfaces it and the comparison stays nonce-free. */
+ *  `<acp dir="res" ..>m5</acp>`) compares equal to the booked row. BOTH sides
+ *  carry the citation: the booked row's bytes have the request stamp prepended
+ *  (stampEgressOpCitations, #8856 — exempt: the rid-0 system row and tool-call
+ *  rows), and a verbatim re-send echoes it back, so stripping both sides keeps
+ *  the comparison symmetric. The write nonce (`_wn`, #9612) is a top-level
+ *  bytes key OUTSIDE `.content`, so textCarrier never surfaces it (nonce-free). */
 function stripEchoRefs(text: string): string {
     return text
         .replace(/<acp\b[^>]*>[^<]*<\/acp>\s*/g, "")
@@ -1421,8 +1422,24 @@ function stripEchoRefs(text: string): string {
  *  Read the flat `.text` first, then fall back to the wire carrier. */
 function echoText(el: unknown): string | null {
     if (el === null || typeof el !== "object") return null;
-    const o = el as { text?: unknown; contentType?: unknown };
+    const o = el as { text?: unknown; contentType?: unknown; content?: unknown };
     if (typeof o.text === "string" && (o.contentType === "text" || o.contentType === undefined)) return o.text;
+    // #9604: the responses protocol renders a user turn's content as
+    // `content:[{type:"input_text",text}]` (its own codec, kernel wire/responses)
+    // — textCarrier covers text/output_text but NOT input_text, so a faithful
+    // responses re-send would match nothing and 500 (M===0) on every turn after
+    // the first (the exact #9636 over-correction, still live for one protocol).
+    // Read the first input_text block here. MATCHER-ONLY: fork detection
+    // (extractResTagRid) keeps using textCarrier untouched, so anchor/fork
+    // semantics do not change.
+    if (Array.isArray(o.content)) {
+        for (const b of o.content) {
+            if (b !== null && typeof b === "object") {
+                const blk = b as { type?: unknown; text?: unknown };
+                if (blk.type === "input_text" && typeof blk.text === "string") return blk.text;
+            }
+        }
+    }
     return textCarrier(el);
 }
 
@@ -1474,12 +1491,40 @@ function assembleBootstrapContinuation(opts: {
         throw new IncrementalResendError("incremental resend: bootstrap continuation against a corrupt live ledger — refusing to assemble (rule 0: never a silent empty seed)");
     }
     // MATCH SOURCE = the FULL flow (skip-D) so fold-retired rows stay visible.
-    const flowView = st.egressFlowConversation ? st.egressFlowConversation(sessionId) : liveView;
+    // egressFlowConversation is REQUIRED for a continuation: the live view hides
+    // fold-retired rows, so matching against it would re-book them (the #9604
+    // regression this function exists to prevent). A store shim without the
+    // method is a programming error — fail LOUD (rule 0: never a silent
+    // fallback); do NOT degrade to the live view.
+    if (typeof st.egressFlowConversation !== "function") {
+        throw new IncrementalResendError(
+            "incremental resend: bootstrap continuation requires a store implementing egressFlowConversation() (the full skip-D flow); the live view hides fold-retired rows and would re-book them (#9604) — refusing to fall back (rule 0: never a silent fallback)"
+        );
+    }
+    const flowView = st.egressFlowConversation(sessionId);
     type FlowSig = { role: string; text: string; consumed: boolean };
-    const matchPool: FlowSig[] = [];
+    // O(1)-ish lookup: key = role + NUL + text -> the sigs with that key, in pool
+    // (arrival) order. A stateless re-send scans EVERY body element against the
+    // ledger; a linear scan per element is O(body x pool) string comparisons per
+    // turn (review SHOULD-FIX-6) — pathological for the long conversations this
+    // path exists for, and a stateless client resends every turn. The index keeps
+    // each element at O(duplicates-of-that-key) while PRESERVING arrival-order
+    // matching: candidates sit in pool order, so find(!consumed) returns the first
+    // unconsumed echo exactly as the linear scan did. Neither role (a protocol
+    // role token) nor text (echo content) contains NUL, so the key is collision-free.
+    const matchIndex = new Map<string, FlowSig[]>();
     for (const row of flowView) {
         if (row.type === "system" || row.type === "acp_summary") continue;
-        if (row.direction !== undefined && row.direction !== "req") continue; // res rows: the body never echoes them
+        // res rows (the kernel's own replies) are excluded from the match pool: a
+        // client re-sending its conversation echoes its OWN turns (req rows), not
+        // the server's replies. KNOWN GAP (review of 28e600ac): a tag-STIPPING
+        // client that re-sends the server's replies verbatim would have those res
+        // echoes land in `fresh` and re-book them (bounded — each reply duplicated
+        // once, self-heals on the next resend). NOT fixed here on purpose: pulling
+        // res rows into the pool risks false-interleave rejects for tool/complex
+        // bodies (a tool element with a null text carrier sits between two matched
+        // rows and trips the diverged guard). Tracked as a follow-up.
+        if (row.direction !== undefined && row.direction !== "req") continue;
         if (typeof row.bytes !== "string" || row.bytes === "") continue;
         let core: unknown;
         try { core = JSON.parse(row.bytes); } catch { continue; }
@@ -1487,7 +1532,11 @@ function assembleBootstrapContinuation(opts: {
         const role = typeof (core as { role?: unknown }).role === "string" ? (core as { role: string }).role : (row.role ?? "");
         const t = echoText(core);
         if (t === null) continue; // a row with no text carrier is not a matchable echo here
-        matchPool.push({ role, text: stripEchoRefs(t), consumed: false });
+        const sig: FlowSig = { role, text: stripEchoRefs(t), consumed: false };
+        const key = role + "\u0000" + sig.text;
+        const bucket = matchIndex.get(key);
+        if (bucket === undefined) matchIndex.set(key, [sig]);
+        else bucket.push(sig);
     }
     // Decode the whole body once; matching is in element (span) order.
     const spans = hit.elementSpans;
@@ -1517,10 +1566,11 @@ function assembleBootstrapContinuation(opts: {
                 : "";
         if (role === "system" || role === "developer") continue; // head run, rides the head — never fresh
         const wireText = el !== null && typeof el === "object" ? echoText(el) : null;
+        const wireNorm = wireText === null ? null : stripEchoRefs(wireText);
         const sig =
-            wireText === null
+            wireNorm === null
                 ? undefined
-                : matchPool.find((f) => !f.consumed && f.role === role && f.text === stripEchoRefs(wireText));
+                : matchIndex.get(role + "\u0000" + wireNorm)?.find((f) => !f.consumed);
         if (sig === undefined) {
             // Not a recognized echo: it is fresh content (or a non-text/tool element).
             if (seenMatch) gapAfterMatch = true;
@@ -1541,21 +1591,34 @@ function assembleBootstrapContinuation(opts: {
         throw new IncrementalResendError("incremental resend: bootstrap hit against a NON-EMPTY ledger whose body carries no message the ledger recognizes — a fresh session or a diverged re-send; the full-history path is retired (#9633), refusing to re-book");
     }
     // Fresh tail = the unmatched elements in body order (empty for a pure echo -> no-op).
-    const tailConv = fresh.length === 0 ? { msgs: [] as CoreMessage[], systemText: "" } : convertTail(hit.protocol, fresh);
+    // F-B (#7884): strip ACP status panels / marker artifacts / embedded chain
+    // carriers from the tail BEFORE conversion — a pasted marker report must not
+    // leak to the model or the ledger (the invariant every other arm enforces;
+    // assembleIncrementalView / assembleBootstrapView strip identically).
+    // stripRawStage mutates the fragment array in place.
+    const tailFrag: Record<string, unknown> = { [hit.arrayKey]: fresh };
+    stripRawStage(tailFrag, hit.protocol);
+    const tailArray = (tailFrag[hit.arrayKey] as unknown[] | undefined) ?? fresh;
+    const tailConv = tailArray.length === 0 ? { msgs: [] as CoreMessage[], systemText: "" } : convertTail(hit.protocol, tailArray);
     if (tailConv === null) {
         throw new IncrementalResendError("incremental resend: bootstrap continuation's fresh tail failed to decode");
     }
-    if (tailConv.systemText !== "") {
+    if (tailConv.systemText.trim() !== "" || tailConv.msgs.some((m) => m.role === "system")) {
         throw new IncrementalResendError("incremental resend: bootstrap continuation's tail carried system content mid-conversation — refusing (system rides the head only)");
     }
+    // k = seed.length (a CORE count), mirroring assembleThreadsView — NOT the
+    // wire-element offset assembleIncrementalView uses. The continuation appends
+    // the tail after the whole live-ledger seed; wireIndex is stripped at write
+    // time (buildEgressViewRows), so seed cores carry no wireIndex and an
+    // over-offset only leaves harmless gaps (the safe direction, #9506 rationale).
     const rekeyed = rekeyWindowCores(tailConv.msgs, seed.length, seed);
-    log("info", `egress: bootstrap continuation matched ${M} booked message(s), tail=${fresh.length} fresh element(s) (seed=${seed.length})`);
+    log("info", `egress: bootstrap continuation matched ${M} booked message(s), tail=${tailArray.length} fresh element(s) (seed=${seed.length})`);
     return {
         core: [...seed, ...rekeyed],
         seed,
         systemText: hit.bodySystemText,
-        tailArray: fresh,
-        tailCount: fresh.length,
+        tailArray,
+        tailCount: tailArray.length,
         seedCount: seed.length,
     };
 }

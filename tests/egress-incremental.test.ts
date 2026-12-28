@@ -742,6 +742,136 @@ test("tryAssemble: an EMPTY ledger bootstraps from the conversation itself — n
     );
 });
 
+test("tryAssemble: a FRESH conversation against a NON-EMPTY ledger fails loud — never silently re-booked (#9604/#9633)", () => {
+    // #9604 root-fix guard: a bootstrap hit (no anchor, no model reply) against a
+    // ledger that already holds a DIFFERENT conversation must NOT silently re-book the
+    // body (the original #9604 silent full-write). A body the ledger does not recognize
+    // AT ALL (M===0) is a fresh session / diverged peer -> loud IncrementalResendError.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    // A DIFFERENT conversation: neither element echoes the ledger's "hello", and there
+    // is no res tag / tool call, so the probe bootstraps (no anchor to fork on).
+    const body = openaiBody([
+        { role: "user", content: "a completely fresh question" },
+        { role: "assistant", content: "a completely fresh answer" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    // Production path: store WITH egressFlowConversation. Here it equals the live rows
+    // (no retirements), so the match pool is just the "hello" req row — nothing matches.
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a fresh conversation against a non-empty ledger fails loud — it is never silently re-booked",
+    );
+});
+
+test("tryAssemble(#9604): a responses re-send with array-form input_text content is RECOGNIZED — no spurious M===0 500 (BLOCKING-3)", () => {
+    // BLOCKING-3 (review of 28e600ac): the responses codec renders a user turn's
+    // content as `content:[{type:"input_text",text}]`. textCarrier reads
+    // text/output_text but NOT input_text, so before the fix a faithful responses
+    // re-send matched nothing -> M===0 -> a loud 500 on EVERY turn after the
+    // first (the #9636 over-correction, still live for one protocol). echoText now
+    // reads input_text, so the continuation recognizes the echo as a no-op.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    const body = responsesBody([
+        { role: "user", content: [{ type: "input_text", text: "hello" }] },
+    ]);
+    const hit = hitFrom(body, "responses");
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "the input_text echo must be recognized (a continuation assembles; M===0 would THROW)");
+    assert.equal(v!.tailCount, 0, "pure echo -> empty fresh tail (no-op, #9606)");
+});
+
+test("tryAssemble(#9604): an anthropic re-send (content[] text blocks) is recognized as a continuation", () => {
+    // Pins the anthropic shape end to end through the continuation (the protocol
+    // whose wire text block is content[].type:"text" — textCarrier already reads
+    // it, so this guards against a regression in echoText's fallback ordering).
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    const body = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+    ]);
+    const hit = hitFrom(body, "anthropic");
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "the anthropic text-block echo must be recognized");
+    assert.equal(v!.tailCount, 0, "pure echo -> empty fresh tail (no-op)");
+});
+
+test("tryAssemble(#9604): an INTERLEAVED re-send (a recognized row AFTER an unrecognized one) fails loud — diverged, never re-booked (#9633/#8966)", () => {
+    // The diverged-resend guard: echoes and fresh turns do not interleave in a
+    // real conversation. A body that echoes ledger row 1, carries an UNRECOGNIZED
+    // row, then echoes ledger row 2 again is a diverged re-send -> loud
+    // IncrementalResendError (the match-after-fresh guard), not a silent re-book.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "u2", "user", "second", "req"),
+        coreRow(3, "a3", "assistant", "world", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },          // matches rid1
+        { role: "user", content: "something else" }, // UNRECOGNIZED -> fresh, arms the guard
+        { role: "user", content: "second" },         // matches rid2 AFTER a fresh row -> interleaved throw
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "an interleaved (diverged) re-send fails loud — never silently re-booked",
+    );
+});
+
+test("tryAssemble(#9604): a store shim WITHOUT egressFlowConversation fails loud — no silent live-view fallback (BLOCKING-2 / rule 0)", () => {
+    // BLOCKING-2 (review of 28e600ac): the continuation matches against the FULL
+    // skip-D flow (egressFlowConversation) so fold-retired rows are recognized.
+    // A store shim lacking it would silently fall back to the LIVE view (which
+    // hides retired rows -> they get re-booked = the #9604 regression). The
+    // matcher now throws instead (rule 0: never a silent fallback).
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+    ];
+    const body = openaiBody([{ role: "user", content: "hello" }]);
+    const hit = hitFrom(body);
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = { egressStateView: () => rows as never } as unknown as EgressOpLogStore;
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a shim lacking egressFlowConversation fails loud — no silent live-view fallback that would re-book retired rows",
+    );
+});
+
 test("tryAssemble: a view-read FAILURE falls through to a loud throw, not a silent undefined (#9006 W1)", () => {
     // The guard reads the view to test for emptiness; if that read THROWS, the guard
     // must not swallow it into a silent full-parse. Its catch leaves ledgerEmpty=false,

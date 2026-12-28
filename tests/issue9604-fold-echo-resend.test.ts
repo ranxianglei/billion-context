@@ -16,8 +16,10 @@
 // F3,A3,F4,A4,F5,A5,F6,A6 — the folded content written twice, silently.
 //
 // #9604 wants the echo RECOGNISED (no-op / incremental) — never the silent
-// full write. The fix (retired-slot echo pairing in the swap, rid-ascending)
-// makes the resend a no-op: covered content never re-appears, survivors stay
+// full write. The fix (PR #9644: a bootstrap-continuation matcher in
+// assembleBootstrapContinuation that matches the re-send against the FULL
+// skip-D flow, so fold-retired rows are recognized instead of re-booked) makes
+// the resend a no-op: covered content never re-appears, survivors stay
 // exactly-once, and a genuine fresh tail still records exactly once. These
 // tests pin that state-level outcome.
 
@@ -298,10 +300,11 @@ test("#9604-2: tagged echo of the folded history records nothing new", { timeout
         // stamped on the wire (verbatim echo — the real-client shape).
         const rids = refIds.map((r) => parseInt(r.slice(1), 10));
         const tagged = history12().map((m, i) => ({ role: m.role, content: TAG(rids[i]!) + m.content }));
-        // Pure echo (zero fresh rows) — same shape as #9604-1: #9604 drops the
-        // fold echoes at the swap; #9606 (merged) makes the zero-fresh outcome
-        // a clean 200 no-op. The tagged echo records nothing new and the turn
-        // succeeds (no silent write, no loud fault).
+        // Pure echo (zero fresh rows) — same shape as #9604-1: the continuation
+        // matcher recognizes every fold echo against the full flow; #9606
+        // (merged) makes the zero-fresh outcome a clean 200 no-op. The tagged
+        // echo records nothing new and the turn succeeds (no silent write, no
+        // loud fault).
         const r2 = await post(tagged);
         assert.equal(r2.status, 200, `tagged echo resend must be a clean no-op (200) -> ${r2.status}: ${(await r2.text()).slice(0, 300)}`);
 
