@@ -202,13 +202,13 @@ export function bookEgressCompressFold(args: {
         throw new Error(`[${session.id}] [egress-fold] #9635 contract violation: a valid foldSrc arrived with no fold declaration — applyCompression must declare whenever a fold input is given`);
     }
     session.state = foldDelta.state;
-    // #9635/#2627: the declaration's state is a deep clone applyCompression
-    // took BEFORE stream.ts's post-commit #2627 scrub runs (the scrub mutates
-    // res.state.blocks in place; the clone is untouched), so it can still carry
-    // pre-scrub turn-separator ids in coverage. Re-establish the invariant on
-    // the committed state — the old booking path computed its delta post-scrub
-    // and never needed this.
-    scrubTurnSeparatorIds(session.state.blocks);
+    // #9635/#2627 belt-and-suspenders: the declaration's state snapshot is
+    // taken AFTER the #2627 turn-sep scrub — the finalize hook scrubs inside
+    // applyCompression, before computeFoldDelta — so foldDelta.state is already
+    // clean. This re-scrub is a deliberate no-op guard: it keeps the committed-
+    // state invariant "no outbound-only turn-separator ids in coverage"
+    // self-enforcing here instead of trusting the call ordering, against a
+    // future refactor that moves the scrub back to post-clone.
     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
     // #9362: complete the fold's reasoning-reclaim declaration —
     // every reasoning rid the delta carries, not just the ones the

@@ -1643,10 +1643,18 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 }
                 : {}),
         });
-        // Non-egress (no fold view → no hook ran inside the kernel): finalize the
-        // returned state here. Egress folds were already finalized by the hook
-        // before the declaration was computed.
-        if (foldSrc === null || foldSrc.length === 0) finalizeFoldState(res.state);
+        // Finalize the returned state here whenever the kernel hook did NOT run.
+        // The hook (inside applyCompression) runs only for an egress fold with a
+        // non-empty view AND blocksCreated > 0. Two host-side gaps remain:
+        //   - non-egress (no fold view) → no hook;
+        //   - egress but a no-op fold (blocksCreated === 0) → no hook (the kernel
+        //     skips the declaration for zero blocks) and booking is gated off
+        //     too, yet the pre-#9635 code scrubbed unconditionally after every
+        //     commit. applyImageFooter is a no-op when no new block exists (every
+        //     block is in beforeIds), so this only re-establishes the #2627
+        //     scrub. An egress fold with blocksCreated > 0 was already finalized
+        //     by the hook — do NOT re-run it here (would double the #2748 footer).
+        if (foldSrc === null || foldSrc.length === 0 || res.result.blocksCreated === 0) finalizeFoldState(res.state);
         const r = res.result;
         // #3322: coverage-monotonicity backstop. A committed fold must never
         // leave a previously-covered message without ANY covering block: on

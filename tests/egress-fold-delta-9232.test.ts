@@ -37,6 +37,7 @@ import { buildEgressViewRows, isTagOnlyU } from "../src/storage/egress-view.ts";
 import { buildFoldOps, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
 import { ingressEgressRows, reasoningBlankRidsFromRefs, egressTruncationRids, foldReasoningReclaimRids } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
+import { scrubTurnSeparatorIds } from "../src/turn-separator.ts";
 import { createCore, defaultConfig, createInitialState } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -182,6 +183,52 @@ test("#9635: the declaration is computed over the ledger view (fold.view), never
     ]);
     assert.ok(!declared.has(TAIL_ID), `the unbooked tail id must never enter the declaration; got [${[...declared].join(", ")}]`);
     assert.ok(res.fold.deletedIds.length > 0, "sanity: the early range still folds");
+});
+
+test("#9635 CRITICAL regression: the finalize hook runs BEFORE the declaration is computed — host mutations (the #2748 image footer + the #2627 turn-sep scrub) land in the declared carriers AND in the committed state snapshot the booking commits", { timeout: 60_000 }, () => {
+    const { config, foldSrc, baseState } = setup("plain");
+    const MARKER = "[folded images: m00001 · abc123 — decompress({ imageRef }) restores pixels]";
+    const SEP = "acp_turn_sep_probe_9635";
+    const res = kernel.applyCompression({
+        messages: structuredClone(foldSrc) as never,
+        state: structuredClone(baseState),
+        config,
+        fold: {
+            view: structuredClone(foldSrc) as never,
+            config,
+            // Mirror production's finalizeFoldState: append the #2748 footer to
+            // every new block, plant a turn-sep id, then heal it with the #2627
+            // scrub. If the hook did NOT run before computeFoldDelta, the
+            // declaration (and the snapshot booking commits) would miss both.
+            finalize: (state) => {
+                for (const b of state.blocks) {
+                    if (b.directMessageIds.length === 0) continue;
+                    b.summary = b.summary + "\n\n[" + MARKER + "]";
+                    b.effectiveMessageIds = [...b.effectiveMessageIds, SEP];
+                }
+                scrubTurnSeparatorIds(state.blocks);
+            },
+        },
+        ranges: [{ startRef: "m00001", endRef: "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
+    });
+    assert.ok(res.fold, "the fold is declared");
+    assert.ok(res.fold.inserted.length > 0, "sanity: a carrier is declared");
+    // (1) the footer finalize appended is carried by EVERY declared carrier —
+    //     these are the exact bytes the fold booking writes to the ledger.
+    for (const ins of res.fold.inserted) {
+        const text = ins.message.text ?? "";
+        assert.ok(text.includes(MARKER),
+            "the booked carrier must carry the footer finalize appended; got: " + text.slice(0, 200));
+    }
+    // (2) the footer is in the committed state snapshot, and the #2627 scrub
+    //     inside finalize removed the planted turn-sep id from coverage.
+    for (const b of res.fold.state.blocks) {
+        if (b.directMessageIds.length === 0) continue;
+        assert.ok(b.summary.includes(MARKER),
+            "the committed state snapshot must carry the footer; block " + b.blockId + ": " + b.summary.slice(0, 200));
+        assert.ok(!b.effectiveMessageIds.includes(SEP) && !b.directMessageIds.includes(SEP),
+            "the #2627 turn-sep scrub inside finalize must remove planted sep ids; block " + b.blockId);
+    }
 });
 
 test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, and lands without the full-duplicate fault (the issue's reproduction)", { timeout: 60_000 }, () => {
