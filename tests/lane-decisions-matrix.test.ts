@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
@@ -41,6 +41,14 @@ import { closeServers } from "./server-close-guard.ts";
 // protected recent zone (same recipe as plugin-nudge-injection.test.ts).
 
 process.env.NODE_ENV = "test";
+// #9538: run the matrix on the egress plane with a REAL enabled store instead of
+// pinning BILI_ROLLOUT_EGRESS_PLANE=0. The plane's identity/ref machinery needs
+// the op-log backend (#9434 "no store, no plane"), so the store must be unified
+// full (env tier wins over any config file). Pinning the plane off would hide
+// every plane-dependent path from this matrix.
+process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 
 const root = mkdtempSync(join(tmpdir(), "bili-lane-matrix-"));
 test.after(() => rmSync(root, { recursive: true, force: true }));
@@ -60,6 +68,60 @@ interface RowOutcome {
 // surface): "acp_status" appears only in the full prompt (verified against
 // buildCompressSystemPrompt vs buildAcpTagsOnlyPrompt).
 const STANDING_MARKER = "acp_status";
+
+/** Parse the stamped anchor rid back out of a reply. Each wire carries it on a
+ *  REASONING channel: chat → reasoning_content, anthropic → thinking block,
+ *  responses → reasoning summary item, google → a thought part (#9470). */
+function parseReplyAnchor(wire: Wire, text: string): string | null {
+    let j: any;
+    try { j = JSON.parse(text); } catch { return null; }
+    const ridOf = (t: string): number | null => {
+        const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(t);
+        return m ? Number(m[1]) : null;
+    };
+    if (wire === "anthropic") {
+        for (const c of j.content ?? []) if (c?.type === "thinking") { const r = ridOf(c.thinking); if (r !== null) return String(r); }
+        return null;
+    }
+    if (wire === "responses") {
+        for (const item of j.output ?? []) if (item?.type === "reasoning")
+            for (const sm of item.summary ?? []) { const r = ridOf(sm.text); if (r !== null) return String(r); }
+        return null;
+    }
+    if (wire === "google") {
+        for (const part of j?.candidates?.[0]?.content?.parts ?? []) if (part?.thought === true) { const r = ridOf(part.text ?? ""); if (r !== null) return String(r); }
+        return null;
+    }
+    const r = ridOf(j.choices?.[0]?.message?.reasoning_content ?? "");
+    return r === null ? null : String(r);
+}
+
+/** Echo the server-issued anchor onto the LAST server-reply element of a request
+ *  body — the warm-resend identity channel #9633 requires (a full resend without
+ *  it is refused against a non-empty ledger). */
+function withEchoAnchor(body: Record<string, unknown>, wire: Wire, anchor: string): void {
+    const tag = `<bili-anchor rid="${anchor}"></bili-anchor>`;
+    const lastReply = <T extends { role?: string }>(arr: T[] | undefined, role: string): T | undefined => {
+        for (let i = (arr?.length ?? 0) - 1; i >= 0; i--) if (arr![i]!.role === role) return arr![i];
+        return undefined;
+    };
+    if (wire === "google") {
+        const el = lastReply(body["contents"] as { role?: string; parts?: { text?: string; thought?: boolean }[] }[], "model");
+        assert.ok(el, "withEchoAnchor: google body has no model element");
+        (el!.parts ??= []).push({ text: tag, thought: true });
+        return;
+    }
+    if (wire === "responses") {
+        const el = lastReply(body["input"] as { role?: string; content?: unknown }[], "assistant");
+        assert.ok(el, "withEchoAnchor: responses body has no assistant element");
+        if (Array.isArray(el!.content)) (el!.content as { text?: string }[]).push({ text: tag });
+        else el!.content = String(el!.content ?? "") + " " + tag;
+        return;
+    }
+    const el = lastReply(body["messages"] as { role?: string; content?: unknown }[], "assistant");
+    assert.ok(el, "withEchoAnchor: body has no assistant element");
+    el!.content = String(el!.content ?? "") + " " + tag;
+}
 
 function wireTools(wire: Wire, names: string[]): unknown {
     if (wire === "openai") return names.map((name) => ({ type: "function", function: { name, description: "d", parameters: { type: "object", properties: {} } } }));
@@ -108,7 +170,10 @@ async function harness(wire: Wire, lane: Lane, toolNames: string[], injectTool =
     _resetPluginStateForTest();
     resetToolRingForTest();
     _setForTest({});
-    const store = new SessionStore({ dir: join(root, "sessions"), enabled: true });
+    // A fresh DB per case: rows reuse the same x-acp-session header across wires,
+    // so a shared directory would leak ledger state between tests.
+    const storeDir = mkdtempSync(join(root, "sess-"));
+    const store = new SessionStore({ dir: join(storeDir, "sessions"), enabled: true, debounceMs: 0 });
     _setStoreForTest(store);
     const forwarded: Record<string, unknown>[] = [];
     const upstream = http.createServer((req, res) => {
@@ -145,12 +210,14 @@ async function harness(wire: Wire, lane: Lane, toolNames: string[], injectTool =
     assert(paddr && typeof paddr === "object");
     const origin = `http://127.0.0.1:${paddr.port}`;
 
-    const buildBody = (texts: string[]) => {
+    // `declared` lets a row send a DIFFERENT tool table on its first turn (the
+    // zombie row arms the surface with a bridge before the headerless round).
+    const buildBody = (texts: string[], declared: string[] = toolNames) => {
         const roles = texts.map((_, i) => (i % 2 === 0 ? "user" : "assistant"));
         if (wire === "google") {
             return {
                 contents: texts.map((text, i) => ({ role: i % 2 === 0 ? "user" : "model", parts: [{ text }] })),
-                ...(toolNames.length > 0 ? { tools: wireTools("google", toolNames) } : {}),
+                ...(declared.length > 0 ? { tools: wireTools("google", declared) } : {}),
                 generationConfig: { maxOutputTokens: 1024 },
             };
         }
@@ -158,35 +225,38 @@ async function harness(wire: Wire, lane: Lane, toolNames: string[], injectTool =
             const items = texts.map((text, i) => ({ role: roles[i], content: [{ type: i % 2 === 0 ? "input_text" : "output_text", text }] }));
             // #5527: Codex-shaped hosts (DSH pi-ai codex path) declare the model-visible
             // tools in an input[] preamble item and send NO top-level `tools` (issue shape).
-            const preamble = toolNames.length > 0 && location === "additional"
-                ? [{ type: "additional_tools", role: "developer", tools: wireTools("responses", toolNames) }]
+            const preamble = declared.length > 0 && location === "additional"
+                ? [{ type: "additional_tools", role: "developer", tools: wireTools("responses", declared) }]
                 : [];
             return {
                 model: "model-test",
                 input: [...preamble, ...items],
-                ...(toolNames.length > 0 && location !== "additional" ? { tools: wireTools("responses", toolNames) } : {}),
+                ...(declared.length > 0 && location !== "additional" ? { tools: wireTools("responses", declared) } : {}),
                 max_output_tokens: 1024, stream: false,
             };
         }
         return {
             model: "model-test",
             messages: texts.map((text, i) => ({ role: roles[i], content: text })),
-            ...(toolNames.length > 0 ? { tools: wireTools(wire, toolNames) } : {}),
+            ...(declared.length > 0 ? { tools: wireTools(wire, declared) } : {}),
             max_tokens: 64_000, stream: false,
         };
     };
     const endpoint = wire === "anthropic" ? "/v1/messages" : wire === "openai" ? "/v1/chat/completions" : wire === "responses" ? "/v1/responses" : "/v1beta/models/model-test:generateContent";
-    const send = async (texts: string[], opts?: { headerless?: boolean }) => {
+    const send = async (texts: string[], opts?: { headerless?: boolean; anchor?: string; tools?: string[] }) => {
+        const body = buildBody(texts, opts?.tools);
+        if (opts?.anchor !== undefined) withEchoAnchor(body, wire, opts.anchor);
         const r = await fetch(`${origin}/bili/${upstreamUrl}${endpoint}`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": `lane-${lane}-${toolNames.join("-") || "notools"}`, ...(lane === "proxy" || opts?.headerless ? {} : { "x-bili-plugin": lane }) },
-            body: JSON.stringify(buildBody(texts)),
+            body: JSON.stringify(body),
         });
         const bodyText = await r.text();
         assert.equal(r.status, 200, bodyText);
+        return bodyText;
     };
     const close = async () => {
-        store.cancelAll();
+        _resetStoreForTest();
         await closeServers([proxy, upstream], "lane-decisions harness");
     };
     return { send, forwarded, close };
@@ -240,7 +310,7 @@ function outcome(wire: Wire, sentCount: number, forwarded: Record<string, unknow
     return { nudge, standingPrompt: sys.includes(STANDING_MARKER) };
 }
 
-const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; teach?: number; headerlessProbe?: boolean; location?: "top" | "additional"; onlyWires?: readonly Wire[]; expect: (w: Wire) => RowOutcome }[] = [
+const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; teach?: number; headerlessProbe?: boolean; turn1Tools?: string[]; sideRequest?: boolean; location?: "top" | "additional"; onlyWires?: readonly Wire[]; expect: (w: Wire) => RowOutcome }[] = [
     { name: "omp control keeps the surface", lane: "omp", tools: [], expect: () => ({ nudge: true, standingPrompt: true }) },
     { name: "dsh no-tools drops the surface (#3177)", lane: "dsh", tools: [], expect: () => ({ nudge: false, standingPrompt: false }) },
     // #3401 FIX ROW: dsh with compress actually declared on
@@ -266,7 +336,10 @@ const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; t
     // that is NOT the omnibus and NOT compress stays a true negative
     // (#3177 preset-standard shape keeps its suppression).
     { name: "dsh single non-omnibus tool still drops the surface (precision retained)", lane: "dsh", tools: ["get_weather"], expect: () => ({ nudge: false, standingPrompt: false }) },
-    { name: "dsh acp_status-only drops the surface (named-tool precision target)", lane: "dsh", tools: ["acp_status"], expect: () => ({ nudge: false, standingPrompt: false }) },
+    // A tools-only acp_status body is a #388 SIDE request (src/server/side-request.ts
+    // isServerToolUtilityCall): the kernel never engages and the reply is relayed
+    // untouched — no booking, no egress anchor (#9538 loop after the first send).
+    { name: "dsh acp_status-only drops the surface (named-tool precision target)", lane: "dsh", tools: ["acp_status"], sideRequest: true, expect: () => ({ nudge: false, standingPrompt: false }) },
     // #5527 FIX ROWS (dsh, responses wire only): DSH's pi-ai codex path declares
     // the model-visible bili tools in an input[].type==="additional_tools"
     // preamble item and sends NO top-level `tools` — top-level-only observation
@@ -320,7 +393,10 @@ const ROWS: { name: string; lane: Lane; tools: string[]; injectTool?: boolean; t
     // degrade-to-proxy never fired (issue2155-self-heal red on master). A
     // headerless plugin-bound round keeps the surface ON; the #4344 silent
     // bridge (header PRESENT, tools empty — row above) keeps going silent.
-    { name: "zcode headerless zombie round keeps the surface (#2155 probe must stay armed)", lane: "zcode", tools: [], headerlessProbe: true, expect: () => ({ nudge: true, standingPrompt: true }) },
+    // #9538 egress: the head is sticky once established (#9376/#9275 — an omission
+    // turn never re-books), so the first turn must carry the bridge for the head to
+    // BE the standing prompt; the headerless round then keeps it (nudge is per-turn).
+    { name: "zcode headerless zombie round keeps the surface (#2155 probe must stay armed)", lane: "zcode", tools: [], headerlessProbe: true, turn1Tools: ["compress", "get_weather"], expect: () => ({ nudge: true, standingPrompt: true }) },
     // Dialect reachability is lane-independent: any host-scoped lane whose
     // wire carries the MCP-prefixed compress reads reachable, same as #3401's
     // bare-name observation on dsh.
@@ -338,8 +414,21 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as const) {
         test(`lane matrix [${wire}] ${row.name}`, { timeout: 60_000 }, async () => {
             const h = await harness(wire, row.lane, row.tools, row.injectTool, row.teach, row.location);
             try {
-                await h.send(["hello"]);                 // teach usage 50k / 64k = 78%
-                await h.send(historyTexts(), { headerless: row.headerlessProbe === true });            // arm the nudge
+                // #9538 egress mode: the session's first turn books the whole
+                // history (bootstrap against an empty ledger); the reply teaches
+                // usage 50k / 64k = 78%. The warm resend then echoes the anchor
+                // the server stamped onto that reply (#9633): the ledger prefix
+                // is served from the op-log, the new trailing turn is the delta.
+                const firstReply = await h.send(historyTexts(), { tools: row.turn1Tools });
+                const anchor = parseReplyAnchor(wire, firstReply);
+                if (row.sideRequest === true) {
+                    // Side requests are relayed verbatim (no kernel turn, no booking),
+                    // so nothing stamped an anchor and there is none to echo.
+                    assert.equal(anchor, null, `${wire}: a #388 side request reply must not carry an anchor`);
+                } else {
+                    assert.ok(anchor !== null, `${wire}: first reply must carry the egress anchor (#9633)`);
+                }
+                await h.send([...historyTexts(), "answer", "go on"], { headerless: row.headerlessProbe === true, ...(anchor === null ? {} : { anchor }) }); // arm the nudge
                 assert.equal(h.forwarded.length, 2, "both turns forwarded");
                 const got = outcome(wire, historyTexts().length, h.forwarded[1]!);
                 const want = row.expect(wire);
