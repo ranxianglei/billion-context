@@ -37,6 +37,25 @@ function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: num
     egressAppendTurn(db, sid, ops, nowMs, { baseSeq: Number(mx.mx) || 0 });
 }
 
+// #9648: booked rows carry the #9612 write nonce (_wn) — a per-write random
+// bookkeeping marker, not content. Owner ruling: _wn is intentional, so strip
+// it in content comparisons (an expectation can't hardcode a random nonce).
+const stripWriteNonce = (bytes: string): string => {
+    let o: unknown;
+    try {
+        o = JSON.parse(bytes);
+    } catch {
+        return bytes; // non-JSON bytes (e.g. the system row's raw systemText, rid 0 — stampEgressWriteNonce skips it, so no _wn) carry no nonce
+    }
+    if (o !== null && typeof o === "object" && !Array.isArray(o)) delete (o as Record<string, unknown>)._wn;
+    return JSON.stringify(o);
+};
+const stripMsgWriteNonce = (m: Record<string, unknown>): Record<string, unknown> => {
+    const o = { ...m };
+    if (Object.hasOwn(o, "_wn")) delete o._wn;
+    return o;
+};
+
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = mkdtempSync(join(tmpdir(), "bili-egress-lifecycle-hermetic-"));
 process.env.BILI_CONFIG_FILE = join(hermetic, "no-config.json");
@@ -67,7 +86,7 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
         assert.ok(view.every((r) => typeof r.bytes === "string" && r.bytes.length > 0), "every row carries its bytes inline");
         const rebuilt = rebuildCoreFromLog(view);
         assert.ok(rebuilt !== null, "the in-turn view rebuilds");
-        assert.equal(JSON.stringify(rebuilt), JSON.stringify([
+        assert.equal(JSON.stringify(rebuilt.map((m) => stripMsgWriteNonce(m as unknown as Record<string, unknown>))), JSON.stringify([
             { id: "m1", role: "user", contentType: "text", text: `<acp dir="req" tokens="2" type="text">m00001</acp>\nalpha` },
             { id: "m2", role: "user", contentType: "text", text: `<acp dir="req" tokens="1" type="text">m00002</acp>\nbeta` },
             { id: "m1", role: "user", contentType: "text", text: `<acp dir="req" tokens="2" type="text">m00003</acp>\nalpha` },
@@ -80,7 +99,7 @@ test("recording is content-table-free: rows carry bytes, content stays empty, re
 
         // the replayed (table) view is byte-equal to the in-turn view
         const fromTable = egressStateView(db, sid);
-        assert.deepEqual(fromTable.map((r) => [r.msgid, r.bytes]), view.map((r) => [r.msgid, r.bytes]), "table replay is byte-equal");
+        assert.deepEqual(fromTable.map((r) => [r.msgid, stripWriteNonce(r.bytes)]), view.map((r) => [r.msgid, stripWriteNonce(r.bytes)]), "table replay is byte-equal");
 
         // THE self-containment claim: three turns of recording + fold +
         // edit appended NOTHING to the content table.
@@ -115,7 +134,7 @@ test("deleteSession cascades egress_state/egress_flow (plain rows, no CAS to rel
         assert.equal(count("egress_state"), 1, "the state plane is materialized — the live rows only (7773)");
         const v = egressStateView(db, sid);
         assert.deepEqual(v.map((r) => r.msgid), ["m2"]);
-        assert.equal(v[0].bytes, '{"id":"m2","role":"user","text":"beta!"}', "the +U replaced the bytes in place");
+        assert.equal(stripWriteNonce(v[0].bytes), '{"id":"m2","role":"user","text":"beta!"}', "the +U replaced the bytes in place");
 
         store.deleteSession(sid);
 

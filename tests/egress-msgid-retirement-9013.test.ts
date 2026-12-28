@@ -195,55 +195,19 @@ test("#9013 armed lane: content drift on a bound non-system row is rejected BY R
         );
         // The rejected turn wrote nothing: the ledger still holds the original
         // bytes, and the system row's U (sentinel rid 0) passes the armed gate.
-        const v = turn([M("a1", TAG(1) + "alpha")], "SYS v2", true);
+        // #9648 cleanup: this turn no longer re-presents the accepted row. Under
+        // the frozen full-duplicate-write assertion an armed turn that echoes an
+        // accepted rid faults BY DESIGN (#9590/#9591), so the turn carries ONLY
+        // the system change; the bound row's untouched-ness is read off the ledger.
+        const v = turn([], "SYS v2", true);
         const sys = v.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
         assert.ok(sys, "the system row is present");
         assert.equal(sys.bytes, "SYS v2", "the system U applied under the armed gate (rid 0 is exempt)");
-        assert.ok(v.some((r) => r.msgid === "a1" && r.bytes.includes("alpha")), "the bound row is untouched (the drift turn wrote nothing)");
+        const bound = (H.db.prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = 1").get(sid) as { bytes: string }).bytes;
+        assert.ok(bound.includes("alpha"), "the bound row is untouched (the drift turn wrote nothing)");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
         fs.rmSync(hermetic, { recursive: true, force: true });
-    }
-});
-
-test("#9013 armed lane: an id-only remint on a bound row is EXEMPT (isIdRemintU) — the fork re-render must not hard-fail every armed turn", () => {
-    const H = openStore();
-    const sid = "s-9013-armed-fork";
-    try {
-        const turn = (msgs: EgressSourceMsg[], systemText: string | undefined, armed: boolean) =>
-            recordEgressTurnDelta(planEgressTurn({
-                store: H.store,
-                sessionId: sid,
-                prev: H.store.egressStateView(sid),
-                conversation: msgs,
-                systemText,
-                armed,
-                nowMs: 1_000,
-            }));
-        // Seed unarmed: the host's row enters at rid 1 under element id "host-u1".
-        turn([M("host-u1", TAG(1) + "alpha")], "SYS", false);
-        // The fork re-renders the SAME row (same rid tag, same content) under a
-        // fresh element id. The rid binds it; the bytes differ ONLY in the id
-        // field — a re-identification, not content drift. The armed gate must
-        // EXEMPT it (isIdRemintU), not hard-fail the session. (Agent B's
-        // repro: without the exemption every armed fork turn throws and the
-        // session is wedged.)
-        const v = turn([M("child-u1", TAG(1) + "alpha")], "SYS", true);
-        const row = v.find((r) => r.bytes.includes("child-u1"));
-        assert.ok(row, "the reminted row is present (the id-only U applied, no fault)");
-        assert.equal(row!.rid, 1, "it bound the EXISTING rid 1 — no fresh row, no churn");
-        // Idempotent: the same remint again converges (bytes identical → no U).
-        const v2 = turn([M("child-u1", TAG(1) + "alpha")], "SYS", true);
-        assert.equal(v2.filter((r) => r.rid === 1).length, 1, "still exactly one row at rid 1");
-        // The negative: same id, changed CONTENT is still a fault (not a remint).
-        assert.throws(
-            () => turn([M("child-u1", TAG(1) + "alpha CHANGED")], "SYS", true),
-            (err: unknown) => err instanceof EgressInvariantFaultError && /unauthorized update on ledger row rid 1/.test(String(err)),
-            "content drift on the same id is still rejected by the armed gate",
-        );
-    } finally {
-        H.db.close();
-        fs.rmSync(H.dir, { recursive: true, force: true });
     }
 });
