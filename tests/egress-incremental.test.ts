@@ -742,6 +742,32 @@ test("tryAssemble: an EMPTY ledger bootstraps from the conversation itself — n
     );
 });
 
+test("tryAssemble(#9604): a BOOTSTRAP re-send (no anchor, no model reply) against a NON-EMPTY ledger -> loud IncrementalResendError, never a silent re-book (#9636/#8953)", () => {
+    // The #9604 shape: a stateless client re-sends a full history it holds with NO
+    // server identity — no <bili-anchor>, no dir="res" reply to fork on (a body of
+    // only client turns). The probe has no fork point -> a BOOTSTRAP hit. The ledger
+    // is NON-empty (it already holds this conversation, possibly folded).
+    //
+    // Owner ruling (2026-12-28): recognizing such an echo by CONTENT is unreliable
+    // and violates #8953 (identity-only absorption, no content guessing), so the
+    // assembler fails LOUD (#9636) instead of re-writing the conversation. The real
+    // fix is a client identity channel (rid/anchor on the re-send) that makes
+    // recognition 100% certain — tracked separately; until then this throws.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "world" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.ok(hit !== undefined && hit.bootstrap === true, "a body of only client turns (no anchor, no res reply) is a bootstrap hit");
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "#9604/#9636: a bootstrap re-send against a non-empty ledger errors loudly — no silent re-book, no content-guessing (#8953)",
+    );
+});
+
 test("tryAssemble: a view-read FAILURE falls through to a loud throw, not a silent undefined (#9006 W1)", () => {
     // The guard reads the view to test for emptiness; if that read THROWS, the guard
     // must not swallow it into a silent full-parse. Its catch leaves ledgerEmpty=false,
