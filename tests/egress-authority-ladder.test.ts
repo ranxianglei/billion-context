@@ -436,7 +436,12 @@ test("egress-lane-io: an interleaved insert has no contiguous suffix — boundar
 // positive direction proves an armed+swapped+contiguous turn is eligible, the
 // negative directions prove each single conjunct flipping it off keeps the full
 // pass. egTailFrom=0 (whole view fresh) stays eligible and degenerates to a
-// full input.
+// full input. NOTE (#9605): the snapshotRenderTailStart conjunct no longer has
+// a live trigger under the egress plane — the D-lane render stands down there
+// (snapshot-render.ts maybeSnapshotView), so the marker is never set on an
+// egress turn. The conjunct is retained as a DEFENSIVE PIN (a future renderer
+// re-introducing a synthetic anchor still falls back to full), and the gate
+// function itself still honors all four.
 test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing, both directions (#9160)", () => {
     const base = { egressArmed: true, egressSwapApplied: true, egTailFrom: 2, snapshotRenderTailStart: undefined };
     // positive: armed + swapped + contiguous boundary + no D-lane render.

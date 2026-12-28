@@ -587,7 +587,14 @@ export function resolveEgressAuthority(args: {
  *    suffix. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
  *    to a full input;
  *  - snapshotRenderTailStart === undefined: a D-lane render rewrote the view
- *    with a synthetic summary anchor — no clean boundary, stay full.
+ *    with a synthetic summary anchor — no clean boundary, stay full. NOTE
+ *    (#9605): this conjunct no longer has a live trigger under the egress
+ *    plane — the D-lane render STANDS DOWN there (snapshot-render.ts
+ *    maybeSnapshotView), so the marker is never set on an egress turn. It is
+ *    retained as a DEFENSIVE PIN: the gate is a pure function tested in both
+ *    directions (egress-authority-ladder.test.ts), and any future renderer that
+ *    re-introduces a synthetic anchor still falls back to the full pass rather
+ *    than corrupting the boundary.
  */
 export function egressIncrementalPassEligible(args: {
     egressArmed: boolean;
