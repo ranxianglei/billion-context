@@ -60,7 +60,7 @@ import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { withoutTurnSeparators } from "../turn-separator.js";
+import { withoutTurnSeparators, isFoldCarrierId } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
@@ -574,7 +574,7 @@ export function resolveEgressAuthority(args: {
     // structural identity), so this is precisely the set the loop missed; it
     // keeps the kernel's stillPresent signal-② alive across a pruned resend.
     for (const b of base) {
-        if (b.id?.startsWith("acp_summary")) swapped.push(b);
+        if (isFoldCarrierId(b.id)) swapped.push(b);
     }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
     // #9606: the two flavors of -1, told apart AT the swap layer. tailFrom < 0
