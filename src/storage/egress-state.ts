@@ -283,7 +283,14 @@ export interface EgressViewRow {
     /** 2026-11-29 (owner ruling): the op_seq of the flow op that produced
      *  this row's current content at this point in history (its I, or the
      *  latest U applied to it). Present on rows coming from the store
-     *  (state table / flow replay); absent on in-memory diff inputs. */
+     *  (state table / flow replay); absent on in-memory diff inputs.
+     *  2026-12-28 (#9668, confirmed not-a-bug): the view the write seam
+     *  returns is a projection AT BOOKING TIME — replayed from the base
+     *  store read before the batch's op_seqs are assigned, so a U row's
+     *  opSeq there is the base read's pointer, never the sequence the
+     *  write just booked. The authoritative post-write pointer lives in
+     *  egress_state.op_seq (read back via egressStateView); view
+     *  comparisons exclude opSeq (tests/egress-state.test.ts `norm`). */
     opSeq?: number;
     /** #8774: the row's SOURCE DIRECTION, decided at record time — "req"
      *  (the client sent the row) or "res" (the server capture path generated
