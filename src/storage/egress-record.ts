@@ -47,7 +47,7 @@
  * corrupted/truncated log).
  */
 
-import { buildFoldOps, buildCreateReanchorOps, buildReconcileOps, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
+import { buildFoldOps, buildCreateReanchorOps, buildReconcileOps, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp, type EgressFlowRowBytes } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -712,19 +712,6 @@ export function buildEgressViewRows(
 }
 
 /** The storage seam (UnifiedStore today; keeps the recorder testable). */
-/** #9604: one flow row as the echo-slot reader needs it — the lean projection
- *  of EgressViewRow that EgressOpLogStore.egressFlowRowsByRids returns. No
- *  msgid/tokens/opSeq: the flow carries no tokens column (they ride the I
- *  payload) and U rows write NULL msgid (#9013 — the rid IS the address). */
-export interface EgressFlowRowBytes {
-    rid: number;
-    /** INT ordinal for a split element's part (#8098); null = unsplit. */
-    partNum: number | null;
-    type: string;
-    /** The row's self-contained core JSON (ruling 7439-1). */
-    bytes: string;
-}
-
 export interface EgressOpLogStore {
     /** Record one turn: guarded, validated, appended, applied to the
      *  materialized live view — in ONE transaction (see egressAppendTurn).
@@ -761,7 +748,7 @@ export interface EgressOpLogStore {
      *  so the swap can rebuild them and recognise a stateless client's fold
      *  echo (a full-history resend) without any content guessing. I/U rows
      *  only (D rows carry NULL rid), last-write-wins by op_seq (a U edits its
-     *  row in place), rid then part_num ascending; unknown rids come back
+     *  row in place), rid ascending (partNum is a carried attribute, not a sort key); unknown rids come back
      *  absent. Optional: a shim without it keeps live-only pairing (the
      *  production UnifiedStore implements it). */
     egressFlowRowsByRids?(sessionId: string, rids: readonly number[]): EgressFlowRowBytes[];

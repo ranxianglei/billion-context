@@ -336,6 +336,57 @@ export function egressRowHighWater(db: SqliteDatabase, sessionId: string): numbe
     return Number(row?.n) || 0;
 }
 
+/** #9604: one flow row as the echo-slot reader needs it — the lean projection
+ *  of EgressViewRow that egressFlowRowsByRids returns. No msgid/tokens/opSeq:
+ *  the flow carries no tokens column (they ride the I payload) and U rows write
+ *  NULL msgid (#9013 — the rid IS the address). */
+export interface EgressFlowRowBytes {
+    rid: number;
+    /** INT ordinal for a split element's part (#8098); null = unsplit. */
+    partNum: number | null;
+    type: string;
+    /** The row's self-contained core JSON (ruling 7439-1). */
+    bytes: string;
+}
+
+/** #9604: the last-written bytes per rid from the append-only flow — the
+ *  fold-retired rows' echo slots ("pruned ≠ gone", #8378). I/U rows only
+ *  (D rows carry NULL rid), last-write-wins by op_seq (a U edits its row in
+ *  place), rid ascending; unknown rids absent. Dedup is keyed by RID ALONE —
+ *  the rid is the sole address (#9013) and the frontier is dense/monotonic
+ *  with exactly one I row per rid, so keying by rid+part_num would split a
+ *  U-edited split part (I part_num=N vs U part_num NULL) into two echo slots
+ *  (#9604 review F1). Chunked IN lists (the (session_id, rid) index serves
+ *  each value). tokens are not carried — the flow has no tokens column. */
+export function egressFlowRowsByRids(db: SqliteDatabase, sessionId: string, rids: readonly number[]): EgressFlowRowBytes[] {
+    const unique = [...new Set(rids)].filter((rid) => Number.isInteger(rid) && rid > 0);
+    if (unique.length === 0) return [];
+    const wanted = new Set(unique);
+    const byKey = new Map<number, EgressFlowRowBytes>();
+    const CHUNK = 500;
+    for (let i = 0; i < unique.length; i += CHUNK) {
+        const chunk = unique.slice(i, i + CHUNK);
+        const ph = chunk.map(() => "?").join(",");
+        const rows = db
+            .prepare(`SELECT rid, part_num, type, bytes, op_seq FROM egress_flow
+               WHERE session_id = ? AND rid IN (${ph}) AND row_type IN ('I', 'U')
+               ORDER BY op_seq ASC`)
+            .all(sessionId, ...chunk) as { rid: number; part_num: number | null; type: string | null; bytes: string | null; op_seq: number }[];
+        for (const r of rows) {
+            if (!wanted.has(r.rid) || typeof r.bytes !== "string" || r.bytes.length === 0) continue;
+            // ASC scan + overwrite = last-write-wins by op_seq: a U edits
+            // its row in place; the newest write is the row's current bytes.
+            // Keyed by rid ALONE (one I per rid — #9013): a U row carries
+            // part_num NULL ("the rid is the sole address"), so keying by
+            // rid+part_num would leave the I row's slot behind and return a
+            // DUPLICATE echo slot for the same rid (#9604 review F1).
+            // partNum lives only on the I row — carry it forward.
+            const prior = byKey.get(r.rid);
+            byKey.set(r.rid, { rid: r.rid, partNum: r.part_num ?? prior?.partNum ?? null, type: r.type ?? "text", bytes: r.bytes });
+        }
+    }
+    return [...byKey.values()].sort((a, b) => a.rid - b.rid);
+}
 function nextSeqs(db: SqliteDatabase, sessionId: string): { opSeq: number } {
     // egress_flow is the record and a superset of egress_state after every
     // turn, so the flow's MAX(op_seq) IS the session's page cursor: op_seq

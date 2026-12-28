@@ -247,17 +247,15 @@ test("#9604-1: idless full resend after fold does not re-record covered content 
         const reqAfterFold = reqRows(viewFold);
 
         // Turn 2: the SAME whole history resent (the stateless protocol).
-        // A PURE echo — zero fresh rows. The clean 200 no-op for a zero-fresh
-        // resend is #9606's scope (split the two -1s: pure-resend vs
-        // misalignment). #9604 pins the rule-0 invariant instead: the fold
-        // echo is identified and NEVER silently re-recorded. Today the full
-        // pass re-emits the bound seeds, the frozen dup-write assertion
-        // rejects the full-mode re-write, and the turn fails loudly with the
-        // ledger rolled back. Before this fix the same resend silently
-        // full-wrote the folded rows (200 + duplicates). The assertions below
-        // hold under EITHER outcome (loud fault now, clean no-op after #9606).
+        // A PURE echo — zero fresh rows. #9604 identifies the fold echoes and
+        // drops them at the swap; #9606 (merged) then makes the zero-fresh
+        // outcome a clean 200 no-op at the record leg (the two -1s split:
+        // pure-resend vs misalignment). Before this fix the same resend
+        // silently full-wrote the folded rows (200 + duplicates). Now the fold
+        // echo is NEVER re-recorded (the rule-0 invariant #9604 pins) AND the
+        // turn succeeds cleanly — no silent write, no loud fault.
         const r2 = await post(history12());
-        await r2.text();
+        assert.equal(r2.status, 200, `pure echo resend must be a clean no-op (200), not a silent full write nor a loud fault -> ${r2.status}: ${(await r2.text()).slice(0, 300)}`);
 
         const viewT2 = st.egressStateView(conv) as ViewRow[];
         for (const m of retired) {
@@ -300,12 +298,12 @@ test("#9604-2: tagged echo of the folded history records nothing new", { timeout
         // stamped on the wire (verbatim echo — the real-client shape).
         const rids = refIds.map((r) => parseInt(r.slice(1), 10));
         const tagged = history12().map((m, i) => ({ role: m.role, content: TAG(rids[i]!) + m.content }));
-        // Pure echo (zero fresh rows) — same #9604/#9606 boundary as #9604-1:
-        // #9604 pins the no-silent-re-record invariant; #9606 owns the clean
-        // 200 no-op. Status is deliberately not pinned (loud fault now, clean
-        // no-op after #9606); the ledger assertions below hold either way.
+        // Pure echo (zero fresh rows) — same shape as #9604-1: #9604 drops the
+        // fold echoes at the swap; #9606 (merged) makes the zero-fresh outcome
+        // a clean 200 no-op. The tagged echo records nothing new and the turn
+        // succeeds (no silent write, no loud fault).
         const r2 = await post(tagged);
-        await r2.text();
+        assert.equal(r2.status, 200, `tagged echo resend must be a clean no-op (200) -> ${r2.status}: ${(await r2.text()).slice(0, 300)}`);
 
         const viewT2 = st.egressStateView(conv) as ViewRow[];
         for (const m of retired) {

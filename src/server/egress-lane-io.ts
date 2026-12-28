@@ -364,9 +364,8 @@ function egressFoldEchoSlots(args: {
     sessionId: string;
     st: EgressOpLogStore;
     swapBaseView: readonly EgressViewRow[];
-    log: LaneLog;
 }): Array<{ rid: number; msg: BiliMessage }> {
-    const { sessionId, st, swapBaseView, log } = args;
+    const { sessionId, st, swapBaseView } = args;
     if (typeof st.egressBlockView !== "function" || typeof st.egressFlowRowsByRids !== "function") return [];
     const blocks = st.egressBlockView(sessionId);
     if (blocks.size === 0) return [];
@@ -390,12 +389,16 @@ function egressFoldEchoSlots(args: {
     const nonSystem = rows.filter((r) => r.type !== "system");
     const msgs = rebuildCoreFromLog(nonSystem.map((r) => ({ rid: r.rid, msgid: "", tokens: 0, type: r.type, bytes: r.bytes })));
     if (msgs === null) {
-        // Unreachable in practice: the serving read's twin check throws loud on
-        // flow corruption before this point (recoverEgressBase replays the same
-        // flow). Loud, not silent — but a retired row's bytes must never block
-        // a turn, so the pairing degrades to live-only with the warning.
-        log("warn", `[${sessionId}] egress: a fold-retired row's flow bytes will not rebuild — echo slots skipped this turn (#9604 stays live-only pairing)`);
-        return [];
+        // Rule 0: a fold-retired row whose flow bytes will not rebuild is
+        // corruption — fail LOUD, never degrade to live-only pairing. Live-only
+        // pairing is exactly the pre-#9604 behaviour that mis-pairs echoes
+        // across the fold gap and silently re-writes folded content under NEW
+        // rids (the frozen dup-write gate catches rewrites of EXISTING rids, not
+        // births). The serving twin check does NOT cover this: assertStateTwinOfFlow
+        // validates the state->flow direction, and retired rows live ONLY in the
+        // flow (the fold removed them from egress_state), so corrupt retired bytes
+        // pass it. Degrading here would re-enable the very bug #9604 removes.
+        throw new EgressStateCorruptError(sessionId, "a fold-retired row's flow bytes will not rebuild — refusing live-only pairing, which would silently re-write folded content (#9604)");
     }
     return nonSystem.map((r, i) => ({ rid: r.rid, msg: msgs[i]! }));
 }
@@ -583,7 +586,7 @@ export function resolveEgressAuthority(args: {
     // of falling to the tail. No fold (or a shim store without the reads) =>
     // no echo slots => rid-ascending live slots == view order == the old
     // arrival-order pairing, byte for byte.
-    const echoSlots = egressFoldEchoSlots({ sessionId, st, swapBaseView, log });
+    const echoSlots = egressFoldEchoSlots({ sessionId, st, swapBaseView });
     type PairSlot = { rid: number; live: boolean; msg: BiliMessage };
     const slotsByKey = new Map<string, PairSlot[]>();
     const addSlot = (key: string | undefined, slot: PairSlot): void => {
@@ -596,7 +599,15 @@ export function resolveEgressAuthority(args: {
     // (rebuildCoreFromLog emits exactly one message per non-system row, in
     // order — rebuildCoreForExport relies on the same zip).
     const liveRows = swapBaseView.filter((r) => r.type !== "system");
-    for (let i = 0; i < base.length; i++) addSlot(baseKeys[i], { rid: liveRows[i]?.rid ?? 0, live: true, msg: base[i]! });
+    for (let i = 0; i < base.length; i++) {
+        const liveRid = liveRows[i]?.rid;
+        // Non-system view rows always carry their rid (the egress identity,
+        // dense one-shot). A missing rid here is a contract violation — fail
+        // loud, never silently sort a live slot onto rid 0 (the system rid)
+        // and mis-pair the echoes against the wrong live rows.
+        if (liveRid === undefined) throw new EgressInvariantFaultError(`live view row ${i} carries no rid on session ${sessionId} — cannot pair fold echoes (#9604)`);
+        addSlot(baseKeys[i], { rid: liveRid, live: true, msg: base[i]! });
+    }
     // Echo slots: keys computed on the retired batch as a whole
     // (biliStructKeys' split detection is batch-scoped).
     const echoKeys = biliStructKeys(echoSlots.map((s) => s.msg));
