@@ -235,6 +235,14 @@ export interface ApplyCompressionInput {
   state: CompressionState;
   config: Config;
   protectedMessageIds?: Set<string>;
+  /** #9635: fold-declaration driver. When set, applyCompression computes the
+   *  fold delta (deletedIds/inserted/updated/reasoningBlankRefs) over `view`
+   *  with `config` and exposes it on the result's `fold` field — the host's
+   *  fold booking consumes the declaration instead of re-running the fold
+   *  pipeline itself. `view` MUST be the ledger view the booking books against
+   *  (the egress fold source), so every declared id resolves to a ledger row.
+   *  Block creation is unaffected — it always runs over `messages`. */
+  fold?: { view: CoreMessage[]; config: Config };
 }
 
 /**
@@ -1092,6 +1100,19 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state.viewLatches = undefined;
     }
 
+    // #9635: expose the fold declaration. Computed over the ledger view
+    // (input.fold.view) with the fold config, AFTER every state mutation of
+    // this call has landed — so the declaration describes the committed fold.
+    // computeFoldDelta deep-clones the state (syncBlocks), so the returned
+    // `state` (block-creating) is not mutated. tokenCount is unused by the
+    // fold pipeline's nodes (reconcile/syncBlocks/prune/preTransformSnapshot/
+    // reasoningBlank/hideCompressCalls/viewLatch) — 0 is exact; no host input
+    // needed. Only when a fold was actually committed (blocksCreated > 0).
+    const fold =
+      input.fold && blocksCreated > 0
+        ? computeFoldDelta({ messages: input.fold.view, state, config: input.fold.config, tokenCount: 0 })
+        : undefined;
+
     return {
       state,
       result: {
@@ -1106,6 +1127,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         // success-shaped receipt instead of "FAILED: no blocks created".
         ...(blocksCreated === 0 && errors.length === 0 ? { noop: true } : {}),
       },
+      ...(fold ? { fold } : {}),
     };
   }
 

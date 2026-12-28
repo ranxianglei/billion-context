@@ -3,7 +3,7 @@ import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRang
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
-import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { type Session, cacheBlockContent, effectiveConfig, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
@@ -20,7 +20,7 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
-import { bookEgressCompressFold } from "./egress-fold-booking.js";
+import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 
@@ -1570,11 +1570,38 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         return compressResult(`[Compression FAILED: the summary for ${detail} is byte-identical to a display stub currently visible in your history — a ~200-char truncated preview of an already-stored summary, NOT a complete summary. Accepting it would fold those ranges under a fragment and lose everything after the cut (when re-folding the same block, silently shrink its stored summary). Nothing was compressed. Do NOT re-issue the fragment: first restore what you need to summarize (decompress the source block(s), or search_context), then re-issue the compress call with a fresh, complete summary covering the range's key information.${guard}${loopGuard}]`, "refused", 0, "stub-resubmission");
     }
     try {
+        // #9635: the egress fold source (ledger view) — computed ONCE here and
+        // handed to applyCompression as the declaration view (the 'fold' input),
+        // then to the fold booking below. The declaration's ids must live in the
+        // ledger space so every one resolves to a booked row; block creation
+        // still runs on 'messages' (the protection domain is untouched).
+        // Non-egress sessions get no fold view and thus no declaration.
+        const foldSrc = ctx.session.metadata.egressAuthority === true
+            ? egressOpLogSource(ctx.session)
+            : null;
+        // #9176/#9235: the fold-time config — egress plane declared from the
+        // SESSION stamp, plus the per-turn reasoning-blank override. Same config
+        // the fold booking used to build inline before the declaration moved here.
+        const foldReasoningBlank = ctx.session.metadata.reasoningBlank as
+            | { enabled?: boolean; threshold?: number; tail?: boolean }
+            | undefined;
         const res = ctx.core.applyCompression({
             ranges,
             messages: ctx.compressMessages ?? ctx.messages,
             state: ctx.session.state,
             config: ctx.config,
+            ...(foldSrc !== null && foldSrc.length > 0
+                ? {
+                    fold: {
+                        view: foldSrc,
+                        config: {
+                            ...effectiveConfig(ctx.session, ctx.config),
+                            egressPlaneOn: true,
+                            ...(foldReasoningBlank !== undefined ? { reasoningBlank: foldReasoningBlank } : {}),
+                        },
+                    },
+                }
+                : {}),
         });
         const beforeIds = new Set(ctx.session.state.blocks.map((b) => b.blockId));
         const beforeSummaries = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b.summary] as const));
@@ -2139,8 +2166,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 });
                 msg = bookEgressCompressFold({
                     session: ctx.session,
-                    config: ctx.config,
-                    core: ctx.core,
+                    foldSrc,
+                    fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
                 });

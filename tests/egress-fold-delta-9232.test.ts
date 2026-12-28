@@ -17,6 +17,11 @@
  * the provenance exemptions, the exclusion-survival edge (#9570: an excluded
  * row is NOT retired — absence is not a declaration), and the state
  * parity of computeFoldDelta vs the re-render it replaces.
+ *
+ * #9635 (B step): the declaration is no longer produced by the booking calling
+ * computeFoldDelta — applyCompression now exposes it (input.fold drives the
+ * declaration, computed over the LEDGER view). This file drives the declaration
+ * through applyCompression (the production shape), not computeFoldDelta directly.
  */
 
 import { test } from "node:test";
@@ -140,15 +145,19 @@ function setup(scenario: "plain" | "reasoning") {
         messages: foldSrc as never,
         state: t1.state,
         config,
+        // #9635: the fold declaration is computed over the LEDGER view (foldSrc) —
+        // the same view the booking books against — and exposed on the result.
+        fold: { view: foldSrc as never, config },
         ranges: [{ startRef: "m00001", endRef: scenario === "reasoning" ? "m00003" : "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
     });
     assert.ok((res.result.blocksCreated ?? 0) > 0, "the fold created a block");
-    return { st, sid, SYSTEM, config, foldSrc, foldState: res.state, prevView };
+    assert.ok(res.fold, "applyCompression exposes the fold declaration");
+    return { st, sid, SYSTEM, config, foldSrc, foldState: res.state, fold: res.fold!, prevView };
 }
 
 test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, and lands without the full-duplicate fault (the issue's reproduction)", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("plain");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
+    const { st, sid, SYSTEM, config, foldSrc, foldState, fold, prevView } = setup("plain");
+    const delta = fold;
     // Path A — the OLD fold booking's product: full re-render + full view diff.
     const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
     const highWater = st.egressStateMaxRid?.(sid) ?? 0;
@@ -197,8 +206,8 @@ test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, a
 });
 
 test("#9232-2: the reasoning-blank U lands via provenance; without the declaration the armed U-gate faults (atomic)", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("reasoning");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
+    const { st, sid, SYSTEM, config, foldSrc, foldState, fold, prevView } = setup("reasoning");
+    const delta = fold;
     const rids = reasoningBlankRidsFromRefs(delta.reasoningBlankRefs);
     assert.ok(rids && rids.size > 0, "the blank declaration is present");
     const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
@@ -272,7 +281,7 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
 });
 
 test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) SURVIVES the fold — absence is not retirement, only explicit deletedIds declarations retire", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("plain");
+    const { st, sid, SYSTEM, foldSrc, foldState, fold, prevView } = setup("plain");
     // A stray client-id row lands AFTER the wire turn: no r<rid> kernel id →
     // egressOpLogSource drops it from foldSrc → the kernel declares NOTHING
     // about it. #9570: the old path retired it by absence from the re-rendered
@@ -293,7 +302,7 @@ test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded)
     const prevView2 = st.egressStateView(sid);
     const stray = prevView2.find((r) => r.msgid === "c9");
     assert.ok(stray, "the stray row is in the view");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
+    const delta = fold;
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
         prev: prevView2,
@@ -323,8 +332,8 @@ test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded)
 
 test("#9232-5: computeFoldDelta commits the SAME structural state surface the re-render it replaces committed (#9621: advisory nudge stamps ride through)", { timeout: 60_000 }, () => {
     for (const scenario of ["plain", "reasoning"] as const) {
-        const { config, foldSrc, foldState } = setup(scenario);
-        const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
+        const { config, foldSrc, foldState, fold } = setup(scenario);
+        const delta = fold;
         const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
         // #9621: computeFoldDelta does NOT run the advisory nudge scan (the
         // "full recompute" the fold must drop), so state.nudge RIDES THROUGH
@@ -412,8 +421,8 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
 });
 
 test("#9362: the fold declares EVERY reasoning rid it carries — a reasoning U the blank declaration missed still lands (the birth-without-D leak closed)", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState } = setup("reasoning");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
+    const { st, sid, SYSTEM, config, foldSrc, foldState, fold } = setup("reasoning");
+    const delta = fold;
     // The reasoning row survives the fold in `updated` with changed (blanked) bytes.
     const reasoningUpdated = delta.updated.filter((u) => u.message.contentType === "reasoning");
     assert.ok(reasoningUpdated.length > 0, "the fold delta carries the reasoning row");
@@ -448,8 +457,8 @@ test("#9362: the fold declares EVERY reasoning rid it carries — a reasoning U 
 });
 
 test("#9362 negative: the complete reasoning declaration does NOT exempt non-reasoning drift — the fold U-gate stays armed", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState } = setup("reasoning");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
+    const { st, sid, SYSTEM, config, foldSrc, foldState, fold } = setup("reasoning");
+    const delta = fold;
     const reasoningRids = foldReasoningReclaimRids(delta.reasoningBlankRefs, delta.updated);
     assert.ok(reasoningRids.size > 0, "the delta carries a reasoning rid to declare");
     // Simulate non-reasoning drift: change the bytes of a surviving TEXT row.
