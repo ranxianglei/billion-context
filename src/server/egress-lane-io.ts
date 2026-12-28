@@ -792,8 +792,9 @@ export function foldReasoningReclaimRids(
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
  *  its post-flip shape. The flipped lanes swap PRE-kernel (resolveEgress
  * Authority above), so what gets recorded is the KERNEL'S OUTPUT — and the
- * return is the stamped view the tables now hold (the lane serves it back
- * through rebuildCoreFromLog), not a core. The ladder: identity fault → 400
+ * return is the CONTENT view the write contract returns (the tables book the
+ * stamped bytes, the nonce stripped back out, #9656), served back through
+ * rebuildCoreFromLog — not a core. The ladder: identity fault → 400
  * envelope reject (the client lost its ids); invariant / corrupt /
  * concurrent-write / any other recording fault → rethrown loudly (rule 0,
  * 2026-12-22: there is NO warn-and-skip-this-turn any more — the turn's rows
