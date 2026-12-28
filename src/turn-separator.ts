@@ -60,7 +60,7 @@ export function scrubTurnSeparatorIds(
  *  `acp_summary` string checks. (The ledger-row space carries the same fact
  *  as the derived `type === "acp_summary"` tag — see buildEgressViewRows —
  *  and the swap-base ack-watermark cap matches on that row tag.) */
-export const FOLD_CARRIER_ID_PREFIX = "acp_summary";
+const FOLD_CARRIER_ID_PREFIX = "acp_summary";
 
 export function isFoldCarrierId(id: string | undefined | null): boolean {
     return typeof id === "string" && id.startsWith(FOLD_CARRIER_ID_PREFIX);
