@@ -19,8 +19,10 @@
  * incremental. The tests pinning the retired delta exemption (#9232-T1/T3 —
  * "byte-identical resends are no-ops on the delta entry") are removed with it;
  * live invariants stay pinned: T2 (drift without provenance still faults), T4
- * (incremental tail arm unchanged), T5 (view-recording entry still faults on
- * an accepted-rid rewrite).
+ * (incremental tail arm unchanged). T5 (view-recording entry still faults on
+ * an accepted-rid rewrite) is kept but is RED at base — its /full-duplicate/
+ * predicate is pre-empted by the U-gate's "unauthorized update" (the #9647
+ * _wn ghost-U family); it goes green with #9649.
  */
 
 import { test } from "node:test";

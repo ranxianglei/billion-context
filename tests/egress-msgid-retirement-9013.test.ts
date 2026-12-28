@@ -203,8 +203,12 @@ test("#9013 armed lane: content drift on a bound non-system row is rejected BY R
         const sys = v.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
         assert.ok(sys, "the system row is present");
         assert.equal(sys.bytes, "SYS v2", "the system U applied under the armed gate (rid 0 is exempt)");
-        const bound = (H.db.prepare("SELECT bytes FROM egress_flow WHERE session_id = ? AND rid = 1").get(sid) as { bytes: string }).bytes;
-        assert.ok(bound.includes("alpha"), "the bound row is untouched (the drift turn wrote nothing)");
+        // #9648 review (note 3): count U rows on the bound rid instead of reading
+        // the first row's bytes — the first row is the seed I row (always holds
+        // "alpha"), so an includes() check can't catch a ghost write. A spurious U
+        // on rid 1 would mean the rejected drift turn wrote something.
+        const uOnRid1 = (H.db.prepare("SELECT count(*) AS n FROM egress_flow WHERE session_id = ? AND rid = 1 AND row_type = 'U'").get(sid) as { n: number }).n;
+        assert.equal(uOnRid1, 0, "the rejected drift turn wrote no U on rid 1 (the bound row is untouched)");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
