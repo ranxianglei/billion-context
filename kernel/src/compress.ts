@@ -1302,32 +1302,45 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state: input.state,
       effects: {},
     };
-    // #9621: the fold's own operations, in pipeline order — NOT the turn
-    // pipeline. reconcile-live-ids keeps echoed rows addressable; sync-blocks
-    // advances survival; prune IS the fold (covered rows → carriers at their
-    // anchors); pre-transform-snapshot + view-latch refresh the view latch at
-    // this fold boundary (#3939 ⑤ — the fold is exactly where latches refresh,
-    // so this is the fold's own close-out, not a turn-pipeline concern);
-    // reasoning-blank reclaims oversized reasoning (the only survivor
-    // byte-change); hide-compress-calls retires consumed compress pairs. The
-    // advisory recommend/nudge token scans (the "full recompute" this issue
-    // names) and the gated-off absorb/filter/emergency nodes are absent.
-    const nodes: PipelineNode[] = [
-      reconcileLiveIdsNode,
-      syncBlocksNode,
-      pruneNode,
-      preTransformSnapshotNode,
-      reasoningBlankNode,
-      hideCompressCallsNode,
-      viewLatchNode,
-    ];
+    // #9621: the fold and the reasoning reclamation are TWO SEPARATE
+    // concerns, run as separate steps — the reclamation is no longer a node
+    // hidden inside the fold's node list. (The turn pipeline is still absent:
+    // the advisory recommend/nudge token scans — the "full recompute" this
+    // issue names — and the gated-off absorb/filter/emergency nodes never run.)
+    //
+    // STEP 1 — THE FOLD (the D+I product): reconcile-live-ids keeps echoed rows
+    // addressable; sync-blocks advances survival; prune IS the fold (covered
+    // rows out, carriers in at their anchors); pre-transform-snapshot stashes
+    // the pre-transform view for the latch.
+    // STEP 2 — THE REASONING RECLAMATION (the U product): a distinct concern
+    // from the fold. It blanks oversized reasoning in the folded view and
+    // declares WHICH rows it blanked (reasoningBlankRefs). It keeps its
+    // pipeline position (before the latch — applyViewLatch compares
+    // transformed.text against the pre-transform bytes, so the blank must land
+    // first) so the declared delta is unchanged.
+    // STEP 3 — THE FOLD'S CLOSE-OUT: hide-compress-calls retires consumed
+    // compress pairs; view-latch refreshes the latch at this fold boundary
+    // (#3939 ⑤ — the fold is exactly where latches refresh).
+    //
+    // runPipeline is a plain ordered fold over its node list, so splitting it
+    // into these steps is equivalent to the one list — the declared delta is
+    // byte-for-byte identical (the #9232-1 oracle pins that).
     // #462: snapshot the raw inbound ids BEFORE any node runs — same
     // discipline as processTurn (echo continuity + this pass's snapshot).
     const inboundIds = input.messages.map((m) => m.id);
-    const result = runPipeline(nodes, initial, ctx);
-    const state = finalizePassState(result.state, inboundIds);
+    const folded = runPipeline(
+      [reconcileLiveIdsNode, syncBlocksNode, pruneNode, preTransformSnapshotNode],
+      initial,
+      ctx,
+    );
+    const reclaimed = runPipeline([reasoningBlankNode], folded, ctx);
+    const closed = runPipeline([hideCompressCallsNode, viewLatchNode], reclaimed, ctx);
+    const state = finalizePassState(closed.state, inboundIds);
+    // DECLARE the delta — the #9232 shape, byte-for-byte unchanged: D = the
+    // fold's retired rows, I = the carriers it inserted, survivors declared
+    // whole (the host's ledger comparison stays the gate that picks U's).
     const inputIdSet = new Set(input.messages.map((m) => m.id));
-    const outputIdSet = new Set(result.messages.map((m) => m.id));
+    const outputIdSet = new Set(closed.messages.map((m) => m.id));
     const deletedIds: string[] = [];
     for (const id of inputIdSet) {
       if (!outputIdSet.has(id)) deletedIds.push(id);
@@ -1335,7 +1348,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     const inserted: FoldDeltaInsertion[] = [];
     const updated: FoldDeltaUpdate[] = [];
     let prevOutId: string | null = null;
-    for (const m of result.messages) {
+    for (const m of closed.messages) {
       if (inputIdSet.has(m.id)) {
         updated.push({ id: m.id, message: m });
       } else {
@@ -1348,7 +1361,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       deletedIds,
       inserted,
       updated,
-      reasoningBlankRefs: result.effects.reasoningBlankRefs,
+      reasoningBlankRefs: reclaimed.effects.reasoningBlankRefs,
     };
   }
 
