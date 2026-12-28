@@ -1565,27 +1565,31 @@ export function egressConversationAtOpSeq(
 
 /** Write nonce (owner request 2026-12-28, #9612 — the duplicate-write assertion aid).
  *  Every booked message row's bytes JSON carries ONE random number, minted at
- *  the FINAL write — the last seam before the flow/state INSERT/UPDATE
- *  (egressAppendTurnBody stamps each op once, so the flow row and the state
- *  row of the same op book byte-identical bytes). Two effects, both aimed at
+ *  the write seam — egressAppendTurnBody stamps each op ONCE, BEFORE the batch
+ *  is judged (#9656: stamp first, judge after), so the flow row and the state
+ *  row of the same op book byte-identical bytes. Two effects, both aimed at
  *  full writes masked as incremental ones:
  *  - booked rows are never byte-identical: two rows with the same content
  *    still differ in their nonce, so "crafting identical rows" cannot pass
  *    for an incremental append;
- *  - a writer that read booked bytes BACK out of the ledger and replayed them
- *    (aligning to the DB's bytes to hide a full rewrite) is refused: an
- *    incoming op already carrying the nonce is a read-back tripwire.
+ *  - the nonce is a WRITE-TIME identity marker, never content (#9656,
+ *    replacing the old read-back tripwire): an incoming op that already
+ *    carries one — ledger bytes read back and replayed, a fold source whose
+ *    re-render leaked the booked nonce (#9647), or a forged payload — has the
+ *    stale nonce FORCE-STRIPPED and a fresh one minted. A read-back write can
+ *    therefore never book the nonce it read back: every write carries a fresh
+ *    identity, and aligning to the DB's bytes buys the re-writer nothing.
+ *    Intercepting booked-rid rewrites is NOT the nonce's job — the one-shot
+ *    rid check (I) and the armed U-gate (U) in the record leg are; the stamp
+ *    only keeps the identity marker honest.
  *  The nonce is part of the booked bytes and stays there: every read of the
  *  tables (egressStateView, egressConversationAtOpSeq) serves it as booked.
- *  That is the assertion's teeth — a writer that read booked bytes back out
- *  and replayed them cannot hide the replay behind a clean-looking payload,
- *  because the payload it would have to forge carries the nonce. The system
- *  row (rid 0) is raw text, not JSON — never stamped; a row whose bytes are
- *  not a JSON object is left as-is (the nonce is a key INSIDE the JSON, and
- *  production message rows always are one). */
+ *  The system row (rid 0) is raw text, not JSON — never stamped; a row whose
+ *  bytes are not a JSON object is left as-is (the nonce is a key INSIDE the
+ *  JSON, and production message rows always are one). */
 const EGRESS_WRITE_NONCE_KEY = "_wn";
 
-function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
+function stampEgressWriteNonce(ops: EgressOp[]): void {
     for (const op of ops) {
         // D carries no bytes; rid 0 is the system sentinel (raw text, never JSON).
         if (op.type === "D" || op.rid === 0) continue;
@@ -1601,9 +1605,13 @@ function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
         }
         if (rec === null || typeof rec !== "object" || Array.isArray(rec)) continue;
         const o = rec as Record<string, unknown>;
-        if (Object.hasOwn(o, EGRESS_WRITE_NONCE_KEY)) {
-            throw new EgressStateCorruptError(sessionId, `write op rid ${op.rid} carries the booked write nonce "${EGRESS_WRITE_NONCE_KEY}" — the batch was read back from the ledger and replayed; booked bytes are frozen, only fresh incremental content is written`);
-        }
+        // #9656: an incoming nonce is never content — it is a write marker
+        // that leaked out of a read-back (a fold source re-rendering ledger
+        // bytes, #9647, or a forged payload). Force-strip it and mint a fresh
+        // one: the write books a NEW identity, and the nonce it read back
+        // never rides along. Booked-rid rewrites are intercepted upstream
+        // (the one-shot rid check for I, the armed U-gate for U) — not here.
+        delete o[EGRESS_WRITE_NONCE_KEY];
         o[EGRESS_WRITE_NONCE_KEY] = randomInt(1, 2 ** 31);
         op.bytes = JSON.stringify(o);
     }
@@ -1614,15 +1622,17 @@ function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
  *   2. refuses the batch when the log moved since the caller read its
  *      starting point (`guard.baseSeq` = the op_seq the caller's view was
  *      at) — EgressConcurrentWriteError, nothing written;
- *   3. replays the batch on the live view as it is now (refuses a broken
+ *   3. stamps the write nonce — any stale one stripped, a fresh one minted
+ *      (#9656: the stamp runs BEFORE the batch is judged),
+ *   4. replays the batch on the live view as it is now (refuses a broken
  *      batch),
- *   4. appends the batch to the flow AND applies it in place to the state
+ *   5. appends the batch to the flow AND applies it in place to the state
  *      (single source of truth, 7773 — there is no compaction step; a D
  *      deletes its range physically and the flow keeps every row forever).
  * `ops` must be non-empty (the caller returns its own view for an empty
- * diff). Returns the replayed view — the pure content JSON the batch
- * carried; the tables book the same rows with the write nonce stamped in
- * (see stampEgressWriteNonce). */
+ * diff). Returns the replayed view — the stamped bytes the tables now hold
+ * (the stamp precedes the replay, #9656, so the returned view and both
+ * tables carry byte-identical bytes). */
 export function egressAppendTurn(
     db: SqliteDatabase,
     sessionId: string,
@@ -1650,6 +1660,11 @@ export function egressAppendTurnBody(
     if (seqs.opSeq - 1 !== guard.baseSeq) {
         throw new EgressConcurrentWriteError(sessionId, guard.baseSeq, seqs.opSeq - 1);
     }
+    // #9656: stamp FIRST, judge after — the write nonce is minted (any stale
+    // one stripped) BEFORE the one-shot rid check and the replay (the U
+    // judgment) run, so both judge the bytes that will actually be booked
+    // and no booked nonce can ride in on an incoming op.
+    stampEgressWriteNonce(ops);
     const frontier = egressRowHighWater(db, sessionId);
     for (const op of ops) {
         if (op.type === "I" && op.rid !== 0 && op.rid <= frontier) {
@@ -1660,10 +1675,6 @@ export function egressAppendTurnBody(
         }
     }
     const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-    // The FINAL write seam: stamp the write nonce AFTER the replay (the
-    // returned view stays what the batch carried) and BEFORE both tables —
-    // one nonce per op, so flow and state book byte-identical bytes.
-    stampEgressWriteNonce(sessionId, ops);
     writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
     applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
     const n = db

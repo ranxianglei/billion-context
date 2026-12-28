@@ -271,9 +271,25 @@ test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, a
     for (const op of mirror) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = SYSTEM;
     const replayed = egressReplay(prevView, mirror, sid);
     assert.equal(postView.length, replayed.length, "the landed view has the replayed shape");
+    // #9656: the landed view IS the booked bytes — the write nonce (_wn) is
+    // minted at the write seam (stamp before the replay) and is a random
+    // write-time marker the mirror cannot reproduce. Compare content: strip
+    // _wn from both sides before the byte comparison.
+    const stripWn = (b: string): string => {
+        try {
+            const o = JSON.parse(b) as Record<string, unknown>;
+            if (o !== null && typeof o === "object" && !Array.isArray(o)) {
+                delete o["_wn"];
+                return JSON.stringify(o);
+            }
+        } catch { /* non-JSON — compare as-is */ }
+        return b;
+    };
     for (let i = 0; i < replayed.length; i++) {
         for (const k of ["rid", "msgid", "bytes", "type", "direction", "role", "ts", "partNum", "tokens"] as const) {
-            assert.deepEqual(postView[i][k], replayed[i][k], `row ${i} field ${k}`);
+            const actual = k === "bytes" ? stripWn(postView[i][k]) : postView[i][k];
+            const expected = k === "bytes" ? stripWn(replayed[i][k]) : replayed[i][k];
+            assert.deepEqual(actual, expected, `row ${i} field ${k}`);
         }
     }
     // The carrier is live; the covered rids retired.
