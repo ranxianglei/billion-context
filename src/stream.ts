@@ -1747,7 +1747,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // ctx.messages can be a post-swap window missing folded rows, and an
         // EMPTY-view fold recovers its source from the unified store (#3982).
         // Collecting against any other view leaves the block's originals
-        // uncached and decompress silently incomplete (#9659). Storing the
+        // uncached and decompress silently incomplete (#9659/#9526). Storing the
         // text here lets decompress work in later rounds where neither carries
         // the originals.
         // Two views are cached so decompress can honor the `full` flag: `one`
