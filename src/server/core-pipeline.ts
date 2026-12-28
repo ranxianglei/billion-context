@@ -21,7 +21,6 @@ import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendin
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
@@ -226,10 +225,7 @@ export function serveFromLedger(
  *    every historical quote/replay of the marker string hits an old id. openai
  *    threads it; the other lanes pass undefined (no novelty requirement) and the
  *    detector skips the novelty check (knownIds===undefined).
- *  @param checkCodex openai opts the codex detector in; the other lanes pass
- *    false (codex never transits their wire).
- *  @param codexHost isCodexHost(req.headers), computed by the caller; only read
- *    when checkCodex. */
+ */
 export function detectAndRebaseNativeCompaction(args: {
     session: Session;
     msgs: BiliMessage[];
@@ -238,10 +234,8 @@ export function detectAndRebaseNativeCompaction(args: {
     sessionId: string;
     titleGen: boolean;
     compactsClientSide: boolean;
-    checkCodex: boolean;
-    codexHost: boolean;
-}): { dshRebased: boolean; codexRebased: boolean } {
-    const { session, msgs, knownRefsBefore, log, sessionId, titleGen, compactsClientSide, checkCodex, codexHost } = args;
+}): { dshRebased: boolean } {
+    const { session, msgs, knownRefsBefore, log, sessionId, titleGen, compactsClientSide } = args;
     let dshRebased = false;
     if (!titleGen && compactsClientSide && session.state.blocks.some((b) => b.active)) {
         const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
@@ -264,26 +258,7 @@ export function detectAndRebaseNativeCompaction(args: {
             }
         }
     }
-    let codexRebased = false;
-    // #4521: codex's local auto-compaction lands on THIS wire too — a codex
-    // configured for chat completions never transits /v1/responses, so the #2372
-    // detector there cannot see it. Same signature+rebase as the responses lane
-    // (#2372). Runs after the dsh block so a profile matching both keeps the dsh
-    // precedence the responses lane has (dshHit wins there).
-    if (checkCodex && codexHost && !dshRebased && !titleGen && session.state.blocks.some((b) => b.active)) {
-        const coveredBeforeCodexCompact = coveredRealHistoryIds(session.state.blocks);
-        const codexGap = foldCoverage(coveredBeforeCodexCompact, msgs.map((m) => m.id));
-        if (codexGap && carriesCodexLocalCompactionSummary(msgs)) {
-            const missing = codexGap.expected - codexGap.matched;
-            if (missing >= CODEX_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= codexGap.expected) {
-                recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${codexGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
-                log("warn", `[${sessionId}] codex local auto-compaction detected (${codexGap.matched}/${codexGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372/#4521)`);
-                markNativeCompactionBoundary(session);
-                codexRebased = reconcileNativeCompactionBoundary(session);
-            }
-        }
-    }
-    return { dshRebased, codexRebased };
+    return { dshRebased };
 }
 
 // ---------------------------------------------------------------------------

@@ -661,7 +661,7 @@ test("B1: a declared host that collects broken msgids (empty entry in the array)
     );
 });
 
-test("#7574: a well-formed short id array on an empty ledger no longer fails the turn — it is served and the response asks for the full list", async () => {
+test("#7574: a well-formed short id array on an empty ledger no longer fails the turn — it is served", async () => {
     // Before #7574 this was the B1 "count mismatch" case: a short array on a
     // session the server has no ledger for was answered with 400 (three of
     // them latched the session to the unpinned path). With the incremental
@@ -688,7 +688,6 @@ test("#7574: a well-formed short id array on an empty ledger no longer fails the
             assert.equal(res.status, 200, "the turn is served");
             await res.text();
             assert.equal(bodies.length, 1, "the upstream was contacted");
-            assert.equal(res.headers.get("x-bili-msgid-mode"), "full", "and the client is told to send the full list next turn");
         },
         { env: { BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY: "1" } },
     );

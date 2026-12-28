@@ -1033,6 +1033,9 @@ class DiscardController {
                 );
             }
             if (o.type === "function_call_output" || o.type === "custom_tool_call_output") return true;
+            // #9470: responses reasoning item carries the #9036 wire anchor
+            // (no role). Mirror anchorElementIsServerReply's accept set exactly.
+            if (o.type === "reasoning") return true;
             return false;
         } catch {
             return false;

@@ -611,6 +611,56 @@ async function waitForPersistedBlocks(ctx: Ctx, timeoutMs: number): Promise<void
   }
 }
 
+/**
+ * #9570: the machine-readable compress verdicts that landed on disk — the
+ * block plane's snapshot payload (egress_block_state.compressResult, the
+ * fold's birth blocks) and the session plane's last-attempt record
+ * (session_ext "compress:last-result", every dispatch incl. refusals).
+ * "Did the fold happen / why not" is answered by READING THESE ROWS, never
+ * by matching the receipt text.
+ */
+function persistedCompressVerdicts(ctx: Ctx): {
+  blockCodes: string[];
+  lastResult: { code?: string; blocksCreated?: number; tokensCompressed?: number } | null;
+} {
+  const dbPath = path.join(ctx.xdg.data, dataDirName(), "sessions", "index.db");
+  const blockCodes: string[] = [];
+  let lastResult: { code?: string; blocksCreated?: number; tokensCompressed?: number } | null = null;
+  if (!fs.existsSync(dbPath)) return { blockCodes, lastResult };
+  let db: InstanceType<typeof DatabaseSync> | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare("SELECT payload FROM egress_block_state").all() as { payload?: string }[];
+    for (const row of rows) {
+      try {
+        const snap = JSON.parse(row.payload ?? "{}") as { compressResult?: { code?: string } };
+        if (typeof snap.compressResult?.code === "string") blockCodes.push(snap.compressResult.code);
+      } catch {
+        /* row mid-write */
+      }
+    }
+    const ext = db
+      .prepare("SELECT value_json FROM session_ext WHERE key = 'compress:last-result'")
+      .all() as { value_json?: string }[];
+    for (const row of ext) {
+      try {
+        lastResult = JSON.parse(row.value_json ?? "null");
+      } catch {
+        /* mid-write */
+      }
+    }
+  } catch {
+    /* db locked / mid-write / not created yet */
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  return { blockCodes, lastResult };
+}
+
 test(
   "preflight: opencode binary + built dist + fake upstream (E2E_CHECK)",
   { skip: skipReason },
@@ -848,6 +898,26 @@ if (checkOnly) {
       // flush; wait for that postcondition instead of assuming a fixed sleep
       // (#3269: same commit red→green on rerun).
       await waitForPersistedBlocks(ctx, 20_000);
+
+      // #9570: the verdict is readable from the TABLES, not from the receipt
+      // text — success rides the block plane (the fold's birth blocks carry
+      // the compressResult record), and the session plane carries the
+      // last-attempt record (session_ext "compress:last-result").
+      const verdicts = persistedCompressVerdicts(ctx);
+      assert.ok(
+        verdicts.blockCodes.length >= 1 &&
+          verdicts.blockCodes.every((c) => c === "applied" || c === "partial"),
+        `the fold's blocks must carry a successful compressResult code, got ${JSON.stringify(verdicts.blockCodes)}`,
+      );
+      assert.ok(
+        verdicts.lastResult !== null &&
+          (verdicts.lastResult.code === "applied" || verdicts.lastResult.code === "partial"),
+        `session_ext must carry the fold's verdict record, got ${JSON.stringify(verdicts.lastResult)}`,
+      );
+      assert.ok(
+        (verdicts.lastResult?.blocksCreated ?? 0) >= 1,
+        `the recorded verdict must count the birthed blocks, got ${JSON.stringify(verdicts.lastResult)}`,
+      );
     },
   );
 

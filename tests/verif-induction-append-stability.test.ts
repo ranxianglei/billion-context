@@ -156,7 +156,7 @@ test("induction anchor: real code keeps append local (randomized spot-check, 60 
     const rendA = renderVisibleRefs(prefix, { messageRefs: { byRaw, byRef } } as never, defaultCountTokens, "text-only" as never) as unknown as { text: string }[];
     const nid = "new_" + i;
     const mNew = mk(nid, prot ? "marker <available_skills>" : "appended text " + i);
-    const out = assignRefs([mNew], { existing: { byRaw, byRef }, nextIndex, isProtected: ((m: { text?: string }) => !!m.text?.includes("<available_skills>")) as never });
+    const out = assignRefs([mNew], { existing: { byRaw, byRef }, nextIndex });
     const rendB = renderVisibleRefs([...prefix, mNew], { messageRefs: out.map } as never, defaultCountTokens, "text-only" as never) as unknown as { text: string }[];
     for (let k = 0; k < prefix.length; k++) {
       assert.equal(rendB[k]!.text, rendA[k]!.text, `run ${i}: prefix message ${k} must render identically after append`);

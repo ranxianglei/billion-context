@@ -170,7 +170,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, egressStoreMissingMessage, EgressStoreMissingError, isEgressRecordingFault } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
@@ -848,10 +848,11 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // Both lanes rethrow FoundationRejectError into this funnel; it
             // throws before processTurn, so the session is untouched.
             // #7574 item 5: the answer also carries x-bili-msgid-mode: full —
-            // the same contract as the msgid delta re-anchor 400 in handle.ts:
-            // a rejected identity envelope means "no pin this turn, resend in
-            // full form". Clients recover from the status alone today; the
-            // header keeps the two refusals one protocol.
+            // the same contract the msgid delta re-anchor 400 in handle.ts used
+            // to carry (that refusal was retired with the watermark fastpath,
+            // #9435): a rejected identity envelope means "no pin this turn,
+            // resend in full form". Clients recover from the status alone
+            // today; the header keeps refusals one protocol.
             if (err instanceof FoundationRejectError) {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
@@ -894,6 +895,23 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_flow_unreadable" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #9434 (rule 0 / #8991): the egress plane is gated ON but no op-log
+            // store is available — a deterministic server-side config fault
+            // (persistence disabled, sqlite sidecar missing, or a network
+            // backend), NOT a transient upstream/transport problem. Loud 500 with
+            // egress attribution and a non-retryable class; never the generic 502
+            // "acp-proxy failure" below, which would misattribute it and imply a
+            // retryable outage (clients would retry-loop a permanent fault).
+            if (err instanceof EgressStoreMissingError) {
+                loggerLog("error", `[egress] store-missing refusal: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "store-missing" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_store_missing" } }));
                 } else {
                     res.end();
                 }
@@ -957,8 +975,10 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
             // (marked at its throw site via markEgressRecordingFault) is a hard
             // fault — a loud 500 with egress attribution, never the generic 502
             // "acp-proxy failure" below that misattributes it to upstream/transport.
-            // The marker is only ever set inside eg-mode catches, so this branch is
-            // eg-gated by construction. Mirrors the EgressInvariantFaultError branch.
+            // The marker is set inside eg-mode catches and at the applyRanges fold-booking
+            // site (stream.ts, #9501; egress-authority sessions only). The relay re-throws
+            // marked faults only under egressPlaneGateOn(), so this branch is reached only
+            // with the egress gate ON. Mirrors the EgressInvariantFaultError branch.
             if (isEgressRecordingFault(err)) {
                 loggerLog("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : String(err)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`);
                 if (!res.headersSent) {
@@ -3432,6 +3452,13 @@ export function prepareCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
+        // #9434 MINOR-1: a read-only preview must not answer over a broken identity
+        // model while the main lane refuses the same session. Gate ON + no store →
+        // refuse loudly, consistent with the lane (this guard makes the
+        // egressPlaneGateOn() reads below equivalent to the lane's plane-active).
+        if (egressPlaneGateOn() && getStore().egressOpLogStore() === null) {
+            throw new EgressStoreMissingError(egressStoreMissingMessage(sessionId, "count_tokens preview", getStore().sidecarDownReason()));
+        }
         // #8949: thread the egress-plane flag so an idless body mints NO id
         // ("" = no identity yet, the retired acp_flow placeholder's role)
         // instead of an h_ content hash; stampEgressRids below stamps it to
@@ -3472,6 +3499,9 @@ export function prepareCountTokens(
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9434 MINOR-1: the store-missing refusal is a hard fault too — propagate,
+        // never forward a preview computed over a broken identity model.
+        if (err instanceof EgressStoreMissingError) throw err;
         log("warn", `[${sessionId}] count_tokens prune failed, forwarding unchanged: ${String(err)}`);
         const fallback: AnthropicRequestBody = { ...parsed };
         delete (fallback as Record<string, unknown>).prompt_cache_key;
@@ -3682,7 +3712,7 @@ export async function runNudgeDecision(args: {
  *  preflight could not fix it, so the proxy answers with a structured error
  *  instead of forwarding a guaranteed-400 payload (wasted quota + retry
  *  storms). */
-interface PreflightFailFast {
+export interface PreflightFailFast {
     failFast: true;
     status: number;
     message: string;
@@ -4233,6 +4263,10 @@ export async function preflightCompressIfNeeded(
     log: (level: string, msg: string) => void,
     instanceId: string,
     v1Meta?: Record<string, unknown>,
+    // #9338: this pass IS the same-request overflow refold (a server-side
+    // re-prepare driving a re-send after the upstream proved the payload does
+    // not fit). It may fold even when the one-shot gate below is spent.
+    isOverflowRefold = false,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
     // #9103: an egress-ledger session skips the preflight fold gate entirely.
@@ -4251,6 +4285,14 @@ export async function preflightCompressIfNeeded(
     // fallback lanes, legacy installs) keep preflight unchanged. The latch is
     // session-level: a fallback-lane turn on an ALREADY-latched session still
     // skips (egress-lane-io), which is correct — the session is egress-on.
+    // #9568 ruling (2026-12-27): eg-mode over-window does NOT self-rescue.
+    // The skip stays UNCONDITIONAL — no bootstrap/overflow carve-out. An
+    // egress session that hits an upstream overflow gets the 400 passed
+    // through to the client (which owns its context); the refold hook's fold
+    // gate (handle.ts: compressionCount must grow) keeps that decline honest
+    // by blocking a nudge-only body change from re-sending. An eg-mode
+    // over-window self-heal would need a LEDGER-SUBSTRATE fold — the tracked
+    // #9103 follow-up above (filed as #9579), not this fix.
     if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
         if (!egressPreflightSkippedLogged.has(session.id)) {
             egressPreflightSkippedLogged.add(session.id);
@@ -4547,7 +4589,19 @@ export async function preflightCompressIfNeeded(
     const epochReplaced = epochConfirmPending(session);
     const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
-    if (compressionCommitted || preflightSpent) {
+    // #9338: the same-request overflow refold may fold again despite the spent
+    // one-shot shot — the UPSTREAM just proved this payload does not fit (an
+    // in-band context-overflow frame on a 200 SSE stream, or the #1195 400/413
+    // refold), so forwarding it unchanged only re-burns the identical rejection.
+    // Bounded twice: the relay runs at most ONE refold per request, and a refold
+    // whose fold cannot shrink the body returns an unchanged Prepared (handle.ts
+    // → no re-send). Gated on proven upstream overflow evidence so an ordinary
+    // growth trigger can never use it.
+    const overflowRefoldBypass = isOverflowRefold && (statedWall > 0 || session.stats.lastInputTokensSource === "overflow-arm");
+    if (overflowRefoldBypass) {
+        log("warn", `[${session.id}] preflight one-shot fold gate bypassed for the in-request overflow refold (#9338): the upstream proved the wall (${statedWall > 0 ? `stated ${statedWall} tok` : `armed baseline ~${session.stats.lastInputTokens} tok`}) — folding below it before the refolded re-send`);
+    }
+    if ((compressionCommitted || preflightSpent) && !overflowRefoldBypass) {
         // dsh restart continuation (kill→respawn): the one-shot gate must not strand a
         // session whose payload provably overflows the effective window. A
         // kill→respawn restart can leave compressionCount>0 (the fold shot

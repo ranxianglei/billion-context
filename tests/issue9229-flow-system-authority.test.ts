@@ -78,6 +78,7 @@ function wireArgs(over: Partial<ToWireArgs>): ToWireArgs {
         opts: {} as ProxyOptions,
         config: defaultConfig(100_000),
         upstreamOrigin: "http://127.0.0.1",
+        strictEchoArmed: false,
         log: () => {},
         ...over,
     };

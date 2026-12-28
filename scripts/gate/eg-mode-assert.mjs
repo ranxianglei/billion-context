@@ -25,10 +25,15 @@
 //      kernel truncation; no U when no compression; exempt U must stay scarce)
 //   7  other reconciliation (no host h_ msgids; bytes self-contained; D batch
 //      payloads well-formed; usage F rows point at real fold blocks)
+//   2b compression retires the folded messages (every fold block claimed by a
+//      D batch — the shared checkFoldCoverage logic; catches #9414)
+//   8  proxy-state metadata persisted in session_ext "bili:state" (#9413: usage
+//      anchor / self-heal survive a restart; a malformed row is corruption)
 //
 // Exit: 0 all PASS, 1 any FAIL, 2 egress plane absent (nothing to assert).
 
 import { DatabaseSync } from "node:sqlite";
+import { checkFoldCoverage } from "./eg-fold-coverage.mjs";
 
 const args = process.argv.slice(2);
 const argOf = (flag, dflt) => { const i = args.indexOf(flag); return i >= 0 && args[i + 1] ? args[i + 1] : dflt; };
@@ -56,8 +61,17 @@ if (!sess) { if (JSON_OUT) console.log(JSON.stringify({ verdict: "SKIP", reason:
 const results = [];
 const record = (name, pass, detail, { skip = false } = {}) => results.push({ name, pass, detail, skip });
 const safeJson = (s) => { try { return JSON.parse(s); } catch { return null; } };
+// #9368: detail lists capped at DETAIL_CAP entries with a "(+N more)" marker
+// instead of silently dropping everything past entry 4 (same discipline as
+// egress-db-assert.mjs).
+const DETAIL_CAP = 20;
+const fmtList = (items, total, sep) => {
+  const shown = items.slice(0, DETAIL_CAP).join(sep);
+  const rest = total - Math.min(items.length, DETAIL_CAP);
+  return rest > 0 ? `${shown} …(+${rest} more)` : shown;
+};
 
-const flow = db.prepare("SELECT op_seq, row_type, rid, msgid, type, direction, payload, bytes FROM egress_flow WHERE session_id=? ORDER BY op_seq ASC").all(sess);
+const flow = db.prepare("SELECT op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes FROM egress_flow WHERE session_id=? ORDER BY op_seq ASC").all(sess);
 const state = db.prepare("SELECT rid, pos, op_seq, type, direction, role, bytes FROM egress_state WHERE session_id=? ORDER BY rid ASC").all(sess);
 const blockFlow = db.prepare("SELECT op_seq, flow_op_seq, row_type, block_id, payload, kstate_json FROM egress_block_flow WHERE session_id=? ORDER BY op_seq ASC").all(sess);
 const blockState = db.prepare("SELECT block_id, pos, op_seq, flow_op_seq, payload, kstate_json FROM egress_block_state WHERE session_id=? ORDER BY block_id ASC").all(sess);
@@ -133,7 +147,29 @@ const folds = usageF.length;
       problems.length === 0,
       problems.length === 0
         ? "folds=" + folds + " fold blocks=" + foldBlocks.length + " (each retains non-empty summaryText/full.text); acp_summary carrier rows=" + carriers.length + (carriers.length === 0 ? " (lane folds without flow carriers — informational)" : "")
-        : problems.slice(0, 5).join(" ; "),
+        : fmtList(problems, problems.length, " ; "),
+    );
+  }
+}
+
+// ---- 2b. compression retires the folded messages (D batches) --------------
+// The companion to check 2: a fold must not only keep its summary, it must also
+// retire the messages it summarized — every fold block covered range has to be
+// claimed by a D batch in egress_flow (the append-only deletion record). Without
+// this, folded messages stay live in egress_state forever (the #9414 failure: a
+// burst of fold blocks recorded summaries but issued no D batches). Uses the SAME
+// logic as the marathon verdict (egress-db-assert.mjs #6, now the shared
+// checkFoldCoverage module) so both agree.
+{
+  const foldBlocks = blockFlow.filter((r) => r.row_type === "I" && r.block_id !== "b0");
+  if (foldBlocks.length === 0) {
+    record("compression retires folded messages (every fold block claimed by a D batch)", true, "VACUOUS — no fold blocks this session", { skip: true });
+  } else {
+    const cov = checkFoldCoverage(flow, blockFlow);
+    record(
+      "compression retires folded messages (every fold block claimed by a D batch)",
+      cov.pass,
+      cov.note,
     );
   }
 }
@@ -181,8 +217,10 @@ const folds = usageF.length;
   const iRids = flowI.map((r) => r.rid).filter((x) => x !== null && x !== undefined);
   const uniq = [...new Set(iRids)].sort((a, b) => a - b);
   const dupRids = iRids.filter((x, i) => iRids.indexOf(x) !== i);
+  const dupUniq = [...new Set(dupRids)];
   const holes = [];
-  for (let i = 0; i < uniq.length; i++) if (uniq[i] !== i) { holes.push("expected " + i + " got " + uniq[i]); if (holes.length > 3) break; }
+  let holesTotal = 0;
+  for (let i = 0; i < uniq.length; i++) if (uniq[i] !== i) { holesTotal++; if (holes.length < DETAIL_CAP) holes.push("expected " + i + " got " + uniq[i]); }
   const ridOk = uniq.length > 0 && uniq[0] === 0 && holes.length === 0 && dupRids.length === 0 && nullRidI === 0;
   let opGap = -1;
   flow.forEach((r, i) => { if (i > 0 && r.op_seq !== flow[i - 1].op_seq + 1 && opGap < 0) opGap = r.op_seq; });
@@ -191,7 +229,7 @@ const folds = usageF.length;
     "egress_flow ids dense autoincrement (I rids dense from 0, op_seq dense from 1, no holes/dupes)",
     ridOk && opOk,
     "rows=" + flow.length + " I rids=" + uniq.length + " range=[" + (uniq[0] ?? "-") + ".." + (uniq[uniq.length - 1] ?? "-") + "]" +
-      (holes.length ? " HOLES: " + holes.join(", ") : "") + (dupRids.length ? " DUP I rids: " + [...new Set(dupRids)].slice(0, 6).join(",") : "") +
+      (holesTotal ? " HOLES: " + fmtList(holes, holesTotal, ", ") : "") + (dupRids.length ? " DUP I rids: " + fmtList(dupUniq, dupUniq.length, ",") : "") +
       (opGap >= 0 ? " op_seq gap before " + opGap : "") + (nullRidI > 0 ? " NULL-rid I rows=" + nullRidI : "") + (flow.length === 0 ? " NOTHING RECORDED" : ""),
   );
 }
@@ -214,7 +252,7 @@ const folds = usageF.length;
     const id = b && typeof b.id === "string" ? b.id : "";
     if (id && (id.startsWith("r") || /^h_/.test(id))) { idBearing++; continue; }
     other++;
-    if (otherSamples.length < 4) otherSamples.push("rid=" + u.rid + " type=" + u.type + " bytes=" + String(u.bytes || "").slice(0, 60));
+    if (otherSamples.length < DETAIL_CAP) otherSamples.push("rid=" + u.rid + " type=" + u.type + " bytes=" + String(u.bytes || "").slice(0, 60));
   }
   const problems = [];
   // The system sentinel (rid 0) is the designed cache-anchor refresh, legitimate
@@ -229,7 +267,7 @@ const folds = usageF.length;
     "U-message audit (U = cache miss; exempt categories only, scarce, none without compression)",
     problems.length === 0,
     "U rows=" + flowU.length + " [system-sentinel(rid0)=" + sysSentinel + " id-bearing=" + idBearing + " reasoning-blank=" + reasoningBlank + " unknown=" + other + "] folds=" + folds +
-      (problems.length ? " | " + problems.join(" ; ") + (otherSamples.length ? " e.g. " + otherSamples.join(" | ") : "") : ""),
+      (problems.length ? " | " + problems.join(" ; ") + (otherSamples.length ? " e.g. " + fmtList(otherSamples, other, " | ") : "") : ""),
     { skip: flow.length === 0 },
   );
 }
@@ -273,6 +311,57 @@ const folds = usageF.length;
     problems.length === 0
       ? "flow I=" + flowI.length + " D=" + flowD.length + " (no h_ msgids; bytes self-contained; D payloads well-formed; usage F=" + usageF.length + " -> real blocks)"
       : problems.join(" ; "),
+  );
+}
+
+// ---- 8. proxy-state metadata persisted in session_ext (bili:state) --------
+// #9413: an egress-on session's bookkeeping (usage anchor + self-heal suppression)
+// is persisted to the session_ext "bili:state" row at each settlement beat so a
+// restart restores it instead of cold-loading anchor 0 and nudging blind. The
+// incident: every restart saw anchor 0 while the live value sat at 454K. The row
+// has exactly one writer (setProxyStateSink), so a malformed row is corruption.
+// Absence is a FAILURE only on a fold workload that settled with usage; elsewhere
+// informational. ASSUMPTION: the DB comes from a build that includes the #9413
+// writer (the gate builds the candidate from master, so it always does — the sink
+// is wired at the standard server path, src/server.ts setProxyStateSink). A
+// PRE-#9413 fold-workload DB with usage would hard-fail here even though its code
+// never wrote the row — do NOT point this check at stale fixtures outside the gate.
+// Residual edge: a settle whose compress credit nets tok to 0 yields an empty
+// snapshot and no row (compress credit is per-turn, so tok>0 in practice).
+{
+  const usageS = usage.filter((r) => r.row_type === "S").length;
+  const raw = extMap.get("bili:state");
+  const problems = [];
+  if (raw !== undefined) {
+    const v = safeJson(raw);
+    if (!v || typeof v !== "object" || Array.isArray(v)) {
+      problems.push("bili:state is not a JSON object");
+    } else {
+      for (const k of Object.keys(v)) {
+        if (k !== "anchor" && k !== "selfHeal") problems.push("unknown field " + k);
+      }
+      const a = v.anchor;
+      if (a !== undefined && (!(a && typeof a === "object") || !Number.isInteger(a.tok) || a.tok <= 0 || (a.src !== "usage" && a.src !== "estimate" && a.src !== "overflow-arm"))) {
+        problems.push("anchor malformed (need {tok: positive int, src: usage|estimate|overflow-arm})");
+      }
+      const s = v.selfHeal;
+      if (s !== undefined && (!(s && typeof s === "object") || typeof s.detected !== "string" || typeof s.action !== "string" || !Number.isFinite(s.since))) {
+        problems.push("selfHeal malformed (need {detected: string, action: string, since: number})");
+      }
+      if (Object.keys(v).length === 0) problems.push("empty object");
+    }
+  } else if (FOLD_WORKLOAD && usageS > 0) {
+    problems.push("fold workload settled with " + usageS + " usage samples but NO bili:state row — proxy-state (usage anchor / self-heal) not persisted across restart (#9413)");
+  }
+  const summary = raw !== undefined
+    ? "bili:state present" + (problems.length === 0 ? " (well-formed)" : " (MALFORMED)")
+    : (FOLD_WORKLOAD && usageS > 0
+        ? "bili:state ABSENT under fold workload with usage"
+        : "bili:state ABSENT (informational — not a fold workload with usage)");
+  record(
+    "proxy-state metadata persisted in session_ext (bili:state)",
+    problems.length === 0,
+    problems.length === 0 ? summary : summary + " | " + fmtList(problems, problems.length, " ; "),
   );
 }
 

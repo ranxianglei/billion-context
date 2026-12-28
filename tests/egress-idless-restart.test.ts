@@ -35,7 +35,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, buildEgressViewRows, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { EGRESS_SYSTEM_MSGID, type EgressOp } from "../src/storage/egress-state.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
 import type { BiliMessage } from "acp-kernel/wire";
@@ -91,20 +92,36 @@ test("LEGACY idless session: restart keeps every citation number (no re-tag)", {
         return s;
     };
     try {
-        // ===== phase 1 — record a LEGACY ledger =====
+        // ===== phase 1 — seed a LEGACY ledger =====
         // Pre-#8781 the record lane stored the kernel output with h_ content-
-        // hash ids (stampEgressRids did not rewrite back then). recordEgressTurn
-        // does not rewrite ids, so recording these h_ messages yields rows with
-        // bytes.id = h_, msgid = "" (demoted) — exactly the legacy shape a
-        // session recorded before the rewrite still carries.
+        // hash ids (stampEgressRids did not rewrite back then). #8953 made
+        // recordEgressTurn HARD-FAULT on an h_ id (the identity chain broke, no
+        // fingerprint fallback), so a legacy h_ ledger can no longer be minted
+        // through the record API — seed it directly with InsertOps, the exact
+        // rows a pre-rewrite session's log carries: idless (msgid ""), bytes.id
+        // = h_, rids dense from 1 (system row = sentinel rid 0).
         const store1 = open();
         const st1 = store1.egressOpLogStore();
         assert.ok(st1, "unified egress op-log store present");
         const legacy = [M(H1, "hello"), M(H2, "hi there", "assistant")];
-        const view = recordEgressTurn({
-            store: st1, sessionId: SID, prev: undefined,
-            conversation: legacy, systemText: "SYS", nowMs: 1_000,
+        const built = buildEgressViewRows(legacy, "SYS");
+        const seedOps: EgressOp[] = built.map((row, i) => {
+            const op: EgressOp = {
+                type: "I",
+                rid: row.msgid === EGRESS_SYSTEM_MSGID ? 0 : i,
+                msgid: row.msgid,
+                after: i === 0 ? null : i - 1,
+                tokens: row.tokens,
+                typeTag: row.type,
+                direction: row.direction ?? "req",
+                bytes: row.bytes,
+                ts: 1_000,
+            };
+            if (row.role !== undefined) op.role = row.role;
+            if (row.msgid === EGRESS_SYSTEM_MSGID) op.sysIn = "SYS";
+            return op;
         });
+        const view = st1.egressAppendTurn(SID, seedOps, st1.egressStateMaxSeq(SID), 1_000);
         assert.deepEqual(
             view.map((r) => [r.msgid, r.rid]),
             [["egress-system", 0], ["", 1], ["", 2]],
@@ -129,12 +146,17 @@ test("LEGACY idless session: restart keeps every citation number (no re-tag)", {
         assert.equal(k2.byRef["m00001"], "r1", "byRef[m00001] = the LIVE id (not the dead h_ fingerprint)");
 
         // ===== phase 3 — a live turn after restart =====
-        // The client resends the same conversation; the codec mints the same h_
-        // ids; stampEgressRids rewrites them to the server-issued r<rid> (the
-        // live kernel input since #8781).
-        const stamped = stampEgressRids(st2, SID, legacy as unknown as BiliMessage[], undefined) as Array<BiliMessage & { ledgerSeq?: number }>;
-        assert.deepEqual(stamped.map((m) => m.id), ["r1", "r2"], "stampEgressRids rewrites h_→r<rid> (the live kernel input)");
-        assert.deepEqual(stamped.map((m) => m.ledgerSeq), [1, 2], "and stamps the matching ledgerSeq");
+        // Post-#8908 stampEgressRids binds a row by the rid it ALREADY carries
+        // (the #8781 h_→r<rid> content-hash rewrite is gone), so a legacy
+        // session's live kernel input is the server-issued r<rid> the client
+        // saw in the ACP tag — stampEgressRids binds it to the seeded ledger
+        // row (no re-mint), exactly like the NEW-session test below. The fix
+        // under test (phase 2) seeds byRaw for BOTH the h_ fingerprint and the
+        // r<rid>, so the cold kernel resolves the echoed r<rid> to m00001.
+        const echoed = [M("r1", "hello"), M("r2", "hi there", "assistant")] as Array<BiliMessage & { ledgerSeq?: number }>;
+        const stamped = stampEgressRids(st2, SID, echoed as unknown as BiliMessage[], undefined) as Array<BiliMessage & { ledgerSeq?: number }>;
+        assert.deepEqual(stamped.map((m) => m.id), ["r1", "r2"], "stampEgressRids binds the echoed r<rid> (no re-mint)");
+        assert.deepEqual(stamped.map((m) => m.ledgerSeq), [1, 2], "the bound rows carry the seeded ledger positions (rid 1,2), not fresh mints");
 
         // The real kernel, cold-seeded, must keep m00001/m00002 — mint NOTHING.
         // egressPlaneOn:true also pins that r<rid> never trips the #8797 tripwire

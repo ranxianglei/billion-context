@@ -14,7 +14,8 @@
  * Ground truth: the delta ops must equal EXACTLY the ops the old full-diff
  * produced (buildFoldOps over the re-rendered view), and the landed store
  * view must equal the replay of those ops. These cases pin that equivalence,
- * the provenance exemptions, the exclusion-retirement edge, and the state
+ * the provenance exemptions, the exclusion-survival edge (#9570: an excluded
+ * row is NOT retired — absence is not a declaration), and the state
  * parity of computeFoldDelta vs the re-render it replaces.
  */
 
@@ -278,11 +279,15 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
     assert.equal(uRows(st, sid).length, 0, "atomic — nothing was written");
 });
 
-test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) retires via D — the delta declares the same absence the old path retired by", { timeout: 60_000 }, () => {
+test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) SURVIVES the fold — absence is not retirement, only explicit deletedIds declarations retire", { timeout: 60_000 }, () => {
     const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("plain");
     // A stray client-id row lands AFTER the wire turn: no r<rid> kernel id →
-    // egressOpLogSource drops it from foldSrc → the old path retired it by
-    // absence from the re-rendered view; the delta must retire it explicitly.
+    // egressOpLogSource drops it from foldSrc → the kernel declares NOTHING
+    // about it. #9570: the old path retired it by absence from the re-rendered
+    // view — which killed a compress tool-call row mid-flight (its receipt
+    // still in flight, not yet echoed), breaking the [tool_call, tool_result]
+    // pair and making the upstream model re-send the compress call forever.
+    // The delta must leave it alone.
     recordEgressTurn({
         store: st,
         sessionId: sid,
@@ -307,8 +312,8 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         ridHighWater: st.egressStateMaxRid?.(sid) ?? 0,
     });
     assert.ok(
-        opsB.some((op) => op.type === "D" && op.end === stray.rid),
-        `the stray row retires (a D run covers rid ${stray.rid})`,
+        !opsB.some((op) => op.type === "D" && op.start <= (stray.rid as number) && op.end >= (stray.rid as number)),
+        `no D run covers the stray row's rid ${stray.rid} — the kernel declared nothing about it`,
     );
     const postView = recordEgressFoldDelta({
         store: st,
@@ -321,7 +326,7 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         nowMs: 2_000,
         truncatedRids: egressTruncationRids(foldState),
     });
-    assert.ok(!postView.some((r) => r.msgid === "c9"), "the stray row is retired from the view");
+    assert.ok(postView.some((r) => r.msgid === "c9"), "the stray row SURVIVES the fold — absence is not retirement (#9570)");
 });
 
 test("#9232-5: computeFoldDelta commits the SAME state surface the re-render it replaces committed", { timeout: 60_000 }, () => {
@@ -333,7 +338,7 @@ test("#9232-5: computeFoldDelta commits the SAME state surface the re-render it 
     }
 });
 
-test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, all-deleted system anchor, empty-foldSrc exclusion retirement", () => {
+test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, all-deleted system anchor, empty-foldSrc exclusion survival (#9570)", () => {
     const SYSTEM = "SYS";
     // Hand-built prev rows: buildEgressViewRows does NOT assign rids (the
     // recording leg / replay does), so stamp them here — a store view always
@@ -385,9 +390,10 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         assert.equal(i.rid, 3);
         assert.equal(i.after, 0, "the carrier anchors on the system sentinel rid 0");
     }
-    // (c) empty foldSrc: every prev flow row was excluded from the fold input
-    // → the delta retires ALL of them by declared absence (the old path
-    // retired them by absence from the re-rendered view).
+    // (c) #9570: empty foldSrc — every prev flow row was EXCLUDED from the
+    // fold input, the kernel declared nothing → the delta emits NOTHING
+    // (absence is not retirement; the old path retired the whole flow by
+    // declared absence).
     {
         const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
         const ops = buildFoldDeltaOps({
@@ -399,7 +405,7 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
             updated: [],
             ridHighWater: 0,
         });
-        assert.deepEqual(ops, [{ type: "D", start: 1, end: 2 }], "empty foldSrc retires the whole flow in one D-run");
+        assert.deepEqual(ops, [], "empty foldSrc + empty declarations retire nothing — absence is not retirement (#9570)");
     }
 });
 

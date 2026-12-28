@@ -29,7 +29,7 @@
 //   openai -> "messages"   anthropic -> "messages"
 //   google -> "contents"   responses -> "input"
 
-import { type CoreMessage } from "acp-kernel";
+import { type CoreMessage, refToIndex } from "acp-kernel";
 import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
@@ -211,6 +211,21 @@ export interface IncrProbeHit {
      *  anthropic/responses keep their live system in their own prepare leg and
      *  ignore this. */
     readonly bodySystemText: string;
+    /** #9496: true when the body carried NO <bili-anchor> yet a model-reply
+     *  element exists to fork on AND the server ledger has already issued an
+     *  anchor for this session (checked in tryAssembleIncrView via
+     *  lastAnchorRid). The client stripped the think-channel anchor (#9471);
+     *  the fork is the LAST model-reply element (anchorIndex) and the ledger
+     *  cut is anchorLostRid (the fork's own dir="res" tag, text replies) when
+     *  readable, else the issued lastAnchorRid. anchorRid is a dummy (-1) on
+     *  this path — assemble cuts by anchorLostRid ?? lastAnchorRid, never by
+     *  anchorRid. */
+    readonly anchorLost?: boolean;
+    /** #9496: the fork element's own ledger rid, read from its dir="res" ACP
+     *  tag (readable for text replies; undefined for a tool-call / reasoning
+     *  reply, which mints no res tag — #9036). When undefined, assemble cuts
+     *  at the issued lastAnchorRid. */
+    readonly anchorLostRid?: number;
     /** #9214: Claude Code threads CONTINUE marker. A threads body carries NO
      *  <bili-anchor> (the client never echoes bili's anchor), so the anchor
      *  fields above are dummies and assembleThreadsView ignores them. The tail
@@ -222,7 +237,7 @@ export interface IncrProbeHit {
 
 /** The synthetic top-level body the probe hands back in place of a full
  *  parse: every scalar top-level field decoded, the conversation array set to
- *  null (the deliberately-unparsed marker, same as synthesizeTopLevel). */
+ *  null (the deliberately-unparsed marker). */
 export interface IncrProbeResult {
     readonly hit: IncrProbeHit;
     readonly synth: Record<string, unknown>;
@@ -297,10 +312,141 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
         // #9076: responses function_call_output / custom_tool_call_output - a
         // typed item with no role; the receipt anchor rides `output`.
         if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
+        // #9470: responses reasoning item - the #9036 wire anchor rides a bare
+        // reasoning item (no role; the summary_text carrier). A client echoes
+        // the server's own reasoning items; user quotes ride message items
+        // (role user), never bare reasoning items. Mirror: body-stream.ts
+        // DiscardController.elementIsServerReply.
+        if (el.type === "reasoning") return true;
         return false;
     } catch {
         return false;
     }
+}
+
+/** #9506: does this element carry a genuine MODEL tool call — openai
+ *  `tool_calls`, anthropic `content[].type:"tool_use"`, google
+ *  `parts[].functionCall`, responses `type:"function_call"`? Tool-call replies
+ *  mint NO res tag (#9036), so the res-stamp fork check alone would skip them;
+ *  this structural test catches the "reply ends on a tool call" case so the
+ *  anchor-lost fork still lands on the last genuine model reply. CLIENT-side
+ *  tool RECEIPTS are NOT tool calls and must not match: openai role:"tool",
+ *  anthropic `tool_result` blocks, google `functionResponse` parts, responses
+ *  `function_call_output` items. The markers are wire-protocol-specific and
+ *  mutually exclusive, so one structural scan covers all four protocols. */
+function isToolCallElement(body: IncrBodySource, span: RawSpan): boolean {
+    try {
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as {
+            content?: unknown; parts?: unknown; tool_calls?: unknown; type?: unknown;
+        };
+        if (el === null || typeof el !== "object") return false;
+        // openai chat: an assistant message carrying tool_calls
+        if (Array.isArray(el.tool_calls) && el.tool_calls.length > 0) return true;
+        // anthropic: a content[] block of type tool_use (NOT tool_result)
+        if (Array.isArray(el.content)) {
+            if (el.content.some((b: unknown) =>
+                b !== null && typeof b === "object" && (b as { type?: unknown }).type === "tool_use"
+            )) return true;
+        }
+        // google: a parts[] entry with functionCall (NOT functionResponse)
+        if (Array.isArray(el.parts)) {
+            if (el.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionCall?: unknown }).functionCall !== undefined
+            )) return true;
+        }
+        // responses: a bare function_call item (no role)
+        if (el.type === "function_call") return true;
+        return false;
+    } catch {
+        return false;
+    }
+}
+
+/** #9506: the index of the LAST GENUINE model-reply element in the body (the
+ *  anchor-lost fork point), or -1 when the body carries none. A genuine model
+ *  reply is (a) a TEXT reply carrying the server's res citation tag — the stamp
+ *  egress-record.ts prepends at record time — or (b) a tool-call reply (the
+ *  structural tool_calls/tool_use/functionCall/function_call marker; these mint
+ *  no res tag, #9036). Scanning from the END, the first element matching either
+ *  wins ("whichever hit first"). This deliberately does NOT fork on a bare
+ *  assistant/model element with neither marker: a CLIENT's own assistant turn
+ *  (prefill, injected history, a hardcoded test step) is structurally identical
+ *  to a stamp-stripped model reply, and forking on it served an empty tail that
+ *  silently dropped the client's new content (#9506). With no genuine reply to
+ *  fork on, fork<0 -> the caller full-parses — the safe, non-dropping ruling
+ *  (a first turn / fresh session is the correct first-booking full parse, not a
+ *  silent fallback). */
+function findLastGenuineReplyIndex(spans: readonly RawSpan[], body: IncrBodySource): number {
+    for (let i = spans.length - 1; i >= 0; i--) {
+        if (extractResTagRid(body, spans[i]) !== undefined) return i;
+        if (isToolCallElement(body, spans[i])) return i;
+    }
+    return -1;
+}
+
+/** #9496: the element's TEXT CARRIER — the field the server stamps its res tag
+ *  onto (egress-record.ts stampedText prepends it to the reply text). Structural,
+ *  not protocol-keyed: openai/responses `content` string; anthropic `content[]`
+ *  first `type:"text"` block; responses `content[]` first `type:"output_text"`
+ *  block; google `parts[]` first non-`thought` part. Thinking / reasoning /
+ *  tool_use / tool_result / function-call blocks are SKIPPED — a res tag quoted
+ *  inside one of those (the model echoing a stamp it saw in its seed context, or
+ *  a tool argument carrying one) must NEVER be read as the element's own (#9496
+ *  review F2: a whole-JSON first-match scan let a quoted tag win and silently
+ *  mis-cut). Returns null when the element carries no text carrier (tool-call /
+ *  reasoning replies mint no res tag, #9036). */
+function textCarrier(el: unknown): string | null {
+    if (el === null || typeof el !== "object") return null;
+    const o = el as { content?: unknown; parts?: unknown };
+    const c = o.content;
+    if (typeof c === "string") return c;
+    if (Array.isArray(c)) {
+        for (const b of c) {
+            if (b === null || typeof b !== "object") continue;
+            const blk = b as { type?: unknown; text?: unknown };
+            if ((blk.type === "text" || blk.type === "output_text") && typeof blk.text === "string") return blk.text;
+        }
+        return null;
+    }
+    const p = o.parts;
+    if (Array.isArray(p)) {
+        for (const part of p) {
+            if (part === null || typeof part !== "object") continue;
+            const pt = part as { text?: unknown; thought?: unknown };
+            if (typeof pt.text === "string" && pt.thought !== true) return pt.text;
+        }
+        return null;
+    }
+    return null;
+}
+
+/** #9496: read the fork element's OWN ledger rid from its rendered
+ *  `<acp dir="res" ...>m{R}</acp>` tag — the server stamps it at the head of
+ *  every TEXT reply's content (egress-record.ts stampedText), so the first res
+ *  tag IN THE TEXT CARRIER is its own — NOT a whole-element-JSON scan: a tag
+ *  quoted in a thinking / tool-argument block must never win (#9496 review F2).
+ *  Tool-call / reasoning replies mint
+ *  NO res tag (#9036), so this returns undefined for them and the caller cuts
+ *  at the issued lastAnchorRid instead. Handles the JSON-string-escaped
+ *  (`dir=\\"res\\"`) and bare (`dir="res"`) wire forms alike. */
+function extractResTagRid(body: IncrBodySource, span: RawSpan): number | undefined {
+    let el: unknown;
+    let text: string;
+    try {
+        el = JSON.parse(body.sliceText(span.start, span.end));
+        const carrier = textCarrier(el);
+        if (carrier === null) return undefined;
+        text = carrier;
+    } catch {
+        return undefined;
+    }
+    const re = /<acp dir=\\?"res\\?"[^>]*>(m\d{1,7})<\/acp>/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+        const rid = refToIndex(m[1]);
+        if (rid !== null) return rid;
+    }
+    return undefined;
 }
 
 /** Extract the CURRENT body system prompt — what the client sent THIS turn — so
@@ -387,8 +533,8 @@ function findElementIndex(spans: readonly RawSpan[], pos: number): number {
 }
 
 /** Decode the top-level scalar fields from a scan, leaving the conversation
- *  array as a null marker (mirrors synthesizeTopLevel, reusing the probe's
- *  scan so the body is walked once). */
+ *  array as a null marker (reusing the probe's scan so the body is walked
+ *  once). */
 function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: string): Record<string, unknown> | null {
     const out: Record<string, unknown> = {};
     for (const [key, span] of view.fieldSpans) {
@@ -514,7 +660,51 @@ export function probeFromScan(opts: {
     // fork point is ambiguous or unusable, and the full parse would silently
     // drop a truncated conversation's ledger prefix (rule 0).
     const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
-    if (lastAnchor === null) return null;
+    if (lastAnchor === null) {
+        // #9496: ANCHOR-LOST. The body carries no <bili-anchor>, but that alone
+        // is NOT "the client stripped it" (issue #9496 requirement 1: a first
+        // turn, a context reset, an id-reused fresh session, or a #9359 whole
+        // resend all look identical here). The ruling: fork on the LAST GENUINE
+        // model reply — a TEXT reply carrying its res stamp, or a tool-call
+        // reply (#9506: NOT a bare assistant element, which a client's own turn
+        // is structurally identical to) — and serve only the delta tail after
+        // it; the ledger decides whether this is a true anchor-loss. If the body
+        // has NO genuine model reply at all (a first turn / fresh session / a
+        // body of only client turns), fork<0 -> null -> the caller full-parses,
+        // the correct non-dropping ruling (not a silent fallback). Whether the
+        // server ever ISSUED an anchor for this session (lastAnchorRid) is
+        // checked in tryAssembleIncrView — the probe has no ledger access.
+        const forkIndex = findLastGenuineReplyIndex(view.messageSpans, body);
+        if (forkIndex < 0) return null;
+        const forkTailCount = view.total - (forkIndex + 1);
+        if (forkTailCount > INCR_MAX_TAIL_ELEMENTS) {
+            throw new IncrementalResendError(
+                `incremental resend: anchor-lost probe — delta after the last model reply has ${forkTailCount} elements (cap ${INCR_MAX_TAIL_ELEMENTS}): booking stalled or body corrupt; refusing silent full parse (#9496)`,
+            );
+        }
+        const forkSystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
+        if (forkSystemText === null) {
+            throw new IncrementalResendError(
+                `incremental resend: anchor-lost probe — body system text not extractable for protocol ${gate.protocol}; refusing silent full parse (#9496)`,
+            );
+        }
+        return {
+            hit: {
+                anchorRid: -1, // dummy — the anchor-lost path cuts by anchorLostRid ?? lastAnchorRid
+                anchorIndex: forkIndex,
+                total: view.total,
+                arrayKey,
+                elementSpans: view.messageSpans,
+                body,
+                imageProbeHit,
+                protocol: gate.protocol,
+                bodySystemText: forkSystemText,
+                anchorLost: true,
+                anchorLostRid: extractResTagRid(body, view.messageSpans[forkIndex]),
+            },
+            synth,
+        };
+    }
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
     let sameRid = 0;
@@ -824,16 +1014,92 @@ export function assembleIncrementalView(opts: {
     // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
-    for (let i = 0; i < view.length; i++) {
-        const r = view[i];
-        if (typeof r.rid === "number" && r.rid >= 1) {
-            if (r.direction === "res") lastResRid = r.rid;
-            if (r.rid === hit.anchorRid) anchorRowIdx = i;
+    // #9496 anchor-lost: the body carried NO <bili-anchor> (the client stripped
+    // the think-channel anchor, #9471) yet a model-reply element exists to fork
+    // on. The fork is the LAST model-reply element (hit.anchorIndex); the ledger
+    // cut is its rid — derivedRid (the fork's own dir="res" tag, readable for
+    // text replies) when present, else the last anchor the server ISSUED
+    // (lastAnchorRid). Cutting there tiles seed++tail with no gap. There is NO
+    // staleness / #9301 reconcile on this path (guarded below): the fork IS the
+    // cut, so "behind / ahead of the issued anchor" does not apply.
+    let tailStartOffset = 1; // #9496 IMPORTANT-1: the tail's wire-start adjustment - 0 when the fork element itself is unrepresented content
+    if (hit.anchorLost === true) {
+        // #9496 cut selection. The ISSUED anchor (lastAnchorRid) is the server's
+        // own record of the reply's LAST booked row in wire order (save(),
+        // handoff-response.ts) — it tracks multipart replies ([text, tool_calls]
+        // book TWO rows; the issued anchor names the last) and is immune to a res
+        // tag quoted inside the element. The fork's OWN stamp (anchorLostRid) is
+        // only AHEAD of the issued anchor when save() failed to persist it (an
+        // ext-write failure suppresses the anchor and the ext keeps the previous
+        // value) — then the fork's stamp is the fresher known position. A tag
+        // quoted in a thinking / tool-argument block is always OLDER than the
+        // issued anchor, so preferring the issued anchor is immune to it.
+        // Narrow crash-window gap (#9496 review F6): a reply booked + delivered
+        // whose save() crashed before persisting the ext AND whose wire element
+        // carries no stamp cuts at the issued (previous) row, so the partial
+        // reply element falls out of both seed and tail — the model may re-issue.
+        // Acceptable in a crash window (the anchored path has the same exposure);
+        // a stamped delivery cuts at its own live row and tiles exactly.
+        const fork = hit.anchorLostRid;
+        const issued = lastAnchorRid;
+        const findRow = (rid: number | undefined): number => {
+            if (rid === undefined) return -1;
+            for (let i = 0; i < view.length; i++) {
+                const r = view[i];
+                if (typeof r.rid === "number" && r.rid >= 1 && r.rid === rid) return i;
+            }
+            return -1;
+        };
+        let cutRid = (fork !== undefined && issued !== undefined && fork > issued) ? fork : issued;
+        let cutIdx = findRow(cutRid);
+        if (cutIdx < 0) {
+            // #9496 review F3: the preferred cut is not a live ledger row — e.g.
+            // the fork's early-minted stamp names a DISCARDED partial row
+            // (deferred booking failed, the client still holds the wire bytes).
+            // Fall back to the other candidate when it is live: the partial row
+            // re-enters as new content and re-books from the body (the pre-#9496
+            // recovery). Only throw when NEITHER candidate is live (truly
+            // divergent / a different session — rule 0: no silent full parse).
+            const other = cutRid === fork ? issued : fork;
+            const otherIdx = findRow(other);
+            if (otherIdx >= 0) {
+                log("warn", "[incr] anchor-lost cut rid " + cutRid + " is not a live ledger row — falling back to " + String(other) + " (the fork's stamp names a discarded/partial row; it re-books from the body) (#9496)");
+                cutRid = other;
+                cutIdx = otherIdx;
+            }
         }
-    }
-    if (anchorRowIdx < 0) {
-        log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
-        throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+        if (cutIdx < 0 || cutRid === undefined) {
+            log("error", "[incr] anchor-lost probe reached assemble with no live cut rid (neither the fork's stamp nor the issued anchor is a live ledger row) — hard fail");
+            throw new IncrementalResendError("incremental resend: anchor-lost probe has no live ledger cut rid — refusing silent full parse (#9496)");
+        }
+        anchorRowIdx = cutIdx;
+        // #9496 IMPORTANT-1 (review round 2): the fork's OWN stamp can name a DEAD
+        // ledger row (early-minted then discarded - the F3 fallback above cut at the
+        // issued anchor instead). Then the fork element's row is NOT in the seed, and
+        // a tail starting AFTER the fork element would drop its content from BOTH
+        // seed and tail (silent loss). Start the tail AT the fork element (offset 0)
+        // so the partial genuinely re-enters and re-books - making the F3 comment
+        // true. The offset zeroes exactly when the fork's row is dead: a dead row
+        // means the element is unrepresented in the seed, so it MUST re-enter -
+        // regardless of whether the stamp sits ahead of or behind the issued
+        // anchor (in the dead fork<=issued corner the seed may already hold rows
+        // booked after the fork's wire position; re-entering is still the only
+        // non-lossy choice, and the hard-fail paths above keep that corner loud).
+        // fork===undefined (tool-call-only reply, no text stamp) keeps the documented
+        // F6 crash-window behavior (offset 1 - including it there risks double-booking).
+        if (fork !== undefined && findRow(fork) < 0) tailStartOffset = 0;
+    } else {
+        for (let i = 0; i < view.length; i++) {
+            const r = view[i];
+            if (typeof r.rid === "number" && r.rid >= 1) {
+                if (r.direction === "res") lastResRid = r.rid;
+                if (r.rid === hit.anchorRid) anchorRowIdx = i;
+            }
+        }
+        if (anchorRowIdx < 0) {
+            log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
+            throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+        }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
     // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
@@ -861,7 +1127,7 @@ export function assembleIncrementalView(opts: {
     // client carries one the server never issued — forged / forked) still hard-fails.
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
-    if (lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) {
+    if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
         // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
@@ -877,7 +1143,7 @@ export function assembleIncrementalView(opts: {
         reconcile = true;
         reconcileAnchorRid = hit.anchorRid;
         log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
-    } else if (hit.anchorRid !== lastAnchoredRid) {
+    } else if (hit.anchorLost !== true && hit.anchorRid !== lastAnchoredRid) { // #9496: anchor-lost has no issued-anchor comparison
         // Ahead anchor (> the last issued), or a behind anchor with no issued anchor
         // (pre-fix session — the #9076 migration shim keeps its old hard fail). Hard
         // fail (rule 0: no silent full-parse fallback).
@@ -891,7 +1157,8 @@ export function assembleIncrementalView(opts: {
         throw new IncrementalResendError("incremental resend: the egress ledger prefix did not rebuild into a usable seed");
     }
 
-    const tailSpans = hit.elementSpans.slice(hit.anchorIndex + 1);
+    const tailStartIdx = hit.anchorIndex + tailStartOffset;
+    const tailSpans = hit.elementSpans.slice(tailStartIdx);
     // #8994: tailSpans.length===0 = empty delta (the anchor is the last element) —
     // a valid continue/re-ask, served as the ledger seed with an empty tail. Only
     // an oversized tail is out of the engaged range.
@@ -904,8 +1171,8 @@ export function assembleIncrementalView(opts: {
     }
 
     // F-B (reviewer A2): legacy convention — strip ACP status panels / marker
-    // artifacts from the delta tail BEFORE conversion (the pf-lane does the same,
-    // fastpath.ts:376). Without this a pasted marker report in the tail leaks to
+    // artifacts from the delta tail BEFORE conversion (the retired pf-lane did the
+    // same; its engine was removed in #9435). Without this a pasted marker report in the tail leaks to
     // the model AND is recorded into the ledger, violating the #7884
     // post-strip-ledger invariant. stripRawStage mutates the fragment array.
     const tailFrag: Record<string, unknown> = { [hit.arrayKey]: rawTailArray };
@@ -927,15 +1194,17 @@ export function assembleIncrementalView(opts: {
     }
 
     // F-A (reviewer A2): k MUST be the WIRE-ELEMENT offset of the first tail
-    // element (anchorIndex + 1), NOT seed.length (a CORE count). They diverge
+    // element (tailStartIdx - normally anchorIndex + 1, but the #9496 offset-0
+    // re-book starts AT the fork element), NOT seed.length (a CORE count). They diverge
     // whenever the wire carries a leading system/developer element (openai
     // hoists it to systemText but the wire ordinal still counts it) or any
     // multi-core wire element (anthropic tool_use blocks, google multi-part,
     // openai image arrays). A wrong k shifts every tail wireIndex, and since the
     // record leg persists converted.msgs (wireIndex included), the corruption is
     // written to the ledger and re-enters the next turn's seed — self-perpetuating.
-    // Matches the pf-lane K semantics (fastpath.ts:348, K = head wire-element count).
-    const rekeyed = rekeyWindowCores(conv.msgs, hit.anchorIndex + 1, seed);
+    // Matches the retired pf-lane's K semantics (K = head wire-element count;
+    // engine removed in #9435).
+    const rekeyed = rekeyWindowCores(conv.msgs, tailStartIdx, seed);
     return {
         core: [...seed, ...rekeyed],
         seed,
@@ -1087,6 +1356,27 @@ export function tryAssembleIncrView(opts: {
             throw new EgressStateCorruptError(sessionId, "threads continue against an empty ledger — the thread history bili should hold is gone; refusing a delta-only create that would truncate the upstream thread (was egress/reset called, or the egress plane enabled mid-session?)");
         }
         return assembleThreadsView({ hit: incrHit, st, sessionId, log });
+    }
+    // #9496: ANCHOR-LOST. The probe found no <bili-anchor> but a model-reply
+    // element to fork on. The LEDGER decides: if the server never issued an
+    // anchor for this session (lastAnchorRid undefined), this is NOT an
+    // anchor-loss — it is a bootstrap / fresh session (or an id-reused new
+    // conversation), and the full parse is the correct first-booking ruling
+    // (return undefined -> the caller full-parses). If the ledger HAS an issued
+    // anchor, this IS an anchor-loss (the client stripped the think-channel
+    // anchor): assemble incrementally from the fork — a failure throws loudly,
+    // NEVER a silent full parse (rule 0 / issue requirement 2).
+    if (incrHit.anchorLost === true) {
+        if (lastAnchorRid === undefined) return undefined;
+        // #9496 review F1 (defense in depth): an EMPTY ledger carrying an issued
+        // anchor is a post-reset (egress/reset wiped the ledger) or forked-child
+        // (inherited the parent's ext) state — there is NO prefix to cut against.
+        // Full parse is the correct first-booking ruling here (mirrors the #9006
+        // W1 guard below), NOT a silent fallback: assembling would throw on the
+        // missing cut row and hard-500 every retry (a permanent wedge with no
+        // self-heal). The reset handler clearing the ext is the primary fix.
+        if (st.egressStateView(sessionId).length === 0) return undefined;
+        return assembleIncrementalView({ hit: incrHit, st, sessionId, log, lastAnchorRid });
     }
     // #9006 W1 bootstrap guard: an EMPTY ledger means there is no prior turn to
     // assemble against — a cold-start, or a forked child that inherited the

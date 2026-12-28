@@ -2,7 +2,7 @@ import type { CoreMessage } from "acp-kernel";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, injectOpenaiSystem } from "acp-kernel/wire";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilterGated } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
@@ -321,7 +321,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
             const requestText = JSON.stringify(requestBody);
             const makeFieldFilter = () => composeStreamFilters(
                 composeStreamFilters(
-                    createTagEchoFilter((snippet, duringDrain) => {
+                    createTagEchoFilterGated((snippet, duringDrain) => {
                         const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
                         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }, (snippet) => {

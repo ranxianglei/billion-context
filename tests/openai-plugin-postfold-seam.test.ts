@@ -30,6 +30,21 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
+// #9442: this suite pins the DSH plugin-lane post-fold rebuild invariant
+// (pinned-head byte-stability, #2997), NOT the egress plane. The egress plane is
+// default-ON since the 2026-12-09 owner ruling, but its rid-stamping needs a live
+// egress store, and this hermetic test disables the store
+// (_setStoreForTest(enabled:false)). With the plane ON and no store, the #8991
+// identity gate refuses to run and 500s the first turn (egress_store_missing:
+// "egress plane gated ON but no op-log backend is open ... set
+// BILI_ROLLOUT_EGRESS_PLANE=0 to disable the plane") before any fold or ref
+// assertion runs — the product itself prescribes the pin. Pin the plane OFF so the
+// test exercises the plugin lane in isolation; the eg-on refusal is structural, not
+// a regression. The eg-on plugin-lane fold path is covered by the dedicated suites
+// (issue9373-plugin-fold-carrier, egress-switch-fold-db, egress-fold-coords-e2e),
+// green with a real store.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 type Msg = Record<string, unknown>;
 
 const SUMMARY_MARKER = "[Compressed conversation section]";

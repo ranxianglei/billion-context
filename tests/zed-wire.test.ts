@@ -3,12 +3,15 @@ import http from "node:http";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 
 process.env.NODE_ENV = "test";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer, type ProxyOptions } from "../src/server.ts";
-import { _setStoreForTest, SessionStore } from "../src/persist.ts";
+import { _setStoreForTest, _resetStoreForTest, SessionStore } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
 import { rewrapZedEnvelope, unwrapZedEnvelope } from "../src/zed-wire.ts";
@@ -124,6 +127,7 @@ interface Rig {
     forwards: Array<{ url: string; raw: string }>;
     proxy: http.Server;
     upstream: http.Server;
+    storeDir: string;
 }
 
 const NDJSON_RESPONSE = [
@@ -161,7 +165,11 @@ async function startRig(): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as AddressInfo).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    const storeDir = mkdtempSync(join(tmpdir(), "bili-zed-wire-"));
+    process.env.BILI_STORAGE_UNIFIED = "full";
+    process.env.BILI_TEST_FORCE_FULL_DDL = "1";
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    _setStoreForTest(new SessionStore({ dir: join(storeDir, "sessions"), enabled: true, debounceMs: 0 }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -180,7 +188,7 @@ async function startRig(): Promise<Rig> {
         mitm: { enabled: false, domains: [] },
     } as ProxyOptions);
     await once(proxy, "listening");
-    return { proxyPort: (proxy.address() as AddressInfo).port, upstreamPort, forwards, proxy, upstream };
+    return { proxyPort: (proxy.address() as AddressInfo).port, upstreamPort, forwards, proxy, upstream, storeDir };
 }
 
 async function closeRig(rig: Rig): Promise<void> {
@@ -188,6 +196,8 @@ async function closeRig(rig: Rig): Promise<void> {
     await once(rig.proxy, "close");
     rig.upstream.close();
     await once(rig.upstream, "close");
+    _resetStoreForTest();
+    rmSync(rig.storeDir, { recursive: true, force: true });
 }
 
 async function postZed(rig: Rig, body: unknown, headers: Record<string, string> = {}): Promise<{ status: number; text: string }> {
@@ -217,7 +227,8 @@ test("zed lane: envelope unwrapped upstream, passthrough back down, session keye
         const inner = up.provider_request;
         assert.ok(inner && typeof inner === "object", "rewrapped envelope must carry the provider wire in provider_request");
         assert.ok(Array.isArray(inner.messages) && inner.messages.length === 1);
-        assert.ok(fwd.raw.includes("<acp dir=\"req\" tokens="), "request-side ACP processing must run inside the envelope (proxy mode)");
+        const _zedMsgText = inner.messages[0]?.content?.[0]?.text;
+        assert.ok(typeof _zedMsgText === "string" && _zedMsgText.includes("<acp dir=\"req\" tokens="), "request-side ACP processing must run inside the envelope (proxy mode)");
         // response: NDJSON bytes must pass through untouched
         assert.equal(out.text, NDJSON_RESPONSE, "NDJSON response must be byte-for-byte passthrough");
         assert.equal(fwd.raw.includes("x-bili-zed-lane"), false, "the zed marker header must not leak upstream");

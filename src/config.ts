@@ -464,7 +464,9 @@ export type CompressSettings = {
      *  fold). */
     /** Tool patterns whose tool-calls AND paired results are NEVER
      *  compressed — every instance, full history (kernel `protectedTools`,
-     *  hard exclusion: matching refs render as `BLOCKED`, so neither suggested
+     *  hard exclusion: matching messages are kept out of every compressible
+     *  range at fold/recommend time (#9575 retired the BLOCKED render sentinel;
+     *  they carry a normal ref but are never offered), so neither suggested
      *  nor explicit compress ranges can cover them; applies identically in
      *  both compression modes and on every wire). Built for low-frequency,
      *  high-value tools whose instances are INDEPENDENT content rather than

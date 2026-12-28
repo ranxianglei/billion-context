@@ -225,3 +225,29 @@ test("isCountTokensRequest honors ACP_COUNT_TOKENS_PASSTHROUGH=1 escape hatch", 
     }
     assert.ok(isCountTokensRequest("POST", "/v1/messages/count_tokens", true), "restored env re-enables compression");
 });
+
+// #9434 MINOR-1: the main lane refuses loudly when the egress gate is ON but no
+// op-log store is available (lane-run.ts EgressStoreMissingError). count_tokens is
+// a READ-ONLY preview, but it must not answer with a number computed over a broken
+// identity model for the same session — it refuses the same way instead of silently
+// forwarding a wrong count. Pin the guard so a future refactor cannot drop it.
+test("prepareCountTokens refuses loudly when the gate is ON and there is no op-log store (#9434)", () => {
+    const savedStore = getStore();
+    const noStore = new SessionStore({ enabled: false });
+    // Instance shadow reproduces "gate ON + no op-log store" regardless of the
+    // ambient storage baseline (the same trick egress-store-missing-9434.test.ts uses).
+    (noStore as unknown as { egressOpLogStore: () => null }).egressOpLogStore = () => null;
+    _setStoreForTest(noStore);
+    try {
+        const session = makeSession();
+        const core = createCore();
+        const body: AnthropicRequestBody = { model: "claude-test", messages: [{ role: "user", content: "hello there" }] };
+        assert.throws(
+            () => prepareCountTokens(body, core, defaultConfig(200000), () => {}, session),
+            (err: unknown) => err instanceof Error && err.name === "EgressStoreMissingError",
+            "count_tokens must throw EgressStoreMissingError, not forward a preview computed over a broken identity model",
+        );
+    } finally {
+        _setStoreForTest(savedStore);
+    }
+});

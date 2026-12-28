@@ -25,7 +25,7 @@
 // ---------------------------------------------------------------------------
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
-import { coverageFingerprint } from "./coverage-fingerprint.mjs";
+import { checkFoldCoverage } from "./eg-fold-coverage.mjs";
 
 const argv = process.argv.slice(2);
 const argOf = (name, dflt) => {
@@ -74,9 +74,20 @@ try {
 }
 
 const results = [];
+// #9368: failure lists used to be capped at 3–4 entries with NO marker —
+// everything past the cap was silently dropped. Collect up to DETAIL_CAP
+// entries and append "(+N more)" when the full count is larger. The record()
+// note cap must be large enough that the marker itself is never eaten.
+const DETAIL_CAP = 20;
+const fmtList = (items, total, sep) => {
+  const shown = items.slice(0, DETAIL_CAP).join(sep);
+  const rest = total - Math.min(items.length, DETAIL_CAP);
+  return rest > 0 ? `${shown} …(+${rest} more)` : shown;
+};
 const record = (name, ok, note) => {
-  results.push({ name, ok, note: String(note).slice(0, 220) });
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${note ? ` — ${String(note).slice(0, 220)}` : ""}`);
+  const text = String(note).slice(0, 4000);
+  results.push({ name, ok, note: text });
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${note ? ` — ${text}` : ""}`);
 };
 
 const flowRows = db.prepare("SELECT * FROM egress_flow WHERE session_id = ? ORDER BY op_seq ASC").all(sess);
@@ -158,7 +169,7 @@ record(
   record(
     "block I rows: coveredRanges well-formed and join real flow rids (#9120 shape)",
     bad === 0,
-    bad === 0 ? `checked ${bornBlocks.length} I rows` : badIds.slice(0, 4).join(" ; "),
+    bad === 0 ? `checked ${bornBlocks.length} I rows` : fmtList(badIds, bad, " ; "),
   );
 }
 
@@ -193,13 +204,13 @@ record(
     const ids = Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [];
     for (const id of ids) {
       checked++;
-      if (!flowParts.has(id)) { bad++; if (badIds.length < 4) badIds.push(`${r.block_id}:${id}`); }
+      if (!flowParts.has(id)) { bad++; if (badIds.length < DETAIL_CAP) badIds.push(`${r.block_id}:${id}`); }
     }
   }
   record(
     "block effectiveMessageIds all resolve to flow rows (no dangling coverage)",
     bad === 0,
-    `checked=${checked} dangling=${bad}${bad ? " " + badIds.join(",") : ""}`,
+    `checked=${checked} dangling=${bad}${bad ? " " + fmtList(badIds, bad, ",") : ""}`,
   );
 }
 
@@ -217,264 +228,17 @@ record(
   record(
     "every fold block retains non-empty summaryText and full.text",
     missing.length === 0,
-    missing.length === 0 ? `checked ${bornBlocks.filter((b) => b !== "b0").length} blocks` : missing.slice(0, 4).join(" ; "),
+    missing.length === 0 ? `checked ${bornBlocks.filter((b) => b !== "b0").length} blocks` : fmtList(missing, missing.length, " ; "),
   );
 }
 
 // ---- fold coverage: every D batch stays inside its compression target ------
 {
-  const flowByKey = new Map();
-  const flowByElement = new Map();
-  for (const r of flowRows) {
-    if (r.row_type !== "I" || r.msgid === null) continue;
-    const key = `${r.msgid}\u0000${r.part_num ?? ""}`;
-    if (!flowByKey.has(key)) flowByKey.set(key, []);
-    flowByKey.get(key).push(r.rid);
-    if (!flowByElement.has(r.msgid)) flowByElement.set(r.msgid, []);
-    flowByElement.get(r.msgid).push(r.rid);
-  }
-  const targetRids = (ids) => {
-    const out = new Set();
-    for (const id of ids) {
-      const part = /^(.*)#p(\d+)$/.exec(id);
-      if (part) {
-        const key = `${part[1]}\u0000${part[2]}`;
-        for (const rid of flowByKey.get(key) ?? []) out.add(rid);
-        // The product D-gate covers the whole element when any part is folded:
-        // the rendered carrier replaces the element, so uncovered sibling parts
-        // retire with it (#8152).
-        for (const rid of flowByElement.get(part[1]) ?? []) out.add(rid);
-      } else {
-        for (const rid of flowByElement.get(id) ?? []) out.add(rid);
-      }
-    }
-    return out;
-  };
-
-  // Replay block I/U rows in flow order. A refold keeps its block id but can
-  // replace summary and coverage in place, so each D must be checked against
-  // the block set live at its own flow op — not against the final snapshots.
-  const blockEventsByFlow = new Map();
-  for (const r of blockFlow) {
-    if ((r.row_type !== "I" && r.row_type !== "U") || r.block_id === "b0") continue;
-    if (r.flow_op_seq === null || r.flow_op_seq === undefined) continue;
-    if (!blockEventsByFlow.has(r.flow_op_seq)) blockEventsByFlow.set(r.flow_op_seq, []);
-    blockEventsByFlow.get(r.flow_op_seq).push(r);
-  }
-  const liveBlocks = new Map();
-  const blockGroups = new Map();
-  const coverageGroups = new Set();
-  let previousCoverage = "";
-  for (const flowOp of [...blockEventsByFlow.keys()].sort((a, b) => a - b)) {
-    for (const r of blockEventsByFlow.get(flowOp)) liveBlocks.set(r.block_id, r);
-    const target = new Set();
-    for (const r of liveBlocks.values()) {
-      let p;
-      try { p = JSON.parse(r.payload); } catch { continue; }
-      for (const rid of targetRids(Array.isArray(p.effectiveMessageIds) ? p.effectiveMessageIds : [])) target.add(rid);
-    }
-    blockGroups.set(flowOp, target);
-    // Bounded sha256 fingerprint (scripts/gate/coverage-fingerprint.mjs) —
-    // retirement proof only: coveredRanges/coords (#9327 dropped
-    // effectiveMessageIds from the hash — distill U rows grow ids without
-    // changing coverage and must NOT open a coverage group here; #9361
-    // dropped active — decompress (#5765) and syncBlocks (#3844/#3845)
-    // flip it out-of-band with no fold and no D batch). 64 chars per block.
-    const coverage = coverageFingerprint(liveBlocks.entries());
-    if (coverage !== previousCoverage) coverageGroups.add(flowOp);
-    previousCoverage = coverage;
-  }
-  const groupSeqs = [...blockGroups.keys()].sort((a, b) => a - b);
-
-  const safeJson = (s) => { try { return JSON.parse(s); } catch { return {}; } };
-  const carrierInsertAfterRids = new Set();
-  // Product D-gate (src/storage/egress-record.ts:464-484) builds `insertAfter`
-  // from ALL I ops in the transaction and exempts any D batch whose anchor is
-  // in that set ("flanked by the fold carrier"). The gate assertion mirrors
-  // this with a global set — `after` values are unique rids, so cross-transaction
-  // false positives are negligible.
-  const allInsertAfter = new Set();
-  for (const r of flowRows) {
-    if (r.row_type !== "I") continue;
-    const p = safeJson(r.payload);
-    if (typeof r.msgid === "string" && r.msgid.startsWith("acp_summary_") && typeof p.after === "number") {
-      carrierInsertAfterRids.add(p.after);
-    }
-    allInsertAfter.add(p.after ?? -1);
-  }
-  const live = [];
-  const removedByOp = new Map();
-  const liveMsgidCountsByOp = new Map();
-  const liveMsgidCounts = () => {
-    const counts = new Map();
-    for (const r of live) counts.set(r.msgid, (counts.get(r.msgid) ?? 0) + 1);
-    return counts;
-  };
-  for (const r of flowRows) {
-    const p = safeJson(r.payload);
-    if (r.row_type === "I") {
-      const entry = { rid: r.rid, msgid: r.msgid, part_num: r.part_num };
-      if (p.after === null || p.after === undefined) live.unshift(entry);
-      else {
-        const at = live.findIndex((x) => x.rid === p.after);
-        if (at >= 0) live.splice(at + 1, 0, entry);
-      }
-    } else if (r.row_type === "D") {
-      const si = live.findIndex((x) => x.rid === p.start);
-      const ei = live.findIndex((x) => x.rid === p.end);
-      if (si >= 0 && ei >= 0 && si <= ei) {
-        const removed = live.slice(si, ei + 1);
-        removedByOp.set(r.op_seq, {
-          rows: removed,
-          rids: removed.map((x) => x.rid),
-          msgids: removed.map((x) => x.msgid),
-          anchorRid: si > 0 ? live[si - 1].rid : null,
-        });
-        live.splice(si, ei - si + 1);
-      }
-    }
-    liveMsgidCountsByOp.set(r.op_seq, liveMsgidCounts());
-  }
-  const compressReceiptPrefixes = ["[Compressed", "[Compression FAILED", "[Compression refused", "[Compression no-op"];
-  // Product D-gate (src/storage/egress-record.ts, exemption (f), #8439): the
-  // kernel hides a consumed compress exchange (call + receipt) in an earlier
-  // batch; a SPLIT element's non-tool head survives that hide as head-only
-  // residue and is retired later (proxy drops closed compress-turn reasoning;
-  // hosts trim volatile reasoning). The product probes the element's flow
-  // history for a compress tool-call row; the mirror builds the same set once.
-  const residueElements = new Set();
-  for (const r of flowRows) {
-    if (r.row_type !== "I" || r.msgid === null) continue;
-    const core = safeJson(r.bytes);
-    if (core.contentType !== "tool-call") continue;
-    const name = core.toolName;
-    if (name !== "compress" && !/^mcp__[a-z0-9]+__compress$/i.test(String(name))) continue;
-    residueElements.add(r.msgid);
-  }
-  const compressExchangeOf = (rows) => {
-    const callMsgids = new Set();
-    const callToolIds = new Set();
-    for (const r of rows) {
-      const core = safeJson(r.bytes);
-      if (core.contentType !== "tool-call") continue;
-      const name = core.toolName;
-      if (name !== "compress" && !/^mcp__[a-z0-9]+__compress$/i.test(String(name))) continue;
-      callMsgids.add(r.msgid);
-      if (typeof core.toolCallId === "string" && core.toolCallId) callToolIds.add(core.toolCallId);
-    }
-    return { callMsgids, callToolIds };
-  };
-  const isCompressExchangeRow = (r, exchange) => {
-    if (exchange.callMsgids.has(r.msgid)) return true;
-    const core = safeJson(r.bytes);
-    if (core.contentType !== "tool-result") return false;
-    if (typeof core.text === "string" && compressReceiptPrefixes.some((p) => core.text.startsWith(p))) return true;
-    return typeof core.toolCallId === "string" && exchange.callToolIds.has(core.toolCallId);
-  };
-
-  const dRows = flowRows.filter((r) => r.row_type === "D");
-  let bad = 0;
-  let covered = 0;
-  let flanked = 0;
-  let carrierReplacements = 0;
-  let partTrims = 0;
-  let compressExchanges = 0;
-  let residueRetirements = 0;
-  const badIds = [];
-  for (const r of dRows) {
-    const groupSeq = groupSeqs.find((seq) => seq >= r.op_seq);
-    const removed = removedByOp.get(r.op_seq);
-    if (!removed) {
-      bad++;
-      if (badIds.length < 4) badIds.push(`D op ${r.op_seq}: endpoints do not resolve in replay`);
-      continue;
-    }
-    const target = groupSeq === undefined ? new Set() : blockGroups.get(groupSeq) ?? new Set();
-    const nextMsgidCount = liveMsgidCountsByOp.get(r.op_seq) ?? new Map();
-    const exchange = compressExchangeOf(removed.rows);
-    // Product D-gate (src/storage/egress-record.ts:484): a D batch whose anchor
-    // is flanked by a carrier insertion in the same transaction is legitimate —
-    // the fold carrier replaces the retired run exactly where it stood.
-    const anchorKey = removed.anchorRid ?? 0;
-    if (allInsertAfter.has(anchorKey)) {
-      flanked += removed.rows.length;
-      continue;
-    }
-    let payload;
-    try { payload = JSON.parse(r.payload); } catch { payload = {}; }
-    const outside = [];
-    for (const row of removed.rows) {
-      if (target.has(row.rid)) {
-        covered++;
-        continue;
-      }
-      // Kernel summary carriers are reserved projections. The gate keeps the
-      // stricter product shape: the replacement carrier must flank the retired
-      // run and an old carrier must be inside it.
-      if (typeof row.msgid === "string" && row.msgid.startsWith("acp_summary_")) {
-        if (removed.anchorRid !== null && carrierInsertAfterRids.has(removed.anchorRid)) {
-          carrierReplacements++;
-          continue;
-        }
-        outside.push(row);
-        continue;
-      }
-      if (isCompressExchangeRow(row, exchange)) {
-        compressExchanges++;
-        continue;
-      }
-      if ((nextMsgidCount.get(row.msgid) ?? 0) > 0) {
-        partTrims++;
-        continue;
-      }
-      if (residueElements.has(row.msgid)) {
-        residueRetirements++;
-        continue;
-      }
-      outside.push(row);
-    }
-    if (outside.length > 0) {
-      bad++;
-      if (badIds.length < 4) {
-        badIds.push(`D op ${r.op_seq}: rids outside target ${outside.map((x) => x.rid).slice(0, 4).join(",")}`);
-      }
-    }
-  }
-  // #9361: a D batch claims the first COVERAGE GROUP at/after its op — not
-  // the first block event. Periodic survivedCount U rows are block events
-  // but never coverage groups, so they can no longer absorb a D's claim and
-  // leave the group unclaimed (wide-gate dsh: D@1758 claimed periodic row
-  // 1760, coverage group 1766 stayed unclaimed even though D@1758 and
-  // D@1772 flank it). The claimed set is a SUPERSET of the old rule's:
-  // whenever the old rule claimed group G, its first block event WAS G, so
-  // G is also the first coverage group >= that D's op — this only removes
-  // theft-victim reds, it never adds one. Absorption boundary (pre-existing
-  // semantics, unchanged in kind): the FIRST coverage group after the last
-  // D stays claimable by that last D — master did the same whenever that
-  // group was the first block event >= the last D; this rule only extends
-  // the same absorption to the case where a fingerprint-neutral block event
-  // (e.g., a periodic row) intervenes. What
-  // the issue's option-B interval form ("all group points between two D
-  // batches", last D unbounded) would have added is absorption of EVERY
-  // group after the last D — deciding frozen #9362 (the assertion must not
-  // move before the birth-without-D verdict) and breaking the merged
-  // control test in tests/gate-egress-db-assert-9327.test.ts.
-  const coverageGroupSeqs = [...coverageGroups].sort((a, b) => a - b);
-  for (const seq of coverageGroups) {
-    if (!dRows.some((r) => {
-      const groupSeq = coverageGroupSeqs.find((s) => s >= r.op_seq);
-      return groupSeq === seq;
-    })) {
-      bad++;
-      if (badIds.length < 4) badIds.push(`block group flow_op_seq ${seq}: no D batch`);
-    }
-  }
+  const cov = checkFoldCoverage(flowRows, blockFlow);
   record(
     "each D batch stays within its fold target or is a designed retirement",
-    bad === 0 && dRows.length > 0,
-    bad === 0
-      ? `D batches=${dRows.length} coverage groups=${coverageGroups.size} covered=${covered} flanked=${flanked} carrier=${carrierReplacements} compress=${compressExchanges} part-trim=${partTrims} residue=${residueRetirements}`
-      : badIds.join(" ; "),
+    cov.pass,
+    cov.note,
   );
 }
 
@@ -500,7 +264,7 @@ record(
   // both a prefix-cache break and a violation of the egress op-log contract.
   const badU = flowRows.filter((r) => r.row_type === "U");
   record("no U ops at all (append-only fold workload, including system)", badU.length === 0,
-    badU.length === 0 ? "zero U rows" : `bad U: ${badU.slice(0, 3).map((r) => `rid=${r.rid} msgid=${r.msgid} op=${r.op_seq}`).join(", ")}`);
+    badU.length === 0 ? "zero U rows" : `bad U: ${fmtList(badU.map((r) => `rid=${r.rid} msgid=${r.msgid} op=${r.op_seq}`), badU.length, ", ")}`);
 }
 
 // ---- replay egress_flow -> live view, compare with egress_state -----------
@@ -539,18 +303,20 @@ record(
   const mism = [];
   live.forEach((v, pos) => {
     const s = stateByRid.get(v.rid);
-    if (!s) { if (mism.length < 4) mism.push(`live rid ${v.rid} missing from state`); return; }
-    if (s.msgid !== v.msgid) { if (mism.length < 4) mism.push(`rid ${v.rid} msgid ${s.msgid} != flow ${v.msgid}`); return; }
-    if ((s.part_num ?? null) !== (v.part_num ?? null)) { if (mism.length < 4) mism.push(`rid ${v.rid} part_num ${s.part_num} != flow ${v.part_num}`); return; }
-    if (s.pos !== pos) { if (mism.length < 4) mism.push(`rid ${v.rid} pos ${s.pos} != replay ${pos}`); return; }
-    if (s.op_seq !== v.op_seq) { if (mism.length < 4) mism.push(`rid ${v.rid} op_seq ${s.op_seq} != writing op ${v.op_seq}`); }
+    // #9368: collect ALL mismatches — the old length<4 cap made the
+    // mismatch= count under-report; the DISPLAY is capped instead.
+    if (!s) { mism.push(`live rid ${v.rid} missing from state`); return; }
+    if (s.msgid !== v.msgid) { mism.push(`rid ${v.rid} msgid ${s.msgid} != flow ${v.msgid}`); return; }
+    if ((s.part_num ?? null) !== (v.part_num ?? null)) { mism.push(`rid ${v.rid} part_num ${s.part_num} != flow ${v.part_num}`); return; }
+    if (s.pos !== pos) { mism.push(`rid ${v.rid} pos ${s.pos} != replay ${pos}`); return; }
+    if (s.op_seq !== v.op_seq) { mism.push(`rid ${v.rid} op_seq ${s.op_seq} != writing op ${v.op_seq}`); }
   });
   const extra = stateRows.filter((s) => !live.some((x) => x.rid === s.rid));
   const ok = !corrupt && mism.length === 0 && extra.length === 0;
   record(
     "egress_state == egress_flow replay (live rows + pos + write clock)",
     ok,
-    corrupt || `live=${live.length} state=${stateRows.length} mismatch=${mism.length} extra=${extra.length}${mism.length ? ": " + mism.join("; ") : ""}${!mism.length && extra.length ? ": " + extra.slice(0, 3).map((s) => `rid=${s.rid}`).join(",") : ""}`,
+    corrupt || `live=${live.length} state=${stateRows.length} mismatch=${mism.length} extra=${extra.length}${mism.length ? ": " + fmtList(mism, mism.length, "; ") : ""}${!mism.length && extra.length ? ": " + fmtList(extra.map((s) => `rid=${s.rid}`), extra.length, ",") : ""}`,
   );
 }
 

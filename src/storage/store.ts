@@ -48,6 +48,7 @@ import {
     egressBlockAppend,
     egressBlockView,
     egressForkAtOpSeq,
+    KSTATE_CONSTANTS_KEY,
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "./egress-block.js";
@@ -441,6 +442,11 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** #9438: egress-on sessions mirror the bounded kernel constants into
+     *  session_ext "kstate:constants" at ingest time (the fold-time write in
+     *  egressAppendFoldTurn stays authoritative). Set by planIngest for
+     *  egress-on plans only; absent/empty → no write. */
+    kstateConstants?: Record<string, unknown>;
 }
 
 /** Extension-namespace guards (#3069): keys/namespaces are non-empty
@@ -1341,6 +1347,40 @@ export class UnifiedStore {
         return null;
     }
 
+    /** #9438: the bounded kernel constants get a durable home at EVERY
+     *  unified ingest of an egress-on session — not just at fold time
+     *  (#9151 wrote session_ext "kstate:constants" only atomically with a
+     *  fold). Without this, a persisted-but-never-folded parent forks a
+     *  stateless child: the fork's cold load serves the unified side (the
+     *  #4323 richness rule), which the #9151 kstate gate kept state-poorer,
+     *  silently dropping nudge/stats/terminalStreak/nextRuleId/
+     *  timestampsHighWaterRefSeq/refLedgerAligned. The fold-time write
+     *  (egressAppendFoldTurn) stays authoritative — this only keeps the row
+     *  fresh between folds, in the SAME transaction as the sessions upsert.
+     *  Envelope imports follow the #7156 discipline: a foreign envelope must
+     *  not regress stored lifetime counters (same stats.requests guard as
+     *  the stats_json CASE in the upserts; any missing side → overwrite,
+     *  mirroring SQL's NULL comparison). */
+    private applyKstateConstants(s: SessionRow, input: IngestSessionInput, opts?: { envelopeImport?: boolean }): void {
+        const constants = input.kstateConstants;
+        if (constants === undefined || Object.keys(constants).length === 0) return;
+        if (opts?.envelopeImport === true) {
+            const stored = this.getSessionExt(s.sessionId, KSTATE_CONSTANTS_KEY);
+            if (stored !== null && stored !== undefined && typeof stored === "object") {
+                const requestsOf = (v: unknown): number | null => {
+                    const stats = (v as Record<string, unknown>).stats;
+                    if (stats === null || stats === undefined || typeof stats !== "object") return null;
+                    const n = (stats as Record<string, unknown>).requests;
+                    return typeof n === "number" && Number.isFinite(n) ? n : null;
+                };
+                const storedReq = requestsOf(stored);
+                const incomingReq = requestsOf(constants);
+                if (storedReq !== null && incomingReq !== null && storedReq >= incomingReq) return;
+            }
+        }
+        this.setSessionExt(s.sessionId, KSTATE_CONSTANTS_KEY, constants);
+    }
+
     /** #6785 step 8: row-backed CompressionState fields — one row per field,
      *  upserted only on change (a steady-state flush writes zero rows) and
      *  a row for a row-backed field that becomes undefined is DROPPED (the
@@ -1561,6 +1601,9 @@ export class UnifiedStore {
                     lastIngestedSeq: null,
                     orphansJson,
                 });
+
+            // #9438: the bounded constants ride the same tx (7-table shape).
+            this.applyKstateConstants(s, input, opts);
         });
         return true;
     }
@@ -1937,6 +1980,10 @@ export class UnifiedStore {
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
             this.applyStateFields(s.sessionId, input.stateFields ?? {});
+
+            // #9438: the bounded constants ride the same tx for egress-on
+            // plans (the fold-time write stays authoritative — see planIngest).
+            this.applyKstateConstants(s, input, opts);
 
             // Identity index (#2960 R2.1): claim (namespace, conversation_id)
             // → session_id. ON CONFLICT DO NOTHING — first claimant wins; while

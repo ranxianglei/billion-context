@@ -6,7 +6,7 @@ import { buildVisibilityMarker } from "./core.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
 import { hashId, strippedResponseIdWarning } from "../util.js";
-import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilterGated, tagEchoStripArmed, stripResponsesText, containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, ACP_NAME_ALT, type TagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
@@ -46,6 +46,17 @@ const LEGACY_MARKER_MESSAGE_ID_PREFIX = "marker-";
 
 function proxyMessageItemId(outputIndex: number): string {
     return `${PROXY_MESSAGE_ID_PREFIX}${Date.now()}-${outputIndex}`;
+}
+
+// #9470: reasoning-item ids bili mints. The provider form is `rs_*` (opaque
+// provider-issued ids, adapter header #242), so locally minted reasoning
+// items ride the same `rs_` prefix — the Codex backend's id validation is
+// prefix-shaped (WC-015/#2374: message ids must begin with "msg"), and an
+// upstream-shaped `rs_` prefix is the safe analogue for reasoning items.
+const PROXY_REASONING_ID_PREFIX = "rs_proxy_";
+
+function proxyReasoningItemId(outputIndex: number): string {
+    return `${PROXY_REASONING_ID_PREFIX}${Date.now()}_${outputIndex}`;
 }
 
 function isBiliMessageId(id: unknown): id is string {
@@ -297,6 +308,35 @@ export function buildMessageItemSequence(itemId: string, outputIndex: number, te
     );
 }
 
+// #9470: the reasoning-channel twin of buildMessageItemSequence. The #9036
+// wire anchor rides a reasoning item (OpenCode renders reasoning items folded
+// — a text block interleaves with the tool-call grouping), so the anchor's
+// SSE sequence is the reasoning-summary lifecycle: item added (empty summary)
+// -> summary part added -> summary text delta/done -> part done -> item done
+// (whole summary carried). Same six-event shape as a message item, with the
+// reasoning item's summary carrier (summary_text parts) instead of a message
+// item's content carrier (output_text parts).
+export function buildReasoningItemSequence(itemId: string, outputIndex: number, text: string): Buffer {
+    const item = { type: "reasoning", id: itemId, summary: [] as unknown[] };
+    const part = { type: "summary_text", text: "" };
+    const doneItem = {
+        type: "reasoning",
+        id: itemId,
+        summary: [{ type: "summary_text", text }],
+    };
+    return Buffer.from(
+        [
+            `event: response.output_item.added\ndata: ${JSON.stringify({ type: "response.output_item.added", output_index: outputIndex, item })}\n\n`,
+            `event: response.reasoning_summary_part.added\ndata: ${JSON.stringify({ type: "response.reasoning_summary_part.added", item_id: itemId, output_index: outputIndex, summary_index: 0, part })}\n\n`,
+            `event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", item_id: itemId, output_index: outputIndex, summary_index: 0, delta: text })}\n\n`,
+            `event: response.reasoning_summary_text.done\ndata: ${JSON.stringify({ type: "response.reasoning_summary_text.done", item_id: itemId, output_index: outputIndex, summary_index: 0, text })}\n\n`,
+            `event: response.reasoning_summary_part.done\ndata: ${JSON.stringify({ type: "response.reasoning_summary_part.done", item_id: itemId, output_index: outputIndex, summary_index: 0, part: { type: "summary_text", text } })}\n\n`,
+            `event: response.output_item.done\ndata: ${JSON.stringify({ type: "response.output_item.done", output_index: outputIndex, item: doneItem })}\n\n`,
+        ].join(""),
+        "utf8",
+    );
+}
+
 function buildFunctionCallEvents(fc: ToolCallEmit, itemId: string, outputIndex: number): Buffer {
     const args = fc.arguments;
     return Buffer.from(
@@ -454,7 +494,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
             const absorbArmedLocal = absorbName !== undefined;
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
-                    createTagEchoFilter((snippet, duringDrain) => {
+                    createTagEchoFilterGated((snippet, duringDrain) => {
                         const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
                         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }, (snippet) => {
@@ -588,7 +628,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // this fallthrough — strip on detection like the message
                         // branches above (stripResponsesText never touches tool
                         // argument fields).
-                        const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                        // channels only (marker lines / bili artifacts), streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (
@@ -598,9 +641,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 ) {
                     const mapped = remapped.get(typeof obj.item_id === "string" ? obj.item_id : "");
                     if (mapped) {
-                        yield { kind: "meta", chunk: rewriteRefEvent(type, stripResponsesText(obj), mapped), firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: rewriteRefEvent(type, stripResponsesText(obj, false, undefined, !tagEchoStripArmed()), mapped), firstRoundOnly: false } as ParsedStreamEvent;
                     } else if (!suppressTextLifecycle) {
-                        const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                        // channels only (marker lines / bili artifacts), streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.output_text.delta") {
@@ -724,9 +770,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         const mapped = remapped.get(origId);
                         if (mapped) {
                             remapped.delete(origId);
-                            yield { kind: "meta", chunk: rewriteItemEvent(type, stripResponsesText(obj), mapped), firstRoundOnly: false } as ParsedStreamEvent;
+                            yield { kind: "meta", chunk: rewriteItemEvent(type, stripResponsesText(obj, false, undefined, !tagEchoStripArmed()), mapped), firstRoundOnly: false } as ParsedStreamEvent;
                         } else if (!suppressTextLifecycle) {
-                            const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                            // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                            // channels only (marker lines / bili artifacts), streaming parity.
+                            const stripArmed = tagEchoStripArmed();
+                            const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
@@ -734,13 +783,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // this fallthrough — strip on detection like the message
                         // branches above (stripResponsesText never touches tool
                         // argument fields).
-                        const chunk = (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText)) : rawBuf;
+                        // #9484: shape machine gated — disarmed ⇒ exact-grammar
+                        // channels only (marker lines / bili artifacts), streaming parity.
+                        const stripArmed = tagEchoStripArmed();
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.completed") {
                     yield* flushFilter();
                     yield* settleNamelessDiag();
-                    responseObj = stripResponsesText((obj.response as Record<string, unknown>) ?? null, absorbArmedLocal, shippedRequestText);
+                    // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only.
+                    responseObj = stripResponsesText((obj.response as Record<string, unknown>) ?? null, absorbArmedLocal, shippedRequestText, !tagEchoStripArmed());
                     terminalKind = "completed";
                     terminalRaw = null;
                     const respUsage = (responseObj as Record<string, unknown> | null)?.usage as
@@ -818,6 +871,11 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
 
         emitText(delta) {
             return buildMessageItemSequence(proxyMessageItemId(outputIndex), outputIndex++, delta);
+        },
+        // #9470: the #9036 wire anchor rides the reasoning channel (a folded
+        // thinking pane), never a text block — see buildReasoningItemSequence.
+        emitReasoning(delta) {
+            return buildReasoningItemSequence(proxyReasoningItemId(outputIndex), outputIndex++, delta);
         },
         // #8920: splice the record-time acp tag into the first output_text.delta so it
         // leads the item. Responses assembles content by output_index, so a separate

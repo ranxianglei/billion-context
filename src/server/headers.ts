@@ -25,6 +25,9 @@ export const NO_IDENTITY_MESSAGE =
 export const NO_IDENTITY_EGRESS_MESSAGE =
     "Missing stable conversation identity while the egress plane is ON. Send one of the headers: x-session-id, x-session-affinity, x-acp-session, x-opencode-session-id, x-opencode-session, x-claude-code-session-id, session-id — or body session_id / prompt_cache_key. With the egress plane ON the anonymous prefix-affinity lane (#309) is refused: its content-derived session ids record no lineage and cannot survive a proxy restart (owner ruling 2026-12-14). Set BILI_ROLLOUT_EGRESS_PLANE=0 (or rollout.features.egressPlane=false) to run the anonymous lane.";
 
+// Only the proxy may attest to a fold on the current request.
+export const FOLDED_USAGE_HEADER = "x-bili-folded";
+
 export const UPSTREAM_HOP_HEADERS = new Set([
     "host",
     "content-length",
@@ -42,11 +45,10 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     "x-bili-passthrough",
     // OMP host owns recovery; consume this marker before provider egress.
     BILI_HOST_RECOVERY_OWNER_HEADER,
-    // #5418: watermark fastpath handshake — client→proxy watermark claim and
-    // proxy→client measured total. Pure billing-plane bookkeeping; the A/B
-    // golden (tests/issue5403-watermark-fastpath.test.ts) pins that neither
-    // ever reaches a model endpoint.
-    "x-bili-folded",
+    FOLDED_USAGE_HEADER,
+    // #5418: watermark fastpath handshake headers — retired server-side
+    // (#9435), but a stale client may still send them; they are pure
+    // bookkeeping and must never reach a model endpoint, so strip at egress.
     "x-bili-pf-count",
     "x-bili-pf-seq",
     "x-bili-pf-tail-ids",
@@ -62,10 +64,10 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // must never see it.
     "x-bili-msg-ids",
     // zed cloud lane marker: stamped by the /completions envelope classifier in
-    // handle() so the prepare* layers can tell the zed wire apart (its response
-    // is NDJSON byte-passthrough, so the model-side compress surface is off).
-    // Pure bili-internal bookkeeping like the pf-* handshake above; the real
-    // upstream must never see it.
+    // handle() as wire-level observability of the classification. No in-repo
+    // reader remains - the lane spine receives the zed fact as a LaneArgs field
+    // (noToolInject). Pure bili-internal bookkeeping like the pf-* handshake
+    // above; the real upstream must never see it.
     "x-bili-zed-lane",
     "te",
     "trailer",
@@ -86,7 +88,7 @@ export const UPSTREAM_HOP_HEADERS = new Set([
 // unknown paths) MUST keep it so upstream applies its own decode; forwarding
 // encoded request bytes without the marker made upstream reject undeclared
 // binary bodies (#677).
-export const RESPONSE_ONLY_STRIP_HEADERS = new Set(["content-encoding", "x-bili-folded"]);
+export const RESPONSE_ONLY_STRIP_HEADERS = new Set(["content-encoding", FOLDED_USAGE_HEADER]);
 
 // RFC 7230 §6.1: the Connection header names additional hop-by-hop headers
 // that must be stripped per-message. Returns their lowercased names.

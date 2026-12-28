@@ -94,19 +94,11 @@ test("assignRefs preserves existing refs and continues numbering", () => {
   assert.equal(refForRaw(result.map, "b"), "m00005");
 });
 
-test("assignRefs marks protected messages as BLOCKED without consuming an index", () => {
-  const messages = [msg("a"), msg("b"), msg("c")];
-  const result = assignRefs(messages, {
-    existing: emptyRefMap(),
-    nextIndex: 1,
-    isProtected: (m) => m.id === "b",
-  });
-
-  assert.equal(refForRaw(result.map, "a"), "m00001");
-  assert.equal(refForRaw(result.map, "b"), BLOCKED_REF);
-  assert.equal(refForRaw(result.map, "c"), "m00002");
-  assert.equal(result.newlyAssigned, 2);
-});
+// #9575: the "protected messages get BLOCKED without consuming an index"
+// behavior is retired — assignRefs assigns every message a real numeric ref
+// (protection is a config-driven predicate evaluated downstream, not a ref
+// marker). The shouldSkip path below remains the only way a message stays
+// unrefed.
 
 test("assignRefs skips messages per shouldSkip", () => {
   const messages = [msg("a"), msg("b"), msg("c")];

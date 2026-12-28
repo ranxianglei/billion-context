@@ -4,6 +4,7 @@ import { featureEnabled } from "../rollout.js";
 import { listSessions, type Session } from "../session.js";
 import { loadConfigFile } from "../config.js";
 import { resolveSnapshotShadow } from "../knobs.js";
+import type * as http from "node:http";
 import { createHash } from "node:crypto";
 
 /**
@@ -467,6 +468,26 @@ export class SnapshotAnchorFallbackError extends Error {
  *  the identitySig of the LAST core message of the exact body dispatched.
  *  Same-process handoff only — never serialized, never seen by other lanes. */
 export const WS_ANCHORED_REQ_PROP = Symbol.for("bili.wsAnchored");
+
+interface WsAnchoredPayload {
+    /** identitySig of the last converted message of the dispatched body —
+     *  must equal the sig of the transcript's last row (buildAnchoredView). */
+    tailSig: string;
+}
+
+export function wsAnchoredPayload(req: http.IncomingMessage): WsAnchoredPayload | undefined {
+    const v = (req as unknown as Record<symbol, unknown>)[WS_ANCHORED_REQ_PROP];
+    if (!v || typeof v !== "object") return undefined;
+    const p = v as WsAnchoredPayload;
+    return typeof p.tailSig === "string" && p.tailSig.length > 0 ? p : undefined;
+}
+
+/** #4804 observability latch: counts anchored renders per session; logs once. */
+export function noteAnchoredRender(session: Session, log?: (level: string, msg: string) => void): void {
+    const prior = typeof session.metadata["wsDeltaTurns"] === "number" ? (session.metadata["wsDeltaTurns"] as number) : 0;
+    session.metadata["wsDeltaTurns"] = prior + 1;
+    if (prior === 0) log?.("info", "[ws-delta] active: outbound prefix rendered from the unified transcript, delta continuations verified against it (issue #4804)");
+}
 
 /**
  * #4804 anchored snapshot render. The client vouched the transcript up to its

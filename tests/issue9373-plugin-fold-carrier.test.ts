@@ -177,19 +177,31 @@ test("#9373 wiring tripwire: the fold booking filters through the channel stamp,
     // while silently resurrecting #9373. Source-text pins force such a refactor
     // to consciously update this tripwire. The regexes tolerate reformatting
     // (\s* absorbs the multi-line call) — they pin the MECHANISM, not the layout.
+    //
+    // #9501: the fold booking now lives in the applyRanges chokepoint
+    // (src/egress-fold-booking.ts), shared by EVERY compress lane — the plugin
+    // handler delegates here instead of booking inline. The pin follows the
+    // mechanism to its new home; a second pin guards against re-adding an inline
+    // booking in plugin.ts (which would double-book against the chokepoint).
     const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
+    const booking = read("../src/egress-fold-booking.ts");
     const plugin = read("../src/plugin.ts");
     const handle = read("../src/server/handle.ts");
 
     // the fold booking filters the delta's inserts through the channel helper ...
     assert.match(
-        plugin,
+        booking,
         /dropRedundantFoldCarriers\(\s*foldDelta\.inserted,\s*session\.metadata\.compressChannel/,
-        "handlePluginTool's fold booking must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel)",
+        "the fold booking (egress-fold-booking.ts) must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel)",
     );
     // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier)
-    assert.match(plugin, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
-    assert.doesNotMatch(plugin, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
+    assert.match(booking, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
+    assert.doesNotMatch(booking, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
+
+    // #9501: the plugin handler must NOT book a fold inline anymore — the
+    // applyRanges chokepoint books for every lane; a second inline booking in
+    // plugin.ts would double-book (double D-run / double carrier) against it.
+    assert.doesNotMatch(plugin, /recordEgressFoldDelta\(/, "plugin.ts must delegate fold booking to the applyRanges chokepoint (no inline recordEgressFoldDelta)");
 
     // the model lane derives the channel from pluginMode and persists it onto the session
     assert.match(

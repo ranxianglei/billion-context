@@ -471,6 +471,87 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
     }
 });
 
+test("#9514: a fold issues the carrier's ref AT RECORD TIME (ref = m<rid>), and a fork carries it verbatim", async () => {
+    // #9514: the summary carrier is a first-class member of the reference
+    // space. The fold books its flow row at compress time, and the same
+    // record-time issuance binds byRaw[handle] = m<rid> — so the snapshot
+    // shows the carrier CITABLE, and a fork of the folded conversation
+    // inherits the carrier with the SAME ref (no null-ref hole, no flow-type
+    // special case anywhere on the identity path).
+    //
+    // The fold runs on the FORKED CHILD (T5's shape): the child's channel is
+    // undecided, so #9373 keeps booking the carrier — the summary's landing
+    // point — and the parent stays the plugin-channel session whose fold
+    // drops the carrier as redundant (pinned by issue9373-plugin-fold-carrier).
+    const logs: string[] = [];
+    const SUM = "9514 folded summary: the child compressed its inherited prefix. " + "y".repeat(64);
+    const h = await harness(logs);
+    try {
+        await seedParent(h.base, "p9514");
+        await settle(h.store, "p9514");
+        const ustore = h.store.egressOpLogStore()!;
+        const parentView = ustore.egressStateView("p9514");
+        const parentHighWater = Math.max(...parentView.map((r) => r.rid!));
+
+        const snap = await snapshot(h.origin, "p9514");
+        const { status: forkStatus } = await postFork(h.origin, {
+            parentConversationId: "p9514", childConversationId: "c9514", idempotencyKey: "fork:c9514",
+            forkPoint: forkPointFor(snap, snap.orderedMessages.length),
+        });
+        assert.equal(forkStatus, 201);
+
+        // The child compresses its OWN inherited middle cells through the real
+        // tool channel — the fold books at compress time, and #9514's
+        // record-time issuance fires in the same booking.
+        const snapC5 = await snapshotFull(h.origin, "c9514");
+        const startRef = snapC5.orderedMessages[1]!.ref!;
+        const endRef = snapC5.orderedMessages[3]!.ref!;
+        await compressTool(h.origin, "c9514", startRef, endRef, SUM, "call-c9514-b1");
+        await settle(h.store, "c9514");
+
+        // The carrier's flow row carries the booked rid; the ref IS m<rid>.
+        const childView = ustore.egressStateView("c9514");
+        const summaryRow = childView.find((r) => (r.bytes ?? "").includes(SUM));
+        assert(summaryRow, `the fold summary rides its own flow row in the child (logs: ${logs.filter((l) => l.includes("NOT booked")).join("; ")})`);
+        assert(summaryRow!.rid! > parentHighWater, `summary number ${summaryRow!.rid} continues above the parent high water ${parentHighWater}`);
+        const expected = "m" + String(summaryRow!.rid!).padStart(5, "0");
+        const snapAfter = await snapshotFull(h.origin, "c9514");
+        const carrierMsg = snapAfter.messages.find((mm) => (mm.text ?? "").includes(SUM));
+        assert(carrierMsg, "the child snapshot shows the carrier live");
+        assert.equal(carrierMsg!.ref, expected, `the carrier's ref is m<rid> at record time (got ${carrierMsg!.ref}, want ${expected})`);
+        const orderedCarrier = snapAfter.orderedMessages.find((om) => om.rawId.startsWith("acp_summary_"));
+        assert(orderedCarrier, "the carrier rides the ordered citation space");
+        assert.equal(orderedCarrier!.ref, expected, "the ordered carrier ref matches");
+
+        // A fork of the FOLDED child inherits the carrier with the SAME ref —
+        // the #8887 null-ref branch is retired; the identity path has no
+        // flow-type special case (the handle arm of isCitedRow keeps the
+        // carrier row in the fork source).
+        const { status, body } = await postFork(h.origin, {
+            parentConversationId: "c9514", childConversationId: "g9514", idempotencyKey: "fork:g9514",
+            // #9514: anchor on the carrier's OWN rid. The fold booked a fresh
+            // rid above the tail cell, so a tail anchor cannot express
+            // "fork to now" (the handler compares the anchor rid against the
+            // conversation's last rid - the carrier's - and would cut before
+            // the fold). The real client anchors on the receipt's re-cast
+            // anchor (#9076), which is this carrier rid.
+            forkPoint: { rid: summaryRow!.rid! },
+        });
+        assert.equal(status, 201, JSON.stringify(body));
+        const snapGrand = await snapshotFull(h.origin, "g9514");
+        const grandCarrier = snapGrand.messages.find((mm) => (mm.text ?? "").includes(SUM));
+        assert(grandCarrier, "the grandchild snapshot shows the inherited carrier");
+        assert.equal(grandCarrier!.ref, expected, "the grandchild carries the carrier's ref verbatim (#9514 fork identity)");
+        const grandOrdered = snapGrand.orderedMessages.find((om) => om.rawId.startsWith("acp_summary_"));
+        assert(grandOrdered && grandOrdered.ref === expected, `the grandchild's ordered carrier ref matches (got ${grandOrdered?.ref})`);
+
+        // Parent isolation holds through both forks.
+        assert.deepEqual(ustore.egressStateView("p9514"), parentView, "parent flow untouched by the forks");
+    } finally {
+        await h.close(h.store);
+    }
+});
+
 test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half) end to end", async () => {
     // T1-T5 drove the fork endpoint with hand-built receipts; a real host
     // (pi /fork → dsh resume-replay) never does — it runs tryForkAdoption:
@@ -724,9 +805,14 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // #8887: NO model turn has run since the compress — the booking must
         // already be in the flow + block ledger.
         const flowAfter = ustore.egressStateView("p12");
+        // #9373: in plugin mode the `acp_summary` carrier is a SECOND copy of
+        // the summary (it already rides the wire on the client's compress
+        // tool-call pair), so the fold booking drops it. The #8887 invariant —
+        // the fold is booked AT COMPRESS TIME, not deferred to a later turn —
+        // is carried by the covered-cell D-run and the eg block ledger below,
+        // not by a carrier row.
         const carrier = flowAfter.find((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_"));
-        assert(carrier, "the summary carrier is booked into the flow at compress time (no turn ran)");
-        assert((carrier!.bytes ?? "").includes(SUMMARY), "the carrier row carries the summary bytes");
+        assert(!carrier, "the plugin-mode fold booking drops the redundant summary carrier (#9373)");
 
         // The covered cells (message-2/3/4) are retired; head/tail survive.
         const liveBytes = flowAfter.map((r) => r.bytes ?? "");
@@ -737,16 +823,24 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
 
         // The eg block ledger booked the block at the SAME time (atomic with the flow).
-        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string }>;
-        assert(ledger.some((r) => r.row_type === "I" && r.block_id === "b1"), "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        const ledger = (await rawBlockRows(h.dir, "p12", "egress_block_flow")) as Array<{ row_type: string; block_id: string; payload?: string }>;
+        const b1 = ledger.find((r) => r.row_type === "I" && r.block_id === "b1");
+        assert(b1, "the eg block ledger booked b1 at compress time (not deferred to a later turn)");
+        // #9373 dropped the redundant acp_summary carrier, so the summary must still
+        // be RETAINED by the block ledger itself (the decompress source). Pin the
+        // CONTENT, not just the block id: a retention regression that lost the
+        // summary text would otherwise stay green.
+        assert.ok(b1.payload && b1.payload.includes(SUMMARY), `the block ledger payload retains the summary content (decompress source), not just the block id — payload: ${(b1.payload ?? "").slice(0, 300)}`);
 
         // The host-observed snapshot now shows the folded conversation.
         const snapAfter = await snapshotFull(h.origin, "p12");
         assert.ok(snapAfter.orderedMessages.length < snap0.orderedMessages.length, `the snapshot shrank after the compress-time fold (${snap0.orderedMessages.length} -> ${snapAfter.orderedMessages.length})`);
-        // The summary is live in the snapshot, wrapped in the kernel's
-        // "[Compressed conversation section]" header — substring, not element
-        // equality (the carrier text is acp-tagged + headered, not bare SUMMARY).
-        assert(snapAfter.messages.some((mm) => (mm.text ?? "").includes(SUMMARY)), "the snapshot shows the fold summary live");
+        // #9373: in plugin mode the summary rides the wire on the client's
+        // compress tool-call pair, NOT an acp_summary carrier message, so the
+        // host snapshot does not render it as a message. The fold is still
+        // visible and booked at compress time: the covered cells are retired and
+        // the head/tail survive (asserted below), and the eg block ledger holds
+        // the block for decompress.
         const snapTexts = snapAfter.messages.map((mm) => bareText(mm.text ?? ""));
         assert(!snapTexts.includes(HISTORY[1]!.content), "the snapshot shows the covered cell retired");
         assert(snapTexts.includes(HISTORY[0]!.content) && snapTexts.includes(HISTORY[4]!.content), "the snapshot shows head/tail live");
