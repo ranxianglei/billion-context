@@ -321,12 +321,22 @@ test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded)
     assert.ok(postView.some((r) => r.msgid === "c9"), "the stray row SURVIVES the fold — absence is not retirement (#9570)");
 });
 
-test("#9232-5: computeFoldDelta commits the SAME state surface the re-render it replaces committed", { timeout: 60_000 }, () => {
+test("#9232-5: computeFoldDelta commits the SAME structural state surface the re-render it replaces committed (#9621: advisory nudge stamps ride through)", { timeout: 60_000 }, () => {
     for (const scenario of ["plain", "reasoning"] as const) {
         const { config, foldSrc, foldState } = setup(scenario);
         const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
         const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
-        assert.deepEqual(delta.state, turnA.state, `state parity (${scenario})`);
+        // #9621: computeFoldDelta does NOT run the advisory nudge scan (the
+        // "full recompute" the fold must drop), so state.nudge RIDES THROUGH
+        // from the input state instead of being recomputed — the next real turn
+        // recomputes it (advisory, self-healing). Every structural surface
+        // (blocks, refs, coverage, survival, viewLatches, lastPassIds, ...)
+        // must still be byte-identical to the full pass.
+        const { nudge: deltaNudge, ...deltaRest } = delta.state;
+        const { nudge: turnNudge, ...turnRest } = turnA.state;
+        assert.deepEqual(deltaRest, turnRest, `structural state parity (${scenario})`);
+        assert.deepEqual(deltaNudge, foldState.nudge, `nudge stamps ride through (${scenario})`);
+        assert.notDeepEqual(turnNudge, foldState.nudge, `the full pass does recompute nudge (${scenario})`);
     }
 });
 
