@@ -1517,13 +1517,18 @@ function assembleBootstrapContinuation(opts: {
         if (row.type === "system" || row.type === "acp_summary") continue;
         // res rows (the kernel's own replies) are excluded from the match pool: a
         // client re-sending its conversation echoes its OWN turns (req rows), not
-        // the server's replies. KNOWN GAP (review of 28e600ac): a tag-STIPPING
-        // client that re-sends the server's replies verbatim would have those res
-        // echoes land in `fresh` and re-book them (bounded — each reply duplicated
-        // once, self-heals on the next resend). NOT fixed here on purpose: pulling
-        // res rows into the pool risks false-interleave rejects for tool/complex
-        // bodies (a tool element with a null text carrier sits between two matched
-        // rows and trips the diverged guard). Tracked as a follow-up.
+        // the server's replies. KNOWN GAP (review of 28e600ac, refined loop 2): a
+        // tag-STIPPING client that re-sends the server's replies verbatim has those
+        // res echoes land in `fresh` and re-book them. A TAIL res echo is bounded
+        // (each reply duplicated once, self-heals on the next resend); a MID-HISTORY
+        // res echo — the normal shape for google, where `model` turns are
+        // structurally interleaved — arms the match-after-fresh guard, so the next
+        // matched row THROWS: a persistent loud 500 on EVERY resend, NOT self-healing
+        // (pinned by the continuation tests below). NOT fixed here on purpose:
+        // pulling res rows into the pool risks false-interleave rejects for
+        // tool/complex bodies (a tool element with a null text carrier sits between
+        // two matched rows and trips the diverged guard). Tracked as a follow-up
+        // (google mid-history res-echo 500; matcher normalization parity — NF-2).
         if (row.direction !== undefined && row.direction !== "req") continue;
         if (typeof row.bytes !== "string" || row.bytes === "") continue;
         let core: unknown;

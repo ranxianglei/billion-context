@@ -872,6 +872,149 @@ test("tryAssemble(#9604): a store shim WITHOUT egressFlowConversation fails loud
     );
 });
 
+test("tryAssemble(#9604): a pure echo that INCLUDES a fold-RETIRED row is a no-op — the skip-D flow recognizes retired rows the live view hides (the actual #9604 regression)", () => {
+    // Review loop 2's key gap: every earlier continuation test used
+    // flowView === liveView, so none exercised the skip-D path that is the CORE
+    // of the #9604 fix. Here the ledger holds a fold that RETIRED rid2
+    // ("second"): the LIVE view (egressStateView) no longer carries it, but the
+    // skip-D flow (egressFlowConversation) still does. A stateless client re-
+    // sending the FULL pre-fold history echoes the retired row; the continuation
+    // must match it against the FLOW (no-op) — NOT re-book it against the live
+    // view (the original #9604 silent full-write).
+    const liveRows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(3, "a3", "assistant", "tail reply", "res"),
+    ];
+    const flowRows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "u2", "user", "second", "req"), // RETIRED by the fold — absent from liveRows
+        coreRow(3, "a3", "assistant", "tail reply", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: "second" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => liveRows as never,
+        egressFlowConversation: () => flowRows as never,
+    } as unknown as EgressOpLogStore;
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "the retired echo must be recognized against the skip-D flow");
+    assert.equal(v!.tailCount, 0, "pure echo incl. the retired row -> empty fresh tail (no-op); the retired row is NOT re-booked");
+});
+
+test("tryAssemble(#9604): a google re-send (role:user, parts[].text) is recognized as a continuation — google had zero continuation coverage", () => {
+    // Both reviewers' pin: google is the only protocol with zero continuation
+    // coverage. Its wire echo of a user turn is {role:"user", parts:[{text}]};
+    // echoText falls through to textCarrier's parts[] reader, so a faithful google
+    // re-send matches the booked req row (role "user") and assembles as a no-op.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    const body = googleBody([{ role: "user", parts: [{ text: "hello" }] }]);
+    const hit = hitFrom(body, "google");
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "the google parts[] echo must be recognized");
+    assert.equal(v!.tailCount, 0, "pure echo -> empty fresh tail (no-op)");
+});
+
+test("tryAssemble(#9604): the fresh tail is stripRawStage-cleaned before conversion — a pasted ACP marker artifact must not reach the model or ledger (BLOCKING-1)", () => {
+    // Both reviewers' pin: BLOCKING-1 (tail stripRawStage) had ZERO direct
+    // coverage. The continuation body echoes a ledger row, then carries a FRESH
+    // assistant turn whose content has a pasted "📦 [ACP] ..." marker line. The
+    // returned tailArray must be the STRIPPED fragment (marker line removed), not
+    // the raw fresh element — a pasted marker report must not leak upstream.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+    ];
+    const markerLine = "\u{1F4E6} [ACP] Compressed m00001\u2013m00009 \u2192 1 block(s).";
+    const body = openaiBody([
+        { role: "user", content: "hello" }, // matches rid1 -> echo
+        { role: "assistant", content: `before\n${markerLine}\nafter` }, // fresh tail w/ marker artifact
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "the echo assembles; the marker-bearing turn is the fresh tail");
+    assert.ok(
+        !JSON.stringify(v!.tailArray).includes("[ACP]"),
+        "the fresh tail must be stripRawStage-cleaned (BLOCKING-1): no ACP marker artifact in the returned tailArray",
+    );
+});
+
+test("tryAssemble(#9604): a MID-HISTORY res echo (server reply re-sent WITHOUT its res tag, between two echoes) fails loud — the KNOWN GAP's persistent-500 variant (NF-1)", () => {
+    // NF-1 (review loop 2): a tag-STIPPING client that re-sends the server's reply
+    // MID-HISTORY (the normal shape for google, where `model` turns are
+    // structurally interleaved) arms the match-after-fresh guard, so the NEXT
+    // matched row throws -> a persistent loud 500 on every resend (NOT the bounded
+    // self-healing tail case). This pins the loud failure so the KNOWN GAP is
+    // executable, not silent; the google mid-history root fix is a follow-up.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"), // the server reply (excluded from the pool)
+        coreRow(3, "u3", "user", "second", "req"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },       // matches rid1
+        { role: "assistant", content: "world" },  // res echo, UNRECOGNIZED (res row not in pool) -> fresh, arms the guard
+        { role: "user", content: "second" },      // matches rid3 AFTER a fresh row -> interleaved throw
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a mid-history res echo fails loud (the KNOWN GAP's persistent-500 variant), never a silent re-book",
+    );
+});
+
+test("tryAssemble(#9604): a TAIL res echo (server reply re-sent WITHOUT its res tag at the END) is re-booked as fresh — the KNOWN GAP's bounded, self-healing variant", () => {
+    // The KNOWN GAP tail case, pinned so the deferral is executable: a tag-stripping
+    // client re-sends the server's reply at the END of its history. The res row is
+    // not in the match pool, so the echo lands in `fresh` and is re-booked
+    // (bounded — duplicated once, self-heals on the next resend). Pinned to force a
+    // conscious decision if/when the gap is closed (see the follow-up issue).
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"), // the server reply (excluded from the pool)
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },       // matches rid1
+        { role: "assistant", content: "world" },  // res echo at the END -> fresh (re-booked, bounded)
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.bootstrap, true, "no anchor -> bootstrap hit");
+    const st = {
+        egressStateView: () => rows as never,
+        egressFlowConversation: () => rows as never,
+    } as unknown as EgressOpLogStore;
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st, sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "the echo part assembles (the tail res echo is fresh, not an error)");
+    assert.equal(v!.tailCount, 1, "the tail res echo is re-booked as fresh (bounded duplicate — KNOWN GAP, self-heals next resend)");
+});
+
 test("tryAssemble: a view-read FAILURE falls through to a loud throw, not a silent undefined (#9006 W1)", () => {
     // The guard reads the view to test for emptiness; if that read THROWS, the guard
     // must not swallow it into a silent full-parse. Its catch leaves ledgerEmpty=false,
