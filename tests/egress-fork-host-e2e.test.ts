@@ -1014,15 +1014,39 @@ test("#9526: point-cut fork after a compress-tool fold — a block crossing the 
     const logs: string[] = [];
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "pc1");
+        // #9633: a wholesale branch resend against a non-empty ledger is
+        // retired — seed with the production [anchor+delta] shape the #8994
+        // test pins: turn 1 books the branch head plus its stamped reply;
+        // turn 2 echoes the stamped reply (the fork point) and sends only the
+        // fresh tail. This keeps the test green on the strict #9633 contract
+        // and under either #9633 follow-up (#9642 / #9644).
+        const post = (messages: Array<Record<string, unknown>>) =>
+            fetch(h.base, {
+                method: "POST",
+                headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "pc1" },
+                body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages }),
+            });
+        const res1 = await post(HISTORY.slice(0, 3));
+        assert.equal(res1.status, 200);
+        const reply1 = ((await res1.json()) as { choices: Array<{ message: { content: string } }> }).choices[0].message.content;
+        assert.ok(reply1.includes('dir="res"'), "turn 1's reply carries the server dir=res stamp");
+        const res2 = await post([{ role: "assistant", content: reply1 }, m("user", 5)]);
+        assert.equal(res2.status, 200, `turn 2: ${res2.status}`);
         await settle(h.store, "pc1");
 
         const snapBefore = await snapshotFull(h.origin, "pc1");
-        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells");
+        // The stamped reply1 books as a mid-conversation cell (r4); the trailing
+        // turn-2 reply is not a snapshot cell (the #8994 state-view check covers
+        // it), so the parent holds 5 cells: head 3 + stamped reply + tail.
+        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells (head 3 + stamped reply + tail)");
+        {
+            const bytesOf = h.store.egressOpLogStore()!.egressStateView("pc1").map((r2) => r2.bytes ?? "");
+            assert.ok(bytesOf.some((b) => b.includes("answer-2")), "the turn-2 reply books into the egress state view");
+        }
 
         // Fold rid 2-4 — the block straddles the cut at rid 3: r2,r3 land
-        // inside the child's future world, r4 outside. rid 5 stays untouched
-        // (preserveRecentMessages=1 protects the tail).
+        // inside the child's future world, r4 (the turn-1 reply) outside. The
+        // tail cell (r5,u5) stays outside the folded range.
         const foldStart = snapBefore.orderedMessages[1]!.ref!;
         const foldEnd = snapBefore.orderedMessages[3]!.ref!;
         await compressTool(h.origin, "pc1", foldStart, foldEnd, "pc1 folded the tail cells. " + "p".repeat(64), "call-pc1-fold");

@@ -93,6 +93,46 @@ function userText(run: string, i: number): string {
 
 type ChatMsg = { role: string; content: string };
 
+/** The probe anchor the wire stamps on a reply (#9036), echoed back on a warm
+ *  resend so the incremental probe seeds from the ledger instead of the retired
+ *  full-history path (#9633). Same rendered form as the product renderAnchorTag(). */
+const anchorTag = (rid: number): string => `\x3cbili-anchor rid="${rid}"\x3e\x3c/bili-anchor\x3e`;
+
+/** Parse the stamped anchor rid back out of a response. Each wire carries it on a
+ *  REASONING channel: chat → message.reasoning_content, anthropic → a thinking
+ *  block, responses → a reasoning summary item. */
+function parseReplyAnchor(wire: Wire, text: string): string | null {
+    let j: any;
+    try { j = JSON.parse(text); } catch { return null; }
+    const ridOf = (t: string): number | null => {
+        const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(t);
+        return m ? Number(m[1]) : null;
+    };
+    if (wire === "anthropic") {
+        for (const c of j.content ?? []) if (c?.type === "thinking") { const r = ridOf(c.thinking); if (r !== null) return String(r); }
+        return null;
+    }
+    if (wire === "responses") {
+        for (const item of j.output ?? []) if (item?.type === "reasoning")
+            for (const sm of item.summary ?? []) { const r = ridOf(sm.text); if (r !== null) return String(r); }
+        return null;
+    }
+    const r = ridOf(j.choices?.[0]?.message?.reasoning_content ?? "");
+    return r === null ? null : String(r);
+}
+
+/** Attach the anchor to the LAST assistant element of a request body — the
+ *  server-reply slot a warm resend echoes (#9633). The probe reads the anchor from
+ *  the raw body bytes and requires the carrying element to be a server reply. */
+function withEchoAnchor<T extends { role: string; content: string }>(messages: T[], anchor: string): T[] {
+    const out = messages.slice();
+    let idx = -1;
+    for (let i = out.length - 1; i >= 0; i--) if (out[i]!.role === "assistant") { idx = i; break; }
+    if (idx < 0) throw new Error("withEchoAnchor: body has no assistant element to carry the anchor");
+    out[idx] = { ...out[idx]!, content: out[idx]!.content + " " + anchor };
+    return out;
+}
+
 interface SnapshotMessage { rawId: string; ref: string; identityHash: string }
 interface SnapshotBody { sessionId: string; parentRevision: string; orderedMessages: SnapshotMessage[]; orderedRids?: number[]; timestamps?: Record<string, number> }
 
@@ -140,7 +180,7 @@ async function harness(wire: Wire) {
 
     /** A dsh-lane model request on `wire`: plugin announce + conversation +
      * model header; the system rides each wire's native slot. */
-    const dshChat = async (conv: string, model: string | undefined, system: string, messages: ChatMsg[]): Promise<void> => {
+    const dshChat = async (conv: string, model: string | undefined, system: string, messages: ChatMsg[]): Promise<string> => {
         const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": conv, "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv };
         if (model !== undefined) headers["x-bili-plugin-model"] = model;
         const body = wire === "anthropic"
@@ -151,6 +191,7 @@ async function harness(wire: Wire) {
         const r = await fetch(wireUrl, { method: "POST", headers, body: JSON.stringify(body) });
         const text = await r.text();
         assert.equal(r.status, 200, `dsh ${wire} failed: ${text}`);
+        return text;
     };
     const pluginTool = async <T>(conv: string, tool: string, args: unknown): Promise<{ status: number; body: T & { result?: string } }> => {
         const r = await fetch(`${origin}/__bili/plugin/tool`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ conversationId: conv, tool, args }) });
@@ -163,12 +204,21 @@ async function harness(wire: Wire) {
     const fork = async (parent: string, child: string, snap: SnapshotBody) => {
         // #9355 v3 fork: the client anchors a forkPoint (rid wins over time);
         // the server positions the cut from its OWN ledger flow — there is no
-        // client-claimed prefix to send. Fork-to-now anchors the LAST
-        // conversation message (the egress-fork-host-e2e forkPointFor idiom),
-        // so the child inherits the whole conversation.
-        const count = snap.orderedMessages.length;
-        const rid = snap.orderedRids![count - 1]!;
-        const rawId = snap.orderedMessages[count - 1]?.rawId;
+        // client-claimed prefix to send. Fork-to-now anchors the conversation's
+        // LAST rid so the child inherits the whole conversation. After a fold
+        // that rid is the CARRIER's, not the last body message's: the fold books
+        // a fresh rid above the tail cell, and the handler compares the anchor
+        // against the conversation's last rid (the carrier's), so a tail anchor
+        // would cut before the fold (#9514). The real client anchors on the
+        // receipt's re-cast anchor (#9076) — this same carrier rid.
+        let idx = snap.orderedMessages.length - 1;
+        let bestRid = -1;
+        for (let i = 0; i < snap.orderedMessages.length; i++) {
+            const r = snap.orderedRids![i]!;
+            if (r > bestRid) { bestRid = r; idx = i; }
+        }
+        const rid = bestRid;
+        const rawId = snap.orderedMessages[idx]?.rawId;
         const time = rawId === undefined ? undefined : snap.timestamps?.[rawId];
         const forkPoint = time === undefined ? { rid } : { rid, time };
         const body = { parentConversationId: parent, childConversationId: child, idempotencyKey: `proof-${child}`, forkPoint };
@@ -194,7 +244,9 @@ for (const wire of WIRES) test(`scenario A (${wire}): a model switch (header + s
             turns.push({ role: "user", content: userText(run, i) });
             turns.push({ role: "assistant", content: `${run} reply ${i}: ${FILLER.repeat(4)}` });
         }
-        await h.dshChat(conv, "glm-4.6", SYSTEM_A, turns);
+        const phase1Text = await h.dshChat(conv, "glm-4.6", SYSTEM_A, turns);
+        const anchor = parseReplyAnchor(wire, phase1Text);
+        assert.ok(anchor, `phase 1 must stamp a probe anchor on its reply, got: ${phase1Text.slice(0, 200)}`);
         assert.equal(resolveConversation(conv).session!.id, conv, "phase 1 must key the raw conversation");
         assert.deepEqual(subForkOf(conv), [], "no fork before the switch");
 
@@ -210,7 +262,10 @@ for (const wire of WIRES) test(`scenario A (${wire}): a model switch (header + s
             turns[4]!, turns[5]!,
             { role: "user", content: userText(run, 7) },
         ];
-        await h.dshChat(conv, "glm-5.3", SYSTEM_B, compacted);
+        // #9633: the full-history path is retired — a warm resend must echo the probe
+        // anchor on the last server-reply element so the probe seeds from the ledger
+        // and books only the post-anchor tail.
+        await h.dshChat(conv, "glm-5.3", SYSTEM_B, withEchoAnchor(compacted, anchorTag(Number(anchor))));
         assert.equal(resolveConversation(conv).session!.id, conv, "the absorbed switch must keep the RAW key");
         assert.deepEqual(subForkOf(conv), [], "no |sub: fork may be minted by a corroborated model switch");
 
@@ -252,19 +307,21 @@ for (const wire of WIRES) test(`scenario A control (${wire}): system drift WITHO
             turns.push({ role: "user", content: userText(run, i) });
             turns.push({ role: "assistant", content: `${run} reply ${i}: ${FILLER.repeat(4)}` });
         }
-        await h.dshChat(conv, "glm-4.6", SYSTEM_A, turns);
+        const ctlPhase1 = await h.dshChat(conv, "glm-4.6", SYSTEM_A, turns);
+        const ctlAnchor = parseReplyAnchor(wire, ctlPhase1);
+        assert.ok(ctlAnchor, "control phase 1 must stamp a probe anchor");
         // Same compacted shape and the same changed system line, but the
         // header still names the OLD model: pre-GA this was "genuine persona
         // drift → fork"; under the #7525 GA contract the client-stamped id
         // rides verbatim either way — uncorroborated system drift no longer
         // mints a fork at all.
         const carrier = `${run} session summary of folded early turns: uncorroborated drift control.`;
-        await h.dshChat(conv, "glm-4.6", SYSTEM_B, [
+        await h.dshChat(conv, "glm-4.6", SYSTEM_B, withEchoAnchor([
             turns[0]!,
             { role: "user", content: carrier },
             turns[4]!, turns[5]!,
             { role: "user", content: userText(run, 9) },
-        ]);
+        ], anchorTag(Number(ctlAnchor))));
         assert.equal(resolveConversation(conv).session!.id, conv, "the stamped id rides verbatim regardless of corroboration");
         assert.deepEqual(subForkOf(conv), [], `uncorroborated drift mints no fork under GA (got ${JSON.stringify(subForkOf(conv))})`);
         assert.ok(listSessions().some((s) => s.id === conv), "the raw-key session is the single live session");
@@ -288,25 +345,32 @@ for (const wire of WIRES) test(`scenario B (${wire}): a fork with context COPIES
             history.push({ role: "user", content: userText(`${run}-p`, i) });
             history.push({ role: "assistant", content: `${run} reply ${i}: ${FILLER.repeat(3)}` });
         }
-        await h.dshChat(parent, "glm-4.6", SYSTEM_A, history);
+        const phase1Text = await h.dshChat(parent, "glm-4.6", SYSTEM_A, history);
+        const parentAnchor = parseReplyAnchor(wire, phase1Text);
+        assert.ok(parentAnchor, "parent phase 1 must stamp a probe anchor");
 
-        // Fold a block that sits AFTER the guard message (guards are
-        // protected from folding by design).
+        // #9575: the BLOCKED sentinel is retired — every message carries a numeric
+        // ref, and the durable guard's protection is no longer observable at
+        // assignment time. It is enforced at FOLD time: a covering range carves the
+        // guard out of the block (the #9335-2 idiom), proven below.
         const snap = await h.snapshot(parent);
         assert.equal(snap.status, 200, snap.body.error ?? JSON.stringify(snap1Error(snap.body)));
         const refs = snap.body.orderedMessages.map((m) => m.ref);
         assert.equal(refs.length, history.length, "conversation messages (the system rides outside the ref space)");
-        // #2676 lane: the durable guard message is protected — unaddressable
-        // on the wire (null ref; the kernel BLOCKED sentinel itself never
-        // crosses it — #2620 final contract).
-        assert.equal(refs[1], null, `guard must be a null ref, got ${JSON.stringify(refs)}`);
+        const guardRaw = snap.body.orderedMessages[1]!.rawId;
+        assert.match(String(refs[1]), /^m\d+$/, `durable guard must carry a numeric ref now (#9575), got ${JSON.stringify(refs[1])}`);
         assert.ok(!refs.includes("BLOCKED"), "the sentinel must never cross the wire");
-        const foldFrom = refs[3]!;
+        // Covering fold: the range positionally COVERS the guard (refs[1]) — the
+        // kernel must carve the durable guard out of the block, not fold it away.
+        const foldFrom = refs[0]!;
         const foldTo = refs[8]!;
-        const foldedRawIds = snap.body.orderedMessages.slice(3, 9).map((m) => m.rawId);
         const compressed = await h.pluginTool(parent, "compress", { content: [{ startId: foldFrom, endId: foldTo, topic: "proof topic B", summary: "folded mid-history turns for the fork-copy proof: numbered user questions and filler assistant answers, no decisions made." }] });
         assert.equal(compressed.status, 200);
         assert.ok(!compressed.body.result?.includes("FAILED"), compressed.body.result);
+        const foldBlock = getSession(parent).state.blocks[0]!;
+        const foldedRawIds = foldBlock.effectiveMessageIds;
+        assert.ok(!foldedRawIds.includes(guardRaw), `the covering fold must carve the durable guard out, got ${JSON.stringify(foldedRawIds)}`);
+        assert.ok(foldedRawIds.length > 0, `the fold must still cover the foldable messages, got ${JSON.stringify(foldedRawIds)}`);
         const parentBlocks = getSession(parent).state.blocks.map((b) => b.blockId);
         assert.ok(parentBlocks.length >= 1, "parent must hold a fold block");
 
@@ -321,8 +385,9 @@ for (const wire of WIRES) test(`scenario B (${wire}): a fork with context COPIES
 
         const childSession = resolveConversation(child).session!;
         assert.notEqual(childSession.id, getSession(parent).id, "the child is a NEW session");
-        assert.deepEqual(childSession.state.messageRefs.byRef["BLOCKED"], undefined, "#2620: BLOCKED never enters byRef");
-        assert.ok(Object.values(childSession.state.messageRefs.byRaw).includes("BLOCKED"), "#2620: BLOCKED stays addressable by raw");
+        // #9575: the child inherits the guard's NUMERIC ref like any other message —
+        // protection lives in the fold carve-out above, not in a sentinel ref.
+        assert.equal(childSession.state.messageRefs.byRaw[guardRaw], refs[1], `child must carry the guard's numeric ref, got ${JSON.stringify(childSession.state.messageRefs.byRaw[guardRaw])}`);
         // Seeded refs: the child's mapping for every inherited raw id must
         // equal the parent's exact ref (#629 copy-on-fork).
         const parentSession = getSession(parent);
@@ -346,7 +411,14 @@ for (const wire of WIRES) test(`scenario B (${wire}): a fork with context COPIES
         // The child keeps talking on its own lane — refs stay stable and no
         // new session appears for it.
         const childHistory: ChatMsg[] = [...history, { role: "assistant", content: `${run} child continuation` }];
-        await h.dshChat(child, "glm-4.6", SYSTEM_A, [...childHistory, { role: "user", content: userText(`${run}-c`, 1) }]);
+        // #9633: the fork copied the parent's egress ledger verbatim, so the child's
+        // first request faces a NON-EMPTY ledger. A real forked client knows the last
+        // booked point and echoes its anchor; without one the incremental probe reads a
+        // bootstrap hit and refuses to re-book a diverged conversation.
+        await h.dshChat(child, "glm-4.6", SYSTEM_A, withEchoAnchor(
+            [...childHistory, { role: "user", content: userText(`${run}-c`, 1) }],
+            anchorTag(Number(parentAnchor)),
+        ));
         assert.equal(resolveConversation(child).session!.id, childSession.id, "child continuation must stay on the child session");
 
         // Copy-on-fork: the parent is untouched by everything the child did.
