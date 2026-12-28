@@ -538,6 +538,13 @@ export function resolveEgressAuthority(args: {
     // the misalignment is a LOUD per-turn reject, same channel and shape as
     // the probe failure above (no latch — the flow itself is healthy, a
     // later conforming turn can still swap; the flow is NOT advanced).
+    // Boundary (pinned in tests): a reject fires only when a paired row
+    // reappears while the ledger's group for that key still has an occurrence
+    // left. EXTRA copies of a structurally identical row beyond what the
+    // ledger holds (occ >= group.length) are booked as fresh rows instead —
+    // the occurrence model counts per key, a legitimate append of a second
+    // idless tool row shares the key, and content-equality guessing is
+    // forbidden (#9533), so that passthrough stays permissive on purpose.
     let tailFrom = -1;
     for (let i = 0; i < core.length; i++) {
         const c = core[i]!;
@@ -547,6 +554,11 @@ export function resolveEgressAuthority(args: {
         const occ = baseCursor.get(k) ?? 0;
         if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
         if (tailFrom >= 0) {
+            // Deliberately ungated (unlike the probe-fail throw above): every
+            // path that reaches this loop has the egress plane active — armed
+            // implies egressPlaneGateOn(), and lane-run only calls resolve
+            // when egressPlaneActive — so the gate-off legacy degrade does not
+            // apply here; a misalignment is never legitimate in any mode.
             log("error", `[${sessionId}] egress-authority: misaligned resend — an already-paired row reappears after a fresh row; flow NOT advanced (turn fails)`);
             throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} resent history that does not line up with the ledger — row ${i} (role ${c.role}) already pairs with the ledger but reappears after a fresh row the ledger has never seen (first fresh row: index ${tailFrom}). The turn is refused and the ledger was NOT advanced — no silent full rewrite. Re-sync the client from the served view, or fix the resend pairing.`);
         }

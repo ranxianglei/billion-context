@@ -426,8 +426,9 @@ test("egress-lane-io: an interleaved insert is a loud reject, not a silent full 
         recordOutcome(H.store, S, a1);
         const seqAfterBootstrap = H.store.egressStateMaxSeq(S);
         // turn 2: echo u1, INSERT a fresh user row BEFORE the echoed tool row —
-        // the user group exhausts (the insert is unpaired) but the tool group
-        // still pairs after it: the resend does not line up with the ledger.
+        // u2 is a row the ledger has never seen (no structural group → fresh),
+        // but the tool row still pairs with the ledger after it: the resend
+        // does not line up.
         const c2 = [M("u1", "alpha"), M("u2", "beta"), toolMsg("", "toolA")];
         assert.throws(
             () => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true }),
@@ -441,6 +442,34 @@ test("egress-lane-io: an interleaved insert is a loud reject, not a silent full 
         const a3 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("u1", "alpha"), toolMsg("", "toolA"), M("u2", "beta")], log: quiet, armed: true });
         assert.ok(a3.swappedCore !== null, "a later conforming turn still swaps (no latch)");
         assert.equal(a3.tailFrom, 2, "the appended row is a contiguous suffix once the resend lines up");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// #9607 boundary, pinned: extra copies of a structurally identical ledger row
+// BEYOND the count the ledger holds are booked as fresh rows, not rejected.
+// The occurrence model counts per key; a legitimate append of a second idless
+// tool row shares the key and content-equality guessing is forbidden (#9533),
+// so only a paired row reappearing while its group still has an occurrence
+// left (the misalignment above) is a reject.
+test("egress-lane-io: extra copies of a paired row beyond the ledger count stay fresh — no throw (permissive occurrence model)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // bootstrap: one user row + one idless tool row (the ledger holds ONE toolA).
+        const c1 = [M("u1", "alpha"), toolMsg("", "toolA")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        recordOutcome(H.store, S, a1);
+        // resend carries THREE toolA rows with a fresh row mid-view: the 2nd and
+        // 3rd find the toolA group exhausted (occ >= group.length) → booked
+        // fresh, never a reject. u2 (no group) is the fresh tail start.
+        const c2 = [M("u1", "alpha"), toolMsg("", "toolA"), M("u2", "beta"), toolMsg("", "toolA"), toolMsg("", "toolA")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "the resend still swaps");
+        assert.equal(a2.tailFrom, 2, "the fresh tail starts at the first row the ledger has never seen");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
