@@ -126,7 +126,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // marker header.
     const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
     const injectTools = shouldInject && !pluginMode;
-    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
+    // #5527 × #9633: the eg probe null-marks the conversation array, so the
+    // Responses preamble declarations must ride along separately or the lane
+    // would read "declares no tools" on exactly the plane mode that is on.
+    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined, deferredPreambleItems: incrHit?.preambleToolItems });
 
     // The conversation field is inbound metadata — derive inbound conversation, count, tail key.
     const convField = inA.conversationField;

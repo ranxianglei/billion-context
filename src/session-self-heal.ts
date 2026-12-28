@@ -356,13 +356,23 @@ export function declaredToolEntries(parsed: unknown, protocol: string): Array<Re
  * design: unknown shapes answer false and the header signal still carries
  * the healthy-plugin case. Declarations are read from EVERY wire location
  * (#5527: declaredToolEntries), not only the top-level `tools` array. */
-export function biliToolsDeclaredOnWire(parsed: unknown, protocol: string, named?: string): boolean {
+export function biliToolsDeclaredOnWire(parsed: unknown, protocol: string, named?: string, deferredPreambleItems?: readonly unknown[]): boolean {
     // #3417: with `named`, reachability is judged for the SPECIFIC tool the
     // caller is about to advertise (e.g. the nudge names "compress") — a lane
     // that only exposes acp_status must not arm the compress surface
     // (#3403 review follow-up). Without it, any bili tool counts (legacy use).
     const wanted = (name: string): boolean => named === undefined ? isBiliToolName(name) : name === named;
-    for (const rec of declaredToolEntries(parsed, protocol)) {
+    const entries = declaredToolEntries(parsed, protocol);
+    // #5527 × #9633: on the egress plane `parsed` is the probe synth whose
+    // conversation array is null-marked, so the Responses preamble items are
+    // not in it — the probe lifts them out and the caller passes them here.
+    // Same bridge as observeDeclaredTools (lane-decisions), same reason: the
+    // self-heal zombie signal must not read a lane as unbound just because a
+    // codex-shaped host declares its tools in the preamble.
+    if (deferredPreambleItems !== undefined && deferredPreambleItems.length > 0) {
+        entries.push(...declaredToolEntries({ input: deferredPreambleItems }, protocol));
+    }
+    for (const rec of entries) {
         // anthropic / responses: flat { name }.
         const flat = typeof rec["name"] === "string" ? (rec["name"] as string) : undefined;
         if (flat !== undefined && wanted(flat)) return true;
