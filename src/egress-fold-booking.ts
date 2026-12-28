@@ -34,7 +34,7 @@ import {
 } from "./server/egress-lane-io.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { RESPONSES_REANCHOR_KEY } from "./server/responses-delta-lane.js";
-import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
+import { EGRESS_LAST_ANCHOR_KEY, readLastAnchorRid } from "./server/egress-incremental.js";
 import { renderAnchorTag } from "./server/egress-anchor.js";
 import {
     effectiveConfig,
@@ -307,11 +307,36 @@ export function bookEgressCompressFold(args: {
     // tool-result elements for it (envelope-client findLastAnchorIndex).
     //
     // #9076 review: anchor on the LAST LIVE ledger row (any direction),
-    // NOT the last RES row. Re-read the view (op_seq ASC) so the anchor is
-    // chosen from exactly the rows assembleIncrementalView will scan.
+    // NOT the last RES row. Re-read the view (materialized pos ASC — the
+    // serving read, egress-state.ts ORDER BY pos) so the anchor is chosen
+    // from exactly the rows assembleIncrementalView will scan.
+    //
+    // #9603 case-2: re-mint ONLY when the client's current anchor no
+    // longer points at a live row. save() anchors the reply that carries
+    // the compress tool call — and that tool-call row is usually the LAST
+    // LIVE row of a fold that retires the pre-turn prefix — so the
+    // unconditional re-mint put the SAME rid in the session twice (reply
+    // anchor + receipt anchor); the next incremental probe then rejected
+    // it ("anchor rid N appears 2x (quoted copy or forge)", #9072-H1) and
+    // the turn 500'd (gate cell dsh-IR-IR-S0-CB t2, issue #9603 case-2).
+    // A LIVE anchor is already a valid cut point: the receipt rides
+    // WITHOUT a new anchor and the client keeps its own. An anchor that
+    // was RETIRED (or never issued) falls through to the mint below.
     const postFoldView = foldStore.egressStateView(session.id);
     const liveRows = postFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1);
-    if (liveRows.length > 0) {
+    const currentAnchorRid = readLastAnchorRid(session.id);
+    const anchorStillLive = currentAnchorRid !== undefined
+        && liveRows.some((row) => row.rid === currentAnchorRid);
+    if (liveRows.length === 0) {
+        // Degenerate fold retired every numbered row — nothing live to
+        // anchor. Loud, never silent (rule 0): the client keeps its previous
+        // anchor; the next fold/save re-mints.
+        loggerLog("error", `[${session.id}] [egress-fold] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
+    } else if (anchorStillLive) {
+        // The client's anchor survived the fold — nothing to re-anchor
+        // (#9603). This is the common case, not a fault: no log, no ext
+        // write, receipt rides without an anchor.
+    } else {
         const anchorRid = liveRows[liveRows.length - 1]!.rid as number;
         try {
             getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
@@ -323,11 +348,6 @@ export function bookEgressCompressFold(args: {
             // fold/save re-mints.
             loggerLog("error", `[${session.id}] [egress-fold] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
         }
-    } else {
-        // Degenerate fold retired every numbered row — nothing live to
-        // anchor. Loud, never silent (rule 0): the client keeps its previous
-        // anchor; the next fold/save re-mints.
-        loggerLog("error", `[${session.id}] [egress-fold] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
     }
     return receiptText;
 }
