@@ -184,7 +184,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // retired). #9667 exception: a CORRUPT ledger (EgressStateCorruptError from
         // the assembler's view re-read) is routed to the pre-kernel authority seam
         // below — that is the loud #7574 handler (armed: latch + reject; unarmed:
-        // serve, record nothing). The ledger state is never guessed.
+        // serve, record nothing) — for incremental/bootstrap shapes only; a
+        // threads-continue hit rethrows (review B1: its body is "" and its typed
+        // error may be the #9214 M2 policy reject — see the catch). The ledger
+        // state is never guessed.
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
             try {
@@ -196,11 +199,18 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // the log itself and decides: armed → latch + EgressAuthorityRejectError
                 // (the #7574 operator path, loud 500 egress_flow_unreadable);
                 // unarmed → "turn not recorded", the turn still serves (record-only).
+                // threads-continue exception (review B1): a threads hit's body is
+                // "" (legacyIncrBodySource) — nothing to re-parse — and its typed
+                // error may be the #9214 M2 policy reject on a READABLE (empty)
+                // ledger. Swallowing it would crash the re-parse into an opaque
+                // 502 and lose the descriptive message; rethrow = the pre-fix
+                // loud behavior. Latching corrupt threads hits needs new machinery
+                // (tracked in #9667, not this commit).
                 // title-gen exception: the seam gate below (`!isTitleGen`) skips
                 // side requests — they are never recorded, so on a corrupt ledger
                 // they serve from this re-parsed body instead of base's bare 500;
                 // the corruption still latches on the next authority turn.
-                if (!(err instanceof EgressStateCorruptError)) throw err;
+                if (!(err instanceof EgressStateCorruptError) || incrHit.threads !== undefined) throw err;
                 incrView = undefined;
             }
             if (incrView === undefined) {
