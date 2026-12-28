@@ -18,6 +18,7 @@
 // four wires converge on the same runLane → this seam.)
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { isFoldCarrierId } from "../turn-separator.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -175,7 +176,7 @@ export function recordEgressLaneTurn(args: {
     // the recording conversation here; the wire render (toWire) is a separate path and
     // still sees the carrier, and the per-turn delta never emits D so the booked row is
     // left untouched.
-    const recordConversation = conversation.filter((m) => !m.id?.startsWith("acp_summary"));
+    const recordConversation = conversation.filter((m) => !isFoldCarrierId(m.id));
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,

@@ -5,7 +5,7 @@ import { systemToUser } from "./util.js";
 
 const responsesPartBinding = Symbol("responsesPartBinding");
 type PartBoundMessage = CoreMessage & {
-    [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; sourceId: string };
+    [responsesPartBinding]?: { source: ResponseInputItem; part: ResponseContentPart; sourceId: string; egressPlaneOn: boolean };
 };
 
 export function responsesToolImageParts(item: unknown): ResponseContentPart[] | undefined {
@@ -60,7 +60,7 @@ export function responsesToCoreWithToolImages(body: ResponsesRequestBody, opts?:
                         // the codec's layout/msgs invariant broke — fail loudly rather
                         // than silently drop the binding (No-Fallback Discipline).
                         if (!message) throw new Error(`#9493: layout cursor invariant violated — expected a projection msg at index ${cursor + index}`);
-                        message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id };
+                        message[responsesPartBinding] = { source, part: emitted[index]!, sourceId: id, egressPlaneOn: opts?.egressPlaneOn === true };
                     });
                 }
             }
@@ -195,25 +195,30 @@ function boundProjection(projection: ResponsesProjection, messages: CoreMessage[
         for (const id of slot.coreIds ?? (slot.coreId ? [slot.coreId] : [])) replaced.add(id);
         return groups.map(group => {
             for (const message of group) {
-                // #9556: resolve the carrier under EITHER identity. The
-                // codec-era sourceId is the stable key off-plane — the kernel
-                // may re-mint ids after projection (#1476 identical
-                // re-instances get _N suffixes; hosts may re-key), which is
-                // exactly the "current core IDs differ from layout IDs" case
-                // this file's tests pin. On the egress plane the roles invert:
-                // sourceId stays "" (KDD #28, the codec mints no ids) and the
-                // stamped r<rid> current id matches the synced sources (#9493).
-                // "" is the no-id marker, never a usable map key — an
-                // id-keyed map of ""-messages collapses onto one entry. If
-                // neither identity resolves, the projection and the kernel
-                // view have diverged: fail loudly (No-Fallback Discipline).
-                // A silently dropped rebound loses the slot and the kernel
-                // re-sends the whole original item — the #9556 duplication.
+                // #9556/#9637: resolve the carrier's identity BY PLANE, not by
+                // fallback. Each plane has exactly one stable key, and which one
+                // is a property of the plane (stamped on the binding), not
+                // something to guess by trying keys in order:
+                //   - egress plane: the codec mints no ids (KDD #28) — sourceId
+                //     stays "" (a no-id marker, never a usable map key; an id-keyed
+                //     map of ""-messages collapses onto one entry). The lane-run
+                //     syncs the stamped r<rid> id into projection.msgs in place
+                //     (#9493), so the CURRENT id is the only usable key.
+                //   - off-plane: sourceId is the codec-era h_ id and sources is keyed
+                //     by it; the kernel may re-mint the current id (#1476 identical
+                //     re-instances get _N suffixes; hosts may re-key), so only
+                //     sourceId is stable.
+                // Branching on the plane flag keeps each lookup auditable — a
+                // diverged key misses LOUDLY instead of silently resolving under
+                // the other identity (No-Fallback Discipline; a silently dropped
+                // rebound loses the slot and the kernel re-sends the whole
+                // original item — the #9556 duplication). egress-off is being
+                // retired; the off-plane branch goes with it.
                 const binding = message[responsesPartBinding]!;
-                const source = (binding.sourceId ? sources.get(binding.sourceId) : undefined)
-                    ?? (message.id ? sources.get(message.id) : undefined);
+                const key = binding.egressPlaneOn ? message.id : binding.sourceId;
+                const source = sources.get(key);
                 if (!source) {
-                    throw new Error(`#9556: bound message "${message.id}" (codec-era "${binding.sourceId}") resolves under neither identity — projection and kernel view diverged`);
+                    throw new Error(`#9556: bound message "${message.id}" (codec-era "${binding.sourceId}", ${binding.egressPlaneOn ? "egress" : "off"}-plane key "${key}") does not resolve — projection and kernel view diverged`);
                 }
                 rebound.push({ ...source, id: message.id, text: message.text });
             }

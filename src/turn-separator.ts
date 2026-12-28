@@ -49,3 +49,19 @@ export function scrubTurnSeparatorIds(
     }
     return removed;
 }
+
+/** #9556: the fold summary carrier (`acp_summary_<blockId>`) — the ONE
+ *  server-synthesized message that stands in for a folded range on the wire.
+ *  Like the turn separator above, it is a protocol artifact the client never
+ *  re-sends: a pruned client folds but never echoes the carrier back. Two
+ *  message-space seams treat it specially (the pairing re-emit and the
+ *  per-turn record carve-out); this predicate gives the concept one name so
+ *  those sites read as "is this a fold carrier" instead of ad-hoc
+ *  `acp_summary` string checks. (The ledger-row space carries the same fact
+ *  as the derived `type === "acp_summary"` tag — see buildEgressViewRows —
+ *  and the swap-base ack-watermark cap matches on that row tag.) */
+export const FOLD_CARRIER_ID_PREFIX = "acp_summary";
+
+export function isFoldCarrierId(id: string | undefined | null): boolean {
+    return typeof id === "string" && id.startsWith(FOLD_CARRIER_ID_PREFIX);
+}
