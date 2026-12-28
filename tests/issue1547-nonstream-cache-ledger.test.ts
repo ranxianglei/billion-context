@@ -21,7 +21,7 @@ import { buildSessionCacheReport, getCacheLedger, settleUsageReport } from "../s
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { LEADING_ACP_TAG_RE } from "../src/storage/egress-record.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
 
 const harnessDir = mkdtempSync(join(tmpdir(), "bili-1547-ledger-"));
 

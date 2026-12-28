@@ -28,13 +28,9 @@ import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressRowHighWater, buildFoldOps, type EgressOp } from "../src/storage/egress-state.ts";
 import { egressAppendFoldTurn } from "../src/storage/egress-fold.ts";
 import { egressBlockAppend, egressBlockView, EgressBlockCorruptError, type EgressBlockOp, type EgressBlockSnapshot, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
-import {
-    EGRESS_SYSTEM_MSGID,
-    buildEgressViewRows,
-    recordEgressTurn,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { EGRESS_SYSTEM_MSGID, recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-fold-hermetic-"));
@@ -117,7 +113,7 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; blockLedger?: EgressBlockLedgerInput; fold?: boolean } = {},
 ): ReturnType<EgressOpLogStore["egressAppendTurn"]> {
-    return recordEgressTurn({
+    return recordEgressTurn(planEgressTurn({
         store: H.store,
         sessionId: sid,
         prev: H.store.egressStateView(sid),
@@ -128,7 +124,7 @@ function turn(
         blockLedger: opts.blockLedger,
         fold: opts.fold,
         armed: false,
-    });
+    }));
 }
 
 test("#8312-1: the fold write is atomic — message batch and block batch land together, block watermark covers this turn's flow ops", () => {

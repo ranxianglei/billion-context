@@ -7,6 +7,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
 import { egressAuthorityProbe, egressIncrementalPassEligible, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
@@ -35,8 +36,8 @@ function open() {
 test("recoverEgressBase: healthy flow returns the current point (no degrade, no truncation)", () => {
     const H = open();
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 }));
+        view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 }));
         const got = recoverEgressBase(H.store, S);
         assert.ok(got !== null, "a healthy flow always recovers");
         assert.equal(got.degraded, false);
@@ -52,8 +53,8 @@ test("recoverEgressBase: healthy flow returns the current point (no degrade, no 
 test("recoverEgressBase: an unreplayable tail hard-fails to null (walk-back recovery removed, pending redesign)", () => {
     const H = open();
     try {
-        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
+        const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 }));
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 }));
         // damage the newest point so the serving read notices the corruption:
         // the newest flow row (op_seq 3 = m2's I op) gets a payload that does
         // not parse, and a stray state row without an I twin forces the read
@@ -80,8 +81,8 @@ test("recoverEgressBase: no healthy point at all returns null (hard fail, ruling
         // a ROW-LESS session is the one legitimate empty-flow case (turn-1 bootstrap)
         const fresh = recoverEgressBase(H.store, "sess-empty");
         assert.ok(fresh !== null && fresh.view.length === 0 && fresh.seq === 0 && fresh.degraded === false, "row-less session recovers to the clean bootstrap point");
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 }));
+        view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 }));
         // structurally corrupt EVERY flow row AND drop the whole state: the
         // serving read hits the twin check (flow has rows, state is empty),
         // the rebuild replay meets the damaged first row, and the single
@@ -302,7 +303,7 @@ test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (NO
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 }));
         const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         void view;
         // reordered client rows → probe fails → legacy: no swap, no record
@@ -334,7 +335,7 @@ test("egress-lane-io: probe failure in EG mode is a LOUD fault — no legacy fal
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 }));
         const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         void view;
         // reordered client rows → probe fails → eg mode REFUSES the legacy fallback
@@ -360,7 +361,7 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 }));
         void view;
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND row_type != 'D'`).run('{"x":1}', S);
         H.db.prepare(`DELETE FROM egress_state WHERE session_id = ?`).run(S);
@@ -435,7 +436,12 @@ test("egress-lane-io: an interleaved insert has no contiguous suffix — boundar
 // positive direction proves an armed+swapped+contiguous turn is eligible, the
 // negative directions prove each single conjunct flipping it off keeps the full
 // pass. egTailFrom=0 (whole view fresh) stays eligible and degenerates to a
-// full input.
+// full input. NOTE (#9605): the snapshotRenderTailStart conjunct no longer has
+// a live trigger under the egress plane — the D-lane render stands down there
+// (snapshot-render.ts maybeSnapshotView), so the marker is never set on an
+// egress turn. The conjunct is retained as a DEFENSIVE PIN (a future renderer
+// re-introducing a synthetic anchor still falls back to full), and the gate
+// function itself still honors all four.
 test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing, both directions (#9160)", () => {
     const base = { egressArmed: true, egressSwapApplied: true, egTailFrom: 2, snapshotRenderTailStart: undefined };
     // positive: armed + swapped + contiguous boundary + no D-lane render.

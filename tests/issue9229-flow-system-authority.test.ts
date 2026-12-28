@@ -40,6 +40,7 @@ process.env.NODE_ENV = "test";
 import { defaultConfig } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { readFlowSystem } from "../src/storage/egress-serve.ts";
 import { EGRESS_SYSTEM_MSGID, type EgressViewRow } from "../src/storage/egress-state.ts";
 import { CONVERTERS } from "../src/server/lane-converters.ts";
@@ -207,7 +208,7 @@ test("#9229 recordEgressTurn integration: SYS-A then a changed SYS-B — rid 0 i
     assert.ok(st, "unified egress op-log store present");
     const sid = "sess-9229-flow-authority";
 
-    const view1 = recordEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation: [M("m1", "q1")], systemText: "SYS-A", nowMs: 1000 });
+    const view1 = recordEgressTurn(planEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation: [M("m1", "q1")], systemText: "SYS-A", nowMs: 1000 }));
     assert.equal(readFlowSystem(view1), "SYS-A", "turn 1 books SYS-A as the system row");
     const sysRow = view1.find((r) => r.msgid === EGRESS_SYSTEM_MSGID);
     assert.ok(sysRow !== undefined, "the system row is in the view");
@@ -216,10 +217,10 @@ test("#9229 recordEgressTurn integration: SYS-A then a changed SYS-B — rid 0 i
     // The client changes its system prompt mid-session: turn 2 books the NEW
     // outbound system over rid 0 (the only legal U) — the table, not the
     // client head, is what the next turn renders.
-    const view2 = recordEgressTurn({ store: st, sessionId: sid, prev: view1, conversation: [M("m2", "q2")], systemText: "SYS-B", nowMs: 2000 });
+    const view2 = recordEgressTurn(planEgressTurn({ store: st, sessionId: sid, prev: view1, conversation: [M("m2", "q2")], systemText: "SYS-B", nowMs: 2000 }));
     assert.equal(readFlowSystem(view2), "SYS-B", "the changed system overwrites rid 0 — the table is the authority");
 
-    const view3 = recordEgressTurn({ store: st, sessionId: "sess-9229-no-system", prev: undefined, conversation: [M("m1", "q1")], systemText: "", nowMs: 1000 });
+    const view3 = recordEgressTurn(planEgressTurn({ store: st, sessionId: "sess-9229-no-system", prev: undefined, conversation: [M("m1", "q1")], systemText: "", nowMs: 1000 }));
     assert.equal(readFlowSystem(view3), undefined, 'no system text → no system row (the seam renders "" — the table\'s truth)');
 });
 
@@ -229,11 +230,11 @@ test("#9229 deferred (#8970) booking: the PROJECTED view carries this turn's sys
     const st = store.egressOpLogStore()!;
     assert.ok(st, "unified egress op-log store present");
     let captured: EgressViewRow[] | undefined;
-    const returned = recordEgressTurn({
+    const returned = recordEgressTurn(planEgressTurn({
         store: st, sessionId: "sess-9229-deferred", prev: undefined,
         conversation: [M("m1", "q1")], systemText: "DEFERRED-SYS", nowMs: 1000,
         deferTo: (batch) => { captured = batch.projected; },
-    });
+    }));
     assert.ok(captured !== undefined, "the defer handler received the batch");
     assert.equal(returned, captured, "the PROJECTED view is returned in place of the stamped view");
     assert.equal(readFlowSystem(returned), "DEFERRED-SYS", "the projection carries this turn's system row");

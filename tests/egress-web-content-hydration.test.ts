@@ -33,6 +33,7 @@ import { createInitialState, assignRefs, emptyRefMap, type CoreMessage } from "a
 import type { BiliMessage } from "acp-kernel/wire";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import type { EgressBlockOp, EgressBlockSnapshot } from "../src/storage/egress-block.ts";
 import { buildBlockContent, buildMessageContent, buildSessionDetail } from "../src/web/sessions-data.ts";
@@ -114,7 +115,7 @@ test("#8378: egress sessions hydrate web message + block content from the op log
         // The plane records the turn — system sentinel rid 0, u1..u5 rids 1..5.
         const u = store.egressOpLogStore();
         assert.ok(u, "the egress op-log store exists on the unified sidecar");
-        const rows = recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        const rows = recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(rows.length, 6, "system row + 5 messages");
 
         // The block ledger: one folded block over u4/u5 with its content snapshot.
@@ -212,7 +213,7 @@ test("#9013: a U flow row (NULL msgid) resolves web content by RID — and a rem
         await store.writeNow(persistable(session, []));
         const u = store.egressOpLogStore();
         assert.ok(u, "the egress op-log store exists");
-        recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
         // The birth I row: rid 1, msgid "u1", text "u1". A U flow row carries NO
         // msgid (#9013) — it addresses the row by rid. The web lookup must
         // resolve it by RID, not by msgid (agent A's regression: a NULL-msgid U

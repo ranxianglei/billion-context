@@ -50,7 +50,9 @@
 // egressPlane:false to disable) and each lane's arming condition are owned by
 // the caller.
 
-import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, egressEchoContentEq, buildEgressViewRows, LEADING_ACP_TAG_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { recoverEgressBase, recordEgressTurn, recordEgressTurnDelta, EgressAuthorityRejectError, EGRESS_SYSTEM_MSGID, sanitizeEgressIdentityMetadata, EgressIdentityFaultError, EgressChainAnchorError, EgressInvariantFaultError, EgressStateCorruptError, markEgressRecordingFault, type EgressIdentityInput, type EgressOpLogStore } from "../storage/egress-record.js";
+import { buildEgressViewRows, egressEchoContentEq, LEADING_ACP_TAG_RE } from "../storage/egress-view.js";
+import { planEgressTurn } from "./egress-turn-planner.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import type { CompressResultRecord } from "../compress-result.js";
 import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
@@ -585,7 +587,14 @@ export function resolveEgressAuthority(args: {
  *    suffix. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
  *    to a full input;
  *  - snapshotRenderTailStart === undefined: a D-lane render rewrote the view
- *    with a synthetic summary anchor — no clean boundary, stay full.
+ *    with a synthetic summary anchor — no clean boundary, stay full. NOTE
+ *    (#9605): this conjunct no longer has a live trigger under the egress
+ *    plane — the D-lane render STANDS DOWN there (snapshot-render.ts
+ *    maybeSnapshotView), so the marker is never set on an egress turn. It is
+ *    retained as a DEFENSIVE PIN: the gate is a pure function tested in both
+ *    directions (egress-authority-ladder.test.ts), and any future renderer that
+ *    re-introduces a synthetic anchor still falls back to the full pass rather
+ *    than corrupting the boundary.
  */
 export function egressIncrementalPassEligible(args: {
     egressArmed: boolean;
@@ -819,7 +828,7 @@ export function recordEgressTurnSafely(
         // or fault, unchanged), byte-identical survivors → no op, never D.
         // The armed full-duplicate VIEW assertion belongs to the
         // view-recording contract, which this seam no longer produces.
-        return recordEgressTurnDelta({
+        return recordEgressTurnDelta(planEgressTurn({
             store: st,
             sessionId,
             prev: args.prev,
@@ -836,7 +845,7 @@ export function recordEgressTurnSafely(
             incrementalResend: args.incrementalResend,
             reconcileAnchorRid: args.reconcileAnchorRid,
             deferTo: args.deferTo,
-        });
+        }));
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
         // fault is the client's fault (it lost its ids) → 400 + x-bili-env-fault
@@ -1276,7 +1285,7 @@ export function recordEgressReply(
         const baseSeq = st.egressStateMaxSeq(sessionId);
         const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
         const before = view.length;
-        const recorded = recordEgressTurn({
+        const recorded = recordEgressTurn(planEgressTurn({
             store: st,
             sessionId,
             prev: view,
@@ -1296,7 +1305,7 @@ export function recordEgressReply(
             // #8804's demote keeps any self-hashed h_ off the log, so a captured
             // reply never faults a host ledger; the idempotency guard above usually
             // short-circuits this call anyway (the orphan pass recorded first).
-        });
+        }));
         return recorded.length > before;
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.

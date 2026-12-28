@@ -34,8 +34,6 @@ import {
 } from "./server/egress-lane-io.js";
 import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
 import { RESPONSES_REANCHOR_KEY } from "./server/responses-delta-lane.js";
-import { EGRESS_LAST_ANCHOR_KEY } from "./server/egress-incremental.js";
-import { renderAnchorTag } from "./server/egress-anchor.js";
 import {
     effectiveConfig,
     statusInputBaseline,
@@ -157,7 +155,8 @@ export function bookEgressCompressFold(args: {
     /** Base Config; effectiveConfig(session, config) is applied internally (#833). */
     config: Config;
     core: CompressionCore;
-    /** The compress receipt text; the fresh anchor tag is appended here (#9076). */
+    /** The compress receipt text; returned AS-IS — an ordinary tool result.
+     *  (#9570/#9623: no anchor tag is appended here anymore.) */
     receiptText: string;
     /** #9570: the fold's machine-readable outcome record — stamped on the
      *  blocks this fold births (EgressBlockSnapshot.compressResult), so
@@ -299,35 +298,14 @@ export function bookEgressCompressFold(args: {
     } catch (reanchorErr) {
         loggerLog("error", `[${session.id}] [egress-fold] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
     }
-    // #9076: the compress fold retires the ledger row the client's
-    // incremental anchor points at, and the receipt below is the next
-    // thing the client sees — so mint a fresh anchor ON the receipt and
-    // persist it as the issued anchor. The anchor rides the receipt text
-    // (render-invisible HTML, "echoed never booked"); the client scans
-    // tool-result elements for it (envelope-client findLastAnchorIndex).
-    //
-    // #9076 review: anchor on the LAST LIVE ledger row (any direction),
-    // NOT the last RES row. Re-read the view (op_seq ASC) so the anchor is
-    // chosen from exactly the rows assembleIncrementalView will scan.
-    const postFoldView = foldStore.egressStateView(session.id);
-    const liveRows = postFoldView.filter((row) => typeof row.rid === "number" && row.rid >= 1);
-    if (liveRows.length > 0) {
-        const anchorRid = liveRows[liveRows.length - 1]!.rid as number;
-        try {
-            getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, anchorRid);
-            receiptText = `${receiptText}\n${renderAnchorTag(anchorRid)}`;
-        } catch (anchorErr) {
-            // Mirror save()'s contract: a failed ext write suppresses THIS
-            // turn's anchor instead of half-committing — the client keeps its
-            // previous anchor. Never silently best-effort (rule 0); the next
-            // fold/save re-mints.
-            loggerLog("error", `[${session.id}] [egress-fold] compress receipt anchor suppressed: ext write failed (${String(anchorErr)})`);
-        }
-    } else {
-        // Degenerate fold retired every numbered row — nothing live to
-        // anchor. Loud, never silent (rule 0): the client keeps its previous
-        // anchor; the next fold/save re-mints.
-        loggerLog("error", `[${session.id}] [egress-fold] compress receipt anchor suppressed: fold left no live ledger row to anchor`);
-    }
+    // #9570/#9623: the compress fold no longer mints an anchor on the receipt.
+    // The receipt returns as an ORDINARY tool result and flows in conversation
+    // order; tool calls do not need an anchor to work. (#9076 anchored the
+    // receipt because the then-fold retired the row the client's incremental
+    // anchor pointed at; #9583 retired that need. Anchoring the receipt made
+    // IT the incremental fork element, so the cut dropped the receipt from the
+    // tail, and it was never booked (so not in the seed either), and the model
+    // never saw its own tool result and re-sent the compress call (#9570). The
+    // per-turn anchor is still minted by save() on the last booked reply.)
     return receiptText;
 }

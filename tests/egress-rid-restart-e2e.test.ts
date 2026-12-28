@@ -58,6 +58,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
@@ -183,7 +184,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
             M("a1#p1", "the answer", "assistant"),
         ];
         let { rendered: r1, refs: m1 } = kernelTurn(st1, k1, t1);
-        let view = recordEgressTurn({ store: st1, sessionId: SID, prev: undefined, conversation: r1, systemText: "SYS", nowMs: 1_000 });
+        let view = recordEgressTurn(planEgressTurn({ store: st1, sessionId: SID, prev: undefined, conversation: r1, systemText: "SYS", nowMs: 1_000 }));
         assert.deepEqual(view.map((r) => [r.msgid, r.rid]), [
             ["egress-system", 0], ["u1", 1], ["a1", 2], ["a1", 3],
         ], "turn 1: system sentinel 0, user + two parts of the assistant element (shared element msgid, Path A), rids dense from 1");
@@ -211,7 +212,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // whole conversation, which production never does on a steady turn.
         const t2 = [...r1, M("u2", "more")];
         let { rendered: r2 } = kernelTurn(st1, k1, t2);
-        view = recordEgressTurn({ store: st1, sessionId: SID, prev: view, baseSeq: st1.egressStateMaxSeq(SID), conversation: r2, systemText: "SYS", nowMs: 2_000 });
+        view = recordEgressTurn(planEgressTurn({ store: st1, sessionId: SID, prev: view, baseSeq: st1.egressStateMaxSeq(SID), conversation: r2, systemText: "SYS", nowMs: 2_000 }));
         assert.deepEqual(view.map((r) => r.rid!), [0, 1, 2, 3, 4], "turn 2: u2 takes rid 4");
         assert.equal(k1.byRaw["u2"], "m00004", "kernel refs turn 2: u2 = m00004");
         assert.deepEqual(stamps(st1, r2), [1, 2, 3, 4], "live stamp turn 2 (log-rebuilt bytes): existing rows keep their numbers, u2 = m00004");
@@ -254,7 +255,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         assert.deepEqual(m2.byRaw, k1.byRaw, "server restart: the real kernel keeps every live number (no re-mint)");
         assert.deepEqual(r2b.map((m) => m.text), r2.map((m) => m.text), "server restart: the rendered bytes are byte-identical");
         assert.deepEqual(stamps(st2, r2b), [1, 2, 3, 4], "server restart: the LIVE stamp is byte-identical (m00001..m00004 both sides)");
-        view = recordEgressTurn({ store: st2, sessionId: SID, prev: st2.egressStateView(SID), baseSeq: st2.egressStateMaxSeq(SID), conversation: r2b, systemText: "SYS", nowMs: 2_500 });
+        view = recordEgressTurn(planEgressTurn({ store: st2, sessionId: SID, prev: st2.egressStateView(SID), baseSeq: st2.egressStateMaxSeq(SID), conversation: r2b, systemText: "SYS", nowMs: 2_500 }));
         assert.deepEqual(view.map((r) => [r.rid, r.bytes] as const), renderedBytesBefore, "server restart: the record wrote ZERO changes");
         assertNoU("server restart");
 
@@ -267,10 +268,10 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // swapped core r2 (tagged, existing) + the raw fresh tail u3.
         const t3 = [...r2, M("u3", "after the client restarted")];
         let { rendered: r3 } = kernelTurn(st2, k2, t3);
-        view = recordEgressTurn({
+        view = recordEgressTurn(planEgressTurn({
             store: st2, sessionId: SID, prev: st2.egressStateView(SID), baseSeq: st2.egressStateMaxSeq(SID),
             conversation: r3, systemText: "SYS", nowMs: 3_000,
-        });
+        }));
         assert.deepEqual(view.map((r) => r.rid!), [0, 1, 2, 3, 4, 5], "client restart: u3 takes rid 5 — numbering CONTINUED across both restarts");
         assert.equal(k2.byRaw["u3"], "m00005", "client restart: u3 = m00005 in the real kernel");
         assert.ok(view.filter((r) => r.rid! <= 4).every((r) => renderedBytesBefore.find((p) => p[0] === r.rid)![1] === r.bytes), "pre-restart rows are byte-identical (no renumber, no rewrite)");
@@ -287,7 +288,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // view-path writer that emits D for the covered cells.
         const t4 = [r3[0]!, M("sum", "Folded the early exchange", "assistant", "acp_summary"), r3[4]!];
         let { rendered: r4 } = kernelTurn(st2, k2, t4);
-        view = recordEgressTurn({ store: st2, sessionId: SID, prev: view, baseSeq: st2.egressStateMaxSeq(SID), conversation: r4, systemText: "SYS", nowMs: 4_000, fold: true });
+        view = recordEgressTurn(planEgressTurn({ store: st2, sessionId: SID, prev: view, baseSeq: st2.egressStateMaxSeq(SID), conversation: r4, systemText: "SYS", nowMs: 4_000, fold: true }));
         const sumRow = view.find((r) => r.msgid === "sum");
         assert.ok(sumRow, "the fold recorded its summary row");
         assert.equal(sumRow!.rid!, 6, "the summary takes the next FRESH rid (frontier was 5)");
@@ -325,7 +326,7 @@ test("restart both endpoints (before AND after compression): bytes and numbers n
         // frontier 6.
         const t5 = [...r4, M("u4", "one more")];
         let { rendered: r5 } = kernelTurn(st3, k3, t5);
-        view = recordEgressTurn({ store: st3, sessionId: SID, prev: st3.egressStateView(SID), baseSeq: st3.egressStateMaxSeq(SID), conversation: r5, systemText: "SYS", nowMs: 5_000 });
+        view = recordEgressTurn(planEgressTurn({ store: st3, sessionId: SID, prev: st3.egressStateView(SID), baseSeq: st3.egressStateMaxSeq(SID), conversation: r5, systemText: "SYS", nowMs: 5_000 }));
         assert.deepEqual(view.map((r) => r.rid!), [0, 1, 6, 5, 7], "post-fold: u4 takes rid 7 — the retired 2/3/4 are never re-issued");
         assert.equal(k3.byRaw["u4"], "m00007", "post-fold: the real kernel numbers u4 m00007");
         assert.deepEqual(stamps(st3, r5), [1, 6, 5, 7], "post-fold stamp: the fresh row is m00007, the survivors are untouched");

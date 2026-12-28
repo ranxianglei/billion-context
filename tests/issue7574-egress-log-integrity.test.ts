@@ -26,7 +26,9 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { EgressConcurrentWriteError, EgressStateCorruptError, buildFoldOps, type EgressViewRow } from "../src/storage/egress-state.ts";
-import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { EGRESS_SYSTEM_MSGID, recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_CONFIG_FILE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "bili-7574-egress-hermetic-")), "no-config.json");
@@ -76,7 +78,7 @@ test("two requests on one session: the second writer is refused and the first tu
     try {
         const S = "s-race";
         // both requests start from the same turn of the conversation
-        const base = recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2"), M("c", "3")], systemText: "sys", nowMs: 1 });
+        const base = recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2"), M("c", "3")], systemText: "sys", nowMs: 1 }));
         const baseSeq = H.store.egressStateMaxSeq(S);
         assert.deepEqual(ids(base), [SYS, "a", "b", "c"]);
         // request 1 deletes b …
@@ -97,7 +99,7 @@ test("a batch that would break the log is refused before anything is written", (
     const H = open();
     try {
         const S = "s-bad";
-        recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 });
+        recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 }));
         const baseSeq = H.store.egressStateMaxSeq(S);
         const before = shape(H, S);
         assert.throws(
@@ -115,12 +117,12 @@ test("a turn that deletes removes the state rows in the same write; the flow kee
     const H = open();
     try {
         const S = "s-fold";
-        const base = recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002"), M("c", "3", "user", "m00003"), M("d", "4", "user", "m00004"), M("e", "5", "user", "m00005")], systemText: "sys", nowMs: 1 });
+        const base = recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002"), M("c", "3", "user", "m00003"), M("d", "4", "user", "m00004"), M("e", "5", "user", "m00005")], systemText: "sys", nowMs: 1 }));
         // fold b..d into one summary — the compress-fold booking (fold:true) is
         // the ONE writer that retires rows (#8908); the normal per-row upsert
         // emits no D. The rows carry leading acp tags (declared rids) so the
         // fold binds the survivors by rid and retires b..d.
-        const view = recordEgressTurn({ store: H.ops, sessionId: S, prev: base, conversation: [M("a", "1", "user", "m00001"), M("sum", "…", "assistant", "m00006"), M("e", "5", "user", "m00005")], systemText: "sys", nowMs: 2, fold: true });
+        const view = recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: base, conversation: [M("a", "1", "user", "m00001"), M("sum", "…", "assistant", "m00006"), M("e", "5", "user", "m00005")], systemText: "sys", nowMs: 2, fold: true }));
         assert.deepEqual(ids(view), [SYS, "a", "sum", "e"]);
         const s = shape(H, S);
         assert.deepEqual(s.state, [SYS, "a", "sum", "e"], "state: the live rows only — b..d physically deleted with the D op");
@@ -128,7 +130,7 @@ test("a turn that deletes removes the state rows in the same write; the flow kee
         // the next message gets the next number, none is issued twice
         const high = Math.max(...view.map((r) => r.rid!));
         assert.equal(high, 6, "five messages (rids 1..5) + the summary row (rid 6) = six rids issued (2026-11-29 re-cut: the system row is sentinel rid 0, not an issued number)");
-        const grown = recordEgressTurn({ store: H.ops, sessionId: S, prev: view, conversation: [M("a", "1", "user", "m00001"), M("sum", "…", "assistant", "m00006"), M("e", "5", "user", "m00005"), M("f", "6", "user", "m00007")], systemText: "sys", nowMs: 3 });
+        const grown = recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: view, conversation: [M("a", "1", "user", "m00001"), M("sum", "…", "assistant", "m00006"), M("e", "5", "user", "m00005"), M("f", "6", "user", "m00007")], systemText: "sys", nowMs: 3 }));
         assert.equal(grown.find((r) => r.msgid === "f")!.rid, high + 1, "numbering continues after the fold — none is issued twice");
         assert.deepEqual(shape(H, S).flow, ["I", "I", "I", "I", "I", "I", "D", "I", "I"], "the flow never loses rows; only the state plane is materialized");
     } finally {
@@ -140,13 +142,13 @@ test("a system prompt that shows up in a later turn becomes the first row, not t
     const H = open();
     try {
         const S = "s-late-sys";
-        const t1 = recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002")], systemText: "", nowMs: 1 });
+        const t1 = recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002")], systemText: "", nowMs: 1 }));
         assert.deepEqual(ids(t1), ["a", "b"]);
-        const t2 = recordEgressTurn({ store: H.ops, sessionId: S, prev: t1, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002"), M("c", "3", "user", "m00003")], systemText: "sys", nowMs: 2 });
+        const t2 = recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: t1, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002"), M("c", "3", "user", "m00003")], systemText: "sys", nowMs: 2 }));
         assert.deepEqual(ids(t2), [SYS, "a", "b", "c"], "the stored order is the order the lane serves");
         // and the turn after it is a plain append — no delete+insert rewrite
         const before = shape(H, S).flow.length;
-        const t3 = recordEgressTurn({ store: H.ops, sessionId: S, prev: t2, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002"), M("c", "3", "user", "m00003"), M("d", "4", "user", "m00004")], systemText: "sys", nowMs: 3 });
+        const t3 = recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: t2, conversation: [M("a", "1", "user", "m00001"), M("b", "2", "user", "m00002"), M("c", "3", "user", "m00003"), M("d", "4", "user", "m00004")], systemText: "sys", nowMs: 3 }));
         assert.deepEqual(ids(t3), [SYS, "a", "b", "c", "d"]);
         assert.equal(shape(H, S).flow.length, before + 1, "one insert for one new message");
     } finally {
@@ -162,7 +164,7 @@ test("the materialized state reports corruption loudly — no self-heal; a hole 
         // repairing the state from the flow is a separate, deliberate rebuild,
         // never a serving-read fallback).
         const S = "s-copy";
-        recordEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 });
+        recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 }));
         const max = H.store.egressStateMaxSeq(S);
         H.db.prepare("INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 9)")
             .run(S);
@@ -170,7 +172,7 @@ test("the materialized state reports corruption loudly — no self-heal; a hole 
         assert.equal(H.store.egressStateMaxSeq(S), max, "the failed read leaves the flow untouched");
         // The FLOW itself has a hole: reported, nothing is deleted
         const S2 = "s-hole";
-        recordEgressTurn({ store: H.ops, sessionId: S2, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 });
+        recordEgressTurn(planEgressTurn({ store: H.ops, sessionId: S2, prev: undefined, conversation: [M("a", "1"), M("b", "2")], systemText: "sys", nowMs: 1 }));
         const max2 = H.store.egressStateMaxSeq(S2);
         H.db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq = 2").run(S2);
         assert.throws(() => H.store.egressStateView(S2), (e: unknown) => e instanceof EgressStateCorruptError, "a hole in the flow is reported");

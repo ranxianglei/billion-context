@@ -37,6 +37,7 @@ import { createCore, defaultConfig, createInitialState } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressOpLogSource, dropRedundantFoldCarriers } from "../src/plugin.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 
@@ -100,7 +101,7 @@ function realFoldDelta() {
     const stamped = ingressEgressRows(st as never, sid, msgs0 as never, SYSTEM, {});
     const state = createInitialState();
     const t1 = kernel.processTurn({ messages: stamped as never, state, config, tokenCount: 800 });
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -109,7 +110,7 @@ function realFoldDelta() {
         systemText: SYSTEM,
         nowMs: 1_000,
         armed: false,
-    });
+    }));
     const session = { id: sid, metadata: { egressAuthority: true }, state: t1.state } as never;
     const foldSrc = egressOpLogSource(session);
     assert.ok(foldSrc && foldSrc.length > 0, "foldSrc extracted through the real egressOpLogSource");

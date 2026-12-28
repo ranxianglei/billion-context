@@ -40,6 +40,7 @@ import { appendAnchorToWire } from "../src/server/acp-tag-wire.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { registerEgressPending, type EgressPendingTurn } from "../src/server/egress-pending.ts";
 import { runCompressLoop, createOpenaiAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
@@ -359,7 +360,7 @@ function prepareTurn(
     nowMs: number,
 ): EgressPendingTurn {
     let handle: EgressPendingTurn | undefined;
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: undefined,
@@ -369,7 +370,7 @@ function prepareTurn(
         deferTo: (batch) => {
             handle = registerEgressPending(sid, batch, tailKey);
         },
-    });
+    }));
     assert.ok(handle !== undefined, "deferTo fired — the batch is buffered as pending");
     return handle!;
 }

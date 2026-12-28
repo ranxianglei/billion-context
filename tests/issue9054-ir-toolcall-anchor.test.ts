@@ -18,6 +18,7 @@ import { pipePluginResponsesWithStrip } from "../src/plugin.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { registerEgressPending, type EgressPendingTurn } from "../src/server/egress-pending.ts";
 import { createSession, type Session } from "../src/session.ts";
 
@@ -75,7 +76,7 @@ const M = (id: string, text: string, role = "user"): M => ({ id, role, contentTy
 // view (see tests/egress-anchor-9036.test.ts).
 function prepareTurn(st: EgressOpLogStore, sid: string, conversation: EgressSourceMsg[], tailKey: string, nowMs: number): EgressPendingTurn {
     let handle: EgressPendingTurn | undefined;
-    recordEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation, systemText: "SYS", nowMs, deferTo: (batch) => { handle = registerEgressPending(sid, batch, tailKey); } });
+    recordEgressTurn(planEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation, systemText: "SYS", nowMs, deferTo: (batch) => { handle = registerEgressPending(sid, batch, tailKey); } }));
     assert.ok(handle, "deferred turn must register a pending handle");
     return handle;
 }

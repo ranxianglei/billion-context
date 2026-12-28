@@ -299,7 +299,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             noteAnchoredRender(session, log);
             stampInput = anchored.view;
         } else {
-            stampInput = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+            stampInput = maybeSnapshotView(session, msgs, { sessionId, pluginMode, egressPlaneActive, log });
         }
         let renderMsgs = stampEgressRids(getStore()?.egressOpLogStore(), sessionId, stampInput, undefined, { incrementalResend: incrView !== undefined });
         // #9493: the stamp is a positional 1:1 map over its input. When its

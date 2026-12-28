@@ -24,6 +24,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { createSession } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 
@@ -52,7 +53,7 @@ const M = (id: string, text: string, role: "user" | "assistant" = "user") =>
     ({ id, role, contentType: "text", text }) as EgressSourceMsg;
 let now = 1_000;
 function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[]): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -61,7 +62,7 @@ function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[]): void 
         systemText: "SYS",
         nowMs: (now += 1_000),
         armed: false,
-    } as Parameters<typeof recordEgressTurn>[0]);
+    }));
 }
 /** Empty-msgid rows = server-captured reply orphans (the client has not echoed
  *  them yet). A double-record shows up as MORE THAN ONE row for one reply. */

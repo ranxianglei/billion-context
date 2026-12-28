@@ -29,12 +29,8 @@ import { test } from "node:test";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import { buildFoldOps, upsertEgressRows, egressAppendTurn, egressStateRead, egressStateView, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "../src/storage/egress-state.ts";
-import {
-    recordEgressTurnDelta,
-    EgressInvariantFaultError,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurnDelta, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-9013-hermetic-"));
@@ -179,7 +175,7 @@ test("#9013 armed lane: content drift on a bound non-system row is rejected BY R
     const sid = "s-9013-armed";
     try {
         const turn = (msgs: EgressSourceMsg[], systemText: string | undefined, armed: boolean) =>
-            recordEgressTurnDelta({
+            recordEgressTurnDelta(planEgressTurn({
                 store: H.store,
                 sessionId: sid,
                 prev: H.store.egressStateView(sid),
@@ -187,7 +183,7 @@ test("#9013 armed lane: content drift on a bound non-system row is rejected BY R
                 systemText,
                 armed,
                 nowMs: 1_000,
-            });
+            }));
         turn([M("a1", TAG(1) + "alpha")], "SYS", false);
         // The client resends the SAME row with changed content: a content-drift
         // U on rid 1. The freeze rejects it — the error names the rid, not a
@@ -216,7 +212,7 @@ test("#9013 armed lane: an id-only remint on a bound row is EXEMPT (isIdRemintU)
     const sid = "s-9013-armed-fork";
     try {
         const turn = (msgs: EgressSourceMsg[], systemText: string | undefined, armed: boolean) =>
-            recordEgressTurnDelta({
+            recordEgressTurnDelta(planEgressTurn({
                 store: H.store,
                 sessionId: sid,
                 prev: H.store.egressStateView(sid),
@@ -224,7 +220,7 @@ test("#9013 armed lane: an id-only remint on a bound row is EXEMPT (isIdRemintU)
                 systemText,
                 armed,
                 nowMs: 1_000,
-            });
+            }));
         // Seed unarmed: the host's row enters at rid 1 under element id "host-u1".
         turn([M("host-u1", TAG(1) + "alpha")], "SYS", false);
         // The fork re-renders the SAME row (same rid tag, same content) under a

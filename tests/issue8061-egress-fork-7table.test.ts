@@ -33,6 +33,7 @@ import { join } from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { getSession, _resetSessionsForTest, peekSession } from "../src/session.js";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";
 import type { CoreMessage } from "acp-kernel";
 
 const M = (id: string, text: string, role: string = "user"): CoreMessage => ({ id, role, contentType: "text", text }) as CoreMessage;
@@ -81,7 +82,7 @@ test("#8061: fork an egress-on session on a fresh 7-table egress store — succe
             egressStateMaxSeq: (s) => ustore!.egressStateMaxSeq(s),
         };
         const msgs: CoreMessage[] = [M("m1", "hello world"), M("m2", "hi there", "assistant")];
-        const recorded = recordEgressTurn({ store: ops, sessionId: "parent-eg", prev: undefined, conversation: msgs, systemText: "sys", nowMs: 1000 });
+        const recorded = recordEgressTurn(planEgressTurn({ store: ops, sessionId: "parent-eg", prev: undefined, conversation: msgs, systemText: "sys", nowMs: 1000 }));
         // the view carries the system row too; assert the two message rows are present
         assert.ok(recorded.some((r) => r.msgid === "m1") && recorded.some((r) => r.msgid === "m2"), "m1 and m2 recorded on the parent");
         const parentHighWater = ustore.egressStateMaxSeq("parent-eg");
