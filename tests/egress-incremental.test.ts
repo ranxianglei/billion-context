@@ -3,14 +3,17 @@
 // Covers the probe (rid anchor location + role/uniqueness/envelope gates) and
 // the ledger assembly (seed-from-ledger + decoded tail), for all four wire
 // protocols. The anchor is the server-issued ACP rid tag the client echoed
-// back — NEVER a byte prefix. #9633 RETIRED the silent full-parse fallback:
-// the probe returns null ONLY for the wrong-lane gates (plane off, pf,
-// responses-compact); an anchored body, an anchor-lost fork, and a no-anchor
-// no-reply body (BOOTSTRAP — the whole conversation is the tail) all arm.
-// Once the incremental path is ENGAGED, a failure to assemble throws
-// IncrementalResendError — there is NO silent full-parse fallback (rule 0).
-// The identity gate (#7857) is retired too: the anonymous lane gate (handle.ts,
-// #309) is the single identity enforcement point and 400s loudly downstream.
+// back — NEVER a byte prefix. #9633 RETIRED the SILENT full-parse fallback for
+// session bodies; the #9633 follow-up restores the full-parse path for the
+// shapes it cannot serve without losing data. The probe returns null for the
+// wrong-lane gates (plane off, pf, responses-compact), an un-identified body
+// (no conversation header + no prompt_cache_key, #7857), and a whole-conversation
+// resend carrying a <bili-chain> carrier (#1683); an anchored body, an
+// anchor-lost fork, and a no-anchor no-reply body (BOOTSTRAP — the whole
+// conversation is the tail) all arm. Once the incremental path is ENGAGED, a
+// failure to assemble throws IncrementalResendError (rule 0) — EXCEPT a bootstrap
+// against a non-empty/unreadable ledger, which returns undefined so the legacy
+// full parse serves it (#1637).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -684,6 +687,85 @@ test("tryAssemble: undefined hit -> undefined; null store -> THROW; reprepare AS
     assert.equal(tryAssembleIncrView({ ...base, incrHit: hit, internalFallback: true }), undefined, "internal fallback keeps its full-parse skip (#8991 non-session payload)");
     const v = tryAssembleIncrView({ ...base, incrHit: hit });
     assert.ok(v !== null && v !== undefined, "the armed path assembles");
+});
+
+// --- #9633 follow-up: the restored full-parse fallbacks (gate-test #3617) ----
+
+test("identity gate (#7857): un-identified session body (no header, no pck) -> null; identified (header or pck) -> arms", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(1, "world") },
+        { role: "user", content: "next" },
+    ]);
+    // no identity: hasIdentity===false and no prompt_cache_key -> gate miss
+    assert.equal(
+        probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true }),
+        null,
+        "an un-identified body keeps the full-parse path",
+    );
+    // a prompt_cache_key body is identified even without the conversation header
+    const withPck = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(1, "world") },
+    ], { prompt_cache_key: "pck-7857" });
+    assert.ok(
+        probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: withPck, gateOn: true }) !== null,
+        "a prompt_cache_key body is identified and arms",
+    );
+    // explicit identity -> arms
+    assert.ok(
+        probeIncrResend({ gate: baseGate({ hasIdentity: true }), bodyText: body, gateOn: true }) !== null,
+        "an identified body arms",
+    );
+});
+
+test("carrier sniff (#1683): <bili-chain> on a whole-conversation resend -> null; on an ANCHORED body -> arms (no silent prefix loss)", () => {
+    const carrier = '<bili-chain v="1" processor="upstream-bili" issued-at="1735000000000" request-id="r1" digest="sha256:abc"/>';
+    // no anchor + trailing carrier -> gate miss (the chain check needs the full parse)
+    const noAnchor = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "ok" },
+        { role: "user", content: carrier },
+    ]);
+    assert.equal(
+        probeIncrResend({ gate: baseGate({ hasIdentity: true }), bodyText: noAnchor, gateOn: true }),
+        null,
+        "a whole-conversation resend with a carrier keeps the full-parse path",
+    );
+    // An ANCHORED body carrying a <bili-chain> (model echo / mid-history) must NOT
+    // gate-miss: full-parsing a truncated [anchor+delta] body would silently drop
+    // the ledger prefix (rule 0) — the anchored path arms instead.
+    const anchored = openaiBody([
+        { role: "user", content: "hi" },
+        { role: "assistant", content: resContent(1, "world") },
+        { role: "user", content: carrier },
+    ]);
+    assert.ok(
+        probeIncrResend({ gate: baseGate({ hasIdentity: true }), bodyText: anchored, gateOn: true }) !== null,
+        "an anchored body with a carrier still arms (no silent full-parse of a ledger-truncated body)",
+    );
+});
+
+test("tryAssemble (#1637): bootstrap hit against a NON-EMPTY ledger -> undefined (legacy full-parse fallback); empty ledger -> assembles", () => {
+    const bootstrapBody = openaiBody([
+        { role: "user", content: "u1" },
+        { role: "assistant", content: "ok" },   // bare assistant, no res stamp -> forkIndex<0 -> bootstrap
+        { role: "user", content: "u2" },
+    ]);
+    const hit = hitFrom(bootstrapBody);
+    assert.equal(hit.bootstrap, true, "the fixture is a bootstrap hit");
+    const base = { isReprepare: false, internalFallback: false, sessionId: "s", log: LOG() };
+    // non-empty ledger -> the record leg cannot reconcile un-stamped re-sends -> undefined
+    assert.equal(
+        tryAssembleIncrView({ ...base, incrHit: hit, st: mockStore([coreRow(1, "u1", "user", "u1", "req")]) }),
+        undefined,
+        "bootstrap against a non-empty ledger falls back to the legacy full parse (#1637)",
+    );
+    // empty ledger -> assembles (cold start / forked child)
+    assert.ok(
+        tryAssembleIncrView({ ...base, incrHit: hit, st: mockStore([]) }) !== undefined,
+        "bootstrap against an empty ledger assembles",
+    );
 });
 
 test("tryAssemble: an ENGAGED assemble failure PROPAGATES IncrementalResendError (not undefined) — the lane hard-fail rethrow depends on this", () => {

@@ -542,7 +542,7 @@ function extractBodySystemText(
  *  loses the client's system blocks (#1876→#9229). openai/google already decode
  *  their body system in extractBodySystemText, so they keep forkSystemText. */
 function bootstrapSystemText(protocol: WireProtocol, forkSystemText: string, synth: Record<string, unknown>): string {
-    if (protocol === "anthropic") return extractSystem(synth.system as AnthropicRequestBody["system"]) ?? "";
+    if (protocol === "anthropic") return extractSystem(synth.system as AnthropicRequestBody["system"]);
     if (protocol === "responses") return typeof synth.instructions === "string" ? synth.instructions : "";
     return forkSystemText;
 }
@@ -655,17 +655,27 @@ export function probeFromScan(opts: {
         if (pck.trim() === "") return null;
     }
 
-    // #9633 follow-up (streaming arm): a body carrying a <bili-chain …> checkpoint
-    // carrier (#1683) must keep the full-parse path — the chain checkpoint
-    // evaluation (evaluateChain / extractChainCarriers, handle.ts) reads the parsed
-    // conversation array, which the probe's synth null-marks. The carrier is always
-    // the TRAILING element (stampOutbound appends/merges it into the last content),
-    // so the last message span is the only place to look — an O(1) slice, no
-    // whole-body scan. Gate-miss (return null) so the chain check runs on the full
-    // parse. The non-streaming arm sniffs the whole body in probeIncrResend.
-    const lastMsgSpan = view.messageSpans[view.messageSpans.length - 1];
-    if (lastMsgSpan !== undefined && body.sliceText(lastMsgSpan.start, lastMsgSpan.end).includes("<bili-chain")) {
-        return null;
+    // #9633 follow-up (review MAJOR-1): a body carrying a <bili-chain …>
+    // checkpoint carrier (#1683) must keep the full-parse path — the chain
+    // checkpoint evaluation (evaluateChain / extractChainCarriers, handle.ts)
+    // reads the parsed conversation array, which the probe's synth null-marks.
+    // The carrier is always the TRAILING element (stampOutbound appends/merges
+    // it into the last content), so the last message span is the only place to
+    // look — an O(1) slice, no whole-body scan. Gate-miss (return null) so the
+    // chain check runs on the full parse.
+    // ONLY for a whole-conversation resend (no anchor): a full parse of a
+    // whole-conversation resend loses nothing. An ANCHORED body may be a
+    // client-truncated [anchor+delta] whose prefix lives ONLY in the ledger —
+    // full-parsing it would silently drop that prefix (rule 0, the exact
+    // invariant the anchored path's throws defend). A <bili-chain> on an
+    // anchored body is a model echo / mid-history artifact, not the #1683
+    // carrier case, so it must NOT gate-miss here.
+    if (anchors.length === 0) {
+        const lastMsgSpan = view.messageSpans[view.messageSpans.length - 1];
+        if (lastMsgSpan !== undefined && body.sliceText(lastMsgSpan.start, lastMsgSpan.end).includes("<bili-chain")) {
+            loggerLog("warn", "[incr] body carries a <bili-chain> checkpoint carrier with no anchor — keeping the full-parse path so the chain check runs on the parsed conversation (#1683)");
+            return null;
+        }
     }
 
     const synth = synthFromScan(body, view, arrayKey);
@@ -882,13 +892,11 @@ export function probeIncrResend(opts: {
     const { gate, bodyText, gateOn } = opts;
     if (!gateOn) return null;
     if (gate.pfOwned || gate.responsesCompact) return null;
-    // #9633 follow-up: a body carrying a <bili-chain …> checkpoint carrier
-    // (#1683) must keep the full-parse path — the chain checkpoint evaluation
-    // (evaluateChain / extractChainCarriers, handle.ts) reads the parsed
-    // conversation array, which the probe's synth null-marks. Gate-miss so the
-    // chain check runs on the full parse. A whole-conversation resend (which a
-    // stamped outbound always is) loses nothing by a full parse.
-    if (bodyText.includes("<bili-chain")) return null;
+    // The <bili-chain> carrier sniff lives in probeFromScan, gated on
+    // anchors.length===0 so an anchored/truncated body is never silently
+    // full-parsed (review MAJOR-1). A whole-body check here would also
+    // false-positive a mid-body `<bili-chain` from a pasted doc, which the
+    // trailing-run chain check never reads (review MINOR-3).
     const arrayKey = incrArrayKey(gate.protocol);
     const scan = scanMessagesSpans(bodyText, "all", arrayKey);
     // #9633: a non-conversation body (envelope lane, malformed document — no
@@ -1423,11 +1431,14 @@ export function assembleBootstrapView(opts: {
         throw new IncrementalResendError(`incremental bootstrap: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
     if (view.length !== 0) {
-        // #9633 follow-up: reached on both a genuinely empty ledger and a
-        // continuation whose ledger already holds rows (the client rebuilt the
-        // full history without stamps). The record leg's rid-only upsert
-        // reconciles echoed rows; proceed and leave the audit trail loud.
-        log("warn", "[incr] bootstrap against a non-empty ledger (" + view.length + " row) — recording the resent conversation as a continuation (#9633 follow-up)");
+        // #9633 follow-up (review MINOR-5): tryAssembleIncrView routes the common
+        // "bootstrap hit against a non-empty ledger" case to undefined (full parse,
+        // #1637) BEFORE calling this assembler, so this branch is reached only by a
+        // concurrent-writer race — another turn commits rows between the caller's
+        // ledgerEmpty read and this re-read. Proceed with a loud warn: the resent
+        // conversation re-books over the concurrent rows (the #9604 fold-echo
+        // exposure, addressed on branch fix/9604-fold-echo-incremental).
+        log("warn", "[incr] bootstrap against a non-empty ledger (" + view.length + " row) — concurrent-writer race; recording the resent conversation as a continuation, re-book exposure auditable via #9604");
     }
     const rawTailArray = parseTailElements(hit.body, hit.elementSpans, hit.arrayKey);
     if (rawTailArray === null) {
@@ -1559,7 +1570,7 @@ export function tryAssembleIncrView(opts: {
         // genuinely EMPTY ledger is handled above (assembleBootstrapView; the
         // first-booking ruling stays intact). A DISCARDED body fails closed in
         // the full parse too (its bytes are gone there as well).
-        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637)");
+        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does not bypass the egress ledger, so fold-retired echoes can re-book under new rids (#9604) — the fix lives on unmerged branch fix/9604-fold-echo-incremental; until it lands this exposure is auditable only via this warn.");
         return undefined;
     }
     // #9496/#8994 rule 0: an anchored or anchor-lost body against a NON-empty
