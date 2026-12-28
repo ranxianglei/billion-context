@@ -1100,6 +1100,11 @@ export function assembleIncrementalView(opts: {
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9667: a CORRUPT ledger is not an assembler failure — it is the
+        // authority seam's signal (#7574). Propagate the typed error so the lane
+        // can route the turn to the seam (latch + loud reject when armed) instead
+        // of a plain assembler 500 the operator cannot see.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental resend: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1428,6 +1433,11 @@ function assembleBootstrapView(opts: {
     } catch (err) {
         // #9130 ruling: the full-table-load assertion keeps its identity — no conversion.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9667: a CORRUPT ledger is not an assembler failure — it is the
+        // authority seam's signal (#7574). Propagate the typed error so the lane
+        // can route the turn to the seam (latch + loud reject when armed) instead
+        // of a plain assembler 500 the operator cannot see.
+        if (err instanceof EgressStateCorruptError) throw err;
         log("error", "[incr] egress state view failed — hard fail");
         throw new IncrementalResendError(`incremental bootstrap: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }

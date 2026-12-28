@@ -181,14 +181,29 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
         // #9633: tryAssembleIncrView returns undefined ONLY for an internalFallback
         // lane (payload NOT the session conversation — #8991); every session body
         // assembles (or the assembler throws loudly — the full-parse fallback is
-        // retired).
+        // retired). #9667 exception: a CORRUPT ledger (EgressStateCorruptError from
+        // the assembler's view re-read) is routed to the pre-kernel authority seam
+        // below — that is the loud #7574 handler (armed: latch + reject; unarmed:
+        // serve, record nothing). The ledger state is never guessed.
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
-            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            try {
+                incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            } catch (err) {
+                // #9667: the ledger itself is unreadable — the assembler re-read
+                // threw the typed corrupt error (rule 0: it never guessed). Fall
+                // through to the fresh re-parse below; the authority seam re-reads
+                // the log itself and decides: armed → latch + EgressAuthorityRejectError
+                // (the #7574 operator path, loud 500 egress_flow_unreadable);
+                // unarmed → "turn not recorded", the turn still serves (record-only).
+                if (!(err instanceof EgressStateCorruptError)) throw err;
+                incrView = undefined;
+            }
             if (incrView === undefined) {
                 // internalFallback lane (#8991): the payload is not the session
                 // conversation, so the incremental view does not apply — the
                 // legacy parse of the same body serves it (full-parse skip, kept).
+                // #9667: the corrupt-ledger route lands here too — the seam decides.
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
