@@ -4031,9 +4031,8 @@ export class SessionStore {
         return ok;
     }
 
-    async persistForkSession(parentId: string, session: Session, forkOpSeq?: number | null): Promise<void> {
+    async persistForkSession(parentId: string, session: Session, forkOpSeq?: number | null, postClone?: (session: Session) => Promise<void> | void): Promise<void> {
         await this.ready();
-        const record = buildRecord(session, this.liveStorageStamp);
         // No child ingest may precede this transaction: its first identities
         // must inherit the parent's absolute ledger, including retired slots.
         // #9302 / #9355: forkOpSeq is the op_seq watermark that defines the fork
@@ -4045,6 +4044,17 @@ export class SessionStore {
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
             return;
         }
+        // #9658: the child's state must come from the MAIN LOAD PATH, not be
+        // fabricated in the fork route. After the ledger copy + birth ingest
+        // land, the route loads the child back through loadAsync (the same
+        // viewFor a restart runs), adopts the ledger-derived state, and builds
+        // the public receipt from the ADOPTED state. The record below is built
+        // AFTER this hook so the receipt rides the fork record's durable flush
+        // (the receipt was previously built before the ledger copy; moving it
+        // here keeps the durable-with-ledger property — the flush is still the
+        // single point where the receipt becomes durable, exactly as before).
+        if (postClone) await postClone(session);
+        const record = buildRecord(session, this.liveStorageStamp);
         await this.maybeCutForkBaseAsync(session);
         // A failure here leaves a COMPLETE durable fork receipt in the DB.
         // The exact retry repairs its envelope; never delete an uncertain commit.

@@ -1668,7 +1668,7 @@ export class UnifiedStore {
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; forkBirth?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -2372,7 +2372,14 @@ export class UnifiedStore {
             // egress-on latch AND a non-envelope save (envelope imports
             // preserve the stored lineage). A live block leaving the set emits
             // a terminal reaped U (D6), not a DELETE + orphan_blocks copy.
-            if (!skipIncomingBlocks && !blocksUnchanged) {
+            // #9658: forkBirth — a fork's birth ingest must NOT reconcile the
+            // egress block ledger. egressForkAtOpSeq copied the block tables
+            // VERBATIM (INSERT...SELECT) before this ingest runs; the twin
+            // recorder below re-derives block ops from the incoming birth state
+            // and would D-reap copied blocks the birth state doesn't carry, or
+            // U-them whenever the birth serialization differs from the copied
+            // snapshot. forkBirth skips the reconcile; the copied ledger stands.
+            if (!skipIncomingBlocks && !blocksUnchanged && !opts?.forkBirth) {
                 if (egressOn) {
                     // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
                     // birth) — twin of the egress-leg carry-forward
@@ -5451,7 +5458,11 @@ export class UnifiedStore {
                     throughSeq,
                     egressWatermark,
                 );
-            if (initial && !this.ingestSession(initial, undefined, {})) throw new Error("cloneSessionRows: initial child ingest failed");
+            // #9658: forkBirth — the egress block ledger was copied verbatim by
+            // egressForkAtOpSeq above; this birth ingest fills the unified leg
+            // only and must not re-reconcile the block ledger (it would D-reap or
+            // U-mutate the copied blocks — see the recorder gate in ingestSession).
+            if (initial && !this.ingestSession(initial, undefined, { forkBirth: true })) throw new Error("cloneSessionRows: initial child ingest failed");
             return true;
         });
     }
