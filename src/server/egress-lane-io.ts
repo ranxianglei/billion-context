@@ -159,11 +159,11 @@ export interface EgressAuthorityOutcome {
     recordCore: BiliMessage[] | null;
     /** #9160: index into `swappedCore` where the client's fresh (unpaired)
      * rows begin — the seed is [0, tailFrom), everything after is this
-     * turn's tail. Only set on the swap outcome, and only when the
-     * unpaired rows form a contiguous suffix (append-only steady state);
-     * -1 = interleaved (the arrival-order pairing misaligned, #8966) or
-     * nothing fresh — the lane must stay on the full pass. Absent on every
-     * non-swap outcome. */
+     * turn's tail. Only set on the swap outcome; -1 = nothing fresh (a pure
+     * echo) — the lane stays on the full pass. Absent on every non-swap
+     * outcome. #9607: an interleaved resend (a paired row after the first
+     * fresh row) no longer reports -1 — it throws EgressAuthorityRejectError;
+     * -1 is a pure echo only. */
     tailFrom?: number;
     /** #9606: true ONLY on the swap outcome when the client's history is a
      * PURE RESEND — zero unpaired (fresh) rows, so tailFrom stayed at its
@@ -528,12 +528,17 @@ export function resolveEgressAuthority(args: {
     const baseCursor = new Map<string, number>();
     const swapped: BiliMessage[] = [];
     // #9160: track where the client's fresh (unpaired) rows begin. Steady
-    // state is append-only — paired (seed) rows first, fresh rows after. A
-    // paired row AFTER the first fresh row means the arrival-order pairing
-    // misaligned (#8966): no clean seed/tail boundary — report tailFrom -1
-    // so the lane stays on the full pass instead of guessing.
+    // state is append-only — paired (seed) rows first, fresh rows after.
+    // #9607: a paired row AFTER the first fresh row means the client's
+    // resend does not line up with the ledger — an old row reappearing after
+    // a fresh one is a client or pairing bug. This used to report tailFrom
+    // -1 and stay on the silent full pass, which re-rendered the whole
+    // history and wrote it back into the ledger: the duplicate-write storm
+    // the frozen dupwrite gate had to catch. Rule 0: no silent fallback —
+    // the misalignment is a LOUD per-turn reject, same channel and shape as
+    // the probe failure above (no latch — the flow itself is healthy, a
+    // later conforming turn can still swap; the flow is NOT advanced).
     let tailFrom = -1;
-    let tailInterleaved = false;
     for (let i = 0; i < core.length; i++) {
         const c = core[i]!;
         const k = coreKeys[i]!;
@@ -541,7 +546,10 @@ export function resolveEgressAuthority(args: {
         if (!group) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
         const occ = baseCursor.get(k) ?? 0;
         if (occ >= group.length) { if (tailFrom < 0) tailFrom = i; swapped.push(c); continue; }
-        if (tailFrom >= 0) tailInterleaved = true;
+        if (tailFrom >= 0) {
+            log("error", `[${sessionId}] egress-authority: misaligned resend — an already-paired row reappears after a fresh row; flow NOT advanced (turn fails)`);
+            throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} resent history that does not line up with the ledger — row ${i} (role ${c.role}) already pairs with the ledger but reappears after a fresh row the ledger has never seen (first fresh row: index ${tailFrom}). The turn is refused and the ledger was NOT advanced — no silent full rewrite. Re-sync the client from the served view, or fix the resend pairing.`);
+        }
         baseCursor.set(k, occ + 1);
         const b = group[occ]!;
         // Ruling 7439-5: the served bytes follow the TABLE at every paired
@@ -552,13 +560,12 @@ export function resolveEgressAuthority(args: {
         swapped.push(b);
     }
     log("info", `[${sessionId}] egress-authority: ${base.length} existing row(s) served from the op-log, ${Math.max(0, core.length - base.length)} fresh from the client${base0.degraded ? ` (recovered to op_seq=${base0.seq}, truncated ${base0.truncated} row(s))` : ""}`);
-    // #9606: the two flavors of -1, told apart AT the swap layer. tailFrom < 0
-    // with zero unpaired rows = a pure resend (the client re-sent the history
-    // verbatim — nothing new to record). Interleaved pairing = misaligned
-    // (#8966/#9607) — also reported as -1, but NOT a pure resend: it keeps the
-    // full pass. The loop sets tailInterleaved only after a fresh row was seen
-    // (tailFrom >= 0), so the second term is belt-and-suspenders.
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom, pureResend: tailFrom < 0 && !tailInterleaved };
+    // #9606/#9607: -1 is now a PURE RESEND only — the client re-sent the
+    // history verbatim (zero fresh rows, nothing new to record). An interleaved
+    // pairing (a paired row after a fresh row) throws EgressAuthorityRejectError
+    // in the loop above and never reaches this return, so pureResend needs no
+    // second term — tailFrom < 0 IS "pure resend" on this path.
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom, pureResend: tailFrom < 0 };
 }
 
 /** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
@@ -576,13 +583,12 @@ export function resolveEgressAuthority(args: {
  * tests/egress-authority-ladder.test.ts:
  *  - egressArmed && egressSwapApplied: the kernel input was ledger bytes
  *    (authoritative); only then is a tail-only pass sound;
- *  - egTailFrom >= 0: the swap found a contiguous fresh suffix. A fold-covered
- *    echo (a stateless client resending a folded original) arrives unpaired
- *    but MID-VIEW — paired ledger rows follow it, so the swap reports -1 and
- *    the full pass (whose prune drops the echoes) stays in control. The
- *    protected zone (preserveRecentTokens) is what guarantees folds never
- *    cover the recent tail, so a covered echo can never form a contiguous
- *    suffix. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
+ *  - egTailFrom >= 0: the swap found a contiguous fresh suffix. #9607: -1 is
+ *    now a PURE ECHO only — an interleaved resend (e.g. a stateless client
+ *    resending a folded original mid-view, paired ledger rows after it)
+ *    throws EgressAuthorityRejectError at the swap instead of reporting -1,
+ *    so it never reaches this gate; the client must re-sync from the served
+ *    view. egTailFrom = 0 (whole view fresh) stays eligible and degenerates
  *    to a full input;
  *  - snapshotRenderTailStart === undefined: a D-lane render rewrote the view
  *    with a synthetic summary anchor — no clean boundary, stay full.
@@ -611,8 +617,8 @@ export function egressIncrementalPassEligible(args: {
  *    prefix length (incrSeedCount).
  *  - otherwise: byte-replace the client core with the ledger-paired core
  *    (table-wins, ruling 7439-5); the fresh rows are the contiguous unpaired
- *    suffix the swap reported (tailFrom), -1 when the swap found them
- *    interleaved (no contiguous suffix).
+ *    suffix the swap reported (tailFrom), -1 for a pure echo (#9607: an
+ *    interleaved resend throws at the swap and never gets here).
  *
  *  The lane assigns originalMessages = the returned msgs in BOTH consumed
  *  branches (the pre-swap core in the incr branch, the swapped core
