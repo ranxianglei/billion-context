@@ -126,6 +126,7 @@
  * other lane's "any doubt, fall back whole-turn" rule.
  */
 
+import { randomInt } from "node:crypto";
 import type { SqliteDatabase } from "./driver.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 
@@ -1317,7 +1318,6 @@ export function egressStateRead(db: SqliteDatabase, sessionId: string): EgressVi
     });
 }
 
-
 /** Apply a VALIDATED op batch to the materialized state (7773: the state
  * takes the same ops the flow just took, in place — I inserts at the
  * anchor's pos with a suffix shift, U edits the row in place, D physically
@@ -1392,7 +1392,6 @@ function applyOpsToState(db: SqliteDatabase, sessionId: string, ops: EgressOp[],
         }
     }
 }
-
 
 /** #9302 fork standardization: convert a stored egress_flow row back into the
  *  op that produced it (the inverse of writeFlowOps). I: the payload carries
@@ -1564,6 +1563,52 @@ export function egressConversationAtOpSeq(
     return egressReplay([], ops, sessionId);
 }
 
+/** Write nonce (owner request 2026-12-28, #9612 — the duplicate-write assertion aid).
+ *  Every booked message row's bytes JSON carries ONE random number, minted at
+ *  the FINAL write — the last seam before the flow/state INSERT/UPDATE
+ *  (egressAppendTurnBody stamps each op once, so the flow row and the state
+ *  row of the same op book byte-identical bytes). Two effects, both aimed at
+ *  full writes masked as incremental ones:
+ *  - booked rows are never byte-identical: two rows with the same content
+ *    still differ in their nonce, so "crafting identical rows" cannot pass
+ *    for an incremental append;
+ *  - a writer that read booked bytes BACK out of the ledger and replayed them
+ *    (aligning to the DB's bytes to hide a full rewrite) is refused: an
+ *    incoming op already carrying the nonce is a read-back tripwire.
+ *  The nonce is part of the booked bytes and stays there: every read of the
+ *  tables (egressStateView, egressConversationAtOpSeq) serves it as booked.
+ *  That is the assertion's teeth — a writer that read booked bytes back out
+ *  and replayed them cannot hide the replay behind a clean-looking payload,
+ *  because the payload it would have to forge carries the nonce. The system
+ *  row (rid 0) is raw text, not JSON — never stamped; a row whose bytes are
+ *  not a JSON object is left as-is (the nonce is a key INSIDE the JSON, and
+ *  production message rows always are one). */
+const EGRESS_WRITE_NONCE_KEY = "_wn";
+
+function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
+    for (const op of ops) {
+        // D carries no bytes; rid 0 is the system sentinel (raw text, never JSON).
+        if (op.type === "D" || op.rid === 0) continue;
+        let rec: unknown;
+        try {
+            rec = JSON.parse(op.bytes);
+        } catch {
+            // Not JSON — there is no object to carry a nonce. Production message
+            // rows are always JSON (buildEgressViewRows stringifies the record);
+            // non-JSON ledger bytes are corruption, which the read layer already
+            // fails loud on — the stamp does not second-guess it.
+            continue;
+        }
+        if (rec === null || typeof rec !== "object" || Array.isArray(rec)) continue;
+        const o = rec as Record<string, unknown>;
+        if (Object.hasOwn(o, EGRESS_WRITE_NONCE_KEY)) {
+            throw new EgressStateCorruptError(sessionId, `write op rid ${op.rid} carries the booked write nonce "${EGRESS_WRITE_NONCE_KEY}" — the batch was read back from the ledger and replayed; booked bytes are frozen, only fresh incremental content is written`);
+        }
+        o[EGRESS_WRITE_NONCE_KEY] = randomInt(1, 2 ** 31);
+        op.bytes = JSON.stringify(o);
+    }
+}
+
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
  *   1. reads the log's cursors,
  *   2. refuses the batch when the log moved since the caller read its
@@ -1575,7 +1620,9 @@ export function egressConversationAtOpSeq(
  *      (single source of truth, 7773 — there is no compaction step; a D
  *      deletes its range physically and the flow keeps every row forever).
  * `ops` must be non-empty (the caller returns its own view for an empty
- * diff). Returns the stamped view the tables now hold. */
+ * diff). Returns the replayed view — the pure content JSON the batch
+ * carried; the tables book the same rows with the write nonce stamped in
+ * (see stampEgressWriteNonce). */
 export function egressAppendTurn(
     db: SqliteDatabase,
     sessionId: string,
@@ -1613,6 +1660,10 @@ export function egressAppendTurnBody(
         }
     }
     const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
+    // The FINAL write seam: stamp the write nonce AFTER the replay (the
+    // returned view stays what the batch carried) and BEFORE both tables —
+    // one nonce per op, so flow and state book byte-identical bytes.
+    stampEgressWriteNonce(sessionId, ops);
     writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
     applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
     const n = db
