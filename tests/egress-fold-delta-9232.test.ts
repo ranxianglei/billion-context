@@ -75,6 +75,11 @@ const TAG = (rid: number, tokens = 177) =>
 let now = 1_000;
 
 const kernel = createCore();
+// #9619: a timestamps-ON core. The fold harness books `stamped` (no `ts`) into the
+// ledger, so a timestamps-ON re-render stamps `ts` onto survivors the ledger never
+// carried — the exact ledger-vs-render bytes mismatch that made the host emit a false
+// U. This core reproduces that mismatch; the `kernel` above (timestamps off) cannot.
+const kernelTs = createCore({ timestamps: true });
 
 function makeConfig(withReasoning: boolean) {
     const config = defaultConfig(128000, {
@@ -121,7 +126,7 @@ function buildMsgs(withReasoning: boolean): Array<Record<string, unknown>> {
 /** Wire harness: turn 1 records the conversation, foldSrc is extracted through
  *  the REAL egressOpLogSource, and the fold itself runs through
  *  applyCompression — the exact production input shape of the fold booking. */
-function setup(scenario: "plain" | "reasoning") {
+function setup(scenario: "plain" | "reasoning", k: typeof kernel = kernel) {
     const st = openStore();
     const sid = "s-fold-delta-" + scenario;
     const SYSTEM = "SYS-9232";
@@ -129,7 +134,7 @@ function setup(scenario: "plain" | "reasoning") {
     const msgs0 = buildMsgs(scenario === "reasoning");
     const stamped = ingressEgressRows(st as never, sid, msgs0 as never, SYSTEM, {});
     const state = createInitialState();
-    const t1 = kernel.processTurn({ messages: stamped as never, state, config, tokenCount: 800 });
+    const t1 = k.processTurn({ messages: stamped as never, state, config, tokenCount: 800 });
     recordEgressTurn({
         store: st,
         sessionId: sid,
@@ -144,7 +149,7 @@ function setup(scenario: "plain" | "reasoning") {
     const session = { id: sid, metadata: { egressAuthority: true }, state: t1.state } as never;
     const foldSrc = egressOpLogSource(session);
     assert.ok(foldSrc && foldSrc.length > 0, "foldSrc extracted through the real egressOpLogSource");
-    const res = kernel.applyCompression({
+    const res = k.applyCompression({
         messages: foldSrc as never,
         state: t1.state,
         config,
@@ -518,8 +523,51 @@ test("#9619: a fold that only retires + inserts declares NO survivor update — 
     assert.equal(opsB.filter((op) => op.type === "U").length, 0, "#9619: zero U ops — unchanged rows stay frozen");
     assert.ok(opsB.some((op) => op.type === "D"), "the covered rows still retire");
     for (const op of opsB) {
-        if (typeof op.bytes === "string") {
+        // Narrow to the bytes-carrying ops (I/U): DeleteOp is {start,end} and has
+        // neither rid nor bytes. Every booked I/U byte string must be nonce-free.
+        if (op.type === "I" || op.type === "U") {
             assert.ok(!op.bytes.includes(EGRESS_WRITE_NONCE_KEY), `#9619: op rid ${op.rid} leaked the write nonce "${EGRESS_WRITE_NONCE_KEY}"`);
+        }
+    }
+});
+
+test("#9619 (timestamps on): the ts decoration alone never declares a survivor updated — ledger bytes carry no ts, the re-render stamps it, and the old host byte-compare mistook that for content (false U → armed 500)", { timeout: 60_000 }, () => {
+    // kernelTs (timestamps ON) re-renders survivors with a `ts` stamp the ledger
+    // (booked from `stamped`, which has no `ts`) never carried. Pre-#9619 the kernel
+    // declared EVERY survivor updated and the host byte-compared ledger-vs-render: the
+    // `ts` mismatch looked like content change → a false U per survivor → armed 500.
+    // The kernel now excludes `ts` from the changed-or-not judgment, so the decoration
+    // declares nothing and no false U is ever emitted.
+    const { st, sid, config, foldSrc, foldState, prevView } = setup("plain", kernelTs);
+    const delta = kernelTs.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
+    // Prove the scenario really carries the ts mismatch: the fold re-render stamps `ts`
+    // on survivors while the ledger-derived foldSrc rows have none. Without this the test
+    // would be vacuous (a harness where ts never appears could not catch the bug).
+    const render = kernelTs.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" }).messages;
+    const renderById = new Map(render.map((m) => [m.id, m]));
+    const deleted = new Set(delta.deletedIds);
+    const survivors = (foldSrc ?? []).filter((m) => !deleted.has(m.id));
+    assert.ok(survivors.length >= 2, "the scenario keeps surviving rows to protect");
+    let tsMismatch = 0;
+    for (const s of survivors) {
+        const r = renderById.get(s.id);
+        if (r !== undefined && (s as { ts?: unknown }).ts === undefined && (r as { ts?: unknown }).ts !== undefined) tsMismatch++;
+    }
+    assert.ok(tsMismatch > 0, "#9619 (ts on): the re-render stamps ts on survivors the ledger never carried — the mismatch the old code misread as content");
+    // The fix: ts excluded ⇒ no survivor declared updated ⇒ no false U.
+    const updatedIds = new Set(delta.updated.map((u) => u.id));
+    for (const s of survivors) {
+        assert.ok(!updatedIds.has(s.id), `#9619 (ts on): unchanged survivor ${s.id} must NOT be declared updated despite its ts stamp`);
+    }
+    assert.equal(delta.updated.length, 0, "#9619 (ts on): ts decoration alone declares nothing updated");
+    const opsB = buildFoldDeltaOps({ sessionId: sid, prev: prevView, foldSrc, deletedIds: delta.deletedIds, inserted: delta.inserted, updated: delta.updated, ridHighWater: st.egressStateMaxRid?.(sid) ?? 0 });
+    assert.equal(opsB.filter((op) => op.type === "U").length, 0, "#9619 (ts on): zero U ops — the ts decoration no longer produces a false update");
+    assert.ok(opsB.some((op) => op.type === "D"), "the covered rows still retire");
+    for (const op of opsB) {
+        // Narrow to the bytes-carrying ops (I/U): DeleteOp is {start,end} and has
+        // neither rid nor bytes. Every booked I/U byte string must be nonce-free.
+        if (op.type === "I" || op.type === "U") {
+            assert.ok(!op.bytes.includes(EGRESS_WRITE_NONCE_KEY), `#9619 (ts on): op rid ${op.rid} leaked the write nonce "${EGRESS_WRITE_NONCE_KEY}"`);
         }
     }
 });
