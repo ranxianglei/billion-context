@@ -690,7 +690,7 @@ interface Rig {
 // resolved per request by resolveCompress + applyCompressSettings — not through
 // the raw kernelConfig (server.ts stamps effectiveCcr from compressCfg.ccr only).
 async function startRig(fakeUrl: string, model: string, compressOverrides: Record<string, unknown>, rigOpts?: { dropFields?: string[]; protocol?: string }): Promise<Rig> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

@@ -24,6 +24,7 @@ import {
     type Session,
 } from "../session.js";
 import { withBreakerRescueSuffix } from "../stream.js";
+import { isFoldCarrierId } from "../turn-separator.js";
 import { countSystemAndToolsTokens } from "./budget.js";
 import { runCorePipeline } from "./core-pipeline.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTruncationRids, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
@@ -175,7 +176,7 @@ function alignDirectMessagesToEgress(args: {
         if (row.type === "system") continue;
         if (row.direction === "res") continue;
         if (typeof row.rid !== "number" || row.rid < 1) continue;
-        if (forkPointRid !== null && forkPointRid > 0 && row.rid > forkPointRid) continue;
+        if (row.type !== "acp_summary" && forkPointRid !== null && forkPointRid > 0 && row.rid > forkPointRid) continue;
         const rebuilt = rebuildCoreFromLog([row]);
         const core = rebuilt?.[0];
         if (!core) continue;
@@ -799,6 +800,7 @@ export async function prepareCoreTurn(input: PrepareCoreTurnInput): Promise<Prep
             } else {
                 recordConv = processedMessages.filter((m) => freshCoreIds.has(m.id));
             }
+            recordConv = recordConv.filter((m) => !isFoldCarrierId(m.id));
             if (recordConv.length > 0) {
                 const freshStampedTs = recordConv.find((m) => !knownRefsBefore.has(m.id) && typeof m.ts === "number")?.ts;
                 const recorded = recordEgressTurnDelta(planEgressTurn({

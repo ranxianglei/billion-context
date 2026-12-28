@@ -20,7 +20,7 @@ process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-b
 
 // #3917: the compression-tree lane is read-only web diagnostics — no store, no
 // disk, every fixture is an in-memory live session.
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 function mkBlock(
     blockId: string,

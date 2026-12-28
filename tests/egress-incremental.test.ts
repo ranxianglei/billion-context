@@ -1,13 +1,16 @@
 // #8966 egress-plane incremental-resend arm — rid-anchored.
 //
-// Covers the probe (rid anchor location + role/uniqueness/envelope/identity
-// gates) and the ledger assembly (seed-from-ledger + decoded tail), for all
-// four wire protocols. The anchor is the server-issued ACP rid tag the client
-// echoed back — NEVER a byte prefix. The probe's eligibility gates (lane, size,
-// identity, anchor presence) return null so the request takes its normal
-// full-parse path; once the incremental path is ENGAGED, a failure to assemble
-// throws IncrementalResendError — there is NO silent full-parse fallback
-// (AGENTS.md rule 0).
+// Covers the probe (rid anchor location + role/uniqueness/envelope gates) and
+// the ledger assembly (seed-from-ledger + decoded tail), for all four wire
+// protocols. The anchor is the server-issued ACP rid tag the client echoed
+// back — NEVER a byte prefix. #9633 RETIRED the silent full-parse fallback:
+// the probe returns null ONLY for the wrong-lane gates (plane off, pf,
+// responses-compact); an anchored body, an anchor-lost fork, and a no-anchor
+// no-reply body (BOOTSTRAP — the whole conversation is the tail) all arm.
+// Once the incremental path is ENGAGED, a failure to assemble throws
+// IncrementalResendError — there is NO silent full-parse fallback (rule 0).
+// The identity gate (#7857) is retired too: the anonymous lane gate (handle.ts,
+// #309) is the single identity enforcement point and 400s loudly downstream.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,10 +19,10 @@ import type { BiliMessage } from "acp-kernel/wire";
 import {
     probeIncrResend,
     IncrementalResendError,
+    DiscardedBodyError,
     assembleIncrementalView,
     tryAssembleIncrView,
     incrArrayKey,
-    INCR_MIN_BODY_BYTES,
     INCR_MAX_TAIL_ELEMENTS,
     type IncrGate,
     type IncrProbeHit,
@@ -90,7 +93,6 @@ function bodyFor(p: Proto, els: unknown[], extra: Record<string, unknown> = {}):
 
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    hasIdentity: true,
     pfOwned: false,
     responsesCompact: false,
     ...over,
@@ -131,21 +133,26 @@ test("probe: a mid-text res tag echo is not an anchor (the probe reads wire anch
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe: no anchor -> null (legacy full parse)", () => {
+test("probe: no anchor + no model reply -> a BOOTSTRAP hit (#9633 — the whole conversation is the tail)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "#9633: the retired full-parse bootstrap is now an incremental bootstrap hit");
+    assert.equal(r.hit.bootstrap, true);
+    assert.equal(r.hit.anchorRid, -1);
+    assert.equal(r.hit.total, 2);
 });
 
-test("probe: a dir=req tag is not an anchor (only res replies anchor)", () => {
+test("probe: a dir=req tag is not an anchor (only res replies anchor) -> bootstrap (#9633)", () => {
     const reqTag = acpTag(indexToRef(3), 1, "user", undefined, "req") + "\n" + "hello";
     const body = openaiBody([
         { role: "user", content: reqTag },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null && r.hit.bootstrap === true, "a dir=req tag neither anchors nor forks — the body bootstraps (#9633)");
 });
 
 test("probe: anchor on the LAST element (empty tail) -> ARMS with an empty tail (#8994 — assemble serves the ledger seed, no silent full-parse)", () => {
@@ -208,13 +215,17 @@ test("probe: gates off / lane owned / small body -> null; oversized tail -> loud
         "tail over the cap -> loud reject (#9072-H1)");
 });
 
-test("probe: #7857 identity — no conversation header AND no prompt_cache_key -> null", () => {
+test("probe: identity is NOT a probe gate — an anchored body arms with no identity at all (#9633 retires #7857)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true }), null, "no identity at all");
+    const r = probeIncrResend({ gate: baseGate({}), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "#9633: the probe no longer reads identity — an anonymous body arms on its anchor");
+    assert.equal(r.hit.anchorRid, 2);
+    // Identity enforcement lives at ONE point: the anonymous lane gate
+    // (handle.ts, #309 owner ruling) 400s a body with no identity downstream.
 });
 
 test("probe: #7857 identity — prompt_cache_key alone is a safe identity when no conversation header", () => {
@@ -226,7 +237,7 @@ test("probe: #7857 identity — prompt_cache_key alone is a safe identity when n
         ],
         { prompt_cache_key: "sess-abc" },
     );
-    const r = probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true });
+    const r = probeIncrResend({ gate: baseGate({}), bodyText: body, gateOn: true });
     assert.ok(r !== null, "a prompt_cache_key is a scanned top-level string identity");
     assert.equal(r.hit.anchorRid, 2);
 });
@@ -250,11 +261,11 @@ test("probe: #9114 identity — google pck-alone arms (googleIdentity promotes p
         ],
         { prompt_cache_key: "sess-abc" },
     );
-    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true });
+    const r = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: body, gateOn: true });
     assert.ok(r !== null, "google pck-alone arms (identity promoted like the other wires)");
     assert.equal(r.hit.anchorRid, 2);
     // Contrast: google WITH a real conversation header still arms.
-    const r2 = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
+    const r2 = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: body, gateOn: true });
     assert.ok(r2 !== null, "google with a conversation header arms");
     assert.equal(r2.hit.anchorRid, 2);
 });
@@ -704,13 +715,11 @@ test("tryAssemble: an ENGAGED assemble failure PROPAGATES IncrementalResendError
     );
 });
 
-test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw (#9006 W1)", () => {
+test("tryAssemble: an EMPTY ledger bootstraps from the conversation itself — not a throw, not a full parse (#9633 supersedes #9006 W1)", () => {
     // A forked child inherits the parent's history (and its res tags) on its first
-    // turn, against an EMPTY ledger. The probe fires on an anchor the ledger never
-    // issued; assembling would throw on the missing anchor and hard-500 the child on
-    // every retry (the child ledger stays empty, so every retry hits the same anchor).
-    // The bootstrap guard returns undefined (full parse -> the lane bootstraps the
-    // ledger from this request) instead of throwing.
+    // turn, against an EMPTY ledger. #9633: the full-parse bootstrap is retired —
+    // the assembler books the whole conversation as the first turn (seed empty,
+    // tail = the conversation) instead of handing the request to a full parse.
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -718,11 +727,11 @@ test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw
     ]);
     const hit = hitFrom(body);
     assert.ok(hit !== undefined && hit.anchorRid === 2, "probe armed on the inherited rid 2");
-    assert.equal(
-        tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
-        undefined,
-        "empty ledger -> full parse (bootstrap), not IncrementalResendError",
-    );
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() });
+    assert.ok(v !== undefined && v !== null, "#9633: the empty ledger bootstraps — the conversation books as the first turn");
+    assert.equal(v.seedCount, 0);
+    assert.equal(v.tailCount, 3);
+    assert.equal(v.core.length, 3);
     // Contrast: a NON-empty ledger whose anchor is absent still throws (loud) — the
     // guard only covers the bootstrap case, it never silences a real stale anchor.
     const staleRows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(4, "a4", "assistant", "newer", "res")];
@@ -730,6 +739,32 @@ test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw
         () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(staleRows), sessionId: "s", log: LOG() }),
         IncrementalResendError,
         "non-empty ledger with a stale anchor still throws (the guard does not silence it)",
+    );
+});
+
+test("tryAssemble(#9604): a BOOTSTRAP re-send (no anchor, no model reply) against a NON-EMPTY ledger -> loud IncrementalResendError, never a silent re-book (#9636/#8953)", () => {
+    // The #9604 shape: a stateless client re-sends a full history it holds with NO
+    // server identity — no <bili-anchor>, no dir="res" reply to fork on (a body of
+    // only client turns). The probe has no fork point -> a BOOTSTRAP hit. The ledger
+    // is NON-empty (it already holds this conversation, possibly folded).
+    //
+    // Owner ruling (2026-12-28): recognizing such an echo by CONTENT is unreliable
+    // and violates #8953 (identity-only absorption, no content guessing), so the
+    // assembler fails LOUD (#9636) instead of re-writing the conversation. The real
+    // fix is a client identity channel (rid/anchor on the re-send) that makes
+    // recognition 100% certain — tracked separately; until then this throws.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "world" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.ok(hit !== undefined && hit.bootstrap === true, "a body of only client turns (no anchor, no res reply) is a bootstrap hit");
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "#9604/#9636: a bootstrap re-send against a non-empty ledger errors loudly — no silent re-book, no content-guessing (#8953)",
     );
 });
 
@@ -752,13 +787,10 @@ test("tryAssemble: a view-read FAILURE falls through to a loud throw, not a sile
     );
 });
 
-test("tryAssemble: a DISCARDED body against an EMPTY ledger -> undefined; the 400 (DiscardedBodyError) surfaces at the caller (#9006 W1 caveat)", () => {
-    // The guard fires on ledger emptiness ALONE — it never inspects the body. For a
-    // RETAINED body the caller's full parse bootstraps the ledger (the W1 fix). For a
-    // DISCARDED body (a forked child whose inherited history exceeds INCR_MIN_BODY_BYTES)
-    // the caller's full parse throws DiscardedBodyError -> 400 (non-retryable): the best
-    // possible ruling, since the prefix bytes are gone and the ledger is empty. Either way
-    // the guard breaks the 500 retry loop; this pins the discarded case's ruling.
+test("tryAssemble: a DISCARDED body against an EMPTY ledger -> DiscardedBodyError, loud at the assembler (#9633 — no caller full parse remains)", () => {
+    // #9633: the bootstrap fails closed on a discarded prefix — the bytes are gone
+    // and the ledger is empty, so there is nothing to book. The 400 (non-retryable)
+    // surfaces HERE, not at a caller full parse (which no longer exists on this path).
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -766,10 +798,10 @@ test("tryAssemble: a DISCARDED body against an EMPTY ledger -> undefined; the 40
     ]);
     const hit = hitFrom(body);
     const discardedHit = { ...hit, body: { ...hit.body, discardedBody: true } as typeof hit.body };
-    assert.equal(
-        tryAssembleIncrView({ incrHit: discardedHit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
-        undefined,
-        "the guard fires even for a discarded body — no throw here; the 400 surfaces at the caller's full parse",
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: discardedHit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
+        DiscardedBodyError,
+        "discarded prefix + empty ledger -> DiscardedBodyError (400, non-retryable)",
     );
 });
 
@@ -821,17 +853,18 @@ test("probe(#9496): no <bili-anchor> + a model reply -> fork on the last model r
     assert.equal(hit.anchorRid, -1, "the anchored-path rid is a dummy on this arm");
 });
 
-test("probe(#9496): no <bili-anchor> + NO model reply -> null (first turn / fresh session full parse)", () => {
+test("probe(#9496): no <bili-anchor> + NO model reply -> a BOOTSTRAP hit (#9633 — the first-booking ruling moves into the assembler)", () => {
     // Issue #9496 requirement 1: a first turn, a context reset, or an id-reused
-    // fresh session ALL look like "no anchor" here. With no model reply to fork
-    // on, the probe returns null and the caller full-parses — the correct
-    // first-booking ruling, NOT a silent fallback and NOT a false anchor-loss.
+    // fresh session ALL look like "no anchor" here. #9633: with no model reply to
+    // fork on, the probe returns a BOOTSTRAP hit — the whole conversation is the
+    // tail; the assembler books it onto an empty ledger, and a NON-empty ledger
+    // is a loud divergence (IncrementalResendError) instead of a silent re-parse.
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "third" },
     ]);
     const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
-    assert.equal(r, null, "no model reply -> no fork -> null (full parse)");
+    assert.ok(r !== null && r.hit.bootstrap === true, "no model reply -> no fork -> bootstrap (the conversation is the tail)");
 });
 
 test("probe(#9496): all four protocols fork on the last model reply", () => {
@@ -870,10 +903,11 @@ test("probe(#9496): google thought:true parts are skipped — the non-thought ca
     assert.equal(hit.anchorLostRid, 4, "the non-thought part's stamp (rid 4), NOT the thought part's quoted rid 2");
 });
 
-test("tryAssemble(#9496): anchor-lost + NO issued anchor (lastAnchorRid undefined) -> undefined (bootstrap, not an anchor-loss)", () => {
-    // The ledger never issued an anchor for this session: this is a bootstrap /
-    // fresh session (or an id-reused new conversation), NOT an anchor-loss. The
-    // full parse is the correct first-booking ruling (return undefined).
+test("tryAssemble(#9496): anchor-lost + NO issued anchor -> cuts at the LIVE fork stamp (F3 fallback, #9633 — no silent full parse)", () => {
+    // The ledger never issued an anchor (a crashed turn booked the res row but
+    // died before minting one). #9633: the silent full parse is retired — the
+    // assembler's F3 fallback cuts at the fork stamp when the row is LIVE in the
+    // ledger, and throws loudly when both cut candidates are dead.
     const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
     const body = openaiBody([
         { role: "user", content: "hello" },
@@ -881,11 +915,11 @@ test("tryAssemble(#9496): anchor-lost + NO issued anchor (lastAnchorRid undefine
         { role: "user", content: "third" },
     ]);
     const hit = anchorLostHitFrom(body);
-    assert.equal(
-        tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: undefined }),
-        undefined,
-        "no issued anchor -> not an anchor-loss -> full parse (bootstrap)",
-    );
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: undefined });
+    assert.ok(v !== undefined && v !== null, "#9633: the live fork stamp is a valid cut — assemble, never full-parse");
+    assert.equal(v.seedCount, 2, "seed = ledger rows up to the fork rid (system skipped)");
+    assert.equal(v.tailCount, 1);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
 });
 
 test("tryAssemble(#9496): anchor-lost + issued anchor -> assembles from the fork, NO silent full parse", () => {
@@ -948,10 +982,11 @@ test("probe(#9506): a bare assistant turn (no res tag, no tool call) is NOT a fo
     assert.equal(hit.anchorLostRid, 2, "the stamped reply's res tag names its ledger rid");
 });
 
-test("probe(#9506): a body of ONLY client turns (no genuine model reply) -> null (full parse, no silent drop)", () => {
+test("probe(#9506): a body of ONLY client turns (no genuine model reply) -> a BOOTSTRAP hit (#9633 — every element books, nothing dropped)", () => {
     // With no stamped reply and no tool call anywhere, there is no genuine model
-    // reply to fork on -> fork<0 -> the probe returns null and the caller
-    // full-parses (the safe, non-dropping ruling — every element books).
+    // reply to fork on -> fork<0 -> #9633: the probe returns a BOOTSTRAP hit —
+    // the whole conversation is the tail (every element books; the non-dropping
+    // ruling the full parse used to provide).
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: "client turn 1" },
@@ -959,7 +994,8 @@ test("probe(#9506): a body of ONLY client turns (no genuine model reply) -> null
         { role: "assistant", content: "client turn 2" },
     ]);
     const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
-    assert.equal(r, null, "no stamped reply and no tool call -> no fork -> full parse");
+    assert.ok(r !== null && r.hit.bootstrap === true, "no stamped reply and no tool call -> no fork -> bootstrap");
+    assert.equal(r.hit.total, 4);
 });
 
 test("assemble(#9506): the client's bare assistant turn rides in the TAIL (re-books, not silently dropped)", () => {
@@ -1057,13 +1093,12 @@ test("probe(#9496): a res tag QUOTED in a thinking block never wins — the fork
     assert.equal(hit.anchorLostRid, 4, "the fork's OWN text-carrier stamp (rid 4), NOT the thinking block's quoted rid 2");
 });
 
-test("tryAssemble(#9496): anchor-lost + issued anchor + EMPTY ledger (post-reset / forked child) -> undefined (full parse, no 500 wedge)", () => {
+test("tryAssemble(#9496): anchor-lost + issued anchor + EMPTY ledger (post-reset / forked child) -> bootstraps from the conversation (#9633 supersedes F1 — no 500 wedge)", () => {
     // F1: egress/reset wipes the ledger; if the issued-anchor ext survived (or a
     // forked child inherited the parent's ext), an anchor-lost probe would cut
-    // against a missing row and hard-500 every retry. An EMPTY ledger carrying
-    // an issued anchor is by definition that state — there is NO prefix to cut
-    // against, so full parse is the correct first-booking ruling (mirrors the
-    // #9006 W1 guard), NOT a silent fallback.
+    // against a missing row and hard-500 every retry. #9633: the EMPTY ledger
+    // bootstraps — the whole conversation books as the first turn (seed empty,
+    // tail = the conversation), NOT a silent fallback and NOT a 500 wedge.
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContentNoAnchor(2, "world") },
@@ -1071,7 +1106,9 @@ test("tryAssemble(#9496): anchor-lost + issued anchor + EMPTY ledger (post-reset
     ]);
     const hit = anchorLostHitFrom(body);
     const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
-    assert.equal(v, undefined, "empty ledger + issued anchor -> full parse (post-reset bootstrap), NOT a 500 wedge");
+    assert.ok(v !== undefined && v !== null, "#9633: the empty ledger bootstraps — no 500 wedge");
+    assert.equal(v.seedCount, 0);
+    assert.equal(v.tailCount, 3);
 });
 
 test("probe(#9496): the fork excludes tool-result carriers — fork = the last genuine model reply, not a receipt", () => {
@@ -1184,7 +1221,7 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
         // Turn 2 body: the proxy client re-sends the FULL conversation, echoing
         // the server's last reply (res tag) and appending a new user turn. The
         // leading system element feeds bodySystemText. Pad past the 1MiB floor.
-        const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+        const pad = "x".repeat(1048576);
         const body = openaiBody([
             { role: "system", content: "SYS" },
             { role: "user", content: "hello" },
@@ -1192,7 +1229,7 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
             { role: "user", content: pad },
             { role: "user", content: "third" },
         ]);
-        assert.ok(body.length >= INCR_MIN_BODY_BYTES, "the body must honestly clear the 1MiB floor");
+        assert.ok(body.length >= 1048576, "the body must honestly clear the 1MiB floor");
         const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
         assert.ok(probe !== null, "the probe must arm on the echoed res tag");
         assert.equal(probe.hit.anchorRid, lastResRid);
@@ -1252,14 +1289,14 @@ test("integration: all four protocols record -> re-send -> probe -> assemble end
             // the floor, append a new user turn. No leading system needed for the
             // core assertion (anthropic/responses keep system in their prepare leg;
             // openai/google bodySystemText is covered by the unit tests above).
-            const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+            const pad = "x".repeat(1048576);
             const body = bodyFor(proto, [
                 userEl(proto, "hello"),
                 resEl(proto, lastResRid, "world"),
                 userEl(proto, pad),
                 userEl(proto, "third"),
             ]);
-            assert.ok(body.length >= INCR_MIN_BODY_BYTES, `${proto}: body clears the floor`);
+            assert.ok(body.length >= 1048576, `${proto}: body clears the floor`);
             const probe = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true });
             assert.ok(probe !== null, `${proto}: probe arms on the echoed res tag`);
             assert.equal(probe.hit.anchorRid, lastResRid, `${proto}: anchor is the recorded res rid`);

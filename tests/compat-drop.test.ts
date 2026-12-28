@@ -123,7 +123,7 @@ interface StartOpts {
 }
 
 async function startProxy(upstream: http.Server, { configJson }: StartOpts): Promise<{ port: number; stop: () => Promise<void>; cleanup: () => void }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-compat-drop-${process.pid}-${Date.now()}`);
     const biliConfig = path.join(root, "billion-context.json");

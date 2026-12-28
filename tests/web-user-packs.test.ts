@@ -60,7 +60,7 @@ test("#5328: user-dir pack management endpoints", async (t) => {
         if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
         rmrf(root);
     });
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

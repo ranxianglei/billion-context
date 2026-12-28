@@ -4031,9 +4031,8 @@ export class SessionStore {
         return ok;
     }
 
-    async persistForkSession(parentId: string, session: Session, forkOpSeq?: number | null): Promise<void> {
+    async persistForkSession(parentId: string, session: Session, forkOpSeq?: number | null, postClone?: (session: Session) => Promise<void> | void): Promise<void> {
         await this.ready();
-        const record = buildRecord(session, this.liveStorageStamp);
         // No child ingest may precede this transaction: its first identities
         // must inherit the parent's absolute ledger, including retired slots.
         // #9302 / #9355: forkOpSeq is the op_seq watermark that defines the fork
@@ -4042,9 +4041,41 @@ export class SessionStore {
         // number W → point fork: the child inherits the ledger as it stood at W.
         const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session), forkOpSeq) ?? false;
         if (!cloned) {
+            // #9658: a point-cut fork (forkOpSeq != null) inherits the ledger as
+            // it stood at the cut watermark; its pre-cut state can only come from
+            // that ledger via the main load path — there is deliberately no
+            // hand-built fallback (removing the fabricated chain IS the point of
+            // #9658). Without a cloneable store there is no ledger to adopt, and
+            // the route's !cloned fallback can only serve a fork-to-now child
+            // (whose birth seed carries the parent live ref map). Fail loudly
+            // BEFORE the birth flush so the 503 contract stays honest: no
+            // persisted-but-unregistered orphan child row for a retry to collide
+            // with (the old hand-built chain papered over this by fabricating the
+            // point-cut refs, which is exactly the self-built path #9658 removes).
+            if (forkOpSeq != null) throw new Error("point-cut fork requires a cloneable store");
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
             return;
         }
+        // #9658: the child's state must come from the MAIN LOAD PATH, not be
+        // fabricated in the fork route. After the ledger copy + birth ingest
+        // land, the route loads the child back through loadAsync (the same
+        // viewFor a restart runs), adopts the ledger-derived state, and builds
+        // the public receipt from the ADOPTED state. The record below is built
+        // AFTER this hook so the receipt rides the fork record's durable flush
+        // (the receipt was previously built before the ledger copy; moving it
+        // here keeps the durable-with-ledger property — the flush is still the
+        // single point where the receipt becomes durable, exactly as before).
+        if (postClone) await postClone(session);
+        // #9658: adoption (postClone) derived the fork receipt from the ADOPTED
+        // (ledger) state and set it on session.metadata — but the birth ingest
+        // inside createForkAsync above already wrote metadata_json without it,
+        // and the retry/idempotency path reads metadata_json (not the kernel
+        // envelope: resolveForkConversation goes through the lazy metadata
+        // proxy, recoverCompletedFork reads viewForAsync). Write the adopted
+        // metadata back so a retried fork replays instead of 409ing. Must run
+        // before dropResidentMetadata swaps session.metadata for the lazy proxy.
+        this.shadow?.setSessionMetadata(session.id, session.metadata);
+        const record = buildRecord(session, this.liveStorageStamp);
         await this.maybeCutForkBaseAsync(session);
         // A failure here leaves a COMPLETE durable fork receipt in the DB.
         // The exact retry repairs its envelope; never delete an uncertain commit.

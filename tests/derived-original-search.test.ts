@@ -25,7 +25,7 @@ function folded(id: string, original: string): Session {
     return target;
 }
 
-test.beforeEach(() => { _resetSessionsForTest(); _setStoreForTest(new SessionStore({ enabled: false })); });
+test.beforeEach(() => { _resetSessionsForTest(); _setStoreForTest(new SessionStore({ enabled: true })); });
 test.afterEach(() => { _resetSessionsForTest(); _resetStoreForTest(); });
 
 test("a derived child can find text retained only in its parent's folded originals", () => {

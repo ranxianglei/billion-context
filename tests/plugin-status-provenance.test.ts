@@ -35,7 +35,7 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: join(root, "sessions"), enabled: false });
+    const store = new SessionStore({ dir: join(root, "sessions"), enabled: true });
     _setStoreForTest(store);
     _setForTest({});
     let usage: Record<string, number> | undefined = { input_tokens: 8000, cache_read_input_tokens: 2000, output_tokens: 10 };

@@ -101,7 +101,7 @@ async function chat(url: string, sessionId: string, text: string): Promise<void>
 
 async function startHarness(resumeInheritance: boolean | undefined): Promise<{ proxy: http.Server; relay: http.Server; url: string }> {
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "res-gate-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const relay = startMockUpstream();

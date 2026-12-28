@@ -67,7 +67,7 @@ async function startRig(compress: { injectTool: boolean; injectNudge?: boolean }
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     _resetPluginStateForTest();

@@ -75,7 +75,7 @@ test("a nudge the upstream rejected is re-armed after the next success; a delive
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;
@@ -216,7 +216,7 @@ test("consecutive 4xxs after a rejected nudge neither re-restore the stamps nor 
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;
@@ -354,7 +354,7 @@ test("the google lane re-arms a rejected nudge the same way the anthropic lane d
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;
@@ -478,7 +478,7 @@ test("a rejected nudge re-arms after a no-usage success on the #1595 route", { t
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;

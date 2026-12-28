@@ -223,7 +223,7 @@ interface Harness {
 }
 
 async function startProxy(opts: ProxyOptions): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(opts);
     await once(proxy, "listening");

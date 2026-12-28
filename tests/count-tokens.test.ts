@@ -233,7 +233,7 @@ test("isCountTokensRequest honors ACP_COUNT_TOKENS_PASSTHROUGH=1 escape hatch", 
 // forwarding a wrong count. Pin the guard so a future refactor cannot drop it.
 test("prepareCountTokens refuses loudly when the gate is ON and there is no op-log store (#9434)", () => {
     const savedStore = getStore();
-    const noStore = new SessionStore({ enabled: false });
+    const noStore = new SessionStore({ enabled: true });
     // Instance shadow reproduces "gate ON + no op-log store" regardless of the
     // ambient storage baseline (the same trick egress-store-missing-9434.test.ts uses).
     (noStore as unknown as { egressOpLogStore: () => null }).egressOpLogStore = () => null;

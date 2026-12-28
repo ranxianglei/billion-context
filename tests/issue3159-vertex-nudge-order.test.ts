@@ -32,7 +32,7 @@ interface Harness {
 }
 
 async function startHarness(fakeUrl: string): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

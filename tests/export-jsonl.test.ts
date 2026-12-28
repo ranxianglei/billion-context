@@ -170,7 +170,7 @@ test("--jsonl falls back to the legacy tail renderer when the index is unreadabl
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-jsonl-legacy-"));
     try {
         const session = await loadCorpusCase(dir, "deadrefs", "corpus-deadrefs", "anthropic");
-        const store = new SessionStore({ dir: path.join(dir, "deadrefs"), debounceMs: 1, enabled: false });
+        const store = new SessionStore({ dir: path.join(dir, "deadrefs"), debounceMs: 1, enabled: true });
         await store.writeNow(session);
         await store.flushAll(); // closes the unified handle (Windows: an open index.db blocks rmSync)
         store.cancelAll();

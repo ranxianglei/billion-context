@@ -58,7 +58,7 @@ test("#970: concurrent requests on the same session id forward concurrently (no 
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const proxy = await startServer({

@@ -108,7 +108,7 @@ test("#2997: dsh-lane (openai-chat plugin mode) post-fold rebuild keeps the pinn
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as { port: number }).port;
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts: ProxyOptions = {
             port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",

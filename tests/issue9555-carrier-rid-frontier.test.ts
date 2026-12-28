@@ -146,14 +146,17 @@ function setup(withInflight: boolean) {
         state: turnState,
         config,
         ranges: [{ startRef: "m00001", endRef: "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
+        // #9635: hand the ledger view to applyCompression as the declaration
+        // view; the fold delta is produced here and consumed by the booking.
+        fold: { view: foldSrc as never, config },
     });
     assert.ok((res.result.blocksCreated ?? 0) > 0, "the fold created a block");
     session.state = res.state;
-    return { st, sid, config, session };
+    return { st, sid, config, session, foldSrc, fold: res.fold };
 }
 
 test("#9555 positive: in-flight ingress mints push the carrier rid above them — no rid-channel violation (the issue's 502 reproduction)", { timeout: 60_000 }, () => {
-    const { st, sid, config, session } = setup(true);
+    const { st, sid, config, session, foldSrc, fold } = setup(true);
     // The in-flight mints are real: the kernel ref map carries r11..r13.
     assert.equal(session.state.messageRefs.byRaw["r11"], indexToRef(11));
     assert.equal(session.state.messageRefs.byRaw["r13"], indexToRef(13));
@@ -165,8 +168,8 @@ test("#9555 positive: in-flight ingress mints push the carrier rid above them �
     // lands above the in-flight frontier.
     const receipt = bookEgressCompressFold({
         session,
-        config,
-        core: kernel,
+        foldSrc,
+        fold,
         receiptText: "folded receipt ",
     });
     assert.ok(typeof receipt === "string" && receipt.length > 0, "the receipt comes back");
@@ -188,14 +191,14 @@ test("#9555 positive: in-flight ingress mints push the carrier rid above them �
 });
 
 test("#9555 negative: with no in-flight mints the carrier lands at store frontier + 1 — the floor skips nothing (gate discipline, #3617)", { timeout: 60_000 }, () => {
-    const { st, sid, config, session } = setup(false);
+    const { st, sid, config, session, foldSrc, fold } = setup(false);
     assert.equal(st.egressStateMaxRid?.(sid), 10);
     assert.equal(session.state.messageRefs.byRaw["r10"], indexToRef(10));
 
     bookEgressCompressFold({
         session,
-        config,
-        core: kernel,
+        foldSrc,
+        fold,
         receiptText: "folded receipt ",
     });
 
@@ -207,10 +210,10 @@ test("#9555 negative: with no in-flight mints the carrier lands at store frontie
 });
 
 test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE carrier1 (multi-fold monotonicity, #2733 re-fold shape)", { timeout: 60_000 }, () => {
-    const { st, sid, config, session } = setup(true);
+    const { st, sid, config, session, foldSrc, fold } = setup(true);
 
     // Fold 1: carrier b1 over the in-flight mints.
-    bookEgressCompressFold({ session, config, core: kernel, receiptText: "folded receipt 1 " });
+    bookEgressCompressFold({ session, foldSrc, fold, receiptText: "folded receipt 1 " });
     const view1 = st.egressStateView(sid);
     const carrier1 = view1.find((r) => r.msgid === "acp_summary_b1");
     assert.ok(carrier1 && typeof carrier1.rid === "number", "carrier b1 booked");
@@ -239,11 +242,13 @@ test("#9555 double-booking: two folds on one session — carrier2 lands ABOVE ca
         state: session.state,
         config: config2,
         ranges: [{ startRef: "m00006", endRef: "m00008", summary: "Folded summary of the middle exchange: " + "T".repeat(120) }],
+        // #9635: the declaration view for fold 2.
+        fold: { view: foldSrc2 as never, config: config2 },
     });
     assert.ok((res2.result.blocksCreated ?? 0) > 0, "the second fold created a block");
     session.state = res2.state;
 
-    bookEgressCompressFold({ session, config: config2, core: kernel, receiptText: "folded receipt 2 " });
+    bookEgressCompressFold({ session, foldSrc: foldSrc2, fold: res2.fold, receiptText: "folded receipt 2 " });
 
     const view2 = st.egressStateView(sid);
     const carrier2 = view2.find((r) => r.msgid === "acp_summary_b2");

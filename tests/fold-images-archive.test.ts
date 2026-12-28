@@ -35,7 +35,7 @@ function close(server: http.Server): Promise<void> {
 // this turn's prepare — e.g. a freshly-sent image). No wire-side stripping
 // happens at all: until a fold fires, the forwarded body keeps the image part.
 test("default config archives inbound images by ref without stripping", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const stateRoot = join(tmpdir(), `bili-fold-img-${process.pid}-${Date.now()}`);
     mkdirSync(stateRoot, { recursive: true });
@@ -143,7 +143,7 @@ function completed(inputTokens: number): string {
 // upstream of this test proves pieces; this one proves the whole round trip:
 // wire fold → placeholder ref → spilled file → decompress → identical bytes.
 test("default fold → decompress({ imageRef }) restores the archived pixels end to end", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const stateRoot = join(tmpdir(), `bili-fold-restore-${process.pid}-${Date.now()}`);
     mkdirSync(stateRoot, { recursive: true });
@@ -284,7 +284,7 @@ function googleFrame(parts: GooglePart[], finishReason: string | undefined, usag
 const G_USAGE = { promptTokenCount: 1000, cachedContentTokenCount: 0, candidatesTokenCount: 50, thoughtsTokenCount: 0, totalTokenCount: 1050 };
 
 test("google wire: inlineData folds out of rebuilt contents, spills by ref, decompress restores the pixels", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const stateRoot = join(tmpdir(), `bili-fold-google-${process.pid}-${Date.now()}`);
     mkdirSync(stateRoot, { recursive: true });

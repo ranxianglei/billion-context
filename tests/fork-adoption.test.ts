@@ -200,7 +200,7 @@ function proxyOpts(relayUrl: string, forkAdoption: boolean): ProxyOptions {
 
 async function runForkScenario(forkAdoption: boolean): Promise<{ parentId: string; parentBlocks: number; parentBlockIds: string[]; childBlockIds: string[]; childBlocks: number; childContents: number; lineage: string | undefined; derivedFromSessionId: string | undefined; derivedBlocksAdopted: boolean; forkAdoptionSkipped: ReturnType<typeof forkAdoptionSkippedOf> }> {
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);

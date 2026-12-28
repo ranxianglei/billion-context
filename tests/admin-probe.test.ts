@@ -148,7 +148,7 @@ mitm: { enabled: false, domains: [] },
 }
 
 test("integration: absolute-form management probes answer with real health state (#1073)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-admin-probe-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });

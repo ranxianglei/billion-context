@@ -308,7 +308,6 @@
     "tests/egress-restart-e2e.test.ts": 14320,
     "tests/egress-rid-restart-e2e.test.ts": 974,
     "tests/egress-rid-row-identity.test.ts": 1158,
-    "tests/egress-seam-delta-wiring-9260.test.ts": 1744,
     "tests/egress-serve.test.ts": 7135,
     "tests/egress-session-footprint.test.ts": 990,
     "tests/egress-signature-exclusion.test.ts": 1284,

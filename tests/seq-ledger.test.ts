@@ -125,7 +125,7 @@ interface Harness {
 }
 
 async function withHarness(fn: (h: Harness) => Promise<void>): Promise<void> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const root = mkdtempSync(path.join(tmpdir(), "seq-ledger-e2e-"));

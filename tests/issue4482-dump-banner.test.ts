@@ -108,7 +108,7 @@ function restoreEnv(prev: Env): void {
 }
 
 async function startHarness(tmpRoot: string): Promise<{ proxy: http.Server; upstream: http.Server; proxyPort: number; upstreamPort: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer((_req, res) => {
         res.writeHead(200, { "content-type": "application/json" });

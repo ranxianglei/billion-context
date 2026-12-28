@@ -68,7 +68,7 @@ const history = (): Message[] => [
 
 type Captured = { body: Record<string, unknown>; headers: http.IncomingHttpHeaders };
 async function rig(plugin = false) {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistry({});
     _resetPluginStateForTest();
     resetToolRingForTest();

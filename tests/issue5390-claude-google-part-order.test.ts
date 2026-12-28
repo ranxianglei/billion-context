@@ -27,7 +27,7 @@ interface Harness {
 }
 
 async function startHarness(fakeUrl: string): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,
@@ -123,7 +123,7 @@ test("#5390 claude-via-google: the SAME turn on a non-Claude target still normal
     let h: Harness | undefined;
     try {
         // Re-point the harness at a non-claude model name on the same fake.
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts: ProxyOptions = {
             port: 0,

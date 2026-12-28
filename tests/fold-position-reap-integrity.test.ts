@@ -6,7 +6,7 @@ import type { Session } from '../src/session.js';
 import type { CoreMessage } from 'acp-kernel';
 
 test('reaping a partially surviving fold preserves position fingerprint associations', () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const message = (id: string): CoreMessage => ({ id, role: 'user', contentType: 'text', text: `Unique invented payload ${id}` });
     const covered = ['a','b','c'].map(message);
     const tail = Array.from({ length: 12 }, (_, index) => message(`tail-${index}`));

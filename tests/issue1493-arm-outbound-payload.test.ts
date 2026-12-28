@@ -108,7 +108,7 @@ function makeRelay(opts: RelayOpts) {
 }
 
 async function startProxy(upstreamPort: number, imageBilling: "pixels"): Promise<{ proxy: http.Server; port: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

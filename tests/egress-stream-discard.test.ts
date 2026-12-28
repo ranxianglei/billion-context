@@ -18,7 +18,6 @@ import {
     tryAssembleIncrView,
     DiscardedBodyError,
     IncrementalResendError,
-    INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
@@ -46,7 +45,7 @@ const openaiBody = (messages: unknown[], extra: Record<string, unknown> = {}): s
     JSON.stringify({ model: "test-model", messages, ...extra });
 
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
-    protocol: "openai", hasIdentity: true,
+    protocol: "openai",
     pfOwned: false, responsesCompact: false, ...over,
 });
 
@@ -80,7 +79,7 @@ const streamOnceReq = async (req: any, protocol: WireProtocol = "openai"): Promi
 //     kept whole — over-retention <= 1 chunk).
 const discardBody = (): string => openaiBody([
     { role: "system", content: "SYS" },
-    { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+    { role: "user", content: "x".repeat(1048576) },
     { role: "assistant", content: resContent(7, "world") },
     { role: "user", content: "third" },
 ]);
@@ -175,7 +174,7 @@ test("br streaming discard engages (streamable coding)", async () => {
 test("two anchors: anchor = last; earlier element retained via chunk granularity", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { role: "assistant", content: resContent(7, "first") },
         { role: "user", content: "mid" },
         { role: "assistant", content: resContent(9, "second") },
@@ -199,10 +198,10 @@ test("two anchors: anchor = last; earlier element retained via chunk granularity
     streamed.dispose();
 });
 
-test("no anchor: never discards; full retention + legacy behavior", async () => {
+test("no anchor: never discards; full retention + BOOTSTRAP probe (#9633)", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { role: "user", content: "third" },
     ]);
     const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
@@ -210,19 +209,27 @@ test("no anchor: never discards; full retention + legacy behavior", async () => 
     assert.equal(streamed.body.discardedBody, undefined);
     assert.equal(await streamed.body.fullText(), bodyStr, "fullText intact");
     const scan = scanStreamed(streamed);
-    assert.equal(probeStreamedBody(scan, streamed, "openai", baseGate({  })), null, "probe rejects (no tags)");
+    // #9633: a tagless body no longer returns null — it BOOTSTRAPS (no anchor,
+    // no model reply: the whole conversation is the incremental tail).
+    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({}));
+    assert.ok(probe !== null, "no tags -> bootstrap hit (the conversation is the tail)");
+    assert.equal(probe.hit.bootstrap, true);
     streamed.dispose();
 });
 
-test("no identity: never discards (not-armed path keeps legacy)", async () => {
+test("no identity: discard engages the same as with identity (#9633 retires the identity activation gate)", async () => {
     const bodyStr = discardBody();
     const streamed = await streamOnceReq(chunkedReq(bodyStr, {}));
-    assert.equal(streamed.residentBytes, streamed.decompressedBytes, "no identity => no discard");
+    // #9633: activation is gated ONLY by the anchor slide — an anchored
+    // server-reply element discards its prefix even with no identity headers.
+    // Identity enforcement lives at the anonymous lane gate (handle.ts, #309
+    // owner ruling), which 400s an anonymous body loudly downstream.
+    assert.ok(streamed.residentBytes < streamed.decompressedBytes, "no identity => discard still engages (identity gate retired)");
     const scan = scanStreamed(streamed);
-    assert.equal(probeStreamedBody(scan, streamed, "openai", baseGate({ hasIdentity: false })), null);
-    // The gate-driven probe still arms when identity comes from elsewhere.
-    assert.ok(probeStreamedBody(scan, streamed, "openai", baseGate({  })) !== null);
-    assert.equal(await streamed.body.fullText(), bodyStr);
+    const probe = probeStreamedBody(scan, streamed, "openai", baseGate({}));
+    assert.ok(probe !== null, "the anchored body arms regardless of identity");
+    assert.equal(probe.hit.anchorRid, 7);
+    await assert.rejects(() => streamed.body.fullText(), "discarded prefix: fullText fails closed (#8991)");
     streamed.dispose();
 });
 
@@ -250,7 +257,7 @@ test("early image latch (marker before activation): never discards; reserve = fu
         { role: "assistant", content: resContent(7, "world") },
         { role: "user", content: "third" },
     ]);
-    assert.ok(Buffer.byteLength(bodyStr) >= INCR_MIN_BODY_BYTES, "body is over the size floor");
+    assert.ok(Buffer.byteLength(bodyStr) >= 1048576, "body is over the size floor");
     const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }));
     assert.equal(streamed.residentBytes, streamed.decompressedBytes, "marker before activation => no discard");
     const scan = scanStreamed(streamed);
@@ -268,7 +275,7 @@ test("late image latch (marker after a slide): reserve assembles the retained wi
     // image marker lands in E4 (chunks ~20) -> latch AFTER slides stopped.
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { role: "assistant", content: resContent(7, "w".repeat(70000)) },
         { role: "user", content: "f".repeat(130000) },
         { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(2000) } }] },
@@ -302,7 +309,7 @@ test("blocked tag after activation: scan view nulls, probe nulls, materialize fa
     const junk = "<bili-anchor rid=" + Q + "7" + Q + "y".repeat(9000);
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { role: "assistant", content: resContent(7, "world") },
         { role: "user", content: junk },
         { role: "user", content: "third" },
@@ -339,7 +346,7 @@ test("readable malformed anchor (close-tag mismatch) in a server-reply element: 
     const replyContent = acpTag(indexToRef(7), 1, "assistant", undefined, "res") + NL + malformed;
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { role: "assistant", content: replyContent },
         { role: "user", content: "third" },
     ]);
@@ -369,7 +376,7 @@ test("readable malformed anchor (close-tag mismatch) in a server-reply element: 
 test("prompt_cache_key activation: no conversation header, pck field arms the discard", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { role: "assistant", content: resContent(7, "world") },
         { role: "user", content: "third" },
     ], { prompt_cache_key: "sess-x" });
@@ -377,7 +384,7 @@ test("prompt_cache_key activation: no conversation header, pck field arms the di
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "pck completes before messages -> discard engages");
     const scan = scanStreamed(streamed);
     assert.ok(scan.view !== null);
-    const gate = baseGate({ hasIdentity: false });
+    const gate = baseGate({});
     const probe = probeStreamedBody(scan, streamed, "openai", gate);
     assert.ok(probe !== null, "legacy arms via pck too");
     assert.equal(probe!.hit.anchorRid, 7);
@@ -402,7 +409,7 @@ test("refold on a discarded body: fresh assemble from ledger + retained window",
         const bodyStr = openaiBody([
             { role: "user", content: "first" },
             { role: "assistant", content: resContent(2, "res one") },
-            { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+            { role: "user", content: "x".repeat(1048576) },
             { role: "assistant", content: resContent(4, "res two") },
             { role: "user", content: "tail" },
         ]);
@@ -479,7 +486,7 @@ test("zstd (non-streamable coding): never discards, full off-heap as today", { s
 
 test("google + prompt_cache_key only: DISCARDS and arms (#9114: pck promotes google identity; probe accepts pck-alone)", async () => {
     const contents = [
-        { role: "user", parts: [{ text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
+        { role: "user", parts: [{ text: "x".repeat(1048576) }] },
         { role: "model", parts: [{ text: resContent(7, "world") }] },
         { role: "user", parts: [{ text: "third" }] },
     ];
@@ -488,7 +495,7 @@ test("google + prompt_cache_key only: DISCARDS and arms (#9114: pck promotes goo
     assert.equal(streamed.body.discardedBody, true, "google+pck activates the discard (#9114: identity via pck)");
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "google+pck: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
     const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", hasIdentity: false }));
+    const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google" }));
     assert.ok(probe !== null, "google pck-alone probe arms (#9114: B3#F1 refusal retired)");
     assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();
@@ -496,7 +503,7 @@ test("google + prompt_cache_key only: DISCARDS and arms (#9114: pck promotes goo
 
 test("google + header: DISCARDS and arms (google lane under discard; incrArrayKey=contents)", async () => {
     const contents = [
-        { role: "user", parts: [{ text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
+        { role: "user", parts: [{ text: "x".repeat(1048576) }] },
         { role: "model", parts: [{ text: resContent(7, "world") }] },
         { role: "user", parts: [{ text: "third" }] },
     ];
@@ -505,7 +512,7 @@ test("google + header: DISCARDS and arms (google lane under discard; incrArrayKe
     assert.equal(streamed.body.discardedBody, true, "google+header activates the discard");
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "google: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
     const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google", hasIdentity: true }));
+    const probe = probeStreamedBody(scan, streamed, "google", baseGate({ protocol: "google" }));
     assert.ok(probe !== null, "google probe arms");
     assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();
@@ -519,7 +526,7 @@ test("responses bare reasoning element: the discard role-gate mirror accepts it 
     // (the probe side is pinned in issue9470-anchor-reasoning.test.ts).
     const input = [
         { role: "user", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { type: "reasoning", summary: [{ type: "summary_text", text: resContent(7, "world") }] },
         { role: "user", content: "third" },
     ];
@@ -528,7 +535,7 @@ test("responses bare reasoning element: the discard role-gate mirror accepts it 
     assert.equal(streamed.body.discardedBody, true, "responses+header: the reasoning element arms the discard (type-gate mirror)");
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
     const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "responses", baseGate({ protocol: "responses", hasIdentity: true }));
+    const probe = probeStreamedBody(scan, streamed, "responses", baseGate({ protocol: "responses" }));
     assert.ok(probe !== null, "responses probe arms on the reasoning-carried anchor");
     assert.equal(probe!.hit.anchorRid, 7);
     // The reasoning element itself survived the slide (readable at chunk
@@ -539,10 +546,41 @@ test("responses bare reasoning element: the discard role-gate mirror accepts it 
     streamed.dispose();
 });
 
+test("responses leading additional_tools survives the discard and reaches the probe hit (#5527 × #9633)", async () => {
+    // The egress lane decision reads the wire's tool declaration channel out of
+    // the probe (IncrProbeHit.preambleToolItems): the synth's conversation
+    // array is null-marked, so a discarded preamble would read as "no tools"
+    // and the nudge/standing prompt would never arm. The discard controller
+    // pins the leading declaration run; this pins that contract end to end.
+    const input = [
+        { type: "additional_tools", role: "developer", tools: [{ type: "function", name: "compress", description: "d", parameters: { type: "object", properties: {} } }] },
+        { role: "user", content: "SYS" },
+        { role: "user", content: "x".repeat(1048576) },
+        { type: "reasoning", summary: [{ type: "summary_text", text: resContent(7, "world") }] },
+        { role: "user", content: "third" },
+    ];
+    // `input` is serialized FIRST so the leading chunk carries no pinned scalar
+    // field either side of it: the pin below is what keeps the declarations.
+    const bodyStr = JSON.stringify({ input, model: "test-model" });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }), "responses");
+    assert.equal(streamed.body.discardedBody, true, "the 1MiB pad arms the discard");
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "responses", baseGate({ protocol: "responses" }));
+    assert.ok(probe !== null, "probe arms");
+    assert.equal(probe!.hit.anchorRid, 7);
+    const items = probe!.hit.preambleToolItems;
+    assert.equal(items?.length, 1, "the pinned leading declaration run reaches the hit");
+    assert.equal((items![0]!["tools"] as Array<Record<string, unknown>>)[0]!["name"], "compress");
+    // The pad below it was still discarded (the pin does not defeat the window).
+    const v = scan.view!;
+    assert.throws(() => streamed.body.sliceText(v.messageSpans[2].start, v.messageSpans[2].end), DiscardedBodyError, "pad discarded");
+    streamed.dispose();
+});
+
 test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, LOUD reject on the anchored body (#9072-H1)", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },
-        { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+        { role: "user", content: "x".repeat(1048576) },
         { role: "user", content: "quoted: " + resContent(7, "world") },
         { role: "user", content: "third" },
     ]);
@@ -590,7 +628,7 @@ test("refold on a discarded body with a STALE anchor: fresh assemble throws Incr
         const bodyStr = openaiBody([
             { role: "user", content: "first" },
             { role: "assistant", content: resContent(2, "res one") },
-            { role: "user", content: "x".repeat(INCR_MIN_BODY_BYTES) },
+            { role: "user", content: "x".repeat(1048576) },
             { role: "assistant", content: resContent(4, "res two") },
             { role: "user", content: "tail" },
         ]);
@@ -614,7 +652,7 @@ test("anthropic: DISCARDS and arms (anthropic lane under discard; arrayKey=messa
     const bodyStr = JSON.stringify({
         model: "claude-test",
         messages: [
-            { role: "user", content: [{ type: "text", text: "x".repeat(INCR_MIN_BODY_BYTES) }] },
+            { role: "user", content: [{ type: "text", text: "x".repeat(1048576) }] },
             { role: "assistant", content: [{ type: "text", text: resContent(7, "world") }] },
             { role: "user", content: [{ type: "text", text: "third" }] },
         ],
@@ -623,7 +661,7 @@ test("anthropic: DISCARDS and arms (anthropic lane under discard; arrayKey=messa
     assert.equal(streamed.body.discardedBody, true, "anthropic activates the discard");
     assert.ok(streamed.residentBytes < streamed.decompressedBytes / 2, "anthropic: resident " + streamed.residentBytes + " < half of " + streamed.decompressedBytes);
     const scan = scanStreamed(streamed);
-    const probe = probeStreamedBody(scan, streamed, "anthropic", baseGate({ protocol: "anthropic", hasIdentity: true }));
+    const probe = probeStreamedBody(scan, streamed, "anthropic", baseGate({ protocol: "anthropic" }));
     assert.ok(probe !== null, "anthropic probe arms");
     assert.equal(probe!.hit.anchorRid, 7);
     streamed.dispose();

@@ -156,7 +156,7 @@ test("#7146 original-image tool results retain their byte-heavy originals", asyn
 for (const plugin of [false, true]) {
     test(`#7146 real ${plugin ? "plugin" : "proxy"} request forwards original image bytes and keeps them in session`, { timeout: 20_000 }, async () => {
         const fake = await startFakeUpstream("anthropic");
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const sessionId = `byte-trigger-relay-${plugin}`;
         const opts: ProxyOptions = {

@@ -189,7 +189,7 @@ async function driveDeltaContinuation(url: string, bodies: string[], keepEnv: st
 }
 
 test("#1954 HTTP path: delta continuation strips the id, does NOT rebuild history, and warns", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const captured: string[] = [];
@@ -210,7 +210,7 @@ test("#1954 HTTP path: delta continuation strips the id, does NOT rebuild histor
 });
 
 test("#1954 HTTP path: ACP_KEEP_RESPONSE_ID=1 keeps the id forwarded and stays silent", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const captured: string[] = [];

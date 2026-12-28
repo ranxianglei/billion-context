@@ -49,7 +49,7 @@ function startUpstream(captured: string[]): Promise<http.Server> {
 }
 
 async function startBili(upstreamPort: number): Promise<{ port: number; close: () => Promise<void> }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

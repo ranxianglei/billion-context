@@ -20,7 +20,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { MESSAGES } from "../src/web/i18n.ts";
 import { WEB_CLIENT } from "../src/web/client.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const DAY = 24 * 60 * 60 * 1000;
 

@@ -267,7 +267,7 @@ async function growParent(url: string, run: string, parentId: string): Promise<C
 
 async function startHarness(): Promise<{ proxy: http.Server; relay: http.Server; url: string; origin: string }> {
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "claude-fork-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const state: RelayState = { upstreamReqs: [], compressed: false };

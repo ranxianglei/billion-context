@@ -3,7 +3,7 @@ import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRang
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
-import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { type Session, cacheBlockContent, effectiveConfig, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
@@ -20,7 +20,7 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
-import { bookEgressCompressFold } from "./egress-fold-booking.js";
+import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 
@@ -1570,14 +1570,91 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         return compressResult(`[Compression FAILED: the summary for ${detail} is byte-identical to a display stub currently visible in your history — a ~200-char truncated preview of an already-stored summary, NOT a complete summary. Accepting it would fold those ranges under a fragment and lose everything after the cut (when re-folding the same block, silently shrink its stored summary). Nothing was compressed. Do NOT re-issue the fragment: first restore what you need to summarize (decompress the source block(s), or search_context), then re-issue the compress call with a fresh, complete summary covering the range's key information.${guard}${loopGuard}]`, "refused", 0, "stub-resubmission");
     }
     try {
-        const res = ctx.core.applyCompression({
-            ranges,
-            messages: ctx.compressMessages ?? ctx.messages,
-            state: ctx.session.state,
-            config: ctx.config,
-        });
+        // #9635: the egress fold source (ledger view) — computed ONCE here and
+        // handed to applyCompression as the declaration view (the 'fold' input),
+        // then to the fold booking below. The declaration's ids must live in the
+        // ledger space so every one resolves to a booked row; block creation
+        // still runs on 'messages' (the protection domain is untouched).
+        // Non-egress sessions get no fold view and thus no declaration.
+        const foldSrc = ctx.session.metadata.egressAuthority === true
+            ? egressOpLogSource(ctx.session)
+            : null;
         const beforeIds = new Set(ctx.session.state.blocks.map((b) => b.blockId));
         const beforeSummaries = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b.summary] as const));
+        const foldView = ctx.compressMessages ?? ctx.messages;
+        // #9635 review (kernel agent, CRITICAL): the #2748 image-note footer and
+        // the #2627 turn-sep coverage scrub are host-side mutations of the built
+        // state. The fold booking commits the declaration's state snapshot
+        // (session.state = foldDelta.state), so these MUST land before the
+        // declaration is computed — inside applyCompression, via the fold.finalize
+        // hook — otherwise the booking silently reverts them (its snapshot
+        // predates them) and the booked carriers lose the footer too. For an
+        // egress fold the hook runs them; for non-egress (no fold view → no hook)
+        // the same finalize runs right after the call below.
+        const applyImageFooter = (state: CompressionState) => {
+            const byRaw = state.messageRefs?.byRaw;
+            let messagesById: Map<string, CoreMessage> | undefined;
+            for (const b of state.blocks) {
+                if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
+                if (!messagesById) {
+                    messagesById = new Map();
+                    for (const message of foldView) {
+                        if (!messagesById.has(message.id)) messagesById.set(message.id, message);
+                    }
+                }
+                const notes: string[] = [];
+                for (const id of b.directMessageIds) {
+                    const m = messagesById.get(id);
+                    if (!m) continue;
+                    notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
+                }
+                if (notes.length > 0) {
+                    b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
+                }
+            }
+        };
+        const finalizeFoldState = (state: CompressionState) => {
+            applyImageFooter(state);
+            const scrubbed = scrubTurnSeparatorIds(state.blocks);
+            if (scrubbed > 0) ctx.log(`[acp-proxy: scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)]`);
+        };
+        // #9176/#9235: the fold-time config — egress plane declared from the
+        // SESSION stamp, plus the per-turn reasoning-blank override. Same config
+        // the fold booking used to build inline before the declaration moved here.
+        const foldReasoningBlank = ctx.session.metadata.reasoningBlank as
+            | { enabled?: boolean; threshold?: number; tail?: boolean }
+            | undefined;
+        const res = ctx.core.applyCompression({
+            ranges,
+            messages: foldView,
+            state: ctx.session.state,
+            config: ctx.config,
+            ...(foldSrc !== null && foldSrc.length > 0
+                ? {
+                    fold: {
+                        view: foldSrc,
+                        config: {
+                            ...effectiveConfig(ctx.session, ctx.config),
+                            egressPlaneOn: true,
+                            ...(foldReasoningBlank !== undefined ? { reasoningBlank: foldReasoningBlank } : {}),
+                        },
+                        finalize: finalizeFoldState,
+                    },
+                }
+                : {}),
+        });
+        // Finalize the returned state here whenever the kernel hook did NOT run.
+        // The hook (inside applyCompression) runs only for an egress fold with a
+        // non-empty view AND blocksCreated > 0. Two host-side gaps remain:
+        //   - non-egress (no fold view) → no hook;
+        //   - egress but a no-op fold (blocksCreated === 0) → no hook (the kernel
+        //     skips the declaration for zero blocks) and booking is gated off
+        //     too, yet the pre-#9635 code scrubbed unconditionally after every
+        //     commit. applyImageFooter is a no-op when no new block exists (every
+        //     block is in beforeIds), so this only re-establishes the #2627
+        //     scrub. An egress fold with blocksCreated > 0 was already finalized
+        //     by the hook — do NOT re-run it here (would double the #2748 footer).
+        if (foldSrc === null || foldSrc.length === 0 || res.result.blocksCreated === 0) finalizeFoldState(res.state);
         const r = res.result;
         // #3322: coverage-monotonicity backstop. A committed fold must never
         // leave a previously-covered message without ANY covering block: on
@@ -1614,34 +1691,11 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 return compressResult(receipt, "refused", 0, "gate:coverage-regression");
             }
         }
-        // #2748: host-side image notes append a ref-carrying footer to a new
-        // block's summary AFTER the kernel's length validation — count that
-        // wrapped mass in the net-benefit decision too. Moved above the commit
-        // so the gate sees the real post-wrap size (identical arithmetic to the
-        // old post-commit honesty note, just evaluated before the state lands).
-        {
-            const view = ctx.compressMessages ?? ctx.messages;
-            const byRaw = res.state.messageRefs?.byRaw;
-            let messagesById: Map<string, CoreMessage> | undefined;
-            for (const b of res.state.blocks) {
-                if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
-                if (!messagesById) {
-                    messagesById = new Map();
-                    for (const message of view) {
-                        if (!messagesById.has(message.id)) messagesById.set(message.id, message);
-                    }
-                }
-                const notes: string[] = [];
-                for (const id of b.directMessageIds) {
-                    const m = messagesById.get(id);
-                    if (!m) continue;
-                    notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
-                }
-                if (notes.length > 0) {
-                    b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
-                }
-            }
-        }
+        // #2748: the image-note footer is applied by finalizeFoldState ABOVE the
+        // applyCompression call (before the declaration AND this gate), so the
+        // net-benefit gate still measures the real post-wrap mass — see
+        // applyImageFooter. Moved there by #9635 so the fold booking, which
+        // commits the declaration's state snapshot, does not revert the footer.
         // #2748: net-benefit gate runs BEFORE the commit. applyCompression
         // returns a FRESH cloned state — the assignment below is the act that
         // rewrites the context prefix and re-pays the prefix cache, so the
@@ -1682,27 +1736,26 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             return compressResult(receipt, "refused", 0, "gate:no-net-shrink");
         }
         ctx.session.state = res.state;
-        // #2627 backstop: no committed state may carry outbound-only turn-
-        // separator ids in coverage (a polluted child would otherwise re-
-        // poison higher folds via effectiveMessageIds inheritance). Runs
-        // before subagent mirroring below so it sees clean coverage.
-        {
-            const scrubbed = scrubTurnSeparatorIds(ctx.session.state.blocks);
-            if (scrubbed > 0) ctx.log(`[acp-proxy: scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)]`);
-        }
-        // Cache original content for newly-created blocks. At compress time the
-        // source messages are still in ctx.messages (this round's view, before
-        // the next processTurn folds them) — or in ctx.compressMessages when an
-        // EMPTY-view fold recovered its source from the unified store (#3982);
-        // collecting against [] would leave those blocks uncached for later
-        // decompress/range-restore. Storing the text here lets decompress work
-        // in later rounds where neither carries the originals.
+        // #2627 turn-sep coverage scrub now runs inside finalizeFoldState ABOVE
+        // the commit, so the committed state — and the subagent mirroring below —
+        // already sees clean coverage. (Moved by #9635 so the fold booking, which
+        // commits the declaration's state snapshot, does not revert the scrub.)
+        // Cache original content for newly-created blocks. Collect against the
+        // SAME view the kernel folded against (ctx.compressMessages ??
+        // ctx.messages — the fold input above): on an egress session
+        // compressMessages is the canonical rid-keyed flow (#9414/#9052) while
+        // ctx.messages can be a post-swap window missing folded rows, and an
+        // EMPTY-view fold recovers its source from the unified store (#3982).
+        // Collecting against any other view leaves the block's originals
+        // uncached and decompress silently incomplete (#9659/#9526). Storing the
+        // text here lets decompress work in later rounds where neither carries
+        // the originals.
         // Two views are cached so decompress can honor the `full` flag: `one`
         // (direct messages + nested child summaries) and `full` (all originals).
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        const contentSource = ctx.compressMessages ?? ctx.messages;
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
@@ -2139,8 +2192,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 });
                 msg = bookEgressCompressFold({
                     session: ctx.session,
-                    config: ctx.config,
-                    core: ctx.core,
+                    foldSrc,
+                    fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
                 });

@@ -1,3 +1,5 @@
+import type { FoldDeltaResult } from "./compress.js";
+
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
 export type MessageContentType =
@@ -861,6 +863,13 @@ export interface ApplyCompressionResult {
      *  the exchange away like other zero-applied compress results (#4289). */
     noop?: true;
   };
+  /** #9635: the fold declaration — present when a fold was committed AND the
+   *  caller supplied the `fold` input (ledger view + fold config). The host's
+   *  fold booking consumes this instead of re-running the fold pipeline. The
+   *  kernel computes it over the ledger view; `state`/`result` above are
+   *  unaffected (block-creating state). Absent for no-op/rejected batches and
+   *  for callers that did not request a declaration. */
+  fold?: FoldDeltaResult;
 }
 
 export interface ProcessTurnResult {

@@ -26,7 +26,7 @@ function sseLine(obj: unknown): string {
 const DELAY_MS = 80;
 
 test("e2e proxy smoke: compress tool-call -> re-request -> round-2 streams in real-time", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const captured: Captured[] = [];

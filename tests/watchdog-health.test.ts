@@ -72,7 +72,7 @@ test("health exposes an armed watchdog with its owner set (#1322)", async () => 
         import("../src/persist.ts"),
         import("../src/registry.ts"),
     ]);
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

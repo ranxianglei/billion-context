@@ -126,7 +126,7 @@ test("bare-id loadSync hydrates a pooled envelope when the unified index misses 
         assert.ok(hydrated, "bare-id loadSync hydrates the pooled envelope without the index");
         assert.ok(hydrated!.state.messageRefs && Object.keys(hydrated!.state.messageRefs.byRaw).length > 0, "hydrated state carries refs");
     } finally {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         for (const s of stores) s.closeQuietly();
         upstream.close();
         upstream.closeIdleConnections?.();

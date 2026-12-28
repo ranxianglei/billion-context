@@ -137,7 +137,7 @@ async function startHarness(upstreamCount = 1): Promise<Harness> {
     const upstreams: MockUpstream[] = [];
     for (let i = 0; i < upstreamCount; i++) upstreams.push(await startMockUpstream());
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const routes: ProxyOptions["routes"] = {};
     for (const u of upstreams) {

@@ -276,7 +276,7 @@ async function startTlsScenario(withCaFile: boolean): Promise<{ resp: Response; 
 
     const captured: { level: string; msg: string }[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const prevRetryMax = process.env["BILI_REPLAY_RETRY_MAX"];
     process.env["BILI_REPLAY_RETRY_MAX"] = "1"; // single attempt: keep the scenario fast

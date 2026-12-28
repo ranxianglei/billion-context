@@ -18,6 +18,7 @@
 // four wires converge on the same runLane → this seam.)
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { isFoldCarrierId } from "../turn-separator.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
@@ -155,8 +156,9 @@ export function recordEgressLaneTurn(args: {
     const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
     // #9606: PURE RESEND — the swap layer found ZERO fresh rows (tailFrom < 0
-    // with no unpaired rows; the interleaved -1 — misaligned pairing — does not
-    // set pureResend and keeps the full path until #9607). There is nothing new
+    // with no unpaired rows; #9607: the interleaved shape — a paired row after
+    // a fresh row — throws EgressAuthorityRejectError at the pairing loop and
+    // never reaches this gate). There is nothing new
     // to record, so the record leg is a NO-OP: return null like the #7574 gate
     // above — the turn serves from the kernel output (serveFromLedger returns
     // null on an unrecorded turn), no ack header rides the response, and the
@@ -165,13 +167,24 @@ export function recordEgressLaneTurn(args: {
         log("info", `[${sessionId}] egress-authority: pure resend — zero fresh rows, record leg is a no-op (nothing recorded this turn)`);
         return null;
     }
+    // #9556: the summary carrier (acp_summary_*) is a fold artifact booked ONCE by
+    // recordEgressFoldDelta (bookEgressCompressFold). resolveEgressAuthority
+    // re-emits it into the kernel view so sync-blocks' stillPresent signal keeps the
+    // block alive across turns, and the kernel carries it through to its output — but
+    // the per-turn record leg must NOT re-record it: the carrier's rid (its ledgerSeq,
+    // stamped by #9004 from block.carrierRid) is already in the ledger, so re-recording
+    // trips #9590's assertNoFullDuplicateWrites and bricks the session. Carve it out of
+    // the recording conversation here; the wire render (toWire) is a separate path and
+    // still sees the carrier, and the per-turn delta never emits D so the booked row is
+    // left untouched.
+    const recordConversation = conversation.filter((m) => !isFoldCarrierId(m.id));
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,
         incrementalResend,
         reanchor,
         reconcileAnchorRid,
-        conversation,
+        conversation: recordConversation,
         systemText,
         systemInput,
         log,

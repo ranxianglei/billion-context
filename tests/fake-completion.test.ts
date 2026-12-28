@@ -193,7 +193,7 @@ function startHarness(scripts: string[][], extra?: Partial<ProxyOptions>): Promi
     return (async () => {
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const proxy = await startServer({
             port: 0,
@@ -389,7 +389,7 @@ test("e2e #1900: role learned mid-request (400 → hop) — hinted retry carries
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

@@ -151,7 +151,7 @@ test("#2336 endpoint + web GET/PUT contract through a real server", async () => 
     process.env.BILI_CONFIG_FILE = file;
     // Isolate from the machine's real session/prefix-affinity state so the
     // server holds no long-lived handles (same discipline as #2028's suite).
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const server = await startServer({
         upstream: "http://127.0.0.1:1",

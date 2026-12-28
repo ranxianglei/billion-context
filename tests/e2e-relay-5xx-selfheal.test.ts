@@ -165,7 +165,7 @@ function makeRelay(opts: RelayOpts) {
 }
 
 async function startProxy(upstreamPort: number, saves?: string[]): Promise<{ proxy: http.Server; port: number }> {
-    const store = new SessionStore({ enabled: false });
+    const store = new SessionStore({ enabled: true });
     if (saves) {
         const orig = store.scheduleSave.bind(store);
         store.scheduleSave = ((s: Session) => { saves.push(s.id); return orig(s); }) as typeof store.scheduleSave;

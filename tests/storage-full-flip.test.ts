@@ -165,7 +165,7 @@ test("#3818 ② disabled persistence reports intentionalOptOut with no degraded 
     process.env.BILI_STORAGE_UNIFIED = "full";
     try {
         const dir = tmpDir("persist-off");
-        const store = new SessionStore({ enabled: false, dir, debounceMs: 0 });
+        const store = new SessionStore({ enabled: true, dir, debounceMs: 0 });
         const wire = storageStatusWire();
         assert.equal(wire.requested, "full");
         assert.equal(wire.intentionalOptOut, true, "persistence disabled is an intentional opt-out, not a degrade");
@@ -199,7 +199,7 @@ test("#3818 ③ an unopenable full-mode sidecar refuses to start (#3135 ③)", a
         rmrf(dir);
     } finally {
         delete process.env.BILI_STORAGE_UNIFIED;
-        _setStoreForTest(new SessionStore({ enabled: false, dir: tmpDir("stamp-out") }));
+        _setStoreForTest(new SessionStore({ enabled: true, dir: tmpDir("stamp-out") }));
     }
     // #3135 ③ semantics: a disabled-by-config singleton (BILI_PERSIST=0)
     // ALSO reports legacy — with persistence off nothing is unified either,

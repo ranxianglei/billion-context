@@ -46,7 +46,7 @@ import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { CONVERTERS } from "./lane-converters.js";
 import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
-import { tryAssembleIncrView, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
+import { tryAssembleIncrView, incrHitIsSeamReparsable, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
@@ -126,7 +126,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // marker header.
     const shouldInject = opts.compress.injectTool && (outA.gateToolInjectOnTitleGen ?? true ? !isTitleGen : true) && a.noToolInject !== true;
     const injectTools = shouldInject && !pluginMode;
-    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined });
+    // #5527 × #9633: the eg probe null-marks the conversation array, so the
+    // Responses preamble declarations must ride along separately or the lane
+    // would read "declares no tools" on exactly the plane mode that is on.
+    const laneDecisions = resolveLaneDecisions({ protocol: inbound, pluginMode, pluginAgent: typeof session.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] as string : undefined, parsed, shouldInject, pluginHeaderPresent: pluginAgentHeader(req.headers) !== undefined, deferredPreambleItems: incrHit?.preambleToolItems });
 
     // The conversation field is inbound metadata — derive inbound conversation, count, tail key.
     const convField = inA.conversationField;
@@ -137,10 +140,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
-    const egressTailKey = JSON.stringify(parsed[convField] ?? null);
-    if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
-        throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
-    }
+    // #9633/B#1: the tail key is derived AFTER the incremental arm below fills
+    // parsed[convField] with the assembled tail. A deferred/synth body's
+    // conversation field is null until then, so keying the in-flight resend
+    // check here collided every concurrent deferred resend onto the phantom
+    // key "null" (and handed makeEgressDeferHandler the same phantom key).
+    let egressTailKey = JSON.stringify(parsed[convField] ?? null);
     let preparedEgressHandle: EgressPendingTurn | undefined;
     // #9214/#9382: relay outbound plumbing — the OUTBOUND adapter decides
     // (relayOutbound); the spine only carries the decision to the clear block
@@ -173,10 +178,49 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
+        // #9633: tryAssembleIncrView returns undefined ONLY for an internalFallback
+        // lane (payload NOT the session conversation — #8991); every session body
+        // assembles (or the assembler throws loudly — the full-parse fallback is
+        // retired). #9667 exception: a CORRUPT ledger (EgressStateCorruptError from
+        // the assembler's view re-read) is routed to the pre-kernel authority seam
+        // below — that is the loud #7574 handler (armed: latch + reject; unarmed:
+        // serve, record nothing) — for incremental/bootstrap shapes only; a
+        // threads-continue hit rethrows (review B1: its body is "" and its typed
+        // error may be the #9214 M2 policy reject — see the catch). The ledger
+        // state is never guessed.
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
-            incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            try {
+                incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
+            } catch (err) {
+                // #9667: the ledger itself is unreadable — the assembler re-read
+                // threw the typed corrupt error (rule 0: it never guessed). Fall
+                // through to the fresh re-parse below; the authority seam re-reads
+                // the log itself and decides: armed → latch + EgressAuthorityRejectError
+                // (the #7574 operator path, loud 500 egress_flow_unreadable);
+                // unarmed → "turn not recorded", the turn still serves (record-only).
+                // Reparsability exception (review B1): incrHitIsSeamReparsable
+                // answers whether this hit's body can feed the fresh re-parse
+                // below. The threads-continue shape cannot (body "" — nothing
+                // to re-parse) and its typed error may be the #9214 M2 policy
+                // reject on a READABLE (empty) ledger; swallowing it would
+                // crash the re-parse into an opaque 502 and lose the
+                // descriptive message. Rethrow = the pre-fix loud behavior.
+                // Latching corrupt threads hits needs new machinery (tracked
+                // in #9667, not this commit).
+                // title-gen exception: the seam gate below (`!isTitleGen`) skips
+                // side requests — they are never recorded, so on a corrupt ledger
+                // they serve from this re-parsed body instead of base's bare 500;
+                // the corruption still latches on the next authority turn.
+                if (!(err instanceof EgressStateCorruptError) || !incrHitIsSeamReparsable(incrHit)) throw err;
+                incrView = undefined;
+            }
             if (incrView === undefined) {
+                // internalFallback lane (#8991): the payload is not the session
+                // conversation, so the incremental view does not apply — the
+                // legacy parse of the same body serves it (full-parse skip, kept).
+                // #9667: the corrupt-ledger route lands here too — the seam decides
+                // (title-gen excepted: the seam gate skips it, see the catch above).
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
@@ -185,6 +229,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 parsed = { ...parsed, [convField]: incrView.tailArray } as Record<string, unknown>;
                 contents = inboundConversation(parsed);
             }
+        }
+        // #9633/B#1: parsed now holds the assembled tail (incrView) or the raw
+        // conversation (no incrHit) — key the in-flight resend check off the
+        // REAL tail, not the synth body's null.
+        egressTailKey = JSON.stringify(parsed[convField] ?? null);
+        if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
+            throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
         }
         // #9214/#9382: the outbound relay decision belongs to the OUTBOUND
         // adapter (relayOutbound) — the spine never names a relay protocol.

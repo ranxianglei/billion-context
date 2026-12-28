@@ -112,7 +112,7 @@ async function turn2MessageCount(s: Scenario): Promise<number> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest(s.registry ?? {});
     const proxy = await startServer({
         port: 0,

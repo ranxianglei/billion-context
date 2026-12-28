@@ -159,7 +159,7 @@ test("e2e #1195 A: stated-window overflow — eg-ON declines (the 400 passes thr
         }
     });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // The operator declared 400k — the upstream just proved the REAL window is 128k.
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
@@ -221,7 +221,7 @@ test("e2e #1195 B: an unfoldable payload passes the ORIGINAL overflow 400 throug
         res.end(STATED_OVERFLOW_BODY_128K);
     });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
     await once(proxy, "listening");
@@ -264,7 +264,7 @@ test("#2777: a failed compress after an accepted overflow fold keeps the fold fo
             res.end(call === 1 ? failedCompressSse() : okSse());
         }
     });
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
     await once(proxy, "listening");
@@ -333,7 +333,7 @@ test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the R
         }
     });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
     await once(proxy, "listening");
@@ -417,7 +417,7 @@ for (const scenario of ["fits-before-refold", "fits-after-refold", "still-oversi
             } }));
         }, () => JSON.stringify({ choices: [{ message: { role: "assistant", content: SUMMARY_TEXT }, finish_reason: "stop" }] }));
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
         await once(proxy, "listening");

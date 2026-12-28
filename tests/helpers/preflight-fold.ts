@@ -32,7 +32,7 @@ import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../../src/fe
 import { refreshIncomingImageIndexFromCores } from "../../src/image-restore.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 // Per-file teardown: no leaked upstream timers across tests.
 export function installFoldTeardown(): void {
