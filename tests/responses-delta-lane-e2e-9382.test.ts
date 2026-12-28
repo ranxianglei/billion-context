@@ -74,7 +74,7 @@ const LEDGER: MockRow[] = [
 
 function probeResponses(body: string): IncrProbeHit {
     const r = probeIncrResend({
-        gate: { protocol: "responses", hasIdentity: true, pfOwned: false, responsesCompact: false },
+        gate: { protocol: "responses", pfOwned: false, responsesCompact: false },
         bodyText: body,
         gateOn: true,
     });

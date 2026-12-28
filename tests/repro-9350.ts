@@ -125,7 +125,7 @@ const t2Body = JSON.stringify({
         { role: "user", content: filler("F2") }],
 });
 const probe = probeIncrResend({
-    gate: { protocol: "openai", hasIdentity: true, pfOwned: false, responsesCompact: false },
+    gate: { protocol: "openai", pfOwned: false, responsesCompact: false },
     bodyText: t2Body, gateOn: true,
 });
 console.log(`T2 probeIncrResend=${probe === null ? "null (gate miss → full parse)" : JSON.stringify(probe.hit)}`);

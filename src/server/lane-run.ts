@@ -137,10 +137,12 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     // #2798: strip echoed ACP panels / marker reports (shared, keyed by protocol).
     let markerCounts = stripRawStage(parsed, inbound);
     logRawStripCounts(markerCounts, log, sessionId);
-    const egressTailKey = JSON.stringify(parsed[convField] ?? null);
-    if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
-        throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
-    }
+    // #9633/B#1: the tail key is derived AFTER the incremental arm below fills
+    // parsed[convField] with the assembled tail. A deferred/synth body's
+    // conversation field is null until then, so keying the in-flight resend
+    // check here collided every concurrent deferred resend onto the phantom
+    // key "null" (and handed makeEgressDeferHandler the same phantom key).
+    let egressTailKey = JSON.stringify(parsed[convField] ?? null);
     let preparedEgressHandle: EgressPendingTurn | undefined;
     // #9214/#9382: relay outbound plumbing — the OUTBOUND adapter decides
     // (relayOutbound); the spine only carries the decision to the clear block
@@ -173,10 +175,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
+        // #9633: tryAssembleIncrView returns undefined ONLY for an internalFallback
+        // lane (payload NOT the session conversation — #8991); every session body
+        // assembles (or the assembler throws loudly — the full-parse fallback is
+        // retired).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
+                // internalFallback lane (#8991): the payload is not the session
+                // conversation, so the incremental view does not apply — the
+                // legacy parse of the same body serves it (full-parse skip, kept).
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
@@ -185,6 +194,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 parsed = { ...parsed, [convField]: incrView.tailArray } as Record<string, unknown>;
                 contents = inboundConversation(parsed);
             }
+        }
+        // #9633/B#1: parsed now holds the assembled tail (incrView) or the raw
+        // conversation (no incrHit) — key the in-flight resend check off the
+        // REAL tail, not the synth body's null.
+        egressTailKey = JSON.stringify(parsed[convField] ?? null);
+        if (!isReprepare && findEgressPendingResend(sessionId, egressTailKey)) {
+            throw new EnvelopeRejectError(sessionId, "egress_resend_in_flight", "an identical request is already in flight (res not done) — deferred booking (#8970) rejects the resend; wait for the response or reconnect");
         }
         // #9214/#9382: the outbound relay decision belongs to the OUTBOUND
         // adapter (relayOutbound) — the spine never names a relay protocol.

@@ -829,20 +829,6 @@ const responsesAdapter: WireLaneAdapter = {
 // helpers (non-lane; kept home for tests / handle.ts / server.ts)
 // ===========================================================================
 
-/** #7398 deferred body: preserve the wire key order (duplicate keys keep their
- *  first occurrence, exactly as JSON.parse does) and swap only the conversation
- *  array back in. Every OTHER field is carried over by reference, byte-identical.
- *  handle.ts calls this before the single runLane call when it deferred the parse. */
-export function materializeDeferredBody(parsed: OpenAIRequestBody, wireOrder: Iterable<string>, messages: unknown): OpenAIRequestBody {
-  const top = parsed as unknown as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of wireOrder) {
-    if (key === "messages") out[key] = messages;
-    else if (key in top) out[key] = top[key];
-  }
-  return out as unknown as OpenAIRequestBody;
-}
-
 /** The /responses/compact endpoint. #2372/#332: the endpoint form of codex's
  *  native compaction — when the gate passes, run the same fold pipeline as a
  *  normal turn and forge the compacted history as {"output": [...]}; otherwise

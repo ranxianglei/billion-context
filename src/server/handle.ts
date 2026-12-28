@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { defaultPrompts, type CompressionCore, type Config, type CoreMessage, type PackSurface, type Prompts } from "acp-kernel";
-import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, extractSystem, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
+import { conversationSignalAnthropic, conversationSignalGoogle, conversationSignalOpenai, conversationIdentityResponses, conversationSignalResponses, googleSystemText, responsesToCore, type AnthropicRequestBody, type GoogleRequestBody, type OpenAIRequestBody, type ResponsesRequestBody } from "acp-kernel/wire";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
@@ -52,7 +52,7 @@ import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../p
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
-import { isThreadsBody, threadsBetaToDecline } from "./threads-lane.js";
+import { threadsBetaToDecline } from "./threads-lane.js";
 import { resetResponsesWireTail } from "./responses-delta-lane.js";
 import { clearEgressPending } from "./egress-pending.js";
 import { resolveClaudeTranscriptLineage } from "../claude-transcript-lineage.js";
@@ -72,7 +72,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isAuxiliarySidecarByHeaders, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCallDecisive } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -80,10 +80,10 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, threadsProbeHit, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
-import { materializeDeferredBody, prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
+import { prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
@@ -965,7 +965,6 @@ async function handleRequest(
             const incrResult = streamScan
                 ? probeStreamedBody(streamScan, streamed, protocol, {
                     protocol,
-                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: false,
                     responsesCompact: false,
                 })
@@ -1000,28 +999,33 @@ async function handleRequest(
         // JSON.parses all of it each turn. This probe locates the fork anchor
         // by the server-issued ACP rid tag the client echoed back — NEVER by
         // byte prefix, which churns — so the lane prepare can take the prefix
-        // from the egress ledger and decode ONLY the delta tail. Two outcomes
-        // (#9072-H1): a GATE MISS — NO anchor (cold start / the whole
-        // conversation), no safe identity, wrong lane — returns null and falls
-        // through to the legacy full parse below, byte-identical to the pre-#8966
-        // behavior (an anchor-less body IS the full conversation, so a full parse
-        // loses nothing). An ANCHORED REJECTION — ambiguous anchor, oversized
-        // tail, anchor on a non-server-reply element, undecodable system —
+        // from the egress ledger and decode ONLY the delta tail.
+        // #9633 retired the full-parse fallback: a session-shaped body NEVER
+        // returns null. Outcomes now: a GATE MISS — wrong lane (pf-owned,
+        // responses-compact), an auxiliary sidecar, plane OFF — returns null and
+        // the legacy parse below still serves it (those bodies are not the
+        // session conversation). An ANCHORED or ANCHOR-LOST body VERIFIES or
         // THROWS IncrementalResendError (loud 500): a body that carries an anchor
         // may be a client-truncated [anchor+delta] whose prefix lives ONLY in the
-        // ledger, and a full parse would silently drop it (rule 0). A
-        // stale/absent anchor is still detected later, at assemble time, where
+        // ledger, and a full parse would silently drop it (rule 0). A body with
+        // NO anchor and NO model reply returns a BOOTSTRAP hit — the whole
+        // conversation is the incremental tail; assemble books it ONLY against
+        // an empty ledger and rejects loudly against a non-empty one (#9604).
+        // A stale/absent anchor is still detected later, at assemble time, where
         // it THROWS as well.
         // B#1: countTokens is a consumer of the (possibly synthesized) body
-        // that the other deferred-body consumers already exclude; a >1MiB
+        // that the other deferred-body consumers already exclude; a large
         // countTokens body carrying a wire anchor would otherwise arm the
         // probe and hand prepareCountTokens a messages:null synth (count~0 or
         // an upstream 400). Keep countTokens on the legacy full parse.
-        if (!bodyParseDeferred && protocol !== null && !countTokens) {
+        // #9633/#9000: auxiliary sidecars (zcode aux / grok / codebuddy aux —
+        // the same header set the streaming path excludes) never arm the probe:
+        // their payload is not the session conversation, so it must not be
+        // deferred to a synth nor bootstrapped into the ledger.
+        if (!bodyParseDeferred && protocol !== null && !countTokens && !isAuxiliarySidecarByHeaders(req.headers)) {
             const incrResult = probeIncrResend({
                 gate: {
                     protocol,
-                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                     pfOwned: pfProto && !egressPlaneGateOn(), // #8994: pf forced off under eg mode
                     responsesCompact,
                 },
@@ -1036,27 +1040,15 @@ async function handleRequest(
             }
         }
         if (!bodyParseDeferred) {
+            // #9633: the full parse below serves ONLY the gate-miss bodies above
+            // (wrong lane / sidecar / plane OFF) and bodies the probe could not
+            // span-scan (envelope shapes, malformed JSON). A session-shaped body
+            // never reaches here: the probe armed it or threw.
             try {
                 parsed = JSON.parse(bodyText);
             } catch {
                 parsed = null;
             }
-        }
-        // #9214: an Anthropic threads-continue carries ONLY the turn's delta
-        // (the upstream holds the thread history). It has no <bili-anchor> tag,
-        // so the ACP incremental probe above misses it. Detect it here and route
-        // it to the threads assembly path (seed = the whole ledger, tail = the
-        // delta), so the seam / kernel / record legs reuse the same incremental
-        // machinery as an ACP resend. A threads-CREATE is the full history and
-        // falls through to the normal full parse (no hit).
-        if (
-            egressPlaneGateOn() &&
-            protocol !== null && protocol === "anthropic" && !bodyParseDeferred &&
-            parsed !== null && isThreadsBody(parsed) &&
-            (parsed as { thread?: { type?: string } }).thread?.type === "continue"
-        ) {
-            const anth = parsed as AnthropicRequestBody;
-            incrHit = threadsProbeHit(((anth.messages ?? []) as unknown[]), extractSystem(anth.system) ?? "", protocol);
         }
         }
     } else if (streamed) {
@@ -3916,17 +3908,12 @@ async function handleRequest(
                         laneStream = (work as AnthropicRequestBody).stream === true;
                         laneNativeWindow = opts.modelContextLimit ?? 0;
                     } else if (protocol === "openai") {
-                        // #7398 perf: handle.ts may have deferred the full JSON.parse
-                        // (the conversation array is still the null marker). Materialize
-                        // it back preserving wire key order.
-                        let body = work as OpenAIRequestBody;
-                        if (bodyParseDeferred && !Array.isArray(body.messages)) {
-                            const text = bodyText !== undefined ? bodyText : incrHit !== undefined ? await incrHit.body.fullText() : undefined;
-                            if (text !== undefined) {
-                                const full = JSON.parse(text) as OpenAIRequestBody;
-                                body = materializeDeferredBody(body, Object.keys(full), full.messages);
-                            }
-                        }
+                        // #9633: the #7398 materialize fallback is retired with the
+                        // full-parse path — a deferred openai body reaches the lane
+                        // through the incremental view (runLane overwrites the
+                        // conversation field with the assembled tail), never through
+                        // a re-parse of the full body text here.
+                        const body = work as OpenAIRequestBody;
                         laneParsed = body as Record<string, unknown>;
                         laneModel = typeof body.model === "string" ? body.model : "";
                         laneStream = body.stream === true;

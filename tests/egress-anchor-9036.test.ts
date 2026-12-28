@@ -67,7 +67,6 @@ function openaiBody(messages: unknown[], extra: Record<string, unknown> = {}): s
 }
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    hasIdentity: true,
     pfOwned: false,
     responsesCompact: false,
     ...over,
@@ -193,18 +192,15 @@ test("probe: a LATER un-anchored res tag is IGNORED — the probe forks at the a
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe(#9496): a res tag with NO anchor anywhere -> an anchor-lost fork hit; the ledger rules the full parse (#9496 supersedes the retired res-tag fallback)", () => {
+test("probe(#9496): a res tag with NO anchor anywhere -> an anchor-lost fork hit; the EMPTY ledger bootstraps (#9633 supersedes the full-parse first-booking ruling)", () => {
     // #9496 requirement 2: a no-anchor request must NOT be read at the probe as
-    // "fresh session -> full parse". The probe now forks on the last model-reply
+    // "fresh session -> full parse". The probe forks on the last model-reply
     // element (an anchor-lost hit) and the LEDGER decides: an issued anchor
-    // (lastAnchorRid) makes it a true anchor-loss (assemble the delta); no issued
-    // anchor (undefined) is a bootstrap / fresh / id-reused session -> the caller
-    // full-parses (the first-booking ruling). This preserves the END-TO-END
-    // outcome the old "probe -> null" guard pinned for the first-turn /
-    // interrupted case (a partial row that booked its res tag but never minted
-    // an anchor) -- the decision just moved from the probe (which has no ledger
-    // access) to tryAssembleIncrView (which does). The discarded partial row is
-    // NEVER wrongly assembled: with no issued anchor the ledger returns undefined.
+    // (lastAnchorRid) makes it a true anchor-loss (assemble the delta); no
+    // issued anchor + an EMPTY ledger is a bootstrap / fresh / id-reused
+    // session -> #9633: the assembler books the whole conversation as the first
+    // turn (the full-parse first-booking ruling is retired — the decision still
+    // lives in tryAssembleIncrView, which has ledger access).
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(7, "partial") },
@@ -215,14 +211,16 @@ test("probe(#9496): a res tag with NO anchor anywhere -> an anchor-lost fork hit
     assert.equal(r.hit.anchorLost, true);
     assert.equal(r.hit.anchorLostRid, 7, "the fork element's res tag names its rid");
     // The regression guard's INTENT is preserved end-to-end: with no issued
-    // anchor for the session, the ledger rules this a bootstrap -> full parse,
-    // never a wrong assemble of the discarded partial row.
+    // anchor and an EMPTY ledger, the assembler books the whole conversation
+    // as the first turn (seed empty, tail = the conversation).
     const v = tryAssembleIncrView({
         incrHit: r.hit, isReprepare: false, internalFallback: false,
         st: { egressStateView: () => [] } as unknown as EgressOpLogStore,
         sessionId: "s", log: () => {}, lastAnchorRid: undefined,
     });
-    assert.equal(v, undefined, "no issued anchor -> full parse (the first-turn / interrupted ruling is preserved)");
+    assert.ok(v !== undefined && v !== null, "#9633: the empty ledger bootstraps — the conversation books as the first turn");
+    assert.equal(v.seedCount, 0);
+    assert.equal(v.tailCount, 3);
 });
 
 test("probe: anchor quotes are LOUDLY rejected by the same uniqueness + role gates as res tags (#9072-H1)", () => {
@@ -251,12 +249,14 @@ test("probe: anchor quotes are LOUDLY rejected by the same uniqueness + role gat
         "the anchored element must BE the server reply (assistant), not a user quote (#9072-H1)");
 });
 
-test("probe: no anchor AND no res tag -> null (legacy full parse, unchanged)", () => {
+test("probe: no anchor AND no res tag -> a BOOTSTRAP hit (#9633)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "no tags -> bootstrap (#9633)");
+    assert.equal(r.hit.bootstrap, true);
 });
 
 test("probe: the anchor works on every wire protocol (google model role / anthropic+responses assistant)", () => {

@@ -167,7 +167,7 @@ test("#9336: the non-streaming plugin-lane reply carries the wire anchor; an ech
         const body2 = await r2.text();
         assert.equal(r2.status, 200, `the anchor-echoing warm turn must continue, got ${r2.status}: ${body2.slice(0, 300)}`);
         const probe = probeIncrResend({
-            gate: { protocol: "openai", hasIdentity: true, pfOwned: false, responsesCompact: false },
+            gate: { protocol: "openai", pfOwned: false, responsesCompact: false },
             bodyText: t2Body,
             gateOn: true,
         });
