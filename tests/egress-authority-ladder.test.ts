@@ -425,6 +425,7 @@ test("egress-lane-io: an interleaved insert is a loud reject, not a silent full 
         assert.equal(a1.bootstrapping, true);
         recordOutcome(H.store, S, a1);
         const seqAfterBootstrap = H.store.egressStateMaxSeq(S);
+        assert.ok(seqAfterBootstrap > 0, "the bootstrap actually wrote ledger rows — otherwise the not-advanced assertion below is vacuous");
         // turn 2: echo u1, INSERT a fresh user row BEFORE the echoed tool row —
         // u2 is a row the ledger has never seen (no structural group → fresh),
         // but the tool row still pairs with the ledger after it: the resend
