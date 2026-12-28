@@ -229,6 +229,25 @@ test("#9658: a forked child inherits the parent's FOLDED (active) compression bl
             assert.ok(reloadedActive.includes(id), `reloaded child must still carry active block ${id} (got ${JSON.stringify(reloadedActive)})`);
         }
 
+        // #9438/#9658: the bounded session constants (compression stats /
+        // terminalStreak) ride the birth ingest's session_ext row
+        // (serializeKstateConstants -> applyKstateConstants), so a COLD-LOADED
+        // child restores the parent's compression bookkeeping verbatim instead
+        // of resetting it — fork fully equals the parent. refLedgerAligned
+        // rides the same row via the guarded seed above; in this scenario the
+        // parent has not yet tripped the restamp latch, so stats/terminalStreak
+        // are the observable carriers of the mechanism.
+        assert.deepEqual(
+            reloaded.state.stats,
+            parentAfter.state.stats,
+            `cold-loaded child must inherit the parent's compression stats (got ${JSON.stringify(reloaded.state.stats)} want ${JSON.stringify(parentAfter.state.stats)})`,
+        );
+        assert.equal(
+            reloaded.state.terminalStreak,
+            parentAfter.state.terminalStreak,
+            `cold-loaded child must inherit the parent's terminalStreak (got ${reloaded.state.terminalStreak} want ${parentAfter.state.terminalStreak})`,
+        );
+
         // The child's flow IS the parent's flow verbatim (whole-table copy).
         assert.deepEqual(ustore.egressStateView("c1"), ustore.egressStateView("p1"), "child flow equals the parent flow verbatim");
 

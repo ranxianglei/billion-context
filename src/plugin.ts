@@ -85,7 +85,7 @@ import { promptInputTotal, declaredInclusiveFromUsage, lastIterationContext, typ
 import { stateDir } from "./paths.js";
 import { lookupToolUseIdSession, lookupToolWitness, normalizeToolName, recordToolUseId, recordToolWitness } from "./tool-ring.js";
 import { awaitDrain } from "./server/stream-io.js";
-import { incomingCoreMessages, seedTimestampsFromParent } from "./fork-adoption.js";
+import { incomingCoreMessages } from "./fork-adoption.js";
 import { BUILD_COMMIT } from "./version.js";
 import { isExternalSummaryBlock } from "./external-summary-marker.js";
 
@@ -2051,6 +2051,17 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             // #9355: fork-to-now inherits the parent's live nudge state (the
             // ledger copy is verbatim, so the nudge is the parent's current one).
             if (forkToNow) child.state.nudge = structuredClone(parent.state.nudge);
+            // #9438/#9658: the remaining bounded session constants ride the
+            // birth ingest's session_ext row (applyKstateConstants) so the
+            // fork child's cold load restores them. Without refLedgerAligned
+            // the first post-fold turn re-arms restampRefsToLedger
+            // (maybeRestampToLedger) — a fork≠restart divergence the #9438
+            // constant row exists to prevent; stats/terminalStreak complete
+            // the set so the child carries the parent's compression
+            // bookkeeping verbatim (fork fully equals the parent).
+            if (parent.state.refLedgerAligned !== undefined) child.state.refLedgerAligned = parent.state.refLedgerAligned;
+            if (parent.state.terminalStreak !== undefined) child.state.terminalStreak = parent.state.terminalStreak;
+            if (parent.state.stats !== undefined) child.state.stats = structuredClone(parent.state.stats);
             // #9658: seed the birth child with the parent's compression blocks,
             // VERBATIM (folded/retired-row blocks included — unlike the retired
             // rawIds matching). The ledger copy (egressForkAtOpSeq) already
@@ -2073,10 +2084,13 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
             // #728 nudge sizing: seed the child's exact next outbound view
-            // estimate so the nudge is live from turn 1 (errs EARLY only — a
-            // real usage report takes precedence immediately and every prepare*
-            // overwrites it with the measured outbound). The birth state has no
-            // blocks yet, so prune() yields the full snapshot — an upper bound.
+            // estimate so the nudge is live from turn 1 (a real usage report
+            // takes precedence immediately and every prepare* overwrites it
+            // with the measured outbound). The birth seed above already carries
+            // the inherited blocks, so prune() folds their covered ranges out
+            // of the fork-point snapshot — the estimate is the child's post-fold
+            // outbound view (point-cut safe: post-cut ranges name rids outside
+            // the prefix snapshot, so they hide nothing there).
             child.stats.contextTokens = prune(child.pluginSnapshot, child.state).reduce((sum, m) => sum + countMessageTokens(m), 0) + (typeof child.metadata.systemPromptTokens === "number" ? child.metadata.systemPromptTokens : 0);
             child.stats.contextTokensSource = "estimate";
             recordContextObservation(child, child.stats.contextTokens, "estimate");
