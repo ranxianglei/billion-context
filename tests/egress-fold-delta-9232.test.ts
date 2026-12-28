@@ -152,8 +152,37 @@ function setup(scenario: "plain" | "reasoning") {
     });
     assert.ok((res.result.blocksCreated ?? 0) > 0, "the fold created a block");
     assert.ok(res.fold, "applyCompression exposes the fold declaration");
-    return { st, sid, SYSTEM, config, foldSrc, foldState: res.state, fold: res.fold!, prevView };
+    return { st, sid, SYSTEM, config, foldSrc, baseState: t1.state, foldState: res.state, fold: res.fold!, prevView };
 }
+
+test("#9635: the declaration is computed over the ledger view (fold.view), never over the compression input — an unbooked tail can never leak into it", { timeout: 60_000 }, () => {
+    const { config, foldSrc, baseState } = setup("plain");
+    // Wire-lane input shape: the ledger view PLUS a trailing UNBOOKED request
+    // message (the live request's tail) whose id has no ledger row. The
+    // declaration must be computed over fold.view, so the tail id can never
+    // appear in it. A declaration computed over `messages` instead would declare
+    // the surviving tail as an `updated` row — and booking would then fault with
+    // EgressIdentityFaultError on resolvePrevRow(tailId).
+    const TAIL_ID = "tail_unbooked_no_ledger_row";
+    const last = structuredClone(foldSrc[foldSrc.length - 1]) as unknown as Record<string, unknown>;
+    const tail = { ...last, id: TAIL_ID, text: "unbooked tail of the live request " + "T".repeat(80) } as unknown as EgressSourceMsg;
+    const res = kernel.applyCompression({
+        messages: [...(structuredClone(foldSrc) as EgressSourceMsg[]), tail] as never,
+        state: structuredClone(baseState),
+        config,
+        fold: { view: structuredClone(foldSrc) as never, config },
+        ranges: [{ startRef: "m00001", endRef: "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
+    });
+    assert.ok(res.fold, "the fold is declared");
+    const declared = new Set<string>([
+        ...res.fold.deletedIds,
+        ...res.fold.updated.map((u) => u.id),
+        ...res.fold.inserted.map((i) => i.message.id),
+        ...res.fold.inserted.map((i) => i.afterId ?? "").filter((s) => s !== ""),
+    ]);
+    assert.ok(!declared.has(TAIL_ID), `the unbooked tail id must never enter the declaration; got [${[...declared].join(", ")}]`);
+    assert.ok(res.fold.deletedIds.length > 0, "sanity: the early range still folds");
+});
 
 test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, and lands without the full-duplicate fault (the issue's reproduction)", { timeout: 60_000 }, () => {
     const { st, sid, SYSTEM, config, foldSrc, foldState, fold, prevView } = setup("plain");

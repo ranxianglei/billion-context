@@ -24,7 +24,7 @@ import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
-import { isResponsesTurnSeparatorId } from "./turn-separator.js";
+import { isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
 import {
     egressBlockLedgerFor,
@@ -202,6 +202,13 @@ export function bookEgressCompressFold(args: {
         throw new Error(`[${session.id}] [egress-fold] #9635 contract violation: a valid foldSrc arrived with no fold declaration — applyCompression must declare whenever a fold input is given`);
     }
     session.state = foldDelta.state;
+    // #9635/#2627: the declaration's state is a deep clone applyCompression
+    // took BEFORE stream.ts's post-commit #2627 scrub runs (the scrub mutates
+    // res.state.blocks in place; the clone is untouched), so it can still carry
+    // pre-scrub turn-separator ids in coverage. Re-establish the invariant on
+    // the committed state — the old booking path computed its delta post-scrub
+    // and never needed this.
+    scrubTurnSeparatorIds(session.state.blocks);
     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
     // #9362: complete the fold's reasoning-reclaim declaration —
     // every reasoning rid the delta carries, not just the ones the

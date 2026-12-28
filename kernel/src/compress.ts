@@ -241,8 +241,15 @@ export interface ApplyCompressionInput {
    *  fold booking consumes the declaration instead of re-running the fold
    *  pipeline itself. `view` MUST be the ledger view the booking books against
    *  (the egress fold source), so every declared id resolves to a ledger row.
-   *  Block creation is unaffected — it always runs over `messages`. */
-  fold?: { view: CoreMessage[]; config: Config };
+   *  Block creation is unaffected — it always runs over `messages`.
+   *
+   *  `finalize` (optional) is a host callback run on the built state right
+   *  BEFORE the declaration is computed. Host-side post-apply mutations that the
+   *  booking must NOT revert (e.g. the #2748 image-note footer, the #2627
+   *  turn-sep coverage scrub) belong here: the booking commits the declaration's
+   *  state snapshot, so anything applied only after applyCompression returns
+   *  would be silently overwritten by a pre-mutation snapshot. */
+  fold?: { view: CoreMessage[]; config: Config; finalize?: (state: CompressionState) => void };
 }
 
 /**
@@ -1108,10 +1115,17 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // fold pipeline's nodes (reconcile/syncBlocks/prune/preTransformSnapshot/
     // reasoningBlank/hideCompressCalls/viewLatch) — 0 is exact; no host input
     // needed. Only when a fold was actually committed (blocksCreated > 0).
-    const fold =
-      input.fold && blocksCreated > 0
-        ? computeFoldDelta({ messages: input.fold.view, state, config: input.fold.config, tokenCount: 0 })
-        : undefined;
+    let fold: FoldDeltaResult | undefined;
+    if (input.fold && blocksCreated > 0) {
+      // #9635 review (kernel agent, CRITICAL): run the host finalize hook on the
+      // built state BEFORE the declaration is computed, so host-side mutations
+      // the booking must keep (#2748 image footer, #2627 turn-sep scrub) are
+      // baked into BOTH the declared carriers and the declaration's state
+      // snapshot. The booking commits that snapshot; a mutation applied only
+      // after applyCompression returns would be reverted by it.
+      input.fold.finalize?.(state);
+      fold = computeFoldDelta({ messages: input.fold.view, state, config: input.fold.config, tokenCount: 0 });
+    }
 
     return {
       state,
