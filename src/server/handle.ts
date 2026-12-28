@@ -967,6 +967,12 @@ async function handleRequest(
                     protocol,
                     pfOwned: false,
                     responsesCompact: false,
+                    // #9633 follow-up (review MAJOR-2): parity with the
+                    // non-streaming arm — an un-identified streamed body (no
+                    // conversation header) keeps the full-parse path instead of
+                    // arming the probe and null-marking the conversation (which
+                    // 502'd at the responses relay / starved body-level consumers).
+                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                 })
                 : null;
             if (incrResult !== null) {
@@ -1000,19 +1006,22 @@ async function handleRequest(
         // by the server-issued ACP rid tag the client echoed back — NEVER by
         // byte prefix, which churns — so the lane prepare can take the prefix
         // from the egress ledger and decode ONLY the delta tail.
-        // #9633 retired the full-parse fallback: a session-shaped body NEVER
-        // returns null. Outcomes now: a GATE MISS — wrong lane (pf-owned,
-        // responses-compact), an auxiliary sidecar, plane OFF — returns null and
-        // the legacy parse below still serves it (those bodies are not the
-        // session conversation). An ANCHORED or ANCHOR-LOST body VERIFIES or
-        // THROWS IncrementalResendError (loud 500): a body that carries an anchor
-        // may be a client-truncated [anchor+delta] whose prefix lives ONLY in the
-        // ledger, and a full parse would silently drop it (rule 0). A body with
-        // NO anchor and NO model reply returns a BOOTSTRAP hit — the whole
-        // conversation is the incremental tail; assemble books it ONLY against
-        // an empty ledger and rejects loudly against a non-empty one (#9604).
-        // A stale/absent anchor is still detected later, at assemble time, where
-        // it THROWS as well.
+        // #9633 retired the SILENT full-parse fallback; the #9633 follow-up
+        // restores it for the shapes the incremental arm cannot serve without
+        // losing data. Outcomes now: a GATE MISS — wrong lane (pf-owned,
+        // responses-compact), an auxiliary sidecar, plane OFF, an un-identified
+        // body (no conversation header + no prompt_cache_key, #7857), or a
+        // whole-conversation resend carrying a <bili-chain> carrier (#1683) —
+        // returns null and the legacy parse below serves it. An ANCHORED or
+        // ANCHOR-LOST body VERIFIES or THROWS IncrementalResendError (loud 500):
+        // a body that carries an anchor may be a client-truncated [anchor+delta]
+        // whose prefix lives ONLY in the ledger, and a full parse would silently
+        // drop it (rule 0). A body with NO anchor and NO model reply returns a
+        // BOOTSTRAP hit — the whole conversation is the incremental tail; assemble
+        // books it against an EMPTY ledger, and against a NON-empty/unreadable one
+        // returns undefined so the legacy full parse serves it (#1637 — the record
+        // leg cannot reconcile un-stamped re-sends). A stale/absent anchor is still
+        // detected later, at assemble time, where it THROWS as well.
         // B#1: countTokens is a consumer of the (possibly synthesized) body
         // that the other deferred-body consumers already exclude; a large
         // countTokens body carrying a wire anchor would otherwise arm the
@@ -1028,6 +1037,11 @@ async function handleRequest(
                     protocol,
                     pfOwned: pfProto && !egressPlaneGateOn(), // #8994: pf forced off under eg mode
                     responsesCompact,
+                    // #7857: header-based conversation identity. A responses
+                    // body carrying session_id but NO conversation header is
+                    // not identified here — it must keep the full-parse path
+                    // (the #309 anonymous gate does not catch it).
+                    hasIdentity: (clientConversationHeader(req.headers) ?? "").trim() !== "",
                 },
                 bodyText,
                 gateOn: egressPlaneGateOn(),
@@ -1040,10 +1054,12 @@ async function handleRequest(
             }
         }
         if (!bodyParseDeferred) {
-            // #9633: the full parse below serves ONLY the gate-miss bodies above
-            // (wrong lane / sidecar / plane OFF) and bodies the probe could not
-            // span-scan (envelope shapes, malformed JSON). A session-shaped body
-            // never reaches here: the probe armed it or threw.
+            // The full parse below serves the gate-miss bodies above (wrong lane /
+            // sidecar / plane OFF, un-identified #7857, <bili-chain> carrier #1683),
+            // the bootstrap+non-empty-ledger fallback (#1637, tryAssembleIncrView
+            // returns undefined), and bodies the probe could not span-scan
+            // (envelope shapes, malformed JSON). An ANCHORED/ANCHOR-LOST session
+            // body never reaches here: the probe armed it or threw (rule 0).
             try {
                 parsed = JSON.parse(bodyText);
             } catch {
@@ -2350,7 +2366,7 @@ async function handleRequest(
         // "foreign chain" verdict would be a false positive. The verdict is
         // advisory-only anyway (#1357: it never changes processing).
         if (artifactSeed) {
-            const artifactKind = detectAcpArtifacts(bodyBuffer, parsed);
+            const artifactKind = detectAcpArtifacts(bodyBuffer, parsed, { allowRawScan: bodyParseDeferred && incrHit !== undefined && incrHit.bootstrap === true });
             // #1197: a cooperative plugin announces itself with x-bili-plugin —
             // its protocol RE-SENDS bili's compression artifacts (the compress
             // tool call + result live in the agent's own re-sent history by
@@ -3968,10 +3984,25 @@ async function handleRequest(
                 // (#332). The lane spine stays protocol-agnostic; the entry
                 // publishes the detected form for LaneArgs.compactionForm and
                 // owns the forge-answer / verbatim-forward decision.
+                // #9636 follow-up (issue3477): the incremental probe armed this
+                // body — `parsed` is the synth and its conversation array is the
+                // null marker. The entry's text-driven detection (the codex
+                // compaction FORM: the #3477 boundary guard and the #332
+                // trigger/prompt forge dispatch) must read the REAL request or
+                // every armed turn reads as an ordinary one and consumes the
+                // announced compaction boundary. The real bytes sit in
+                // bodyBuffer on every non-streamed path (the tunnel/plugin
+                // shapes that carry compaction forms); the streamed armed path
+                // keeps its baseline marker reading (bytes stay off-heap).
+                let entryParsed = parsed as Record<string, unknown>;
+                if (bodyParseDeferred && incrHit !== undefined && protocol === "responses" &&
+                    bodyBuffer.length > 0 && (entryParsed as { input?: unknown }).input === null) {
+                    entryParsed = JSON.parse(bodyBuffer.toString("utf8")) as Record<string, unknown>;
+                }
                 const clientEntry = await runClientEntry({
                     protocol,
                     responsesCompact,
-                    parsed: parsed as Record<string, unknown>,
+                    parsed: entryParsed,
                     bodyBuffer,
                     req,
                     session,

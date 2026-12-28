@@ -669,6 +669,37 @@ const responsesAdapter: WireLaneAdapter = {
         let rebuiltInput: string | ResponseInputItem[] = projection && !idlessProjection
             ? patchResponsesInput(projection, core)
             : coreToResponses(systemToUser(core, (m) => isRenderedSummaryMessage(m)), new Set<string>());
+        // #9636 follow-up: opaque DIRECTIVE items (additional_tools /
+        // mcp_list_tools) never enter the stored core (the loss-list contract
+        // in session-lane.ts), so the projection-patch path re-emits them
+        // verbatim from the layout — but the core-rendered path (the armed
+        // egress views skip toCore and carry no projection; likewise #9438
+        // idless projections) would silently drop them, and a Codex CREATE
+        // would reach upstream with its tool declarations gone. Re-prepend
+        // them from the source body — the same input[0..] position the kernel
+        // codec reserves for them; injectResponsesDeveloperMessage already
+        // steps over a leading additional_tools run when it places the head.
+        // LIMITATION (review #9642-A3, pre-existing, rare): this recovers the
+        // opaque run from the REQUEST body's input. A bootstrap / fresh tail
+        // carries the head opaque items, so CREATE is restored; but an
+        // ANCHORED-armed tail is a post-anchor slice (egress-incremental.ts
+        // assembleIncrementalView) whose `input` no longer holds the head — an
+        // anchored CREATE (store reset / #9301 reconcile) can still reach
+        // upstream without the tool declarations. Sourcing the opaque run from
+        // the body HEAD spans when the relay decides CREATE would close it; left
+        // as follow-up (the anchored-CREATE path is rare and pre-existing here).
+        if (!(projection && !idlessProjection)) {
+            const srcInput = src.input as unknown[] | undefined;
+            if (Array.isArray(srcInput)) {
+                const opaqueItems = srcInput.filter((item): item is ResponseInputItem =>
+                    typeof item === "object" && item !== null
+                    && ((item as { type?: unknown }).type === "additional_tools"
+                        || (item as { type?: unknown }).type === "mcp_list_tools"));
+                if (opaqueItems.length > 0) {
+                    rebuiltInput = [...opaqueItems, ...(rebuiltInput as ResponseInputItem[])];
+                }
+            }
+        }
         if (typeof rebuiltInput === "string") {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }

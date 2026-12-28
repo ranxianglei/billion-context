@@ -32,6 +32,7 @@
 //      cleared later, by whoever owns the pending batch.
 
 import { getStore } from "../persist.js";
+import { log as loggerLog } from "../logger.js";
 import type { Session } from "../session.js";
 
 // ---------------------------------------------------------------------------
@@ -63,8 +64,22 @@ interface ResponsesWireTailTracking {
     consumed: string[];
 }
 
+/** #9636 follow-up: a session_ext read must not 502 the request when the
+ *  unified store is unavailable (persistence disabled / sidecar closed —
+ *  liveShadow() throws when replicasAvailable() is false). Degrade to
+ *  "absent" and log loudly (rule 0: observable degradation, reply path stays
+ *  alive) — mirrors readLastAnchorRid's best-effort session_ext read. */
+function safeGetSessionExt(sessionId: string, key: string): unknown {
+    try {
+        return getStore()?.getSessionExt(sessionId, key);
+    } catch (err) {
+        loggerLog("warn", `[responses] session_ext read ${key} failed (session=${sessionId}) — treating as absent: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined;
+    }
+}
+
 export function readResponsesWireTail(session: Session): ResponsesWireTailTracking | undefined {
-    const v = getStore()?.getSessionExt(session.id, RESPONSES_WIRE_TAIL_KEY);
+    const v = safeGetSessionExt(session.id, RESPONSES_WIRE_TAIL_KEY);
     if (!v || typeof v !== "object") return undefined;
     const t = v as { tail?: unknown; consumed?: unknown };
     if (typeof t.tail !== "string") return undefined;
@@ -156,7 +171,7 @@ export interface ResponsesRelayDecision {
 export function resolveResponsesRelay(session: Session): ResponsesRelayDecision {
     // Re-anchor (CREATE) when a fold is pending or we never saw the upstream
     // tail; otherwise CONTINUE referencing the recorded tail.
-    const foldPending = getStore()?.getSessionExt(session.id, RESPONSES_REANCHOR_KEY) === true;
+    const foldPending = safeGetSessionExt(session.id, RESPONSES_REANCHOR_KEY) === true;
     const wireTail = readResponsesWireTail(session)?.tail;
     if (!foldPending && wireTail !== undefined) {
         return { mode: "continue", previousResponseId: wireTail, reanchored: false };

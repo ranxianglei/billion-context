@@ -239,8 +239,9 @@ export interface IncrProbeHit {
      *  on — the whole conversation IS the incremental tail. Legal only against
      *  an EMPTY ledger (cold start / forked child / post-reset): the bootstrap
      *  books the whole conversation as the session's first turn. A bootstrap
-     *  hit against a non-empty ledger is a divergence the retired full-parse
-     *  path used to silently re-book — tryAssembleIncrView rejects it loudly.
+     *  hit against a NON-EMPTY (or unreadable) ledger falls back to the legacy
+     *  full-parse path with a loud warn (#1637); the #9604 re-book exposure of
+     *  that fallback is addressed on PR #9644 (bootstrap-continuation).
      *  elementSpans covers EVERY element (no tail cap applies here: a first-turn
      *  conversation is legitimately unbounded; the wire-level message-count
      *  gate is the real bound, and the old full-parse bootstrap had no cap
@@ -286,6 +287,12 @@ export interface IncrGate {
     readonly pfOwned: boolean;
     /** true when this is the verbatim /responses/compact passthrough. */
     readonly responsesCompact: boolean;
+    /** #7857: true when the request carries a client conversation identity
+     *  header. false = un-identified — the probe gate-misses (unless a
+     *  prompt_cache_key is present) and the legacy full parse serves it.
+     *  Optional: only unit tests omit it and stay armed — both production
+     *  call sites (streaming and non-streaming) pass it. */
+    readonly hasIdentity?: boolean;
 }
 
 /** The anchor element must BE the server reply itself OR a tool_result element
@@ -527,6 +534,21 @@ function extractBodySystemText(
     return "";
 }
 
+/** Bootstrap-hit system text: the CLIENT's current system, decoded from the
+ *  synth stand-in. synthFromScan null-marks the conversation array but keeps
+ *  every other top-level field, so `system` (anthropic) / `instructions`
+ *  (responses) survive on the synth. extractBodySystemText returns "" for those
+ *  two wires because the INCREMENTAL arm rides the live system via the prepare
+ *  leg — but a BOOTSTRAP body has no prepare-leg history yet (empty ledger), so
+ *  the first-booking head must come from the body itself; without this the head
+ *  loses the client's system blocks (#1876→#9229). openai/google already decode
+ *  their body system in extractBodySystemText, so they keep forkSystemText. */
+function bootstrapSystemText(protocol: WireProtocol, forkSystemText: string, synth: Record<string, unknown>): string {
+    if (protocol === "anthropic") return extractSystem(synth.system as AnthropicRequestBody["system"]);
+    if (protocol === "responses") return typeof synth.instructions === "string" ? synth.instructions : "";
+    return forkSystemText;
+}
+
 /** Binary-search the element span whose range contains `pos`. */
 function findElementIndex(spans: readonly RawSpan[], pos: number): number {
     let lo = 0;
@@ -583,9 +605,11 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
  *    dispatch funnel maps the throw to a loud 500
  *    (x-bili-egress: incremental).
  *  - BOOTSTRAP (no anchor, no model reply to fork on — a first turn): returns
- *    a hit with `bootstrap: true`; tryAssembleIncrView books the whole
- *    conversation as the tail of an EMPTY ledger (the first-booking ruling the
- *    full parse used to provide, without the full parse).
+ *    a hit with `bootstrap: true`; against an EMPTY ledger tryAssembleIncrView
+ *    books the whole conversation as the tail (the first-booking ruling the
+ *    full parse used to provide, without the full parse). Against a NON-EMPTY
+ *    (or unreadable) ledger it falls back to the legacy full-parse path with a
+ *    loud warn (#1637); see PR #9644 for the continuation-booking follow-up.
  */
 export function probeFromScan(opts: {
     readonly gate: IncrGate;
@@ -611,14 +635,65 @@ export function probeFromScan(opts: {
 
     const arrayKey = incrArrayKey(gate.protocol);
 
-    // #9633: the #7857/#9072-H1 identity gate is REMOVED with the full-parse
-    // fallback. It existed to keep un-identified resends on the full-parse
-    // path (their synth null-markers broke content-fingerprint identity);
-    // with the egress plane ON, an anonymous conversation request never
-    // reaches a session lane at all — the anonymous gate in handle.ts refuses
-    // it with a loud 400 (#309 owner ruling 2026-12-14) before any ledger
-    // write. Identified clients carry their own stable session key, so
-    // deferring is safe for every request the probe can arm on.
+    // #7857/#9072-H1 identity gate (RESTORED by the #9633 follow-up). An
+    // un-identified resend — no client conversation header AND no top-level
+    // prompt_cache_key — keeps the legacy full-parse path. #9633 removed this
+    // gate arguing the #309 anonymous gate refuses every un-identified body
+    // before the probe, but a responses body carrying session_id passes #309
+    // while still lacking a conversation HEADER: it armed the probe, the synth
+    // null-marked the conversation array, and the request 502'd at the
+    // responses relay (getSessionExt) / starved every body-level consumer that
+    // reads the parsed conversation (chain advisories, codex/DSh compaction
+    // guards, foreign-ACP advisory). Deferring also breaks the content-
+    // fingerprint identity for such clients. Strict === false so unit tests
+    // (which omit hasIdentity) stay armed; both production call sites pass it.
+    if (gate.hasIdentity === false) {
+        const pckSpan = view.fieldSpans.get("prompt_cache_key");
+        let pck = "";
+        if (pckSpan !== undefined) {
+            try {
+                const v = JSON.parse(body.sliceText(pckSpan.start, pckSpan.end));
+                if (typeof v === "string") pck = v;
+            } catch { /* not a decodable string — no identity */ }
+        }
+        if (pck.trim() === "") return null;
+    }
+
+    // #9633 follow-up (review MAJOR-1): a body carrying a <bili-chain …>
+    // checkpoint carrier (#1683) must keep the full-parse path — the chain
+    // checkpoint evaluation (evaluateChain / extractChainCarriers, handle.ts)
+    // reads the parsed conversation array, which the probe's synth null-marks.
+    // The carrier is always the TRAILING element (stampOutbound appends/merges
+    // it into the last content), so the last message span is the only place to
+    // look — an O(1) slice, no whole-body scan. Gate-miss (return null) so the
+    // chain check runs on the full parse.
+    // ONLY for a whole-conversation resend (no anchor): a full parse of a
+    // whole-conversation resend loses nothing. An ANCHORED body may be a
+    // client-truncated [anchor+delta] whose prefix lives ONLY in the ledger —
+    // full-parsing it would silently drop that prefix (rule 0, the exact
+    // invariant the anchored path's throws defend). A <bili-chain> on an
+    // anchored body is a model echo / mid-history artifact, not the #1683
+    // carrier case, so it must NOT gate-miss here.
+    if (anchors.length === 0) {
+        // The carrier is the trailing element, EXCEPT a trailing
+        // compaction_trigger is transparent to the carrier slot — the stamp
+        // inserts BEFORE it (#283 keeps the trigger last), so recognition must
+        // look past it (mirrors trailingUserHitsResponses /
+        // insertCheckpointCarrier: responses `[… user(carrier), trigger]`).
+        // Checking the last two spans covers that shape for every protocol;
+        // the false-positive direction is safe — a literal <bili-chain on an
+        // ANCHORLESS body only means a full parse, which loses nothing (the
+        // prefix lives in the body, not a ledger, precisely because there is no
+        // anchor). An ANCHORED body never reaches here.
+        const carrierSpans = view.messageSpans;
+        for (let ci = Math.max(0, carrierSpans.length - 2); ci < carrierSpans.length; ci++) {
+            const cs = carrierSpans[ci];
+            if (cs !== undefined && body.sliceText(cs.start, cs.end).includes("<bili-chain")) {
+                loggerLog("warn", "[incr] body carries a <bili-chain> checkpoint carrier with no anchor — keeping the full-parse path so the chain check runs on the parsed conversation (#1683)");
+                return null;
+            }
+        }
+    }
 
     const synth = synthFromScan(body, view, arrayKey);
     if (synth === null) {
@@ -714,7 +789,7 @@ export function probeFromScan(opts: {
                     body,
                     imageProbeHit,
                     protocol: gate.protocol,
-                    bodySystemText: forkSystemText,
+                    bodySystemText: bootstrapSystemText(gate.protocol, forkSystemText, synth),
                     bootstrap: true,
                 },
                 synth,
@@ -834,6 +909,11 @@ export function probeIncrResend(opts: {
     const { gate, bodyText, gateOn } = opts;
     if (!gateOn) return null;
     if (gate.pfOwned || gate.responsesCompact) return null;
+    // The <bili-chain> carrier sniff lives in probeFromScan, gated on
+    // anchors.length===0 so an anchored/truncated body is never silently
+    // full-parsed (review MAJOR-1). A whole-body check here would also
+    // false-positive a mid-body `<bili-chain` from a pasted doc, which the
+    // trailing-run chain check never reads (review MINOR-3).
     const arrayKey = incrArrayKey(gate.protocol);
     const scan = scanMessagesSpans(bodyText, "all", arrayKey);
     // #9633: a non-conversation body (envelope lane, malformed document — no
@@ -1368,10 +1448,14 @@ function assembleBootstrapView(opts: {
         throw new IncrementalResendError(`incremental bootstrap: egress state view failed — ${err instanceof Error ? err.message : String(err)}`);
     }
     if (view.length !== 0) {
-        // Race guard: tryAssembleIncrView dispatched here on an empty-ledger
-        // read; a concurrent writer booked rows in between. Bootstrapping would
-        // re-book the whole conversation on top of them.
-        throw new IncrementalResendError(`incremental bootstrap: the egress ledger is NOT empty (${view.length} row) — bootstrapping would re-book the whole conversation on top of it (#9633)`);
+        // #9633 follow-up (review MINOR-5): tryAssembleIncrView routes the common
+        // "bootstrap hit against a non-empty ledger" case to undefined (full parse,
+        // #1637) BEFORE calling this assembler, so this branch is reached only by a
+        // concurrent-writer race — another turn commits rows between the caller's
+        // ledgerEmpty read and this re-read. Proceed with a loud warn: the resent
+        // conversation re-books over the concurrent rows (the #9604 fold-echo
+        // exposure, addressed on PR #9644 (bootstrap-continuation)).
+        log("warn", "[incr] bootstrap against a non-empty ledger (" + view.length + " row) — concurrent-writer race; recording the resent conversation as a continuation, re-book exposure auditable via #9604");
     }
     const rawTailArray = parseTailElements(hit.body, hit.elementSpans, hit.arrayKey);
     if (rawTailArray === null) {
@@ -1390,7 +1474,20 @@ function assembleBootstrapView(opts: {
     return {
         core: conv.msgs,
         seed: [],
-        systemText: hit.bodySystemText,
+        // #9636 follow-up (issue3713 / #4166): for responses the converter
+        // hoists a leading system/developer run OUT of the tail into
+        // conv.systemText (conv.msgs no longer carries it) — the same mass the
+        // retired full parse served as the system head. The bootstrap view used
+        // to serve hit.bodySystemText, which for responses reads only the
+        // top-level `instructions` field, so with no instructions the hoisted
+        // lead was silently DROPPED: turn 1 booked no system mass while turn 2
+        // (the #1637 full-parse fallback) did, inflating the systemPromptTokens
+        // delta by the lead (#4166 forbids absorbing it mid-history, but the
+        // LEAD is the system prompt and must be booked consistently). Serve the
+        // converter's hoisted text when there is no instructions field; every
+        // other protocol keeps bodySystemText (anthropic top-level system,
+        // openai/google leading run) exactly as before.
+        systemText: hit.protocol === "responses" && hit.bodySystemText === "" ? conv.systemText : hit.bodySystemText,
         tailArray,
         tailCount: hit.elementSpans.length,
         seedCount: 0,
@@ -1491,16 +1588,20 @@ export function tryAssembleIncrView(opts: {
         return assembleBootstrapView({ hit: incrHit, st, sessionId, log });
     }
     if (incrHit.bootstrap === true) {
-        if (ledgerEmpty === false) {
-            // #9633: a bootstrap hit (no anchor, no model reply to fork on)
-            // against a ledger we KNOW is non-empty — the client re-sent a
-            // full history the ledger already holds differently (or the body
-            // is a whole-resend from a diverged peer). The retired full parse
-            // would silently re-book it; rule 0: fail loud.
-            throw new IncrementalResendError("incremental resend: bootstrap hit (no anchor, no model reply) against a NON-EMPTY egress ledger — the full-history path is retired (#9633); refusing to re-book a diverged conversation");
-        }
-        // Ledger unreadable: assembleBootstrapView re-reads and throws loudly.
-        return assembleBootstrapView({ hit: incrHit, st, sessionId, log });
+        // #9633 follow-up (#1637): a bootstrap hit against a NON-EMPTY (or
+        // unreadable) ledger — the client lost its anchor state (proxy restart)
+        // or rebuilds the whole history each turn without response stamps. The
+        // record leg's rid-only upsert (#8953: identity is the ONLY absorption
+        // channel) cannot reconcile un-stamped re-sent rows, so booking them as
+        // a tail would re-book every echoed row as new content and pollute the
+        // served history. Fall back to the legacy full-parse path — exactly what
+        // the probe returned pre-#9633 for this shape (fork<0 → gate miss) —
+        // with a loud warn, so the kernel serves the client's current bytes. A
+        // genuinely EMPTY ledger is handled above (assembleBootstrapView; the
+        // first-booking ruling stays intact). A DISCARDED body fails closed in
+        // the full parse too (its bytes are gone there as well).
+        log("warn", "[incr] bootstrap hit against a non-empty/unreadable ledger — client resent whole history with no anchor and no model reply; the record leg cannot reconcile un-stamped re-sends, falling back to the legacy full-parse path (#1637). NOTE: the full-parse path does NOT bypass the egress ledger. A post-fold resend that re-declares a fold-retired rid collides with the frozen dup-write assert (#9590) and fails the request hard (500 EgressInvariantFaultError); an un-stamped echo that mints a fresh rid re-books silently (#9604). Both are addressed on PR #9644 (bootstrap-continuation), which matches echoed rows against the append-only flow and books only the fresh tail.");
+        return undefined;
     }
     // #9496/#8994 rule 0: an anchored or anchor-lost body against a NON-empty
     // (or unreadable) ledger assembles against the CURRENT ledger — the anchor
