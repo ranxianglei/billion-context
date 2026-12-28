@@ -389,7 +389,7 @@ function assertEgressOpsInvariants(
                 loggerLog("info", `[egress] #9176 reasoning-blank U exempted (fold reclaim provenance): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
             } else {
                 throw new EgressInvariantFaultError(
-                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), kernel truncation, id remint, tag-only, and reasoning reclaim`,
+                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), server id migration, kernel truncation, id remint, and reasoning reclaim`,
                 );
             }
         }

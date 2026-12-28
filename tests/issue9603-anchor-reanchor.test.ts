@@ -154,12 +154,12 @@ test("#9603-anchor-2: LIVE prior anchor — the receipt rides WITHOUT a new anch
     const { st, sid, config, session } = setup("s-9603-anchor-live");
     // save() anchored the compress tool-call reply; the row survives this
     // fold (the fold retires m00001..m00005 = r1..r5, and r10 is live).
-    // This is the production shape of the collision: the client holds rid 10,
-    // the fold's last live row is the carrier (rid 11) — pre-fix the receipt
-    // would mint an anchor and the session would end up with a stale/duplicate
-    // anchor story; in the gate cell the reply anchor and the receipt anchor
-    // were the SAME rid (the tool-call row WAS the last live row) → probe
-    // "anchor rid N appears 2x" → 500.
+    // This is the production shape of the collision: the client's anchor
+    // (rid 10) IS the view's last live row — in the gate cell the reply
+    // anchor and the receipt anchor were the SAME rid (the tool-call row was
+    // the last live row; the carrier is born after=null and sits right after
+    // the system row, NOT last) → pre-fix the receipt minted a second copy of
+    // the same rid → probe "anchor rid N appears 2x" → 500.
     getStore().setSessionExt(sid, EGRESS_LAST_ANCHOR_KEY, 10);
     assert.equal(readLastAnchorRid(sid), 10);
     const receipt = bookEgressCompressFold({ session, config, core: kernel, receiptText: "folded receipt " });
