@@ -282,6 +282,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // `if (st)` re-check was dead — and a silent-skip shape rule 0 forbids.
             const st = getStore().egressOpLogStore()!;
             egressAuth = resolveEgressAuthority({ session, st, sessionId, core: msgs, log, armed: egressArmed });
+            // #9607: arrival-order pairing misaligned — a ledger row paired AFTER a fresh
+            // client row was already seen. This used to fall through as tailFrom -1 and stay on
+            // the FULL pass: the whole history re-rendered and the record leg re-booked it
+            // verbatim (duplicate writes). Rule 0 / #9607: no silent full fallback — refuse the
+            // misaligned resend loudly at the authority seam. The incremental lane is exempt:
+            // its core is the server-assembled clean seed+tail (never interleaved) and its
+            // record leg books only the tail, so a misaligned shape cannot re-write it. A pure
+            // resend (zero fresh rows) is NOT misaligned and stays a record-leg no-op (#9606).
+            if (egressAuth.interleaved === true && incrView === undefined) {
+                throw new EgressAuthorityRejectError(`egress-authority: session ${sessionId} resend is misaligned against the op-log (a ledger row paired after a fresh client row) — refusing the silent full-history re-render/re-book (#9607)`);
+            }
             if (egressArmed && egressAuth.swappedCore !== null) {
                 const swap = egressSwapConsume({ swappedCore: egressAuth.swappedCore, tailFrom: egressAuth.tailFrom, incrActive: incrView !== undefined, incrSeedCount: incrView?.seedCount ?? -1, msgs });
                 if (swap.consumed) { msgs = swap.msgs; originalMessages = msgs; egressSwapApplied = true; egTailFrom = swap.egTailFrom; }

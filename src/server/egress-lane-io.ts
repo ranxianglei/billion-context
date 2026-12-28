@@ -175,6 +175,11 @@ export interface EgressAuthorityOutcome {
      * kernel output. The interleaved -1 does NOT set this: that shape keeps
      * the full pass until #9607 turns it into an explicit error. */
     pureResend?: boolean;
+    /** #9607: true when arrival-order pairing MISALIGNED — a ledger row paired
+     * AFTER a fresh client row was already seen (tailInterleaved). Reported
+     * separately from pureResend so the lane refuses the misaligned resend
+     * loudly at the authority seam instead of staying on the silent full pass. */
+    interleaved?: boolean;
 }
 
 /** The ONE arming rule of the authority seam — the plane is on for this
@@ -583,7 +588,7 @@ export function resolveEgressAuthority(args: {
     // (#8966/#9607) — also reported as -1, but NOT a pure resend: it keeps the
     // full pass. The loop sets tailInterleaved only after a fresh row was seen
     // (tailFrom >= 0), so the second term is belt-and-suspenders.
-    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom, pureResend: tailFrom < 0 && !tailInterleaved };
+    return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: swapped, recordCore: swapped, tailFrom: tailInterleaved ? -1 : tailFrom, pureResend: tailFrom < 0 && !tailInterleaved, interleaved: tailInterleaved };
 }
 
 /** #8921 (source-based): map the kernel's OWN emergency-truncation latch to the
