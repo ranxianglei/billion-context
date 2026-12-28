@@ -761,7 +761,11 @@ class DiscardController {
 
     constructor(protocol: WireProtocol) {
         this.arrayKey = incrArrayKey(protocol);
-        this.pinLeading = protocol === "openai";
+        // responses: the `input[].type === "additional_tools"` preamble items sit
+        // at the head (before the conversation's first message) and carry the
+        // wire's tool declaration channel (#5527) — the egress lane decision
+        // reads them out of the probe, so they must survive the discard.
+        this.pinLeading = protocol === "openai" || protocol === "responses";
         // Reviewer A B1 class 4 / fix (c): only slide onto elements the probe
         // would accept as an anchor - an anchor quoted inside a user element
         // (pasted transcripts, side-request context) must never trigger a
@@ -946,9 +950,11 @@ class DiscardController {
     }
 
     /** openai: bodySystemText parses the LEADING system/developer run — pin it
-     *  before any element bytes can be dropped. Runs once per slide until the
-     *  run ends (first non-system element, or an unparseable one — the probe
-     *  rejects those bodies anyway, exactly as legacy does). */
+     *  before any element bytes can be dropped. responses: the leading
+     *  `additional_tools` declaration items ride the same run (#5527 × #9633 —
+     *  the egress lane decision reads them off the probe). Runs once per slide
+     *  until the run ends (first element of neither kind, or an unparseable one
+     *  — the probe rejects those bodies anyway, exactly as legacy does). */
     private pinLeadingRun(scanner: StreamSpanScanner): void {
         if (!this.pinLeading || this.runEnded) return;
         const ms = scanner.messageSpans;
@@ -957,9 +963,11 @@ class DiscardController {
             const raw = this.readRetained(span.start, span.end - span.start);
             if (raw === null) { this.pinSpan(span.start, span.end); this.runEnded = true; return; }
             let role: unknown;
+            let itemType: unknown;
             try {
                 const el: unknown = JSON.parse(raw.toString("utf8"));
                 role = el !== null && typeof el === "object" && "role" in el ? (el as Record<string, unknown>).role : undefined;
+                itemType = el !== null && typeof el === "object" ? (el as Record<string, unknown>)["type"] : undefined;
             } catch {
                 // MAJOR-4: PIN the unparseable element before ending the run.
                 // Without the pin a later slide would discard it, and
@@ -971,7 +979,7 @@ class DiscardController {
                 this.runEnded = true;
                 return;
             }
-            if (role === "system" || role === "developer") {
+            if (role === "system" || role === "developer" || itemType === "additional_tools") {
                 this.pinSpan(span.start, span.end);
                 this.roleChecked++;
             } else {

@@ -546,6 +546,37 @@ test("responses bare reasoning element: the discard role-gate mirror accepts it 
     streamed.dispose();
 });
 
+test("responses leading additional_tools survives the discard and reaches the probe hit (#5527 × #9633)", async () => {
+    // The egress lane decision reads the wire's tool declaration channel out of
+    // the probe (IncrProbeHit.preambleToolItems): the synth's conversation
+    // array is null-marked, so a discarded preamble would read as "no tools"
+    // and the nudge/standing prompt would never arm. The discard controller
+    // pins the leading declaration run; this pins that contract end to end.
+    const input = [
+        { type: "additional_tools", role: "developer", tools: [{ type: "function", name: "compress", description: "d", parameters: { type: "object", properties: {} } }] },
+        { role: "user", content: "SYS" },
+        { role: "user", content: "x".repeat(1048576) },
+        { type: "reasoning", summary: [{ type: "summary_text", text: resContent(7, "world") }] },
+        { role: "user", content: "third" },
+    ];
+    // `input` is serialized FIRST so the leading chunk carries no pinned scalar
+    // field either side of it: the pin below is what keeps the declarations.
+    const bodyStr = JSON.stringify({ input, model: "test-model" });
+    const streamed = await streamOnceReq(chunkedReq(bodyStr, { ...IDENTITY_HEADERS }), "responses");
+    assert.equal(streamed.body.discardedBody, true, "the 1MiB pad arms the discard");
+    const scan = scanStreamed(streamed);
+    const probe = probeStreamedBody(scan, streamed, "responses", baseGate({ protocol: "responses" }));
+    assert.ok(probe !== null, "probe arms");
+    assert.equal(probe!.hit.anchorRid, 7);
+    const items = probe!.hit.preambleToolItems;
+    assert.equal(items?.length, 1, "the pinned leading declaration run reaches the hit");
+    assert.equal((items![0]!["tools"] as Array<Record<string, unknown>>)[0]!["name"], "compress");
+    // The pad below it was still discarded (the pin does not defeat the window).
+    const v = scan.view!;
+    assert.throws(() => streamed.body.sliceText(v.messageSpans[2].start, v.messageSpans[2].end), DiscardedBodyError, "pad discarded");
+    streamed.dispose();
+});
+
 test("role-gate (class 4): anchor ONLY in a user element -> no slide, full retention, LOUD reject on the anchored body (#9072-H1)", async () => {
     const bodyStr = openaiBody([
         { role: "system", content: "SYS" },

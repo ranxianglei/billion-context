@@ -246,6 +246,62 @@ export interface IncrProbeHit {
      *  gate is the real bound, and the old full-parse bootstrap had no cap
      *  either). */
     readonly bootstrap?: boolean;
+    /** #5527 × #9633: the client's `input[].type === "additional_tools"` preamble
+     *  items, decoded out of the deferred body. The synth body deliberately
+     *  carries a NULL conversation array, so this wire declaration channel —
+     *  and with it tool reachability on codex/pi-ai-shaped hosts — would be
+     *  invisible to the lane-decision surface and the nudge/standing prompt
+     *  would never arm (the #5527 regression, on the egress plane). Only these
+     *  small configuration items are decoded in the probe; the conversation
+     *  tail is decoded later by the lane. Empty on every other wire. */
+    readonly preambleToolItems?: readonly Record<string, unknown>[];
+}
+
+/** #5527 × #9633: collect the Responses `additional_tools` preamble items out
+ *  of the deferred body without parsing the conversation.
+ *
+ *  Only the LEADING declaration run is scanned — the same run the discard
+ *  controller keeps in memory (`pinLeadingRun`). That is where the wire says
+ *  the preamble lives: kernel/src/wire/responses.ts:97-101 keeps
+ *  `additional_tools` at input[0] verbatim ("MUST stay at input[0]") and
+ *  responses.ts:650-660 treats it as head-neutral, so a system/developer
+ *  message may precede it but conversation history may not. The scan stops at
+ *  the first element that is neither, so the probe never decodes the
+ *  conversation tail: the cost is the head items, not the body. */
+function collectPreambleToolItems(body: IncrBodySource, spans: readonly RawSpan[], protocol: WireProtocol): Record<string, unknown>[] {
+    if (protocol !== "responses") return [];
+    const out: Record<string, unknown>[] = [];
+    for (const sp of spans) {
+        let text: string;
+        try {
+            text = body.sliceText(sp.start, sp.end);
+        } catch (err) {
+            // The declaration run is pinned by the discard controller, so a
+            // discarded span here already sits outside the head: the run ended.
+            if (err instanceof DiscardedBodyError) break;
+            throw err;
+        }
+        let item: unknown;
+        try {
+            item = JSON.parse(text);
+        } catch {
+            // Scanner-derived element that does not decode = malformed document.
+            // The full-parse path rejects the body outright; the probe refuses
+            // the same way instead of reading it as "no declaration" (#5527 ×
+            // #9633 — a silent skip here is the very bug class this bridge fixes).
+            throw new IncrementalResendError("incremental resend: probe rejected body for protocol responses — the leading declaration run did not decode (malformed document); refusing silent full parse (#9633)");
+        }
+        if (item === null || typeof item !== "object") break;
+        const rec = item as Record<string, unknown>;
+        if (rec["type"] === "additional_tools") {
+            out.push(rec);
+            continue;
+        }
+        const role = rec["role"];
+        if (role === "system" || role === "developer") continue;
+        break;
+    }
+    return out;
 }
 
 /** The synthetic top-level body the probe hands back in place of a full
@@ -633,6 +689,11 @@ export function probeFromScan(opts: {
         );
     }
 
+    // #5527 × #9633: the synth null-marks the conversation array, so the
+    // Responses preamble declarations are lifted out of the body here and
+    // handed to the lane decision alongside it (see IncrProbeHit.preambleToolItems).
+    const preambleToolItems = collectPreambleToolItems(body, view.messageSpans, gate.protocol);
+
     // Anchor choice (#9051 server mirror): the LAST server-minted
     // `<bili-anchor>` ONLY. The res-tag split fallback is RETIRED: the client
     // (#9051) now truncates only at an anchor and sends the whole conversation
@@ -716,6 +777,7 @@ export function probeFromScan(opts: {
                     protocol: gate.protocol,
                     bodySystemText: forkSystemText,
                     bootstrap: true,
+                    preambleToolItems,
                 },
                 synth,
             };
@@ -738,6 +800,7 @@ export function probeFromScan(opts: {
                 protocol: gate.protocol,
                 bodySystemText: forkSystemText,
                 anchorLost: true,
+                preambleToolItems,
                 anchorLostRid: extractResTagRid(body, view.messageSpans[forkIndex]),
             },
             synth,
@@ -816,6 +879,7 @@ export function probeFromScan(opts: {
             imageProbeHit,
             protocol: gate.protocol,
             bodySystemText,
+            preambleToolItems,
         },
         synth,
     };
