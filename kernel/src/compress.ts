@@ -170,9 +170,13 @@ export interface FoldDeltaInsertion {
   message: CoreMessage;
 }
 export interface FoldDeltaUpdate {
-  /** A message that SURVIVED the fold, by input id. Bytes may or may not
-   *  have changed — the host emits U only on a real bytes difference
-   *  (diffEgressView's bytes-equal rule). */
+  /** A message that SURVIVED the fold whose CONTENT actually changed, by
+   *  input id. #9619: computeFoldDelta declares a survivor updated ONLY when
+   *  its content changed (the `ts` timestamp decoration is excluded from that
+   *  judgment); unchanged survivors are simply absent from this list. The host
+   *  books each declaration as a U op — it no longer re-derives "did bytes
+   *  change" by comparing rendered bytes (that comparison mistook the `ts`
+   *  decoration for content and emitted a false U, tripping the armed U-gate). */
   id: string;
   message: CoreMessage;
 }
@@ -1261,6 +1265,48 @@ export function createCore(ports: Ports = {}): CompressionCore {
     };
   }
 
+  /** #9619: structural content equality for fold-survivor declarations.
+   *  Recursive deep compare of two message payloads. A key whose value is
+   *  `undefined` counts as absent (so `{a:1}` equals `{a:1, b:undefined}`);
+   *  every other mismatch — including `""` vs a missing key — is a real
+   *  difference. Pure and dependency-free (this path pulls in no node
+   *  builtins). */
+  function foldContentEqual(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+      return false;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (!foldContentEqual(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    const ao = a as Record<string, unknown>;
+    const bo = b as Record<string, unknown>;
+    const aKeys = Object.keys(ao).filter((k) => ao[k] !== undefined);
+    const bKeys = Object.keys(bo).filter((k) => bo[k] !== undefined);
+    if (aKeys.length !== bKeys.length) return false;
+    const bKeySet = new Set(bKeys);
+    for (const k of aKeys) {
+      if (!bKeySet.has(k)) return false;
+      if (!foldContentEqual(ao[k], bo[k])) return false;
+    }
+    return true;
+  }
+
+  /** #9619: did the fold change this survivor's CONTENT? `ts` is the kernel's
+   *  timestamp decoration (createStampTimestampsNode) — a wall-clock stamp,
+   *  not content — so it is excluded; everything else counts. */
+  function foldSurvivorContentChanged(inputMsg: CoreMessage, outputMsg: CoreMessage): boolean {
+    const inRest = { ...(inputMsg as unknown as Record<string, unknown>) };
+    const outRest = { ...(outputMsg as unknown as Record<string, unknown>) };
+    delete inRest.ts;
+    delete outRest.ts;
+    return !foldContentEqual(inRest, outRest);
+  }
+
   /** #9232: the fold booking runs the FULL all-phase pipeline (the exact
    *  node list the old re-render ran — processTurn with renderTags "none")
    *  and then diffs its output against its input IN ID SPACE. The delta IS
@@ -1287,10 +1333,26 @@ export function createCore(ports: Ports = {}): CompressionCore {
     }
     const inserted: FoldDeltaInsertion[] = [];
     const updated: FoldDeltaUpdate[] = [];
+    // #9619: index the input by id so each survivor is compared against its
+    // OWN input. The pipeline is functional (every node returns fresh objects
+    // via spread/map — no in-place mutation), so an unchanged survivor's
+    // output message is a structural clone of its input, differing only by the
+    // `ts` timestamp decoration createStampTimestampsNode mints.
+    const inputById = new Map(input.messages.map((m) => [m.id, m]));
     let prevOutId: string | null = null;
     for (const m of result.messages) {
       if (inputIdSet.has(m.id)) {
-        updated.push({ id: m.id, message: m });
+        // #9619: declare U ONLY when the survivor's CONTENT actually changed.
+        // The old code declared EVERY survivor updated and let the host
+        // byte-compare; the host saw the `ts` decoration as a content change
+        // and emitted a false U for every untouched survivor — which the
+        // armed U-gate rejected (no provenance) → session 500. Deciding here,
+        // against the kernel's own input, excludes the decoration at the
+        // source: the host books declarations, it does not re-derive them.
+        const inputMsg = inputById.get(m.id);
+        if (inputMsg === undefined || foldSurvivorContentChanged(inputMsg, m)) {
+          updated.push({ id: m.id, message: m });
+        }
       } else {
         inserted.push({ afterId: prevOutId, message: m });
       }

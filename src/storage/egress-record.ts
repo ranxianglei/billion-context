@@ -47,7 +47,7 @@
  * corrupted/truncated log).
  */
 
-import { buildFoldOps, buildCreateReanchorOps, buildReconcileOps, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
+import { buildFoldOps, buildCreateReanchorOps, buildReconcileOps, upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_WRITE_NONCE_KEY, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressChainAnchorError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -1604,6 +1604,31 @@ function recordEgressTurnCore(args: Parameters<typeof recordEgressTurn>[0]): Egr
     }
 }
 
+/** #9619: strip the #9612 `_wn` write nonce from a fold-rendered op's bytes.
+ *  foldSrc is ledger-derived (rebuildCoreFromLog preserves every booked byte,
+ *  including the `_wn` nonce stampEgressWriteNonce added at the original
+ *  booking), so a re-rendered survivor carries that STALE nonce. Re-booking
+ *  those bytes verbatim trips stampEgressWriteNonce's read-back tripwire
+ *  (EgressStateCorruptError). The nonce is write metadata, not content — the
+ *  write seam stamps a fresh one on this batch — so drop it here. Non-JSON or
+ *  nonce-free bytes pass through untouched. */
+function stripFoldWriteNonce(bytes: string): string {
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(bytes);
+    } catch {
+        return bytes;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return bytes;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (!Object.hasOwn(obj, EGRESS_WRITE_NONCE_KEY)) return bytes;
+    const stripped = { ...obj };
+    delete stripped[EGRESS_WRITE_NONCE_KEY];
+    return JSON.stringify(stripped);
+}
+
 /** #9232: fold-delta declarations → ledger ops. The mapper mirrors
  *  diffEgressView's op SHAPES and ORDER exactly — D-runs in prev-view
  *  order (consecutive deleted rows merge), then U in output order, then I
@@ -1705,23 +1730,36 @@ export function buildFoldDeltaOps(args: {
     }
     if (runStart !== null) ops.push({ type: "D", start: runStart, end: runEnd as number });
 
-    // U (output order) — emitted ONLY on a real bytes difference
-    // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
-    // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
-    // diffEgressView's #8841 direction guard is never consulted here. (An
-    // earlier revision of this comment claimed "every write path stamps a
-    // canonical dir tag" — false for tool-call res rows, which are exactly
-    // the UNTAGGED res rows (#8856 arguments exemption); the conclusion held
-    // anyway because the delta path never looks at direction. #9276 review B.)
+    // U (output order) — #9619: the host BOOKS the kernel's declarations.
+    // computeFoldDelta declares a survivor updated ONLY when its content
+    // actually changed (the `ts` timestamp decoration is excluded there), so
+    // every entry in args.updated is a real change and lands as a U op
+    // unconditionally. The old code re-derived "did bytes change" here by
+    // comparing the re-rendered bytes against the ledger row
+    // (prevRow.bytes !== row.bytes); that comparison mistook the `ts`
+    // decoration — and the #9612 `_wn` write nonce — for content. The kernel
+    // is the single source of truth for WHAT changed; the host lands the
+    // declarations and runs the legality gate (assertEgressOpsInvariants in
+    // recordEgressFoldDelta), nothing more.
+    //
+    // `_wn` hygiene: foldSrc is ledger-derived, so a survivor's re-rendered
+    // bytes carry the STALE nonce from its original booking; re-booking them
+    // verbatim trips stampEgressWriteNonce's read-back tripwire. The nonce is
+    // write metadata, not content — strip it; the write seam stamps a fresh
+    // one on this batch.
+    //
+    // Direction-safe BY CONSTRUCTION, not by tagging: updates resolve by row
+    // id (resolvePrevRow); the delta path never consults direction (#9276 B).
     for (const upd of args.updated) {
         const prevRow = resolvePrevRow(upd.id);
         const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
-        if (prevRow.bytes !== row.bytes) {
-            const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
-            if (row.role !== undefined) u.role = row.role;
-            ops.push(u);
-        }
+        const u: UpdateOp = {
+            type: "U",
+            rid: prevRow.rid as number,
+            bytes: stripFoldWriteNonce(row.bytes),
+        };
+        if (row.role !== undefined) u.role = row.role;
+        ops.push(u);
     }
 
     // I (output order) — fresh rids dense above the frontier; the anchor is
@@ -1749,7 +1787,7 @@ export function buildFoldDeltaOps(args: {
             tokens: row.tokens,
             typeTag: row.type,
             direction: row.direction ?? "req",
-            bytes: row.bytes,
+            bytes: stripFoldWriteNonce(row.bytes),
         };
         if (row.role !== undefined) op.role = row.role;
         if (row.partNum !== undefined) op.partNum = row.partNum;

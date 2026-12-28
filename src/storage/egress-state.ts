@@ -1583,7 +1583,7 @@ export function egressConversationAtOpSeq(
  *  row (rid 0) is raw text, not JSON — never stamped; a row whose bytes are
  *  not a JSON object is left as-is (the nonce is a key INSIDE the JSON, and
  *  production message rows always are one). */
-const EGRESS_WRITE_NONCE_KEY = "_wn";
+export const EGRESS_WRITE_NONCE_KEY = "_wn";
 
 function stampEgressWriteNonce(sessionId: string, ops: EgressOp[]): void {
     for (const op of ops) {

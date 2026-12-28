@@ -37,7 +37,7 @@ import {
     type EgressOpLogStore,
     type EgressSourceMsg,
 } from "../src/storage/egress-record.ts";
-import { buildFoldOps, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
+import { buildFoldOps, egressReplay, EGRESS_WRITE_NONCE_KEY, type EgressOp } from "../src/storage/egress-state.ts";
 import { ingressEgressRows, reasoningBlankRidsFromRefs, egressTruncationRids, foldReasoningReclaimRids } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { createCore, defaultConfig, createInitialState } from "acp-kernel";
@@ -221,7 +221,23 @@ test("#9232-2: the reasoning-blank U lands via provenance; without the declarati
         updated: delta.updated,
         ridHighWater: highWater,
     });
-    assert.deepEqual(opsB, opsA, "the delta maps onto EXACTLY the ops the full-diff would have produced");
+    // `_wn` is the write-seam nonce — write metadata stamped fresh on every append.
+    // The #9619 delta path strips it from freshly-booked bytes; the full-diff
+    // reference (buildFoldOps) carries it from the ledger-derived source. The two
+    // agree on the semantic ops — compare modulo the nonce.
+    const stripWriteNonce = (ops: typeof opsA) =>
+        ops.map((op) => {
+            if ((op.type === "U" || op.type === "I") && typeof op.bytes === "string") {
+                const obj = JSON.parse(op.bytes) as Record<string, unknown>;
+                if (obj && typeof obj === "object" && !Array.isArray(obj) && Object.hasOwn(obj, "_wn")) {
+                    const rest = { ...obj };
+                    delete rest["_wn"];
+                    return { ...op, bytes: JSON.stringify(rest) };
+                }
+            }
+            return op;
+        });
+    assert.deepEqual(stripWriteNonce(opsB), stripWriteNonce(opsA), "the delta maps onto EXACTLY the ops the full-diff would have produced (modulo the write-nonce)");
     assert.equal(opsB.filter((op) => op.type === "U").length, 1, "exactly one U — the blanked reasoning row");
     // Without the provenance the armed U-gate refuses — atomically.
     assert.throws(
@@ -450,14 +466,15 @@ test("#9362 negative: the complete reasoning declaration does NOT exempt non-rea
     const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
     const reasoningRids = foldReasoningReclaimRids(delta.reasoningBlankRefs, delta.updated);
     assert.ok(reasoningRids.size > 0, "the delta carries a reasoning rid to declare");
-    // Simulate non-reasoning drift: change the bytes of a surviving TEXT row.
-    const textIdx = delta.updated.findIndex((u) => u.message.contentType !== "reasoning");
-    assert.ok(textIdx >= 0, "the delta carries a non-reasoning survivor");
+    // Simulate non-reasoning drift: a surviving TEXT row whose content genuinely
+    // changed. The #9619 kernel fix declares only genuinely-changed survivors, so an
+    // unchanged text row is no longer in `updated` — inject a real drift onto one.
+    const deletedIds = new Set(delta.deletedIds);
+    const textSurvivor = (foldSrc ?? []).find((m) => m.contentType !== "reasoning" && !deletedIds.has(m.id));
+    assert.ok(textSurvivor, "the fold has a non-reasoning survivor to drift");
     const drifted = {
         ...delta,
-        updated: delta.updated.map((u, i) =>
-            i === textIdx ? { ...u, message: { ...u.message, text: `${u.message.text ?? ""} DRIFT` } } : u,
-        ),
+        updated: [...delta.updated, { id: textSurvivor.id, message: { ...textSurvivor, text: `${textSurvivor.text ?? ""} DRIFT` } }],
     };
     // The reasoning U is exempt, but the TEXT drift U is not → still faults. The
     // declaration is provenance-scoped to reasoning rows, not a blanket exemption.
@@ -467,4 +484,42 @@ test("#9362 negative: the complete reasoning declaration does NOT exempt non-rea
         "non-reasoning drift faults even with the complete reasoning declaration",
     );
     assert.equal(uRows(st, sid).length, 0, "the fault is atomic — nothing was written");
+});
+
+test("#9619: a fold that only retires + inserts declares NO survivor update — unchanged rows stay frozen (the issue's all-survivors false-U → armed 500)", { timeout: 60_000 }, () => {
+    const { st, sid, config, foldSrc, foldState, prevView } = setup("plain");
+    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState) as never, config, tokenCount: 800, renderTags: "none" });
+    // computeFoldDelta retires the covered rows (D) and inserts the summary block (I);
+    // it does NOT touch the surviving rows. Pre-#9619 it declared EVERY survivor
+    // `updated` (a full re-render with zero content comparison), so the host emitted a
+    // false U per survivor. On an armed lane a non-exempt U is a permanent 500 — the
+    // issue's report. The fix declares a survivor `updated` only when its content truly
+    // changed (timestamp decoration `ts` excluded from the comparison).
+    const deleted = new Set(delta.deletedIds);
+    const survivors = (foldSrc ?? []).filter((m) => !deleted.has(m.id));
+    assert.ok(survivors.length >= 2, "the scenario keeps surviving rows to protect");
+    const updatedIds = new Set(delta.updated.map((u) => u.id));
+    for (const s of survivors) {
+        assert.ok(!updatedIds.has(s.id), `#9619: unchanged survivor ${s.id} must NOT be declared updated`);
+    }
+    assert.equal(delta.updated.length, 0, "#9619: retire + insert only ⇒ no survivor is declared updated");
+    // The booked delta therefore carries no U — the false-500 is gone — and never leaks
+    // the ledger write-nonce `_wn` (#9612) into fresh bytes (replaying it back through the
+    // write seam would trip the read-back corruption guard).
+    const opsB = buildFoldDeltaOps({
+        sessionId: sid,
+        prev: prevView,
+        foldSrc,
+        deletedIds: delta.deletedIds,
+        inserted: delta.inserted,
+        updated: delta.updated,
+        ridHighWater: st.egressStateMaxRid?.(sid) ?? 0,
+    });
+    assert.equal(opsB.filter((op) => op.type === "U").length, 0, "#9619: zero U ops — unchanged rows stay frozen");
+    assert.ok(opsB.some((op) => op.type === "D"), "the covered rows still retire");
+    for (const op of opsB) {
+        if (typeof op.bytes === "string") {
+            assert.ok(!op.bytes.includes(EGRESS_WRITE_NONCE_KEY), `#9619: op rid ${op.rid} leaked the write nonce "${EGRESS_WRITE_NONCE_KEY}"`);
+        }
+    }
 });
