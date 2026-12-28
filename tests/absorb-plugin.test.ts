@@ -13,6 +13,13 @@ import type { AddressInfo } from "node:net";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST = "0";
+// #9151 retires absorb under the egress plane (DEFAULT-ON since the 2026-12-09 owner
+// ruling), so the rename-consistency behavior pinned here — manifest advertises the
+// renamed tool, the per-session gate accepts it, the plugin lane stamps the BASE name —
+// only exists with the plane OFF. Declare that environment for this file (precedent:
+// affinity-crosswire-fold.test.ts:47). Without it the e2e pair 400s / reads undefined
+// stamps purely because absorb is force-disabled, not because the rename logic broke.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { defaultConfig, DEFAULT_ABSORB_CONFIG, type Config } from "acp-kernel";
 import { startServer } from "../src/server.ts";
