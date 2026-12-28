@@ -99,6 +99,16 @@ test("unit: biliToolsDeclaredOnWire reads the preamble (self-heal zombie signal,
     assert.equal(biliToolsDeclaredOnWire(additionalToolsBody(["get_weather"]), "responses"), false);
 });
 
+test("unit: the self-heal zombie signal is bridged the same way (#5527 × #9633, #2155 path)", () => {
+    // Same synth, second consumer: the compound sees the bridge the lane sees.
+    const preamble = additionalToolsBody(["compress"]).input.filter((i) => (i as Record<string, unknown>)["type"] === "additional_tools");
+    const synth = { model: "gpt-6.1-sol", input: null, max_output_tokens: 1024, stream: false };
+    assert.equal(biliToolsDeclaredOnWire(synth, "responses", "compress"), false, "the synth alone would read the lane as unbound");
+    assert.equal(biliToolsDeclaredOnWire(synth, "responses", "compress", preamble), true, "the probe's preamble items restore the live-lane evidence");
+    assert.equal(biliToolsDeclaredOnWire(synth, "responses", "compress", preamble.filter(() => false)), false, "an empty bridge changes nothing");
+    assert.equal(biliToolsDeclaredOnWire(synth, "openai", "compress", preamble), false, "the bridge stays responses-only");
+});
+
 test("unit: the egress synth's null-marked input is bridged by deferredPreambleItems (#5527 × #9633)", () => {
     // Egress plane: `parsed` is the probe synth — every scalar top-level field
     // decoded, the conversation array null-marked on purpose, so the preamble

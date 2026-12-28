@@ -257,10 +257,16 @@ export interface IncrProbeHit {
     readonly preambleToolItems?: readonly Record<string, unknown>[];
 }
 
-/** #5527 × #9633: collect the Responses `additional_tools` preamble items out of
- *  the deferred body without parsing the conversation. A span is decoded only
- *  when its raw text mentions the item type, so the cost is the preamble items
- *  themselves, never the conversation. */
+/** #5527 × #9633: collect the Responses `additional_tools` preamble items out
+ *  of the deferred body without parsing the conversation.
+ *
+ *  Only the LEADING declaration run is scanned — the same run the discard
+ *  controller keeps in memory (`pinLeadingRun`) and the only place the
+ *  Responses wire allows the preamble (a developer message may precede it).
+ *  The scan stops at the first element that is neither `additional_tools` nor
+ *  a system/developer message, so the probe never decodes the conversation
+ *  tail: the cost is the head items, not the body. An item outside the run is
+ *  not collected here, exactly as it is not pinned there. */
 function collectPreambleToolItems(body: IncrBodySource, spans: readonly RawSpan[], protocol: WireProtocol): Record<string, unknown>[] {
     if (protocol !== "responses") return [];
     const out: Record<string, unknown>[] = [];
@@ -269,26 +275,29 @@ function collectPreambleToolItems(body: IncrBodySource, spans: readonly RawSpan[
         try {
             text = body.sliceText(sp.start, sp.end);
         } catch (err) {
-            // Same shape as extractBodySystemText: a discarded window is a
-            // known range fact, not a corrupt body. The leading declaration run
-            // is pinned by the discard controller (pinLeadingRun), so a span
-            // that is gone here sits outside the declaration head.
-            if (err instanceof DiscardedBodyError) continue;
+            // The declaration run is pinned by the discard controller, so a
+            // discarded span here already sits outside the head: the run ended.
+            if (err instanceof DiscardedBodyError) break;
             throw err;
         }
-        if (!text.includes("\"additional_tools\"")) continue;
-        // The span is a scanner-derived JSON element; a decode failure here is a
-        // malformed document, which the lane's tail decode reports on its own
-        // path — this observation never invents a declaration.
         let item: unknown;
         try {
             item = JSON.parse(text);
         } catch {
+            // Malformed document: the lane's own tail decode reports that on its
+            // path — this observation never invents a declaration, and nothing
+            // past a malformed element can still be trusted as the head.
+            break;
+        }
+        if (item === null || typeof item !== "object") break;
+        const rec = item as Record<string, unknown>;
+        if (rec["type"] === "additional_tools") {
+            out.push(rec);
             continue;
         }
-        if (item !== null && typeof item === "object" && (item as Record<string, unknown>)["type"] === "additional_tools") {
-            out.push(item as Record<string, unknown>);
-        }
+        const role = rec["role"];
+        if (role === "system" || role === "developer") continue;
+        break;
     }
     return out;
 }
