@@ -1,3 +1,17 @@
+// #9538: the egress plane is ON by default since #8452 (2026-12-09), and the
+// #9434 gate fails loud (egress_store_missing) when the plane is ON but the
+// op-log backend is not open. This suite is a legacy-harness characterization
+// test of the lane-decisions truth table (SessionStore enabled:false) and does
+// not exercise egress, so it pins the plane OFF (KDD #24 订正: legacy-storage
+// tests pin BILI_ROLLOUT_EGRESS_PLANE=0).
+//
+// TODO(#9538): egress mode should grow support for this full-resend shape in
+// the future — #9633's incremental protocol drops the pre-anchor prefix and
+// refuses a whole-conversation resend against a non-empty ledger, so this
+// characterization harness cannot run under the egress plane as-is. Once egress
+// can serve this shape (anchored full-resend echo, or an explicit legacy
+// full-parse lane), remove the pin above.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
