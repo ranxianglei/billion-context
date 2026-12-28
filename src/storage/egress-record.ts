@@ -441,14 +441,6 @@ function assertNoFullDuplicateWrites(prev: EgressViewRow[], next: EgressViewRow[
  * here for the historical import path. */
 export { EGRESS_SYSTEM_MSGID } from "./egress-state.js";
 
-/** 2026-11-28 (owner ruling, discussions/7903): the refs-ledger citation
- * machinery is retired — the rid IS the message number (see the module
- * header's NUMBERING paragraph). Kept as an empty marker type only for the
- * import path; nothing reads it any more. */
-interface EgressRefMap {
-    byRaw?: Record<string, string>;
-}
-
 /** Minimal structural shape — accepts both BiliMessage (wire sidecar) and
  * bare kernel CoreMessage (the degraded-path originalMessages). Exported:
  * prepare-openai names the source array it hands to recordEgressTurn. */
@@ -1187,31 +1179,25 @@ export function assertEgressCitationInvariant(sessionId: string, ops: readonly E
     }
 }
 
-/** Record this turn's outbound conversation view as sparse ops. `prev` is
+/** Plan this turn's sparse ops: decide WHICH rows are added, updated or
+ * deleted — the decision half of the old recordEgressTurnCore (#9609,
+ * owner ruling — 记录函数只负责记录,增删改由上游精确下发). `prev` is
  * this turn's starting point — the previous turn's view when present,
  * otherwise a one-shot hydrate from the tables (owner ruling 7439-3: the
  * tables are the only state; there is no long-lived in-memory view cache).
- * The append, the in-place apply to the materialized live view (7773 —
- * there is no compaction step: the flow keeps every row forever) and the
- * guard against a log that moved since `baseSeq` was read are ONE
- * transaction (egressAppendTurn). Any EgressStateCorruptError /
+ * `baseSeq` belongs with a caller-supplied `prev` (the op_seq that view
+ * was read at); without it the guard is off (single-writer callers).
+ *
+ * planEgressTurn returns the resolved {prev, next, ops, ...} batch; the
+ * record leg ({@link recordEgressTurn}) records + detects only — the
+ * append, the in-place apply to the materialized live view (7773 — there
+ * is no compaction step: the flow keeps every row forever) and the guard
+ * against a log that moved since `baseSeq` was read are ONE transaction
+ * (egressAppendTurn) there, and any EgressStateCorruptError /
  * EgressConcurrentWriteError propagates — the caller handles it per the
- * degrade ladder (no fuzzy fallback, KDD discipline).
- *
- * Returns the STAMPED view — the replay of the log as the tables now hold
- * it, whose rows carry their rids (2026-11-28: the rids ARE the message
- * numbers — the model-visible tag is "m" + rid, derived at render time;
- * nothing numbers a message anywhere else). The client-built `next` is
- * diff input only. `baseSeq` belongs with a caller-supplied `prev` (the
- * op_seq that view was read at); without it the guard is off
- * (single-writer callers).
- *
- * #9609 (owner ruling — 记录函数只负责记录,增删改由上游精确下发): this entry
- * is now the PLANNER leg — the decision half of the old recordEgressTurnCore
- * (view build, separator gate, echo reconciliation, I/U/D dispatch, chain
- * guard, tag-only-U filter) lives here; the record leg ({@link recordEgressTurn})
- * records + detects only. planEgressTurn + recordEgressTurn together are the
- * old recordEgressTurn. The dead `refMap` field is dropped.
+ * degrade ladder (no fuzzy fallback, KDD discipline). planEgressTurn +
+ * recordEgressTurn together are the old recordEgressTurn. The dead
+ * `refMap` field is dropped.
  */
 export type EgressTurnPlanArgs = {
     store: EgressOpLogStore;
@@ -1613,12 +1599,14 @@ export function recordEgressTurn(args: EgressRecordArgs): EgressViewRow[] {
 /**
  * #9232 (turn-delta half): the per-turn recording entry — the DELTA contract.
  *
- * Same pipeline as recordEgressTurn (separator gate, echo reconciliation,
- * chain guard, citation invariant, the armed U-gate with its provenance
- * exemptions) AND the armed full-duplicate-write assertion: 2026-12-27
- * (owner directive) removed the `if (!deltaMode)` gate that #9232 used to
- * exempt this entry from assertNoFullDuplicateWrites. The assertion now runs
- * on every armed record, the delta path included — no bypass.
+ * Same record leg as {@link recordEgressTurn} (citation invariant, the
+ * armed U-gate with its provenance exemptions, ts/sysIn stamping, append)
+ * — the separator gate, echo reconciliation and chain guard now live
+ * upstream in {@link planEgressTurn} (#9609). AND the armed
+ * full-duplicate-write assertion: 2026-12-27 (owner directive) removed the
+ * `if (!deltaMode)` gate that #9232 used to exempt this entry from
+ * assertNoFullDuplicateWrites. The assertion now runs on every armed
+ * record, the delta path included — no bypass.
  */
 export function recordEgressTurnDelta(args: EgressRecordArgs): EgressViewRow[] {
     return recordEgressTurnCore(args);
