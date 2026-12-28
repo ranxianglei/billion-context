@@ -4041,6 +4041,18 @@ export class SessionStore {
         // number W → point fork: the child inherits the ledger as it stood at W.
         const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session), forkOpSeq) ?? false;
         if (!cloned) {
+            // #9658: a point-cut fork (forkOpSeq != null) inherits the ledger as
+            // it stood at the cut watermark; its pre-cut state can only come from
+            // that ledger via the main load path — there is deliberately no
+            // hand-built fallback (removing the fabricated chain IS the point of
+            // #9658). Without a cloneable store there is no ledger to adopt, and
+            // the route's !cloned fallback can only serve a fork-to-now child
+            // (whose birth seed carries the parent live ref map). Fail loudly
+            // BEFORE the birth flush so the 503 contract stays honest: no
+            // persisted-but-unregistered orphan child row for a retry to collide
+            // with (the old hand-built chain papered over this by fabricating the
+            // point-cut refs, which is exactly the self-built path #9658 removes).
+            if (forkOpSeq != null) throw new Error("point-cut fork requires a cloneable store");
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
             return;
         }

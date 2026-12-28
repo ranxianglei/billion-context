@@ -2122,10 +2122,33 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             const adoptForkedChild = async (): Promise<void> => {
                 const loaded = await getStore().loadAsync(child.id);
                 if (!loaded) throw new Error(`forked child ${child.id} failed to load through the main load path`);
+                // #9658/#629: capture the birth seed (the parent LIVE view)
+                // before adoption replaces it. For a fork-to-now child the ledger
+                // is a verbatim copy, so its cold rebuild of messageRefs /
+                // pluginSnapshot DIVERGES from the kernel live ref map: it drops
+                // the refs of rows a fold physically retired (the parent live map
+                // still holds them — #629 copy-on-fork requires the child refs for
+                // every inherited raw id to equal the parent exact) and it keeps
+                // un-echoed capture rows the kernel never presented (no r<rid>),
+                // so the child snapshot would carry messages the parent lacks. The
+                // ledger stays the source of truth for the COMPRESSED state
+                // (blocks / blockContents — the #9658 fix); the raw conversation
+                // view rides the birth seed. A point cut has no birth seed (the
+                // copied ledger prefix is the only source of its pre-cut state),
+                // so it adopts the cold rebuild for the raw view too.
+                const seededView = forkToNow
+                    ? { messageRefs: child.state.messageRefs, pluginSnapshot: child.pluginSnapshot, lastMessages: child.lastMessages }
+                    : undefined;
                 child.state = loaded.state;
                 child.blockContents = loaded.blockContents;
-                if (loaded.pluginSnapshot !== undefined) child.pluginSnapshot = loaded.pluginSnapshot;
-                if (loaded.lastMessages !== undefined) child.lastMessages = loaded.lastMessages;
+                if (seededView) {
+                    child.state.messageRefs = seededView.messageRefs;
+                    if (seededView.pluginSnapshot !== undefined) child.pluginSnapshot = seededView.pluginSnapshot;
+                    if (seededView.lastMessages !== undefined) child.lastMessages = seededView.lastMessages;
+                } else {
+                    if (loaded.pluginSnapshot !== undefined) child.pluginSnapshot = loaded.pluginSnapshot;
+                    if (loaded.lastMessages !== undefined) child.lastMessages = loaded.lastMessages;
+                }
                 // #9658/#9526: a parent block CROSSES the cut when it covers
                 // rawIds on both sides of the fork point — some the child holds
                 // (the copied prefix), some it does not (the fold op landed
@@ -2153,10 +2176,21 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                     inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })),
                     replayed: false,
                 };
-                // The receipt rides the fork record's durable flush (built AFTER
-                // postClone), so a crash between the ledger copy and the flush
-                // leaves no half-written receipt — recoverCompletedFork re-drives
-                // the whole fork on retry, exactly as before.
+                // The receipt is built from the ADOPTED (ledger) state, so it can
+                // only be written after the birth ingest committed the ledger copy
+                // (the old route built it from the hand-constructed state before
+                // publishing). Trade-off, stated honestly: a crash or a postClone
+                // throw between the ledger copy and the setSessionMetadata write in
+                // persistForkSession leaves the child row durable but WITHOUT a
+                // receipt. recoverCompletedFork only repairs the kernel envelope
+                // from a unified row that ALREADY carries a receipt — it never
+                // re-derives one — so retrying that incomplete fork lands on 409
+                // CHILD_CONFLICT and the child id stays poisoned (the client must
+                // use a fresh id). The window is the loadAsync duration (ms) and
+                // the child DATA is complete. Closing it needs a birth-time pending
+                // marker plus a retry path that re-runs adoption; that is a
+                // deliberate follow-up, not done here to keep this PR's receipt
+                // semantics exactly equal to the adopted state.
                 child.metadata.publicForkReceipt = { requestHash, response: adoptionResponse };
             };
             // #9355: publishForkSession cuts the egress ledger at the resolved
@@ -2183,14 +2217,17 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 throw err;
             }
             if (!adoptionResponse) {
-                // #9658: !cloned — a disabled store has no ledger to adopt from,
-                // so persistForkSession flushed the (seeded) birth state and the
-                // adoption hook never ran. Build the receipt from that state so the
-                // fork's idempotency contract (replay) still holds. This is the
-                // degenerate fallback; the normal path adopts the ledger-loaded
-                // state in the hook above. adoptionResponse === null IFF the child
-                // was not cloned (a cloned store always runs the hook), so this
-                // never masks a silently-skipped adoption.
+                // #9658: !cloned fork-to-now — the store could not clone the
+                // ledger, so persistForkSession flushed the (seeded) birth state
+                // and the adoption hook never ran. (A point cut with !cloned is
+                // rejected earlier inside persistForkSession: it has no ledger to
+                // adopt from and, by design, no hand-built fallback.) Build the
+                // receipt from the birth state so the fork's idempotency contract
+                // (replay) still holds. This is the degenerate fallback; the
+                // normal path adopts the ledger-loaded state in the hook above.
+                // adoptionResponse === null IFF the child was not cloned (a cloned
+                // store always runs the hook), so this never masks a silently-
+                // skipped adoption.
                 loggerLog("warn", `[plugin] fork ${request.childConversationId}: store not cloneable, serving the birth state (no ledger adoption)`);
                 const heldRawIds = new Set(Object.keys(child.state.messageRefs.byRaw));
                 const crossing = forkToNow
