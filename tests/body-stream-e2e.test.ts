@@ -19,7 +19,6 @@ import {
 } from "../src/server/body-stream.ts";
 import {
     probeIncrResend,
-    INCR_MIN_BODY_BYTES,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
@@ -32,14 +31,13 @@ const openaiBody = (messages: unknown[], extra: Record<string, unknown> = {}): s
     JSON.stringify({ model: "test-model", messages, ...extra });
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    hasIdentity: true,
     pfOwned: false,
     responsesCompact: false,
     ...over,
 });
 
 function bigBody(): string {
-    const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+    const pad = "x".repeat(1048576);
     return openaiBody([
         { role: "system", content: "SYS" },
         { role: "user", content: "hello" },
@@ -157,7 +155,7 @@ test("streaming(wireHash): sha256 over decompressed bytes matches the legacy has
 });
 
 test("evaluateStreamCandidate: arms a qualifying request", () => {
-    const req = mockReq("", { "content-length": String(INCR_MIN_BODY_BYTES) });
+    const req = mockReq("", { "content-length": String(1048576) });
     const ok = evaluateStreamCandidate({
         method: "POST",
         urlPath: "/v1/chat/completions",
@@ -165,7 +163,7 @@ test("evaluateStreamCandidate: arms a qualifying request", () => {
         responsesCompact: false,
         passthroughMark: false,
         declaredWire: undefined,
-        contentLength: INCR_MIN_BODY_BYTES,
+        contentLength: 1048576,
         tunnel: false,
         req,
     });
@@ -180,7 +178,7 @@ test("evaluateStreamCandidate: excludes each disqualifier", () => {
         responsesCompact: false,
         passthroughMark: false,
         declaredWire: undefined,
-        contentLength: INCR_MIN_BODY_BYTES,
+        contentLength: 1048576,
         tunnel: false,
     };
     const mk = (over: Partial<typeof base>, headers: Record<string, string> = {}) =>
@@ -193,7 +191,8 @@ test("evaluateStreamCandidate: excludes each disqualifier", () => {
     assert.equal(mk({ urlPath: "/v1/messages/count_tokens" }), false, "count-tokens excluded");
     assert.equal(mk({ tunnel: true }), false, "tunnel excluded");
     assert.equal(mk({ declaredWire: "commandcode" }), false, "commandcode excluded");
-    assert.equal(mk({ contentLength: 1024 }), false, "below the 1MiB floor excluded");
+    // #9633: the 1MiB size floor is retired — a small body is NOT a disqualifier
+    // (it streams and probes like any other body).
     // issue #8966 direction 1: EVERY content-encoding streams — the gate no longer
     // inspects content-encoding at all (it is not a StreamCandidateInfo field). The
     // streamable/non-streamable decompress+scan property is verified end-to-end in
@@ -214,7 +213,7 @@ test("evaluateStreamCandidate: #9000 side/aux excluded pre-parse; main traffic (
         responsesCompact: false,
         passthroughMark: false,
         declaredWire: undefined,
-        contentLength: INCR_MIN_BODY_BYTES,
+        contentLength: 1048576,
         tunnel: false,
     };
     const mk = (over: Partial<typeof base>, headers: Record<string, string> = {}) =>

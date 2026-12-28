@@ -173,10 +173,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     let snapFlush: { ok: boolean; epoch: number | undefined } | undefined;
     try {
         // #8966 egress-plane incremental-resend arm (rid-anchored).
+        // #9633: tryAssembleIncrView returns undefined ONLY for an internalFallback
+        // lane (payload NOT the session conversation — #8991); every session body
+        // assembles (or the assembler throws loudly — the full-parse fallback is
+        // retired).
         let incrView: IncrAssembledView | undefined;
         if (incrHit !== undefined) {
             incrView = tryAssembleIncrView({ incrHit, isReprepare, internalFallback, st: getStore().egressOpLogStore(), sessionId, log, lastAnchorRid: readLastAnchorRid(sessionId) });
             if (incrView === undefined) {
+                // internalFallback lane (#8991): the payload is not the session
+                // conversation, so the incremental view does not apply — the
+                // legacy parse of the same body serves it (full-parse skip, kept).
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
