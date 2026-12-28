@@ -1,23 +1,21 @@
 /**
- * #9373: the plugin-mode fold booking must NOT store a second copy of the
- * summary. In plugin mode the summary already rides the wire on the client's
- * compress tool-call pair (reconcilePluginFoldCallIds binds the block's
- * compressCallId to the client's toolCallId, and prune's #4311 exemption keeps
- * the kernel anchor out of every render), so booking an `acp_summary` carrier
- * row into the flow as well is duplicate storage. The model lane stamps the
- * decided channel into `sessions.metadata.compressChannel`; ONLY an explicit
- * "plugin" decision drops the carrier — proxy (and any session that predates
- * the stamp) keeps it, because in proxy mode the carrier is the summary's only
- * landing point.
- *
- * This pin drives the REAL fold machinery (ingressEgressRows → processTurn →
- * recordEgressTurn → egressOpLogSource → applyCompression → computeFoldDelta —
- * the same chain the fold booking runs) and asserts:
- *   1. the real fold DOES produce `acp_summary` carrier row(s) in
- *      `delta.inserted` (the premise — there is something to drop);
- *   2. dropRedundantFoldCarriers(inserted, "plugin") removes every carrier and
- *      keeps every non-carrier insert;
- *   3. "proxy" / undefined / any other channel keep the carriers untouched.
+ * #9556 (supersedes #9373): the fold booking must ALWAYS store the acp_summary
+ * carrier row. #9373 dropped the carrier on the plugin channel on the theory
+ * that the summary already rides the client's compress tool-call pair, so
+ * booking it too was "duplicate storage". But a PRUNED client folds and never
+ * echoes the pair back — for it the carrier is the summary's ONLY landing
+ * point. Dropping it cost the block its sole visibility signal (the kernel's
+ * stillPresent check looks for the carrier in the view), the block died, and
+ * the summary vanished from the wire. The double-visibility concern (echoed
+ * pair AND carrier) is handled at RENDER time, not booking time: prune's #4311
+ * exemption suppresses the kernel anchor when the pair is visible, and
+ * rebuildMessages drops the already-rendered copy — so the two never both reach
+ * the wire. This pin drives the REAL fold machinery (ingressEgressRows →
+ * processTurn → recordEgressTurn → egressOpLogSource → applyCompression →
+ * computeFoldDelta — the same chain the fold booking runs) and asserts the
+ * premise that makes the carrier necessary, plus a source-text tripwire that
+ * the booking lands the carrier unconditionally and the #9373 channel filter /
+ * stamp stay removed.
  */
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -36,9 +34,9 @@ import assert from "node:assert/strict";
 import { createCore, defaultConfig, createInitialState } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { egressOpLogSource, dropRedundantFoldCarriers } from "../src/plugin.ts";
+import { egressOpLogSource } from "../src/plugin.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 
 setRegistryForTest({});
@@ -131,7 +129,7 @@ function realFoldDelta() {
     return delta;
 }
 
-test("#9373 premise: the REAL fold produces acp_summary carrier row(s) in inserted", { timeout: 60_000 }, () => {
+test("#9556 premise: the REAL fold produces acp_summary carrier row(s) in inserted", { timeout: 60_000 }, () => {
     const delta = realFoldDelta();
     const carriers = delta.inserted.filter(isCarrier);
     assert.ok(carriers.length > 0, `the fold's inserted set carries at least one acp_summary row (got ids: ${delta.inserted.map((i) => i.message.id).join(", ")}`);
@@ -140,75 +138,29 @@ test("#9373 premise: the REAL fold produces acp_summary carrier row(s) in insert
     }
 });
 
-test("#9373: an explicit plugin channel drops EVERY carrier and keeps every other insert", { timeout: 60_000 }, () => {
-    const delta = realFoldDelta();
-    const kept = dropRedundantFoldCarriers(delta.inserted, "plugin");
-    assert.ok(!kept.some(isCarrier), "no acp_summary carrier survives the plugin channel");
-    const nonCarriers = delta.inserted.filter((ins) => !isCarrier(ins));
-    assert.equal(kept.length, nonCarriers.length, "every non-carrier insert survives untouched");
-    assert.deepEqual(kept.map((i) => i.message.id), nonCarriers.map((i) => i.message.id), "survivors are exactly the non-carrier inserts, in order");
-});
-
-test("#9373: proxy / undecided channels keep the carriers (the summary's only landing point)", { timeout: 60_000 }, () => {
-    const delta = realFoldDelta();
-    const carrierCount = delta.inserted.filter(isCarrier).length;
-    assert.ok(carrierCount > 0, "precondition: carriers exist to keep");
-    for (const channel of ["proxy", undefined, null, "PLUGIN", "plugin-mode", ""]) {
-        const kept = dropRedundantFoldCarriers(delta.inserted, channel);
-        assert.equal(kept.filter(isCarrier).length, carrierCount, `channel ${JSON.stringify(channel)} keeps all ${carrierCount} carrier(s)`);
-        assert.equal(kept.length, delta.inserted.length, `channel ${JSON.stringify(channel)} keeps the full inserted set`);
-    }
-});
-
-test("#9373 helper unit: structural filter pins (mixed array, order, non-string-id safety)", () => {
-    const ins = (id: string) => ({ afterId: null, message: { id, role: "system", contentType: "text", text: "s" } });
-    const arr = [ins("acp_summary_b1"), ins("raw9"), ins("acp_summary_b2"), ins("raw10")];
-    assert.deepEqual(dropRedundantFoldCarriers(arr, "plugin").map((x) => x.message.id), ["raw9", "raw10"]);
-    assert.equal(dropRedundantFoldCarriers(arr, "proxy").length, 4);
-    assert.equal(dropRedundantFoldCarriers(arr, undefined).length, 4);
-    assert.deepEqual(dropRedundantFoldCarriers([], "plugin"), []);
-    // from a mixed set, plugin drops exactly the carriers (4 → 2)
-    assert.equal(dropRedundantFoldCarriers(arr, "plugin").length, 2);
-});
-
-test("#9373 wiring tripwire: the fold booking filters through the channel stamp, and the model lane writes it", () => {
-    // The behavior tests above call dropRedundantFoldCarriers directly. This pin
-    // closes the silent-regression gap a reviewer flagged: a refactor that drops
-    // the one-line wiring (or the stamp) would keep every behavior test green
-    // while silently resurrecting #9373. Source-text pins force such a refactor
-    // to consciously update this tripwire. The regexes tolerate reformatting
-    // (\s* absorbs the multi-line call) — they pin the MECHANISM, not the layout.
-    //
-    // #9501: the fold booking now lives in the applyRanges chokepoint
-    // (src/egress-fold-booking.ts), shared by EVERY compress lane — the plugin
-    // handler delegates here instead of booking inline. The pin follows the
-    // mechanism to its new home; a second pin guards against re-adding an inline
-    // booking in plugin.ts (which would double-book against the chokepoint).
+test("#9556 wiring tripwire: the fold booking lands the carrier unconditionally; the #9373 channel filter and stamp stay removed", () => {
+    // Source-text pins force a refactor that resurrects the #9373 carrier drop
+    // (or the channel stamp) to consciously update this tripwire instead of
+    // silently re-breaking the pruned client's summary. The regexes tolerate
+    // reformatting — they pin the MECHANISM, not the layout.
     const read = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
     const booking = read("../src/egress-fold-booking.ts");
     const plugin = read("../src/plugin.ts");
     const handle = read("../src/server/handle.ts");
 
-    // the fold booking filters the delta's inserts through the channel helper ...
-    assert.match(
-        booking,
-        /dropRedundantFoldCarriers\(\s*foldDelta\.inserted,\s*session\.metadata\.compressChannel/,
-        "the fold booking (egress-fold-booking.ts) must call dropRedundantFoldCarriers(foldDelta.inserted, session.metadata.compressChannel)",
-    );
-    // ... and books the FILTERED set, never the raw delta (the raw set resurrects the duplicate carrier)
-    assert.match(booking, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted (the filtered set)");
-    assert.doesNotMatch(booking, /inserted:\s*foldDelta\.inserted/, "the raw foldDelta.inserted must not be booked directly");
+    // #9556: the booking lands the delta's inserts UNCONDITIONALLY — the carrier
+    // is the pruned client's summary's only landing point, so it must never be
+    // filtered out at booking time.
+    assert.match(booking, /const foldInserted = foldDelta\.inserted/, "the fold booking must book foldDelta.inserted unconditionally (#9556: the carrier is the pruned client's summary's only landing point)");
+    assert.match(booking, /inserted:\s*foldInserted/, "recordEgressFoldDelta must receive inserted: foldInserted");
+    // The #9373 carrier-drop filter and its channel-stamp read must stay gone.
+    assert.doesNotMatch(booking, /dropRedundantFoldCarriers/, "the #9373 carrier-drop filter must stay removed (#9556)");
+    assert.doesNotMatch(booking, /compressChannel/, "the #9373 channel-stamp read must stay removed (#9556)");
 
-    // #9501: the plugin handler must NOT book a fold inline anymore — the
-    // applyRanges chokepoint books for every lane; a second inline booking in
-    // plugin.ts would double-book (double D-run / double carrier) against it.
+    // #9501: the plugin handler must NOT book a fold inline — the applyRanges
+    // chokepoint books for every lane; a second inline booking would double-book.
     assert.doesNotMatch(plugin, /recordEgressFoldDelta\(/, "plugin.ts must delegate fold booking to the applyRanges chokepoint (no inline recordEgressFoldDelta)");
 
-    // the model lane derives the channel from pluginMode and persists it onto the session
-    assert.match(
-        handle,
-        /compressChannel:\s*"plugin"\s*\|\s*"proxy"\s*=\s*pluginMode\s*\?\s*"plugin"\s*:\s*"proxy"/,
-        "handle.ts must derive compressChannel from the pluginMode predicate",
-    );
-    assert.match(handle, /session\.metadata\.compressChannel\s*=\s*compressChannel/, "handle.ts must persist the stamp onto session.metadata");
+    // The model lane must NOT stamp a compression channel anymore (#9373's mechanism).
+    assert.doesNotMatch(handle, /compressChannel/, "handle.ts must not stamp compressChannel (#9373 mechanism removed by #9556)");
 });
