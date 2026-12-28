@@ -1009,7 +1009,9 @@ test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must s
 // and the fold op never entered the child's published flow, so the inherited
 // coverage refs dangle the moment the child's ledger replays from scratch.
 // Pre-#9526 the some-in/some-out crossing filter dropped such blocks; the
-// citedIds extension is W-scoped (fork-to-now only) precisely to keep this.
+// root fix keeps that filter verbatim as the point-cut (!forkToNow) branch —
+// fork-to-now copies the parent's blocks verbatim instead of re-matching —
+// so the crossing exclusion still holds at the cut.
 test("#9526: point-cut fork after a compress-tool fold — a block crossing the cut is NOT inherited", async () => {
     const logs: string[] = [];
     const h = await harness(logs);
