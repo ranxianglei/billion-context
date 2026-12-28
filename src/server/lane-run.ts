@@ -196,6 +196,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // the log itself and decides: armed → latch + EgressAuthorityRejectError
                 // (the #7574 operator path, loud 500 egress_flow_unreadable);
                 // unarmed → "turn not recorded", the turn still serves (record-only).
+                // title-gen exception: the seam gate below (`!isTitleGen`) skips
+                // side requests — they are never recorded, so on a corrupt ledger
+                // they serve from this re-parsed body instead of base's bare 500;
+                // the corruption still latches on the next authority turn.
                 if (!(err instanceof EgressStateCorruptError)) throw err;
                 incrView = undefined;
             }
@@ -203,7 +207,8 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // internalFallback lane (#8991): the payload is not the session
                 // conversation, so the incremental view does not apply — the
                 // legacy parse of the same body serves it (full-parse skip, kept).
-                // #9667: the corrupt-ledger route lands here too — the seam decides.
+                // #9667: the corrupt-ledger route lands here too — the seam decides
+                // (title-gen excepted: the seam gate skips it, see the catch above).
                 parsed = JSON.parse(await incrHit.body.fullText()) as Record<string, unknown>;
                 markerCounts = stripRawStage(parsed, inbound);
                 contents = inboundConversation(parsed);
