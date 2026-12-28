@@ -167,11 +167,12 @@ export interface EgressAuthorityOutcome {
     tailFrom?: number;
     /** #9606: true ONLY on the swap outcome when the client's history is a
      * PURE RESEND — zero unpaired (fresh) rows, so tailFrom stayed at its
-     * initial -1 because there was nothing to pair, NOT because the pairing
-     * misaligned (interleaved). The record leg skips such a turn entirely
-     * (no-op — there is nothing new to record); the turn still serves from the
-     * kernel output. The interleaved -1 does NOT set this: that shape keeps
-     * the full pass until #9607 turns it into an explicit error. */
+     * initial -1 because there was nothing to pair. The record leg skips such
+     * a turn entirely (no-op — there is nothing new to record); the turn still
+     * serves from the kernel output. #9607: the interleaved shape (a paired
+     * row after a fresh row) no longer exists at this return — it throws
+     * EgressAuthorityRejectError in the pairing loop, so pureResend is
+     * exactly "zero fresh rows". */
     pureResend?: boolean;
 }
 
