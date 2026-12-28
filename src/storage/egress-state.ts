@@ -686,7 +686,10 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
             // loop below.
             r.rid = prev[pi].rid;
             const old = prev[pi];
-            if (old.bytes !== r.bytes) {
+            // #9666: compare CONTENT, ignoring the write-time nonce (_wn) — the
+            // fold's prev is the stamped returned view, next is freshly rendered;
+            // a raw !== would phantom-diff every unchanged booked row.
+            if (!egressContentEq(old.bytes, r.bytes)) {
                 const u: UpdateOp = { type: "U", rid: old.rid!, bytes: r.bytes };
                 if (r.role !== undefined) u.role = r.role;
                 ops.push(u);
@@ -989,7 +992,10 @@ export function upsertEgressRows(
                 r.rid = boundRid;
                 consumed.add(boundRid);
                 last = boundRid;
-                if (existing.bytes !== r.bytes) {
+                // #9666: compare CONTENT, ignoring the write-time nonce (_wn) —
+                // prev is the stamped returned view (fed back as next turn's prev),
+                // next is freshly rendered; a raw !== would phantom-diff every row.
+                if (!egressContentEq(existing.bytes, r.bytes)) {
                     const u: UpdateOp = { type: "U", rid: boundRid, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
@@ -1615,6 +1621,50 @@ function stampEgressWriteNonce(ops: EgressOp[]): void {
         o[EGRESS_WRITE_NONCE_KEY] = randomInt(1, 2 ** 31);
         op.bytes = JSON.stringify(o);
     }
+}
+
+/** Strip the write nonce (_wn) from bytes for a CONTENT comparison. The same
+ *  normalization the returned-view strip used before #9657: non-JSON bytes and
+ *  nonce-free rows pass through untouched — no re-serialization drift for rows
+ *  that never carried the marker. */
+function egressContentBytes(bytes: string): string {
+    let rec: unknown;
+    try {
+        rec = JSON.parse(bytes);
+    } catch {
+        return bytes;
+    }
+    if (rec === null || typeof rec !== "object" || Array.isArray(rec)) return bytes;
+    const o = rec as Record<string, unknown>;
+    if (!Object.hasOwn(o, EGRESS_WRITE_NONCE_KEY)) return bytes;
+    delete o[EGRESS_WRITE_NONCE_KEY];
+    return JSON.stringify(o);
+}
+
+/** #9666: the diff's "has this row changed?" comparison, ignoring the write-time
+ *  nonce (_wn).
+ *
+ *  _wn is a WRITE-TIME identity marker (stampEgressWriteNonce mints it per book;
+ *  #9656 owner: the nonce is deliberately written into the DB), not message
+ *  content. Booked bytes carry it; freshly-rendered view rows (buildEgressViewRows)
+ *  do not. A caller that feeds the returned view back as the next turn's `prev`
+ *  hands the diff two operands from different sources — stamped booked bytes vs
+ *  clean fresh bytes — so a raw `!==` reports EVERY booked row as changed and
+ *  emits phantom Us (the record leg books them; the armed leg's U-gate faults).
+ *  The fold path dodged this only while its operands happened to be same-source
+ *  (#9647).
+ *
+ *  This is NOT the #9656-rejected egressBookedBytesEq gate pass-through. That one
+ *  let a booked-rid re-write slip through the GATE as a silent no-op, masking an
+ *  upstream duplicate-write bug. This is a DIFF-layer content compare: the armed
+ *  full-duplicate gate (assertNoFullDuplicateWrites, rid-based, FROZEN) is
+ *  untouched and still rejects ANY re-write of an accepted rid regardless of
+ *  content, so the upstream bug stays loud. Here a row whose content is genuinely
+ *  unchanged simply produces no op — the pre-#9612 behavior the _wn contamination
+ *  broke. A real content edit still differs after the strip and still emits U. */
+function egressContentEq(a: string, b: string): boolean {
+    if (a === b) return true;
+    return egressContentBytes(a) === egressContentBytes(b);
 }
 
 /** Record one turn: ONE transaction (BEGIN IMMEDIATE) that
