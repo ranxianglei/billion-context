@@ -2049,9 +2049,29 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 }
             }
             const rawIds = new Set(prefix.map((m) => m.rawId));
+            // #9526 (root fix): fork-to-now means the child inherits the WHOLE
+            // current conversation, so it must be EQUIVALENT to the parent at
+            // fork time. messageRefs is already cloned verbatim for forkToNow
+            // (below); the blocks and their contents must ride along the same
+            // way. The old approach re-derived inheritance by matching each
+            // block's coverage against the rebuilt prefix - that was the bug: a
+            // fold's D-run physically retires the covered rows from the prefix,
+            // so a folded block's coverage never matched and the whole block was
+            // silently dropped (#629/#2620 - the parent's compressed state never
+            // reached the child). fork-to-now needs no matching: copy the
+            // parent's blocks verbatim. Matching is only meaningful for a point
+            // cut, where the child inherits a strict prefix; there we keep the
+            // pre-#9526 rawIds-only match (a folded block is deliberately NOT
+            // inherited there - the fold op never enters the child's published
+            // flow, so its coverage would dangle). Pinned by the point-cut-after-
+            // fold regression in tests/egress-fork-host-e2e.test.ts.
             const child = createSession(request.childConversationId, { ...parent.meta, label: request.childConversationId });
-            const crossing = parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
-            const blocks = parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
+            const crossing: typeof parent.state.blocks = forkToNow
+                ? []
+                : parent.state.blocks.filter((b) => b.effectiveMessageIds.some((id) => rawIds.has(id)) && !b.effectiveMessageIds.every((id) => rawIds.has(id)));
+            const blocks: typeof parent.state.blocks = forkToNow
+                ? parent.state.blocks
+                : parent.state.blocks.filter((b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => rawIds.has(id)));
             const blockIds = new Set(blocks.map((b) => b.blockId));
             const expandedChildren = new Set(crossing.flatMap((b) => b.directBlockIds));
             for (const b of [...blocks, ...crossing]) {
