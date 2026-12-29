@@ -137,3 +137,18 @@ test("extractDecisionText pulls the answer per protocol", () => {
     assert.equal(extractDecisionText("responses", { output: [] }), "");
     assert.equal(extractDecisionText("anthropic", { content: [] }), "");
 });
+
+test("resolveDecisionRange never matches m-ref proposals against b-ref block ranges", () => {
+    const mixed: CompressibleRange[] = [
+        { startRef: "b10", endRef: "b20", count: 11, tokens: 1_000, toolPct: 0, textPct: 100 },
+        { startRef: "m00030", endRef: "m00040", count: 11, tokens: 5_000, toolPct: 70, textPct: 30 },
+    ];
+    assert.deepEqual(
+        resolveDecisionRange({ range: "m00012-m00018" }, mixed),
+        { startRef: "m00030", endRef: "m00040" },
+    );
+    assert.deepEqual(
+        resolveDecisionRange({ range: "m00032-m00038" }, mixed),
+        { startRef: "m00030", endRef: "m00040" },
+    );
+});
