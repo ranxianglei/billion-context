@@ -96,6 +96,8 @@ export interface CompressionCore {
   /** #9160: incremental entry — see ProcessTurnIncrementalInput. */
   processTurnIncremental(input: ProcessTurnIncrementalInput): ProcessTurnResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
+  /** #9689 Phase 4: the compress ACTION as a node pipeline (compress -> cleanup -> foldDelta). applyCompression delegates here. */
+  compressTurn(input: ApplyCompressionInput): ApplyCompressionResult;
   /** #9232: the fold booking's product — delta declarations, not a view. */
   computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult;
   defaultNodes(): PipelineNode[];
@@ -1403,31 +1405,78 @@ export function createCore(ports: Ports = {}): CompressionCore {
   function applyCompression(
     input: ApplyCompressionInput,
   ): ApplyCompressionResult {
-    // #9689 Phase 2: the host-facing ADAPTER. It owns the full CompressionState
-    // (pressure domain + compression domain), the fold I/D declaration, and the
-    // post-fold side effects. The compression itself is delegated to the pure
-    // compressPure core, which touches ONLY the compression domain and never
-    // reads or writes the pressure domain (nudge / stats / latches / timestamps).
-    const state = cloneState(input.state);
-    // Scrub the caller's range summaries into our own copy. applyCompression has
-    // always scrubbed at ingest; scrubbing is idempotent so the two passes
-    // compose, and the caller's range objects are never mutated.
-    const inputRanges = input.ranges.map((spec) => ({
-      ...spec,
-      ...(spec.summary !== undefined
-        ? { summary: scrubLoneSurrogates(spec.summary) }
-        : {}),
-    }));
-    // #3939: snapshot pre-fold block ids so applyFoldPressureReset clears latches
-    // only for blocks that did not exist before this call.
-    const preFoldBlockIds = new Set(state.blocks.map((b) => b.blockId));
+    // #9689 Phase 4: delegate to compressTurn (the node pipeline). Single
+    // implementation — applyCompression is the host-facing entry point; the
+    // compress ACTION is the compressNode -> cleanupNode -> foldDeltaNode chain.
+    return compressTurn(input);
+  }
+
+  // #9689 Phase 4: compressTurn — the compress ACTION as a node pipeline,
+  // mirroring processTurn's shape. Three independent nodes:
+  //   1. compressNode    — the pure compression (enter/compressPure/exit).
+  //   2. cleanupNode     — pressure-domain reset, reusing the fold-pressure module
+  //                        (applyFoldPressureReset). Downstream of compress, not inline.
+  //   3. foldDeltaNode   — fold I/D declaration (finalize + computeFoldDelta).
+  // The compress core (compressPure) stays pure; cleanup and delta are separate nodes
+  // so the compress action itself is just "input ranges -> output summary".
+  //
+  // compressTurn uses its OWN runner + node type (not the shared processTurn
+  // PipelineNode/PipelineContext in pipeline.ts) because the compress IO shape
+  // (state + messages + ranges + effects) differs from NodeIO (messages + state +
+  // effects). The node-chain pattern is the same; the plumbing is dedicated.
+
+  interface CompressTurnCtx {
+    readonly input: ApplyCompressionInput;
+    readonly preFoldBlockIds: Set<string>;
+  }
+
+  interface CompressNodeEffects extends Record<string, unknown> {
+    readonly rejected?: boolean;
+    readonly noop?: boolean;
+    readonly blocksCreated?: number;
+    readonly tokensCompressed?: number;
+    readonly errors?: string[];
+    readonly warnings?: string[];
+    readonly notes?: string[];
+    readonly foldDelta?: FoldDeltaResult;
+  }
+
+  interface CompressNodeIO {
+    readonly state: CompressionState;
+    readonly messages: CoreMessage[];
+    readonly ranges: ApplyCompressionInput["ranges"];
+    readonly effects: CompressNodeEffects;
+  }
+
+  interface CompressNode {
+    readonly name: string;
+    run(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO;
+    enabled?(io: CompressNodeIO, ctx: CompressTurnCtx): boolean;
+  }
+
+  function runCompressPipeline(
+    nodes: CompressNode[],
+    io: CompressNodeIO,
+    ctx: CompressTurnCtx,
+  ): CompressNodeIO {
+    let current = io;
+    for (const node of nodes) {
+      if (node.enabled && !node.enabled(current, ctx)) continue;
+      current = node.run(current, ctx);
+    }
+    return current;
+  }
+
+  function compressNode(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO {
+    const { input } = ctx;
+    const state = io.state;
     // BARRIER in (#9689): project the full state down to the pure consumer view.
     const view = enterCompression(state);
     const pure = compressPure({
-      messages: input.messages,
+      messages: io.messages,
       blocks: view.blocks,
       messageRefs: view.messageRefs,
-      ranges: inputRanges,
+      ranges: io.ranges,
       config: input.config,
       deadRefs: view.deadRefs,
       hiddenOrphanRefs: view.hiddenOrphanRefs,
@@ -1437,17 +1486,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
       nextRunId: view.nextRunId,
       protectedMessageIds:
         input.protectedMessageIds ??
-        computeProtectedRefs(
-          input.messages,
-          input.state,
-          input.config,
-          countTokens,
-        ),
+        computeProtectedRefs(input.messages, input.state, input.config, countTokens),
       countTokens,
     });
-    // BARRIER out (#9689): write the consumer's product back into the working
-    // state. The pressure domain on `state` is untouched (compressPure never
-    // touched it).
+    // BARRIER out (#9689): write the consumer's product back into the working state.
     exitCompression(state, pure);
 
     if (
@@ -1457,52 +1499,100 @@ export function createCore(ports: Ports = {}): CompressionCore {
       pure.kind === "apply-error"
     ) {
       // Every reject path: nothing landed. The pure core already produced the
-      // final errors/warnings (apply-error slices its warnings to the overlap
-      // base; gate "nothing resolved" hands back the input tombstones).
-      const result: ApplyCompressionResult["result"] = {
-        blocksCreated: 0,
-        tokensCompressed: 0,
-        errors: pure.errors,
-        warnings: pure.warnings,
+      // final errors/warnings.
+      return {
+        ...io,
+        effects: {
+          rejected: true,
+          blocksCreated: 0,
+          tokensCompressed: 0,
+          errors: pure.errors,
+          warnings: pure.warnings,
+          ...(pure.kind === "gate-rejected" && pure.noop ? { noop: true } : {}),
+        },
       };
-      if (pure.kind === "gate-rejected" && pure.noop) result.noop = true;
-      return { state, result };
     }
-
     // committed.
-    const errors = [...pure.errors];
-    const warnings = [...pure.warnings];
-    // Post-fold side effects run unconditionally, exactly as before the
-    // decomposition: applyFoldPressureReset is a no-op stat bump (+= 0) when no
-    // block committed, and the latched resets ride a real fold. The fold
-    // declaration stays gated on a committed fold (#9635 finalize-then-declare).
-    applyFoldPressureReset(
-      state,
-      pure.blocksCreated,
-      pure.tokensCompressed,
-      preFoldBlockIds,
-    );
-    let fold: FoldDeltaResult | undefined;
-    if (input.fold && pure.blocksCreated > 0) {
-      input.fold.finalize?.(state);
-      fold = computeFoldDelta({
-        messages: input.fold.view,
-        state,
-        config: input.fold.config,
-        tokenCount: 0,
-      });
-    }
     return {
-      state,
-      result: {
+      ...io,
+      effects: {
         blocksCreated: pure.blocksCreated,
         tokensCompressed: pure.tokensCompressed,
-        errors,
-        warnings,
+        errors: pure.errors,
+        warnings: pure.warnings,
         ...(pure.notes.length > 0 ? { notes: pure.notes } : {}),
-        ...(pure.blocksCreated === 0 && errors.length === 0
-          ? { noop: true }
-          : {}),
+        ...(pure.blocksCreated === 0 && pure.errors.length === 0 ? { noop: true } : {}),
+      },
+    };
+  }
+
+  function cleanupNode(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO {
+    const e = io.effects;
+    applyFoldPressureReset(
+      io.state,
+      e.blocksCreated ?? 0,
+      e.tokensCompressed ?? 0,
+      ctx.preFoldBlockIds,
+    );
+    return io;
+  }
+
+  function foldDeltaNode(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO {
+    const fold = ctx.input.fold;
+    if (!fold || (io.effects.blocksCreated ?? 0) <= 0) return io;
+    fold.finalize?.(io.state);
+    const foldDelta = computeFoldDelta({
+      messages: fold.view,
+      state: io.state,
+      config: fold.config,
+      tokenCount: 0,
+    });
+    return { ...io, effects: { ...io.effects, foldDelta } };
+  }
+
+  function buildCompressNodes(): CompressNode[] {
+    return [
+      { name: "compress", run: compressNode },
+      {
+        name: "cleanup",
+        run: cleanupNode,
+        enabled: (io) => io.effects.rejected !== true,
+      },
+      {
+        name: "foldDelta",
+        run: foldDeltaNode,
+        enabled: (io, ctx) => io.effects.rejected !== true && !!ctx.input.fold && (io.effects.blocksCreated ?? 0) > 0,
+      },
+    ];
+  }
+
+  function compressTurn(input: ApplyCompressionInput): ApplyCompressionResult {
+    const state = cloneState(input.state);
+    const ranges = input.ranges.map((range) => ({
+      ...range,
+      ...(range.summary !== undefined
+        ? { summary: scrubLoneSurrogates(range.summary) }
+        : {}),
+    }));
+    const preFoldBlockIds = new Set(state.blocks.map((block) => block.blockId));
+
+    const final = runCompressPipeline(
+      buildCompressNodes(),
+      { state, messages: input.messages, ranges, effects: {} },
+      { input, preFoldBlockIds },
+    );
+
+    const e = final.effects;
+    const fold = e.foldDelta;
+    return {
+      state: final.state,
+      result: {
+        blocksCreated: e.blocksCreated ?? 0,
+        tokensCompressed: e.tokensCompressed ?? 0,
+        errors: e.errors ?? [],
+        warnings: e.warnings ?? [],
+        ...(e.notes ? { notes: e.notes } : {}),
+        ...(e.noop ? { noop: true } : {}),
       },
       ...(fold ? { fold } : {}),
     };
@@ -1807,6 +1897,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     processTurn,
     processTurnIncremental,
     applyCompression,
+    compressTurn,
     computeFoldDelta,
     defaultNodes,
     decompress,
