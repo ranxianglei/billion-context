@@ -48,7 +48,8 @@ test("#2190 streaming: real field chunk sequence with degenerate close strips th
     assert.ok(!out.includes(REF), "ref must not leak");
     assert.ok(!out.includes("\u003c/ap\u003e"), "degenerate close must not leak");
     assert.ok(!out.includes("\u003cacp"), "open tag must not leak");
-    assert.equal(out, "\nLet me first survey the workspace.", "surrounding prose survives verbatim");
+    // #9416: a message-start echo's renderer-appended \n goes with the echo.
+    assert.equal(out, "Let me first survey the workspace.", "surrounding prose survives verbatim");
 });
 
 test("#2190 streaming: every attested degenerate close name is stripped character-by-character", () => {
@@ -400,7 +401,9 @@ test("#2190 round 8 field replay: 71 real shards ending in degenerate close stri
         out += tagFilter.push(delta);
     }
     out += tagFilter.flush();
-    assert.equal(out, "\n\n\n", "only the three inter-tag newlines may survive");
+    // #9416: a run of message-start echoes at the head each carries the
+    // renderer-appended \n away with it; nothing emitted yet → all consumed.
+    assert.equal(out, "", "message-start echoes take their trailing newlines along");
     assert.ok(drops >= 1, "drop must be logged");
 });
 
