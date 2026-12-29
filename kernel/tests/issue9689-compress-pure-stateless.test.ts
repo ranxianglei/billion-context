@@ -69,7 +69,7 @@ function pureInput(state: ReturnType<typeof createInitialState>, messages: CoreM
     hiddenOrphanRefs: state.hiddenOrphanRefs,
     nextBlockId: state.nextBlockId,
     nextRunId: state.nextRunId,
-    stats: state.stats,
+    compressionCount: state.stats.compressionCount,
     now: 12345,
   };
 }

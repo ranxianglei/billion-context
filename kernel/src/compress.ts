@@ -1179,9 +1179,10 @@ export interface CompressPureInput {
   messageRefs: MessageRefMap;
   /** Hidden-orphan refs carried in (read-only boundary domain). Cloned; never mutated. */
   hiddenOrphanRefs?: string[];
-  /** History counters. READ-ONLY in compression (the gate diagnostic reads
-   *  compressionCount); the adapter owns all stats writes. */
-  stats: CompressionState["stats"];
+  /** Compression history depth. READ-ONLY scalar — the gate diagnostic reads
+   *  only compressionCount; the whole producer stats object never crosses the
+   *  barrier. The adapter owns all stats writes. */
+  compressionCount: number;
   /** Wall-clock millis for block createdAt. REQUIRED input —
    *  compressPure never reads the clock, so the same input yields
    *  byte-identical output (statelessness). */
@@ -1305,9 +1306,10 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
   const inputDeadRefs = input.deadRefs;
   state.deadRefs = inputDeadRefs ? [...inputDeadRefs] : undefined;
   state.hiddenOrphanRefs = input.hiddenOrphanRefs ? [...input.hiddenOrphanRefs] : undefined;
-  // stats is READ-ONLY here: the gate diagnostic reads stats.compressionCount.
-  // The adapter applyFoldSideEffects is the only writer (and stays outside compressPure).
-  state.stats = { ...input.stats };
+  // The ephemeral stats carries ONLY the compressionCount the gate diagnostic
+  // reads. tokensCompressed/absorbedTokens are producer-domain and never read
+  // here; the adapter's applyFoldSideEffects is the only writer (outside the barrier).
+  state.stats = { tokensCompressed: 0, compressionCount: input.compressionCount };
   if (input.nextBlockId !== undefined) state.nextBlockId = input.nextBlockId;
   if (input.nextRunId !== undefined) state.nextRunId = input.nextRunId;
 
@@ -1519,7 +1521,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
       config: input.config,
       deadRefs: view.deadRefs,
       hiddenOrphanRefs: view.hiddenOrphanRefs,
-      stats: state.stats,
+      compressionCount: state.stats.compressionCount,
       now: Date.now(),
       nextBlockId: view.nextBlockId,
       nextRunId: view.nextRunId,
