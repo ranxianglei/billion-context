@@ -17,7 +17,7 @@ import { scrubLoneSurrogates } from "./truncate.js";
 import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
-import type { CoverageRange, EmergencyTruncateLatchEntry } from "./types.js";
+import type { CoverageRange, EmergencyTruncateLatchEntry, MessageRefMap } from "./types.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
@@ -922,6 +922,7 @@ function buildBlocks(ctx: {
   batchFloorByTotal: boolean;
   countTokens: (text: string) => number;
   runIdOf: () => string;
+  now: number;
 }): {
   blocksCreated: number;
   tokensCompressed: number;
@@ -943,6 +944,7 @@ function buildBlocks(ctx: {
     batchFloorByTotal,
     countTokens,
     runIdOf,
+    now,
   } = ctx;
   let blocksCreated = 0;
   let tokensCompressed = 0;
@@ -1029,6 +1031,7 @@ function buildBlocks(ctx: {
         countTokens,
         preExistingCoverage,
         minFloorCovered: batchFloorByTotal,
+        now,
       });
       blocksCreated += outcome.noop
         ? 0
@@ -1141,6 +1144,296 @@ function applyFoldSideEffects(
   }
 }
 
+// ---------------------------------------------------------------------------
+// #9689 Phase 2 — the PURE compression entry.
+//
+// applyCompression is the host-facing adapter: it owns the full CompressionState
+// (pressure domain + compression domain), the fold declaration, and the
+// side effects. compressPure is the pure core underneath it. It takes the
+// compression domain as explicit inputs — the ledger view, a block snapshot, the
+// ref map, the requested ranges, the config, and the deterministic id counters
+// — and returns the compression product: the new blocks, the validation outcome
+// (errors / warnings / notes), and the post-call counters.
+//
+// Purity contract (asserted by tests):
+//   - It never reads or writes the pressure domain (nudge / stats / latches /
+//     timestamps / terminalStreak / pendingOrphanSweep / renderDeferredRefs).
+//   - It never mutates its inputs (blocks / messageRefs / ranges are cloned or
+//     treated as read-only).
+//   - It is a pure function of its arguments: the same input yields the same
+//     output, including block/run ids (the counters are part of the input).
+//
+// What stays OUT (in the adapter, because they need the full state or are host
+// concerns): the fold I/D declaration (computeFoldDelta + the host finalize
+// hook), and the post-fold pressure-domain side effects (applyFoldSideEffects).
+// ---------------------------------------------------------------------------
+
+export interface CompressPureInput {
+  /** Ledger view — the exact messages compression runs against. */
+  messages: CoreMessage[];
+  /** Block snapshot — the current blocks. Cloned internally; never mutated. */
+  blocks: CompressionBlock[];
+  /** Ref map — coverage + protection domain. Read-only. */
+  messageRefs: MessageRefMap;
+  /** Hidden-orphan refs carried in (read-only boundary domain). Cloned; never mutated. */
+  hiddenOrphanRefs?: string[];
+  /** History counters. READ-ONLY in compression (the gate diagnostic reads
+   *  compressionCount); the adapter owns all stats writes. */
+  stats: CompressionState["stats"];
+  /** Wall-clock millis for block createdAt. REQUIRED input —
+   *  compressPure never reads the clock, so the same input yields
+   *  byte-identical output (statelessness). */
+  now: number;
+  /** Requested ranges. Cloned + scrubbed internally; never mutated. */
+  ranges: RangeSpec[];
+  config: Config;
+  /** Dead-ref tombstones carried in. Cloned internally; never mutated. */
+  deadRefs?: string[];
+  /** Deterministic id counters — part of the input, so the same input yields
+   *  the same block/run ids. Default to createInitialState() when absent. */
+  nextBlockId?: number;
+  nextRunId?: number;
+  /** Caller-computed protection domain; derived from the snapshot when absent. */
+  protectedMessageIds?: Set<string>;
+  /** Token counter (injected for parity with the host ports). Pure: same text
+   *  -> same count. Defaults to defaultCountTokens. */
+  countTokens?: (text: string) => number;
+}
+
+interface CompressPureOutcomeBase {
+  /** Compression-domain blocks after the call. committed: new blocks appended;
+   *  every reject path: identical to the input snapshot. */
+  blocks: CompressionBlock[];
+  /** Dead-ref tombstones after the call. The gate "nothing resolved" branch
+   *  hands back the INPUT tombstones (it discards the working clone own); every
+   *  other path hands back the newly computed set. */
+  deadRefs?: string[];
+  nextBlockId: number;
+  nextRunId: number;
+  errors: string[];
+  warnings: string[];
+}
+
+/** Every requested range failed classification — nothing was even attempted. */
+export interface CompressPureAllFailed extends CompressPureOutcomeBase {
+  kind: "all-failed";
+}
+/** The minCompressRange / ref gate rejected the batch (nothing landed). */
+export interface CompressPureGateRejected extends CompressPureOutcomeBase {
+  kind: "gate-rejected";
+  /** true = pure resubmit of already-compressed ranges (a noop, not a failure). */
+  noop: boolean;
+}
+/** The summary-length pre-check rejected the batch (nothing landed). */
+export interface CompressPureSummaryRejected extends CompressPureOutcomeBase {
+  kind: "summary-rejected";
+}
+/** A range threw during application — atomic batch rollback (nothing landed). */
+export interface CompressPureApplyError extends CompressPureOutcomeBase {
+  kind: "apply-error";
+  /** warnings to keep on rollback = the overlap warnings, i.e. slice(0, base). */
+  warningsBase: number;
+}
+/** The pipeline ran to completion (>= 0 blocks committed). */
+export interface CompressPureCommitted extends CompressPureOutcomeBase {
+  kind: "committed";
+  blocksCreated: number;
+  tokensCompressed: number;
+  notes: string[];
+}
+
+export type CompressPureResult =
+  | CompressPureAllFailed
+  | CompressPureGateRejected
+  | CompressPureSummaryRejected
+  | CompressPureApplyError
+  | CompressPureCommitted;
+
+export function compressPure(input: CompressPureInput): CompressPureResult {
+  const countTokens = input.countTokens ?? defaultCountTokens;
+
+  // Ephemeral compression-domain state. The pressure domain (nudge / stats /
+  // latches / timestamps) stays at createInitialState defaults and is never
+  // read or written below — that is the purity boundary.
+  const state: CompressionState = createInitialState();
+  state.blocks = input.blocks.map((block) => ({
+    ...block,
+    directMessageIds: [...block.directMessageIds],
+    effectiveMessageIds: [...block.effectiveMessageIds],
+    directBlockIds: [...block.directBlockIds],
+  }));
+  state.messageRefs = input.messageRefs;
+  const inputDeadRefs = input.deadRefs;
+  state.deadRefs = inputDeadRefs ? [...inputDeadRefs] : undefined;
+  state.hiddenOrphanRefs = input.hiddenOrphanRefs ? [...input.hiddenOrphanRefs] : undefined;
+  // stats is READ-ONLY here: the gate diagnostic reads stats.compressionCount.
+  // The adapter applyFoldSideEffects is the only writer (and stays outside compressPure).
+  state.stats = { ...input.stats };
+  if (input.nextBlockId !== undefined) state.nextBlockId = input.nextBlockId;
+  if (input.nextRunId !== undefined) state.nextRunId = input.nextRunId;
+
+  // Ranges are cloned + scrubbed internally so the caller objects are untouched
+  // (applyCompression scrubs its own copy at ingest; scrubbing an already-
+  // scrubbed string is a no-op, so the two passes compose).
+  const ranges: RangeSpec[] = input.ranges.map((spec) => ({
+    ...spec,
+    ...(spec.summary !== undefined
+      ? { summary: scrubLoneSurrogates(spec.summary) }
+      : {}),
+  }));
+
+  // Lazy run-id allocation (#2370): never advance nextRunId on a no-op failure.
+  let allocatedRunId: string | null = null;
+  const runIdOf = (): string => (allocatedRunId ??= allocateRunId(state));
+
+  const protectedMessageIds =
+    input.protectedMessageIds ??
+    computeProtectedRefs(input.messages, state, input.config, countTokens);
+  const preExistingCoverage = collectCoverage(state);
+
+  // parseRanges 1/4 — classify every requested range ONCE.
+  const { classifications, classificationErrors, consumedRanges } =
+    classifyRanges(ranges, input.messages, state);
+  // parseRanges 2/4 — #2362 dead-ref tombstones (mutates state.deadRefs).
+  const danglingBySpec = computeDeadRefTombstones(
+    state,
+    input.messages,
+    classifications,
+    ranges,
+  );
+  // parseRanges 3/4 — refold-in-place decisions (#398/#400) + counts.
+  const { refoldDecisions, allRefold, resolvableCount, unknownCount } =
+    decideRefolds(ranges, classifications, preExistingCoverage, state);
+  // parseRanges 4/4 — overlap detection (earliest wins, warn+skip).
+  const { skipSpecs, warnings: overlapWarnings } =
+    computeOverlapSkips(classifications);
+  const warnings = [...overlapWarnings];
+
+  // gate — minCompressRange pre-check. Returns null when it does not fire.
+  // gateInputState is a DISTINCT object so the gate "nothing resolved" branch
+  // (which returns inputState verbatim, discarding the tombstones) is
+  // identifiable from a plain reject (which returns the working clone). The
+  // gate never reads inputState — it only hands it back — so a shallow copy is
+  // enough, and compressPure discards whichever state object comes back.
+  const gateInputState: CompressionState = { ...state };
+  const gateResult = evaluateCompressRangeGate({
+    ranges,
+    messages: input.messages,
+    classifications,
+    skipSpecs,
+    consumedRanges,
+    refoldDecisions,
+    danglingBySpec,
+    state,
+    inputState: gateInputState,
+    config: input.config,
+    allRefold,
+    resolvableCount,
+    unknownCount,
+    classificationErrors,
+  });
+  if (gateResult !== null) {
+    const res = gateResult.result;
+    const base = {
+      blocks: state.blocks,
+      nextBlockId: state.nextBlockId,
+      nextRunId: state.nextRunId,
+      errors: res.errors,
+      warnings: res.warnings,
+    };
+    if (res.noop) {
+      // Pure resubmit — the working clone tombstones stand.
+      return { kind: "gate-rejected", noop: true, ...base, deadRefs: state.deadRefs };
+    }
+    if (gateResult.state === gateInputState) {
+      // "Nothing resolved" — hand back the INPUT tombstones (the gate discards
+      // the working clone own), matching applyCompression inputState return.
+      return { kind: "gate-rejected", noop: false, ...base, deadRefs: inputDeadRefs };
+    }
+    // Plain reject — the newly computed tombstones stand.
+    return { kind: "gate-rejected", noop: false, ...base, deadRefs: state.deadRefs };
+  }
+
+  // validateSummaries — #3003/#5894 all-or-nothing summary-LENGTH pre-check.
+  const summaryCheck = validateSummaries(
+    ranges,
+    classifications,
+    refoldDecisions,
+    skipSpecs,
+    input.config.compress,
+  );
+  const batchFloorByTotal = summaryCheck.batchFloorByTotal;
+  if (summaryCheck.lengthFailures.length > 0) {
+    return {
+      kind: "summary-rejected",
+      blocks: state.blocks,
+      deadRefs: state.deadRefs,
+      nextBlockId: state.nextBlockId,
+      nextRunId: state.nextRunId,
+      errors: [
+        "Batch rejected before folding any range — " + summaryCheck.lengthFailures.length + " of " + ranges.length + " requested range(s) failed summary-length validation: " + summaryCheck.lengthFailures.join(" | ") + ". Nothing was folded, so no prefix was rewritten. " + lengthRemediation(summaryCheck.failureKinds),
+        ...classificationErrors,
+      ],
+      warnings: [],
+    };
+  }
+
+  // #3939: pristine pre-loop snapshot — any apply-level throw rejects the WHOLE
+  // batch with zero commits instead of leaving earlier siblings landed.
+  const preLoopState = cloneState(state);
+  const warningsBase = warnings.length;
+
+  // buildBlocks — the per-range apply loop (atomic batch, shared state).
+  const applied = buildBlocks({
+    ranges,
+    messages: input.messages,
+    state,
+    config: input.config,
+    classifications,
+    skipSpecs,
+    refoldDecisions,
+    danglingBySpec,
+    protectedMessageIds,
+    batchFloorByTotal,
+    countTokens,
+    runIdOf,
+    now: input.now,
+  });
+  const errors = [...applied.errors];
+  const allWarnings = [...warnings, ...applied.warnings];
+
+  if (applied.applyErrors.length > 0) {
+    return {
+      kind: "apply-error",
+      // Roll back to the pre-loop snapshot: the input blocks + the tombstones
+      // recorded during classification, with the pre-build counters.
+      blocks: preLoopState.blocks,
+      deadRefs: preLoopState.deadRefs,
+      nextBlockId: preLoopState.nextBlockId,
+      nextRunId: preLoopState.nextRunId,
+      errors: [
+        "Batch rejected before folding any range — " + applied.applyErrors.length + " of " + ranges.length + " requested range(s) failed during application: " + applied.applyErrors.join(" | ") + ". Nothing was folded, so no prefix was rewritten. Fix or drop the offending range(s), then resend the whole batch.",
+        ...classificationErrors,
+      ],
+      warnings: allWarnings.slice(0, warningsBase),
+      warningsBase,
+    };
+  }
+
+  return {
+    kind: "committed",
+    blocks: state.blocks,
+    deadRefs: state.deadRefs,
+    nextBlockId: state.nextBlockId,
+    nextRunId: state.nextRunId,
+    errors,
+    warnings: allWarnings,
+    notes: [...applied.notes],
+    blocksCreated: applied.blocksCreated,
+    tokensCompressed: applied.tokensCompressed,
+  };
+}
+
 export function createCore(ports: Ports = {}): CompressionCore {
   const countTokens = ports.countTokens ?? defaultCountTokens;
   // #7791: one diagnostic sink per core. Hosts that embed the kernel inside an
@@ -1159,217 +1452,106 @@ export function createCore(ports: Ports = {}): CompressionCore {
   function applyCompression(
     input: ApplyCompressionInput,
   ): ApplyCompressionResult {
-    const state: CompressionState = cloneState(input.state);
-    // #816 family: a model-authored summary can carry an unpaired surrogate
-    // half — e.g. the model copies a literal \uXXXX escape out of tool output
-    // into the tool-call argument, and JSON.parse of that argument yields a
-    // real lone code unit. Stored verbatim, it poisons every later request
-    // body that re-serializes the state (strict upstreams reject the whole
-    // body, non-retryable). Scrub at ingest so state never carries one. The
-    // wire layer (loop fetchUpstream / relay forward) scrubs again as the
-    // belt-and-braces for already-poisoned persisted state.
-    for (const spec of input.ranges) {
-      if (spec.summary) spec.summary = scrubLoneSurrogates(spec.summary);
-    }
-    // Lazy run-id allocation (#2370): never advance nextRunId on a no-op
-    // failure — the host forkSnapshot fingerprint hashes full state, so a bump
-    // here would churn contextGeneration on every failed manual tool.
-    let allocatedRunId: string | null = null;
-    const runIdOf = (): string => (allocatedRunId ??= allocateRunId(state));
-    let blocksCreated = 0;
-    let tokensCompressed = 0;
-    const errors: string[] = [];
-    const warnings: string[] = [];
-    const notes: string[] = [];
-
-    // Default to the soft-protected zone (recent-N + last user message) when the
-    // caller doesn't pass an explicit set. This makes applyCompression safe by
-    // default; applySingleRange enforces it as a hard backstop.
-    const protectedMessageIds =
-      input.protectedMessageIds ??
-      computeProtectedRefs(
-        input.messages,
-        input.state,
-        input.config,
-        countTokens,
-      );
-
-    // #9689 Phase 1: this function is now a thin ORCHESTRATOR. Every stage is a
-    // named module-level function above (classifyRanges / computeDeadRefTombstones
-    // / decideRefolds / computeOverlapSkips / evaluateCompressRangeGate /
-    // validateSummaries / buildBlocks / applyFoldSideEffects). The control flow
-    // below — the three early returns (minCompressRange gate, summary-length
-    // pre-check, apply-level atomic rollback) and the fold declaration — is
-    // byte-for-byte the pre-decomposition behavior. Phase 2's stateless
-    // compression entry reuses these same stages with explicit inputs.
-
-    // Snapshot for the refold-candidate rule (a resolving range whose whole span
-    // is already covered folds in place). buildBlocks refreshes its own copy at
-    // the top of each iteration so later siblings claim against earlier ones.
-    const preExistingCoverage = collectCoverage(state);
-
-    // parseRanges 1/4 — classify every requested range ONCE with a single
-    // resolveBoundaries pass (feeds overlap skipSpecs, the gate, and the loop).
-    const { classifications, classificationErrors, consumedRanges } =
-      classifyRanges(input.ranges, input.messages, state);
-
-    // parseRanges 2/4 — #2362 dead-ref tombstones (mutates state.deadRefs).
-    const danglingBySpec = computeDeadRefTombstones(
-      state,
-      input.messages,
-      classifications,
-      input.ranges,
-    );
-
-    // parseRanges 3/4 — refold-in-place decisions (#398/#400) + counts.
-    const { refoldDecisions, allRefold, resolvableCount, unknownCount } =
-      decideRefolds(input.ranges, classifications, preExistingCoverage, state);
-
-    // parseRanges 4/4 — overlap detection (earliest wins, warn+skip).
-    const { skipSpecs, warnings: overlapWarnings } =
-      computeOverlapSkips(classifications);
-    warnings.push(...overlapWarnings);
-
-    // gate — minCompressRange pre-check. Returns null when it does not fire.
-    const gateResult = evaluateCompressRangeGate({
-      ranges: input.ranges,
-      messages: input.messages,
-      classifications,
-      skipSpecs,
-      consumedRanges,
-      refoldDecisions,
-      danglingBySpec,
-      state,
-      inputState: input.state,
-      config: input.config,
-      allRefold,
-      resolvableCount,
-      unknownCount,
-      classificationErrors,
-    });
-    if (gateResult !== null) {
-      return gateResult;
-    }
-
-    // validateSummaries — #3003/#5894 all-or-nothing summary-LENGTH pre-check.
-    const summaryCheck = validateSummaries(
-      input.ranges,
-      classifications,
-      refoldDecisions,
-      skipSpecs,
-      input.config.compress,
-    );
-    const batchFloorByTotal = summaryCheck.batchFloorByTotal;
-    if (summaryCheck.lengthFailures.length > 0) {
-      // Rejected batches carry their dead-ref tombstone side effect (#2362):
-      // the clone differs from input.state only in deadRefs before this point,
-      // so returning it is safe (same contract as the minCompressRange gate).
-      return {
-        state,
-        result: {
-          blocksCreated: 0,
-          tokensCompressed: 0,
-          errors: [
-            `Batch rejected before folding any range — ${summaryCheck.lengthFailures.length} of ${input.ranges.length} requested range(s) failed summary-length validation: ${summaryCheck.lengthFailures.join(" | ")}. Nothing was folded, so no prefix was rewritten. ${lengthRemediation(summaryCheck.failureKinds)}`,
-            ...classificationErrors,
-          ],
-          warnings: [],
-        },
-      };
-    }
-
-    // #3939 (PR-B item ④, extends #3670/#3003 to content class): the length
-    // pre-check above cannot screen content-class fatals (protected-zone /
-    // turn-integrity / livelock / empty-range) because they depend on state
-    // plus cross-range coverage. Keep a pristine pre-loop snapshot; any
-    // apply-level throw rejects the WHOLE batch with zero commits instead of
-    // leaving earlier siblings landed (the #3003 double-seam shape).
-    const preLoopState = cloneState(state);
-    const warningsBase = warnings.length;
-    // #3769: capture which blocks already exist so, after the loop, we can tell
-    // which were created by THIS fold and where it starts (for the orphan sweep).
+    // #9689 Phase 2: the host-facing ADAPTER. It owns the full CompressionState
+    // (pressure domain + compression domain), the fold I/D declaration, and the
+    // post-fold side effects. The compression itself is delegated to the pure
+    // compressPure core, which touches ONLY the compression domain and never
+    // reads or writes the pressure domain (nudge / stats / latches / timestamps).
+    const state = cloneState(input.state);
+    // Scrub the caller's range summaries into our own copy. applyCompression has
+    // always scrubbed at ingest; scrubbing is idempotent so the two passes
+    // compose, and the caller's range objects are never mutated.
+    const inputRanges = input.ranges.map((spec) => ({
+      ...spec,
+      ...(spec.summary !== undefined
+        ? { summary: scrubLoneSurrogates(spec.summary) }
+        : {}),
+    }));
+    // #3939: snapshot pre-fold block ids so applyFoldSideEffects clears latches
+    // only for blocks that did not exist before this call.
     const preFoldBlockIds = new Set(state.blocks.map((b) => b.blockId));
-
-    // buildBlocks — the per-range apply loop (atomic batch, shared state).
-    const applied = buildBlocks({
-      ranges: input.ranges,
+    const pure = compressPure({
       messages: input.messages,
-      state,
+      blocks: state.blocks,
+      messageRefs: state.messageRefs,
+      ranges: inputRanges,
       config: input.config,
-      classifications,
-      skipSpecs,
-      refoldDecisions,
-      danglingBySpec,
-      protectedMessageIds,
-      batchFloorByTotal,
+      deadRefs: state.deadRefs,
+      hiddenOrphanRefs: state.hiddenOrphanRefs,
+      stats: state.stats,
+      now: Date.now(),
+      nextBlockId: state.nextBlockId,
+      nextRunId: state.nextRunId,
+      protectedMessageIds:
+        input.protectedMessageIds ??
+        computeProtectedRefs(
+          input.messages,
+          input.state,
+          input.config,
+          countTokens,
+        ),
       countTokens,
-      runIdOf,
     });
-    blocksCreated = applied.blocksCreated;
-    tokensCompressed = applied.tokensCompressed;
-    errors.push(...applied.errors);
-    warnings.push(...applied.warnings);
-    notes.push(...applied.notes);
-    const applyErrors = applied.applyErrors;
+    // Write the compression-domain product back into the working state. The
+    // pressure domain on `state` is untouched (compressPure never touched it).
+    state.blocks = pure.blocks;
+    state.deadRefs = pure.deadRefs;
+    state.nextBlockId = pure.nextBlockId;
+    state.nextRunId = pure.nextRunId;
 
-    if (applyErrors.length > 0) {
-      // Same contract as the gate paths above: the returned state differs
-      // from input.state only in the #2362 dead-ref tombstones recorded during
-      // classification. Nothing else landed, so no prefix was rewritten.
-      return {
-        state: preLoopState,
-        result: {
-          blocksCreated: 0,
-          tokensCompressed: 0,
-          errors: [
-            `Batch rejected before folding any range — ${applyErrors.length} of ${input.ranges.length} requested range(s) failed during application: ${applyErrors.join(" | ")}. Nothing was folded, so no prefix was rewritten. Fix or drop the offending range(s), then resend the whole batch.`,
-            ...classificationErrors,
-          ],
-          warnings: warnings.slice(0, warningsBase),
-        },
+    if (
+      pure.kind === "all-failed" ||
+      pure.kind === "gate-rejected" ||
+      pure.kind === "summary-rejected" ||
+      pure.kind === "apply-error"
+    ) {
+      // Every reject path: nothing landed. The pure core already produced the
+      // final errors/warnings (apply-error slices its warnings to the overlap
+      // base; gate "nothing resolved" hands back the input tombstones).
+      const result: ApplyCompressionResult["result"] = {
+        blocksCreated: 0,
+        tokensCompressed: 0,
+        errors: pure.errors,
+        warnings: pure.warnings,
       };
+      if (pure.kind === "gate-rejected" && pure.noop) result.noop = true;
+      return { state, result };
     }
 
-    // post-fold side effects — stats bump + nudge/latch resets (#3769/#5415/#5698/#300/#3939).
+    // committed.
+    const errors = [...pure.errors];
+    const warnings = [...pure.warnings];
+    // Post-fold side effects run unconditionally, exactly as before the
+    // decomposition: applyFoldSideEffects is a no-op stat bump (+= 0) when no
+    // block committed, and the latched resets ride a real fold. The fold
+    // declaration stays gated on a committed fold (#9635 finalize-then-declare).
     applyFoldSideEffects(
       state,
-      blocksCreated,
-      tokensCompressed,
+      pure.blocksCreated,
+      pure.tokensCompressed,
       preFoldBlockIds,
     );
-
-    // #9635: expose the fold declaration. Computed over the ledger view
-    // (input.fold.view) with the fold config, AFTER every state mutation of
-    // this call has landed — so the declaration describes the committed fold.
-    // computeFoldDelta deep-clones the state (syncBlocks), so the returned
-    // `state` (block-creating) is not mutated. tokenCount is unused by the
-    // fold pipeline's nodes — 0 is exact; no host input needed. Only when a
-    // fold was actually committed (blocksCreated > 0).
     let fold: FoldDeltaResult | undefined;
-    if (input.fold && blocksCreated > 0) {
-      // #9635 review (kernel agent, CRITICAL): run the host finalize hook on the
-      // built state BEFORE the declaration is computed, so host-side mutations
-      // the booking must keep (#2748 image footer, #2627 turn-sep scrub) are
-      // baked into BOTH the declared carriers and the declaration's state
-      // snapshot. The booking commits that snapshot; a mutation applied only
-      // after applyCompression returns would be reverted by it.
+    if (input.fold && pure.blocksCreated > 0) {
       input.fold.finalize?.(state);
-      fold = computeFoldDelta({ messages: input.fold.view, state, config: input.fold.config, tokenCount: 0 });
+      fold = computeFoldDelta({
+        messages: input.fold.view,
+        state,
+        config: input.fold.config,
+        tokenCount: 0,
+      });
     }
-
     return {
       state,
       result: {
-        blocksCreated,
-        tokensCompressed,
+        blocksCreated: pure.blocksCreated,
+        tokensCompressed: pure.tokensCompressed,
         errors,
         warnings,
-        ...(notes.length > 0 ? { notes } : {}),
-        // #4521: a batch where every range was a no-op/skip (covered,
-        // protected, refold-blocked skips) committed nothing and failed
-        // nothing — surface the no-op class so the host renders the
-        // success-shaped receipt instead of "FAILED: no blocks created".
-        ...(blocksCreated === 0 && errors.length === 0 ? { noop: true } : {}),
+        ...(pure.notes.length > 0 ? { notes: pure.notes } : {}),
+        ...(pure.blocksCreated === 0 && errors.length === 0
+          ? { noop: true }
+          : {}),
       },
       ...(fold ? { fold } : {}),
     };
@@ -2401,6 +2583,8 @@ interface SingleRangeInput {
    *  (multi-candidate batch met minSummaryLength in TOTAL) — waive the
    *  per-range min; EMPTY + MAX stay enforced. */
   minFloorCovered?: boolean;
+  /** Wall-clock millis for block createdAt (threaded from compressPure). */
+  now: number;
 }
 
 interface SingleRangeOutcome {
@@ -2680,7 +2864,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     effectiveMessageIds: [...effectiveMessageIds],
     directBlockIds: [...consumedBlockIds],
     compressedTokens,
-    createdAt: Date.now(),
+    createdAt: input.now,
     survivedCount: 0,
     generation: "young",
     active: true,
