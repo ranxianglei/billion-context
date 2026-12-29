@@ -169,6 +169,7 @@ test("#9501: applyRanges (the wire/loop compress path) books the fold — folded
 test("#9501 rule 0: a fold-booking fault propagates loudly (the relay/plugin surface a 500) instead of being swallowed into an in-band refused receipt", async () => {
     const sid = "sess-9501-booking-fault";
     const { store, kernel, config, session, foldSrc } = await setupRidFlow(sid);
+    const blocksBefore = session.state.blocks.length;
     try {
         const parsed = parseCompressInput({
             content: [
@@ -207,6 +208,18 @@ test("#9501 rule 0: a fold-booking fault propagates loudly (the relay/plugin sur
                 () => applyRanges(parsed, ctx as never, { loopTracking: false }),
                 /simulated egress fold-booking fault/,
                 "a booking fault must propagate (applyRanges throws) — not be swallowed into an in-band refused receipt (rule 0)",
+            );
+            // #9706: pin the documented window — the loud rethrow does NOT roll
+            // the commit back. The fold stays committed in session.state while
+            // the ledger carries no D-run ("folded in memory / unfolded in the
+            // ledger") until a restart rebuilds from the ledger (the fold is
+            // lost; self-healing). If a future change defers or rolls back the
+            // commit on a booking fault, revisit this assertion TOGETHER with
+            // the #9706 notes (stream.ts rule-0 block, egress-fold-booking
+            // docstring).
+            assert.ok(
+                session.state.blocks.length > blocksBefore,
+                "#9706: a booking fault must NOT roll back the commit — the fold stays in session.state (the documented narrow window)",
             );
         } finally {
             (u as unknown as FoldStore).egressAppendFold = origAppendFold;

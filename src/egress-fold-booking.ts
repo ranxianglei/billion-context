@@ -125,6 +125,18 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
  * failure is NOT caught here: it propagates so the caller surfaces a 500
  * (rule 0 — the fold is already committed in session.state, so the error must
  * be loud, never swallowed into a warn).
+ *
+ * #9706 (the window rule 0 does NOT close): this function commits
+ * (`session.state = foldDelta.state`) BEFORE the ledger write below — and the
+ * applyRanges caller commits even earlier (src/stream.ts, every session) — so
+ * a booking fault leaves "folded in memory / unfolded in the ledger": the 500
+ * is loud, and a restart rebuilds state from the ledger (the fold is lost,
+ * the context back to unfolded). Narrow (faults are rare: CAS races,
+ * invariant throws), self-healing, no permanent corruption. The loud throw
+ * makes the fault VISIBLE, not divergence-free. Reordering the commit alone
+ * would not close the window while the caller commits first; deferring the
+ * caller's commit interacts with the #2748 prefix-cache re-pay and every
+ * reader of the committed state — it needs its own design.
  */
 export function bookEgressCompressFold(args: {
     session: Session;

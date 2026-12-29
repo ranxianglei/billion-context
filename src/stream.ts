@@ -1736,6 +1736,13 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             return compressResult(receipt, "refused", 0, "gate:no-net-shrink");
         }
         ctx.session.state = res.state;
+        // #9706: the egress fold booking runs AFTER this commit (egress sessions
+        // only) and a booking fault does NOT roll it back — the session stays
+        // "folded in memory / unfolded in the ledger" until a restart rebuilds
+        // from the ledger (the fold is lost; self-healing). Deliberate: this
+        // assignment is the act that rewrites the context prefix and re-pays
+        // the prefix cache (#2748), and everything downstream reads the
+        // committed state. Full rationale at the booking site's rule-0 note.
         // #2627 turn-sep coverage scrub now runs inside finalizeFoldState ABOVE
         // the commit, so the committed state — and the subagent mirroring below —
         // already sees clean coverage. (Moved by #9635 so the fold booking, which
@@ -2157,6 +2164,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // lane's former loud 500. Mark (idempotent: recordEgressFoldDelta marks
         // its own append faults, but the #9414 guard and the flow-replay load
         // throw BEFORE that catch) and rethrow past the catch-all below.
+        //
+        // #9706 (what the loud rethrow does NOT buy): it makes a booking fault
+        // VISIBLE, not divergence-free. The commit above (ctx.session.state =
+        // res.state — every session, and the #2748 prefix-cache re-pay point)
+        // precedes this booking, so a booking fault leaves the session "folded
+        // in memory / unfolded in the ledger": the client gets the 500, and a
+        // restart rebuilds state from the ledger — the fold is gone, the
+        // context is back to unfolded. Narrow (booking faults are rare: CAS
+        // races, invariant throws), loud, self-healing — no permanent
+        // corruption. Closing the window (deferring the commit until the
+        // booking succeeds) is not a simple move: block-content caching,
+        // subagent mirroring, postCompressTail, and the booking's own record
+        // inputs (block ledger, truncation rids, rid floor) all read the
+        // committed state, and the commit IS the act that re-pays the prefix
+        // cache (#2748) — it needs its own design.
         //
         // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
         // booking here advances the op-log seq MID-TURN, so the turn's deferred
