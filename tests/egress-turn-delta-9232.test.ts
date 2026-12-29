@@ -20,9 +20,10 @@
  * "byte-identical resends are no-ops on the delta entry") are removed with it;
  * live invariants stay pinned: T2 (drift without provenance still faults), T4
  * (incremental tail arm unchanged). T5 (view-recording entry still faults on
- * an accepted-rid rewrite) is kept but is RED at base — its /full-duplicate/
- * predicate is pre-empted by the U-gate's "unauthorized update" (the #9647
- * _wn ghost-U family); it goes green with #9649.
+ * an accepted-rid rewrite) now asserts the U-gate's "unauthorized update" —
+ * with the tag-only-U filter retired (#9689 goal ⑥), the echo U reaches the
+ * U-gate before the full-duplicate view assertion can fire; the rewrite still
+ * faults fail-closed (nothing lands), so the pinned invariant holds.
  */
 
 import { test } from "node:test";
@@ -97,13 +98,13 @@ test("#9232-T4: the incremental tail arm is unchanged — fresh row only, no U",
     assert.ok(view.find((r) => r.rid === 4)?.bytes?.includes("delta"), "the tail row appended");
 });
 
-test("#9232-T5: the armed full-duplicate assertion is UNTOUCHED on the view-recording entry — a view-producing armed turn that rewrites an accepted rid still faults", { timeout: 30_000 }, () => {
+test("#9232-T5: a view-producing armed turn that rewrites an accepted rid still faults on the view-recording entry (U-gate 'unauthorized update'; the full-duplicate view assertion is pre-empted by the U-gate on this path)", { timeout: 30_000 }, () => {
     const st = openStore();
     const sid = SID("t5");
     recordEgressTurnDelta(planEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation: [M("a1", TAG(1) + "alpha")], systemText: "SYS", nowMs: 1_000, armed: false }));
     assert.throws(
         () => recordEgressTurn(planEgressTurn({ store: st, sessionId: sid, prev: st.egressStateView(sid), baseSeq: st.egressStateMaxSeq(sid), conversation: [M("a1", TAG(1) + "alpha")], systemText: "SYS", nowMs: 2_000, armed: true })),
-        (err: unknown) => err instanceof EgressInvariantFaultError && /full-duplicate/.test((err as Error).message),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /unauthorized update/.test((err as Error).message),
     );
     assert.equal(live(st.egressStateView(sid)).length, 1, "nothing landed");
 });

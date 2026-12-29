@@ -129,7 +129,6 @@ test("#9414 positive control: a fold whose coverage matches the rid flow still e
             foldSrc: foldSrc as never,
             deletedIds: delta.deletedIds,
             inserted: delta.inserted,
-            updated: delta.updated,
             systemText: "sys",
             nowMs: 6_000_000,
             blockLedger: { state: res.state, blockContents: new Map() },
@@ -173,7 +172,6 @@ test("#9414 guard: a fold that births blocks WITHOUT retiring any ledger row is 
                     foldSrc: foldSrc as never,
                     deletedIds: [],
                     inserted: [],
-                    updated: [],
                     systemText: "sys",
                     nowMs: 6_000_000,
                     blockLedger,
@@ -222,7 +220,7 @@ test("#9414 guard: a refold whose blocks are all already stored stays silent (gu
         const delta1 = kernel.computeFoldDelta({ messages: foldSrc as never, state: res.state, config, tokenCount: 800, renderTags: "none" });
         recordEgressFoldDelta({
             store: ustore(), sessionId: sid, foldSrc: foldSrc as never,
-            deletedIds: delta1.deletedIds, inserted: delta1.inserted, updated: delta1.updated,
+            deletedIds: delta1.deletedIds, inserted: delta1.inserted,
             systemText: "sys", nowMs: 6_000_000,
             blockLedger: { state: res.state, blockContents: new Map() },
             truncatedRids: egressTruncationRids(res.state as never),
@@ -238,7 +236,7 @@ test("#9414 guard: a refold whose blocks are all already stored stays silent (gu
         assert.doesNotThrow(() => {
             recordEgressFoldDelta({
                 store: ustore(), sessionId: sid, foldSrc: foldSrc as never,
-                deletedIds: [], inserted: [], updated: [],
+                deletedIds: [], inserted: [],
                 systemText: "sys", nowMs: 7_000_000,
                 blockLedger: { state: res.state, blockContents: new Map() },
             });
@@ -345,7 +343,6 @@ test("#9414 h_ check end-to-end: a fold whose ledger births an h_-coverage block
                     foldSrc: foldSrc as never,
                     deletedIds: ["r1", "r2"],
                     inserted: [],
-                    updated: [],
                     systemText: "sys",
                     nowMs: 6_000_000,
                     blockLedger,

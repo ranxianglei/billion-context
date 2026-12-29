@@ -60,7 +60,7 @@ import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { withoutTurnSeparators, isFoldCarrierId } from "../turn-separator.js";
+import { isFoldCarrierId } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
@@ -68,7 +68,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, indexToRef, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, indexToRef, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -310,10 +310,14 @@ export function egressTinyBudget(parsed: unknown): boolean {
  *  recordCore null when unarmed), and #8964 already armed the proxy-mode
  *  sessions this comment describes — the per-turn record leg now records
  *  armed turns only; the fold-booking leg keeps its own egressAuthority
- *  latch gate (a latched session's current turn may still be unarmed). */
-export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord): EgressBlockLedgerInput | undefined {
+ *  latch gate (a latched session's current turn may still be unarmed).
+ *
+ *  stateOverride: the fold booking passes foldDelta.state so the block ledger
+ *  reflects the POST-fold blocks BEFORE session.state is committed (record-
+ *  before-commit, #9689 goal ⑥). Other callers omit it and read session.state. */
+export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord, stateOverride?: CompressionState): EgressBlockLedgerInput | undefined {
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
-        ? { state: session.state, blockContents: session.blockContents, compressResultStamp }
+        ? { state: stateOverride ?? session.state, blockContents: session.blockContents, compressResultStamp }
         : undefined;
 }
 
@@ -790,18 +794,8 @@ export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined):
  */
 export function foldReasoningReclaimRids(
     reasoningBlankRefs: readonly string[] | undefined,
-    updated: readonly FoldDeltaUpdate[],
 ): Set<number> {
-    const rids = new Set(reasoningBlankRidsFromRefs(reasoningBlankRefs));
-    for (const u of updated) {
-        if (u.message.contentType !== "reasoning") continue;
-        const rid =
-            typeof u.message.ledgerSeq === "number"
-                ? u.message.ledgerSeq
-                : Number(/^r([1-9]\d*)$/.exec(u.id)?.[1]);
-        if (Number.isInteger(rid)) rids.add(rid);
-    }
-    return rids;
+    return new Set(reasoningBlankRidsFromRefs(reasoningBlankRefs));
 }
 
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
@@ -1332,17 +1326,15 @@ export function recordEgressReply(
                 if (allMatch) return false;
             }
         }
-        // Rebuild the recorded request conversation from the log, then append
-        // the reply. The rebuild is byte-faithful (the row bytes ARE the core
-        // JSON), so the diff sees the request rows unchanged and records only
-        // the reply tail.
-        const requestCore = rebuildCoreFromLog(view);
-        if (requestCore === null) return false;
-        // #9121: legacy ledgers may still carry acp_turn_sep_* rows booked
-        // before the record seam started stripping them. The flow writer now
-        // refuses separator rows outright (EgressInvariantFaultError), so heal
-        // the rebuilt view at read time; new sessions have none — no-op.
-        const requestHistory = withoutTurnSeparators(requestCore);
+        // #9689 goal ⑥: record ONLY the INCREMENT — the server-generated reply.
+        // The request rows are ALREADY in the ledger (the per-turn path recorded
+        // them). Rebuilding the whole request history here and handing it to the
+        // diff was the "stock + increment mixed into one conversation" duplicate-
+        // write source: the diff byte-compared every stock row against the ledger
+        // and emitted a phantom U whenever a rebuild wasn't byte-identical (the
+        // #8856/#9682 class). Now the stock rows never enter `next` — reply rows
+        // are births (no rid) → I, and stock rows are simply not traversed (the
+        // upsert emits no D). Pure increment, no stock byte-comparison.
         const baseSeq = st.egressStateMaxSeq(sessionId);
         const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
         const before = view.length;
@@ -1355,7 +1347,7 @@ export function recordEgressReply(
             // with the explicit 'res' direction, the same direction the
             // record-at-generation capture path gives them, so both recorders
             // agree on a row's source direction without any diff inference.
-            conversation: [...requestHistory, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
+            conversation: replyMessages.map((m) => ({ ...m, direction: "res" as const })),
             systemText,
             nowMs: Date.now(),
             // Record-only (unarmed): the reply is server-generated and trusted,

@@ -60,7 +60,7 @@ import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokeniz
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
-import { LEADING_ACP_TAG_RE, buildEgressViewRows, egressEchoContentEq, egressStripLeadingTagText, isTagOnlyU } from "./egress-view.js";
+import { LEADING_ACP_TAG_RE, buildEgressViewRows, egressEchoContentEq, egressStripLeadingTagText } from "./egress-view.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -259,7 +259,7 @@ function assertEgressOpsInvariants(
                 loggerLog("info", `[egress] #9176 reasoning-blank U exempted (fold reclaim provenance): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
             } else {
                 throw new EgressInvariantFaultError(
-                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), kernel truncation, id remint, tag-only, and reasoning reclaim`,
+                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), kernel truncation, id remint, and reasoning reclaim`,
                 );
             }
         }
@@ -966,7 +966,6 @@ export function buildFoldDeltaOps(args: {
     foldSrc: readonly EgressSourceMsg[];
     deletedIds: readonly string[];
     inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
-    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
     ridHighWater: number;
 }): EgressOp[] {
     const deletedIdSet = new Set(args.deletedIds);
@@ -1044,24 +1043,11 @@ export function buildFoldDeltaOps(args: {
     }
     if (runStart !== null) ops.push({ type: "D", start: runStart, end: runEnd as number });
 
-    // U (output order) — emitted ONLY on a real bytes difference
-    // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
-    // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
-    // diffEgressView's #8841 direction guard is never consulted here. (An
-    // earlier revision of this comment claimed "every write path stamps a
-    // canonical dir tag" — false for tool-call res rows, which are exactly
-    // the UNTAGGED res rows (#8856 arguments exemption); the conclusion held
-    // anyway because the delta path never looks at direction. #9276 review B.)
-    for (const upd of args.updated) {
-        const prevRow = resolvePrevRow(upd.id);
-        const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
-        if (prevRow.bytes !== row.bytes) {
-            const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
-            if (row.role !== undefined) u.role = row.role;
-            ops.push(u);
-        }
-    }
+    // #9689 goal ⑥: the fold U channel is RETIRED. Survivors are not
+    // re-compared and no U op is emitted — a fold produces only I (inserted)
+    // and D (deleted). Reasoning reclamation (the former U producer) is off
+    // for now and returns later as D+I. FoldDeltaResult carries no `updated`
+    // declaration anymore — the fold delta is pure I+D.
 
     // I (output order) — fresh rids dense above the frontier; the anchor is
     // the preceding OUTPUT row's rid (survivor → its ledger rid, earlier
@@ -1119,7 +1105,6 @@ export function recordEgressFoldDelta(args: {
     foldSrc: readonly EgressSourceMsg[];
     deletedIds: readonly string[];
     inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
-    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
     systemText: string | undefined;
     nowMs: number;
     blockLedger?: EgressBlockLedgerInput;
@@ -1161,14 +1146,16 @@ export function recordEgressFoldDelta(args: {
         foldSrc: args.foldSrc,
         deletedIds: args.deletedIds,
         inserted: args.inserted,
-        updated: args.updated,
         ridHighWater,
     });
-    // The gated chain (recordEgressTurn's armed shape): tag-only-U filter →
-    // citation stamp+invariant → armed per-op U-gate. The view-level
-    // full-duplicate assertion is deliberately absent — there is no view
-    // product to inspect (see the doc above).
-    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    // The gated chain (recordEgressTurn's armed shape): citation
+    // stamp+invariant → armed per-op U-gate. The view-level full-duplicate
+    // assertion is deliberately absent — there is no view product to inspect
+    // (see the doc above).
+    // #9689 goal ⑥: the tag-only-U filter (isTagOnlyU, #8856) is removed with
+    // the fold U channel — buildFoldDeltaOps emits only I+D, so no U op reaches
+    // this point. isTagOnlyU is gone entirely; record-only sessions (the sole
+    // remaining tag-only-U producer) are being retired (#9704).
     stampEgressOpCitations(args.sessionId, ops);
     assertEgressCitationInvariant(args.sessionId, ops);
     assertEgressOpsInvariants(args.sessionId, prev, [], ops, false, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);

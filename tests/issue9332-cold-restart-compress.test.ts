@@ -227,7 +227,6 @@ test("#9332: cold restart — the first compress re-fills stamps from the frozen
             foldSrc: foldSrc2 as never,
             deletedIds: delta2.deletedIds,
             inserted: delta2.inserted,
-            updated: delta2.updated,
             systemText: "sys",
             nowMs: T_BOOK3 + 1000,
             truncatedRids: egressTruncationRids(loaded.state as never),

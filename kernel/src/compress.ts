@@ -174,13 +174,6 @@ export interface FoldDeltaInsertion {
   afterId: string | null;
   message: CoreMessage;
 }
-export interface FoldDeltaUpdate {
-  /** A message that SURVIVED the fold, by input id. Bytes may or may not
-   *  have changed — the host emits U only on a real bytes difference
-   *  (diffEgressView's bytes-equal rule). */
-  id: string;
-  message: CoreMessage;
-}
 export interface FoldDeltaInput {
   messages: CoreMessage[];
   state: CompressionState;
@@ -204,8 +197,6 @@ export interface FoldDeltaResult {
   deletedIds: string[];
   /** New output rows (summary carriers, absorb prompts), in output order. */
   inserted: FoldDeltaInsertion[];
-  /** Surviving output rows, in output order. */
-  updated: FoldDeltaUpdate[];
   reasoningBlankRefs?: string[];
 }
 
@@ -241,7 +232,7 @@ export interface ApplyCompressionInput {
   config: Config;
   protectedMessageIds?: Set<string>;
   /** #9635: fold-declaration driver. When set, applyCompression computes the
-   *  fold delta (deletedIds/inserted/updated/reasoningBlankRefs) over `view`
+   *  fold delta (deletedIds/inserted/reasoningBlankRefs) over `view`
    *  with `config` and exposes it on the result's `fold` field — the host's
    *  fold booking consumes the declaration instead of re-running the fold
    *  pipeline itself. `view` MUST be the ledger view the booking books against
@@ -1822,12 +1813,18 @@ export function createCore(ports: Ports = {}): CompressionCore {
       initial,
       ctx,
     );
-    const reclaimed = runPipeline([reasoningBlankNode], folded, ctx);
+    // #9689 goal ⑥ (phase B): reasoning reclamation is OFF in the fold for
+    // now. It returns later as a clean D+I (retire + re-insert), never an
+    // in-place U. Skipping the blank node keeps the fold's declared product
+    // I+D-only — no reasoning U, no reasoningBlankRefs.
+    const reclaimed = folded;
     const closed = runPipeline([hideCompressCallsNode, viewLatchNode], reclaimed, ctx);
     const state = finalizePassState(closed.state, inboundIds);
-    // DECLARE the delta — the #9232 shape, byte-for-byte unchanged: D = the
-    // fold's retired rows, I = the carriers it inserted, survivors declared
-    // whole (the host's ledger comparison stays the gate that picks U's).
+    // DECLARE the delta — #9689 goal ⑥: the fold's product is I+D ONLY.
+    // D = the fold's retired rows, I = the carriers it inserted. Survivors are
+    // NOT declared (no `updated`): the fold never mutates a survivor's bytes,
+    // so there is nothing to compare and no U channel — the retired #9682
+    // sidecar-comparator family of bugs cannot occur by construction.
     const inputIdSet = new Set(input.messages.map((m) => m.id));
     const outputIdSet = new Set(closed.messages.map((m) => m.id));
     const deletedIds: string[] = [];
@@ -1835,12 +1832,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
       if (!outputIdSet.has(id)) deletedIds.push(id);
     }
     const inserted: FoldDeltaInsertion[] = [];
-    const updated: FoldDeltaUpdate[] = [];
     let prevOutId: string | null = null;
     for (const m of closed.messages) {
-      if (inputIdSet.has(m.id)) {
-        updated.push({ id: m.id, message: m });
-      } else {
+      if (!inputIdSet.has(m.id)) {
         inserted.push({ afterId: prevOutId, message: m });
       }
       prevOutId = m.id;
@@ -1849,7 +1843,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state,
       deletedIds,
       inserted,
-      updated,
       reasoningBlankRefs: reclaimed.effects.reasoningBlankRefs,
     };
   }

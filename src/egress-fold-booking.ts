@@ -179,24 +179,16 @@ export function bookEgressCompressFold(args: {
     if (!foldDelta) {
         throw new Error(`[${session.id}] [egress-fold] #9635 contract violation: a valid foldSrc arrived with no fold declaration — applyCompression must declare whenever a fold input is given`);
     }
-    session.state = foldDelta.state;
-    // #9635/#2627 belt-and-suspenders: the declaration's state snapshot is
-    // taken AFTER the #2627 turn-sep scrub — the finalize hook scrubs inside
-    // applyCompression, before computeFoldDelta — so foldDelta.state is already
-    // clean. This re-scrub is a deliberate no-op guard: it keeps the committed-
-    // state invariant "no outbound-only turn-separator ids in coverage"
-    // self-enforcing here instead of trusting the call ordering, against a
-    // future refactor that moves the scrub back to post-clone.
-    scrubTurnSeparatorIds(session.state.blocks);
+    // #9689 goal ⑥ (record-before-commit): the state commit + turn-sep scrub
+    // moved to AFTER recordEgressFoldDelta below — a booking failure must leave
+    // session.state PRE-fold so the two planes never diverge (the #9682
+    // amplifier). The record's post-fold inputs are read from foldDelta.state.
     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
     // #9362: complete the fold's reasoning-reclaim declaration —
     // every reasoning rid the delta carries, not just the ones the
     // kernel's blank node zeroed (the fold re-render also changes
     // other reasoning rows' bytes; see foldReasoningReclaimRids).
-    const reasoningReclaimRids = foldReasoningReclaimRids(
-        foldDelta.reasoningBlankRefs,
-        foldDelta.updated,
-    );
+    const reasoningReclaimRids = foldReasoningReclaimRids(foldDelta.reasoningBlankRefs);
     // #9556: the acp_summary carrier row is the summary's ONLY landing
     // point for a pruned client — one that folds but never echoes the
     // compress tool-call pair back. #9373 dropped it on the plugin channel
@@ -225,7 +217,7 @@ export function bookEgressCompressFold(args: {
     // index is the true minted frontier; the carrier lands above it.
     // Conservative by construction (rids are never reused — a skipped
     // number costs nothing).
-    const inflightRidFloor = highestUsedIndex(session.state.messageRefs);
+    const inflightRidFloor = highestUsedIndex(foldDelta.state.messageRefs);
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level
     // full-duplicate assertion has no view to inspect and is
@@ -237,14 +229,13 @@ export function bookEgressCompressFold(args: {
         foldSrc,
         deletedIds: foldDelta.deletedIds,
         inserted: foldInserted,
-        updated: foldDelta.updated,
         systemText,
         nowMs: Date.now(),
-        blockLedger: egressBlockLedgerFor(session, args.compressResult),
+        blockLedger: egressBlockLedgerFor(session, args.compressResult, foldDelta.state),
         // #8921: a clipped row's U is server-side rendering,
         // exempt by provenance (the latch's rids), never by
         // bytes.
-        truncatedRids: egressTruncationRids(session.state),
+        truncatedRids: egressTruncationRids(foldDelta.state),
         // #9176 + #9362: the kernel's reasoning-blank node
         // declared which reasoning rows it blanked at fold time,
         // PLUS every reasoning rid the delta carries. The armed
@@ -255,10 +246,24 @@ export function bookEgressCompressFold(args: {
         // #9555: rids the ingress leg minted THIS turn but the store
         // has not recorded yet — the carrier must land above them.
         inflightRidFloor,
-        // #9689 phase A: persist the post-fold (reset) nudge alongside the fold
-        // (session.state is already foldDelta.state here — line above).
-        nudgeJson: JSON.stringify(session.state.nudge),
+        // #9689 phase A: persist the post-fold (reset) nudge alongside the fold.
+        // Read from foldDelta.state — the commit happens after this record.
+        nudgeJson: JSON.stringify(foldDelta.state.nudge),
     });
+    // #9689 goal ⑥ (record-before-commit): the ledger write above SUCCEEDED —
+    // only now commit the in-memory state. Had recordEgressFoldDelta thrown,
+    // session.state would still be PRE-fold, so "state folded / ledger not
+    // folded" divergence (the #9682 amplifier) is impossible. The commit is a
+    // plain assignment that cannot fail, so "booked => committed" holds.
+    session.state = foldDelta.state;
+    // #9635/#2627 belt-and-suspenders: the declaration's state snapshot is
+    // taken AFTER the #2627 turn-sep scrub — the finalize hook scrubs inside
+    // applyCompression, before computeFoldDelta — so foldDelta.state is already
+    // clean. This re-scrub is a deliberate no-op guard: it keeps the committed-
+    // state invariant "no outbound-only turn-separator ids in coverage"
+    // self-enforcing here instead of trusting the call ordering, against a
+    // future refactor that moves the scrub back to post-clone.
+    scrubTurnSeparatorIds(session.state.blocks);
     // #9004: persist the booked carrier rid onto the block so the
     // kernel stamps it as ledgerSeq on every re-render — the record
     // leg then binds the carrier by rid, retiring its msgid lookup.
