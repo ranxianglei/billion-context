@@ -877,6 +877,9 @@ export function recordEgressTurnSafely(
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
         deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
+        /** #9689 phase A: post-turn nudge JSON, forwarded to planEgressTurn →
+         *  the record leg → egress_flow.nudge + session_ext kstate:nudge. */
+        nudgeJson?: string;
     },
 ): EgressViewRow[] {
     try {
@@ -902,6 +905,7 @@ export function recordEgressTurnSafely(
             incrementalResend: args.incrementalResend,
             reconcileAnchorRid: args.reconcileAnchorRid,
             deferTo: args.deferTo,
+            nudgeJson: args.nudgeJson,
         }));
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity

@@ -254,6 +254,12 @@ export type EgressTurnPlanArgs = {
      *  PROVENANCE (the kernel blanked it), never by inspecting the bytes.
      *  Fail-closed: a rid the kernel never declared stays a fault. */
     reasoningBlankRids?: ReadonlySet<number>;
+    /** #9689 phase A: the turn's post-turn nudge state, serialized by the
+     *  caller (session.state.nudge). Threaded to the record leg so EVERY turn
+     *  persists nudge into egress_flow.nudge + the session_ext kstate:nudge
+     *  fast-path key (was fold-only → a plain turn's nudge delta was lost on
+     *  restart). Optional: absent = this turn does not persist nudge. */
+    nudgeJson?: string;
     /** #8970 (deferred req booking — the issue's final rule: book the req
      *  only at res done): when present (and the turn is not a compress fold),
      *  the append does NOT run at prepare time. The fully-computed batch
@@ -273,6 +279,7 @@ export type EgressTurnPlanArgs = {
         prev: EgressViewRow[];
         ledger: EgressBlockLedgerInput | undefined;
         projected: EgressViewRow[];
+        nudgeJson: string | undefined;
     }) => void;
 };
 
@@ -498,5 +505,6 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
         reasoningBlankRids: args.reasoningBlankRids,
         fold: args.fold,
         deferTo: args.deferTo,
+        nudgeJson: args.nudgeJson,
     };
 }

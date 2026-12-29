@@ -550,6 +550,14 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     direction TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
+    -- #9689 phase A (nudge persistence): the session's nudge
+    -- (pressure-state NudgeState) JSON snapshot at the moment this op was
+    -- written. The nudge changes every turn, so it rides EVERY flow row — an
+    -- append-only history of the pressure ledger. Cold rebuild reads the fast
+    -- key session_ext "kstate:nudge"; this column is the authoritative
+    -- per-turn history and survives a fork verbatim. Nullable: rows written
+    -- without a nudge carry NULL.
+    nudge TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, op_seq)
 );

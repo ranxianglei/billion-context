@@ -362,7 +362,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             const egressStore = getStore()?.egressOpLogStore?.();
             if (egressStore == null) { deferredSuppressed = true; return; }
             try {
-                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
+                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger, nudgeJson: pending.nudgeJson });
                 // #9214: the threads fold re-anchor landed — clear the flag.
                 if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
                 if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
@@ -559,6 +559,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     nowMs: pending.nowMs,
                                     prev: pending.prev,
                                     ledger: pending.ledger,
+                                    nudgeJson: pending.nudgeJson,
                                 });
                                 // #9214: the threads fold re-anchor landed — clear the flag.
                                 if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);

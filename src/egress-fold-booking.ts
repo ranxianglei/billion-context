@@ -255,6 +255,9 @@ export function bookEgressCompressFold(args: {
         // #9555: rids the ingress leg minted THIS turn but the store
         // has not recorded yet — the carrier must land above them.
         inflightRidFloor,
+        // #9689 phase A: persist the post-fold (reset) nudge alongside the fold
+        // (session.state is already foldDelta.state here — line above).
+        nudgeJson: JSON.stringify(session.state.nudge),
     });
     // #9004: persist the booked carrier rid onto the block so the
     // kernel stamps it as ledgerSeq on every re-render — the record

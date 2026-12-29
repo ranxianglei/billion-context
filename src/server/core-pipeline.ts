@@ -193,6 +193,8 @@ export function recordEgressLaneTurn(args: {
         chainDeclared,
         truncatedRids: egressTruncationRids(session.state),
         deferTo,
+        // #9689 phase A: persist the post-turn nudge every turn (was fold-only).
+        nudgeJson: JSON.stringify(session.state.nudge),
     });
     if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
     return recorded;

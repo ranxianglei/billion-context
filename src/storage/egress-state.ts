@@ -306,7 +306,15 @@ export type EgressDirection = "req" | "res";
 
 type EgressOpType = "I" | "D" | "U";
 
-const INSERT_FLOW = `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+/** #9689 phase A: the nudge (pressure-state NudgeState) rides its own session_ext
+ *  fast key, written EVERY turn — atomic with the flow rows inside
+ *  egressAppendTurnBody. Separate from KSTATE_CONSTANTS_KEY ("kstate:constants")
+ *  because the bounded constants are fold-only while the nudge changes every
+ *  turn. The cold rebuild reads it from here; the egress_flow `nudge` column
+ *  (stamped on every row) is the authoritative per-turn history. */
+export const KSTATE_NUDGE_KEY = "kstate:nudge";
+
+const INSERT_FLOW = `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, nudge, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 const INSERT_STATE_ROW = `INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 // #9127 (streaming rewrite): the serving read walks egress_state in pos
@@ -1121,8 +1129,8 @@ function flowTypeOf(op: EgressOp, db: SqliteDatabase, sessionId: string): string
     return null;
 }
 
-function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, type: string | null, direction: string | null, payload: string, bytes: string | null, nowMs: number): void {
-    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, type, direction, payload, bytes, nowMs);
+function writeFlowRow(db: SqliteDatabase, sessionId: string, opSeq: number, rowType: EgressOpType, rid: number | null, msgid: string | null, partNum: number | null, type: string | null, direction: string | null, payload: string, bytes: string | null, nudgeJson: string | null, nowMs: number): void {
+    db.prepare(INSERT_FLOW).run(sessionId, opSeq, rowType, rid, msgid, partNum, type, direction, payload, bytes, nudgeJson, nowMs);
 }
 
 /** #8949: the BIRTH (I) op's payload — the verbatim op metadata that BOTH
@@ -1139,7 +1147,7 @@ function insertOpPayload(op: Extract<EgressOp, { type: "I" }>): string {
  * flow's page number — operation order + the concurrent-write CAS;
  * messages are never numbered here any more, 2026-11-28). The caller has
  * already validated the batch against the log as it is. */
-function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number): void {
+function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], firstOpSeq: number, nowMs: number, nudgeJson: string | null): void {
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         // 2026-12-09 owner ruling + 2026-12-10 amendment (server-issued
@@ -1175,13 +1183,13 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
         }
         const opSeq = firstOpSeq + i;
         if (op.type === "I") {
-            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", insertOpPayload(op), op.bytes, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "I", op.rid, op.msgid, op.partNum ?? null, flowTypeOf(op, db, sessionId), op.direction ?? "req", insertOpPayload(op), op.bytes, nudgeJson, nowMs);
         } else if (op.type === "D") {
             // 2026-11-27: the range endpoints are RIDS (self-issued, never
             // re-issued) — the msgid never indexes the log again.
             // #8774: a D range may mix directions, so the delete op itself
             // carries NULL — the direction history lives on the I rows.
-            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), null, JSON.stringify({ start: op.start, end: op.end }), null, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "D", null, null, null, flowTypeOf(op, db, sessionId), null, JSON.stringify({ start: op.start, end: op.end }), null, nudgeJson, nowMs);
         } else {
             const payload: Record<string, unknown> = { role: op.role };
             if (op.sysIn !== undefined) payload["sysIn"] = op.sysIn;
@@ -1190,7 +1198,7 @@ function writeFlowOps(db: SqliteDatabase, sessionId: string, ops: EgressOp[], fi
             // are written only on I rows. #8774: a U also never changes a
             // row's direction — the flow U row records the live row's
             // direction so the flow stays self-describing.
-            writeFlowRow(db, sessionId, opSeq, "U", op.rid, null, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nowMs);
+            writeFlowRow(db, sessionId, opSeq, "U", op.rid, null, null, flowTypeOf(op, db, sessionId), storedFlowDirection(db, sessionId, op.rid), JSON.stringify(payload), op.bytes, nudgeJson, nowMs);
         }
     }
 }
@@ -1643,8 +1651,9 @@ export function egressAppendTurn(
     ops: EgressOp[],
     nowMs: number,
     guard: { baseSeq: number },
+    nudgeJson?: string | null,
 ): EgressViewRow[] {
-    return db.transaction(() => egressAppendTurnBody(db, sessionId, ops, nowMs, guard));
+    return db.transaction(() => egressAppendTurnBody(db, sessionId, ops, nowMs, guard, nudgeJson));
 }
 
 /** The message-plane half of egressAppendTurn WITHOUT its own transaction —
@@ -1659,6 +1668,7 @@ export function egressAppendTurnBody(
     ops: EgressOp[],
     nowMs: number,
     guard: { baseSeq: number },
+    nudgeJson?: string | null,
 ): EgressViewRow[] {
     const seqs = nextSeqs(db, sessionId);
     if (seqs.opSeq - 1 !== guard.baseSeq) {
@@ -1679,7 +1689,17 @@ export function egressAppendTurnBody(
         }
     }
     const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);
-    writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs);
+    writeFlowOps(db, sessionId, ops, seqs.opSeq, nowMs, nudgeJson ?? null);
+    // #9689 phase A: the nudge (pressure state) changes every turn — persist it
+    // to the session_ext fast key in the SAME transaction (atomic with the flow
+    // rows). Cold rebuild reads "kstate:nudge" from here; the egress_flow nudge
+    // column (stamped on every row above) is the authoritative per-turn history.
+    if (nudgeJson != null) {
+        db.prepare(
+            "INSERT INTO session_ext (session_id, key, value_json, updated_at) VALUES (?, ?, ?, ?) " +
+                "ON CONFLICT (session_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        ).run(sessionId, KSTATE_NUDGE_KEY, nudgeJson, nowMs);
+    }
     applyOpsToState(db, sessionId, ops, stamped, seqs.opSeq, nowMs);
     const n = db
         .prepare("SELECT COUNT(*) AS c FROM egress_state WHERE session_id = ?")

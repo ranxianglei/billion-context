@@ -2953,15 +2953,15 @@ export class UnifiedStore {
      *  view). */
     /** Record one turn (guarded, validated, appended, applied to the live
      *  view — one transaction; src/storage/egress-state.ts egressAppendTurn). */
-    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number): EgressViewRow[] {
-        return egressAppendTurn(this.db, sessionId, ops, nowMs, { baseSeq });
+    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, nudgeJson?: string): EgressViewRow[] {
+        return egressAppendTurn(this.db, sessionId, ops, nowMs, { baseSeq }, nudgeJson ?? null);
     }
 
     /** Fold write (discussions/8312): the message batch AND the block batch
       *  in ONE transaction — either both commit or neither does. Same guard
       *  contract as egressAppendTurn (src/storage/egress-fold.ts). */
-    egressAppendFold(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null): EgressViewRow[] {
-        return egressAppendFoldTurn(this.db, sessionId, ops, nowMs, { baseSeq }, block);
+    egressAppendFold(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null, nudgeJson?: string): EgressViewRow[] {
+        return egressAppendFoldTurn(this.db, sessionId, ops, nowMs, { baseSeq }, block, nudgeJson ?? null);
     }
 
     /** Minimal identity row for an egress-on session (KDD #25,
