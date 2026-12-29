@@ -2174,11 +2174,13 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // context is back to unfolded. Narrow (booking faults are rare: CAS
         // races, invariant throws), loud, self-healing — no permanent
         // corruption. Closing the window (deferring the commit until the
-        // booking succeeds) is not a simple move: block-content caching,
-        // subagent mirroring, postCompressTail, and the booking's own record
-        // inputs (block ledger, truncation rids, rid floor) all read the
-        // committed state, and the commit IS the act that re-pays the prefix
-        // cache (#2748) — it needs its own design.
+        // booking succeeds) is not a simple move: subagent mirroring,
+        // postCompressTail, and the booking's own record inputs (block
+        // ledger, truncation rids, rid floor) read the committed state;
+        // block-content caching writes the session's blockContents against
+        // the fold view (res.state — the committed object only once the
+        // assignment lands); and the commit IS the act that re-pays the
+        // prefix cache (#2748) — it needs its own design.
         //
         // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
         // booking here advances the op-log seq MID-TURN, so the turn's deferred
