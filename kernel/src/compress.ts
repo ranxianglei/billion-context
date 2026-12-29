@@ -61,6 +61,7 @@ import type {
   CoreMessage,
   NudgeConfig,
   NudgeDecision,
+  NudgeState,
   ProcessTurnResult,
   Recommendation,
   StatusReport,
@@ -2345,7 +2346,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
 const nudgeNode: PipelineNode = {
   name: "nudge-inject",
   run(io, ctx) {
-    const nudge = decideNudge({
+    const { decision, nudge: decidedNudge } = decideNudge({
       tokenCount: ctx.tokenCount,
       tokenCountSource: ctx.tokenCountSource,
       config: ctx.config,
@@ -2355,7 +2356,7 @@ const nudgeNode: PipelineNode = {
       countTokens: ctx.countTokens,
     });
 
-    let stamped = { ...io.state.nudge };
+    let stamped: NudgeState = { ...decidedNudge };
 
     // #3674: every nudge reference is a LOW-WATER mark — it may only ride
     // DOWN with the observed token count, never up. Growth therefore always
@@ -2412,29 +2413,29 @@ const nudgeNode: PipelineNode = {
       }
     }
 
-    if (nudge.shouldInject) {
+    if (decision.shouldInject) {
       stamped.lastNudgeShownTokens = ctx.tokenCount;
       // Record the injected tier's own cadence baseline. Shared baseline
       // (lastNudgeShownTokens) suppresses lower-priority tiers within this
       // turn; the per-tier entry throttles re-firing of the SAME tier.
-      if (nudge.tier !== null) {
+      if (decision.tier !== null) {
         stamped.lastShownByTier = {
           ...stamped.lastShownByTier,
-          [nudge.tier]: ctx.tokenCount,
+          [decision.tier]: ctx.tokenCount,
         };
       }
       // #5698: bank the offered tier-1 mass as the compliance denominator —
       // the first applyCompression after this fire compares its harvest
       // against this number to detect a non-draining T1 channel.
-      if (nudge.tier === 1 && nudge.breakdown) {
-        stamped.lastT1FirePending = nudge.breakdown.pendingT1;
+      if (decision.tier === 1 && decision.breakdown) {
+        stamped.lastT1FirePending = decision.breakdown.pendingT1;
       }
     }
 
     return {
       ...io,
-      state: { ...io.state, nudge: stamped },
-      effects: { ...io.effects, nudge },
+      state: exitNudge(io.state, stamped),
+      effects: { ...io.effects, nudge: decision },
     };
   },
 };
@@ -3070,6 +3071,33 @@ function validateSummaryLength(
   }
 }
 
+/**
+ * THE NUDGE BARRIER (#9689) — mirrors enterCompression/exitCompression for the
+ * nudge sub-object. `enterNudge` is the read endpoint (the pure decision layer
+ * sees ONLY this NudgeState view); `exitNudge` is the write endpoint (the
+ * execution layer stamps the view and writes it back as a fresh state). The
+ * decision layer (decideNudge) never mutates state — it computes the next
+ * NudgeState and returns it; the producer side lives in nudgeNode.
+ */
+export function enterNudge(state: CompressionState): NudgeState {
+  return state.nudge;
+}
+
+export function exitNudge(
+  state: CompressionState,
+  nudge: NudgeState,
+): CompressionState {
+  return { ...state, nudge };
+}
+
+/** decideNudge is pure: it returns the decision AND the next nudge view (it
+ *  never mutates the incoming state). The execution layer (nudgeNode) owns
+ *  stamping / injection and writes the result back via exitNudge. */
+export interface NudgeDecisionResult {
+  decision: NudgeDecision;
+  nudge: NudgeState;
+}
+
 interface NudgeInput {
   tokenCount: number;
   tokenCountSource?: "usage" | "estimate";
@@ -3153,8 +3181,13 @@ function pendingByTier(
   return out;
 }
 
-function decideNudge(input: NudgeInput): NudgeDecision {
+function decideNudge(input: NudgeInput): NudgeDecisionResult {
   const { config, state, tokenCount, recommendation, countTokens } = input;
+  // BARRIER in (#9689): the decision layer reads nudge state ONLY through the
+  // nudge view, and never mutates it — it computes the next NudgeState and
+  // returns it (NudgeDecisionResult). Stamping / injection live in nudgeNode,
+  // outside this pure core.
+  const nudge = enterNudge(state);
   const limit = config.modelContextLimit;
   // #8153: percentage bands judge against the UNRESERVED window when the host
   // supplies it — `modelContextLimit` may carry the output-headroom-reserved
@@ -3198,9 +3231,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // first round, so pressure is injected the moment it first arrives.
   const estimateHoldStreak =
     input.tokenCountSource === "estimate"
-      ? (state.nudge.estimateHoldStreak ?? 0) + 1
+      ? (nudge.estimateHoldStreak ?? 0) + 1
       : 0;
-  state.nudge.estimateHoldStreak = estimateHoldStreak > 0 ? estimateHoldStreak : undefined;
   const maxEstimateHoldRounds = Math.max(
     0,
     Math.floor(config.nudge.maxEstimateHoldRounds ?? 2),
@@ -3211,8 +3243,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     config.nudge.requireUsageSampleForPressure !== false &&
     estimateHoldStreak <= maxEstimateHoldRounds;
 
-  const baseline = state.nudge.lastPerMessageNudgeTokens;
-  const hadPendingNudge = state.nudge.lastNudgeShownTokens > 0;
+  const baseline = nudge.lastPerMessageNudgeTokens;
+  const hadPendingNudge = nudge.lastNudgeShownTokens > 0;
 
   const hasPendingNudge = hadPendingNudge;
   const effectiveThreshold = hasPendingNudge
@@ -3220,8 +3252,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     : nudgeGrowthTokens;
 
   const growthReference =
-    state.nudge.lastNudgeShownTokens > 0
-      ? state.nudge.lastNudgeShownTokens
+    nudge.lastNudgeShownTokens > 0
+      ? nudge.lastNudgeShownTokens
       : baseline > 0
         ? baseline
         : tokenCount;
@@ -3278,7 +3310,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // qualifies. Absent the flag (eager lanes, fresh states, tiers off)
   // everything decides byte-identically.
   const t1HarvestStall =
-    config.tiers.enabled && state.nudge.t1HarvestStall === true;
+    config.tiers.enabled && nudge.t1HarvestStall === true;
   let stallEscalated = false;
   // #8153: escalation band = [maxContextLimitPct − 0.05, maxContextLimitPct).
   // Below the pressure line the kernel is quiet (pending < growth threshold)
@@ -3306,7 +3338,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // usage band still waits, as before; and the tier branches below apply
   // unchanged.
   const firstSightMassReady =
-    state.nudge.lastNudgeShownTokens === 0 &&
+    nudge.lastNudgeShownTokens === 0 &&
     baseline === 0 &&
     usage >= config.nudge.minContextLimitPct &&
     Math.max(t1Eff, t2Pen, t3Pen) >= nudgeGrowthTokens;
@@ -3315,15 +3347,15 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // clients (85 absorbs in one 4.5h log) then never cross the floor and a
   // huge ready mass sits idle for hours ("growth 4450 < floor 33750, ready:
   // T1 302220"). The host banks the repeatedly-skipped MEASURED growth into
-  // state.nudge.absorbedDebt and counts the absorbs. Debt (and the drain
+  // nudge.absorbedDebt and counts the absorbs. Debt (and the drain
   // guard below) pay ONLY once absorbCount >= 2: a SINGLE abort stays
   // byte-identically quiet as #5293 pinned — its debt may be large (one
   // abort after a long quiet stretch banks the whole interval) but it must
   // not re-fire the cadence on the user's redirect. The SECOND absorb is
   // the proof the session is abort-heavy, not redirect-polite, so the bank
   // pays into the floor like live growth and the 209-era cadence recovers.
-  const absorbedDebt = state.nudge.absorbedDebt ?? 0;
-  const absorbCount = state.nudge.absorbCount ?? 0;
+  const absorbedDebt = nudge.absorbedDebt ?? 0;
+  const absorbCount = nudge.absorbCount ?? 0;
   const repeatAbsorbs = absorbCount >= 2;
   const payableDebt = repeatAbsorbs ? absorbedDebt : 0;
   // Backlog-drain guard (#5415; same philosophy as the #194 first-sight
@@ -3337,7 +3369,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   const backlogDrainReady =
     repeatAbsorbs &&
     absorbedDebt > 0 &&
-    state.nudge.lastNudgeShownTokens === 0 &&
+    nudge.lastNudgeShownTokens === 0 &&
     Math.max(t1Eff, t2Pen, t3Pen) >= 2 * tierThresholds[1] &&
     usage >= config.nudge.minContextLimitPct;
   const growthReady =
@@ -3405,7 +3437,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     // T1 effective 447K vs T2 112K, so dominance can never hold even though
     // ONE distill call reclaims 91.6% of the floor). Cadence still applies.
     if (t1HarvestStall && t3Pen >= tierThresholds[3] && t3Pen > t2Pen) {
-      const lastShown = state.nudge.lastShownByTier[3] ?? 0;
+      const lastShown = nudge.lastShownByTier[3] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -3419,7 +3451,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       t1HarvestStall &&
       t2Pen >= tierThresholds[2]
     ) {
-      const lastShown = state.nudge.lastShownByTier[2] ?? 0;
+      const lastShown = nudge.lastShownByTier[2] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -3436,7 +3468,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       config.tiers.enabled &&
       (t2CountReady || (t2Pen >= tierThresholds[2] && t2Pen > t1Eff))
     ) {
-      const lastShown = state.nudge.lastShownByTier[2] ?? 0;
+      const lastShown = nudge.lastShownByTier[2] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -3451,7 +3483,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       (t3CountReady ||
         (t3Pen >= tierThresholds[3] && t3Pen > t2Pen && t3Pen > t1Eff))
     ) {
-      const lastShown = state.nudge.lastShownByTier[3] ?? 0;
+      const lastShown = nudge.lastShownByTier[3] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -3534,8 +3566,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       .filter(
         (t) =>
           ((tiers[t]?.pending ?? 0) >= tierThresholds[t] || countReady(t)) &&
-          (state.nudge.lastShownByTier[t] ?? 0) > 0 &&
-          tokenCount - (state.nudge.lastShownByTier[t] ?? 0) < growthFloor,
+          (nudge.lastShownByTier[t] ?? 0) > 0 &&
+          tokenCount - (nudge.lastShownByTier[t] ?? 0) < growthFloor,
       )
       .map((t) => `T${t} (cadence)`);
     const blockedHint =
@@ -3583,7 +3615,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   );
 
 
-  return {
+  const decision: NudgeDecision = {
     shouldInject,
     reason,
     compressibleRanges: rec?.recommendedRanges ?? [],
@@ -3616,6 +3648,11 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     // text only when the mode is on (absent = byte-identical text).
     turnAligned: config.turnAligned === true,
   };
+  const nextNudge: NudgeState = {
+    ...nudge,
+    estimateHoldStreak: estimateHoldStreak > 0 ? estimateHoldStreak : undefined,
+  };
+  return { decision, nudge: nextNudge };
 }
 
 function computeContextBreakdown(
