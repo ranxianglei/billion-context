@@ -85,6 +85,7 @@ import {
 } from "./proxy-state.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
+import { detectStaleWalGeneration, describeStaleWal } from "./wal-generation.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
 
@@ -752,6 +753,42 @@ export class UnifiedStore {
         // peer resolves by default)? Failure paths below close the handle
         // only when NO peer can be sharing the WAL — see close().
         const sharedHere = path === join(sessionsDir(), "index.db");
+        // #7156 review: read the ownership lock BEFORE any ok verdict is
+        // cached (the claim below at #4175 happens AFTER the integrity block
+        // and would overwrite this evidence). A live foreign holder means the
+        // file may change outside this process's writes while our scan runs —
+        // an ok verdict stamped in that window poisons every later boot
+        // (cache hit skips the rescan; the incident's .chk ok at 19:19:23 was
+        // written by exactly such a scan while the wedged predecessor was
+        // still writing). Fail-open like the #4175 block: unreadable means
+        // "no evidence".
+        let foreignLockPidAtBoot: number | null = null;
+        try {
+            const bootLockPath = `${path}.lock`;
+            if (existsSync(bootLockPath)) {
+                const parsed = JSON.parse(readFileSync(bootLockPath, "utf8")) as { pid?: unknown };
+                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
+                if (pid !== null && pid !== process.pid && processAlive(pid)) foreignLockPidAtBoot = pid;
+            }
+        } catch {
+            /* unreadable lockfile: no evidence of a foreign writer */
+        }
+        // #8617: a leftover index.db-wal from an OLDER generation of index.db
+        // is still a valid WAL to SQLite, whose replay shrinks/truncates the
+        // newer main db while page 1 still declares the newer page count
+        // ("database disk image is malformed"). Refuse BEFORE opening: opening
+        // runs WAL recovery and its checkpoint can apply the stale frames.
+        // Skipped while a live foreign writer holds the lock (a shared
+        // writer's WAL is the live journal, not a leftover) and fail-open on
+        // unreadable/absent files — the #4175 checks below still run after.
+        if (foreignLockPidAtBoot === null) {
+            const staleWal = detectStaleWalGeneration(path);
+            if (staleWal !== null) {
+                const detail = describeStaleWal(staleWal, path);
+                recordIntegrityOutcome(path, false, 0, detail.slice(0, 400));
+                throw new StorageIntegrityError(path, detail.slice(0, 400));
+            }
+        }
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
         // The pre-migration quick_check below runs BEFORE the storagePragmas
         // loop installs the connection's busy handler — on a bare handle the
@@ -784,26 +821,6 @@ export class UnifiedStore {
         // stale FAIL left behind by an older version is treated as a miss and
         // re-scanned fresh. BILI_STORAGE_QUICK_CHECK=0 opts out of all
         // of it (no check, no cache IO).
-        // #7156 review: read the ownership lock BEFORE any ok verdict is
-        // cached (the claim below at #4175 happens AFTER the integrity block
-        // and would overwrite this evidence). A live foreign holder means the
-        // file may change outside this process's writes while our scan runs —
-        // an ok verdict stamped in that window poisons every later boot
-        // (cache hit skips the rescan; the incident's .chk ok at 19:19:23 was
-        // written by exactly such a scan while the wedged predecessor was
-        // still writing). Fail-open like the #4175 block: unreadable means
-        // "no evidence".
-        let foreignLockPidAtBoot: number | null = null;
-        try {
-            const bootLockPath = `${path}.lock`;
-            if (existsSync(bootLockPath)) {
-                const parsed = JSON.parse(readFileSync(bootLockPath, "utf8")) as { pid?: unknown };
-                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
-                if (pid !== null && pid !== process.pid && processAlive(pid)) foreignLockPidAtBoot = pid;
-            }
-        } catch {
-            /* unreadable lockfile: no evidence of a foreign writer */
-        }
         let bootVerdictFresh = false; // this lifetime actually scanned ok (sync or background)
         const mode = integrityModeFor(path);
         if (mode.kind === "cached-ok") {
