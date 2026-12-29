@@ -22,7 +22,7 @@ import type { CoreMessage } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import { _resetPluginStateForTest } from "../src/plugin.ts";
+import { _resetPluginStateForTest, forkSnapshotMediaComparable } from "../src/plugin.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
@@ -162,6 +162,57 @@ test("v2 lane adopts a UI user fork announced via session.forked (#5509)", async
             body: JSON.stringify(childBody),
         });
         assert.equal(replay.status, 200, await replay.text());
+        dispose();
+    } finally {
+        await h.close();
+    }
+});
+
+const PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+test("fork snapshot media gate allows image cores and refuses audio (#3011)", () => {
+    assert.equal(forkSnapshotMediaComparable([{ role: "user", text: "plain text" } as CoreMessage]), true);
+    assert.equal(forkSnapshotMediaComparable([{ role: "user", text: "[image]", imagePart: true } as unknown as CoreMessage]), true);
+    assert.equal(forkSnapshotMediaComparable([{ role: "user", text: "", rawOpenaiContentParts: [{ type: "input_audio" }] } as unknown as CoreMessage]), false);
+});
+
+test("v2 lane adopts a UI user fork when the parent contains an image (#3011)", async () => {
+    const h = await harness();
+    try {
+        const imageContent = [
+            { type: "text", text: "tail original" },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_B64}` } },
+        ];
+        const seed = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "opencode", "x-bili-plugin-conversation": "oc-parent-img" },
+            body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages: [
+                { role: "system", content: "system prompt" },
+                { role: "user", content: "first original ".repeat(250) },
+                { role: "assistant", content: "second original ".repeat(250) },
+                { role: "user", content: imageContent },
+            ] }),
+        });
+        assert.equal(seed.status, 200, await seed.text());
+        const fake = makeV2Ctx();
+        const dispose = await createOpencodeV2Setup()(fake.ctx as never);
+        fake.pushEvent({ type: "session.forked", data: { sessionID: "oc-child-img", parentID: "oc-parent-img" } });
+        await fake.untilConsumed(1);
+        const url = `${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`;
+        const body = { model: "claude-test", max_tokens: 1024, stream: false, messages: [
+            { role: "system", content: "system prompt" },
+            { role: "user", content: "first original ".repeat(250) },
+            { role: "assistant", content: "second original ".repeat(250) },
+            { role: "user", content: imageContent },
+            { role: "user", content: "new fork tail" },
+        ] };
+        const request = new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        await fake.fire("http.request", { sessionID: "oc-child-img", model: { providerID: "qwen", id: "m1" }, request });
+        const snap = await fetch(`${h.origin}/__bili/plugin/snapshot?conversationId=oc-child-img`);
+        const snapText = await snap.text();
+        assert.equal(snap.status, 200, snapText);
+        const snapBody = JSON.parse(snapText) as { orderedMessages: unknown[] };
+        assert.equal(snapBody.orderedMessages.length, 4, "child inherited the parent's four-message prefix including the image core");
         dispose();
     } finally {
         await h.close();

@@ -1312,6 +1312,42 @@ export function comparableHistory(value: unknown): boolean {
     if (part.parts !== undefined) return comparableHistory(part.parts);
     return typeof part.text === "string" || Array.isArray(part.tool_calls);
 }
+// #3011/#7353: images are opaque on the wire but not ambiguous to the core
+// codecs — every image becomes its own core message (`imagePart: true`) and
+// its bytes are folded into the message id (`mediaFingerprint`). The legacy
+// `publicSnapshotTextComparable` flag only distinguishes "text comparable",
+// so a parent with an image refuses every fork before the snapshot can even
+// be built. Allow snapshots whose opaque content is images and nothing else;
+// audio, files and unknown sidecars still fail closed.
+export function forkSnapshotMediaComparable(messages: readonly CoreMessage[]): boolean {
+    return messages.every((message) => {
+        const raw = message as CoreMessage & {
+            imagePart?: unknown;
+            rawOpenaiContent?: unknown;
+            rawOpenaiContentParts?: unknown[];
+            rawAnthropicBlock?: unknown;
+            rawGoogleParts?: unknown[];
+        };
+        if (raw.imagePart === true) return true;
+        const openaiPart = raw.rawOpenaiContent as Record<string, unknown> | undefined;
+        if (openaiPart !== undefined) {
+            return openaiPart?.type === "image_url" || openaiPart?.type === "input_image";
+        }
+        if (Array.isArray(raw.rawOpenaiContentParts) && raw.rawOpenaiContentParts.length > 0) return false;
+        const anthropicPart = raw.rawAnthropicBlock as Record<string, unknown> | undefined;
+        if (anthropicPart !== undefined) return anthropicPart?.type === "image";
+        if (Array.isArray(raw.rawGoogleParts)) {
+            return raw.rawGoogleParts.every((value) => {
+                const part = value as Record<string, unknown> | null;
+                if (!part) return false;
+                if (typeof part.text === "string") return true;
+                const inline = part.inlineData as Record<string, unknown> | undefined;
+                return typeof inline?.mimeType === "string" && inline.mimeType.startsWith("image/");
+            });
+        }
+        return true;
+    });
+}
 // #9355 op_seq fork: the client identifies the fork point by message rid
 // (the ledger's one-shot identity) and/or wall-clock time. The server
 // resolves them to an op_seq watermark (the ledger's append order) and cuts
@@ -1608,9 +1644,10 @@ function forkSnapshot(session: Session, source?: CoreMessage[] | null) {
     // the client's bytes, and is re-derived every turn — digesting it would
     // flag every stamped cell as spurious drift on the child's first request.
     // Signed content rides thinkingSignature/googleThoughtSignature inside the
-    // identity hash, so only genuinely uncomparable content (images, audio,
-    // publicSnapshotTextComparable === false) still refuses.
-    if (session.metadata.publicSnapshotTextComparable === false) throw new Error("multimodal or opaque content cannot be compared by text");
+    // identity hash. Image-only media is exact (image core + mediaFingerprint
+    // in the id), so the legacy text-only flag alone must not refuse it; audio,
+    // files and unknown sidecars still refuse.
+    if (session.metadata.publicSnapshotTextComparable === false && !forkSnapshotMediaComparable(messages)) throw new Error("multimodal or opaque content cannot be compared by text");
     const orderedMessages = messages.map((m, i): ForkIdentity => {
         // #9514: summary carriers (acp_summary_bN) ride the SAME bidirectional
         // check as every other message — their ref is issued at record time
