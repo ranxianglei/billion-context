@@ -53,6 +53,7 @@ import {
 import type {
   ApplyCompressionResult,
   CompressionBlock,
+  CompressionCoreView,
   CompressionState,
   CompressionTier,
   Config,
@@ -1249,6 +1250,43 @@ export type CompressPureResult =
   | CompressPureApplyError
   | CompressPureCommitted;
 
+/**
+ * THE BARRIER (#9689) between the producer-side full session state and the pure
+ * compression consumer. `enterCompression` projects a CompressionState down to
+ * the CompressionCoreView the pure core is allowed to see; `exitCompression`
+ * writes the consumer's product back. These are the ONLY sanctioned way across
+ * the seam — everything producer-side (stats writes, nudge, latches, timestamps,
+ * rules, …) lives outside and compressPure is blind to it by construction.
+ */
+export function enterCompression(state: CompressionState): CompressionCoreView {
+  return {
+    blocks: state.blocks,
+    messageRefs: state.messageRefs,
+    deadRefs: state.deadRefs,
+    hiddenOrphanRefs: state.hiddenOrphanRefs,
+    nextBlockId: state.nextBlockId,
+    nextRunId: state.nextRunId,
+  };
+}
+
+/** The consumer's write-back surface: the fields the pure core owns and mutates.
+ *  messageRefs / hiddenOrphanRefs are READ-ONLY for the consumer, so they never
+ *  cross back — enterCompression hands them over, exitCompression ignores them. */
+export type CompressionCoreProduct = Pick<
+  CompressPureResult,
+  "blocks" | "deadRefs" | "nextBlockId" | "nextRunId"
+>;
+
+export function exitCompression(
+  state: CompressionState,
+  product: CompressionCoreProduct,
+): void {
+  state.blocks = product.blocks;
+  state.deadRefs = product.deadRefs;
+  state.nextBlockId = product.nextBlockId;
+  state.nextRunId = product.nextRunId;
+}
+
 export function compressPure(input: CompressPureInput): CompressPureResult {
   const countTokens = input.countTokens ?? defaultCountTokens;
 
@@ -1470,18 +1508,20 @@ export function createCore(ports: Ports = {}): CompressionCore {
     // #3939: snapshot pre-fold block ids so applyFoldSideEffects clears latches
     // only for blocks that did not exist before this call.
     const preFoldBlockIds = new Set(state.blocks.map((b) => b.blockId));
+    // BARRIER in (#9689): project the full state down to the pure consumer view.
+    const view = enterCompression(state);
     const pure = compressPure({
       messages: input.messages,
-      blocks: state.blocks,
-      messageRefs: state.messageRefs,
+      blocks: view.blocks,
+      messageRefs: view.messageRefs,
       ranges: inputRanges,
       config: input.config,
-      deadRefs: state.deadRefs,
-      hiddenOrphanRefs: state.hiddenOrphanRefs,
+      deadRefs: view.deadRefs,
+      hiddenOrphanRefs: view.hiddenOrphanRefs,
       stats: state.stats,
       now: Date.now(),
-      nextBlockId: state.nextBlockId,
-      nextRunId: state.nextRunId,
+      nextBlockId: view.nextBlockId,
+      nextRunId: view.nextRunId,
       protectedMessageIds:
         input.protectedMessageIds ??
         computeProtectedRefs(
@@ -1492,12 +1532,10 @@ export function createCore(ports: Ports = {}): CompressionCore {
         ),
       countTokens,
     });
-    // Write the compression-domain product back into the working state. The
-    // pressure domain on `state` is untouched (compressPure never touched it).
-    state.blocks = pure.blocks;
-    state.deadRefs = pure.deadRefs;
-    state.nextBlockId = pure.nextBlockId;
-    state.nextRunId = pure.nextRunId;
+    // BARRIER out (#9689): write the consumer's product back into the working
+    // state. The pressure domain on `state` is untouched (compressPure never
+    // touched it).
+    exitCompression(state, pure);
 
     if (
       pure.kind === "all-failed" ||

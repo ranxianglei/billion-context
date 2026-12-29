@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCore, compressPure } from "../src/compress.js";
+import {
+  createCore,
+  compressPure,
+  enterCompression,
+  exitCompression,
+} from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage } from "../src/types.js";
@@ -111,4 +116,59 @@ test("compressPure committed product creates a block and carries no pressure fie
   for (const key of forbidden) {
     assert.ok(!outKeys.includes(key), "compressPure result must not contain pressure field " + key);
   }
+});
+
+test("barrier: enterCompression exposes only the consumer view; exitCompression preserves the producer domain", () => {
+  const { state } = buildState();
+  // Seed producer-side fields with distinctive values so we can prove the
+  // barrier never touches them.
+  state.nudge.lastNudgeShownTokens = 4242;
+  state.stats.compressionCount = 7;
+  state.terminalStreak = 3;
+  state.tsStamps = { m00001: 111, m00002: 222 };
+
+  // enterCompression: the view carries exactly the six consumer fields and none
+  // of the producer domain.
+  const view = enterCompression(state);
+  const viewKeys = Object.keys(view).sort();
+  assert.deepStrictEqual(viewKeys, [
+    "blocks",
+    "deadRefs",
+    "hiddenOrphanRefs",
+    "messageRefs",
+    "nextBlockId",
+    "nextRunId",
+  ]);
+  for (const producerField of [
+    "nudge",
+    "stats",
+    "terminalStreak",
+    "tsStamps",
+    "tokenSnapshot",
+    "rules",
+    "viewLatches",
+    "emergencyTruncateLatch",
+    "renderDeferredRefs",
+    "pendingOrphanSweepMinRef",
+    "sweptOrphanCallIds",
+    "absorbed",
+  ]) {
+    assert.ok(
+      !viewKeys.includes(producerField),
+      "enterCompression view must not carry producer field " + producerField,
+    );
+  }
+
+  // exitCompression: writes the consumer product back and leaves the producer
+  // domain byte-identical.
+  const product = { blocks: [], deadRefs: undefined, nextBlockId: 99, nextRunId: 88 };
+  exitCompression(state, product);
+  assert.deepEqual(state.blocks, [], "consumer blocks written back");
+  assert.equal(state.nextBlockId, 99, "nextBlockId written back");
+  assert.equal(state.nextRunId, 88, "nextRunId written back");
+  // Producer domain untouched by the barrier.
+  assert.equal(state.nudge.lastNudgeShownTokens, 4242, "nudge untouched by barrier");
+  assert.equal(state.stats.compressionCount, 7, "stats untouched by barrier");
+  assert.equal(state.terminalStreak, 3, "terminalStreak untouched by barrier");
+  assert.deepEqual(state.tsStamps, { m00001: 111, m00002: 222 }, "tsStamps untouched by barrier");
 });
