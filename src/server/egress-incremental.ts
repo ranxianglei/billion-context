@@ -520,10 +520,20 @@ function extractBodySystemText(
         }
         return texts.join("\n\n");
     }
-    // anthropic + responses: the prepare leg keeps the live system
-    // (parsed.system / full-wire instructions), so this returns "" — lane-run
-    // still consumes it (clientSystem = coreOut.systemText), it is just empty
-    // for these two wires; the live head rides via the prepare leg, not the body.
+    if (protocol === "anthropic") {
+        // anthropic carries the system as a top-level field (a string or an array
+        // of text blocks). Extract it HERE so the incremental path serves the
+        // CURRENT body's system — the same source the threads arm already uses
+        // (extractSystem(synth.system), see the probe's threads hit above). The
+        // old "" assumed a "prepare leg" would keep the live head, but lane-run
+        // only consults the prepare leg (inA.toCore) when incrView is undefined;
+        // on every incremental turn (bootstrap / anchored / fork) the client
+        // system was dropped from the booked head. That is the #1876 regression
+        // that surfaced once #9633 retired the full-parse fallback.
+        return extractSystem(synth.system as AnthropicRequestBody["system"]);
+    }
+    // responses: the system rides the full-wire instructions, kept by the prepare
+    // leg; the incremental arm serves "" here (lane-run consumes it as clientSystem).
     return "";
 }
 
