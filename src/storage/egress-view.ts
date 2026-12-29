@@ -318,9 +318,10 @@ export function egressEchoContentEq(a: string, b: string): boolean {
 
 /** Two recorded rows' bytes are CONTENT-equal when their JSON objects agree
  *  after every leading citation tag is stripped from the text AND the
- *  server-managed volatile sidecars are dropped (the write nonce `_wn`
- *  #9612/#9682, wireIndex/ts/ledgerSeq #9271 — the same set
- *  egressEchoContentEq strips). The tag layer (additive, record-time, this
+ *  server-managed volatile sidecars are dropped (wireIndex/ts/ledgerSeq
+ *  #9271 — the set egressEchoContentEq strips — plus the write nonce
+ *  `_wn`, #9612/#9682, which the echo comparator does not yet drop).
+ *  The tag layer (additive, record-time, this
  *  server's own) never counts as content drift, and neither does a
  *  sidecar: a row re-rendered through the kernel (the fold's carrier
  *  anchor) must compare equal to its booked bytes, or every surviving
