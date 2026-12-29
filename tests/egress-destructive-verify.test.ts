@@ -331,7 +331,7 @@ test("#8312-D3 (inverted per rule 0, 2026-12-22): corrupt the BLOCK state → th
     }
 });
 
-test("#8312-D4: record-only (unarmed) never swaps — the table is write-only for the lane (the OFF-side contract)", () => {
+test("#8312-D4: record-only (unarmed) never swaps and never records (#9704) — the lane serves its own bytes (the OFF-side contract)", () => {
     const H = open();
     try {
         const S = "s-destructive-recordonly";
@@ -346,17 +346,17 @@ test("#8312-D4: record-only (unarmed) never swaps — the table is write-only fo
         const tampered = JSON.parse(row.bytes) as { text?: string };
         tampered.text = "TAMPERED-BY-SQL";
         H.db.prepare("UPDATE egress_state SET bytes = ? WHERE session_id = ? AND rid = 1").run(JSON.stringify(tampered), S);
-        // A record-only turn: the lane serves its OWN bytes; the table only
-        // receives records (the mirror-log contract — the table is not this
-        // turn's input domain).
+        // A record-only turn: the lane serves its OWN bytes and writes
+        // nothing (#9704 retired record-only turns — the table is neither
+        // this turn's input nor its output; the tampered row above is simply
+        // never touched).
         const outcome = resolveEgressAuthority({
             session: fakeSession(), st: H.store, sessionId: S,
             core: [M("u1", "hello world")] as unknown as BiliMessage[],
             log: () => {}, armed: false,
         });
         assert.equal(outcome.swappedCore, null, "record-only turns never swap — no table read on the serve path");
-        assert.ok(outcome.recordCore !== null);
-        assert.equal(textOf(outcome.recordCore[0]), "hello world", "the client's original bytes go into the log");
+        assert.equal(outcome.recordCore, null, "unarmed — nothing is recorded (#9704)");
     } finally {
         close(H);
     }

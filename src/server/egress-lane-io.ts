@@ -304,7 +304,13 @@ export function egressTinyBudget(parsed: unknown): boolean {
  *  inside recordEgressTurn keyed on args.armed (#8098 — record-only turns keep
  *  the permissive diff), not here. The cold-load read path rebuilds blocks for
  *  ANY session with flow rows (shadow.ts egressOn = latch || egressStateMaxSeq
- *  > 0) — it simply found an empty ledger before. */
+ *  > 0) — it simply found an empty ledger before.
+ *
+ *  #9704: record-only TURNS are retired (resolveEgressAuthority returns
+ *  recordCore null when unarmed), and #8964 already armed the proxy-mode
+ *  sessions this comment describes — the per-turn record leg now records
+ *  armed turns only; the fold-booking leg keeps its own egressAuthority
+ *  latch gate (a latched session's current turn may still be unarmed). */
 export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord): EgressBlockLedgerInput | undefined {
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
         ? { state: session.state, blockContents: session.blockContents, compressResultStamp }
@@ -441,9 +447,18 @@ export function resolveEgressAuthority(args: {
         st.ensureEgressIdentity?.(buildEgressIdentityInput(session));
     }
     if (!armed) {
-        // Record-only turn: the lane's own core is written as-is and served
-        // as-is.
-        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core };
+        // #9704: record-only turns are RETIRED. An unarmed turn (an internal
+        // fallback lane: zcode memory worker / degraded zombie / compression-
+        // proxy) is served but NOT recorded: its payload is not a resend of
+        // this session — arrival pairing was already ruled out (#8854 review
+        // P0-2) — and recording its bytes as-is made these lanes the ledger's
+        // last source of tag-only U ops (clean echoed bytes vs the stamped
+        // row), keeping the chain-anchor guard's echo-artifact exemptions
+        // alive (#9689 goal ⑥). recordCore null → recordEgressLaneTurn skips
+        // the record and serveFromLedger returns null — the lane keeps
+        // serving its own core exactly as before. The identity upsert above
+        // is untouched (KDD #25), and base/baseSeq keep feeding the serve path.
+        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: null };
     }
     if (base0.view.length === 0) {
         // Turn-1 cold start (ruling 7439-5): the client bytes are the

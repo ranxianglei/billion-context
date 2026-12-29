@@ -588,15 +588,17 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     //    never a re-rendered dynamic head beside the ledger. An omission turn
     //    (or internal lane) that booked nothing serves the established head;
     //    a session that never declared anything and has no blocks to speak of
-    //    gets the table's truth: "" (no system). Internal fallback lanes on a
-    //    never-established session (non-echo payload, #8991/#9006) render
-    //    their own assembled head — the pre-#9376 bytes for that corner;
+    //    gets the table's truth: "" (no system). An unarmed turn records
+    //    nothing (#9704 retired record-only turns; internal fallback lanes,
+    //    non-echo payload #8991/#9006), so it renders its own assembled head
+    //    — the pre-#9376 bytes for that corner;
     //    they never ESTABLISH, and a payload-declared system is the session's
     //    own host system (or keys to the lane's own session), so the session's
     //    head stays the session's.
     //  * no table this turn (title-gen / egress off / store absent / flow
-    //    latched-unreadable → recordCore null): the turn's own assembled
-    //    head, exactly the bytes the record leg would book. An ARMED turn on
+    //    latched-unreadable / unarmed turn retired by #9704 → recordCore
+    //    null): the turn's own assembled head, exactly the bytes the record
+    //    leg would book. An ARMED turn on
     //    a latched-unreadable flow never gets here — resolveEgressAuthority
     //    already threw; a store-absent turn (legacy/network backend) records
     //    nothing and renders the assembled head, the only head available.
