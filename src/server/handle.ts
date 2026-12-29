@@ -205,7 +205,17 @@ export async function handle(
 ): Promise<void> {
     const admission = new DecodedRequestAdmission();
     const decodingAbort = new AbortController();
-    const close = () => { if (!res.writableEnded) decodingAbort.abort(); };
+    const close = () => {
+        if (res.writableEnded) return;
+        decodingAbort.abort();
+        // A client that disconnects after the response started never lets the
+        // handler reach its finally if the upstream stream stays pending
+        // (for example, a body reader that ignores the abort). Return the
+        // large-decode slot as soon as nobody is left to receive the reply.
+        // Before headers are sent, decoding may still own the buffered body,
+        // so keep the slot until the normal cleanup path releases it.
+        if (res.headersSent) admission.release();
+    };
     res.on("close", close);
     try {
         // #3248 incremental lane: intercept BEFORE handleAdminRoute — the turn
