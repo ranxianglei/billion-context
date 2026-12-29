@@ -308,7 +308,9 @@ export function egressTinyBudget(parsed: unknown): boolean {
  *
  *  #9704: record-only TURNS are retired (resolveEgressAuthority returns
  *  recordCore null when unarmed), and #8964 already armed the proxy-mode
- *  sessions this comment describes — this ledger now feeds armed turns only. */
+ *  sessions this comment describes — the per-turn record leg now records
+ *  armed turns only; the fold-booking leg keeps its own egressAuthority
+ *  latch gate (a latched session's current turn may still be unarmed). */
 export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord): EgressBlockLedgerInput | undefined {
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
         ? { state: session.state, blockContents: session.blockContents, compressResultStamp }
