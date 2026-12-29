@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
     applyZcodeRouting,
+    defaultZcodeRoutePolicy,
     detectZcodeStore,
     inspectZcodeRouting,
     resolveZcodeDataDir,
@@ -26,7 +27,7 @@ const ORIGIN_B = "http://127.0.0.1:28787";
 const UPSTREAM = ZCODE_BIGMODEL_ANTHROPIC_UPSTREAM;
 // #1622 made route:"all" the default; these tests pin the explicitly-selected
 // pre-#1622 whitelist behavior (still available via BILI_ZCODE_ROUTE=plans).
-const PLANS_POLICY: ZcodeRoutePolicy = { route: "plans", directPrefixes: [], assumeSigningFixed: false };
+const PLANS_POLICY: ZcodeRoutePolicy = { route: "plans", directPrefixes: [], assumeSigningFixed: false, allowLoopback: false };
 
 function dataDir(): string {
     return mkdtempSync(path.join(tmpdir(), "zcode-json-edit-"));
@@ -192,6 +193,35 @@ test("applyZcodeRouting default route all wraps every usable entry and reports s
     assert.deepEqual(out.wrapped.map((w) => w.id), ["builtin:bigmodel-coding-plan", "custom:mine"]);
     assert.deepEqual(out.skipped.map((s) => s.id), ["local:relay", "no:url"]);
     assert.ok(out.skipped.every((s) => s.reason.length > 0));
+});
+
+test("applyZcodeRouting allowLoopback wraps loopback upstreams; default still skips (#809 opt-in)", () => {
+    // Stock zcode desktop setups point the personal store at a local gateway
+    // (loopback) — with the opt-in those ride compression like any other
+    // provider instead of being silently skipped at every session start.
+    const doc = {
+        schemaVersion: 1,
+        config: {
+            providerConfigRules: {
+                providerRules: [
+                    { providerId: "account:local-gateway", config: { api: { baseUrl: "http://127.0.0.1:3425" } } },
+                    { providerId: "custom:mine", config: { api: { baseUrl: "https://example.com/v1" } } },
+                ],
+            },
+        },
+    };
+    const optedIn = applyZcodeRouting(JSON.stringify(doc), "new", ORIGIN_A, { ...defaultZcodeRoutePolicy(), allowLoopback: true });
+    assert.deepEqual(optedIn.wrapped.map((w) => w.id), ["account:local-gateway", "custom:mine"]);
+    assert.deepEqual(optedIn.skipped, []);
+    const parsed = JSON.parse(optedIn.text) as { config: { providerConfigRules: { providerRules: Array<{ providerId: string; config: { api: { baseUrl: string } } }> } } };
+    const byId = new Map(parsed.config.providerConfigRules.providerRules.map((r) => [r.providerId, r.config.api.baseUrl]));
+    assert.equal(byId.get("account:local-gateway"), `${ORIGIN_A}/bili/http://127.0.0.1:3425`);
+
+    // The default policy keeps #809: loopback targets are never re-proxied.
+    const stock = applyZcodeRouting(JSON.stringify(doc), "new", ORIGIN_A);
+    assert.deepEqual(stock.wrapped.map((w) => w.id), ["custom:mine"]);
+    assert.deepEqual(stock.skipped.map((s) => s.id), ["account:local-gateway"]);
+    assert.match(stock.skipped[0].reason, /loopback target .* never re-proxied \(#809\)/);
 });
 
 test("applyZcodeRouting default route all skips v3.14+ signing accounts per entry (#1621)", () => {

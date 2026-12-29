@@ -216,6 +216,7 @@
 | `BILI_IMAGE_TOKEN_CAP` | 单图成本上限 live-read（#1843 L3） |
 | `BILI_ZCODE_ROUTE` | zcode 路由兼容逃生舱（`=none` / kill-switch → 降级路由） |
 | `BILI_ZCODE_SIGNING_FIXED` | zcode 固定签名 |
+| `BILI_ZCODE_ALLOW_LOOPBACK` | #809 opt-in：zcode store 的 loopback 上游（本地网关/中转）也参与包装（默认关，`1`/`true` 开） |
 | `BILI_IMAGE_RESCALE` / `BILI_IMAGE_RESCALE_MAX_DIM` | imageRescale（默认 on）/ rescale 最长边目标（默认 1600，floor 128，env-only）——出站图像降尺度：大图缩小发送、原件留本地会话存储（`0` 全尺寸透传，#3400 owner 决定） |
 
 ### 2.9 插件工具 guardrails / 压缩车道开关
