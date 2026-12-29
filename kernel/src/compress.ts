@@ -1074,8 +1074,9 @@ function buildBlocks(ctx: {
 // What stays OUT (in the adapter, because they need the full state or are host
 // concerns): the fold I/D declaration (computeFoldDelta + the host finalize
 // hook), and the post-fold pressure-domain resets (delegated to
-// ./fold-pressure.js — applyFoldPressureReset — so compress.ts carries no
-// pressure-domain logic of its own).
+// ./fold-pressure.js — applyFoldPressureReset — so the compression path writes
+// no pressure state inline; the per-turn pipeline nodes remain the pressure
+// domain's own producers and are out of scope here).
 // ---------------------------------------------------------------------------
 
 export interface CompressPureInput {

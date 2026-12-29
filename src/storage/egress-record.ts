@@ -1144,7 +1144,7 @@ export function recordEgressFoldDelta(args: {
      *  no in-flight res mint is reachable at booking; a FUTURE mid-stream
      *  fold trigger must reconcile with egressPendingFrontier first. */
     inflightRidFloor?: number;
-    /** #9689 phase A: post-fold nudge JSON (the reset nudge applyFoldSideEffects
+    /** #9689 phase A: post-fold nudge JSON (the reset nudge applyFoldPressureReset
      *  left in session.state). Booked alongside the fold so the compressed turn's
      *  nudge persists too (was fold-constants-only, and nudge left those). */
     nudgeJson?: string;

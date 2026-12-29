@@ -1,10 +1,12 @@
 // #9689 Phase 3 — fold-triggered PRESSURE-domain resets, separated from the
-// compression module. The pure compression core (compressPure + its stages)
-// never touches the pressure domain; this module owns EVERY fold-triggered
-// write to it, and the adapter (applyCompression in compress.ts) delegates
-// here. Keeping it in its own module means compress.ts carries ZERO
-// pressure-domain logic — the compress→nudge coupling is cut at the module
-// boundary. Behaviour is byte-identical to the former inline
+// compression module. The COMPRESSION PATH (the pure core compressPure + its
+// stages, and the applyCompression adapter) writes no pressure state inline;
+// every fold-triggered pressure write lives here and the adapter delegates to
+// applyFoldPressureReset, so the compress→nudge coupling is cut at this module
+// boundary. Scope note: the per-turn pipeline nodes (nudgeNode /
+// emergencyTruncateNode / assignRefs / hideCompressCallsNode) are the pressure
+// domain's OWN producers and are out of scope for this cut — they are not part
+// of the compression path. Behaviour is byte-identical to the former inline
 // applyFoldSideEffects (same fields, same order, same guards).
 import { refNum } from "./hide-consumed.js";
 import type { CompressionState } from "./types.js";
