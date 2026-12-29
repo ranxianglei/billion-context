@@ -106,8 +106,9 @@ function isZcodeMemoryLane(lane: InternalFallbackLane): boolean {
 /**
  * A plugin-bound session whose live plugin lane died (#2155 self-heal degrades
  * to proxy). The payload is whatever the host last sent while the plugin lane
- * was unhealthy — not a trustworthy echo of the session — so it keeps the
- * record-only (unarmed) behavior rather than being paired against the ledger.
+ * was unhealthy — not a trustworthy echo of the session — so it stays unarmed
+ * and is not recorded at all (#9704 retired record-only turns) rather than
+ * being paired against the ledger.
  */
 function isDegradedPluginLane(lane: InternalFallbackLane): boolean {
     return lane.degraded;

@@ -99,7 +99,6 @@
     "tests/cache-seam-probes.test.ts": 5205,
     "tests/cache-theorem.test.ts": 789,
     "tests/cache-warn.test.ts": 638,
-    "tests/chain-anchor-unresolved.test.ts": 821,
     "tests/chain-checkpoint-step2.test.ts": 1110,
     "tests/chain-checkpoint-step3.test.ts": 1409,
     "tests/chat-pack.test.ts": 648,

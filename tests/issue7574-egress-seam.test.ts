@@ -137,7 +137,7 @@ test("a session that is not on the log keeps working when the log is unreadable"
     assert.ok(lines.some((l) => l.includes("turn not recorded")), `the skip is logged (log: ${lines.slice(-3).join(" | ")})`);
 });
 
-test("a healthy log + a session that is not on it: the turn is recorded, the outbound is the lane's own", () => {
+test("a healthy log + a session that is not on it: the turn is NOT recorded (#9704), the outbound is the lane's own", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
@@ -146,9 +146,11 @@ test("a healthy log + a session that is not on it: the turn is recorded, the out
     const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: false });
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a latch without a log is stale");
     assert.equal(out.swappedCore, null, "no swap — the client's bytes stay the lane's input");
-    assert.deepEqual(out.recordCore, CORE, "but the turn is recorded");
-    recordOutcome(st, "s", out, quiet);
-    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
+    // #9704: record-only turns are retired — an unarmed turn (internal
+    // fallback lane) is served but never recorded.
+    assert.equal(out.recordCore, null, "unarmed — nothing is recorded (#9704)");
+    assert.equal(recordOutcome(st, "s", out, quiet), null, "the record step is skipped entirely");
+    assert.deepEqual(st.rows, [], "the ledger stays empty");
 });
 
 test("another request on the same session recorded first: this turn throws loudly instead of being silently skipped (rule 0, 2026-12-22)", () => {
