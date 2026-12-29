@@ -1741,8 +1741,8 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // "folded in memory / unfolded in the ledger" until a restart rebuilds
         // from the ledger (the fold is lost; self-healing). Deliberate: this
         // assignment is the act that rewrites the context prefix and re-pays
-        // the prefix cache (#2748), and everything downstream reads the
-        // committed state. Full rationale at the booking site's rule-0 note.
+        // the prefix cache (#2748), and the downstream machinery below reads
+        // the committed state. Full rationale at the booking site's rule-0 note.
         // #2627 turn-sep coverage scrub now runs inside finalizeFoldState ABOVE
         // the commit, so the committed state — and the subagent mirroring below —
         // already sees clean coverage. (Moved by #9635 so the fold booking, which
