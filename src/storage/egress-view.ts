@@ -8,7 +8,7 @@
  * nothing here decides I/U/D; that is the planner's job.
  */
 
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, type EgressOp, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, EGRESS_WRITE_NONCE_KEY, type EgressOp, type EgressViewRow } from "./egress-state.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
 import { refToIndex } from "../../kernel/src/refs.js";
@@ -247,6 +247,15 @@ export function buildEgressViewRows(
 // msgid column that no longer exists; an id change is isIdRemintU's business
 // (the general id-only-change rule, #9013) or a genuine fault, and the content
 // check below decides). 
+// #9682: "the citation-tag layer" extends to the FULL server-managed
+// sidecar set. The booked row also carries the write nonce (#9612 `_wn`),
+// and the kernel's re-render of an ALREADY-BOOKED row (the fold's carrier
+// anchor, prune.ts renderSummary) comes back as clean text with a fresh
+// ledgerSeq. A U differing from the booked bytes ONLY in those sidecars is
+// the same server-metadata asymmetry, not drift — otherwise every re-fold
+// with a surviving carrier faults on its OWN carrier (the issue's rid-563
+// loop: 17 throws, the folded rows never retire, the context grows
+// unbounded). The comparator below strips them; `id` stays strict.
 // Unparseable bytes are NOT exempt (egressRecordBytesContentEq returns
 // false) — a corrupt resend still faults loudly.
 export function isTagOnlyU(op: EgressOp, prev: readonly EgressViewRow[]): boolean {
@@ -308,9 +317,16 @@ export function egressEchoContentEq(a: string, b: string): boolean {
 }
 
 /** Two recorded rows' bytes are CONTENT-equal when their JSON objects agree
- *  after every leading citation tag is stripped from the text — the tag layer
- *  (additive, record-time, this server's own) never counts as content drift.
- *  A parse failure on either side is NOT equality (fail the comparison, not
+ *  after every leading citation tag is stripped from the text AND the
+ *  server-managed volatile sidecars are dropped (the write nonce `_wn`
+ *  #9612/#9682, wireIndex/ts/ledgerSeq #9271 — the same set
+ *  egressEchoContentEq strips). The tag layer (additive, record-time, this
+ *  server's own) never counts as content drift, and neither does a
+ *  sidecar: a row re-rendered through the kernel (the fold's carrier
+ *  anchor) must compare equal to its booked bytes, or every surviving
+ *  carrier becomes an unauthorized U (#9682). `id` stays STRICT — an id
+ *  change is isIdRemintU's business (#9013), never this comparator's. A
+ *  parse failure on either side is NOT equality (fail the comparison, not
  *  the row). */
 function egressRecordBytesContentEq(a: string, b: string): boolean {
     if (a === b) return true;
@@ -326,6 +342,17 @@ function egressRecordBytesContentEq(a: string, b: string): boolean {
     if (typeof pb !== "object" || pb === null || Array.isArray(pb)) return false;
     const normalize = (rec: Record<string, unknown>): Record<string, unknown> => {
         const out = { ...rec };
+        // #9682: the write nonce is a WRITE-TIME identity marker, never
+        // content (#9656) — and unlike ledgerSeq/wireIndex it is NOT stripped
+        // at build time (it is minted at the write seam, AFTER this
+        // comparison), so the booked side always carries one and a kernel
+        // re-render never does. Strip it here, or a re-rendered survivor can
+        // never compare equal to its booked bytes. The rest align with
+        // egressEchoContentEq's volatile-sidecar set (#9271).
+        delete out[EGRESS_WRITE_NONCE_KEY];
+        delete out.wireIndex;
+        delete out.ts;
+        delete out.ledgerSeq;
         const t = out.text;
         if (typeof t === "string") out.text = egressStripLeadingTagText(t);
         return out;

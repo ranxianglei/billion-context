@@ -1587,7 +1587,11 @@ export function egressConversationAtOpSeq(
  *  The system row (rid 0) is raw text, not JSON — never stamped; a row whose
  *  bytes are not a JSON object is left as-is (the nonce is a key INSIDE the
  *  JSON, and production message rows always are one). */
-const EGRESS_WRITE_NONCE_KEY = "_wn";
+// #9682: exported so the comparison seam (egress-view.ts — the comparator
+// behind isTagOnlyU) strips the SAME key by name: a kernel re-render of a
+// booked row (the fold's carrier anchor) comes back WITHOUT the nonce, and a
+// nonce-only asymmetry is server-managed metadata, never content.
+export const EGRESS_WRITE_NONCE_KEY = "_wn";
 
 function stampEgressWriteNonce(ops: EgressOp[]): void {
     for (const op of ops) {
