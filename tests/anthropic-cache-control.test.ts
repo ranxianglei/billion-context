@@ -147,6 +147,28 @@ function markedCount(body: string): { system: number; messages: number[] } {
     return { system: systemMarks, messages: msgMarks };
 }
 
+// A real proxy-channel client resends the conversation verbatim, including the
+// server's stamped reply. The egress incremental probe keys on the res tag
+// (<acp dir="res">mN</acp>) that egress-record.ts stampedText prepends to every
+// TEXT reply to find the fork point — #9633 retired the full-parse fallback, so a
+// resend carrying no anchor and no stamped reply against a NON-EMPTY ledger is
+// rejected (bootstrap-vs-diverged). Extract the stamped assistant text from an
+// anthropic SSE response so these tests echo it the way a real client would.
+async function stampedReplyText(resp: Response): Promise<string> {
+    const sse = await resp.text();
+    let out = "";
+    for (const line of sse.split("\n")) {
+        if (!line.startsWith("data: ")) continue;
+        try {
+            const o = JSON.parse(line.slice(6)) as { type?: string; delta?: { type?: string; text?: string } };
+            if (o.type === "content_block_delta" && o.delta?.type === "text_delta") out += o.delta.text ?? "";
+        } catch {
+            // not a JSON data line — skip
+        }
+    }
+    return out;
+}
+
 test("#1637: armed anthropic request carries cache_control on the system block and the last stable message; ephemeral tails never carry it", async () => {
     const rig = await startRig();
     try {
@@ -175,10 +197,13 @@ test("#1637: incremental cadence — turn 2 keeps turn 1's marker for one extra 
     const rig = await startRig();
     try {
         const h1: Msg[] = [{ role: "user", content: "u1" }];
-        await postModel(rig, "sess-1637-b", h1);
+        const resp1 = await postModel(rig, "sess-1637-b", h1);
         await waitFor(() => rig.upstreamBodies.length >= 1, "turn 1 forward");
+        // Echo the server's stamped reply back, the way a real proxy-channel
+        // client resends the conversation (the res tag is the probe's fork key).
+        const reply1 = await stampedReplyText(resp1);
 
-        const h2: Msg[] = [{ role: "user", content: "u1" }, { role: "assistant", content: "ok" }, { role: "user", content: "u2" }];
+        const h2: Msg[] = [{ role: "user", content: "u1" }, { role: "assistant", content: reply1 }, { role: "user", content: "u2" }];
         await postModel(rig, "sess-1637-b", h2);
         await waitFor(() => rig.upstreamBodies.length >= 2, "turn 2 forward");
 
@@ -283,12 +308,16 @@ test("#1637: cap 3 — marks stop advancing once the budget is full and existing
     try {
         const sid = `sess-1639-f-${process.pid}`;
         let history: Msg[] = [];
+        let lastReply = "";
         for (let turn = 1; turn <= 5; turn++) {
             history = turn === 1
                 ? [{ role: "user", content: "u1" }]
-                : [...history, { role: "assistant", content: `a${turn - 1}` }, { role: "user", content: `u${turn}` }];
-            await postModel(rig, sid, history);
+                : [...history, { role: "assistant", content: lastReply }, { role: "user", content: `u${turn}` }];
+            const resp = await postModel(rig, sid, history);
             await waitFor(() => rig.upstreamBodies.length >= turn, `turn ${turn} forward`);
+            // Echo the server's stamped reply (res tag) back as this turn's
+            // assistant message — the res tag is the incremental probe's fork key.
+            lastReply = await stampedReplyText(resp);
             assert.ok(markedTexts(rig.upstreamBodies[turn - 1]).length <= 3, `turn ${turn}: never more than 3 message marks`);
         }
         assert.deepEqual(markedTexts(rig.upstreamBodies[2]), ["u1", "u2", "u3"], "turn 3 fills the budget");
@@ -318,7 +347,7 @@ test("#1876→#9229: multi-block client system collapses to the flow-table head 
             { type: "text", text: "REPO_CONVENTIONS" },
         ];
         const h1: Msg[] = [{ role: "user", content: "hello one" }, { role: "assistant", content: "ack one" }];
-        await postModel(rig, "sess-1876-a", h1, {}, undefined, undefined, system);
+        const resp1 = await postModel(rig, "sess-1876-a", h1, {}, undefined, undefined, system);
         await waitFor(() => rig.upstreamBodies.length >= 1, "turn 1 forward");
 
         const b1 = parseBody(rig.upstreamBodies[0]);
@@ -336,7 +365,12 @@ test("#1876→#9229: multi-block client system collapses to the flow-table head 
 
         // Turn 2, same client system: the whole system element must serialize
         // identically (the prefix-cache contract the #1548 matrix pins as G).
-        const h2: Msg[] = [...h1, { role: "user", content: "hello two" }];
+        // Echo the server's stamped reply (res tag) back as this turn's assistant
+        // message — the res tag is the incremental probe's fork key (same reason as
+        // the cadence/cap3 tests; a bare assistant here is a dumb-client resend the
+        // #9633 incremental path rejects by design).
+        const reply1 = await stampedReplyText(resp1);
+        const h2: Msg[] = [{ role: "user", content: "hello one" }, { role: "assistant", content: reply1 }, { role: "user", content: "hello two" }];
         await postModel(rig, "sess-1876-a", h2, {}, undefined, undefined, system);
         await waitFor(() => rig.upstreamBodies.length >= 2, "turn 2 forward");
         const b2 = parseBody(rig.upstreamBodies[1]);
