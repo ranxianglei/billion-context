@@ -66,6 +66,7 @@ import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, compu
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
 import {
+    coreToResponsesWithToolImages,
     mergeAdjacentConfigurationUpdates,
     patchResponsesInputWithToolImages as patchResponsesInput,
     responsesToCoreWithToolImages as responsesToCore,
@@ -666,9 +667,26 @@ const responsesAdapter: WireLaneAdapter = {
         // patchResponsesInputWithToolImages — so the carrier rides legally.
         // isRenderedSummaryMessage matches ONLY our own acp_summary carriers,
         // never a client's own system/developer message.
+        // #9685: the egress plane renders straight from core (the projection is
+        // idless — #9438), so use the sidecar-preserving renderer here too: the
+        // plain coreToResponses drops each tool message's rawResponsesItem, flattening
+        // structured screenshots (input_image parts) to text and degrading
+        // custom_tool_call_output to function_call_output. coreToResponsesWithToolImages
+        // re-voices summary carriers internally, so the explicit systemToUser wrap the
+        // plain call needed is not applied here. customToolCallIds carries the custom
+        // tool ids the renderer needs to keep call types (same collection as
+        // adapter-responses buildRequest).
+        const customToolCallIds = new Set<string>();
+        for (const m of core as BiliMessage[]) {
+            const raw = m?.rawResponsesItem as Record<string, unknown> | undefined;
+            if (raw && (raw.type === "custom_tool_call" || raw.type === "custom_tool_call_output")) {
+                const id = typeof raw.call_id === "string" ? raw.call_id : (typeof raw.id === "string" ? raw.id : "");
+                if (id) customToolCallIds.add(id);
+            }
+        }
         let rebuiltInput: string | ResponseInputItem[] = projection && !idlessProjection
             ? patchResponsesInput(projection, core)
-            : coreToResponses(systemToUser(core, (m) => isRenderedSummaryMessage(m)), new Set<string>());
+            : coreToResponsesWithToolImages(core, customToolCallIds);
         if (typeof rebuiltInput === "string") {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
