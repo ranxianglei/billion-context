@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 // Cache-leak CODE PROVER (#2138, follow-up to #2131; complements #2139): a
 // mechanism-level proof that bili NEVER rewrites stable bytes between calls —
 // i.e. that a provider with a perfect prefix cache could not miss for any
@@ -108,7 +114,6 @@ const REWRITE_MARKER = "HOST-REWRITTEN";
 // Declared trailing-note carriers (carrier contract): a dedicated trailing
 // user element is volatile iff its ENTIRE payload carries one of these.
 const NOTE_MARKERS: string[] = [
-    "[billion-context] Earlier acp_retrieve result(s)",
     "[Downscaled screenshots:",
     "If you compress, fold the ranges you keep in ONE call",
     "Only use IDs from visible messages above",
@@ -134,13 +139,26 @@ const MIN_FOLD_T = 11;  // folds only after all scripted scenarios have passed
 const MAX_TURNS = 24;
 // Render-tag echo case: the only visible content is an ACP tag, so the
 // prose filter empties the turn and the degenerate refetch must fire.
-const TAG_ONLY_REPLY = '\x3cacp tokens="2" type="text"\x3em00001\x3c/acp\x3e';
+const TAG_ONLY_REPLY = '\x3cacp dir="req" tokens="2" type="text"\x3em00001\x3c/acp\x3e';
 const INSTRUCTIONS = "You are a coding agent operating in a sandbox.\nFollow repo conventions strictly.\nRun tests before finishing.\nEnvironment notes: linux, node 22, repo at /workspace.";
 const TOOL_RESULT_OK = (t: number): string => `total 8\n-rw-r--r-- 1 u g 42 Sep 27 10:00 file-${t}.ts`;
 const TOOL_RESULT_FAIL = (t: number): string => `Error: exit code 1\nls: cannot access 'mod-${t}': No such file or directory`;
 
 const FILLER = (seed: number, kb: number): string => {
     const para = `Paragraph ${seed}: the build pipeline ran cleanly and the integration suite reported no regressions across all four regions. `;
+    const unit = Math.ceil((kb * 1024) / para.length);
+    return Array.from({ length: unit }, (_, i) => para.replace(String(seed), `${seed}-${i}`)).join("");
+};
+// RECAP_TAIL: byte-filler with a sentence skeleton DISJOINT from FILLER's.
+// The host-compaction retained tail must stay "a fresh summary no fold anchor
+// can re-match" (see the driveHostCompact comment) — not just byte-unique but
+// word-unique: the seed messages' FILLER paragraphs share a fixed skeleton,
+// so a retained tail written from the same skeleton re-anchors (claims) the
+// zombie block's covered ids by content similarity and holds its #2695 reap
+// streak at zero forever (observed on the google wire after the #8218 prompt
+// re-pin shifted that wire's fold span onto the recap'd turns 10/11).
+const RECAP_TAIL = (seed: number, kb: number): string => {
+    const para = `Retained line ${seed}: the quarterly ledger audit closed with every entry reconciled and the archive sealed without exception. `;
     const unit = Math.ceil((kb * 1024) / para.length);
     return Array.from({ length: unit }, (_, i) => para.replace(String(seed), `${seed}-${i}`)).join("");
 };
@@ -806,7 +824,7 @@ async function driveProof(wire: Wire, sessionId: string, ctx: number): Promise<{
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer(proofProxyOptions(upstreamPort, ctx, true));
         await listen(proxy);
@@ -1081,7 +1099,7 @@ test("cache proof (degenerate refetch, chat wire): re-request is a pure tail app
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer(proofProxyOptions(upstreamPort, 200_000, false));
         await listen(proxy);
@@ -1149,7 +1167,7 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         // Not proofProxyOptions: this scenario needs the aggressive nudge
         // cadence (nudgeGrowthTokens 500, as the plugin suite drives) so the
@@ -1181,19 +1199,38 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
             : wire === "anthropic" ? { model: MODEL_A, max_tokens: 1024, stream: true, system: "You are a test assistant.", messages: [...hist] }
             : wire === "google" ? { contents: [...hist], systemInstruction: { parts: [{ text: "you are a test assistant" }] }, generationConfig: { maxOutputTokens: 4096 } }
             : { model: MODEL_A, stream: true, messages: [...hist] };
-        const send = async (t: number, suppress: boolean): Promise<void> => {
+        const send = async (t: number, suppress: boolean, noReply = false): Promise<void> => {
             state.turn = t;
             state.suppressTrigger = suppress;
             const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": sessionId }, body: JSON.stringify(makePayload()) });
             if (!res.ok) throw new Error(`${wire} decim turn ${t}: HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
             const reply = extractReply(wire, await res.text());
-            if (reply) pushAssistant(t, reply);
+            // The decimation send's reply is a JUDGE artifact, not host history:
+            // a real host compaction ends on the retained tail. Pushing it back
+            // also re-mints content-identical ids (replyLabel falls back to
+            // "0" on the label-free compacted head, reproducing the seed's
+            // turn-0 reply verbatim) and collides with covered ids of the
+            // zombie block under test.
+            if (reply && !noReply) pushAssistant(t, reply);
             state.suppressTrigger = false;
         };
-        // 1) seed: 12 fat turns — at least one proxy-side fold lands
+        // 1) seed: 12 fat turns — at least one proxy-side fold lands.
+        // Turn 0 is 4KB instead of 6: the standing prompt grows on every
+        // outbound body (when-not-to-compress gate +1.8KB, then the #8218
+        // cache-pricing bullet +0.8KB), each growth moves this seed's 64KB
+        // trigger crossing one body earlier and shifts the whole fold
+        // schedule. At turn 0 = 5 the #8218 growth landed the seed folds
+        // one body early, so one of the zombie b2's covered ids was still
+        // on the post-decimation google wire (FOLDZ: gone=false, streak
+        // wedged at z≤2 — the #2695 orphan reap could never converge).
+        // -1KB vs the gate pin (5 -> 4) restores the #12 crossing the
+        // re-arm pins below were built for: all covered ids go fully
+        // absent post-decimation (gone=true) and the reap streak runs to
+        // convergence on every wire (deterministic byte counts; same
+        // one-line lever the gate pin above used).
         if (wire === "chat") hist.push({ role: "system", content: "You are a coding agent operating in a sandbox." });
         for (let t = 0; t < 12; t++) {
-            pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, 6));
+            pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, t === 0 ? 3 : 6));
             await send(t, false);
         }
         assert.ok(trigger.calls() >= 1, `${wire}: seed must land >=1 fold (got ${trigger.calls()})`);
@@ -1201,7 +1238,7 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         // 2) decimate: [system?, compacted head, retained tail] — fatter
         // compacted base (≈34KB) so the regrowth phase crosses the 64KB
         // trigger threshold deterministically within the scripted turns
-        const retainedUser = `Turn 10 recap: please analyze module 10. ` + FILLER(10, 8);
+        const retainedUser = `Turn 10 recap: the module 10 pass is settled. ` + RECAP_TAIL(10, 8);
         // Unique retained bytes (NOT a byte-identical seed reply): a real
         // host compaction rewrites its retained tail as a fresh summary, so
         // no fold anchor can re-match it. This is what keeps the post-
@@ -1210,19 +1247,28 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
         // (Byte-identical retention re-anchors blocks onto the survivor and
         // produces a few turns of bounded carrier healing — observed during
         // development, noted in the PR body, deliberately not pinned here.)
-        const retainedAssistant = "Retained tail: final analysis of module 11 delivered, integration green. " + FILLER(11, 8);
+        // RECAP_TAIL (not FILLER): the summary must also be WORD-unique, or
+        // content-similarity re-anchoring claims the zombie's covered ids
+        // against the recap and freezes its #2695 reap streak at zero.
+        const retainedAssistant = "Retained tail: final analysis of module 11 delivered, integration green. " + RECAP_TAIL(11, 8);
         hist.length = 0;
         if (wire === "chat") hist.push({ role: "system", content: "You are a coding agent operating in a sandbox." });
         pushUser(HOST_COMPACT + " " + FILLER(90, 8));
         pushUser(retainedUser);
         pushAssistant(11, retainedAssistant);
-        await send(12, true);
+        await send(12, true, true);
         const decimIdx = bodies.findIndex((b) => b.includes("HOST-COMPACTION"));
         assert.ok(decimIdx > 0, `${wire}: decimation body captured`);
         // 3) regrow: enough turns to deterministically cross the threshold
         //    and let the fresh fold's round-2 settle (FOLD-B needs a body
-        //    AFTER the round-2)
-        for (let t = 13; t < 22; t++) {
+        //    AFTER the round-2). Loop length unchanged from master — the
+        //    when-not-to-compress gate (+1.8KB/body) shifted the fold landing
+        //    one body, which only required the settle bound below to go +1.
+        //    #8218 re-pin: the standing compress prompt grew ~769B (another
+        //    fold-schedule shift); on the google wire the shift moved the
+        //    final zombie ride to #25 and the reap streak needed three more
+        //    bodies than the other wires, so the loop gains five (22 -> 27).
+        for (let t = 13; t < 27; t++) {
             pushUser(`Turn ${t}: please analyze module ${t}. ` + FILLER(t, 6));
             await send(t, false);
         }
@@ -1295,7 +1341,22 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
             if (bodyHasZombie(i)) lastDirty = i;
         }
         assert.ok(lastDirty > decimIdx, `${wire}: scenario drifted: expected zombie carriers to ride at least one post-decimation body`);
-        const ZOMBIE_SETTLE_BOUND = 9; // bodies after decimIdx; measured with the reap active
+        const ZOMBIE_SETTLE_BOUND = 12; // bodies after decimIdx; measured with the reap active.
+        // Was 9; the when-not-to-compress gate (~+1.8KB on every outbound
+        // body) moved the seed-phase 64KB trigger crossing one turn earlier,
+        // shifting the whole re-arm schedule by one body. The bound is a
+        // measured convergence pin — re-measured, still bounded, +1.
+        // #8218 re-measure: the standing prompt grew another ~769B/body;
+        // even with the seed crossing restored (turn 0 = 4KB above) the
+        // google wire's post-decimation regrow fold lands one body later
+        // (last zombie ride on body #25, reap converged — measured 11,
+        // other wires still ≤ 10), so the measured bound is 10 -> 11.
+        // CI re-measure (post-merge, master #8107 in tree): the google wire's
+        // settle lands one body LATER than the author's sandbox measurement —
+        // all four CI platforms (ubuntu/windows × node 22/24) converge at
+        // body #26 = 12 bodies after decim #14 (sandbox measured 11). The
+        // convergence pin is environment-sensitive to per-body token counts,
+        // so the bound tracks the authoritative CI convergence: 11 -> 12.
         assert.ok(lastDirty - decimIdx <= ZOMBIE_SETTLE_BOUND, `${wire}: zombie flap not bounded: zombie carrier last seen on body #${lastDirty}, ${lastDirty - decimIdx} bodies after decimation #${decimIdx} (bound ${ZOMBIE_SETTLE_BOUND}, #2695)`);
 
         let postFold = false;
@@ -1319,7 +1380,16 @@ async function driveHostCompact(wire: Wire, ctx: number): Promise<void> {
                     const R = layoutOf(RB, field);
                     assert.ok(firstSummaryEl(RB, R) >= 0, `${wire} fold@req#${i}: rearm round-2 lacks its summary carrier (no self-heal)`);
                     assert.ok(countSummaryEls(RB, R) <= countSummaryEls(PB, P) + 1, `${wire} fold@req#${i}: settling round-2 spawned a NEW zombie carrier (#2695)`);
-                    assert.ok(coreLen(RB, R) < coreLen(PB, P), `${wire} fold@req#${i}: rearm round-2 must shrink the core`);
+                    // Core-shrink, byte-based: element COUNT can be schedule-sensitive
+                    // (the rewording-era gate shift lands the round-2 on a body whose
+                    // non-carrier element count barely moves while 45KB of content is
+                    // folded away), but the folded bytes always go down.
+                    const coreBytes = (buf: Buffer, L: Layout): number => {
+                        let n = 0;
+                        for (let j = 0; j < coreLen(buf, L); j++) n += L.elems[j]![1] - L.elems[j]![0];
+                        return n;
+                    };
+                    assert.ok(coreBytes(RB, R) < coreBytes(PB, P), `${wire} fold@req#${i}: rearm round-2 must shrink the core`);
                     lines.push(`proof[${wire}] pair#${i - 1}->#${i} SETTLING-FOLD ok summaries=${countSummaryEls(PB, P)}->${countSummaryEls(RB, R)} (zombie ride bounded, #2695)`);
                     postFold = true;
                 } else {
@@ -1444,7 +1514,7 @@ async function driveRefoldChain(wire: Wire, ctx: number): Promise<void> {
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer({
             ...proofProxyOptions(upstreamPort, ctx, true),

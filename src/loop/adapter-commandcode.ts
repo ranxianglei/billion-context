@@ -6,7 +6,7 @@
 
 import { createOpenaiAdapter } from "./adapter-openai.js";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createMarkerLineFilter, createTagEchoFilterGated } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 
@@ -14,6 +14,7 @@ import type {
     CompressLoopAdapter,
     EmitCompletionOpts,
     ParsedStreamEvent,
+    ParseStreamOpts,
     ToolCallEmit,
 } from "./core.js";
 
@@ -71,17 +72,16 @@ function rewriteLine(line: string, patch: Record<string, unknown>): Buffer {
 
 export function createCommandcodeAdapter(
     requestBody: Record<string, unknown>,
-    clientSystem?: string,
     absorbName?: string,
-    notes?: string[],
+    flowSystem: string = "",
 ): CompressLoopAdapter {
-    const base = createOpenaiAdapter(requestBody, clientSystem, absorbName, notes);
+    const base = createOpenaiAdapter(requestBody, absorbName, "protocol", flowSystem);
     return {
         ...base,
 
-        async *parseStream(upstream: ReadableStream<Uint8Array>, round: number): AsyncGenerator<ParsedStreamEvent> {
+        async *parseStream(upstream: ReadableStream<Uint8Array>, round: number, opts?: ParseStreamOpts): AsyncGenerator<ParsedStreamEvent> {
             void round;
-            const tagFilter = composeStreamFilters(createTagEchoFilter((snippet, duringDrain) => {
+            const tagFilter = composeStreamFilters(createTagEchoFilterGated((snippet, duringDrain) => {
                 const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag (commandcode proxy mode)";
                 loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
             }), createMarkerLineFilter());
@@ -207,12 +207,15 @@ export function createCommandcodeAdapter(
                     finalFinishReason = typeof ev.finishReason === "string" ? ev.finishReason : undefined;
                     sawTerminal = true;
                     maybeWarnDegenerate(finalFinishReason);
+                    // #9036: done BEFORE the provider's finish frame — the core
+                    // holds post-done meta frames until save() has run and the
+                    // anchor frame is minted (see adapter-openai).
+                    yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                     if (sawRealToolCall) {
                         // The provider-measured finish frame rides through
                         // verbatim — same as openai's raw finish chunk.
                         yield { kind: "meta", chunk: lineBuf(line) } as ParsedStreamEvent;
                     }
-                    yield { kind: "done", finishReason: finalFinishReason ?? "stop", thinking: sawReasoning, ...(sawRealToolCall ? { suppressCompletion: true } : {}) } as ParsedStreamEvent;
                 } else if (type === "error") {
                     const message = typeof ev.message === "string" ? ev.message
                         : typeof ev.error === "string" ? ev.error

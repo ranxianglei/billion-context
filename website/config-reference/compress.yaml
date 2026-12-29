@@ -269,6 +269,17 @@ entries:
     desc_ja: "ユーザー本文のリテラル部分文字列：一致したプロンプトは最新のユーザーメッセージでなくてもフォールドされない。長寿命セッションでホストが現在のタスクを示す用途。"
     site_en: "Protect host-marked current-task prompts from folding (literal substrings)."
     site_zh: "保护 host 标记的当前任务 prompt 不被折叠（字面子串）。"
+  - key: compress.turnAligned
+    type: boolean
+    default: "off"
+    group: compress
+    id: ct.ta
+    render: compress-row
+    desc_en: "Turn-aligned folding (opt-in, issue #8432): fold boundaries align to user turns. Turn-anchor user messages join the soft-protected zone and stay verbatim on the wire; mid-turn user appends (steers) are carved from folds like protected exchanges and never act as a boundary; a user message larger than the kernel cap (~8000 est. tokens) stays foldable so a pasted log cannot pin un-reclaimable context. Unset = byte-identical legacy behavior."
+    desc_zh: "按用户轮次对齐折叠（可选，issue #8432）：折叠边界对齐 user turn。turn 起始的 user 消息进入软保护区、在 wire 上保持原文；轮次进行中追加的 user 消息（steer）与被保护工具消息同样从折叠中挖除、且不作为边界；超过内核上限（约 8000 tokens）的 user 消息仍可折叠，避免大日志长期占用上下文。未设置 = 与旧行为字节级一致。"
+    desc_ja: "ターン整列フォールド（オプション、issue #8432）：フォールド境界をユーザーターンに整列。ターンの先頭ユーザーメッセージはソフト保護圏に入り原文のまま残る。ターン中に追加されたユーザーメッセージ（steer）は保護ツールと同様にフォールドから除外され、境界にもならない。カーネル上限（推定約 8000 トークン）を超えるユーザーメッセージはフォールド可能なまま。未設定は従来動作とバイト単位で同一。"
+    site_en: "Align fold boundaries to user turns (opt-in): anchors stay verbatim, mid-turn appends are carved, oversized user messages stay foldable."
+    site_zh: "折叠边界对齐用户轮次（可选）：锚点保持原文、轮中追加被挖除、超大 user 消息仍可折叠。"
   - key: compress.protectedTools
     type: "string[]"
     default: "none"
@@ -415,17 +426,6 @@ entries:
     desc_ja: "圧縮ブロック管理用のブロックライフサイクルツール（acp_retire / acp_restore / acp_rewrite）のオプトイン；デフォルト無効により、#5765 以前のワイヤーとバイト単位で同一を維持する。"
     site_en: "<code>blockOps</code> — opt-in compressed-block lifecycle tools (acp_retire / acp_restore / acp_rewrite); off by default so the wire surface stays byte-identical to pre-#5765 (<span class='mech'>enabled</span>)."
     site_zh: "<code>blockOps</code> —— 可选的压缩块生命周期工具（acp_retire / acp_restore / acp_rewrite）；默认关闭，线上表面与 #5765 之前逐字节一致（<span class='mech'>enabled</span>）。"
-  - key: compress.ccr
-    type: object
-    default: "enabled in proxy mode since v2"
-    group: compress
-    id: co.ccr
-    render: obj-item
-    desc_en: "Content cache & retrieve: large outputs stored losslessly beside the session, replaced by head excerpt + pointer fetched back via acp_retrieve; no cap or eviction."
-    desc_zh: "内容缓存与回取：大输出无损存到会话旁、替换为首段摘录+指针，模型用 acp_retrieve 取回原文；无上限、永不清除。"
-    desc_ja: "コンテンツキャッシュと取得：大きな出力はセッションの隣接にロスカレスで保存され、先頭抜粋とポインタに置き換えられ、acp_retrieve 経由で取得される；上限や退避は行われない。"
-    site_en: "<code>ccr</code> — content cache &amp; retrieve: large outputs are stored losslessly beside the session and replaced by a head excerpt plus pointer; the model fetches originals back via <code>acp_retrieve</code>. No cap or eviction; on by default in proxy mode since v2 (<span class='mech'>enabled, minToolTokens (~4000), excludeTools, toolName \"acp_retrieve\", maxHeadChars</span>)."
-    site_zh: "<code>ccr</code> —— 内容缓存与回取：大输出无损存到会话旁、替换为首段摘录+指针，模型用 <code>acp_retrieve</code> 取回原文；无上限、永不清除；自 v2 起代理模式默认开（<span class='mech'>enabled, minToolTokens(~4000), excludeTools, toolName \"acp_retrieve\", maxHeadChars</span>）。"
   - key: compress.search
     type: object
     default: "off"
@@ -577,41 +577,6 @@ entries:
     desc_en: "Enable the three block-lifecycle tools (injection + prompt + manifest). Off = no tools, no prompt section, zero per-request cost."
     desc_zh: "启用三个压缩块生命周期工具（注入 + prompt + manifest）。关闭 = 无工具、无 prompt 段、零每请求开销。"
     desc_ja: "3 つのブロックライフサイクルツール（インジェクション + プロンプト + マニフェスト）を有効にする。Off = ツールなし、プロンプトセクションなし、リクエストごとのコストゼロ。"
-  - key: compress.ccr.enabled
-    type: boolean
-    default: "true (proxy mode)"
-    group: compress
-    desc_en: "Enable the content-cache-and-retrieve block."
-    desc_zh: "启用内容缓存与回取块。"
-    desc_ja: "コンテンツキャッシュおよび取得ブロックを有効にする。"
-  - key: compress.ccr.minToolTokens
-    type: number
-    default: "≈4000"
-    group: compress
-    desc_en: "Minimum estimated token size of a tool result eligible for CCR storage."
-    desc_zh: "可进入 CCR 存储的工具结果的最小估算 token 大小。"
-    desc_ja: "CCR ストレージの対象となるツール結果の最小推定トークンサイズ。"
-  - key: compress.ccr.excludeTools
-    type: "string[]"
-    default: "[]"
-    group: compress
-    desc_en: "Tool names excluded from CCR storage."
-    desc_zh: "排除出 CCR 存储的工具名。"
-    desc_ja: "CCR ストレージから除外されるツール名。"
-  - key: compress.ccr.toolName
-    type: string
-    default: "\"acp_retrieve\""
-    group: compress
-    desc_en: "Registered name of the retrieval tool."
-    desc_zh: "回取工具的注册名。"
-    desc_ja: "取得ツールの登録名。"
-  - key: compress.ccr.maxHeadChars
-    type: number
-    default: "96"
-    group: compress
-    desc_en: "Maximum head-excerpt length left inline at the storage pointer."
-    desc_zh: "存储指针处内联首段摘录的最大长度。"
-    desc_ja: "ストレージポインタにインラインで残される最大ヘッド抜粋の長さ。"
   - key: compress.prompts.compressPhilosophy
     type: string
     default: "unset (kernel text)"
@@ -760,3 +725,39 @@ entries:
     desc_en: "Deprecated alias of minCompressRangeChars (accepted, mapped onto it)."
     desc_zh: "minCompressRangeChars 的弃用别名（接受，映射到后者）。"
     desc_ja: "minCompressRangeChars の非推奨エイリアス（受け入れられ、それにマッピングされる）。"
+  - key: compress.cacheLedgerLinesMax
+    type: "number (≥ 0)"
+    default: "0"
+    group: compress
+    id: cw.cllm
+    render: compress-row
+    env: [BILI_CACHE_LEDGER_LINES_MAX]
+    desc_en: "Cap on the cache-ledger `lines` array kept in session metadata. The ledger rides inside metadata_json, which is rewritten as one blob on every save; unbounded, one session reached 39,448 lines / 16.7 MiB and made each save multi-second. Off by default (0 = unlimited) because the ledger is a diagnostic history; opt in to bound the per-save cost."
+    desc_zh: "会话元数据中 cache-ledger `lines` 数组的上限。账本存在 metadata_json 里，每次保存整块重写；不设上限时（有会话达到 39,448 行 / 16.7 MiB）单次保存需数秒。默认关闭（0＝不限制），因为账本是诊断历史，需要限制时可自行开启。"
+    desc_ja: "セッションメタデータに保持する cache-ledger `lines` 配列の上限。台帳は metadata_json 内にあり保存のたびにブロブ全体を書き直すため、無制限だと（あるセッションで 39,448 行 / 16.7 MiB）保存に数秒かかった。既定は無効（0＝無制限）。台帳は診断用の履歴なので、必要な場合のみ有効化する。"
+    site_en: "Cap on cache-ledger lines retained in session metadata (default 0 = unlimited)."
+    site_zh: "会话元数据中保留的 cache-ledger 行数上限（默认 0＝不限制）。"
+  - key: compress.foldMaxOrder
+    type: "number (≥ 1)"
+    default: "32768"
+    group: compress
+    id: cw.fmo
+    render: compress-row
+    env: [BILI_FOLD_MAX_ORDER]
+    desc_en: "Length of the fold order backbone (ids + positional canon) persisted in session metadata, and the anchor window kept alongside it. Larger values tolerate longer client resends before the backbone is treated as stale; the default keeps the blob near 4.6 MB on a 1,400-block session."
+    desc_zh: "会话元数据中持久化的折叠顺序主干（ids＋位置 canon）长度，以及同时保留的锚点窗口。值越大，可容忍的客户端重发越长；默认值在 1,400 块的会话上把该块控制在约 4.6 MB。"
+    desc_ja: "セッションメタデータに永続化するフォールド順序バックボーン（ids + positional canon）の長さと、併存するアンカーウィンドウ。大きいほど長いクライアント再送に耐える。既定値では 1,400 ブロックのセッションで約 4.6 MB に収まる。"
+    site_en: "Fold order backbone length persisted in session metadata (default 32768)."
+    site_zh: "会话元数据中持久化的折叠顺序主干长度（默认 32768）。"
+  - key: compress.foldFastResendDelta
+    type: "number (≥ 1)"
+    default: "512"
+    group: compress
+    id: cw.ffrd
+    render: compress-row
+    env: [BILI_FOLD_FAST_RESEND_DELTA]
+    desc_en: "Largest appended tail (in messages) still recognized as a clean resend: the fold reconcile pass then rolls the backbone forward instead of walking the full claim ladder. On a 78k-message steady-state turn that walk cost 3.2 s of a 7.5 s local turn."
+    desc_zh: "仍视为干净重发的最大追加尾部（消息数）：此时折叠对账只前推主干，不再走完整声明阶梯。在 78k 消息的稳态回合中，该遍历曾占 7.5 秒本地耗时的 3.2 秒。"
+    desc_ja: "クリーンな再送とみなす追記テールの最大メッセージ数。この範囲ならフォールド照合はバックボーンを前進させるだけで、クレーム梯子全体を走査しない。78k メッセージの定常ターンではその走査に 7.5 秒中 3.2 秒を要した。"
+    site_en: "Largest appended tail still treated as a clean resend (default 512 messages)."
+    site_zh: "仍按干净重发处理的最大追加尾部（默认 512 条消息）。"

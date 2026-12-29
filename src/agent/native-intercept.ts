@@ -17,7 +17,7 @@ import { promptMassOfWireBody } from "./prompt-mass.js";
 import * as pfChannel from "./pf-channel.js";
 import { probeLiveness, type LivenessVerdict } from "../liveness.js";
 import { BILI_PASSTHROUGH_HEADER, CALIBRATED_TEXT_TOKEN_RATIO, MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
-import { DSH_COMPACTION_MARKER_SNIFF, isDshCompactionCall } from "../server/dsh-compaction-guard.js";
+import { DSH_COMPACT_HEADER, DSH_COMPACTION_MARKER_SNIFFS, dshCompactHeaderDeclared, isDshCompactionCallDecisive } from "../server/dsh-compaction-guard.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, clearSignedRefusal, encodeApigCredential, inboundSignedScheme, recordSignedRefusal, resignEnabled, resignPassthroughEnabled, signedRefusal } from "../apig-resign.js";
 
 /** #2924: takeover-gate verdict. `true` claims the request; `false` keeps the
@@ -26,7 +26,7 @@ import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, 
  *  (protocol-shaped 422, the #2709 precedent) because forwarding it
  *  uncompressed cannot succeed — the body provably exceeds the model's
  *  context window. */
-export type GateVerdict = boolean | "refuse-oversized" | "refuse-oversized-unattributed";
+export type GateVerdict = boolean | "refuse-oversized" | "refuse-oversized-unattributed" | "refuse-host-dying";
 
 /** #3304: prepareDirectSend's verdict for one fall-back send to the real
  *  upstream (see the state field). */
@@ -158,12 +158,14 @@ export interface NativeInterceptState {
      *  stamped with the passthrough marker instead. Undefined (hosts without
      *  an attribution signal) keeps URL-shape claiming for every caller.
      *  #2924: the verdict may be a Promise (dsh-native's `threw` path retries
-     *  attribution before deciding) and may be `"refuse-oversized"` — a local,
-     *  recoverable refusal for a body that provably cannot fit the model's
-     *  window; the fetch lane answers it with a protocol-shaped 422 instead
-     *  of an upstream 400. The optional body size lets the gate make that
+     *  attribution before deciding) and may be `"refuse-oversized"`,
+     *  `"refuse-oversized-unattributed"` or `"refuse-host-dying"` (#8051) —
+     *  local policy refusals the transport answers with a 422 instead of a
+     *  direct send. The optional body size lets the gate make that
      *  call without re-reading the request. */
     takeoverGate?: (url: string, body?: { bytes: number }, init?: RequestInit) => GateVerdict | Promise<GateVerdict>;
+    /** Host-owned DSH manual compaction side call, proven by the host runtime. */
+    isNativeDshCompaction?: () => boolean;
     /** How long a pre-ready model request waits for the bootstrap before
      *  falling back to a direct (uncompressed) send. */
     readyTimeoutMs?: number;
@@ -640,8 +642,9 @@ function hostExemptedByNoProxy(host: string, env: NodeJS.ProcessEnv): boolean {
 }
 
 /** #2592/#2709: client-side mirror of the passthrough lane's cheap ASCII
- *  prefilter — true when the dispatch body contains DSH_COMPACTION_MARKER_SNIFF
- *  (the exact bytes the server sniffs; imported, not re-derived). A hit is NOT
+ *  prefilter — true when the dispatch body contains ANY tracked
+ *  DSH_COMPACTION_MARKER_SNIFFS wording (the exact bytes the server sniffs;
+ *  imported, not re-derived). A hit is NOT
  *  decisive (a conversation that merely quotes the directive matches too); the
  *  diverted request lands on the proxy's unattributed passthrough lane, where
  *  detectPassthroughDshCompactionCall runs the marker-decisive
@@ -654,7 +657,17 @@ function hostExemptedByNoProxy(host: string, env: NodeJS.ProcessEnv): boolean {
  *  input's own body (spec: init overrides), mirroring fetchMethodOf. */
 async function dshCompactionMarkerInBody(input: string | URL | Request, init?: RequestInit): Promise<boolean> {
     const text = await readableModelBodyText(input, init);
-    return text !== undefined && text.includes(DSH_COMPACTION_MARKER_SNIFF);
+    return text !== undefined && DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => text.includes(sniff));
+}
+
+/** Declared-field identification (dsh 0.3.0+): dsh's own adapter header
+ *  x-deepseek-harness-compact: 1 on the dispatch — read through
+ *  outgoingHeadersOf (#3329 normalization: init.headers wins over a Request's
+ *  own, lowercase record). Declarations do NOT need a readable body: a stream
+ *  body that the text marker cannot peek still declares itself here. */
+function dshCompactionDeclaredInDispatch(input: string | URL | Request, init?: RequestInit): boolean {
+    const headers = outgoingHeadersOf(input, init);
+    return headers !== undefined && dshCompactHeaderDeclared(headers);
 }
 
 /** #5686: readable plain-text form of a dispatch body for marker probing.
@@ -862,6 +875,24 @@ function unattributedOversizeRefusal(url: string): Response {
     return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed", message, retryable: false } }), { status: 422, headers });
 }
 
+/** #8051: local refusal when the HOST ITSELF is tearing down — its service
+ *  context that carries session identity is disposed (host quit / self-update
+ *  / runtime rebuild). Distinct from every other refusal: size is irrelevant,
+ *  and the identity loss CANNOT recover in-process (a disposed context never
+ *  self-heals, #3578) — so bili stops managing model requests for this host
+ *  and hands every one back with the full-restart remedy instead of riding
+ *  the dying host direct. The latch clears on the first ok attribution
+ *  (plugin re-apply after an in-process rebuild), which is the self-heal leg. */
+function hostDyingRefusal(url: string): Response {
+    const message =
+        "billion-context refused this request locally: your host app is quitting or restarting (its session identity is no longer available), so bili cannot bind this turn to the saved session. Fully quit and reopen the app to continue — your conversation is saved on disk and will come back after the restart. This refusal repeats for every model request until the app is restarted.";
+    const headers = { "content-type": "application/json", "x-bili-gate": "host-dying-refusal" };
+    if (url.endsWith("/messages")) {
+        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }), { status: 422, headers });
+    }
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_host_dying_refusal", message, retryable: false } }), { status: 422, headers });
+}
+
 /** #5686: local refusal for a MARKER-DECISIVE dsh native-compaction summarize
  *  call on a path about to degrade to a DIRECT send (no usable proxy right
  *  now). Forwarding would let the summarization checkpoint land upstream and
@@ -924,12 +955,23 @@ function emptySlotOversizeRefusal(
 
 /** #5405: same byte ceiling for an unattributed gate verdict. This is not a
  *  window-doom verdict (the 1M floor may still allow the body), so it needs
- *  its own marker and wording; retryable:true because attribution can return.
+ *  its own marker and wording; retryable:true because attribution can return —
+ *  EXCEPT the media-only-oversize case (#8147): when the inline media alone
+ *  already exceeds the ceiling, no retry or re-attribution can bring it under
+ *  (folding acts on text, not media), so the flag is false to stop the host
+ *  from treating a terminal refusal as a transient upstream error.
  *  #7450: the ceiling is on TOTAL bytes but compression only acts on text —
  *  when the media split is known, name it in the message so the user can tell
  *  at a glance whether any folding could ever bring this body under the cap. */
-function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; cap: number; mediaBytes?: number }): Response {
+export function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; cap: number; mediaBytes?: number }): Response {
     const basis = `its body (${detail.bytes.toLocaleString("en-US")} B) is larger than the silent-direct byte ceiling (${detail.cap.toLocaleString("en-US")} B)`;
+    // #8147: the media-only-oversize case is unrecoverable — the media alone
+    // exceeds the ceiling, so no retry (or re-attribution, which would not
+    // remove the media) can bring it under. The remedy text already says so;
+    // the retryable flag must agree, or the host treats a terminal refusal as
+    // a transient upstream error and burns a futile retry loop.
+    const mediaOnly = detail.mediaBytes !== undefined && detail.mediaBytes >= detail.cap;
+    const retryable = !mediaOnly;
     const remedy = detail.mediaBytes !== undefined && detail.mediaBytes > 0
         ? detail.mediaBytes >= detail.cap
             ? `Of those bytes, ${detail.mediaBytes.toLocaleString("en-US")} B is inline media (images/audio) that no compression can shrink — the media alone already exceeds the ceiling, so this conversation cannot fit under it as-is: start a fresh session or attach smaller images. Routing through a bili session will not remove the media.`
@@ -940,9 +982,9 @@ function unattributedByteOversizeRefusal(url: string, detail: { bytes: number; c
         remedy;
     const headers = { "content-type": "application/json", "x-bili-gate": "oversize-refusal-unattributed-bytes" };
     if (url.endsWith("/messages")) {
-        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message, retryable: true } }), { status: 422, headers });
+        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message, retryable } }), { status: 422, headers });
     }
-    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed_bytes", message, retryable: true } }), { status: 422, headers });
+    return new Response(JSON.stringify({ error: { type: "server_error", code: "bili_gate_oversize_refusal_unattributed_bytes", message, retryable } }), { status: 422, headers });
 }
 
 // ———— Oversized doom math (#2924/#4068, media-aware since #4111) ——————
@@ -1798,6 +1840,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             defaultInput: string | URL | Request,
             init: RequestInit | undefined,
             degradeLog?: string,
+            nativeDshCompaction = false,
         ): Promise<Response> => {
             const prep = await prepareForDirectSend(dispatchUrl, defaultInput, init);
             if (prep.outcome === "unrestorable") {
@@ -1819,10 +1862,14 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // raw history (compression substrate destroyed, identity fork
             // follows — the #5517/#5656 report cluster). "Either compress,
             // or refuse" (#3651 ruling): with no usable proxy, refusal is the
-            // only legal outcome for THIS call class. Only a MARKER-DECISIVE
-            // call refuses (final user message starts with COMPACTION_
-            // INSTRUCTION via isDshCompactionCall — quoting the directive
-            // mid-body, Google/custom wires, and unreadable/stream bodies keep
+            // only legal outcome for THIS call class. A DECLARED call (dsh's
+            // own x-deepseek-harness-compact: 1 adapter header) refuses with no
+            // body read at all; otherwise only a MARKER-DECISIVE call refuses
+            // (final user message starts with a tracked COMPACTION_INSTRUCTION
+            // via isDshCompactionCallDecisive — the codex-shared 0.3.0 wording
+            // is not decisive on the Responses wire, #9389 — quoting the
+            // directive mid-body,
+            // Google/custom wires, and UNdeclared unreadable/stream bodies keep
             // today's direct semantics exactly; fail-open per #2496/#4912).
             // Routed /bili/ dispatches are excluded — they still reach a bili
             // instance whose own guards (#2043 lane) handle the call with full
@@ -1830,25 +1877,42 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // readyOrigin here would hold every degraded send up to the 15 s
             // readiness timeout, and each caller below already ran that wait.
             if (
+                !nativeDshCompaction &&
                 state.origin === undefined &&
                 routedBiliModelUrl(dispatchUrl) === undefined &&
                 fetchMethodOf(defaultInput, init) === "POST" &&
                 isModelApiUrl(dispatchUrl)
             ) {
-                const bodyText = prep.outcome === "restored" ? prep.body : await readableModelBodyText(defaultInput, init);
-                if (bodyText !== undefined && bodyText.includes(DSH_COMPACTION_MARKER_SNIFF)) {
+                // Declared-field first (dsh 0.3.0+): dsh's own adapter header
+                // identifies the call with NO body read — an unreadable/stream
+                // body (the text path's fail-open case) still refuses here, and
+                // a reworded INSTRUCTION can no longer blind the lane. The
+                // marker-decisive text path stays as the fallback for installs
+                // that stamp nothing (#2193 lesson).
+                const declaredCompact = dshCompactionDeclaredInDispatch(defaultInput, init);
+                // A declared call refuses WITHOUT reading the body — skip the
+                // read entirely (a stream body is unreadable anyway: the text
+                // path's fail-open case).
+                const bodyText = declaredCompact ? undefined : (prep.outcome === "restored" ? prep.body : await readableModelBodyText(defaultInput, init));
+                const markerHit = bodyText !== undefined && DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => bodyText.includes(sniff));
+                if (declaredCompact || markerHit) {
                     const hint = modelProtocolHintFromUrl(dispatchUrl);
                     if (hint !== null) {
-                        let parsed: unknown;
-                        try {
-                            parsed = JSON.parse(bodyText);
-                        } catch {
-                            parsed = undefined;
+                        let decisive = declaredCompact;
+                        if (!decisive) {
+                            let parsed: unknown;
+                            try {
+                                parsed = JSON.parse(bodyText ?? "");
+                            } catch {
+                                parsed = undefined;
+                            }
+                            decisive = parsed !== undefined && isDshCompactionCallDecisive(hint, parsed);
                         }
-                        if (parsed !== undefined && isDshCompactionCall(hint, parsed)) {
+                        if (decisive) {
+                            const basis = declaredCompact ? `declared ${DSH_COMPACT_HEADER} header` : "final user message = COMPACTION_INSTRUCTION";
                             state.onDispatch?.(dispatchUrl, "refused");
-                            if (degradeLog !== undefined) noteDispatchMode("refused", `bili-native: ${degradeLog} — dsh native compaction summarize call refused locally (#5686)`);
-                            logHostEvent("error", "[native-client]", `bili-native: dsh native compaction summarize call refused LOCALLY (422) instead of a direct send — no usable bili proxy at this moment, and forwarding would let the checkpoint land upstream and durably shadow this session's raw history (#1729/#5686); dsh logs 'step compaction failed' and continues the turn: ${dispatchUrl}`);
+                            if (degradeLog !== undefined) noteDispatchMode("refused", `bili-native: ${degradeLog} — dsh native compaction summarize call refused locally (#5686, ${basis})`);
+                            logHostEvent("error", "[native-client]", `bili-native: dsh native compaction summarize call refused LOCALLY (422) instead of a direct send (${basis}) — no usable bili proxy at this moment, and forwarding would let the checkpoint land upstream and durably shadow this session's raw history (#1729/#5686); dsh logs 'step compaction failed' and continues the turn: ${dispatchUrl}`);
                             return compactionDirectRefusal(dispatchUrl);
                         }
                     }
@@ -1940,6 +2004,22 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
         // routing is done, but plugin headers still decide wire vs plugin
         // mode — stamp and pass through untouched otherwise.
         const routedTarget = routedBiliModelUrl(url);
+        // A real host-side compact operation already supplies the model prompt,
+        // range, and response handling. Keep that auxiliary request out of the
+        // ACP main turn. Identify it from DSH's scope, never from caller headers.
+        // A signed request stays on the existing signing/policy path.
+        if (state.isNativeDshCompaction?.() === true &&
+            fetchMethodOf(input, init) === "POST" &&
+            (routedTarget !== undefined || isModelApiUrl(url)) &&
+            bodySignedSchemeOf(input, init) === undefined) {
+            const target = routedTarget ?? url;
+            const targetInput = routedTarget === undefined ? input : makeTarget(target);
+            const headers = new Headers(outgoingHeadersOf(input, init));
+            for (const key of [...headers.keys()]) {
+                if (key.startsWith("x-bili-")) headers.delete(key);
+            }
+            return directSendOrRefuse(target, targetInput, { ...init, headers }, undefined, true);
+        }
         if (routedTarget !== undefined) {
             // #1117: routing already happened (settings overlay), so an
             // unattributed caller cannot be refused here — mark it for
@@ -1950,15 +2030,17 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // carries unattributed riders along (still passthrough-marked).
             if (state.takeoverGate !== undefined) {
                 const verdict = await state.takeoverGate(routedTarget, bodyByteSizeOf(init), init);
-                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed") {
+                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed" || verdict === "refuse-host-dying") {
                     // #2924 direction 1 (routed lane): an already-routed body
                     // the gate could not claim and that provably cannot fit
                     // fails LOCALLY here too — the #1117 passthrough marker
                     // would forward it verbatim into the very upstream 400 the
                     // raw lane already refuses. The unattributed variant
-                    // (#4068) covers the same shape without a broken scope.
+                    // (#4068) covers the same shape without a broken scope;
+                    // the host-dying verdict (#8051) covers a host whose
+                    // session identity is gone for good (teardown in flight).
                     state.onDispatch?.(url, "refused");
-                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : unattributedOversizeRefusal(url);
+                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
                 if (verdict !== true) {
                     const stamped = withHeaders(input, init, { [BILI_PASSTHROUGH_HEADER]: "1" });
@@ -2141,14 +2223,20 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // RAW provider URL (no settings overlay → nothing routed it) rode
                 // this branch direct and landed — the 4/49 field-report shape, with
                 // only the post-hoc rebase floor (#2742) to catch it. Divert JUST
-                // marker-sniffed POSTs into the proxy's unattributed passthrough
+                // marker-sniffed (or declared-header) POSTs into the proxy's unattributed passthrough
                 // lane (same stamp the overlay-routed case above uses), where the
                 // #2709 guard runs the decisive check: refused (422; dsh logs
                 // "step compaction failed" and continues the turn) — the former
                 // allowDshCompaction opt-out was removed (#3666), so the refusal
                 // is unconditional. Everything else — plain traffic, stream bodies that
                 // cannot be peeked, a dead proxy — keeps #1117's direct semantics.
-                if (fetchMethodOf(input, init) === "POST" && await dshCompactionMarkerInBody(input, init)) {
+                // Declared-field first (dsh 0.3.0+): a dispatch carrying dsh's
+                // own x-deepseek-harness-compact: 1 diverts EVEN when the body
+                // cannot be peeked (stream bodies fail the text marker open) —
+                // the server-side passthrough guard refuses it from the
+                // declaration alone, no body read needed.
+                if (fetchMethodOf(input, init) === "POST"
+                    && (dshCompactionDeclaredInDispatch(input, init) || await dshCompactionMarkerInBody(input, init))) {
                     const compactionOrigin = await readyOrigin(state);
                     if (compactionOrigin !== undefined) {
                         const diverted = `${compactionOrigin}/bili/${url}`;
@@ -2162,9 +2250,12 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                 // riding #1117's direct send into a guaranteed upstream 400 —
                 // on a >window local history that 400 kills the whole session,
                 // because every later request carries the same history.
-                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed") {
+                // #8051: a host-dying attribution fails locally too — the
+                // identity loss cannot recover in-process, so direct would
+                // ride the dying host with an unbound session.
+                if (verdict === "refuse-oversized" || verdict === "refuse-oversized-unattributed" || verdict === "refuse-host-dying") {
                     state.onDispatch?.(url, "refused");
-                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : unattributedOversizeRefusal(url);
+                    return verdict === "refuse-oversized" ? oversizeRefusal(url) : verdict === "refuse-oversized-unattributed" ? unattributedOversizeRefusal(url) : hostDyingRefusal(url);
                 }
                 return directSendOrRefuse(url, input, init);
             }

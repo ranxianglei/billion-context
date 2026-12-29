@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pipePluginChatWithStrip } from "../src/plugin.ts";
@@ -7,7 +13,7 @@ import { pipePluginChatWithStrip } from "../src/plugin.ts";
 //   {"choices":[{"index":0,"delta":{},"finish_reason":null}],"mtplx_progress":{…}}
 // The frame is not terminal and carries nothing for the client, yet the no-text
 // flush path drained the tag-echo filter on it. A render tag split across the
-// frame lost its held head (`<acp tokens="3`) and the rest
+// frame lost its held head (`<acp dir="req" tokens="3`) and the rest
 // (`1" type="text" …>m00039`) no longer started with `<`, so it reached the
 // host as prose (the #5192 shape). Inert frames must not change what the
 // client sees.
@@ -82,7 +88,7 @@ async function visible(contents: string[], progressAfter: (i: number) => boolean
     return contentOf(chunks.join(""));
 }
 
-const HEAD = '<acp tokens="3';
+const HEAD = '<acp dir="req" tokens="3';
 const REST = '1" type="text" time="2026-11-06 15:30:10">m00039';
 
 test("a progress frame inside a paired render tag does not leak the tag's tail", async () => {
@@ -99,7 +105,7 @@ test("a progress frame inside an unclosed render tag yields the same text as wit
 });
 
 test("progress frames at every chunk boundary leave the visible text unchanged", async () => {
-    const contents = [..."前の文章。", ...`<acp tokens="31" type="text" time="2026-11-06 15:30:10">m00039</acp>`, ..."後の文章"];
+    const contents = [..."前の文章。", ...`<acp dir="req" tokens="31" type="text" time="2026-11-06 15:30:10">m00039</acp>`, ..."後の文章"];
     const without = await visible(contents, () => false);
     const withProgress = await visible(contents, () => true);
     assert.equal(without, "前の文章。後の文章");

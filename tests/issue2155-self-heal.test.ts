@@ -237,7 +237,7 @@ async function startProxyUpstream(window: number, sessionId: string, respond: (r
     await once(upstream, "listening");
     const upPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
@@ -264,7 +264,7 @@ test("integration: zombie plugin session degrades to proxy tool injection, then 
     const WINDOW = 100_000;
     const { received, proxy, upstream, send } = await startProxyUpstream(WINDOW, "zomb-d2", (_raw, _parsed, res) => {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(okJson(57_600)); // 72% of the 80k reserved window -> emergency nudge every round
+        res.end(okJson(72_000)); // 72% of the declared 100k window (band basis, #8153) -> emergency nudge every round
     });
     try {
         const body = { model: "m", max_tokens: 20_000, messages: turn2Compressible() };
@@ -306,7 +306,7 @@ test("integration: nudge-idle loop (non-plugin) suppresses the nudge after the w
     const sessionId = "idle-d1";
     const { received, proxy, upstream, send } = await startProxyUpstream(WINDOW, sessionId, (_raw, _parsed, res) => {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(okJson(57_600));
+        res.end(okJson(72_000)); // 72% of the declared 100k window (band basis, #8153)
     });
     try {
         const body = { model: "m", max_tokens: 20_000, messages: turn2Compressible() };
@@ -418,7 +418,7 @@ test("integration: a 524 on the non-streaming summary flips the session to strea
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",

@@ -392,7 +392,7 @@ function makeSession(id: string, requests: number, blocks: CompressionBlock[]): 
         lastMessages: [],
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as unknown as Session;
 }
 
@@ -441,7 +441,7 @@ test("#5408 A2: frozen skip-saves log exactly ONE rate-limited error per cooldow
     } finally {
         delete process.env.BILI_STORAGE_UNIFIED;
         _resetStorageRuntimeStatusForTest();
-        _setStoreForTest(new SessionStore({ enabled: false, dir: tmpDir("skiplog-out") }));
+        _setStoreForTest(new SessionStore({ enabled: true, dir: tmpDir("skiplog-out") }));
     }
 });
 
@@ -476,7 +476,7 @@ test("#5408 D1: a stale cold-load warns only when the session had compressions A
     } finally {
         delete process.env.BILI_STORAGE_UNIFIED;
         _resetAttachHeartbeatForTest();
-        _setStoreForTest(new SessionStore({ enabled: false, dir: tmpDir("stale-out") }));
+        _setStoreForTest(new SessionStore({ enabled: true, dir: tmpDir("stale-out") }));
     }
 });
 

@@ -28,8 +28,8 @@ function makeSession(): Session {
     return {
         id: "issue564-test",
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0,         rangeRestores: 0 },
-        pendingRetrievals: [],
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 100, contextTokens: 100, compressCreditTokens: 0},
+
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -186,7 +186,7 @@ test("#564 path 2: compress re-request keeps Responses assistant run ordering va
     try {
         const adapter = createResponsesAdapter(false, projection);
         const out: Buffer[] = [];
-        for await (const c of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, body(), { url: "http://mock", headers: {} }, adapter, SYS_PROMPT)) {
+        for await (const c of runCompressLoop(new Response(round1, { status: 200 }).body!, ctx, body(), { url: "http://mock", headers: {} }, adapter)) {
             out.push(c);
         }
         void Buffer.concat(out);

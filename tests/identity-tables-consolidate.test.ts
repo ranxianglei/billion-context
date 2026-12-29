@@ -21,23 +21,34 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressStateAppend } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, type EgressOp } from "../src/storage/egress-state.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
-import { runStage0 } from "../src/snapshot/stage0.ts";
-import { FoundationRejectError } from "../src/snapshot/plane.ts";
-import type { BiliMessage } from "acp-kernel/wire";
-const { _setStoreForTest, _resetStoreForTest } = await import("../src/persist.ts");
+
+// egressStateAppend (the unguarded legacy append primitive) was deleted in the
+// eg-ON dead-code sweep — the production write path is egressAppendTurn (the
+// same body plus the baseSeq CAS guard). Test seeds recompute the guard value
+// exactly like UnifiedStore.egressStateMaxSeq (MAX(op_seq) of the flow).
+function seedAppend(db: SqliteDatabase, sid: string, ops: EgressOp[], nowMs: number): void {
+    const mx = db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number };
+    egressAppendTurn(db, sid, ops, nowMs, { baseSeq: Number(mx.mx) || 0 });
+}
+
 
 process.env.BILI_PERSIST_ZSTD = "0";
 // egress-on tests drive the op log as the identity authority — snapPinLiveIds
 // only reads the egress view when the egressPlane rollout is on (master's #7583
 // gate); force it on so the stateless stage-0 branch is exercised.
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+// KDD #25: these suites assert the LEGACY table shape (l1 rows, R3
+// carriers, GC) while egressPlane=1 — they simulate a pre-gate DB, so
+// force the full table set (the production gate would skip the 12 legacy
+// tables on this fresh test database).
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-identity-consolidate-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 const OLD_SESSIONS_DDL = `CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -85,12 +96,14 @@ function insertSession(db: ReturnType<typeof openSqliteDatabase>["db"], sid: str
 
 function egressOnRow(db: ReturnType<typeof openSqliteDatabase>["db"], sid: string, atMs: number, msgids: string[]): void {
     insertSession(db, sid, atMs, { egressAuthority: true });
-    let after: string | null = null;
+    let after: number | null = null;
+    let rid = 0;
     for (const m of msgids) {
-        egressStateAppend(db, sid, [
-            { type: "I", msgid: m, after, ref: "", tokens: 3, typeTag: "text", bytes: `{"id":"${m}","role":"user","text":"${m}"}`, role: "user" },
+        rid += 1;
+        seedAppend(db, sid, [
+            { type: "I", rid, msgid: m, after, tokens: 3, typeTag: "text", bytes: `{"id":"${m}","role":"user","text":"${m}"}`, role: "user" },
         ], atMs);
-        after = m;
+        after = rid;
     }
 }
 
@@ -233,7 +246,10 @@ test("S2 (owner ruling 2026-11-24): egressPlane OFF → latch writes the legacy 
             assert.equal(h.db.prepare("SELECT sess_raw FROM l1_world WHERE sess_raw = ?").get("sid-ro"), undefined, "NOT keyed by the ledger sid");
             assert.equal(h.store.snapR3Latched("sid-ro"), true, "readable via the l1 fallback (keyed by sessRaw)");
         } finally {
-            delete process.env.BILI_ROLLOUT_EGRESS_PLANE; // restore the branch default (100) for the rest of the file
+            // restore the module-level plane for the rest of the file (the
+            // branch default is 0 since KDD #25 — "unset" means OFF, so an
+            // explicit restore is what keeps the egress-branch tests armed).
+            process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
         }
     } finally {
         closeStore(h);
@@ -311,8 +327,8 @@ test("S5: GC — an egress-on session with RECENT op-log activity is not stale e
     const sid = "sess-gc-egress-active";
     try {
         insertSession(h.db, sid, Date.now() - 100 * 86_400_000, { egressAuthority: true }); // row froze 100 days ago
-        egressStateAppend(h.db, sid, [
-            { type: "I", msgid: "m1", after: null, ref: "", tokens: 3, typeTag: "text", bytes: '{"id":"m1","role":"user","text":"m1"}', role: "user" },
+        seedAppend(h.db, sid, [
+            { type: "I", rid: 1, msgid: "m1", after: null, tokens: 3, typeTag: "text", bytes: '{"id":"m1","role":"user","text":"m1"}', role: "user" },
         ], Date.now() - 60_000); // but the op log moved a minute ago
         const plan = h.store.gcPlan(30);
         assert.ok(!plan.candidates.some((c) => c.sessionId === sid), "freshness = max(updated_at, last op-log row) — the session is active");
@@ -359,44 +375,5 @@ test("S5 (review): MANUAL archive of an egress-on session is refused at the arch
         assert.equal((h.db.prepare("SELECT count(*) AS n FROM messages WHERE session_id = ?").get(sid) as { n: number }).n, 0, "nothing was deleted");
     } finally {
         closeStore(h);
-    }
-});
-
-test("S4 (review L3): an egress-on (conversation-bound) session DEGRADES on an R3 identity fault instead of 400ing", () => {
-    // The S4 contract: for an egress-on session the lane passes convBound from
-    // the in-memory metadata (pluginAgent != null) because there is no
-    // conversations row to look up. When convBound is true, a REJECTED pin that
-    // fails R3 identity (malformed array vs the message count) degrades to the
-    // content-derived ids (no throw). When convBound is false (legacy), the
-    // same input is an R3 identity fault → FoundationRejectError (400).
-    // NOTE (#7574): a WELL-FORMED short tail on an empty ledger no longer
-    // faults — it runs without the pin regardless of convBound — so this test
-    // uses a MALFORMED tail (a duplicate entry) to reach the R3-fault branch.
-    const prevFlag = process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
-    process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = "1"; // rollout on
-    const mk = (id: string): BiliMessage => ({ id, role: "user", content: [{ type: "text", text: id }] } as unknown as BiliMessage);
-    const msgs = [mk("a"), mk("b"), mk("c")]; // N = 3 messages
-    const base = { lane: "openai", incomingSeqs: null, log: () => {} } as const;
-    const stub = {
-        snapR3Latched: () => false,          // fresh sid, not latched
-        snapPinLiveIds: () => [] as string[], // empty ledger
-        snapConvBound: () => false,          // not consulted (convBound passed explicitly)
-        closeQuietly: () => {},              // _resetStoreForTest closes the stub
-    };
-    try {
-        _setStoreForTest(stub as unknown as Parameters<typeof _setStoreForTest>[0]);
-        // convBound = true (egress-on + pluginAgent) → degrade, no throw
-        const ok = runStage0({ sessionId: "sess-egress-convbound-true", msgs, incomingMsgIds: ["x", "x"], pluginMode: true, convBound: true, ...base });
-        assert.equal(ok.pinned, null, "the pin is rejected (duplicate) and nothing is pinned");
-        // convBound = false (legacy) → R3 identity fault → 400
-        assert.throws(
-            () => runStage0({ sessionId: "sess-legacy-convbound-false", msgs, incomingMsgIds: ["p", "p"], pluginMode: true, convBound: false, ...base }),
-            FoundationRejectError,
-            "the same malformed input is an R3 identity fault for a non-conversation-bound session",
-        );
-    } finally {
-        _resetStoreForTest();
-        if (prevFlag === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY;
-        else process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = prevFlag;
     }
 });

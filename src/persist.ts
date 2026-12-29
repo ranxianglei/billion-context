@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 const { join } = path;
 import { StateStore, flatFileNameFor, type PersistedEnvelope, type StateStoreCodec } from "acp-kernel/persist";
 import type { BiliMessage } from "acp-kernel/wire";
-import { sessionsDir } from "./paths.js";
+import { sessionsDir, sessionsDirRelocated } from "./paths.js";
 import {
     persistEnabled as knobPersistEnabled,
     persistZstdEnabled as knobPersistZstdEnabled,
@@ -16,7 +17,6 @@ import {
     effectiveJsonWriterOff as knobEffectiveJsonWriterOff,
     jsonWriterOffRequested as knobJsonWriterOffRequested,
     resolveJsonWriterChoice,
-    contentStorePinned,
     sessionResidentHardMaxBytes,
     resolveArchiveAfterDays,
     fileStorageUnified,
@@ -25,28 +25,29 @@ import {
     fileStorageWalJournalSizeLimit,
     fileStorageBackend,
     fileStorageMysqlDsn,
+    egressPlaneGateOn,
 } from "./knobs.js";
 import { log as loggerLog } from "./logger.js";
 import { recordRequestedMode } from "./storage/runtime-status.js";
 import { VERSION } from "./version.js";
-import { createStorageCodec, parseEncryptionKey } from "./encrypt.js";
+import { createStorageCodec } from "./encrypt.js";
 import { PersistEpermAlert } from "./persist-eperm.js";
-import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage, type MessageContentStore } from "acp-kernel";
+import { createInitialState, defaultCountTokens, prune, type CompressionState, type CoreMessage } from "acp-kernel";
 import { markDirty } from "./session.js";
 import { validCostUsd } from "./billing.js";
 import { mergeState } from "./state-hydration.js";
-import { restampRefsToLedger, restampContentStore } from "acp-kernel";
-import { LazyBlockContents, isDroppedContentStore, isDroppedMetadata, lazyContentStore, lazyMetadata, peekSession, sessionWeight } from "./session.js";
+import { restampRefsToLedger } from "acp-kernel";
+import { LazyBlockContents, isDroppedMetadata, lazyMetadata, peekSession, sessionWeight } from "./session.js";
 import type { Session, BlockContent, BlockView } from "./session.js";
 import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickCheckFailure, type StorageMode } from "./storage/shadow.js";
-import { featureEnabled } from "./rollout.js";
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
+import type { ProxyStateValue } from "./storage/proxy-state.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
-import { contentStoreOf } from "./store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
-import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW } from "./cache-ledger.js";
+import { currentContextObservation, canonicalJson, cacheLedgerIsEmpty, CALIBRATION_CLAMP_MAX, CALIBRATION_CLAMP_MIN, CALIBRATION_SAMPLE_MAX, CALIBRATION_SAMPLE_MIN, CALIBRATION_SAMPLE_WINDOW, rebuildCacheLedgerFromUsageEvents } from "./cache-ledger.js";
 
 /**
  * On-disk persistence for proxy sessions.
@@ -74,14 +75,11 @@ import { currentContextObservation, canonicalJson, CALIBRATION_CLAMP_MAX, CALIBR
  *  - Disable with BILI_PERSIST=0 for ephemeral/test runs.
  *  - Storage encoding at rest: via the kernel store's codec hook, every file
  *    is optionally zstd-compressed when BILI_PERSIST_ZSTD=1/true (default
- *    off — plain JSON; #1080, BILIZSTD1 envelope) and, independently,
- *    AES-256-GCM-encrypted when
- *    BILI_ENCRYPTION_KEY (hex/base64, exactly 32 bytes) is set (#708,
- *    BILIENC1 envelope) — the body-mode byte records compression even inside
- *    BILIENC1, so the two stay separately configurable. Legacy plaintext
- *    files are NEVER rewritten at boot (downgrade safety — see
- *    sweepStaleTemps); they convert organically on their next save. Key
- *    material never touches disk or logs.
+ *    off — plain JSON; #1080, BILIZSTD1 envelope). Legacy plaintext files are
+ *    NEVER rewritten at boot (downgrade safety — see sweepStaleTemps); they
+ *    convert organically on their next save. (Envelope encryption retired
+ *    with the legacy storage mode, #9272 — BILI_ENCRYPTION_KEY now refuses
+ *    the store.)
  *
  * MECHANISM lives in `acp-kernel/persist` (StateStore: atomic write, rename
  * retries, debounce, per-id serialization, corrupt-tolerant load, recursive
@@ -232,16 +230,7 @@ interface PersistedSession {
         pendingFoldUsage?: boolean;
         lastLocalTextEstimate?: number;
         lastLocalTextEstimateOrigin?: string;
-        retrieveCalls?: number;
-        retrieveHits?: number;
-        retrieveMisses?: number;
-        retrieveDropped?: number;
-        retrieveDelivered?: number;
-        storedBytes?: number;
-        storeBytesSaved?: number;
-        rangeRestores?: number;
         wholeBlockRestores?: number;
-        wholeBlockRestoresPreciseAvailable?: number;
         // #5303: USD spend ledger (#4899) rides along via buildRecord's spread;
         // buildSession restores it (dropping it zeroed historical spend on
         // every cold load).
@@ -282,7 +271,6 @@ interface PersistedSession {
     /** #3301: external-converter import payload (see Session.decompositionLog) —
      *  accepted on read; buildRecord deliberately does not emit it. */
     decompositionLog?: CoreMessage[];
-    forkContentStore?: MessageContentStore;
 }
 
 type Logger = (level: "info" | "warn" | "error", msg: string) => void;
@@ -336,16 +324,6 @@ function durableWriteFile(file: string, data: Buffer | string, mode?: number): v
     } finally {
         closeSync(fd);
     }
-}
-
-/** #1097: the kernel CCR content-store envelope lives in ONE dedicated file
- *  per session, next to the session JSON (same namespace, same codec): the
- *  originals are payload bytes, not state — keeping them out of the session
- *  record preserves whole-file encryption, .json discovery, and the bounded
- *  in-memory session cache (the envelope is lazily loaded per session). */
-export function contentStoreRelPathFor(id: string, protocol?: string, upstreamOrigin?: string): string {
-    const base = relPathFor(id, protocol, upstreamOrigin);
-    return base.slice(0, -".json".length) + ".content-store.json";
 }
 
 /** #1937: true when a walked FILENAME is the canonical (or legacy flat /
@@ -512,10 +490,6 @@ export class SessionStore {
     /** #3199: post-boot background alias scan (unified modes only) — null in
      *  legacy mode and until bootBounded defers work. */
     private remainderScan: Promise<void> | null = null;
-    /** #2674: monotonic per-process counter for unique content-store temp
-     *  names (pid + seq makes collisions across processes/rapid saves
-     *  unreachable). */
-    private tmpSeq = 0;
     /** #5865-P2: envelope files that OOM'd on decode (healthy bytes, unreadable
      *  this round) — the next save for that id snapshots them first instead of
      *  silently overwriting (see withPreoomSnapshot). */
@@ -632,20 +606,17 @@ export class SessionStore {
         this.sessionsDir = opts?.dir ?? defaultDir();
         const baseLog = opts?.log ?? defaultLogger;
         this.log = baseLog;
-        // #708/#1080: env-only storage policy (a key file next to the data
-        // sits on the same untrusted filesystem). Compression is OPT-IN
-        // (owner decision, #1080): BILI_PERSIST_ZSTD=1/true enables it, the
-        // default stays plain JSON. Invalid key values throw here — fail
-        // fast at startup instead of running silently unencrypted.
-        const keyEnv = process.env.BILI_ENCRYPTION_KEY;
-        let key: Buffer | null = null;
-        if (keyEnv) key = parseEncryptionKey(keyEnv);
-        this.codec = createStorageCodec({ key, compress: persistZstdEnabled() });
+        // #1080: compression is OPT-IN: BILI_PERSIST_ZSTD=1/true enables it,
+        // the default stays plain JSON. Envelope encryption is RETIRED with
+        // the legacy storage mode (#9272): a key in the environment refuses
+        // the store instead of silently forcing the JSON-only posture.
+        if ((process.env.BILI_ENCRYPTION_KEY ?? "").trim() !== "") {
+            throw new Error("[storage] BILI_ENCRYPTION_KEY is set, but envelope encryption was retired together with the legacy storage mode (#9272) — unset the variable to start on the unified store. Session files written with encryption (BILIENC1) must be decrypted or exported with an older billion-context release first");
+        }
+        this.codec = createStorageCodec({ compress: persistZstdEnabled() });
         // Read historical compression without changing the opt-in write policy.
         this.readCodec = this.codec ?? createStorageCodec({ compress: true })!;
-        if (key) {
-            baseLog("info", "[persist] session-file encryption enabled (AES-256-GCM)");
-        } else if (this.codec) {
+        if (this.codec) {
             baseLog("info", "[persist] session-file compression enabled (zstd, BILIZSTD1)");
         }
         const epermAlert = new PersistEpermAlert({
@@ -659,37 +630,30 @@ export class SessionStore {
         // digest-reconciled against the legacy load view; with full, reads
         // additionally go unified-first with organic import and legacy
         // fallback (drop-in replacement; rollback = unset the knob).
-        // Encryption is a hard opt-out: index.db holds the ingest payload in
-        // cleartext, so the sidecar refuses to open while BILI_ENCRYPTION_KEY
-        // is active and the store stays legacy-only.
-        const storageMode = resolveStorageModeSafe();
-        const unifiedBlockedByEncryption = storageMode !== "legacy" && key !== null;
-        if (unifiedBlockedByEncryption) {
-            baseLog("warn", "[storage] unified sidecar DISABLED: BILI_ENCRYPTION_KEY is active and index.db would hold cleartext ingest payloads — staying legacy-only");
-        }
+        const storageMode = resolveStorageModeForProcess();
         this.storageMode = storageMode;
         // #3135 ②/#3818: persistence turned off (BILI_PERSIST=0 / enabled:false)
         // is an intentional opt-out — the runtime banner must say so instead of
         // fabricating a "no SQLite engine" degrade for a sidecar that was never
         // supposed to open.
-        recordRequestedMode(storageMode, unifiedBlockedByEncryption, !this.enabled);
+        recordRequestedMode(storageMode, !this.enabled);
         // Phase 3 (#2960) + pure-sqlite default: the JSON envelope writer is
         // OFF by default for pure-sqlite selections (storage.unified absent or
         // "sqlite") — the SQLite index is the only persistent copy. Explicit
         // "full" keeps the historical dual-write default. Ignored (warned
-        // once, and only when explicitly REQUESTED) under shadow/legacy/
-        // encryption — there the JSON file is the sole source of truth.
+        // once, and only when explicitly REQUESTED) under shadow — there the
+        // JSON file is the sole source of truth.
         const jsonWriterOffChoice = resolveJsonWriterChoice(process.env, fileStorageJsonWriter());
         // The backend check honors a seam-injected sidecar (#4942 test seam):
         // an async (network) shadow keeps the envelope as its sync read path
         // even when the env spells sqlite — writerOff stays sqlite-only.
         const writerBackendIsSqlite = opts?.shadow !== undefined ? !opts.shadow.isAsyncBackend : resolveBackendName(process.env, fileStorageBackend()) === "sqlite";
-        this.jsonWriterOff = knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && storageMode === "full" && !unifiedBlockedByEncryption && writerBackendIsSqlite;
+        this.jsonWriterOff = knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && storageMode === "full" && writerBackendIsSqlite;
         if (this.jsonWriterOff && jsonWriterOffChoice === "unset") {
             baseLog("info", "[storage] json envelope writer off (pure-sqlite default — index.db is the only persistent copy; restore dual-write with storage.jsonWriter=on)");
         }
         if (knobJsonWriterOffRequested(process.env, fileStorageJsonWriter()) && !this.jsonWriterOff) {
-            baseLog("warn", "[storage] storage.jsonWriter=off ignored — requires the unified full/sqlite posture on the sqlite backend (shadow/legacy keep the JSON envelope as sole source of truth; network backends keep it as the sync read path)");
+            baseLog("warn", "[storage] storage.jsonWriter=off ignored — requires the unified full/sqlite posture on the sqlite backend (shadow keeps the JSON envelope as sole source of truth; network backends keep it as the sync read path)");
         }
         const legacyLoad = recordToLegacyView;
         // #3931 step 3: network backends (mysql) can only open asynchronously
@@ -702,7 +666,7 @@ export class SessionStore {
             // #4942 test seam: a pre-built sidecar skips the env-driven open.
             this.shadow = opts.shadow;
             this.networkFullExpected = !!(opts.shadow.readsUnified && opts.shadow.isAsyncBackend);
-        } else if (this.enabled && !unifiedBlockedByEncryption && backendName === "mysql") {
+        } else if (this.enabled && backendName === "mysql") {
             this.mysqlReady = UnifiedShadow.openAsync(
                 this.sessionsDir,
                 process.env,
@@ -724,7 +688,7 @@ export class SessionStore {
             this.shadow = undefined;
             this.networkFullExpected = storageMode === "full";
         } else {
-            if (this.enabled && !unifiedBlockedByEncryption) {
+            if (this.enabled) {
                 // #5188: remember the open args when this sync attempt actually
                 // runs, so a failure here can be retried. Deliberately NO
                 // cooldown stamp at construction: the first RETRY must be
@@ -755,168 +719,13 @@ export class SessionStore {
             // before the kernel extraction (and every v1/v2 file before it).
             legacy: (parsed) => (isValidRecord(parsed) ? { id: parsed.id, payload: parsed, version: parsed.version, savedAt: parsed.savedAt } : null),
             validate: (envelope) => isValidRecord(envelope.payload),
-            // #2298: CCR content-store envelopes (#1097) co-reside in the SAME
-            // namespace by design (<proto>/<host>_<hash>.content-store.json) but
-            // are not session records — declaring them foreign keeps the boot
+            // #2298: legacy CCR content-store sidecars (#1097, pre-#9228) may
+            // still sit in the SAME namespace (<proto>/<host>_<hash>.content-store.json)
+            // but are not session records — declaring them foreign keeps the boot
             // scan from parsing each one and warning "skipping invalid record"
-            // per file (hundreds of warns per start at multi-relay scale). Same
-            // suffix predicate the GC (#1180) and web walkers already use.
+            // per file. Same suffix predicate the GC (#1180) and web walkers use.
             foreignFile: (file) => path.basename(file).endsWith(".content-store.json"),
         });
-    }
-
-    /** #1097: load the session's kernel content-store envelope (namespaced
-     *  path first, then the _unknown/ fallback — same probe order as
-     *  loadEnvelope). Bounded server startup refuses corrupt originals;
-     *  legacy direct callers retain their warned fresh-store fallback. */
-    loadContentStore(session: Session): MessageContentStore | null {
-        return this.readContentStoreRels(session.id, [
-            contentStoreRelPathFor(session.id, session.meta.protocol, session.meta.upstreamOrigin),
-            contentStoreRelPathFor(session.id),
-        ]);
-    }
-
-    /** Id+meta variant for replica freeze/restore (#2671 review 6): the
-     *  checkpoint path has no live Session object, only the frozen record's
-     *  meta — same rel-path candidates, same parse-and-degrade semantics. */
-    private contentStoreById(id: string, meta?: { protocol?: string; upstreamOrigin?: string } | null): MessageContentStore | null {
-        return this.readContentStoreRels(id, [
-            contentStoreRelPathFor(id, meta?.protocol, meta?.upstreamOrigin),
-            contentStoreRelPathFor(id),
-        ]);
-    }
-
-    /** #4788 phase 2: candidate on-disk locations of id's content-store
-     *  envelope, in probe order — the winning source's canonical sidecar
-     *  (#3399/#3765: first, because adoption rewrites meta.upstreamOrigin to
-     *  the requesting route during loadSync, so rels[0] targets that route's
-     *  sidecar and a degraded current-route twin with a valid-but-incomplete
-     *  CCR would otherwise shadow the winning ledger's originals → DIGEST
-     *  DRIFT; a .fb.json fallback source keeps its <base>.content-store.json
-     *  name), then the rel-path candidates, then every .json file on disk
-     *  whose name matches the id. BOTH consumers must go through this —
-     *  readContentStoreRels (parse) and contentStoreLanded (existence proof)
-     *  — so the drop gate can never go positive on a path the reader would
-     *  not consult. */
-    private candidateContentStorePaths(id: string, rels: string[]): string[] {
-        const source = this.sourceFiles.get(id);
-        const sourceCcr = source
-            ? (source.endsWith(".fb.json")
-                ? `${source.slice(0, -".fb.json".length)}.content-store.json`
-                : `${source.slice(0, -".json".length)}.content-store.json`)
-            : null;
-        return [...new Set([
-            ...(sourceCcr ? [sourceCcr] : []),
-            ...rels.map(rel => path.join(this.sessionsDir, rel)),
-            ...this.diskFiles.filter(file => fileNameMatchesId(path.basename(file), id))
-                .map(file => file.replace(/\.json$/, ".content-store.json"))])];
-    }
-
-    private readContentStoreRels(id: string, rels: string[]): MessageContentStore | null {
-        if (!this.enabled) return null;
-        for (const file of this.candidateContentStorePaths(id, rels)) {
-            let buf: Buffer;
-            try {
-                buf = readFileSync(file);
-            } catch (err) {
-                if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-                if (!this.boundedReads) {
-                    this.log("warn", `[persist] content store for ${id} unreadable, starting fresh: ${String(err)}`);
-                    return null;
-                }
-                throw new Error(`Content store for ${id} cannot be read; refusing to replace its originals`, { cause: err });
-            }
-            try {
-                const text = this.readCodec.decode(buf);
-                const parsed = JSON.parse(text) as MessageContentStore;
-                if (parsed && typeof parsed === "object" && parsed.version === 1
-                    && parsed.byHash && typeof parsed.byHash === "object"
-                    && parsed.byRef && typeof parsed.byRef === "object") {
-                    return parsed;
-                }
-                throw new Error(`Content store for ${id} is malformed; refusing to replace its originals`);
-            } catch (err) {
-                if (!this.boundedReads) {
-                    this.log("warn", `[persist] content store for ${id} unreadable, starting fresh: ${String(err)}`);
-                    return null;
-                }
-                throw new Error(`Content store for ${id} unreadable; refusing to replace its originals`, { cause: err });
-            }
-        }
-        return null;
-    }
-
-    /** Writes a content-store envelope by id+meta with the same atomic
-     *  tmp+rename discipline as saveContentStore — used by restoreReplica,
-     *  which has no live Session to mark dirty (#2671 review 6). */
-    private writeContentStoreSidecar(id: string, meta: { protocol?: string; upstreamOrigin?: string } | undefined, store: MessageContentStore): void {
-        const rel = contentStoreRelPathFor(id, meta?.protocol, meta?.upstreamOrigin);
-        const abs = path.join(this.sessionsDir, rel);
-        const tmp = path.join(path.dirname(abs), `.tmp-${path.basename(abs, ".json")}-${process.pid}-${this.tmpSeq++}`);
-        try {
-            mkdirSync(path.dirname(abs), { recursive: true });
-            const text = JSON.stringify(store);
-            durableWriteFile(tmp, this.codec ? this.codec.encode(text) : text);
-            renameSync(tmp, abs);
-        } catch (err) {
-            try { rmSync(tmp, { force: true }); } catch { /* best-effort */ }
-            this.log("warn", `[persist] content-store restore write failed for ${id}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-    }
-
-    /** #1097: persist the content-store envelope when dirty; an emptied store
-     *  (rebase reset) deletes the file. Payload-first: runs BEFORE the session
-     *  state write so a crash mid-save leaves at worst a retrieve miss, never
-     *  a placeholder whose original is gone.
-     *
-     *  Atomic (#2674): the envelope goes to a unique .tmp-* sibling in the SAME
-     *  directory (same volume ⇒ rename is atomic) and is renamed onto the
-     *  destination — mirroring the kernel StateStore.writeInner discipline. A
-     *  crash mid-write orphans the temp (swept at next boot, #2674) instead of
-     *  truncating the live envelope, which loadContentStore would treat as
-     *  "malformed, starting fresh" and silently drop every stored original. On
-     *  any failure the temp is unlinked and contentStoreDirty re-set so the next
-     *  save retries; the previous envelope stays byte-identical. */
-    private saveContentStore(session: Session): boolean {
-        if (!this.enabled || !session.contentStoreDirty) return true;
-        const rel = contentStoreRelPathFor(session.id, session.meta.protocol, session.meta.upstreamOrigin);
-        const abs = path.join(this.sessionsDir, rel);
-        const tmp = path.join(path.dirname(abs), `.tmp-${path.basename(abs, ".json")}-${process.pid}-${this.tmpSeq++}`);
-        try {
-            if (!session.contentStore || Object.keys(session.contentStore.byRef).length === 0) {
-                rmSync(abs, { force: true });
-                session.contentStoreDirty = false;
-                return true;
-            }
-            if (this.writerOffActive()) {
-                // #2960 Phase 3 extension: the off switch covers the CCR
-                // content-store sidecar as well — in effective-full mode
-                // the unified ccr mirror (ingested by this same save's
-                // builder, which runs right after this gate returns) is the
-                // durable copy, and contentStoreOf() reads it first, so the
-                // file is never consulted. contentStoreDirty is cleared for
-                // the same reason: this save drops the resident store right
-                // after the ingest (dropResidentContentStore), and a stale
-                // dirty=true with contentStore=null would make a later
-                // writer-resume save hit the emptied-store branch and
-                // DELETE the sidecar file while the table may be dead.
-                // Convergence after a writer-resume comes from the kernel
-                // re-adopting its in-memory store on the next turn.
-                session.contentStoreDirty = false;
-                return true;
-            }
-            mkdirSync(path.dirname(abs), { recursive: true });
-            const text = JSON.stringify(session.contentStore);
-            durableWriteFile(tmp, this.codec ? this.codec.encode(text) : text, 0o600);
-            renameSync(tmp, abs);
-            session.contentStoreDirty = false;
-            return true;
-        } catch (err) {
-            try { rmSync(tmp, { force: true }); } catch { /* best-effort: a stuck temp is swept at next boot */ }
-            session.contentStoreDirty = true;
-            this.log("warn", `[persist] content-store write failed for ${session.id}: ${err instanceof Error ? err.message : String(err)}`);
-            return false;
-        }
     }
 
     /** Bulk-load every persisted session from disk into a map keyed by the
@@ -1107,8 +916,9 @@ export class SessionStore {
             this.remainderScan = this.scanRemainderInBackground(parsedFiles, canonical);
             void this.remainderScan;
         } else {
-            // legacy mode: keep the synchronous full parse exactly as before —
-            // there is no index to lean on, so nothing can be deferred.
+            // no unified index (persistence disabled or sidecar closed): keep
+            // the synchronous full parse exactly as before — there is no index
+            // to lean on, so nothing can be deferred.
             for (const root of [this.sessionsDir, `${this.sessionsDir}-cold`]) {
                 for (const file of filesByRoot.get(root) ?? []) {
                     const parsed = await this.readRawFileWithBytes(file);
@@ -1400,7 +1210,9 @@ export class SessionStore {
      *  In full mode this imports the just-parsed envelope into the unified
      *  index and serves the view from there when possible (organic import at
      *  boot); otherwise it is the plain legacy build. Never throws — an
-     *  import/view failure falls back to the legacy build. */
+     *  import/view failure falls back to the legacy build. EXCEPT the #9130
+     *  full-table-load assertion (EgressFullTableLoadError), which propagates
+     *  (owner ruling: no escape hatches) rather than serving frozen legacy state. */
     private buildForLoadAll(id: string, payload: PersistedSession): Session {
         if (this.shadow?.readsUnified) {
             // Staleness guard: the unified row is refreshed by EVERY runtime
@@ -1426,11 +1238,11 @@ export class SessionStore {
                 // instead of a rollback through viewFor.
                 if (!importedNewer && dbAt !== null && payload.savedAt > dbAt) {
                     this.log("warn", `[persist] newer envelope for ${id} (savedAt ${payload.savedAt}) could not be imported — serving the envelope view, unified row kept at ${dbAt}`);
-                    return buildSession(payload);
+                    return this.withEgressUsageReplay(buildSession(payload));
                 }
-                return buildSession(viewToRecord(view));
+                return this.withEgressUsageReplay(buildSession(viewToRecord(view)));
             }
-            return buildSession(payload);
+            return this.withEgressUsageReplay(buildSession(payload));
         }
         return buildSession(payload);
     }
@@ -2028,16 +1840,100 @@ export class SessionStore {
         // arrivals keep minting counter refs until alignment (fresh numbers,
         // no collision), exactly like pre-alignment master. Envelope-only
         // loads (no rows) skip honestly via the guard inside.
-        this.logColdLoad(id, "unified store", session, record.savedAt);
+        // #9413: restore the proxy state BEFORE the cold-load log so the
+        // logged baseline is the restored one — the eg sessions row never
+        // carried the anchor (identity-only ruling), so logging first read
+        // "baseline 0 tok" on every restart while the snapshot row held the
+        // truth. logColdLoad is read-only (plus the heartbeat note), so the
+        // reorder is safe.
+        const restored = this.withEgressUsageReplay(session);
+        this.logColdLoad(id, "unified store", restored, record.savedAt);
+        return restored;
+    }
+
+    /** Egress usage plane (8th egress table): a cold-loaded egress-on
+     *  session whose in-memory cache ledger is EMPTY (fresh process; a
+     *  7+1-table instance has no envelope ledger) is rebuilt from the
+     *  egress_usage event stream — the ledger's own recordCacheSample /
+     *  pushFold re-run, so the output is byte-identical to the live run
+     *  (modulo the documented seam-observation boundary). A restored
+     *  non-empty envelope ledger (legacy 19-table mode) wins over the
+     *  stream. Best-effort: a damaged stream starts an empty ledger with a
+     *  warn — the load never fails on analytics. */
+    private withEgressUsageReplay(session: Session): Session {
+        if (session.metadata?.["egressAuthority"] !== true) return session;
+        // #9413: restore the proxy-owned state (usage anchor + self-heal
+        // record) BEFORE the ledger guard — the anchor is needed even when
+        // the ledger replays non-empty (the envelope-ledger-wins case), and
+        // the frozen eg sessions row never carried either field.
+        this.restoreProxyState(session);
+        if (!cacheLedgerIsEmpty(session)) return session;
+        const st = this.egressOpLogStore();
+        if (!st) return session;
+        try {
+            const rows = st.egressUsageRows(session.id);
+            if (rows.length === 0) return session;
+            const events: Array<{ type: "M" | "S" | "F"; at: number; payload?: unknown }> = [];
+            for (const r of rows) {
+                let payload: unknown;
+                try {
+                    payload = r.rowType === "M" ? undefined : JSON.parse(r.payloadText);
+                } catch {
+                    continue;
+                }
+                events.push({ type: r.rowType, at: r.at, payload });
+            }
+            const n = rebuildCacheLedgerFromUsageEvents(session, events);
+            this.log("info", `[persist] rebuilt the cache ledger for ${session.id} from the egress_usage stream (${n.lines} line(s), ${n.folds} fold(s))`);
+        } catch (err) {
+            this.log("warn", `[persist] egress usage replay failed for ${session.id} (${err instanceof Error ? err.message : String(err)}) — serving an empty ledger; new samples book fresh from this load`);
+        }
         return session;
+    }
+
+    /** #9413: cold-load restore of the proxy-owned state from the
+     *  session_ext "bili:state" snapshot row (storage/proxy-state.ts). The
+     *  eg plane freezes the sessions row (identity-only ruling), so the
+     *  usage anchor and the self-heal record never reach disk through the
+     *  normal path — every restart cold-loaded a zero anchor (nudges graded
+     *  against 0 until the first usage report landed) and re-accumulated
+     *  the suppression window from scratch (#9413 incident: 8 generations).
+     *  Restore rules: the snapshot only fills what is MISSING (a live anchor
+     *  / a live self-heal record wins); a damaged row degrades to "no
+     *  restore" with a warn — the next settle rewrites it. */
+    private restoreProxyState(session: Session): void {
+        const st = this.egressOpLogStore();
+        if (!st) return;
+        let stored: ProxyStateValue | null;
+        try {
+            stored = st.readProxyState(session.id);
+        } catch (err) {
+            this.log("warn", `[persist] proxy-state row for ${session.id} unreadable (${err instanceof Error ? err.message : String(err)}) — starting without a restored anchor; the next settle rewrites the row (#9413)`);
+            return;
+        }
+        if (stored === null) return;
+        const restored: string[] = [];
+        if (stored.anchor !== undefined && session.stats.lastInputTokensSource === undefined && session.stats.lastInputTokens === 0) {
+            session.stats.lastInputTokens = stored.anchor.tok;
+            session.stats.lastInputTokensSource = stored.anchor.src;
+            restored.push(`anchor ${stored.anchor.tok} tok (${stored.anchor.src})`);
+        }
+        if (stored.selfHeal !== undefined && session.metadata["selfHeal"] === undefined) {
+            // Keep the original `since` — the #3004 wall-clock cap measures
+            // across generations, not per generation.
+            session.metadata["selfHeal"] = { ...stored.selfHeal };
+            restored.push(`selfHeal ${stored.selfHeal.action} (since ${new Date(stored.selfHeal.since).toISOString()})`);
+        }
+        if (restored.length > 0) {
+            this.log("info", `[persist] restored proxy state for ${session.id}: ${restored.join(", ")} (#9413)`);
+        }
     }
 
     /** #4316 PR3/3 (timing changed by #5608-D): one-time ref/ledger
      *  alignment, now invoked NOT at cold load but from scheduleSave after
      *  the session's next successful fold (session.pendingLedgerAlign
      *  marker). The body is unchanged in intent: aligns refs onto store-row
-     *  seq+1 in one atomic pass, re-keys the CCR store and token snapshot in
-     *  the SAME pass (#4733/#4599), publishes the superseded map so stale
+     *  seq+1 in one atomic pass, publishes the superseded map so stale
      *  citations are refused rather than misattributed. Guards:
      *  state already aligned, no ref map, unified store unavailable, or no
      *  rows for this session → no-op. Multi-generation ids (edits) are
@@ -2050,21 +1946,6 @@ export class SessionStore {
             const seqByRawId = this.unifiedSeqByRaw(session.id);
             if (seqByRawId === null || seqByRawId.size === 0) return;
             const outcome = restampRefsToLedger(state, seqByRawId);
-            // #4733: the ref restamp alone leaves the CCR content store keyed by
-            // store-time refs — a stored original would sit under a number the
-            // ref map now vends to a DIFFERENT message (misattribution on
-            // retrieve) and consistency gates (plugin fork snapshot) reject the
-            // session. Re-key the store onto the same map, same pass.
-            // #4599: guarded — contentStoreOf MATERIALIZES an empty envelope
-            // for storeless sessions; touching it speculatively here changed
-            // the persisted shape of every full-mode cold load (legacy keeps
-            // undefined) and broke the storage-unified parity pin. Storeless
-            // sessions have nothing to re-key.
-            if (session.contentStore) {
-                const store = contentStoreOf(session);
-                const restampedStore = restampContentStore(store, state.messageRefs.byRaw);
-                if (restampedStore !== store) session.contentStore = restampedStore;
-            }
             if (outcome.superseded.size > 0) {
                 session.restampSuperseded = outcome.superseded;
             } else {
@@ -2110,20 +1991,20 @@ export class SessionStore {
 
     /** #5608-D: consume the deferred #4316 alignment exactly once at the
      *  first SAVE boundary after a fold commit. Every write entry point
-     *  (scheduleSave / flushSync / writeNow) calls this BEFORE
-     *  saveContentStore / guardedBuild, so the aligned state and the
-     *  re-keyed CCR store land in the SAME serialized record (the invariant
-     *  #4733 exists for). No fold ⇒ marker never set ⇒ pure legacy no-op. */
+     *  (scheduleSave / flushSync / writeNow) calls this BEFORE guardedBuild,
+     *  so the aligned state lands in the SAME serialized record as the rest
+     *  of the session (#4733 invariant). No fold ⇒ marker never set ⇒ pure
+     *  legacy no-op. */
     private consumePendingLedgerAlign(session: Session): void {
         if (!session.pendingLedgerAlign) return;
         delete session.pendingLedgerAlign;
         // #6780 P0 (review F1): the restamp below mutates state that this tick's
         // pre-forward durability ingest (ingestRowsNow) already made durable —
-        // it renumbers refs and re-keys the CCR store AFTER that ingest. Consuming
-        // the arm here forces the restamp turn's coalesced build to run in full
-        // (once per session lifetime — maybeRestampToLedger no-ops once aligned),
-        // keeping the #4733 invariant: aligned state and re-keyed CCR land in the
-        // SAME serialized record. Without this, pendingLedgerAlign is already
+        // it renumbers refs AFTER that ingest. Consuming the arm here forces the
+        // restamp turn's coalesced build to run in full (once per session
+        // lifetime — maybeRestampToLedger no-ops once aligned), keeping the
+        // #4733 invariant: aligned state lands in the SAME serialized record as
+        // the rest of the session. Without this, pendingLedgerAlign is already
         // deleted by the time the writer-off gate reads it, so the gate's own
         // align check would be a dead signal and the restamped bytes would ride
         // one ingestRowsNow late.
@@ -2208,19 +2089,6 @@ export class SessionStore {
      *  half-completed replica must surface, not log-and-degrade. Requires the
      *  unified sidecar (shadow or full mode); legacy mode fails fast with a
      *  clear message so the HTTP layer can 501. */
-    /** #2960 ③: unified-first CCR read. Full mode only — under shadow the
-     *  index may lag files it has not re-recorded, so the sidecar stays the
-     *  read of record there. Never throws: a missing/unreadable row simply
-     *  falls back to the file path. */
-    unifiedCcrFor(id: string): MessageContentStore | null {
-        if (!this.shadow?.readsUnified) return null;
-        try {
-            return this.shadow.getCcr(id);
-        } catch {
-            return null;
-        }
-    }
-
     /** #3301: stored message decompositions (+ seq±1 neighbors) for
      *  fold-anchor backfill after a wire-shape flip (consumed by
      *  fold-decomposition-lookup → reconcileFoldCoverage.storedMessages).
@@ -2321,12 +2189,15 @@ export class SessionStore {
      *  twin routes through the backend — see shadow.cloneSessionRowsAsync).
      *  False when the unified store is unavailable or the clone failed — the
      *  fork endpoint then proceeds exactly as before (kernel-only clone).
-     *  Never throws. */
+     *  Never throws — EXCEPT the #9130 full-table-load assertion
+     *  (EgressFullTableLoadError), which must surface, never degrade. */
     unifiedCloneSessionRowsAsync(parentId: string, childId: string, throughSeq: number): Promise<boolean> {
         if (!this.shadow) return Promise.resolve(false);
         try {
             return this.shadow.cloneSessionRowsAsync(parentId, childId, throughSeq);
-        } catch {
+        } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             return Promise.resolve(false);
         }
     }
@@ -2336,10 +2207,10 @@ export class SessionStore {
      *  the shadow sidecar ingests the raw tail on every save (#3007 rawTail +
      *  #3166 watermark), so the table is a faithful canonical log even while
      *  the JSON envelope stays the truth base. Null when the unified store is
-     *  unavailable (legacy-only lanes) — callers must not guess. */
+     *  unavailable (no unified index) — callers must not guess. */
     /** #3901/#3463: run the unified-store GC (age-sweep archive + zero-ref
      *  collection + optional vacuum) through the live sidecar. Returns null
-     *  when the unified store is unavailable (legacy-only lanes). The
+     *  when the unified store is unavailable (no unified index). The
      *  archive dir defaults to <sessions>/archive next to the envelopes. */
     unifiedGc(opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string } = {}): { archived: number; contentRowsDeleted: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
@@ -2370,7 +2241,7 @@ export class SessionStore {
     }
 
     /** #3928: read-only prediction of unifiedGc for `bili storage gc --dry-run`.
-     *  Same mode gate as unifiedGc (null on legacy-only); DB-driven by design —
+     *  Same mode gate as unifiedGc (null without a unified store); DB-driven by design —
      *  the plan must predict what the real run does, and the real run sees only
      *  index.db. */
     unifiedGcPlan(archiveAfterDays?: number, now?: number): import("./storage/store.js").GcPlan | null {
@@ -2419,7 +2290,7 @@ export class SessionStore {
     }
 
     /** #5312: foreign-block sweep data access. Null when the unified store is
-     *  unavailable (legacy-only lanes) — the sweep then reports "unavailable"
+     *  unavailable (no unified index) — the sweep then reports "unavailable"
      *  rather than guessing over an empty set. */
     unifiedAllMessageIds(sessionId: string): string[] | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
@@ -2448,6 +2319,88 @@ export class SessionStore {
         }
     }
 
+    async listSubLanesAfterAsync(rawId: string, afterUpdatedAt: number): Promise<{ sessionId: string; updatedAt: number; blocks: number }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.listSubLanesAfterAsync(rawId, afterUpdatedAt);
+        } catch {
+            return [];
+        }
+    }
+
+    async tailMessageIdentitiesAsync(sessionId: string, limit: number): Promise<{ msgId: string; identity: string }[]> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return [];
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.tailMessageIdentitiesAsync(sessionId, limit);
+        } catch {
+            return [];
+        }
+    }
+
+    async sessionUpdatedAtAsync(sessionId: string): Promise<number | null> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.sessionUpdatedAtAsync(sessionId);
+        } catch {
+            return null;
+        }
+    }
+
+    /** #8212 lane-ownership probe for the legacy-fork-adopt gate: true when
+     *  the session has an "inc:"-prefixed session_ext key (the incremental
+     *  lane consumes its messages table positionally). */
+    async isIncrementalLaneOwnedAsync(sessionId: string): Promise<boolean> {
+        if (!this.enabled || !this.shadow || this.shadow.stats.disabled) return false;
+        try {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            return await this.shadow.isIncrementalLaneOwnedAsync(sessionId);
+        } catch {
+            return false;
+        }
+    }
+
+    /** #8206: read-only full Session load for orphaned legacy-lane adoption.
+     *  Never schedules a save, never mutates the legacy lane's files/rows,
+     *  and never triggers cold-load heartbeat bookkeeping on the source id. */
+    async loadReadOnlyAsync(id: string, meta?: { protocol?: string; upstreamOrigin?: string }): Promise<Session | null> {
+        if (!this.enabled) return null;
+        if (this.shadow?.readsUnified) {
+            if (this.shadow.isAsyncBackend) await this.ready();
+            const view = this.shadow.isAsyncBackend
+                ? await this.shadow.viewForAsync(id)
+                : this.loadUnified(id);
+            if (view) {
+                const session = buildSession(viewToRecord(view));
+                return session;
+            }
+        }
+        const prevSource = this.sourceFiles.get(id);
+        const envelope = this.loadEnvelope(id, meta);
+        if (prevSource === undefined) this.sourceFiles.delete(id);
+        else this.sourceFiles.set(id, prevSource);
+        if (!envelope) return null;
+        const session = buildSession(envelope.payload);
+        return session;
+    }
+
+    /** #8206: reset per-id persistence caches before saving an adopted legacy
+     *  lane under its raw key so the next save performs a clean full ingest. */
+    prepareForLegacyLaneAdoption(rawId: string): void {
+        this.ownCommit.delete(rawId);
+        this.durabilityArms.delete(rawId);
+        this.durableRevision.delete(rawId);
+        if (this.shadow && !this.shadow.stats.disabled) {
+            try {
+                this.shadow.clearIngestWatermark(rawId);
+            } catch {
+                // best-effort: full ingest fallback still handles watermark misses
+            }
+        }
+    }
+
     /** #5312: reversible single-block archive / restore (see UnifiedStore). */
     unifiedArchiveBlock(sessionId: string, blockId: string, archiveDir?: string): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
@@ -2470,7 +2423,7 @@ export class SessionStore {
     }
 
     /** #3928: per-session index.db footprint for `bili sessions ls`. Null when
-     *  the unified store is unavailable (legacy-only lanes) — sizes then
+     *  the unified store is unavailable (no unified index) — sizes then
      *  degrade to the JSON-tree view. */
     unifiedSessionStorageStats(sessionId: string): import("./storage/store.js").SessionStorageStats | null {
         if (!this.replicasAvailable()) return null;
@@ -2567,7 +2520,7 @@ export class SessionStore {
 
     /** #3928: physical index.db shrink after deletions (`bili sessions rm`).
      *  Throws on failure — the deletion itself is already committed, callers
-     *  report the shrink as partial. Throws in legacy-only lanes — check
+     *  report the shrink as partial. Throws without a unified store — check
      *  replicasAvailable() first. */
     unifiedVacuum(mode: "full" | "incremental" = "full"): void {
         this.liveShadow().vacuum(mode);
@@ -2724,7 +2677,7 @@ export class SessionStore {
 
     // ------------------------------------------------------------------
     // Extension namespaces (#3069 v4). Available in shadow AND full (like
-    // checkpoints); legacy-only instances fail fast with the same 501-able
+    // checkpoints); instances without a unified store fail fast with the same 501-able
     // message the replica routes use. These are HOST/PLUGIN/UI state — the
     // kernel session state stays in kstate_json and never flows here.
     // ------------------------------------------------------------------
@@ -2781,7 +2734,7 @@ export class SessionStore {
     }
 
     private liveShadow(): UnifiedShadow {
-        if (!this.replicasAvailable()) throw new Error("[storage] replicas require the unified store (storage.unified=shadow|full or BILI_STORAGE_UNIFIED); this instance runs legacy-only");
+        if (!this.replicasAvailable()) throw new Error("[storage] this unified-store operation requires the unified store (storage.unified=shadow|full or BILI_STORAGE_UNIFIED); this instance runs without one (persistence disabled or the sidecar is closed)");
         return this.shadow as UnifiedShadow;
     }
 
@@ -2792,7 +2745,7 @@ export class SessionStore {
      *  session's raw snapshot becomes an external contract — a fork receipt
      *  on this session (child) or a retained-parent flag — the unified store
      *  cuts a PINNED fork_base checkpoint holding the exact record the
-     *  envelope persists (pluginSnapshot + forkContentStore included). The
+     *  envelope persists (pluginSnapshot included). The
      *  pinned row survives session deletion (deleteSession sweeps only
      *  unpinned checkpoints), so the fork substrate can be resurrected via
      *  restoreReplica even after the session row and envelope are gone —
@@ -2862,13 +2815,6 @@ export class SessionStore {
         if (record.metadata?.["egressAuthority"] === true) {
             throw new Error(`[storage] createReplica: session ${sessionId} is egress-on — use the point-fork path instead`);
         }
-        // CCR originals must survive the rollback the replica exists for:
-        // the live content-store sidecar (not just what the unified index
-        // captured) is the authoritative envelope — stamp it into the frozen
-        // record (#2690 review blocking 6: "restore without the content-store
-        // envelope → CCR cannot fetch originals").
-        const ccr = this.contentStoreById(sessionId, record.meta as { protocol?: string; upstreamOrigin?: string } | undefined);
-        if (ccr) record.forkContentStore = ccr;
         const cpId = `cp-${randomUUID()}`;
         const activeBlockIds = record.state.blocks
             .filter((b) => (b as { active?: boolean }).active !== false)
@@ -2915,10 +2861,7 @@ export class SessionStore {
         // Deep-copy the mutable fields: persistForkSession mutates the child
         // (fork-base receipt, tail fold, resident drops), so the child must
         // not alias the parent's state/metadata/lock chain. `transient` is
-        // in-flight request state — never carried into a fork child. The
-        // contentStore is shared by design: saveContentStore snapshots it to
-        // disk under the child's id, and dropResidentContentStore reassigns
-        // the CHILD's field only (the parent keeps its own handle).
+        // in-flight request state — never carried into a fork child.
         const child: Session = {
             ...parent,
             id: cid,
@@ -2943,7 +2886,6 @@ export class SessionStore {
             lockChain: undefined,
             persisted: false,
             inFlight: 0,
-            pendingRetrievals: [],
         };
         await this.persistForkSession(sessionId, child);
         // #7577 (dual clocks, owner ruling 2026-11-24): report the FLOW high
@@ -2994,13 +2936,6 @@ export class SessionStore {
             nextBlockId: record.state?.nextBlockId ?? 0,
             builtAtMs: Date.now(),
         });
-        // Materialize the content-store sidecar for the restored id too:
-        // buildRecord drops forkContentStore on the next live save (no fork
-        // receipt), so the record alone is not durable — the sidecar is what
-        // survives every later save/restart cycle.
-        if (record.forkContentStore) {
-            this.writeContentStoreSidecar(newId, record.meta as { protocol?: string; upstreamOrigin?: string } | undefined, record.forkContentStore);
-        }
         return { sessionId: newId, restoredFrom: cp.session_id, seqAt: cp.seq_at };
     }
 
@@ -3044,8 +2979,9 @@ export class SessionStore {
         try {
             const raw = await readFile(file);
             // Format-agnostic (GC #1082 review): try plain JSON first, then any
-            // codec framing (BILIENC1 encryption, plus opt-in zstd body per
-            // #1083). Enumerating magic bytes here would re-create the cross-PR
+            // codec framing (opt-in zstd body per #1083; BILIENC1 is rejected on
+            // read since the #9272 encryption retirement, never a valid frame).
+            // Enumerating magic bytes here would re-create the cross-PR
             // drift this method exists to avoid — every new on-disk frame would
             // silently no-op the sweep. Framed files fail the utf8 parse on
             // the magic prefix, so the fallback order is exact.
@@ -3260,7 +3196,7 @@ export class SessionStore {
                     this.shadow?.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                         tail && tail.length > 0
                             ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                            : undefined, session.contentStore ?? undefined);
+                            : undefined);
                 }
                 this.noteOwnCommit(session.id, record);
                 return record;
@@ -3342,14 +3278,11 @@ export class SessionStore {
      *  THIS object). The client/agent re-sends full history on the next
      *  request in BOTH compression modes, so any in-turn progress made on the
      *  losing lineage is re-derived from the resend; worst case costs one
-     *  extra compression round-trip. Deliberately NOT copied: contentStore
-     *  (separate-file lifecycle — degrades to retrieve misses, never crashes),
-     *  runtime-only fields (inFlight, pendingRetrievals handled below,
-     *  restored, lockChain), and metadata (kept local; re-stamped per request
-     *  where it matters). */
+     *  extra compression round-trip. Deliberately NOT copied: runtime-only
+     *  fields (inFlight, restored, lockChain), and metadata (kept local;
+     *  re-stamped per request where it matters). */
     private convergeToDisk(session: Session, disk: PersistedSession): void {
         const fresh = buildSession(disk);
-        const droppedRetrievals = session.pendingRetrievals.length;
         session.state = fresh.state;
         session.blockContents = fresh.blockContents;
         session.stats = fresh.stats;
@@ -3365,15 +3298,6 @@ export class SessionStore {
         if (!session.meta.protocol && fresh.meta.protocol) session.meta.protocol = fresh.meta.protocol;
         if (!session.meta.upstreamOrigin && fresh.meta.upstreamOrigin) session.meta.upstreamOrigin = fresh.meta.upstreamOrigin;
         if (!session.meta.label && fresh.meta.label) session.meta.label = fresh.meta.label;
-        // Queued injections reference refs of the replaced lineage — drop them
-        // the way a full rebase does (#1343 rationale) instead of misattributing
-        // the expected loss as a proxy-restart drop later.
-        session.pendingRetrievals.length = 0;
-        delete session.metadata.ccrUndelivered;
-        delete session.metadata.ccrDropNotes;
-        if (droppedRetrievals > 0) {
-            this.log("warn", `[persist] ${session.id}: dropped ${droppedRetrievals} queued retrieval(s) during state convergence to the newer disk record (#2401)`);
-        }
         markDirty(session);
     }
 
@@ -3412,7 +3336,7 @@ export class SessionStore {
      *  rollback resumes normal ingest at once. The JSON envelope (where
      *  active) keeps flowing — only the unified legs are skipped. */
     private egressProjectionFrozen(session: Session): boolean {
-        return session.metadata?.["egressAuthority"] === true && featureEnabled("egressPlane");
+        return session.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
     }
 
     /** #3397 (PR #6326): durability-before-render — make a session's unified-index
@@ -3424,10 +3348,10 @@ export class SessionStore {
      *  that made long sessions cite refs the gate rejects as "above the highest
      *  allocated ref"). The large JSON envelope stays debounced — only the small
      *  row ingest moves ahead of it. Mirrors the debounced path's ingest legs
-     *  (stale-disk guard + rawTail + live CCR + noteOwnCommit), minus the
-     *  envelope write and its landing stamp. */
+     *  (stale-disk guard + rawTail + noteOwnCommit), minus the envelope write
+     *  and its landing stamp. */
     ingestRowsNow(session: Session): void {
-        if (!this.shadow) return; // legacy-only (no unified index) — nothing to back
+        if (!this.shadow) return; // no unified index (persistence disabled or sidecar closed) — nothing to back
         if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
         try {
             const stamp = this.liveStorageStamp;
@@ -3460,7 +3384,7 @@ export class SessionStore {
             this.shadow.record(payload !== undefined ? { ...record, decompositionLog: payload } : record,
                 tail && tail.length > 0
                     ? { lastMessages: tail, lastMessagesFolded: session.lastMessagesFolded }
-                    : undefined, session.contentStore ?? undefined);
+                    : undefined);
             this.noteOwnCommit(session.id, record);
             this.armDurabilitySkip(session, record); // #6780 P0: arm the same-tick dedup for prepare's markDirty
         } catch (err) {
@@ -3478,10 +3402,9 @@ export class SessionStore {
             epoch: session.revisionEpoch ?? 0,
             messagesRef: session.lastMessages,
             metadata: record.metadata ?? {},
-            // buildRecordForSave already ran above (its
-            // publicSnapshotStoredRefs mutation is idempotent), so this
-            // fingerprint is stable as long as nothing else touches the
-            // metadata before the coalesced build runs.
+            // buildRecordForSave already ran above, so this fingerprint
+            // is stable as long as nothing else touches the metadata before
+            // the coalesced build runs.
             metadataFp: JSON.stringify(session.metadata),
         });
     }
@@ -3489,23 +3412,15 @@ export class SessionStore {
     scheduleSave(session: Session): void {
         // #5608-D: a committed fold IS the session's next legitimate
         // cache-breaking boundary — run the deferred #4316 citation-space
-        // alignment HERE, before saveContentStore/guardedBuild serialize
-        // anything (the content-store re-key happens inside and must land in
-        // the same write). Cold-load alignment retired: see loadSync note.
+        // alignment HERE, before guardedBuild serializes anything. Cold-load
+        // alignment retired: see loadSync note.
         this.consumePendingLedgerAlign(session);
-        if (!this.saveContentStore(session)) {
-            // #6793-review: this save will not run — drop the #6780 arm so it
-            // cannot pin this session's lastMessages + metadata fingerprint
-            // in memory forever (leak on eviction).
-            this.durabilityArms.delete(session.id);
-            return;
-        }
         const frozen = this.envelopeFrozen(session.id);
         if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
             if (frozen) this.noteFrozenSkip(session.id, "scheduled");
             // Phase 3 (#2960): index-only persistence — the builder closure
-            // runs the sidecar ingest (raw tail + live CCR) and the stale-disk
-            // guard; no envelope write is armed, so no debounce is needed.
+            // runs the sidecar ingest (raw tail) and the stale-disk guard; no
+            // envelope write is armed, so no debounce is needed.
             // #3133: coalesce same-tick markDirty storms into ONE build — the
             // builder reads session state at run time, so the batched run
             // persists the freshest view (nothing between now and the
@@ -3523,8 +3438,8 @@ export class SessionStore {
                 // state. If nothing changed since — the epoch moved by exactly
                 // prepare's own markDirty (markDirty is the mutation chokepoint),
                 // the same lastMessages array is live (a re-snapshot does not
-                // bump the epoch), no new decomposition payload, no CCR re-key,
-                // no pending ledger align, and the metadata bytes are untouched —
+                // bump the epoch), no new decomposition payload, no pending
+                // ledger align, and the metadata bytes are untouched —
                 // the full rebuild + full delta-ingest below is a pure no-op
                 // that still pays the three-table full reads, the whole-record
                 // serialization and a second commit round-trip. Skip the heavy
@@ -3536,7 +3451,6 @@ export class SessionStore {
                     (session.revisionEpoch ?? 0) === armed.epoch + 1 &&
                     session.lastMessages === armed.messagesRef &&
                     session.decompositionLog === undefined &&
-                    !session.contentStoreDirty &&
                     session.pendingLedgerAlign === undefined &&
                     JSON.stringify(session.metadata) === armed.metadataFp;
                 // #6780 P0 (review F2): single-shot arm — this run made the
@@ -3720,9 +3634,8 @@ export class SessionStore {
      *  this same discharge even for sessions exempt from pool eviction and
      *  warns once per 60 s. The non-droppable remainder (state/transient) is
      *  out of scope here — state is hot every turn; transient is a separate
-     *  TODO(owner). The content store became droppable in phase 2
-     *  (dropResidentContentStore). Errors are swallowed by design: this is idle
-     *  upkeep at a request boundary, never caller-critical. */
+     *  TODO(owner). Errors are swallowed by design: this is idle upkeep at a
+     *  request boundary, never caller-critical. */
     async spillBetweenTurns(session: Session): Promise<void> {
         if (session.inFlight > 0) return;
         let landed: boolean;
@@ -3759,16 +3672,15 @@ export class SessionStore {
     private runIdleSpill(session: Session): void {
         if (session.inFlight > 0) return;
         // Disk-proof gate: durableRevision EQUAL to the live epoch means every
-        // markDirty since the last disk proof has itself landed, so all four
-        // fields are reconstructable from disk via their narrow-read loaders;
-        // anything newer keeps them resident until its own save settles.
+        // markDirty since the last disk proof has itself landed, so every
+        // droppable field is reconstructable from disk via its narrow-read
+        // loader; anything newer keeps it resident until its own save settles.
         // (convergeToDisk and the drop internals are untouched — invariant #3:
         // stampOwnWrite always precedes any drop, as here.)
         if (this.durableRevision.get(session.id) !== (session.revisionEpoch ?? 0)) return;
         this.foldResidentTail(session);
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
-        this.dropResidentContentStore(session);
     }
 
     /** #4788 D2/D1-A: stamp that the disk copy of id now covers the given
@@ -3797,12 +3709,6 @@ export class SessionStore {
      *  either. Do NOT regress this by eager-snapshotting the record here. */
     async writeNow(session: Session): Promise<void> {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
-        if (!this.saveContentStore(session)) {
-            // #6793-review: see scheduleSave — the arm is useless without a
-            // writer-off coalesced run; clear it before propagating.
-            this.durabilityArms.delete(session.id);
-            throw new Error(`Originals were not saved for ${session.id}`);
-        }
         const frozen = this.envelopeFrozen(session.id);
         if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
             if (frozen) this.noteFrozenSkip(session.id, "writeNow");
@@ -3819,7 +3725,6 @@ export class SessionStore {
                 this.foldResidentTail(session);
                 this.dropResidentBlockContents(session);
                 this.dropResidentMetadata(session);
-                this.dropResidentContentStore(session);
             } else {
                 // #7474 P2 (ruling 7439): the build above deliberately did NOT
                 // land in the unified store (the op log is the transcript
@@ -3853,7 +3758,6 @@ export class SessionStore {
         this.foldResidentTail(session);
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
-        this.dropResidentContentStore(session);
         this.drainFlushWaiters(session.id, true);
     }
 
@@ -4018,61 +3922,6 @@ export class SessionStore {
         session.blockContents = lazy;
     }
 
-    /** #4788 phase 2 (owner decision 2026-10-31, discussion #3916-E): the CCR
-     *  content store folds away too — by the time this runs its last growth has
-     *  provably landed (durableRevision gate above + contentStoreDirty veto,
-     *  because adoptContentStore marks dirty exactly when refs appear), so the
-     *  non-empty originals live in the unified ccr mirror and/or the
-     *  .content-store.json sidecar (payload-first write order, #2674). The proxy
-     *  is never undefined while held: saveContentStore, the ingest's ccr_json /
-     *  ccr_entries, fork records and publicSnapshotStoredRefs all see the full
-     *  set transparently — only RAM goes quiet, one narrow read per burst.
-     *  BILI_SESSION_CONTENT_STORE_PIN restores the previous always-resident
-     *  behavior for operators who want it. */
-    private dropResidentContentStore(session: Session): void {
-        // #5805: index-only saves leave the envelope stale; the lazy CCR
-        // loader would restore from the unified mirror at a full read cost
-        // while the resident set is already the freshest copy.
-        if (this.writerOffActive() || session.inFlight > 0 || !this.enabled) return;
-        if (isDroppedContentStore(session.contentStore)) return;
-        if (session.contentStoreDirty) return; // unsaved growth stays resident until its own save settles
-        if (contentStorePinned()) return;     // owner escape hatch
-        const store = session.contentStore;
-        if (!store || Object.keys(store.byRef).length === 0) return; // nothing to fold
-        const meta = session.meta ?? undefined;
-        if (!this.contentStoreLanded(session.id, meta)) {
-            // No provably-landed copy on disk — folding would make the next
-            // touch throw where a resident set still exists. Fork children are
-            // the canonical case: their store rides in the ENVELOPE's
-            // forkContentStore with no sidecar of their own; staying resident
-            // costs a few KB at fork time. The lazy loader below has exactly
-            // these two sources, so prove one of them before dropping RAM.
-            return;
-        }
-        session.contentStore = lazyContentStore(session.id, (id) =>
-            this.unifiedCcrFor(id)
-            ?? this.contentStoreById(id, { protocol: meta?.protocol, upstreamOrigin: meta?.upstreamOrigin }));
-    }
-
-    /** #4788 phase 2, landing proof for dropResidentContentStore: mirrors the
-     *  lazy loader's candidate set (unified ccr mirror first, then the same
-     *  sidecar paths readContentStoreRels probes) and answers "will the next
-     *  touch find data?" WITHOUT parsing — the mirror read is one narrow index
-     *  fetch, the rest is pure existence checks. Conservative by design: any
-     *  uncertainty keeps the store resident. */
-    private contentStoreLanded(id: string, meta?: { protocol?: string; upstreamOrigin?: string } | null): boolean {
-        if (this.unifiedCcrFor(id) !== null) return true;
-        // Same candidate set the lazy loader probes (candidateContentStorePaths);
-        // existence checks only, no parsing.
-        for (const p of this.candidateContentStorePaths(id, [
-            contentStoreRelPathFor(id, meta?.protocol, meta?.upstreamOrigin),
-            contentStoreRelPathFor(id),
-        ])) {
-            try { if (existsSync(p)) return true; } catch { /* probe only */ }
-        }
-        return false;
-    }
-
     /** #5188: recover a sidecar whose FIRST synchronous open died on a
      *  transient OS error (fd exhaustion under test/CI load, momentary
      *  disk-full, a spike of EBUSY). Before this, one failure at
@@ -4122,7 +3971,6 @@ export class SessionStore {
      *  failure for a never-persisted session or it is lost permanently). */
     flushSync(session: Session): boolean {
         this.consumePendingLedgerAlign(session); // #5608-D: before any serialization
-        if (!this.saveContentStore(session)) return false;
         this.tryRecoverSidecar(); // #5188: eviction-time flushes are also a recovery opportunity
         const frozen = this.envelopeFrozen(session.id);
         if (this.writerOffActive() || frozen || this.egressProjectionFrozen(session)) {
@@ -4149,7 +3997,6 @@ export class SessionStore {
                 this.foldResidentTail(session);
                 this.dropResidentBlockContents(session);
                 this.dropResidentMetadata(session);
-                this.dropResidentContentStore(session);
             } else {
                 // #7474 P2 (ruling 7439): build did not land in the unified
                 // store — do not stamp it durable and do not thin resident
@@ -4180,25 +4027,58 @@ export class SessionStore {
             this.foldResidentTail(session);
             this.dropResidentBlockContents(session);
             this.dropResidentMetadata(session);
-            this.dropResidentContentStore(session);
         }
         return ok;
     }
 
-    async persistForkSession(parentId: string, session: Session): Promise<void> {
+    async persistForkSession(parentId: string, session: Session, forkOpSeq?: number | null, postClone?: (session: Session) => Promise<void> | void): Promise<void> {
         await this.ready();
-        const record = buildRecord(session, this.liveStorageStamp);
         // No child ingest may precede this transaction: its first identities
         // must inherit the parent's absolute ledger, including retired slots.
-        const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session)) ?? false;
+        // #9302 / #9355: forkOpSeq is the op_seq watermark that defines the fork
+        // point (the egress ledger's cut boundary); null/undefined → whole-table
+        // copy (fork-to-now, or an egress-off parent with no ledger to cut). A
+        // number W → point fork: the child inherits the ledger as it stood at W.
+        const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session), forkOpSeq) ?? false;
         if (!cloned) {
+            // #9658: a point-cut fork (forkOpSeq != null) inherits the ledger as
+            // it stood at the cut watermark; its pre-cut state can only come from
+            // that ledger via the main load path — there is deliberately no
+            // hand-built fallback (removing the fabricated chain IS the point of
+            // #9658). Without a cloneable store there is no ledger to adopt, and
+            // the route's !cloned fallback can only serve a fork-to-now child
+            // (whose birth seed carries the parent live ref map). Fail loudly
+            // BEFORE the birth flush so the 503 contract stays honest: no
+            // persisted-but-unregistered orphan child row for a retry to collide
+            // with (the old hand-built chain papered over this by fabricating the
+            // point-cut refs, which is exactly the self-built path #9658 removes).
+            if (forkOpSeq != null) throw new Error("point-cut fork requires a cloneable store");
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
             return;
         }
+        // #9658: the child's state must come from the MAIN LOAD PATH, not be
+        // fabricated in the fork route. After the ledger copy + birth ingest
+        // land, the route loads the child back through loadAsync (the same
+        // viewFor a restart runs), adopts the ledger-derived state, and builds
+        // the public receipt from the ADOPTED state. The record below is built
+        // AFTER this hook so the receipt rides the fork record's durable flush
+        // (the receipt was previously built before the ledger copy; moving it
+        // here keeps the durable-with-ledger property — the flush is still the
+        // single point where the receipt becomes durable, exactly as before).
+        if (postClone) await postClone(session);
+        // #9658: adoption (postClone) derived the fork receipt from the ADOPTED
+        // (ledger) state and set it on session.metadata — but the birth ingest
+        // inside createForkAsync above already wrote metadata_json without it,
+        // and the retry/idempotency path reads metadata_json (not the kernel
+        // envelope: resolveForkConversation goes through the lazy metadata
+        // proxy, recoverCompletedFork reads viewForAsync). Write the adopted
+        // metadata back so a retried fork replays instead of 409ing. Must run
+        // before dropResidentMetadata swaps session.metadata for the lazy proxy.
+        this.shadow?.setSessionMetadata(session.id, session.metadata);
+        const record = buildRecord(session, this.liveStorageStamp);
         await this.maybeCutForkBaseAsync(session);
         // A failure here leaves a COMPLETE durable fork receipt in the DB.
         // The exact retry repairs its envelope; never delete an uncertain commit.
-        if (!this.saveContentStore(session)) throw new Error("fork content persistence failed; retry the same request");
         this.noteOwnCommit(session.id, record);
         if (!this.writerOffActive()) {
             if (!this.withPreoomSnapshot<boolean>(session.id, session.meta, () => this.store.flushSync(session.id, () => record))) throw new Error("fork envelope persistence failed; retry the same request");
@@ -4209,7 +4089,6 @@ export class SessionStore {
         this.foldResidentTail(session);
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
-        this.dropResidentContentStore(session);
     }
 
     async recoverCompletedFork(id: string): Promise<void> {
@@ -4221,7 +4100,6 @@ export class SessionStore {
         const receipt = record.metadata?.publicForkReceipt as { requestHash?: unknown; response?: { ok?: unknown; sessionId?: unknown; childConversationId?: unknown } } | undefined;
         if (typeof receipt?.requestHash !== "string" || receipt.response?.ok !== true || receipt.response.sessionId !== id || receipt.response.childConversationId !== id) return;
         const session = buildSession(record);
-        if (!this.saveContentStore(session)) throw new Error("fork content recovery failed");
         this.noteOwnCommit(id, record);
         if (!this.writerOffActive()) {
             if (!this.withPreoomSnapshot<boolean>(id, session.meta, () => this.store.flushSync(id, () => record))) throw new Error("fork envelope recovery failed");
@@ -4232,16 +4110,14 @@ export class SessionStore {
         await this.maybeCutForkBaseAsync(session);
     }
 
-    /** Flush all dirty content stores, then pending session writes. Called on
-     *  SIGTERM/SIGINT for graceful shutdown. Content stores live outside the
-     *  kernel StateStore, so retry them from the resident session list before
-     *  the kernel drains its pending writes and in-flight chains. */
+    /** Flush pending session writes. Called on SIGTERM/SIGINT for graceful
+     *  shutdown, before the kernel drains its pending writes and in-flight
+     *  chains. */
     async flushAll(sessions: Iterable<Session> = []): Promise<void> {
         // #3133: run armed writerOff builds BEFORE the sidecar closes below —
         // a stray microtask would build against a closed store and burn a
         // 3-strike disable for no reason.
         this.drainWriterOffPending();
-        for (const session of sessions) this.saveContentStore(session);
         await this.flushScheduledSaves();
         await this.store.flushAll();
         this.shadow?.close();
@@ -4274,8 +4150,9 @@ export class SessionStore {
     /** #3135 ③/#3818: the honest per-instance mode stamp — the mode that is
      *  actually holding data RIGHT NOW. The knob resolution says what was
      *  REQUESTED; this says what a record built at this instant will survive
-     *  on (legacy = the JSON envelope is the only durable copy: persistence
-     *  disabled, sidecar never opened, or the sidecar 3-strike-disabled). */
+     *  on ("legacy" = the JSON envelope is the only durable copy: persistence
+     *  disabled, sidecar never opened, or the sidecar 3-strike-disabled — a
+     *  posture label, not a mode; the legacy mode itself is retired, #9272). */
     get liveStorageStamp(): "legacy" | "shadow" | "full" {
         if (!this.enabled) return "legacy";
         if (!this.shadow || this.shadow.stats.disabled) return "legacy";
@@ -4344,14 +4221,13 @@ export class SessionStore {
 }
 
 /** Effective storage mode under which a session file is being written (#2671).
- *  Mirrors the SessionStore constructor's resolution: encryption hard-blocks
- *  the unified sidecar, so from the file's perspective there is no db copy
- *  and the stamp is "legacy". Stamped into metadata on every save so the web
- *  UI can show, per session, whether an index.db copy exists — lanes with
- *  different BILI_STORAGE_UNIFIED settings share one sessions dir. Also the
- *  stamp source for live (never-persisted) sessions at creation time (#3093)
- *  so the detail panel never falls back to a bogus legacy dash while a
- *  session is still running. */
+ *  Mirrors the SessionStore constructor's resolution: with no live sidecar
+ *  there is no db copy and the stamp is "legacy". Stamped into metadata on
+ *  every save so the web UI can show, per session, whether an index.db copy
+ *  exists — lanes with different BILI_STORAGE_UNIFIED settings share one
+ *  sessions dir. Also the stamp source for live (never-persisted) sessions at
+ *  creation time (#3093) so the detail panel never falls back to a bogus
+ *  legacy dash while a session is still running. */
 export function effectiveFileStorageMode(): "legacy" | "shadow" | "full" {
     // #3135 ③/#3818: a live store instance is the authority — the knob tier
     // below cannot see a dead sidecar (missing engine, 3-strike disable,
@@ -4361,25 +4237,12 @@ export function effectiveFileStorageMode(): "legacy" | "shadow" | "full" {
     // effects; pre-store callers keep the pure knob resolution).
     const live = peekStoreForStamp();
     if (live) return live.liveStorageStamp;
-    const mode = resolveStorageModeForProcess();
-    if (mode === "legacy") return "legacy";
-    const keyEnv = process.env.BILI_ENCRYPTION_KEY;
-    return keyEnv !== undefined && keyEnv !== "" ? "legacy" : mode;
+    return resolveStorageModeForProcess();
 }
 
 function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full" = effectiveFileStorageMode()): PersistedSession {
     const snapshot = boundedFoldedSnapshot(session);
     const observation = currentContextObservation(session);
-    if (session.pluginSnapshot && session.contentStore) {
-        const previous = session.metadata.publicSnapshotStoredRefs;
-        session.metadata.publicSnapshotStoredRefs = [...new Set([
-            ...(Array.isArray(previous) ? previous : []),
-            ...session.pluginSnapshot.flatMap((m) => {
-                const ref = session.state.messageRefs.byRaw[m.id];
-                return ref && session.contentStore!.byRef[ref] ? [ref] : [];
-            }),
-        ])];
-    }
     return {
         version: PERSIST_VERSION,
         savedAt: Date.now(),
@@ -4395,7 +4258,6 @@ function buildRecord(session: Session, storageMode: "legacy" | "shadow" | "full"
         // sessions pay no disk cost; the in-memory copy self-heals on the next
         // model request because plugin agents resend their full history.
         pluginSnapshot: session.metadata.publicForkReceipt !== undefined || session.metadata.publicSnapshotRetained === true ? session.pluginSnapshot : undefined,
-        forkContentStore: session.metadata.publicForkReceipt ? session.contentStore : undefined,
         // Per-session provenance: record the bili build that wrote this file so the
         // web UI can show which version last touched the session; pre-stamp files
         // load without the key and render an honest dash.
@@ -4551,19 +4413,9 @@ function buildSession(parsed: PersistedSession): Session {
             // unrelated post-reload report, and losing it costs one log suffix.
             // lastLocalTextEstimate(+Origin) is the pending k̂ pairing input whose
             // session.ts doc already says "a restart simply loses one pending pair".
-            retrieveCalls: stats.retrieveCalls ?? 0,
-            retrieveHits: stats.retrieveHits ?? 0,
-            retrieveMisses: stats.retrieveMisses ?? 0,
-            retrieveDropped: stats.retrieveDropped ?? 0,
-            retrieveDelivered: stats.retrieveDelivered ?? 0,
-            storedBytes: stats.storedBytes ?? 0,
-            storeBytesSaved: stats.storeBytesSaved ?? 0,
-            rangeRestores: stats.rangeRestores ?? 0,
-            // #1336: retrieval-quality counters (whole-block restores vs cheaper
-            // precise path available) — round-trip so the long-run ratio in
-            // acp_status survives restarts instead of silently resetting.
+            // #1336: whole-block restore counter — round-trip so the long-run
+            // count in acp_status survives restarts instead of silently resetting.
             wholeBlockRestores: stats.wholeBlockRestores ?? 0,
-            wholeBlockRestoresPreciseAvailable: stats.wholeBlockRestoresPreciseAvailable ?? 0,
             // #5303: the USD spend ledger (billing, #4899) — buildRecord persists
             // it via spread but this whitelist dropped it, so every cold load
             // (restart / LRU eviction) zeroed historical spend and the next save
@@ -4580,20 +4432,15 @@ function buildSession(parsed: PersistedSession): Session {
         // freshness, and eviction ordering). Consumers that need "has this
         // session been used since boot" read the restored flag.
         lastSeen: parsed.savedAt ?? Date.now(),
+        persistedSavedAt: parsed.savedAt,
         restored: true,
-        // #1343: arm the reload reconcile for the first request of THIS
-        // process — getSession() clears `restored` before prepare runs, so
-        // the reconcile needs its own one-shot marker to fire exactly once.
-        ccrReconcilePending: true,
         blockContents,
         lastMessages: Array.isArray(parsed.messages) ? parsed.messages : undefined,
         lastMessagesFolded: parsed.messagesFolded === true,
         pluginSnapshot: Array.isArray(parsed.pluginSnapshot) ? parsed.pluginSnapshot : undefined,
         decompositionLog: Array.isArray(parsed.decompositionLog) ? parsed.decompositionLog : undefined,
-        contentStore: parsed.forkContentStore,
         inFlight: 0,
         persisted: true,
-        pendingRetrievals: [],
     };
 }
 
@@ -4646,45 +4493,79 @@ function viewToRecord(view: LegacySessionLike): PersistedSession {
         record.messagesFolded = view.lastMessagesFolded === true;
     }
     if (view.pluginSnapshot !== undefined) record.pluginSnapshot = view.pluginSnapshot;
-    if (view.contentStore !== undefined) record.forkContentStore = view.contentStore as unknown as NonNullable<PersistedSession["forkContentStore"]>;
     return record;
 }
 
-/** resolveStorageMode guarded for the constructor: env parsing cannot throw
- *  (resolveStorageMode is total), so this only exists to keep the call site
- *  honest about the default when the knob is absent. */
-function resolveStorageModeSafe(): StorageMode {
-    return resolveStorageModeForProcess();
-}
-
 /** Mode resolution as the running lane sees it: env tier first, then the
- *  config-file tier, then legacy (#2671). One seam so the constructor, the
- *  per-file stamp, and the status label can never disagree. */
+ *  config-file tier, defaulting to full when both are absent (#2671; the
+ *  legacy mode is retired, #9272 — a retired or garbage spelling throws).
+ *  One seam so the constructor, the per-file stamp, and the status label can
+ *  never disagree. */
 function resolveStorageModeForProcess(): StorageMode {
     return resolveStorageMode(process.env, fileStorageUnified());
 }
 
 /** One-line effective-storage label for status panels (#2671). Mirrors the
  *  constructor's mode resolution so a panel can never claim a mode the store
- *  didn't take: encryption blocks the unified sidecar even when
- *  BILI_STORAGE_UNIFIED asks for it, and that must be visible. Uses the raw
- *  env presence for the encryption check — an unparseable key never gets this
- *  far (the constructor throws first). */
+ *  didn't take. */
 export function storageStatusLabel(): string {
     const mode = resolveStorageModeForProcess();
-    if (mode === "legacy") return "storage: legacy (json only)";
-    const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
-    if (encrypted) {
-        return `storage: ${mode} requested — blocked by BILI_ENCRYPTION_KEY, running legacy-only`;
-    }
     if (mode !== "full") return "storage: shadow (dual-write dry-run → index.db)";
-    return knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified()) && !encrypted
+    return knobEffectiveJsonWriterOff(process.env, fileStorageJsonWriter(), fileStorageUnified())
         ? "storage: sqlite (unified-only, json envelope off)"
         : "storage: full (unified-first reads, dual-write)";
 }
 
+/** #8167: the 2026-12-02 incident was a targeted `node --test` run (no
+ *  tests/preload-test-env.mjs hermetic layer) whose in-process proxies opened
+ *  the host's LIVE production index.db next to the running proxy — the
+ *  inherited XDG environment made sessionsDir() point at production. This
+ *  replaces only the bare ambient-XDG fallback, and only inside a node --test
+ *  child process whose entry IS a test file (the runner sets NODE_TEST_CONTEXT
+ *  and argv[1] is the test file itself; spawned bili children have argv[1] =
+ *  dist/index.js and are untouched). An explicit channel (BILI_SESSIONS_DIR /
+ *  config sessions.dir / opts.dir) still wins — same layering as
+ *  tests/preload-test-env.mjs (#5107). One throwaway root per test process:
+ *  node --test gives every file its own process, so files never collide; OS
+ *  tmp cleanup discards the root. XDG_DATA_HOME pointing INSIDE the OS temp
+ *  dir also stands the guard down: tests that point XDG at their own mkdtemp
+ *  home (the standard self-isolation pattern, e.g. the #4804/#2180
+ *  web-sessions families) place the store DELIBERATELY, and those placements
+ *  must resolve as-is — the guard exists only for the AMBIENT inherited
+ *  root (a profile data dir under $HOME / %LOCALAPPDATA%), which is the
+ *  incident's vector. */
+let testRunnerStoreDir: string | undefined;
+function inTestRunnerTestFile(): boolean {
+    if (process.env.NODE_TEST_CONTEXT === undefined) return false;
+    const entry = process.argv[1];
+    if (entry === undefined) return false;
+    const base = path.basename(entry);
+    return base.endsWith(".test.ts") || base.endsWith(".test.mjs") || base.endsWith(".test.js") || base.endsWith(".test.cjs");
+}
+/** #8167: true when the ambient XDG data root is itself a throwaway temp
+ *  placement (see the guard note above) — the default sessions dir then
+ *  resolves as-is instead of being diverted. */
+function ambientXdgUnderTemp(): boolean {
+    const xdg = process.env.XDG_DATA_HOME;
+    if (xdg === undefined || xdg === "") return false;
+    const base = os.tmpdir();
+    return xdg === base || xdg.startsWith(base + path.sep);
+}
+function ensureTestRunnerStoreDir(): string {
+    if (testRunnerStoreDir === undefined) {
+        const root = mkdtempSync(path.join(os.tmpdir(), "bili-test-store-"));
+        testRunnerStoreDir = path.join(root, "sessions");
+        mkdirSync(testRunnerStoreDir, { recursive: true });
+    }
+    return testRunnerStoreDir;
+}
 function defaultDir(): string {
+    if (inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp()) return ensureTestRunnerStoreDir();
     return sessionsDir();
+}
+/** #8167 test seam: the guard's decision, for the unit truth table. */
+export function _defaultDirForTest(): { guard: boolean; dir: string } {
+    return { guard: inTestRunnerTestFile() && !sessionsDirRelocated() && !ambientXdgUnderTemp(), dir: defaultDir() };
 }
 
 function defaultDebounce(): number {
@@ -4865,8 +4746,8 @@ export function _resetStoreForTest(): void {
 
 /** #5548: advisory probe for the notice-receipt surface — does the EXISTING
  *  singleton (if any) offer a usable unified KV (shadow/full sidecar)?
- *  Never creates the store, never throws: false ⇒ callers keep the legacy
- *  file path (a legacy-only instance has no KV rows to read or write). */
+ *  Never creates the store, never throws: false ⇒ callers keep the JSON
+ *  file path (an instance without a unified store has no KV rows to read or write). */
 export function unifiedKvActive(): boolean {
     try {
         if (_store === null) return false;

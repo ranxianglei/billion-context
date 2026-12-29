@@ -132,7 +132,7 @@ async function drive(sessionId: string): Promise<string[]> {
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const options: ProxyOptions = {
             port: 0,

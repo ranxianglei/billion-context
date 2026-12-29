@@ -26,10 +26,19 @@ import { repinClaudeManagedBaseUrl, readClaudeManagedBaseUrl } from "./plugin-in
 const WATCHDOG_INTERVAL_MS = 30000;
 const WATCHDOG_FAILURE_LIMIT = 3;
 
-/** dist/claude-mcp-entry.js → sibling dist/index.js (the package bin) — the
- *  same guard as claude-native-bootstrap's proxyScriptPath: ensureProxyRunning's
- *  default script would re-invoke THIS script as the proxy. */
+/** dist/claude-mcp-entry.js → the package bin dist/index.js — the same
+ *  guard as claude-native-bootstrap's proxyScriptPath: ensureProxyRunning's
+ *  default script would re-invoke THIS script as the proxy. #8131/KDD #26:
+ *  chunk-safe walk-up (see claude-native-bootstrap for the full story — the
+ *  old fixed depth resolved to dist/chunks/index.js under the shared-chunk
+ *  layout and the spawn died with MODULE_NOT_FOUND). */
 function proxyScriptPath(): string {
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let hops = 0; hops < 3; hops++) {
+        const candidate = path.join(dir, "index.js");
+        if (fs.existsSync(candidate)) return candidate;
+        dir = path.dirname(dir);
+    }
     return path.join(path.dirname(fileURLToPath(import.meta.url)), "index.js");
 }
 

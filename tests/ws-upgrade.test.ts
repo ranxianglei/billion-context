@@ -96,7 +96,7 @@ mitm,
 }
 
 test("ws upgrade: answered with 426 + close on a plain connection", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const server = await startServer(baseOpts({ enabled: false, domains: [] }));
     await once(server, "listening");
@@ -114,7 +114,7 @@ test("ws upgrade: answered with 426 + close on a plain connection", async () => 
 });
 
 test("ws upgrade: answered with 426 + close on an MITM-decrypted TLS connection (bili codex path)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ws-"));
     const prevDataHome = process.env.XDG_DATA_HOME;

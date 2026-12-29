@@ -13,6 +13,10 @@ import { _setForTest as setRegistry } from "../src/registry.ts";
 import { _resetPluginStateForTest, recordPluginSession, resolveConversation, loadConversations, flushConversations } from "../src/plugin.ts";
 import { getSession } from "../src/session.ts";
 import { stateDir } from "../src/paths.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// plugin conversation binding / native routing, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 process.env.NODE_ENV = "test";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-parent-binding-"));
@@ -23,7 +27,7 @@ for (const protocol of ["responses", "openai", "anthropic"] as const) {
     for (const pluginMode of [true, false]) {
         test(`native parent routing survives shared cache keys: ${protocol}, plugin=${pluginMode}`, { timeout: 20000 }, async () => {
             _resetPluginStateForTest();
-            _setStoreForTest(new SessionStore({ enabled: false }));
+            _setStoreForTest(new SessionStore({ enabled: true }));
             setRegistry({});
             const parent = `parent-${randomUUID()}`, child = `child-${randomUUID()}`, grandchild = `grandchild-${randomUUID()}`;
             const captured: Record<string, unknown>[] = [];
@@ -87,7 +91,7 @@ for (const protocol of ["responses", "openai", "anthropic"] as const) {
 
 test("native lookup repairs a persisted bad mapping while preserving legitimate aliases", () => {
     _resetPluginStateForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const parent = getSession(`parent-${randomUUID()}`), child = getSession(`child-${randomUUID()}`);
     const alias = `alias-${randomUUID()}`;
     fs.mkdirSync(stateDir(), { recursive: true });

@@ -8,7 +8,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { applyRanges, beyondFrontierNote, frontierClampNote, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "summary ".repeat(20);
 
@@ -20,7 +20,7 @@ function makeSession(): Session {
     return {
         id: `issue2146-${randomUUID()}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -28,7 +28,7 @@ function makeSession(): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -73,7 +73,13 @@ test("#2146: distinct-spec failure streak arms the circuit breaker at 3", () => 
     assert.match(f3, /STOP calling compress/, "breaker demands a full stop");
 
     const f4 = applyRanges(parseCompressInput(compressArgs("m00001", "m00002")), ctx).text;
-    assert.match(f4, /COMPRESS CIRCUIT BREAKER: 4 consecutive/, "count continues while armed");
+    // #8193: past the arm moment the gate receipt collapses to the short
+    // refusal (the incident's bleed path) — the armed count must stay visible
+    // in it, and the verbatim paragraph stays arm-moment-only (#4812
+    // invariant).
+    assert.match(f4, /Compression refused/, "armed gate receipt collapses to the short refusal (#8193)");
+    assert.match(f4, /still armed \(4 consecutive failures\)/, "count continues while armed");
+    assert.ok(!f4.includes("COMPRESS CIRCUIT BREAKER"), "verbatim paragraph stays arm-moment only");
 
     assert.ok(logs.some((l) => l.includes("[warn: compress-loop] circuit breaker armed after 3 consecutive")), "arm event logged for operator diagnosis");
     assert.ok(logs.some((l) => l.includes("[warn: compress-loop] failure 4 in armed streak")), "subsequent armed failures logged");

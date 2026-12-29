@@ -1,0 +1,11 @@
+{
+  "id": "mincraft",
+  "description": "用纯 Java 从零实现 headless 迷你 Minecraft 体素引擎(6 特性:体素世界/确定性地形/重力/玩家碰撞/物品栏/合成)。判分器=编译+40 断言(核心总分)+确定性渲染 PNG(视觉附加分,不进总分)。",
+  "promptFile": "PROMPT.md",
+  "timeoutMs": 1800000,
+  "grader": {
+    "type": "command",
+    "cmd": ["node", "__TASK_DIR__/grade.mjs"],
+    "timeoutMs": 300000
+  }
+}

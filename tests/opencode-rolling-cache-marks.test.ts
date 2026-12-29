@@ -33,9 +33,8 @@ const SYSTEM = [{ type: "text", text: "you are a coding agent", cache_control: M
 
 // The two A/B arms run seconds apart, and kernel time="…" attributes carry
 // each arm's first-sight wall clock (#4313, default on) — stable within one
-// session's renders but different across separately-run arms. Same sanctioned
-// normalization as tests/issue5403-watermark-fastpath.test.ts (#5471): mask
-// only that attribute before byte comparisons.
+// session's renders but different across separately-run arms. Sanctioned
+// normalization (#5471): mask only that attribute before byte comparisons.
 function canonMessages(messages: unknown): string {
     return JSON.stringify(messages).replace(/\stime=\\?"[0-9T:.Z+\- ]+\\?"/g, ' time="X"');
 }
@@ -52,6 +51,11 @@ async function harness(): Promise<H> {
     const dir = mkdtempSync(join(testRoot, "run-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // Legacy rolling-cache-mark test drives raw proxy turns without host msg
+    // ids; with the egress plane DEFAULT-ON those turns carry content-hash ids
+    // and the universal h_ write gate fails them (400). This suite exercises
+    // cache-mark bookkeeping, not the egress plane — force the legacy mode.
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();

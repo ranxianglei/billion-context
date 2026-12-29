@@ -29,7 +29,11 @@ process.env.BILI_PERSIST_ZSTD = "0";
 // leg controls its own mode explicitly (absent now defaults to full, #3818).
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-delta-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This save-path suite
+// exercises the legacy storage tier, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const CORPUS_ROOT = path.resolve(import.meta.dirname, "golden/storage-corpus");
 
@@ -170,7 +174,7 @@ test("writerOff coalescing: a same-tick markDirty storm builds once per tick", a
     } finally {
         store.cancelAll();
         store.closeQuietly();
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_STORAGE_JSON_WRITER;
         process.env.BILI_STORAGE_UNIFIED = prevMode;
         rmBestEffort(dir);

@@ -1,0 +1,75 @@
+{
+  "generatedAt": "2026-12-10T03:45:25.330Z",
+  "datasets": [
+    {
+      "ds": "lme",
+      "label": "LongMemEval-S(记忆问答)",
+      "ran": true,
+      "full": {
+        "arm": "full",
+        "n": 500,
+        "garbage": 0,
+        "accuracy": 80.2,
+        "correct": 401,
+        "scored": 500,
+        "avgGradeScore": null,
+        "meanSteps": 7,
+        "meanCtx": 554196,
+        "meanCacheRead": 444952,
+        "meanOutput": 181,
+        "meanWallMs": 28971,
+        "meanTotalTokens": 554377
+      },
+      "bc": {
+        "arm": "bc",
+        "n": 500,
+        "garbage": 0,
+        "accuracy": 72.2,
+        "correct": 361,
+        "scored": 500,
+        "avgGradeScore": null,
+        "meanSteps": 10,
+        "meanCtx": 702975,
+        "meanCacheRead": 404264,
+        "meanOutput": 5568,
+        "meanWallMs": 217163,
+        "meanTotalTokens": 708543
+      }
+    },
+    {
+      "ds": "mab",
+      "label": "MemoryAgentBench(记忆问答)",
+      "ran": true,
+      "full": {
+        "arm": "full",
+        "n": 32,
+        "garbage": 0,
+        "accuracy": 60.8,
+        "correct": 291,
+        "scored": 479,
+        "avgGradeScore": null,
+        "meanSteps": 26,
+        "meanCtx": 2715582,
+        "meanCacheRead": 2480056,
+        "meanOutput": 1264,
+        "meanWallMs": 188960,
+        "meanTotalTokens": 2716846
+      },
+      "bc": {
+        "arm": "bc",
+        "n": 31,
+        "garbage": 0,
+        "accuracy": 71.2,
+        "correct": 331,
+        "scored": 465,
+        "avgGradeScore": null,
+        "meanSteps": 41,
+        "meanCtx": 3256241,
+        "meanCacheRead": 2400244,
+        "meanOutput": 22763,
+        "meanWallMs": 890539,
+        "meanTotalTokens": 3279004
+      }
+    }
+  ]
+}

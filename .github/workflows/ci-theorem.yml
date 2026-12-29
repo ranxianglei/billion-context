@@ -29,7 +29,6 @@ on:
       - "kernel/src/refs.ts"
       - "kernel/src/segment.ts"
       - "kernel/src/block-map.ts"
-      - "kernel/src/ccr.ts"
       - ".github/workflows/ci-theorem.yml"
   # three-layer CI: master signal comes from ci.yml core runs + gated scheduled full runs
   schedule:
@@ -71,7 +70,7 @@ jobs:
           run=true
           if [ "$EVENT" = "pull_request" ]; then
             # only the ci:full label itself may trigger; other label events skip
-            if [ -n "$LABEL_EVENT" ] && [ "$LABEL_EVENT" != "ci:full" ]; then run=false
+            if [ -n "$LABEL_EVENT" ] && [ "$LABEL_EVENT" != "ci:full" ] && [ "$LABEL_EVENT" != "ci:force" ]; then run=false
             elif ! grep -qw ci:full <<<"$PR_LABELS"; then run=false; fi
           elif [ "$EVENT" = "schedule" ]; then
             LAST=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci-theorem.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""' 2>/dev/null || echo "")

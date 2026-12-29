@@ -139,7 +139,10 @@ function startMockUpstream(): Promise<{ server: http.Server; port: number; stats
             // A believable vision encoder: ~3k tokens per screenshot on top of
             // whatever text rides along — NOT the 150k/image the bytes prior
             // claims for these fixtures.
-            const inputTokens = raw.includes('"input_image"') ? 8000 : 6617;
+            // #8218 re-pin: billed 8000 -> 9000 — the standing compress prompt
+            // grew ~769B (+~190 tokens of text side), which pulled the learned
+            // per-image cost (billed - text side)/2 under the sanity floor.
+            const inputTokens = raw.includes('"input_image"') ? 9000 : 6617;
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
             res.write(`event: response.completed\ndata: ${JSON.stringify({ response: { id: "resp_done", status: "completed", output: [], usage: { input_tokens: inputTokens, output_tokens: 5, total_tokens: inputTokens + 5 } } })}\n\n`);
             res.end();
@@ -152,7 +155,7 @@ function startMockUpstream(): Promise<{ server: http.Server; port: number; stats
 }
 
 async function startProxy(upstreamPort: number, routeExtra: Record<string, unknown> = {}): Promise<{ proxy: http.Server; port: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

@@ -109,6 +109,8 @@ const WRITE_BACK_BRANCH = "bili-blog-pipeline-manifest";
 const AUTOPR_BODY = [
     "Automated by the blog pipeline (scripts/blog-discussions.mjs).",
     "",
+    "model: human",
+    "",
     "Records newly created Discussion thread numbers into website/articles.json.",
     "Repo policy: the pipeline never pushes " + BRANCH + " directly; numbers land here",
     "as exactly one PR for a human merge (same posture as release-manual.yml).",

@@ -13,6 +13,15 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { rmrf } from "./tmp-rm.ts";
 
+// #8452: this e2e drives the LEGACY block ledger — `bili export` / listSessions
+// renders `session.state.blocks` from the legacy blocks table, which an egress-on
+// store does not create (KDD #25: the op log / egress_block tables are the
+// authority when the plane is on, and the block→export projection is not wired
+// for the egress path). Pin the plane off so the legacy compress→block→export
+// chain this test guards runs as designed; the egress-on block path is a
+// separate concern (#845 contract, covered elsewhere).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 // E2E for `bili export` (#151): drives the REAL proxy (startServer) against a
 // mock upstream that plays the model's side of the compress protocol — it reads
 // the REAL <acp> ref tags off the wire, calls the injected `compress` tool with

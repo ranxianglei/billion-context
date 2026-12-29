@@ -15,6 +15,10 @@
 // runner's legacy preload cannot flip the story under them; the no-store test
 // builds an explicit enabled:false store and is mode-independent.
 process.env.BILI_STORAGE_UNIFIED = "full";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the unified-store recovery path, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -46,7 +50,7 @@ function makeCtx(opts?: { id?: string; messages?: CoreMessage[]; refs?: boolean 
         session: {
             id: opts?.id ?? "sess-cfs",
             meta: { protocol: "anthropic" },
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -54,7 +58,7 @@ function makeCtx(opts?: { id?: string; messages?: CoreMessage[]; refs?: boolean 
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -72,7 +76,7 @@ function makeStoredSession(id: string, lastMessages: CoreMessage[]) {
         lastMessages: lastMessages as never,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as never;
 }
 
@@ -99,13 +103,13 @@ test("compress-from-store: evicted view is recovered from the unified store and 
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_PERSIST_ZSTD;
     }
 });
 
 test("compress-from-store: no store available → the #3126 refusal stays byte-identical", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx({ id: "sess-nostore", refs: true });
     const res = applyRanges(SPEC(), ctx);
     assert.equal(res.outcome, "refused");
@@ -132,7 +136,7 @@ test("compress-from-store: a corrupt stored row refuses instead of guessing", as
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_PERSIST_ZSTD;
     }
 });
@@ -158,7 +162,7 @@ test("compress-from-store: a live view keeps the store out of the path", async (
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_PERSIST_ZSTD;
     }
 });

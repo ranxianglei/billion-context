@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pipePluginChatWithStrip } from "../src/plugin.ts";
@@ -11,7 +17,7 @@ import type { Session } from "../src/session.ts";
 // stop (thinking + stripped render tag + EOS) — the host saw the turn end
 // cleanly with no output ("thinking stopped by itself", 5+ sessions, 2 days).
 // Captured live (ring capture, 2026-10-31 09:08:56): the whole visible answer
-// was "\n\n" + <acp tokens="886" type="text">m03692</acp> split across six
+// was "\n\n" + <acp dir="req" tokens="886" type="text">m03692</acp> split across six
 // content deltas, each carrying tool_calls: null.
 
 function makeSession(): Session {
@@ -76,7 +82,7 @@ function capturedDegenerateTurn(): string[] {
     return [
         sglangChunk({ role: "assistant", content: null, reasoning_content: "I should keep the answer concise.", tool_calls: null }),
         sglangChunk({ role: null, content: "\n\n", reasoning_content: null, tool_calls: null }, { usage: null }),
-        sglangChunk({ role: null, content: '<acp tokens="8', reasoning_content: null, tool_calls: null }),
+        sglangChunk({ role: null, content: '<acp dir="req" tokens="8', reasoning_content: null, tool_calls: null }),
         sglangChunk({ role: null, content: "8", reasoning_content: null, tool_calls: null }),
         sglangChunk({ role: null, content: "6", reasoning_content: null, tool_calls: null }),
         sglangChunk({ role: null, content: '" type="text">m', reasoning_content: null, tool_calls: null }),
@@ -116,7 +122,7 @@ test("tool_calls:null deltas must not poison sawToolUse: degenerate stop retries
     assert.ok(logs.some((l) => l.includes("retrying once with a continuation nudge")), `expected the retry log, got: ${logs.join(" | ")}`);
     const out = chunks.join("");
     assert.ok(out.includes("the real answer"), "client must receive the retried answer");
-    assert.ok(!out.includes('<acp tokens="8'), "the echoed render tag must stay stripped");
+    assert.ok(!out.includes('<acp dir="req" tokens="8'), "the echoed render tag must stay stripped");
 });
 
 test("a real tool_calls delta still refuses the retry (null fix must not over-trigger)", async () => {

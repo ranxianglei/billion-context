@@ -77,7 +77,7 @@ function makeUpstream(model: string): http.Server {
 type RoutesFor = (upPort: number) => ProxyOptions["routes"];
 
 async function startHarness(routesFor: RoutesFor, compress?: NonNullable<ProxyOptions["compress"]>): Promise<{ proxy: http.Server; up: http.Server; proxyPort: number; upPort: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const up = makeUpstream("up");
     up.listen(0, "127.0.0.1");

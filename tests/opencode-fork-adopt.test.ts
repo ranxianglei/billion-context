@@ -37,7 +37,7 @@ async function harness() {
     _resetPluginStateForTest();
     resetToolRingForTest();
     resetForkCapabilityCacheForTest();
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 60000 });
     _setStoreForTest(store);
     _setForTest({});
     const upstream = http.createServer((req, res) => {

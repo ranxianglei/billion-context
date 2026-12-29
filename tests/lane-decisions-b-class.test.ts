@@ -86,6 +86,31 @@ test("nudgeOn: deliberate per-lane differences stay explicit (#3482)", () => {
     assert.equal(nudgeOn(laneInputs({ ...base, autoFoldEngaged: true, growthFoldingArmed: false })), true);
 });
 
+// #8193: the armed breaker seals the one-shot RESCUE, not every nudge — the
+// incident sat at 70→100% usage with the emergency nudge (the only channel
+// naming foldable mass) suppressed 132 times while 146 failing compress calls
+// bled the context to overflow. Both directions asserted (#3617). The existing
+// 1024-cube test above stays green untouched: breakerRescue is an optional
+// input, and absent it the gate degrades to the pre-#8193 `!breakerArmed`.
+test("nudgeOn: armed breaker admits the one-shot rescue and nothing else (#8193)", () => {
+    const armed: NudgeGateInputs = {
+        injectNudge: true, hasNudgePlan: true, compressSurfaceOn: true, compactionTrigger: false,
+        suppressionBypassed: true, breakerArmed: true, autoFoldEngaged: false, growthFoldingArmed: false, modelWantsIt: true,
+    };
+    // sealed without the permission (the incident's 132 ARMED-SUPPRESSED)
+    assert.equal(nudgeOn(armed), false, "armed + no rescue field → off (pre-#8193 behavior)");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: false }), false, "armed + explicit false → off");
+    // the one-shot rescue punches through
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true }), true, "armed + rescue permission → on");
+    // the permission only lifts the breaker term — every other conjunct still rules
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, suppressionBypassed: false }), false, "suppression latch still wins");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, modelWantsIt: false }), false, "no emergency plan ⇒ nothing to rescue with");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, autoFoldEngaged: true, growthFoldingArmed: true }), false, "growth-folding gate still wins");
+    assert.equal(nudgeOn({ ...armed, breakerRescue: true, compactionTrigger: true }), false, "responses trigger still wins");
+    // disarmed + rescue=true is a harmless pass (callers only set it while armed)
+    assert.equal(nudgeOn({ ...armed, breakerArmed: false, breakerRescue: true }), true, "disarmed + rescue → on");
+});
+
 // #3482 site 1: billing-block policy in the registry, observation over
 // defaults (any request observed carrying the #2189 block keeps it honored).
 test("resolveLaneDecisions: billingBlockWanted = profile-declared OR wire-observed (#3482 site 1)", () => {

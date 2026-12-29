@@ -98,7 +98,7 @@ test("e2e: a 429-held credential that takes the half-open probe no longer pins t
         _resetUpstreamThrottleForTest();
         _resetUpstreamCircuitsForTest();
         _setCircuitCooldownForTest(200);
-        _setStoreForTest(new SessionStore({ dir: path.join(root, "sessions"), enabled: false }));
+        _setStoreForTest(new SessionStore({ dir: path.join(root, "sessions"), enabled: true }));
         upstream.listen(0, "127.0.0.1");
         await once(upstream, "listening");
         const upstreamUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;

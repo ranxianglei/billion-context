@@ -16,7 +16,6 @@ import { bufferedSseEvents } from "./sse-util.js";
 import { buildCompressSystemPrompt, parseCompressInput } from "./compress-tool.js";
 import { IMAGE_PLACEHOLDER, imagePlaceholdersForSummary } from "./image-note.js";
 import { applyAbsorbView } from "./absorb.js";
-import { adoptContentStore, ccrLoopConfig, contentStoreOf } from "./store.js";
 import { applyRanges, normalizeRangeOrder, type RewriteCtx } from "./stream.js";
 import { fetchWithTimeout, isTransientUpstreamError, replayMaxAttempts, replayBackoffMs, sleep, UpstreamHttpError } from "./fetch-util.js";
 import { dumpSummaryRejection } from "./error-dump.js";
@@ -437,7 +436,6 @@ interface MessageTokenEstimate {
     tokens: number;
 }
 const messageTokenMemo = new Map<string, WeakRef<MessageTokenEstimate>>();
-let messageTokenOwners = new WeakMap<CoreMessage, MessageTokenEstimate>();
 const MESSAGE_TOKEN_MEMO_CAP = 200_000;
 const KERNEL_MINTED_ID = /^h_[0-9a-f]{16}(?:_\d+)?$/;
 
@@ -450,14 +448,12 @@ export function estimateCoreMessages(messages: CoreMessage[]): number {
             const key = `${id}|${textLength}|${m.thinkingTokens ?? ""}`;
             const cached = messageTokenMemo.get(key)?.deref();
             if (cached !== undefined && cached.text === m.text) {
-                messageTokenOwners.set(m, cached);
                 tokens += cached.tokens;
                 continue;
             }
             const counted = countMessageTokens(m, defaultCountTokens);
             if (messageTokenMemo.size >= MESSAGE_TOKEN_MEMO_CAP) messageTokenMemo.clear();
             const entry = { text: m.text, tokens: counted };
-            messageTokenOwners.set(m, entry);
             messageTokenMemo.set(key, new WeakRef(entry));
             tokens += counted;
         } else {
@@ -469,7 +465,6 @@ export function estimateCoreMessages(messages: CoreMessage[]): number {
 
 export function clearEstimateCoreMessagesMemoForTests(): void {
     messageTokenMemo.clear();
-    messageTokenOwners = new WeakMap();
 }
 
 // #554: side requests bypass the pipeline (#388) and are forwarded VERBATIM,
@@ -1748,10 +1743,9 @@ function recentZoneBoundaryRef(deps: PreflightDeps, messages: CoreMessage[], tok
     const probe = deps.core.processTurn({
         messages,
         state: deps.session.state,
-        config: noEmergencyTruncate(ccrLoopConfig(deps.session, deps.config)),
+        config: noEmergencyTruncate(deps.config),
         tokenCount,
         renderTags: "text-only",
-        contentStore: contentStoreOf(deps.session),
     });
     let boundary = -1;
     for (const r of probe.nudge?.compressibleRanges ?? []) {
@@ -1762,7 +1756,7 @@ function recentZoneBoundaryRef(deps: PreflightDeps, messages: CoreMessage[], tok
 
 // #2383: CPU-only stand-in for the LLM summary in the emergency-fold regime.
 // A fold only needs a summary the kernel accepts that nets a shrink; the
-// folded originals stay restorable because applyRanges caches them (CCR store)
+// folded originals stay restorable because applyRanges caches them
 // exactly like any other preflight fold. The digest is structural — per-entry
 // ref/label/size plus a head fragment — so a reader can see what was folded
 // and where it lives. Three fallback forms guarantee the result fits BOTH
@@ -2179,12 +2173,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         let measuredNudge: NudgeDecision | undefined;
         const measureEst = (): number => {
             const turn = deps.core.processTurn({
-                messages, state: deps.session.state, config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
-                tokenCount: currentTokens, renderTags: "text-only", contentStore: contentStoreOf(deps.session),
+                messages, state: deps.session.state, config: noEmergencyTruncate(activeConfig),
+                tokenCount: currentTokens, renderTags: "text-only",
             });
             measuredNudge = turn.nudge;
             deps.session.state = turn.state;
-            adoptContentStore(deps.session, turn.contentStore);
             const view = applyAbsorbView(turn.messages, turn.state, activeConfig, currentTokens);
             refreshImages(view);
             const est = applyEstimateCalibration(estimateCoreMessages(view) + wireOverhead, kFactor, kOrigin, deps.upstreamOrigin) + imageReserve;
@@ -2401,13 +2394,11 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         const turn = deps.core.processTurn({
             messages,
             state: deps.session.state,
-            config: noEmergencyTruncate(ccrLoopConfig(deps.session, activeConfig)),
+            config: noEmergencyTruncate(activeConfig),
             tokenCount: currentTokens,
             renderTags: "text-only",
-            contentStore: contentStoreOf(deps.session),
         });
         deps.session.state = turn.state;
-        adoptContentStore(deps.session, turn.contentStore);
         // Absorbed pairs are hidden on the wire, so the fit check must see the
         // same reduced payload prepare* will actually forward.
         turn.messages = applyAbsorbView(turn.messages, turn.state, activeConfig, currentTokens);
@@ -2581,10 +2572,9 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                     const probe = deps.core.processTurn({
                         messages,
                         state: deps.session.state,
-                        config: noEmergencyTruncate(ccrLoopConfig(deps.session, relaxedConfig(deps.config))),
+                        config: noEmergencyTruncate(relaxedConfig(deps.config)),
                         tokenCount: currentTokens,
                         renderTags: "text-only",
-                        contentStore: contentStoreOf(deps.session),
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
                     const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));
@@ -2999,7 +2989,8 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         const range = ordered[oi];
                         const skipKey = `${range.startRef}:${range.endRef}`;
                         if (skipSet.has(skipKey)) continue;
-                        const { refToIdx } = refMaps(messages, deps.session.state);
+                        const maps = refMaps(messages, deps.session.state);
+                        const { refToIdx } = maps;
                         const startIdx = refToIdx.get(range.startRef);
                         const endIdx = refToIdx.get(range.endRef);
                         if (startIdx === undefined || endIdx === undefined || startIdx > endIdx) {
@@ -3040,7 +3031,6 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         }
                         const span = spans.pop();
                         if (!span) continue;
-                        const maps = refMaps(messages, deps.session.state);
                         // #2672 parity with the walk: snap instead of dropping —
                         // a boundary without a plain ref loses at most its
                         // unreferencable rim (the kernel excludes it anyway).

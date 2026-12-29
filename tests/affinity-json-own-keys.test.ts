@@ -10,6 +10,12 @@ const wires: Wire[] = ["openai", "anthropic", "responses", "google"];
 const question = "Inspect the JSON setting and report its exact retained value.";
 const result = "Inspection completed.";
 
+// Owner ruling 2026-12-14: the egress plane (ON by default) refuses
+// anonymous requests instead of serving the #309 prefix-affinity lane. The
+// anonymous e2e probe below exercises the legacy lane, so pin it OFF (the
+// plane-ON refusal is pinned by tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 before(() => setSimhashAdoptionEnabled(false));
 after(() => setSimhashAdoptionEnabled(true));
 
@@ -194,7 +200,7 @@ test("anonymous HTTP requests retain tool arguments and separate changed own JSO
     const upstreamAddress = upstream.address();
     assert.ok(upstreamAddress && typeof upstreamAddress !== "string");
     const origin = `http://127.0.0.1:${upstreamAddress.port}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let proxy: http.Server | undefined;
     try {

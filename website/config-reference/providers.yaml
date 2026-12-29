@@ -74,6 +74,17 @@ entries:
     desc_ja: "このレーンのワイヤプロトコルを宣言する; クライアント側の /bili/<protocol>/ URLマーカーは宣言よりも優先される。"
     site_en: "Declare this lane's wire protocol. A client-side /bili/&lt;protocol&gt;/ URL marker outranks the declaration; unparseable bodies relay verbatim."
     site_zh: "声明本通道的线上协议。客户端侧 /bili/&lt;protocol&gt;/ URL 标记优先级更高；不可解析的请求体原样转发。"
+  - key: v1internalEgress
+    type: '"cloudcode" | "standard"'
+    default: cloudcode
+    group: providers
+    id: cr.v1egress
+    render: route-row
+    desc_en: "Dialect for Google v1internal (Antigravity / agy) egress. cloudcode (default) keeps the /v1internal path and CloudCode envelope; standard translates egress onto the standard Google Generative Language wire for upstreams that have no /v1internal route (e.g. api.modelgo.ai). The client side stays v1internal either way: replies are re-enveloped for agy regardless."
+    desc_zh: "Google v1internal（Antigravity / agy）出站方言。cloudcode（默认）保留 /v1internal 路径与 CloudCode 信封；standard 将出站翻译为标准 Google Generative Language 线，用于没有 /v1internal 路由的上游（如 api.modelgo.ai）。客户端侧始终保持 v1internal：回复无论哪侧都会为 agy 重新套上信封。"
+    desc_ja: "Google v1internal（Antigravity / agy）エグレス方言。cloudcode（デフォルト）は /v1internal パスと CloudCode エンベルプを維持; standard は /v1internal ルートがない上流（例 api.modelgo.ai）向けにエグレスを標準 Google Generative Language ワイヤへ変換。クライアント側はどちらの場合も v1internal のまま: 返答は常に agy 向けに再エンベルプされる。"
+    site_en: "v1internal egress dialect. <span class='mech'>cloudcode</span> (default) keeps the /v1internal path + CloudCode envelope; <span class='mech'>standard</span> rewrites egress to /v1beta/models/{model}:{method} with an unwrapped body for upstreams that have no /v1internal route (api.modelgo.ai). The client side stays v1internal either way."
+    site_zh: "v1internal 出站方言。<span class='mech'>cloudcode</span>（默认）保留 /v1internal 路径 + CloudCode 信封；<span class='mech'>standard</span> 为没有 /v1internal 路由的上游（api.modelgo.ai）将出站改写为 /v1beta/models/{model}:{method} 并发送未包裹请求体。客户端侧始终保持 v1internal。"
   - key: compress
     type: "object (level 2)"
     default: "unset"

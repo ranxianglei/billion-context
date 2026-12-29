@@ -10,7 +10,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import type { CoreMessage } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy"; // hermetic tier baseline; tests drive UnifiedStore directly
+process.env.BILI_STORAGE_UNIFIED = "full"; // hermetic tier baseline; tests drive UnifiedStore directly
 
 /**
  * #4801 review (P1 storage): fork cloning must take ONE content ref PER
@@ -55,7 +55,7 @@ function session(id: string, tail: CoreMessage[]): LegacySessionLike {
         lastMessages: tail,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     };
 }
 

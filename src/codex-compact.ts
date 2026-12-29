@@ -61,7 +61,7 @@ export function isCodexClient(headers: Record<string, string | string[] | undefi
  *  the requesting host authoritatively: a native host that ships a
  *  codex-shaped UA for relay compatibility (pi over a strict codex relay) is
  *  still THAT host, and must not inherit codex-only compaction policy (the 0.9
- *  health bar, forge/reconcile lanes, CCR/image disarm, compact-trigger
+ *  health bar, forge/reconcile lanes, image disarm, compact-trigger
  *  dispatch, codex-table window alignment, instructions-fingerprint keying).
  *  No marker → fall back to the UA guess exactly as before, so headerless
  *  clients keep their detection unchanged. Wire-shape decisions (the
@@ -98,6 +98,8 @@ export function hasCompactionTrigger(input: unknown): boolean {
 // silently wrong).
 export const CODEX_COMPACT_PROMPT_ANCHOR = "You are performing a CONTEXT CHECKPOINT COMPACTION.";
 
+/** Flatten a Responses message content field (string | parts array) into text.
+ *  Only text-bearing parts count; images/files contribute nothing. */
 function messageItemText(content: unknown): string | undefined {
     if (typeof content === "string") return content;
     if (!Array.isArray(content)) return undefined;
@@ -136,18 +138,6 @@ export function hasCompactionPrompt(input: unknown): boolean {
 // this fixed header (codex-rs core-coder); versioned here like the dsh
 // instruction prefix (#970) — the drift test pins the exact bytes.
 export const CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX = "Another language model started to solve this problem and produced a summary";
-
-// The #2372 signature is TWO content signals together: this template heading
-// a resent message AND the fold coverage decimated below. Either alone is
-// ambiguous (a user pasting template text, or ordinary #1195 churn); together
-// they mean codex replaced the folded head locally and the ACP substrate must
-// rebase onto the compacted view. 8 ≈ the resume-prefix floor; the majority
-// arm keeps small tail-only gaps (client deletion, #1195) out.
-export const CODEX_LOCAL_COMPACTION_MIN_MISSING = 8;
-
-export function carriesCodexLocalCompactionSummary(msgs: readonly { text?: unknown }[]): boolean {
-    return msgs.some((m) => typeof m.text === "string" && m.text.startsWith(CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX));
-}
 
 // Recognize a compaction item WE generated (id prefix or sentinel in the blob).
 // Codex echoes it back in the next request; stripping it keeps the summary

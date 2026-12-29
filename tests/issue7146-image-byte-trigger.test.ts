@@ -5,7 +5,7 @@ import { Jimp } from "jimp";
 import { defaultConfig } from "acp-kernel";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { ProxyOptions } from "../src/config.js";
-import { applyImageRescaleItems, applyImageRescalePass, clearRescaleEncodeCache, shedDownscaleImage } from "../src/image-rescale.js";
+import { applyImageRescaleItems, applyImageRescalePass, clearRescaleEncodeCache } from "../src/image-rescale.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { _setForTest as setRegistryForTest } from "../src/registry.js";
 import { createSession, peekSession } from "../src/session.js";
@@ -153,15 +153,10 @@ test("#7146 original-image tool results retain their byte-heavy originals", asyn
     assert.equal(output[1], result);
 });
 
-test("#7146 forced same-dimension encoding retains its previous gate", async () => {
-    assert.equal(await shedDownscaleImage("image/png", pngBase64, 1600), pngExpectedBase64);
-    assert.equal(await shedDownscaleImage("image/png", pngExpectedBase64, 1600), null);
-});
-
 for (const plugin of [false, true]) {
-    test(`#7146 real ${plugin ? "plugin" : "proxy"} request sends compressed bytes and keeps originals`, { timeout: 20_000 }, async () => {
+    test(`#7146 real ${plugin ? "plugin" : "proxy"} request forwards original image bytes and keeps them in session`, { timeout: 20_000 }, async () => {
         const fake = await startFakeUpstream("anthropic");
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const sessionId = `byte-trigger-relay-${plugin}`;
         const opts: ProxyOptions = {
@@ -188,7 +183,12 @@ for (const plugin of [false, true]) {
             await response.text();
             const body = fake.requests[0]?.body as { messages?: Array<{ content?: Array<{ type?: string; source?: { data?: string } }> }> } | undefined;
             const forwarded = body?.messages?.flatMap(m => Array.isArray(m.content) ? m.content : []).find(c => c.type === "image");
-            assert.equal(forwarded?.source?.data, pngExpectedBase64);
+            // #9176 (ecb515381) removed host-side image rescale from the egress
+            // path — "egress now sends original image bytes everywhere" (the
+            // rescale follow-up into the kernel has not landed). So the wire
+            // carries the ORIGINAL bytes; the compressed pngExpectedBase64 is
+            // only what the rescale unit tests above still produce.
+            assert.equal(forwarded?.source?.data, pngBase64);
             const remembered = peekSession(sessionId)?.transient?.pluginMessages;
             assert.ok(remembered);
             assert.ok(remembered.processed.some(m => {

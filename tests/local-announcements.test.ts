@@ -13,9 +13,24 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "local-ann-"));
 process.env.BILI_CONFIG_FILE = path.join(root, "cfg.json"); // absent ⇒ defaults
 process.env.XDG_STATE_HOME = path.join(root, "state");
 const annDir = path.join(root, "announcements");
+// #9435: the merge assertions below need a SECOND active built-in (the
+// sqlite-default notice); the ambient test baseline pins
+// BILI_STORAGE_UNIFIED=shadow, which keeps it quiet — clear the inherited
+// storage knobs (same discipline as tests/notice-registry.test.ts) and empty
+// DSH_HOME so the iot-thinking probe sees no profiles.
+for (const k of [
+    "BILI_STORAGE_UNIFIED",
+    "BILI_STORAGE_JSON_WRITER",
+    "BILI_STORAGE_BACKEND",
+    "BILI_ENCRYPTION_KEY",
+    "BILI_PERSIST",
+]) {
+    delete process.env[k];
+}
+process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "local-ann-dsh-"));
 
 const { matchesVersion, validateRecord, visibleLocalNotices, mergedNotices, contentHash16, markInstanceDismissal, localDismissMode, noticeBucket, localDismissKey } = await import("../src/announcements.ts");
-const { PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID, dismissUpgradeNotice, dismissedUpgradeNotices } = await import("../src/pck-notice.ts");
+const { PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, dismissUpgradeNotice, dismissedUpgradeNotices } = await import("../src/pck-notice.ts");
 
 function drop(name: string, rec: unknown): void {
     fs.mkdirSync(annDir, { recursive: true });
@@ -174,12 +189,12 @@ test("mergedNotices: local shadows built-in on equal id, priority sorts the list
     const m = mergedNotices(process.env);
     assert.equal(m.filter((n) => n.id === PCK_NOTICE_ID).length, 1, "shadowed builtin must not double-render");
     assert.equal(m.find((n) => n.id === PCK_NOTICE_ID)?.source, "local");
-    assert.ok(m.some((n) => n.id === WM_FASTPATH_INTRO_ID), "untouched builtin stays");
+    assert.ok(m.some((n) => n.id === SQLITE_DEFAULT_NOTICE_ID), "untouched builtin stays");
     assert.equal(m[0].id, PCK_NOTICE_ID, "priority 90 sorts first");
     clear();
     const plain = mergedNotices(process.env);
     assert.ok(plain.every((n) => n.source === "builtin"));
-    assert.deepEqual(plain.map((n) => n.id).filter((id) => id === PCK_NOTICE_ID || id === WM_FASTPATH_INTRO_ID), [PCK_NOTICE_ID, WM_FASTPATH_INTRO_ID], "registry order preserved among equals");
+    assert.deepEqual(plain.map((n) => n.id).filter((id) => id === PCK_NOTICE_ID || id === SQLITE_DEFAULT_NOTICE_ID), [PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID], "registry order preserved among equals");
 });
 
 test("store cap: 200+ hashed keys trim down without dropping built-in ids", () => {

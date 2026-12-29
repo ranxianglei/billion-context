@@ -131,6 +131,10 @@ test("replayedMessageCount counts only conversation entries and fails soft (#246
 // ---------------------------------------------------------------------------
 // createForkAdopter coordinator: gate/skip matrix, once-per-child, single
 // flight — with a recording fake fetch.
+// #9355: the mock proxy speaks fork protocol v3 — manifestForkCapable only
+// accepts capabilities.fork.protocolVersion === 3, and the snapshot must carry
+// orderedRids parallel to orderedMessages or tryForkAdoption degrades with
+// "snapshot carries no egress ledger rids".
 // ---------------------------------------------------------------------------
 
 type Recorded = { method: string; url: string; body?: unknown };
@@ -149,8 +153,8 @@ function fakeFetchRouting(routes: Array<{ match: (call: Recorded) => boolean; re
     return { fetchImpl, calls };
 }
 
-const manifestRoute = { match: (c: Recorded) => c.url.endsWith("/__bili/plugin/manifest"), respond: () => Response.json({ capabilities: { fork: { protocolVersion: 1 } } }) };
-const snapshotRoute = { match: (c: Recorded) => c.url.includes("/__bili/plugin/snapshot"), respond: () => Response.json({ ok: true, protocolVersion: 1, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: "x1" }] }) };
+const manifestRoute = { match: (c: Recorded) => c.url.endsWith("/__bili/plugin/manifest"), respond: () => Response.json({ capabilities: { fork: { protocolVersion: 3 } } }) };
+const snapshotRoute = { match: (c: Recorded) => c.url.includes("/__bili/plugin/snapshot"), respond: () => Response.json({ ok: true, protocolVersion: 3, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: "x1" }], orderedRids: [1] }) };
 const forkRoute = { match: (c: Recorded) => c.url.endsWith("/__bili/plugin/fork"), respond: () => new Response(JSON.stringify({ ok: true }), { status: 201 }) };
 
 const adoptInput = (over: Partial<ForkAdoptInput> = {}): ForkAdoptInput => ({ base: "http://px", parent: "p1", child: "c1", body: { messages: [{ role: "user", content: "hi" }] }, ...over });
@@ -241,7 +245,7 @@ test("createForkAdopter never throws — an exploding network soft-degrades and 
 test("createForkAdopter retries transient failures until the cap, then closes (#2403 review)", async () => {
     resetForkCapabilityCacheForTest();
     const core = openaiBodyToCore(adoptInput().body as Record<string, unknown>)!;
-    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 1, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }] }) };
+    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 3, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }], orderedRids: [1] }) };
     const { fetchImpl, calls } = fakeFetchRouting([
         manifestRoute,
         matchSnapshot,
@@ -259,7 +263,7 @@ test("createForkAdopter retries transient failures until the cap, then closes (#
 test("createForkAdopter skips side-shaped bodies without consuming the attempt budget (#2399 gate ④)", async () => {
     resetForkCapabilityCacheForTest();
     const core = openaiBodyToCore(adoptInput().body as Record<string, unknown>)!;
-    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 1, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }] }) };
+    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 3, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }], orderedRids: [1] }) };
     const { fetchImpl, calls } = fakeFetchRouting([manifestRoute, matchSnapshot, forkRoute]);
     const adopter = createForkAdopter(() => undefined, { fetchImpl });
     const side = adoptInput({ body: { messages: [{ role: "user", content: "title please" }], max_tokens: 64 } });
@@ -289,7 +293,7 @@ test("createForkAdopter single-flights concurrent adoptions for the same child",
 });
 
 // ---------------------------------------------------------------------------
-// Real-proxy harness (mirrors tests/dsh-fork-adopt.test.ts): a stamped
+// Real-proxy harness (mirrors tests/fork-pure-functions.test.ts): a stamped
 // OpenAI-wire parent, then extension-driven adoption from the pi/omp plugin
 // wiring, then the child replay must be accepted.
 // ---------------------------------------------------------------------------
@@ -300,7 +304,7 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 60000 });
     _setStoreForTest(store);
     _setForTest({});
     const upstream = http.createServer((req, res) => {

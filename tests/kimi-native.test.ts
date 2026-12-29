@@ -498,7 +498,7 @@ test("pluginInstall kimi enforces the v2 engine floor and binary presence (#963)
 });
 
 test("bootstrapKimiNative routes config.toml through a live proxy, stamps, reports, unreoutes (#963)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = mkdtempSync(path.join(tmpdir(), "bili-kimi-native-"));
     const biliCfg = path.join(root, "billion-context.json");

@@ -8,6 +8,7 @@ import test from "node:test";
 import forge from "node-forge";
 import { combinedCaPath, collectOsStorePems, collectSystemCaPems, decodeOsStoreOutput, ensureRootCA, isCaLike, osStoreExecOptions, osStorePowerShellScript, parseOsStoreNdjson, pemFingerprint, rootCaPath, wrapDerPem } from "../src/ca.js";
 import { resolveCombinedCaPath } from "../src/launcher.js";
+import { dataDirName } from "../src/paths.js";
 import { setLogCapture } from "../src/logger.ts";
 import { rmrf } from "./tmp-rm.ts";
 
@@ -77,9 +78,9 @@ test("#152: collectSystemCaPems dedupes identical bundles", () => {
 
 test("#152: resolveCombinedCaPath mirrors the caDir layout", () => {
     const p = resolveCombinedCaPath({} as NodeJS.ProcessEnv);
-    assert.ok(p.endsWith(path.join("billion-context", "ca", "combined-ca.pem")));
+    assert.ok(p.endsWith(path.join(dataDirName(), "ca", "combined-ca.pem")));
     assert.equal(resolveCombinedCaPath({ XDG_DATA_HOME: "/custom/data" } as NodeJS.ProcessEnv),
-        path.join("/custom/data", "billion-context", "ca", "combined-ca.pem"));
+        path.join("/custom/data", dataDirName(), "ca", "combined-ca.pem"));
 });
 
 const b64Of = (pem: string): string => pem.replace(/-----(BEGIN|END) CERTIFICATE-----/g, "").replace(/\s+/g, "");

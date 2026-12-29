@@ -10,6 +10,12 @@ const MIN_INDEX = 1;
 const MAX_INDEX = 9_999_999;
 const REF_PATTERN = /^m0*(\d{1,7})$/;
 
+// The kernel's transient content-hash id shape (mirrors CONTENT_HASH_ROOT in
+// instance-reid.ts: h_ + 16 hex, optional cluster suffix, optional #pN part).
+// On the egress rid channel a row's identity is its server-issued ledger
+// number, never a content hash — see the tripwire in assignRefs below.
+const CONTENT_HASH_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#.*)?$/;
+
 export const BLOCKED_REF = "BLOCKED";
 
 export function emptyRefMap(): MessageRefMap {
@@ -71,7 +77,9 @@ export interface AssignRefsResult {
 export interface AssignRefsOptions {
   existing: MessageRefMap;
   nextIndex: number;
-  isProtected?: (message: CoreMessage) => boolean;
+  /** #8797: egress plane ON this pass (Config.egressPlaneOn). Arms the
+   *  content-hash tripwire below; unset/false keeps it dormant. */
+  egressPlaneOn?: boolean;
   shouldSkip?: (message: CoreMessage) => boolean;
 }
 
@@ -90,48 +98,49 @@ export function assignRefs(
   let newlyAssigned = 0;
   const migratedIds: string[] = [];
 
-  // #3945: a BLOCKED binding is keyed by id but SHARED by every message
-  // carrying that id, while protection is decided per message. Migrating the
-  // binding the moment ONE sibling loses protection would re-tag a
-  // still-protected sibling's already-sent bytes. Migration requires that NO
-  // message with that id is protected this pass.
-  const siblingProtected = new Set<string>();
-  for (const message of messages) {
-    if (!message.id || options.shouldSkip?.(message)) continue;
-    if (options.isProtected?.(message)) siblingProtected.add(message.id);
-  }
-
   for (const message of messages) {
     if (!message.id || options.shouldSkip?.(message)) continue;
 
-    const protectedNow = options.isProtected?.(message) ?? false;
+    // #8797 tripwire: while the egress plane is ON, a row's identity is the
+    // rid/ledger number stamped by the egress lane, never a content hash. An
+    // h_ id reaching the kernel on this plane means a content-derived id rode
+    // the rid channel — keying the ref map by it would drift citations on any
+    // content churn. Fail loud instead (the egress lane must stamp rid
+    // identity upstream). Gated on egressPlaneOn: ledgerSeq is ALSO stamped
+    // off-plane (incremental lane, msgid pin), where h_ + ledgerSeq is the
+    // normal state, not a violation — only the plane being ON makes these ids
+    // a violation here. (#8949 retired the sibling acp_flow-placeholder arm:
+    // the codec now emits "" on the plane, and an unstamped "" row simply
+    // carries no ref this turn instead of being a violation.)
+    if (options.egressPlaneOn === true && CONTENT_HASH_ID_RE.test(message.id)) {
+      throw new Error(
+        `rid-channel identity violation: message id ${message.id} is a content hash on the egress plane; the egress plane must stamp rid identity (not h_) (#8797)`,
+      );
+    }
+
     const prev = map.byRaw[message.id];
     if (prev) {
-      // Stale BLOCKED entries migrate to a fresh numeric ref once protection
-      // is lifted (#2607: #1188 pinned all media; archivable images now fold
-      // and must be citable via decompress({ imageRef })). Fresh number only —
-      // the id-never-reused contract holds.
-      if (
-        prev === BLOCKED_REF &&
-        !protectedNow &&
-        !siblingProtected.has(message.id)
-      ) {
+      // #9575: the BLOCKED ref is retired — a protected message now carries a
+      // real ref like every other message (protection is enforced by the fold
+      // path's single projection, not by withholding a ref). A legacy BLOCKED
+      // entry persisted by an older build migrates to its real ref on this
+      // pass: off-plane the counter path mints a fresh number, on the egress
+      // plane the ledger path stamps m<rid> — the number the row already holds
+      // in the flow table. The id keeps a number either way (id-never-reused).
+      if (prev === BLOCKED_REF) {
         delete map.byRaw[message.id];
         migratedIds.push(message.id);
       } else continue;
-    }
-
-    if (protectedNow) {
-      map.byRaw[message.id] = BLOCKED_REF;
-      continue;
     }
 
     // #4316 layer 3: store-served views stamp ledgerSeq — the unified
     // transcript position, assigned once and never re-minted. The ref IS the
     // ledger number (direct display), so byte churn cannot renumber
     // citations. Collisions (should be impossible — (session, seq) is a PK)
-    // fall through to the counter path; the cursor advances past the stamp so
-    // later counter-allocated refs never collide with future stamps either.
+    // fall through to the counter path off-plane; on the egress plane a missing
+    // or colliding ledgerSeq is a fault (#9029 below). The cursor advances past
+    // the stamp so later counter-allocated refs never collide with future stamps
+    // either.
     const ledgerSeq: number | undefined = message.ledgerSeq;
     if (
       typeof ledgerSeq === "number" &&
@@ -149,6 +158,20 @@ export function assignRefs(
       }
     }
 
+    // #9029 (kernel purity): on the egress plane the flow-table rid is the SOLE
+    // numbering authority — the kernel must never mint its own ref number. A row
+    // reaching here has no usable ledgerSeq stamp (the egress lane failed to
+    // stamp its rid), so a counter-allocated ref would diverge from the flow
+    // table and reintroduce the two-issuer split #9029 removes. Fail loud (the
+    // #8797 tripwire's sibling): the egress lane must stamp every row's rid
+    // before the kernel sees it. Off-plane the counter path stays — the unified
+    // lane (incremental lane, msgid pin) mints ledgerSeq differently and relies
+    // on the counter for unbacked rows.
+    if (options.egressPlaneOn === true) {
+      throw new Error(
+        `rid-channel identity violation: message ${message.id} reached the kernel ref allocator without a usable ledgerSeq on the egress plane (ledgerSeq=${String(ledgerSeq)}); the flow-table rid is the sole numbering authority and the kernel must never mint its own ref number (#9029)`,
+      );
+    }
     const ref = allocateFreeRef(map, cursor);
     cursor = ref.index + 1;
     map.byRaw[message.id] = ref.text;
@@ -191,7 +214,8 @@ export interface RefRestampOutcome {
   restamped: number;
   /** Unbacked refs displaced by a stamp and re-homed onto fresh numbers. */
   rehomed: number;
-  /** BLOCKED entries — protected messages keep taking no number. */
+  /** Legacy BLOCKED entries (rows persisted before #9575 retired the sentinel) —
+   *  skipped here; assignRefs migrates them to numeric refs instead. */
   blocked: number;
   /** Old ref → rawId for EVERY mapping that changed hands. Hosts keep this
    *  for the process lifetime so a compress call replaying pre-restart refs
@@ -202,9 +226,9 @@ export interface RefRestampOutcome {
 
 /** #4316 layer 3 PR3/3 — align the existing citation space with the unified
  *  ledger, exactly once per state. The counter path numbers messages in
- *  arrival order but skips protected messages (BLOCKED takes no number) while
- *  the store still gives them a row seq, so refs minted after a protected
- *  message drift ahead of seq+1; edits and churn widen the gap. After this
+ *  arrival order while the store gives each a row seq, so any divergence
+ *  (legacy BLOCKED rows — which assignRefs migrates to numeric refs instead —
+ *  plus edits and churn) lets refs drift ahead of seq+1. After this
  *  call every row-backed, currently-mapped raw id holds ref = seq+1 — the
  *  same numbers the stamped lanes (assignRefs' ledgerSeq path) mint — so the
  *  model citation space and the storage truth agree and churn cannot renumber

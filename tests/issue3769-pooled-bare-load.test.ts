@@ -29,6 +29,10 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { rmrf } from "./tmp-rm.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the issue 3769 pooled bare-load (#3769), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const LABEL = "pool3769";
 
@@ -122,7 +126,7 @@ test("bare-id loadSync hydrates a pooled envelope when the unified index misses 
         assert.ok(hydrated, "bare-id loadSync hydrates the pooled envelope without the index");
         assert.ok(hydrated!.state.messageRefs && Object.keys(hydrated!.state.messageRefs.byRaw).length > 0, "hydrated state carries refs");
     } finally {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         for (const s of stores) s.closeQuietly();
         upstream.close();
         upstream.closeIdleConnections?.();

@@ -15,6 +15,13 @@ process.env.BILI_RECEIVE_BODY_BYTES = "104857600";
 process.env.BILI_DECODED_BODY_BYTES = "209715200";
 process.env.BILI_OUTBOUND_BODY_BYTES = "104857600";
 
+// #8966 direction 3: the #619 verbatim relay these tests exercise is now NON-EG
+// behavior. With the egress plane ON (the default since the 2026-12-09 owner
+// ruling) a body bili cannot decode is a strict 400, never relayed — that strict
+// path is covered by tests/eg-mode-strict-decode.test.ts. Pin the plane OFF so
+// the #619 cases below exercise the lenient relay they document.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 type Captured = { url: string; headers: http.IncomingHttpHeaders; body: Buffer };
 
 function listen(server: http.Server): Promise<void> {
@@ -26,10 +33,12 @@ function close(server: http.Server): Promise<void> {
     return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
 
-// #619: an undecodable content-encoding body must not 400 in bili - relay the
-// original bytes verbatim so the upstream, not bili, handles the failure.
-test("undecodable content-encoding body is forwarded verbatim instead of 400", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+// #619 (egress plane OFF — pinned above): an undecodable content-encoding body
+// must not 400 in bili - relay the original bytes verbatim so the upstream, not
+// bili, handles the failure. (Egress plane ON is a strict 400; see the sibling
+// file tests/eg-mode-strict-decode.test.ts.)
+test("undecodable content-encoding body is forwarded verbatim instead of 400 (egress plane OFF)", async () => {
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {
@@ -101,7 +110,7 @@ test("undecodable content-encoding body is forwarded verbatim instead of 400", a
 // #619 gap: the decompression-bomb size guard must survive the decode-failure
 // passthrough - an oversized DECOMPRESSED body is rejected 413 by bili, never relayed.
 test("oversized decompressed body is rejected 413 and not forwarded", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {
@@ -171,7 +180,7 @@ test("oversized decompressed body is rejected 413 and not forwarded", async () =
 // #677: unknown paths never attempt a decode, so their encoded bodies hit the
 // same verbatim passthrough - the encoding marker must survive the forward too.
 test("unknown-path passthrough keeps content-encoding on the forwarded request", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {
@@ -243,7 +252,7 @@ test("unknown-path passthrough keeps content-encoding on the forwarded request",
 // #677: the strip stays direction-specific - upstream RESPONSE encodings are
 // still removed (Node fetch already decoded them) while requests pass through.
 test("response content-encoding is stripped when forwarding upstream responses", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { gzipSync } = await import("node:zlib");
     const upstream = http.createServer((req, res) => {

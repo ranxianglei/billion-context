@@ -105,7 +105,7 @@ export interface SeparatorManifest {
    * a downstream judge re-parses the body and cannot see the producer's carriers;
    * string equality against this field is what proves the body it holds is
    * byte-for-byte the one the claims were derived from. Any byte-changing rewrite
-   * (budget shedding, a re-serialize, a patched payload) mismatches and the claims
+   * (an egress transform, a re-serialize, a patched payload) mismatches and the claims
    * are dropped, which is the safe direction.
    */
   body: string;
@@ -364,7 +364,7 @@ export function reanchorSeparatorManifest(
  * Provenance here is BODY EQUALITY plus exact index: the caller passes the body
  * string it is about to send (or is parsing), and the claims survive only when
  * that string is byte-for-byte the one the claims were proven against. A rewrite
- * that changed a single byte — budget shedding, a re-serialize, a patched
+ * that changed a single byte — an egress transform, a re-serialize, a patched
  * payload — fails this test and no index is exempt.
  *
  * Because carriers cannot be recovered from a parse, the index is then validated

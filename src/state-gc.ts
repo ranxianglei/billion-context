@@ -1,24 +1,31 @@
 import { readdirSync, statSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { log as loggerLog } from "./logger.js";
-import { dumpGcMaxTotalBytes, dumpGcMaxAgeMs } from "./knobs.js";
+import { dumpGcMaxTotalBytes, dumpGcMaxAgeMs, rawDumpDir } from "./knobs.js";
+import { dumpsDir } from "./paths.js";
 
 /**
  * #2412: retention GC for the debug dump directories (`dumps/`, `raw/`, the
  * SSE dump dir). These dirs are write-only and grew without bound — 70 GB in
- * 26 h measured under active forensics. Opt-in via diagnostics.maxTotalBytes /
+ * 26 h measured under active forensics, and 429 GB of stale dumps observed on
+ * one install by 2026-12-04. Bounded via diagnostics.maxTotalBytes /
  * diagnostics.maxAgeDays (BILI_DUMP_MAX_TOTAL_BYTES / BILI_DUMP_MAX_AGE_DAYS):
  * when either bound is set, oldest files are deleted first until both bounds
- * hold. Default OFF — nothing is ever deleted unless a bound is configured.
+ * hold. The age cap is DEFAULT-ON at 3 days (owner ruling 2026-12-04 — the
+ * byte cap stays opt-in; `maxAgeDays: 0` or `BILI_DUMP_MAX_AGE_DAYS=0` opts
+ * back out). A one-shot startup sweep (gcDumpDirsAtBoot) reaps stale dumps
+ * even while capture is toggled off, so a long-abandoned debug session cannot
+ * refill the disk before anyone turns it back on.
  *
  * Design carried over from PR #277 (closed unmerged; this is its config-driven
  * successor): FIFO-by-mtime trim with a deterministic name tiebreak, a 30 s
  * per-dir throttle that keeps the sweep off the hot path, best-effort error
  * handling throughout (a missing dir or an ununlinkable file is not an error).
  * Deltas vs #277:
- *   - caps come from knobs (env > file > default-off) instead of hardcoded
- *     500 files / 512 MB — at high capture rates a fixed small cap evicts
- *     forensics evidence within minutes of writing it;
+ *   - caps come from knobs (env > file > 3-day age default; byte cap
+ *     default-off) instead of hardcoded 500 files / 512 MB — at high capture
+ *     rates a fixed small cap evicts forensics evidence within minutes of
+ *     writing it;
  *   - `err-*` / `summary-err-*` incident dumps (error-dump.ts, BILI_DUMP_4XX)
  *     are protected: rare, high-value post-mortem evidence written
  *     independently of the body-dump toggles;
@@ -117,8 +124,8 @@ export function gcDebugDir(dir: string, policy: DumpGcPolicy, nowMs: number = Da
 
 /**
  * Hot-path entry point used by every dump write site: resolves the live
- * policy from knobs (env > file > default-off) and sweeps `dir` only when a
- * bound is actually configured. Cheap no-op otherwise.
+ * policy from knobs (env > file > 3-day age default; byte cap default-off)
+ * and sweeps `dir` unless BOTH bounds were explicitly opted out of.
  */
 export function gcDumpDirIfConfigured(dir: string): void {
     if (!dir) return;
@@ -126,4 +133,16 @@ export function gcDumpDirIfConfigured(dir: string): void {
     const maxAgeMs = dumpGcMaxAgeMs();
     if (maxBytes == null && maxAgeMs == null) return;
     gcDebugDir(dir, { maxBytes, maxAgeMs });
+}
+
+/**
+ * One-shot startup sweep (called once from startServer, after the logger is
+ * armed): reaps stale dumps in the two canonical state dirs even while
+ * capture is toggled OFF — the hot-path hooks above only run when a dump is
+ * actually written, so an abandoned debug session's backlog would otherwise
+ * sit on disk indefinitely (429 GB observed 2026-12-04). Best-effort:
+ * missing dirs are no-ops and the per-dir throttle still applies.
+ */
+export function gcDumpDirsAtBoot(): void {
+    for (const dir of [dumpsDir(), rawDumpDir()]) gcDumpDirIfConfigured(dir);
 }

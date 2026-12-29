@@ -81,6 +81,12 @@ async function withHarness(branch: unknown[], fn: (h: Harness) => Promise<void>)
     const dir = mkdtempSync(join(testRoot, "run-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_STORAGE_UNIFIED = "full";
+    // #8452 turned egressPlane on by default. These are PIN-LANE tests (msgIds
+    // withholding / flatten contract) — orthogonal to the egress plane. Isolate
+    // them from the egress default-on so a withheld-msgIds turn still rides
+    // content-derived ids (200) here; the #8452 h_ → 400 strict gate is covered
+    // by the dedicated egress suites (egress-assertions-8098, eg-sweep-egress-identity).
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
@@ -224,7 +230,17 @@ test("pi msgids: a resync turn carries msgIds over the full diverged history", a
 
 test("pi msgids: a multi-block delta message omits msgIds (flatten contract, no 400)", async () => {
     const hello = "hello".repeat(50);
-    await withHarness([entry("e1", userMsg(hello))], async (h) => {
+    // #8452: this suite pins the LEGACY (egress-off) flatten contract — the
+    // withheld-msgIds degraded turn applies via the messages ledger. With the
+    // egress plane ON (the #8452 default), a degraded turn that withholds ids
+    // on a host-id ledger is exactly the identity swap #8098 refuses loudly
+    // (400 → reanchor): a content hash is a fingerprint, not an identity the
+    // server can re-match without the client id. The egress-on server-issued
+    // path (idless turns record under "" with a server-minted rid) is covered
+    // by tests/server-issued-identity.test.ts.
+    const prevPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+    try { await withHarness([entry("e1", userMsg(hello))], async (h) => {
         const t1 = await h.turn(PAYLOAD([{ role: "user", content: hello }]));
         assert.equal(t1.status, 200);
 
@@ -245,7 +261,10 @@ test("pi msgids: a multi-block delta message omits msgIds (flatten contract, no 
         assert.ok(!("msgIds" in t2.body), "multi-block delta message → no msgIds (degrade, never a 400)");
         assert.equal(t2.status, 200, "the turn still applies via content-derived ids");
         assert.equal(t2.seq, 4, "2-block assistant + user flatten to 3 core messages past the seed");
-    });
+    }); } finally {
+        if (prevPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevPlane;
+    }
 });
 
 test("pi msgids: tool turns pin tool_use and tool_result entry ids by call id", async () => {
@@ -331,17 +350,21 @@ test("pi msgids unit: tool-call id renumbered cross-model — ids still ship", (
     assert.deepEqual(laneMsgIdsForWire(wire, branch), ["e1", "e2"]);
 });
 
-test("pi msgids unit: genuine text drift still refuses the whole field", () => {
+// #8098: genuine text drift no longer refuses — position owns the stamp.
+// A mispositioned stamp is caught loud on the server by the #8098 ledger
+// gates (identity-collision 400 / frozen-row 500) instead of silently
+// degrading to content-derived h_ ids that permanently re-hash the session.
+test("pi msgids unit: genuine text drift still stamps positionally (#8098)", () => {
     const branch = [
         msgEntry("e1", "assistant", [{ type: "thinking", thinking: "plan x" }, { type: "text", text: "answer" }]),
         msgEntry("e2", "user", "next question"),
     ];
     const wire = [
-        // thinking flattened BUT the text was edited — not a transform, refuse
+        // thinking flattened AND the text was edited — positionally still e1
         { role: "assistant", content: [{ type: "text", text: "plan x" }, { type: "text", text: "EDITED answer" }] },
         { role: "user", content: "next question" },
     ];
-    assert.equal(laneMsgIdsForWire(wire, branch), undefined);
+    assert.deepEqual(laneMsgIdsForWire(wire, branch), ["e1", "e2"]);
 });
 
 test("pi msgids unit: an inserted wire message still refuses the whole field", () => {

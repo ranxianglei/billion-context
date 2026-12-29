@@ -69,7 +69,7 @@ test("health exposes an unarmed watchdog on a daemon proxy; registration stays r
         import("../src/persist.ts"),
         import("../src/registry.ts"),
     ]);
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

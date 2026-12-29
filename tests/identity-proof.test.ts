@@ -672,7 +672,7 @@ async function driveIdentity(wire: Wire, sessionId: string, ctx: number, variant
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer(proofProxyOptions(upstreamPort, ctx));
         await listen(proxy);
@@ -887,7 +887,7 @@ test("identity proof (control, chat wire): reconcile OFF lets the model-switch c
             upstream.listen(0, "127.0.0.1");
             await listen(upstream);
             const upstreamPort = (upstream.address() as { port: number }).port;
-            _setStoreForTest(new SessionStore({ enabled: false }));
+            _setStoreForTest(new SessionStore({ enabled: true }));
             setRegistryForTest({});
             proxy = await startServer(proofProxyOptions(upstreamPort, 200_000));
             await listen(proxy);
@@ -977,7 +977,7 @@ test("identity proof (control, chat wire): canonical ids absorb the id churn eve
             upstream.listen(0, "127.0.0.1");
             await listen(upstream);
             const upstreamPort = (upstream.address() as { port: number }).port;
-            _setStoreForTest(new SessionStore({ enabled: false }));
+            _setStoreForTest(new SessionStore({ enabled: true }));
             setRegistryForTest({});
             proxy = await startServer(proofProxyOptions(upstreamPort, 200_000));
             await listen(proxy);
@@ -1057,7 +1057,7 @@ test("identity proof (cross-wire swap anthropic -> chat): coverage survives a cl
         await listen(upstreamC);
         const portA = (upstreamA.address() as { port: number }).port;
         const portC = (upstreamC.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts = proofProxyOptions(portA, 400_000);
         opts.routes = {

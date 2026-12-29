@@ -27,8 +27,8 @@ function makeCtx(messages: CoreMessage[] = []): {
         session: {
             id: "loop-compress-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0},
+
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -184,7 +184,7 @@ test("thinking-strip retry keeps a large history after an Anthropic 400", async 
         const body = { model: "claude-test", max_tokens: 512, stream: true };
         const chunks: Buffer[] = [];
         for await (const chunk of runCompressLoop(new Response(firstRound).body!, ctx, body,
-            { url: "http://mock", headers: {} }, createAnthropicAdapter(body), SYS_PROMPT)) {
+            { url: "http://mock", headers: {} }, createAnthropicAdapter(body))) {
             chunks.push(chunk);
         }
         assert.equal(requests.length, 2, "a neutral 400 gets the one permitted thinking-strip retry");
@@ -211,7 +211,7 @@ async function drain(
     adapter: ReturnType<typeof createResponsesAdapter> = createResponsesAdapter(),
 ): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, adapter, SYS_PROMPT)) {
+    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

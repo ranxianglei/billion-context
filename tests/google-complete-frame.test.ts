@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
@@ -11,7 +17,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
 type Part = Record<string, unknown>;
-const tag = '\x3cacp tokens="2" type="text"\x3em00001\x3c/acp\x3e';
+const tag = '\x3cacp dir="req" tokens="2" type="text"\x3em00001\x3c/acp\x3e';
 const thought = `  思考🔥\n${tag}\n[ACP] quoted marker  `;
 const signature = "c3ludGhldGljLXNpZ25hdHVyZQ==";
 const image: Part = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aJKsAAAAASUVORK5CYII=" } };
@@ -40,7 +46,7 @@ function forwarded(events: ParsedStreamEvent[]): string {
 
 async function collect(values: Array<Record<string, unknown>>, mode: "sse" | "array" = "sse"): Promise<ParsedStreamEvent[]> {
     const wire = mode === "sse" ? values.map(sse).join("") : JSON.stringify(values);
-    const adapter = createGoogleAdapter({}, undefined, undefined, "gemini-test");
+    const adapter = createGoogleAdapter({}, undefined, "gemini-test");
     const events: ParsedStreamEvent[] = [];
     for await (const event of adapter.parseStream(new Response(wire).body!, 1)) events.push(event);
     return events;
@@ -67,7 +73,7 @@ for (const mode of ["sse", "array"] as const) {
 
 test("Google: a held prose tail cannot ride a sibling signed thought frame", async () => {
     const events = await collect([
-        candidate([{ text: '\x3cacp tokens="2"' }, { thought: true, text: thought, thoughtSignature: signature }]),
+        candidate([{ text: '\x3cacp dir="req" tokens="2"' }, { thought: true, text: thought, thoughtSignature: signature }]),
         candidate([{ text: ' type="text"\x3em00001\x3c/acp\x3e Answer.' }]), candidate([], "STOP"),
     ]);
     const parts = partsOf(framesOf(forwarded(events)));
@@ -155,7 +161,7 @@ async function throughProxy(rounds: Array<Array<Record<string, unknown>>>, optio
     });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1", routes: {},

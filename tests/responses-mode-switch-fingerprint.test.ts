@@ -40,7 +40,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
-import { canonicalResponsesSystem } from "../src/server/prepare-responses.ts";
+import { canonicalResponsesSystem } from "../src/server/lane-converters.ts";
 
 const SYS = "MSF HOST SYSTEM v3 plan carefully";
 const NOTIF = "mid-run-todo-nudge: 3 open todos in plan";
@@ -148,7 +148,7 @@ async function driveModeSwitch(steps: Step[]): Promise<{ caps: Array<{ raw: stri
 
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-msf-state-"));
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
 

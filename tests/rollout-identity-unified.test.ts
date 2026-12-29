@@ -7,10 +7,14 @@ import path from "node:path";
 // #5753: the rollout install id rides the unified storage (kv_store,
 // namespace "rollout", key "install-id"); the legacy file remains ONLY as
 // cross-process bootstrap for brand-new installs and as sole carrier on
-// legacy-only instances. Hermetic like the notice suite.
+// instances without a unified store. Hermetic like the notice suite.
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-rollout-"));
 process.env.BILI_STORAGE_UNIFIED = "full";
+// KDD #25: this suite exercises the legacy ingest path on fresh databases;
+// force the full table set so a host config with egressPlane forced on
+// cannot make the store skip the legacy group under the creation gate.
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 process.env.BILI_SESSIONS_DIR = path.join(root, "sessions");
 process.env.XDG_STATE_HOME = path.join(root, "state");
 process.env.XDG_CACHE_HOME = path.join(root, "cache");

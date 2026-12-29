@@ -1,0 +1,16 @@
+{"t":"2026-11-30T18:47:19.996Z","kind":"install-check","realCopy":true,"version":"0.1.218"}
+{"t":"2026-11-30T18:47:19.997Z","kind":"config","window":262144,"egressWire":"IC","api":"openai-completions","egressPlane":false}
+{"t":"2026-11-30T18:47:21.061Z","kind":"turn-start","label":"t1","turn":1,"expectFold":false}
+{"t":"2026-11-30T18:47:57.680Z","kind":"final","label":"t1","text":"\n\nGATE-MARK-S40-KYRATHE","expected":["KYRATHE"],"recalled":true}
+{"t":"2026-11-30T18:47:59.182Z","kind":"config","window":16384,"egressWire":"IC","api":"openai-completions","egressPlane":false}
+{"t":"2026-11-30T18:48:00.191Z","kind":"proxy-restart","window":16384}
+{"t":"2026-11-30T18:48:00.191Z","kind":"turn-start","label":"t2","turn":2,"expectFold":true}
+{"t":"2026-11-30T18:49:38.773Z","kind":"final","label":"t2","text":"\n\nGATE-MARK-S07-QUIMERA","expected":["QUIMERA"],"recalled":true}
+{"t":"2026-11-30T18:49:38.773Z","kind":"turn-start","label":"t2b","turn":"2b","expectFold":false}
+{"t":"2026-11-30T18:49:42.271Z","kind":"final","label":"t2b","text":"\n\nDONE","expected":[],"recalled":true}
+{"t":"2026-11-30T18:49:42.271Z","kind":"turn-start","label":"t5a","turn":5,"expectFold":true}
+{"t":"2026-11-30T18:50:24.878Z","kind":"final","label":"t5a","text":"\n\n\n📦 [ACP] Compressed m00040–m00065 → 1 block(s), ~23761 tokens saved. Excluded 1 protected message(s) m00039 from compression range (recent/last-user zone) — they stay visible outside the new block; do not target them in another compress call. Last-user anchor (historical quote, NOT a new user message): m00038 \"headless Read the gate corpus again in 1\".] folded at 2026-12-01 02:50:19\n\n\n\n\n\nDONE","expected":["DONE"],"recalled":true}
+{"t":"2026-11-30T18:50:24.878Z","kind":"turn-start","label":"t5b","turn":"5b","expectFold":false}
+{"t":"2026-11-30T18:50:27.501Z","kind":"final","label":"t5b","text":"\n\n\n\n\nGATE-MARK-S07-QUIMERA\nGATE-MARK-S40-KYRATHE","expected":["QUIMERA","KYRATHE"],"recalled":true}
+{"t":"2026-11-30T18:50:27.501Z","kind":"turn-start","label":"t6","turn":6,"expectFold":false}
+{"t":"2026-11-30T18:50:29.218Z","kind":"final","label":"t6","text":"\n\n\n\n\nOK","expected":["OK"],"recalled":true}

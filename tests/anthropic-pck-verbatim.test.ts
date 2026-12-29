@@ -153,7 +153,7 @@ async function withProxy(upstream: http.Server, opts: ProxyOptions, fn: (proxyPo
 }
 
 function freshState(): void {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetChainWarningsForTest();
     setRegistryForTest({});

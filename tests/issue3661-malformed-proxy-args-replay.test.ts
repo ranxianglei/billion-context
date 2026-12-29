@@ -57,8 +57,8 @@ function makeLoopCtx(): {
         session: {
             id: "issue3661-loop",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
+
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -128,7 +128,6 @@ async function drain(stream: ReadableStream<Uint8Array>, ctx: ReturnType<typeof 
         { model: "gpt", stream: true },
         { url: "http://mock", headers: {} },
         createOpenaiAdapter({ model: "gpt" }),
-        buildCompressSystemPrompt(),
     )) { /* client-bound chunks not under test */ }
 }
 

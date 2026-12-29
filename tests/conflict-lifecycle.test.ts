@@ -10,7 +10,7 @@ import type { Session } from "../src/session.ts";
 import { CONFLICT_ACTIVE_WINDOW_MS, clearConflictEvents, conflictEventsOf, formatConflictSection, recordConflict, splitConflictEvents, summarizeConflicts, type ConflictEvent } from "../src/conflict-watch.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -18,8 +18,8 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-        pendingRetrievals: [],
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
+
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),

@@ -1,30 +1,45 @@
-import { baseIdOf, summaryMessageId } from "./prune.js";
-import type { CompressionState, CoreMessage } from "./types.js";
+import { baseIdOf, coveredRangesOf, summaryMessageId } from "./prune.js";
+import type { CompressionBlock, CompressionState, CoreMessage } from "./types.js";
 
-/** #4316 layer 3: true when any visible message's ledgerSeq stamp falls
- * inside the block's exact interval claim. Unbounded blocks and unstamped
- * views answer false — the id path decides those. The -1/-1 "no claim"
- * sentinel (PR #4725 N1) also answers false: it is absence of evidence, not
- * a positional claim (a [0,0] row IS a real claim over seq 0). */
+/** #4316 layer 3 / #9120: true when any visible message's ledgerSeq stamp
+ * falls inside ANY of the block's exact coverage ranges. Blocks without
+ * ranges and unstamped views answer false — the id path decides those. A
+ * block whose ranges are all unproven (the -1/-1 "no claim" sentinel of
+ * PR #4725 N1 reads as [] through coveredRangesOf) also answers false: it
+ * is absence of evidence, not a positional claim (a [0,0] row IS a real
+ * claim over seq 0). */
 function blockSeqPresent(
-  block: { startSeq?: number; endSeq?: number },
+  block: CompressionBlock,
   messages: CoreMessage[],
 ): boolean {
-  if (
-    typeof block.startSeq !== "number" ||
-    typeof block.endSeq !== "number" ||
-    block.startSeq < 0 ||
-    block.endSeq < block.startSeq
-  ) {
-    return false;
-  }
+  const ranges = coveredRangesOf(block);
+  if (ranges.length === 0) return false;
   for (const message of messages) {
     const seq = message.ledgerSeq;
+    if (typeof seq !== "number" || !Number.isInteger(seq)) continue;
+    for (const r of ranges) {
+      if (seq >= r.start && seq <= r.end) return true;
+    }
+  }
+  return false;
+}
+
+/** 2026-12-04: true when a `compress` tool-call is visible in the view — a
+ * fold is FRESH (the host/client still holds the exchange). While it rides,
+ * the server strips that turn's rendered summary carriers (#1567), so a
+ * freshly-folded block's three presence signals below (covered id / carrier /
+ * seq interval) are all transiently absent and the block would be deactivated
+ * for a turn or more — which breaks decompress on a fold the user can still
+ * see (the incident's b2–b6 deactivation). The deactivation check is gated on
+ * this. A host TRUNCATION (no compress exchange in the view) still deactivates
+ * — truncation-fork.test.ts. */
+function hasVisibleCompressCall(messages: CoreMessage[]): boolean {
+  for (const message of messages) {
     if (
-      typeof seq === "number" &&
-      Number.isInteger(seq) &&
-      seq >= block.startSeq &&
-      seq <= block.endSeq
+      message.contentType === "tool-call" &&
+      typeof message.toolCallId === "string" &&
+      message.toolCallId.length > 0 &&
+      message.toolName === "compress"
     ) {
       return true;
     }
@@ -51,6 +66,9 @@ export function syncBlocks(
     if (typeof message.id === "string") presentBases.add(baseIdOf(message.id));
   }
   const deactivated: string[] = [];
+  // 2026-12-04: a visible compress exchange ⇒ a fresh fold whose carriers are
+  // being stripped this turn ⇒ exempt the presence deactivation below.
+  const freshFold = hasVisibleCompressCall(messages);
   // Deep-clone (not just `{...state}`) so the caller's input state is never
   // mutated: processTurn stamps `state.nudge.*` and reassigns `messageRefs`,
   // and block sub-arrays must not alias the input. Previously nudge/stats/
@@ -187,7 +205,12 @@ export function syncBlocks(
       block.effectiveMessageIds.some((id) => presentBases.has(baseIdOf(id))) ||
       presentIds.has(summaryMessageId(block.blockId)) ||
       blockSeqPresent(block, messages);
-    if (!stillPresent) {
+    // 2026-12-04: while a compress exchange is visible (freshFold) the server
+    // strips that turn's carriers, so a freshly-folded block's presence signals
+    // are transiently absent — deactivating it would break decompress on a fold
+    // the user can still see. Gate the deactivation on NOT being a fresh fold;
+    // host truncation (no visible exchange) still deactivates (truncation-fork).
+    if (!stillPresent && !freshFold) {
       block.active = false;
       deactivated.push(block.blockId);
     }

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import type { PinRecord } from "./update-pin.js";
 
 // The proxy's own identity, read from package.json at runtime — works in both
 // dev (tsx: src/version.ts → ../package.json) and bundled (tsup: dist/*.js →
@@ -25,16 +26,52 @@ function readPkgField(field: string, fallback: string): string {
 export const VERSION = readPkgField("version", "dev");
 export const PACKAGE_NAME = readPkgField("name", "billion-context");
 
-// Which git commit this running code was built from. Display-only (never used
-// for update decisions — the updater compares package.json semver).
-// Resolution order:
+// #8131 / KDD #26: the package root as seen from an arbitrary importing
+// module. Walks UP from that file until package.json appears (bounded)
+// instead of assuming a fixed depth. Why not ".." like before: shared code
+// now bundles into dist/chunks/*.js — one level deeper than the flat
+// single-file entries every fixed-depth `dirname(here)/..` formula was
+// written for (dist/agent/*.js needed the same treatment historically — see
+// readPkgField's ".."/"../.." pair). Dev checkouts land at the repo root,
+// which also carries package.json, so tsx runs resolve identically.
+export function packageRootFrom(fromUrl: string): string {
+    let dir = path.dirname(fileURLToPath(fromUrl));
+    for (let hops = 0; hops < 4; hops++) {
+        try {
+            readFileSync(path.join(dir, "package.json"));
+            return dir;
+        } catch {
+            dir = path.dirname(dir);
+        }
+    }
+    // Unreachable for real layouts (dist/* ≤ 2 hops, src/ 1 hop); keep the
+    // old answer as the last resort so callers still get a deterministic
+    // path instead of throwing.
+    return path.resolve(path.dirname(fileURLToPath(fromUrl)), "..");
+}
+
+// Provenance of this running code. Display-only (never used for update
+// decisions — the updater compares package.json semver). Resolution order:
 //   1. bundled (dist/*.js): dist/build-info.json, stamped by
 //      scripts/write-build-info.mjs at build time and shipped in the tarball —
 //      identifies the BUILD, which is exactly what "which code is running"
 //      means for a published/global install;
-//   2. dev (src/version.ts under tsx): ask git directly — identifies the
-//      CHECKOUT, which is what a dev session wants;
+//   2. dev (src/version.ts under tsx): derive the same shape live from git —
+//      identifies the CHECKOUT, which is what a dev session wants;
 //   3. "unknown" when neither exists.
+// Stamps written before this module gained builtAt/source simply lack those
+// fields (older installs) — they stay optional.
+interface BuildInfo {
+    /** 8-hex commit of the build (matches the shas `bili install` logs); "unknown" when unstamped. */
+    commit: string;
+    /** Data channel the build was stamped with: "main" (published CI build), "dev" (local), or a CI-named lane. */
+    channel: string;
+    /** ISO time the build ran; absent on pre-timestamp stamps and source-tree runs. */
+    builtAt?: string;
+    /** Source ref for source builds (branch/tag/PR ref); absent for npm tarballs. */
+    source?: { kind: "git"; ref: string };
+}
+
 /** #2441: exec options for the git build-commit fallback below (dev checkouts
  *  / dist without build-info.json). A host that owns no console (dsh desktop /
  *  Electron) makes Windows allocate a NEW console window for any unhidden
@@ -50,45 +87,99 @@ export function gitFallbackExecOptions(): { encoding: BufferEncoding; timeout: n
     return { encoding: "utf8", timeout: 10_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] };
 }
 
-let cachedCommit: string | undefined;
-function resolveBuildCommit(): string {
-    if (cachedCommit !== undefined) return cachedCommit;
+/** Shape-check a stamp's source field; malformed sources are dropped (the
+ *  stamp may predate them or be hand-edited). */
+export function parseBuildSource(v: unknown): { kind: "git"; ref: string } | undefined {
+    if (!v || typeof v !== "object") return undefined;
+    const s = v as { kind?: unknown; ref?: unknown };
+    if (s.kind !== "git" || typeof s.ref !== "string" || !/^[\w./-]+$/.test(s.ref)) return undefined;
+    return { kind: "git", ref: s.ref };
+}
+
+let cachedInfo: BuildInfo | undefined;
+function resolveBuildInfo(): BuildInfo {
+    if (cachedInfo !== undefined) return cachedInfo;
     const here = fileURLToPath(import.meta.url);
-    const fromSrc = path.basename(path.dirname(here)) === "src";
-    if (!fromSrc) {
+    const hereDir = path.dirname(here);
+    if (path.basename(hereDir) !== "src") {
         // The stamp lives at dist/build-info.json; subdirectory bundles
         // (dist/agent/*.js) sit one level below it — check both levels.
-        for (const dir of [path.dirname(here), path.dirname(path.dirname(here))]) {
+        for (const dir of [hereDir, path.dirname(hereDir)]) {
             try {
-                const commit = (JSON.parse(readFileSync(path.join(dir, "build-info.json"), "utf8")) as { commit?: unknown }).commit;
-                if (typeof commit === "string" && commit) return (cachedCommit = commit);
+                const raw = JSON.parse(readFileSync(path.join(dir, "build-info.json"), "utf8")) as { commit?: unknown; channel?: unknown; builtAt?: unknown; source?: unknown };
+                const commit = raw.commit;
+                if (typeof commit === "string" && commit) {
+                    return (cachedInfo = {
+                        commit,
+                        channel: typeof raw.channel === "string" && raw.channel ? raw.channel : "dev",
+                        builtAt: typeof raw.builtAt === "string" && raw.builtAt ? raw.builtAt : undefined,
+                        source: parseBuildSource(raw.source),
+                    });
+                }
             } catch {
                 // next candidate, then fall through to git, then unknown
             }
         }
     }
     try {
-        const root = path.dirname(path.dirname(here));
-        const run = (args: string[]): string =>
-            execFileSync("git", args, { ...gitFallbackExecOptions(), cwd: root }).trim();
-        const commit = run(["rev-parse", "--short", "HEAD"]);
-        if (/^[0-9a-f]{7,12}$/.test(commit)) {
+        const root = path.dirname(hereDir);
+        const run = (args: string[]): string | undefined => {
             try {
-                const dirty = run(["status", "--porcelain"]);
-                return (cachedCommit = dirty ? `${commit}-dirty` : commit);
+                const out = execFileSync("git", args, { ...gitFallbackExecOptions(), cwd: root }).trim();
+                return out.length > 0 ? out : undefined;
             } catch {
-                return (cachedCommit = commit);
+                return undefined;
             }
+        };
+        const head = run(["rev-parse", "HEAD"]);
+        if (head && /^[0-9a-f]{40}$/i.test(head)) {
+            const dirty = run(["status", "--porcelain"]) !== undefined;
+            const ref = run(["describe", "--tags", "--exact-match", "HEAD"]) ?? run(["branch", "--show-current"]);
+            const info: BuildInfo = {
+                commit: head.slice(0, 8) + (dirty ? "-dirty" : ""),
+                channel: "dev",
+            };
+            if (ref) info.source = { kind: "git", ref };
+            return (cachedInfo = info);
         }
     } catch {
         // no git / not a checkout
     }
-    return (cachedCommit = "unknown");
+    return (cachedInfo = { commit: "unknown", channel: "dev" });
 }
 
-export const BUILD_COMMIT = resolveBuildCommit();
+export const BUILD_INFO: BuildInfo = resolveBuildInfo();
+export const BUILD_COMMIT: string = BUILD_INFO.commit;
 
 /** "0.1.187 (8f9faf9e)" — the human-facing form for banners and panels. */
 export function versionWithCommit(): string {
     return `${VERSION} (${BUILD_COMMIT})`;
+}
+
+/** The "built …" line for `bili --version`: build time plus the source ref
+ *  for source builds. undefined when no build event is known (source-tree run,
+ *  or a stamp written before timestamps existed). */
+export function buildLine(info: BuildInfo): string | undefined {
+    if (!info.builtAt) return undefined;
+    const src = info.source ? ` from git ${info.source.ref}` : "";
+    return `built ${info.builtAt}${src}`;
+}
+
+/** Where this copy came from — the answer to "how was bili installed":
+ *  - a pin whose source matches this version → `bili install` of a GitHub ref
+ *    (the pin IS the install record; a plain npm tarball's stamp cannot know
+ *    its ref);
+ *  - otherwise the stamp: channel "main" = published via npm, "dev" = local
+ *    source build; a git-source stamp (no pin) still names the ref.
+ *  A pin for ANOTHER version is ignored — it describes a different install. */
+export function describeChannel(version: string, info: BuildInfo, pin: PinRecord | null | undefined): string | undefined {
+    const thisPin = pin && pin.version === version ? pin : null;
+    let base: string;
+    if (thisPin?.source) base = `git source (bili install ${thisPin.source.ref} @ ${thisPin.source.sha.slice(0, 8)})`;
+    else if (info.channel === "dev" && info.source) base = `git source (built from git ${info.source.ref})`;
+    else if (info.channel === "main") base = "npm registry (billion-context)";
+    else if (info.channel === "dev") base = "source build (not from npm)";
+    else base = `channel "${info.channel}" (unrecognized)`;
+    if (thisPin && !thisPin.source) base += " — manually pinned (bili pin)";
+    return base;
 }

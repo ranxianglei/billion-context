@@ -41,7 +41,6 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { rmrf } from "./tmp-rm.ts";
 import { buildAbsorbSystemPrompt, ABSORB_TOOL_NAME } from "../src/compress-tool.ts";
 import { GENERATION_BOUNDARY_NOTE } from "../src/generation-boundary.ts";
-import { RESPONSES_SYSTEM_SECTION_SEPARATOR } from "../src/responses-system-sections.ts";
 
 type Item = Record<string, unknown>;
 type Wire = "responses" | "chat" | "anthropic" | "google";
@@ -71,6 +70,62 @@ function parseRefIds(body: string): string[] {
     while ((m = re.exec(body)) !== null) ids.push(m[1]!);
     return ids;
 }
+
+/** Refs carried by the CONVERSATION region only. System/instruction text
+ *  cites an example ref (kernel-prompt sample, m00175-style) that is not a
+ *  conversation message; counting it would tie the trigger's arithmetic to
+ *  prompt wording. The proxy's prompt injection also rides INSIDE the
+ *  conversation array on some wires (responses: an injected role-"developer"
+ *  item, prepare-responses.ts), so system/developer-role items are dropped
+ *  regardless of wire. Per-wire conversation slot: */
+function conversationRefs(wire: Wire, body: string): string[] {
+    const p = JSON.parse(body) as Item;
+    const notInjected = (m: Item): boolean => {
+        const r = m.role;
+        return r !== "system" && r !== "developer";
+    };
+    let conversation: unknown;
+    switch (wire) {
+        case "responses": conversation = asArr(p.input).filter(notInjected); break;
+        case "chat": conversation = asArr(p.messages).filter(notInjected); break;
+        case "anthropic": conversation = asArr(p.messages).filter(notInjected); break;
+        case "google": conversation = asArr(p.contents).filter(notInjected); break;
+    }
+    return parseRefIds(JSON.stringify(conversation));
+}
+
+/** Fold-trigger depth gate, counted in CONVERSATION BYTES above the first
+ *  request's size — deliberately NOT in refs. Refs per turn change with the
+ *  tagging config (tool-result tagging #8523 moved them), while every wire
+ *  here grows by the same FILLER payload per turn; the protected zone is a
+ *  TOKEN window (kernel: trailing ~5000 tokens + last-3-exchanges rules), so
+ *  the fold point must be gated on payload depth, never on tag density.
+ *  27000 bytes ≈ one extra full user turn of filler beyond the first body:
+ *  enough history that the OLDEST visible ref (the pinned opening user
+ *  message, ~6.4K chars) sits fully outside the zone, so a head-anchored
+ *  demand always has a foldable head. A too-low gate only costs one turn
+ *  (the kernel answers no-op); a too-high gate cannot loop. */
+const MIN_CONV_BYTES_BEYOND_FIRST = 27_000;
+
+/** Minimum live conversation refs before a demand (the default range ends at
+ *  refs[length-6], so a handful must exist). */
+const MIN_LIVE_REFS = 8;
+
+/** Pacing: a demand needs the live refs to regrow this many past the count
+ *  seen when the newest fold receipt was absorbed. A fold consumes ≥1 ref, so
+ *  the round-2 body (refs lower than pre-fold) can never immediately re-fire
+ *  the trigger — one fold per growth cycle, gapless or not. */
+const REFS_REGROW = 6;
+
+/** Plan ops address a demand RELATIVE to the fold state, never by view index
+ *  — view indices drift with ref-tagging density (#8523), relative anchors do
+ *  not. "superset": re-anchor at refs[0] (the pinned opening message) and
+ *  extend to the newest ref — overlaps the newest block INCLUDING its start,
+ *  so the kernel merges and REPLACES that summary. "partial": start INSIDE
+ *  the newest block (its second folded ref; consumed refs still resolve
+ *  kernel-side) and extend to the newest ref — overlaps without covering the
+ *  start, so both summaries COEXIST. */
+type PlanOp = "superset" | "partial";
 
 /** Normalized comparable element list for one outbound body, per wire. */
 function normOf(wire: Wire, p: Item): unknown[] {
@@ -164,11 +219,18 @@ function checkFoldTransition(pre: unknown[], r2: unknown[], next: unknown[], lab
 function runChecks(wire: Wire, bodies: string[]): void {
     const lists = bodies.map((b) => normOf(wire, JSON.parse(b) as Item));
     const r2All = lists.map((_, i) => i).filter((i) => isRound2Body(wire, JSON.parse(bodies[i]!) as Item));
+    // Run heads (first body of each consecutive round-2 run): one per fold cycle,
+    // used for the fold-transition checks below.
     const r2Idxs = r2All.filter((i) => i > 0 && !r2All.includes(i - 1));
     assert.ok(r2Idxs.length >= 2, `${wire}: expected >= 2 compress cycles, got ${r2All.length} (multi-fold coverage)`);
-    const r2set = new Set(r2Idxs);
+    // Growth checks must not straddle a fold boundary: skip any body adjacent to a
+    // round-2 re-request, not just the run head. When denser ref tags push the
+    // compress trigger into CONSECUTIVE round-2 runs, the run tail is also a fold
+    // artifact — comparing it to the next client turn is a legitimate history
+    // rewrite, not a plain-growth violation (#8523 review HIGH-1).
+    const r2AllSet = new Set(r2All);
     for (let i = 1; i < lists.length; i++) {
-        if (r2set.has(i) || r2set.has(i - 1)) continue;
+        if (r2AllSet.has(i) || r2AllSet.has(i - 1)) continue;
         checkGrowthStable(lists[i - 1]!, lists[i]!, `${wire} req#${i - 1}->req#${i}`);
     }
     for (const i of r2Idxs) {
@@ -187,21 +249,80 @@ function closeServer(s: http.Server | undefined): Promise<void> {
     }) : Promise.resolve();
 }
 
-/** Shared fold trigger: demand compression once the payload is big enough and
- *  refs are plentiful, throttled so consecutive demands cannot stack. */
-function makeCompressTrigger(threshold: number, plan?: Array<number | undefined>, gapless?: boolean): { calls: () => number; should: (body: string) => boolean; args: (refs: string[]) => string } {
+const refNum = (r: string): number => Number(r.slice(1));
+
+/** Shared fold trigger. Demands are HEAD-ANCHORED and gated on payload depth,
+ *  never on ref-tag density or tail position (#8523):
+ *  - depth gate: body bytes must exceed the FIRST body's bytes by
+ *    MIN_CONV_BYTES_BEYOND_FIRST, so the opening user message (the oldest
+ *    possible head, kernel-pinned across folds) sits fully outside the
+ *    kernel's protected zone (trailing ~5000 tokens + recent-exchange rules)
+ *    and every demand has a foldable head — a tail-anchored demand no-ops
+ *    once tagging moves the fire point onto a shorter history.
+ *  - pacing: a fold consumes refs, so the round-2 body (lower ref count) can
+ *    never immediately re-fire; REFS_REGROW further spaces demands by growth.
+ *  - receipt absorption: the kernel's success receipt names the folded range
+ *    and the protected messages EXCLUDED from it; the trigger learns those
+ *    into `covered` so the next head anchor starts AFTER the previous fold's
+ *    frontier (each demand folds a fresh, disjoint region — summaries
+ *    accumulate instead of refolding the same block).
+ *  plan[i] shapes demand #i+1 relative to the fold state, never by view
+ *  index (indices drift with tagging density):
+ *    "superset" — refs[0]..newest: overlaps the newest block INCLUDING its
+ *                 start, so the kernel merges and REPLACES its summary (the
+ *                 old range string is gone from the wire, the new wide one
+ *                 is on it);
+ *    "partial"  — second-folded-ref-of-newest-block..newest: overlaps that
+ *                 block WITHOUT covering its start, so both summaries
+ *                 coexist (falls back to the head anchor if impossible);
+ *    undefined  — default head-anchored range. */
+function makeCompressTrigger(threshold: number, plan?: Array<PlanOp | undefined>, gapless?: boolean, convRefsOf: (body: string) => string[] = parseRefIds): { calls: () => number; should: (body: string) => boolean; args: (refs: string[]) => string } {
     let lastDemandBytes = Infinity;
     let sinceDemand = 99;
     let calls = 0;
-    let firstViewRefs: string[] | undefined;
+    let firstBodyBytes: number | undefined;
+    const covered = new Set<string>();
+    const absorbedReceipts = new Set<string>();
+    let lastFoldRefs = 0;
+    let lastFolded: string[] = [];
+    let lastDemand: { start: string; end: string; refsIn: string[] } | undefined;
     return {
         calls: () => calls,
         should(body: string): boolean {
             const bytes = Buffer.byteLength(body);
-            const refs = parseRefIds(body);
-            if (firstViewRefs === undefined && refs.length >= 12) firstViewRefs = refs;
+            firstBodyBytes ??= bytes;
+            const refs = convRefsOf(body);
+            // Absorb fold receipts (idempotent): "[Compressed mX–mY → … Excluded
+            // N protected message(s) mZ, …]" marks the demanded refs minus the
+            // excluded ones as covered; the pacing floor follows the FIRST
+            // absorption only (receipts persist in history — refreshing the
+            // floor on every body would block all later demands).
+            for (const m of body.matchAll(/\[Compressed (m\d+)\u2013(m\d+)/g)) {
+                const key = `${m[1]}..${m[2]}`;
+                if (absorbedReceipts.has(key)) continue;
+                absorbedReceipts.add(key);
+                const tail = body.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 600);
+                const ex = tail.match(/Excluded \d+ protected message\(s\) ((?:m\d+)(?:, m\d+)*)/);
+                const excluded = new Set(ex ? ex[1].split(", ") : []);
+                const folded: string[] = [];
+                if (lastDemand) for (const r of lastDemand.refsIn) if (!excluded.has(r)) { covered.add(r); folded.push(r); }
+                if (folded.length > 0) lastFolded = folded;
+                lastFoldRefs = refs.length;
+            }
+            // Defensive: a no-op receipt (should not happen — the depth gate
+            // keeps the head outside the zone) still paces retries instead of
+            // spinning on the same doomed range in gapless mode.
+            for (const m of body.matchAll(/\[Compression no-op/g)) {
+                const win = body.slice(m.index ?? 0, (m.index ?? 0) + 300);
+                const rng = win.match(/Range (m\d+)\.\.(m\d+)/);
+                const key = `noop:${rng ? `${rng[1]}..${rng[2]}` : (m.index ?? 0)}`;
+                if (absorbedReceipts.has(key)) continue;
+                absorbedReceipts.add(key);
+                lastFoldRefs = refs.length;
+            }
             const noShrinkAfterDemand = !gapless && sinceDemand <= 2 && bytes >= lastDemandBytes * 0.9;
-            if (bytes > threshold && refs.length >= 12 && !noShrinkAfterDemand) {
+            const regrowFloor = Math.max(MIN_LIVE_REFS, lastFoldRefs + REFS_REGROW);
+            if (bytes > threshold && bytes >= firstBodyBytes + MIN_CONV_BYTES_BEYOND_FIRST && refs.length >= regrowFloor && !noShrinkAfterDemand) {
                 lastDemandBytes = bytes;
                 sinceDemand = 0;
                 calls++;
@@ -211,12 +332,20 @@ function makeCompressTrigger(threshold: number, plan?: Array<number | undefined>
             return false;
         },
         args(refs: string[]): string {
-            const planned = plan?.[calls - 1];
-            const view = firstViewRefs ?? refs;
-            // planned number: index into the PRE-FOLD view -> swallowing ranges
-            // (superset / partial overlap); default: tail range of current view.
-            const start = typeof planned === "number" ? (view[planned] ?? refs[2]!) : refs[2]!;
-            const end = refs[refs.length - 6]!;
+            const op = plan?.[calls - 1];
+            const head = refs.find((r) => !covered.has(r)) ?? refs[0]!;
+            let start: string;
+            let end: string;
+            if (op === "superset") { start = refs[0]!; end = refs[refs.length - 1]!; }
+            // "partial": start INSIDE the newest block (its second folded ref —
+            // consumed refs still resolve kernel-side) and extend to the newest
+            // ref, so the fold overlaps the block without covering its start:
+            // the kernel keeps both summaries (master ground truth: demand
+            // m7..m15 over block m2..m8 → coexist). Falls back to the head
+            // anchor when the newest block folded fewer than two refs.
+            else if (op === "partial" && lastFolded.length > 1) { start = lastFolded[1]!; end = refs[refs.length - 1]!; }
+            else { start = head; end = refs[refs.length - 6]!; }
+            lastDemand = { start, end, refsIn: refs.filter((r) => refNum(r) >= refNum(start) && refNum(r) <= refNum(end)) };
             return JSON.stringify({
                 content: [{
                     startId: start,
@@ -246,7 +375,7 @@ function startUpstream(wire: Wire, captured: string[], trigger: ReturnType<typeo
             const idx = captured.length;
             const label = replyLabel(body);
             const reply = `Reply Turn ${label}: done. ` + FILLER(Number(label), 0.2);
-            const compressArgs = trigger.should(body) ? trigger.args(parseRefIds(body)) : undefined;
+            const compressArgs = trigger.should(body) ? trigger.args(conversationRefs(wire, body)) : undefined;
             switch (wire) {
                 case "responses": {
                     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -401,13 +530,13 @@ function extractReply(wire: Wire, raw: string): string {
 /** Drives a growing conversation on one wire until >= 2 folds happened and at
  *  least 3 plain turns followed the last fold. Returns the captured upstream
  *  bodies in arrival order. */
-async function driveWire(wire: Wire, sessionId: string, model: string, ctx: number, opts?: { plan?: Array<number | undefined>; gapless?: boolean; generationBoundary?: boolean; sections?: boolean }): Promise<string[]> {
+async function driveWire(wire: Wire, sessionId: string, model: string, ctx: number, opts?: { plan?: Array<PlanOp | undefined>; gapless?: boolean; generationBoundary?: boolean; sections?: boolean }): Promise<string[]> {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `cf-${wire}-`));
     const prevXdg = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = tmp;
     delete process.env.ACP_DUMP_BODY;
     const captured: string[] = [];
-    const trigger = makeCompressTrigger(THRESHOLD, opts?.plan, opts?.gapless);
+    const trigger = makeCompressTrigger(THRESHOLD, opts?.plan, opts?.gapless, (body) => conversationRefs(wire, body));
     let upstream: http.Server | undefined;
     let proxy: http.Server | undefined;
     try {
@@ -415,7 +544,7 @@ async function driveWire(wire: Wire, sessionId: string, model: string, ctx: numb
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const options = proxyOptions(upstreamPort, model, ctx);
         if (opts?.sections) {
@@ -555,11 +684,15 @@ test("cache-friendly proxy (google wire): growth append-stable, folds keep the a
 //   S3 back-to-back tails — every later summary survives every later round-2
 //      and normal turn (monotone accumulation, zero drops).
 test("cache-friendly proxy (anthropic swallow/back-to-back): superset replaces, partial coexists, tails never drop", { timeout: 120_000 }, async () => {
-    // plan: demand1 = tail; demand2 = view[2] (superset swallow of fold 1);
-    // demand3 = view[5] (partial overlap inside fold 2); demands 4+ = tails,
-    // gapless so they fire back-to-back while prior tool pairs still ride the
-    // resent history.
-    const bodies = await driveWire("anthropic", "cf-swallow-anth", "claude-swallow-1", 40 * 1024, { plan: [undefined, 2, 5], gapless: true });
+    // plan: demand1 = default head-anchored range; demand2 = "superset" (same
+    // start, end extended to the newest ref — covers fold 1 entirely, so its
+    // summary is replaced); demand3 = "partial" (starts INSIDE fold 2's region
+    // — its second folded ref — without covering fold 2's start, so both
+    // coexist); demands 4+ = defaults. Ops are relative to the fold state,
+    // never view indices (those drift with ref-tagging density, #8523).
+    // Gapless so consecutive demands are not throttled while prior tool pairs
+    // still ride the resent history.
+    const bodies = await driveWire("anthropic", "cf-swallow-anth", "claude-swallow-1", 40 * 1024, { plan: [undefined, "superset", "partial"], gapless: true });
     const lists = bodies.map((b) => normOf("anthropic", JSON.parse(b) as Item));
     const r2All = bodies.map((b, i) => i).filter((i) => isRound2Body("anthropic", JSON.parse(bodies[i]!) as Item));
     const r2Idxs = r2All.filter((i) => i > 0 && !r2All.includes(i - 1));
@@ -591,10 +724,11 @@ test("cache-friendly proxy (anthropic swallow/back-to-back): superset replaces, 
     }
 });
 
-// #6922: these runs have no prefix-refresh feature: the standing developer
-// bytes must survive ordinary -> compress re-request (round-2) -> ordinary
-// transitions on their own. The round-2 rebuild (relay.ts) and the steady
-// prepare path (prepare-responses.ts) now share joinResponsesSystemSections,
+// #6922/#9376: these runs have no prefix-refresh feature: the standing
+// developer bytes must survive ordinary -> compress re-request (round-2) ->
+// ordinary transitions on their own. #9376 made the flow table the sole
+// system-head authority — every render emits the table's flat string as-is
+// ("\n\n"-joined sections; the historical "---" section divider is gone),
 // so the developer item must be BYTE-identical across every fold — pinned
 // here per fold cycle and across the whole session.
 for (const sections of [false, true]) test(`Responses generation-boundary developer stays byte-identical across folds (sections=${sections})`, { timeout: 120_000 }, async () => {
@@ -605,13 +739,13 @@ for (const sections of [false, true]) test(`Responses generation-boundary develo
     assert.ok(first, "real Responses encoder emitted the developer head");
     assert.ok(JSON.stringify(first).includes(JSON.stringify(GENERATION_BOUNDARY_NOTE).slice(1, -1)), "standing note was actually detected");
     const content = typeof first.content === "string" ? first.content : asArr(first.content).map(part => part.text).join("");
-    assert.ok(content.includes(`repo at /workspace.${RESPONSES_SYSTEM_SECTION_SEPARATOR}Additional client instructions.`), "client sections use the shared section separator");
+    assert.ok(content.includes("repo at /workspace.\n\nAdditional client instructions."), "client sections join on the flat table-head separator (#9376)");
     const noteAt = content.indexOf(GENERATION_BOUNDARY_NOTE);
-    assert.equal(content.slice(noteAt - RESPONSES_SYSTEM_SECTION_SEPARATOR.length, noteAt), RESPONSES_SYSTEM_SECTION_SEPARATOR, "generation note sits on the shared section separator");
+    assert.equal(content.slice(noteAt - 2, noteAt), "\n\n", "generation note sits on the flat join (#9376)");
     if (sections) {
         assert.ok(JSON.stringify(first).includes("[ACP absorb]"), "absorb section enabled");
         assert.ok(JSON.stringify(first).includes("BLOCK-LIFECYCLE MANAGEMENT"), "block-ops section enabled");
-        assert.ok(content.endsWith([GENERATION_BOUNDARY_NOTE, buildAbsorbSystemPrompt(ABSORB_TOOL_NAME), buildBlockOpsSystemPrompt("function")].join(RESPONSES_SYSTEM_SECTION_SEPARATOR)), "generation, absorb and block-ops sections sit on exactly the shared separator");
+        assert.ok(content.endsWith([GENERATION_BOUNDARY_NOTE, buildAbsorbSystemPrompt(ABSORB_TOOL_NAME), buildBlockOpsSystemPrompt("function")].join("\n\n")), "generation, absorb and block-ops sections sit on the flat table-head join (#9376)");
     }
     for (const body of parsed) assert.deepEqual(developer(body), first, "complete developer item must remain identical, including separators (steady AND round-2)");
     runChecks("responses", bodies);

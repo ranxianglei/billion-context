@@ -5,7 +5,7 @@
  * diagnostic blob (environment facts + host client versions + sanitized bili
  * config + one topic-specific section) plus a prefilled GitHub issue link, so
  * any future warning can offer "copy diagnostics / report on GitHub" without
- * inventing its own plumbing. Consumers (one topic each): the SQLite legacy-only
+ * inventing its own plumbing. Consumers (one topic each): the SQLite unified-storage
  * degradation banner (`storage-legacy-only`), the snapshot-render shadow banner
  * (`snapshot-shadow`, #3756 follow-up), the compression-conflict banner
  * (`conflict-banner`, #3235), and the takeover-attribution banner
@@ -359,7 +359,7 @@ interface TopicDef {
 
 const TOPICS: Record<string, TopicDef> = {
     "storage-legacy-only": {
-        title: () => `SQLite unified storage degraded to legacy-only (bili v${VERSION}, node ${process.version}, ${process.platform}-${process.arch})`,
+        title: () => `SQLite unified storage degraded — running without the unified store (bili v${VERSION}, node ${process.version}, ${process.platform}-${process.arch})`,
         section: (ctx) => [
             ...(ctx.unreadableLogs.length > 0
                 ? [`(INCOMPLETE: ${ctx.unreadableLogs.length} log generation(s) could not be read — the storage tail below covers only the readable ones)`]

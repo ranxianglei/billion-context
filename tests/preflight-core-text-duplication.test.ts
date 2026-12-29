@@ -42,7 +42,7 @@ test("#4079 describe handles an empty core", () => {
 
 // Review of #4290: under the default render strategy the kernel prepends a
 // UNIQUE ref tag to every message — identical content must still collapse.
-const acpTag = (ref: string, body: string) => `\x3cacp tokens="25" type="user"\x3e${ref}\x3c/acp\x3e\n${body}`;
+const acpTag = (ref: string, body: string) => `\x3cacp dir="req" tokens="25" type="user"\x3e${ref}\x3c/acp\x3e\n${body}`;
 
 test("#4079 identical content under different rendered ACP ref tags still collapses", () => {
     const d = measureCoreTextDuplication([core(1, acpTag("m00001", BLOB)), core(2, acpTag("m00002", BLOB)), core(3, acpTag("m00003", "y".repeat(50)))]);
@@ -53,7 +53,7 @@ test("#4079 identical content under different rendered ACP ref tags still collap
 });
 
 test("#4079 near-miss tag-shaped text is NOT stripped (strict shape gate)", () => {
-    const fake = `\x3cacp tokens="25" type="user"\x3efake-ref\x3c/acp\x3e\n`;
+    const fake = `\x3cacp dir="req" tokens="25" type="user"\x3efake-ref\x3c/acp\x3e\n`;
     const d = measureCoreTextDuplication([core(1, fake + BLOB), core(2, fake + BLOB)]);
     assert.equal(d.distinctTexts, 1, "identical near-miss texts still group together");
     assert.equal(d.totalBytes, 2 * (fake.length + BLOB.length), "unstripped bytes stay counted");
@@ -71,7 +71,7 @@ test("#4079 a leading newline before the rendered tag still collapses (renderer 
 });
 
 test("#4079 an extra renderer attr still collapses (attr set belongs to the renderer)", () => {
-    const withAttr = (ref: string) => `\n\x3cacp tokens="25" type="user" origin="render"\x3e${ref}\x3c/acp\x3e\n${BLOB}`;
+    const withAttr = (ref: string) => `\n\x3cacp dir="req" tokens="25" type="user" origin="render"\x3e${ref}\x3c/acp\x3e\n${BLOB}`;
     const d = measureCoreTextDuplication([core(1, withAttr("m00001")), core(2, withAttr("m00002"))]);
     assert.equal(d.distinctTexts, 1, "different refs under a wider attr set are still one content");
     assert.equal(d.uniqueBytes, 100);
@@ -79,7 +79,7 @@ test("#4079 an extra renderer attr still collapses (attr set belongs to the rend
 
 test("#4079 an acp-shaped tag that is NOT refs-only is left alone", () => {
     // Prose wearing tags (#1720): the close is there, the body is not a ref.
-    const prose = (n: number) => `<acp tokens="9" type="user">some prose ${n}</acp>\n${BLOB}`;
+    const prose = (n: number) => `<acp dir="req" tokens="9" type="user">some prose ${n}</acp>\n${BLOB}`;
     const d = measureCoreTextDuplication([core(1, prose(1)), core(2, prose(2))]);
     assert.equal(d.distinctTexts, 2);
 });

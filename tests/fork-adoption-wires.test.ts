@@ -1,3 +1,9 @@
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite exercises the legacy
+// lane, so it pins the plane OFF (the plane-ON refusal surface is pinned by
+// tests/egress-identity-required.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -401,7 +407,7 @@ function googleDriver(): WireDriver<GoogleContent> {
  *  follow-up reconcile → parent untouched. */
 async function runForkScenario<M>(driver: WireDriver<M>): Promise<{ parentBlockIds: string[]; childBlockIds: string[]; childBlocks: number; childContents: number; lineage: string | undefined }> {
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const rig = await driver.setup();
     const preExisting = new Set(listSessions().map((s) => s.id));
@@ -491,7 +497,7 @@ test("anonymous fork adopts the parent's compression blocks on the google wire (
  *  mirrors fork-adoption.test.ts's off test. */
 test("forkAdoption disabled leaves the responses fork at zero compression state", { timeout: 120_000 }, async () => {
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // Sibling scenarios above leave adopted forked children in the process-wide
     // session table (#2806 review): the assertion below scans EVERY forked

@@ -89,12 +89,43 @@ export function __setMessageIdSaltForTests(salt: string | null): void {
     idSalt = salt;
 }
 
+/** #8949 (retires the #8781 transport placeholder) — egress-plane row identity
+ *  is the flow rid, never a content hash and never a codec-minted placeholder.
+ *
+ * On the egress plane a row's stable identity is the flow-assigned rid
+ * (serialized as `r<rid>` once the host stamps it). So when `egressPlaneOn` is
+ * set the codec mints NO id at all: it returns "" (the kernel's "no identity
+ * yet" marker — `assignRefs` skips id-less rows, and KDD #1's order ladder is
+ * the identity path for them), and the host's ingress leg (`ingressEgressRows`
+ * → `withServerRowId`) stamps every row `r<rid>` with the rid it dispatches.
+ * The old #8781 `acp_flow` placeholder existed only to keep the pre-rid window
+ * crash-free; #8949 closes that window by making the empty id legal end to
+ * end: a row whose stamp never happens (e.g. the egress store is unavailable)
+ * now reaches the kernel as "" and simply carries no ref this turn, instead
+ * of tripping the refs tripwire and failing the whole request. Client-
+ * supplied ids still win via the normal msgid-pin path.
+ *
+ * Off the egress plane behaviour is unchanged: content-addressed `h_` ids,
+ * because those lanes have no rid to defer to.
+ */
+
+/** Matches the LEGACY `acp_flow` positional placeholder shape (#8781, minted
+ *  by `deriveCanonicalMessageId` under `egressPlaneOn` until #8949 retired
+ *  it). Host-side code uses this to recognise and demote/repair rows written
+ *  by pre-retirement builds (stored bytes, fold-state anchors, the migration
+ *  backstop in egress-record); new rows never carry it. It must never match a
+ *  client id — no host mints the `acp_flow` shape. */
+export const FLOW_PLACEHOLDER_RE = /^acp_flow(?:_\d+)?$/;
+
 export function deriveCanonicalMessageId(
   role: string,
   contentType: string,
   text: string,
-  options: { toolName?: string; mediaFingerprint?: string } = {},
+  options: { toolName?: string; mediaFingerprint?: string; egressPlaneOn?: boolean } = {},
 ): string {
+  // #8949: on the plane the host stamps `r<rid>` at ingress — the codec
+  // mints no id ("" = no identity yet; see the doc above FLOW_PLACEHOLDER_RE).
+  if (options.egressPlaneOn) return "";
   const seed =
     `${idSalt ? idSalt + "|" : ""}${role}|${contentType}||${options.toolName ?? ""}|${text}` +
     (options.mediaFingerprint !== undefined ? `|${options.mediaFingerprint}` : "");

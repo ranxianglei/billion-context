@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import { responsesToCoreWithToolImages, coreToResponsesWithToolImages } from "../src/responses-tool-output.js";
-import { shedWireImages } from "../src/egress-shed.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -338,7 +337,7 @@ test("executeReadOriginalImage: invalid / unknown / evicted refs fail cleanly", 
 // byte-exact and contains no synthetic note messages.
 test("persistence invariant: remembered session view keeps ORIGINAL image bytes while egress sends shrunken (#3400)", async () => {
     const fake = await startFakeUpstream("anthropic");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,
@@ -381,11 +380,11 @@ test("persistence invariant: remembered session view keeps ORIGINAL image bytes 
         assert.equal(res.status, 200);
         await res.text();
 
-        // Egress half: the forwarded body carried the SHRUNKEN image.
+        // Egress half (#9176): the forwarded body carries the ORIGINAL image — image rescale was removed from the egress path.
         const fwdBody = fake.requests[0]?.body as { messages?: Array<{ content?: Array<{ type?: string; source?: { data?: string } }> }> } | undefined;
         const fwdImage = fwdBody?.messages?.flatMap((m) => m.content ?? []).find((c) => c.type === "image");
         assert.ok(fwdImage, "forwarded body carries the image block");
-        assert.notEqual(fwdImage.source?.data, BIG.b64, "egress copy must be downscaled");
+        assert.equal(fwdImage.source?.data, BIG.b64, "egress copy carries the original bytes (#9176: image rescale removed)");
 
         // Storage half: the remembered view keeps the ORIGINAL bytes byte-exact.
         const session = peekSession("wc-persist-pin");
@@ -450,25 +449,6 @@ test("PTC original receipt: Responses steady and rebuilt outputs protect only ma
     }
 });
 
-test("PTC original receipt: byte-shed keeps matching originals but sheds unrelated images", async () => {
-    for (const tail of [0, 9]) {
-        for (const protocol of ["responses", "anthropic"] as const) {
-            const output = protocol === "responses"
-                ? [{ type: "input_text", text: RECEIPT }, responseImage(BIG.b64), responseImage(OTHER)]
-                : [{ type: "text", text: RECEIPT },
-                    { type: "image", source: { type: "base64", media_type: "image/png", data: BIG.b64 } },
-                    { type: "image", source: { type: "base64", media_type: "image/png", data: OTHER } }];
-            const body = protocol === "responses"
-                ? { input: [{ type: "function_call_output", call_id: "ptc", output }, ...Array.from({ length: tail }, () => ({ type: "message", role: "user", content: "padding" }))] }
-                : { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "ptc", content: output }] }, ...Array.from({ length: tail }, () => ({ role: "user", content: "padding" }))] };
-            const result = await shedWireImages(JSON.stringify(body), protocol, 1000);
-            assert.ok(result.body.includes(BIG.b64), "original survives both archiving and forced downscale");
-            assert.ok(!result.body.includes(OTHER), "unrelated image remains eligible for byte-shed");
-            assert.ok(tail ? result.stats.archived > 0 : result.stats.downscaled > 0);
-        }
-    }
-});
-
 test("PTC original receipt: missing, malformed, mismatched and unrelated receipts never exempt", async () => {
     const { ctx } = ctxFor("s-ptc-negative");
     const cases = ["", RECEIPT.replace("v1", "v2"), RECEIPT.slice(0, -1), `${RECEIPT} extra`,
@@ -505,8 +485,6 @@ test("PTC original receipt: missing, malformed, mismatched and unrelated receipt
     const ordinary = [{ type: "function_call_output", call_id: "ordinary", output: [responseImage(BIG.b64)] }];
     const normal = await applyImageRescaleItems(ordinary, ctxFor("s-other-session").ctx) as typeof ordinary;
     assert.ok(normal[0].output[0].image_url !== responseImage(BIG.b64).image_url, "exemption never leaks into encode cache");
-    const shed = await shedWireImages(JSON.stringify({ input: otherOutput }), "responses", 1000);
-    assert.ok(!shed.body.includes(BIG.b64), "byte-shed does not search unrelated outputs or user text for receipts");
 });
 
 test("PTC original receipt: Google-wire tool results protect only matching images", async () => {
@@ -534,17 +512,4 @@ test("PTC original receipt: Google-wire tool results protect only matching image
     };
     const nout = await applyImageRescalePass([neg], ctx);
     assert.notEqual(nout[0], neg, "invalid receipt follows ordinary shrink on the Google wire");
-    for (const tail of [0, 9]) {
-        const entry = { role: "user", parts: [
-            { functionResponse: { name: "ipython", response: {} } },
-            { text: RECEIPT },
-            { inlineData: { mimeType: "image/png", data: BIG.b64 } },
-            { inlineData: { mimeType: "image/png", data: OTHER } },
-        ] };
-        const body = { contents: [entry, ...Array.from({ length: tail }, () => ({ role: "user", parts: [{ text: "padding" }] }))] };
-        const result = await shedWireImages(JSON.stringify(body), "google", 1000);
-        assert.ok(result.body.includes(BIG.b64), "original survives both archiving and forced downscale");
-        assert.ok(!result.body.includes(OTHER), "unrelated image remains eligible for byte-shed");
-        assert.ok(tail ? result.stats.archived > 0 : result.stats.downscaled > 0);
-    }
 });

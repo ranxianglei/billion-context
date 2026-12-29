@@ -36,7 +36,7 @@ function makeCtx(): Ctx {
         session: {
             id: `ext5161-${Math.random().toString(36).slice(2)}`,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -44,7 +44,7 @@ function makeCtx(): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -78,7 +78,7 @@ function withLogCapture<T>(fn: () => T): { result: T; lines: string[] } {
 const ACP_INPUT_LINES = (lines: string[]): string[] => lines.filter((l) => l.includes("[acp-compress-input]"));
 
 test("#5161 external-mode history stays silent: N summary-less compress calls + one new compress logs zero [acp-compress-input] lines", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early setup exchange"], ["assistant", "a".repeat(1000)],

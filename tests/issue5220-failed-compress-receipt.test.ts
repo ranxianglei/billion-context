@@ -65,8 +65,8 @@ function makeCtx(messages: CoreMessage[] = []): {
         session: {
             id: "issue5220-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0 , compressCreditTokens: 0},
+
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -96,7 +96,7 @@ async function drain(
     requestOptions: { url: string; headers: Record<string, string> },
 ): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter(), SYS_PROMPT)) {
+    for await (const chunk of runCompressLoop(stream, ctx, requestBody, requestOptions, createResponsesAdapter())) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

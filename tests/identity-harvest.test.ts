@@ -50,9 +50,11 @@ test("harvest registry: env switch and cohort rollout are INDEPENDENT enablers",
     resetIdentityHarvestForTest();
     let snapshotCalls = 0;
     registerIdentitySource({ id: "gate", matches: () => true, snapshot: () => { snapshotCalls++; return ["a-1", "a-2"]; } });
-    // Nothing enabled at all → inert, no disk access.
-    withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: undefined }, () => {
-        assert.equal(harvestIdentity(ctx()), null, "no env, no rollout → inert (ships off by default)");
+    // #8279 GA: identityChannelHarvest ships percent 100, so the cohort key is
+    // ON by default. "Inert" now requires an EXPLICIT rollout-off override —
+    // that is what this case pins (env unset + rollout forced off → no reads).
+    withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: "0" }, () => {
+        assert.equal(harvestIdentity(ctx()), null, "rollout explicitly off, no env → inert");
         assert.equal(snapshotCalls, 0);
     });
     // Per-install env switch alone suffices (the owner-facing knob) and
@@ -65,6 +67,15 @@ test("harvest registry: env switch and cohort rollout are INDEPENDENT enablers",
     withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: "1" }, () => {
         assert.deepEqual(harvestIdentity(ctx()), { ids: ["a-1", "a-2"], sourceId: "gate" });
         assert.equal(snapshotCalls, 2);
+    });
+    // #8279 GA default: with NEITHER env nor an explicit override, the cohort
+    // key (percent 100) enables harvest for every registered source.
+    resetIdentityHarvestForTest();
+    let defaultCalls = 0;
+    registerIdentitySource({ id: "gate", matches: () => true, snapshot: () => { defaultCalls++; return ["a-1", "a-2"]; } });
+    withEnv({ [ENV]: undefined, [ROLLOUT_ENV]: undefined }, () => {
+        assert.deepEqual(harvestIdentity(ctx()), { ids: ["a-1", "a-2"], sourceId: "gate" }, "GA default: cohort key on → harvest enabled");
+        assert.equal(defaultCalls, 1);
     });
 });
 

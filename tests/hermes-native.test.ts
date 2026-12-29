@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { PLUGIN_AGENTS, pluginInstall, pluginRemove, pluginStatusAll, pluginUpdate, selfPackageRoot } from "../src/plugin-install.ts";
+import { dataDirName } from "../src/paths.js";
 import { rmrf } from "./tmp-rm.ts";
 
 const ROOT = selfPackageRoot();
@@ -359,6 +360,15 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 PLUGIN_DIR = os.path.join(BASE, "plugins", "billion-context")
 shutil.copyfile(os.path.join(os.environ["BC_PLUGIN_SRC"], "__init__.py"), os.path.join(PLUGIN_DIR, "__init__.py"))
 
+def _ca_dir():
+    # The real plugin resolves the data-dir name from the sidecar dist's
+    # build-info.json stamp; the dummy proxy.js has none, so it falls back to
+    # "dev" exactly like src/paths.ts dataChannel(). The TS harness injects
+    # the same name via BC_TEST_BILI_DATA_DIR_NAME so the fixture lands where
+    # the plugin reads it (default = the documented unstamped fallback).
+    name = os.environ.get("BC_TEST_BILI_DATA_DIR_NAME", "billion-context-dev")
+    return os.path.join(os.environ["XDG_DATA_HOME"], name, "ca")
+
 def install_sidecar(bad):
     script = os.path.join(BASE, "proxy.js")
     # binary write: text mode would CRLF-convert on Windows and desync the
@@ -569,6 +579,27 @@ elif SCENARIO == "load-sidecar":
 elif SCENARIO == "spawn-fail":
     install_sidecar(True)
     mod.register(ctx)
+elif SCENARIO == "attach-external-no-instance":
+    # #8002: Python twin of the attach-only gate in src/launcher.ts — attachExternal=true
+    # with no attachable instance must NOT spawn (spawn-broken hosts die on the shim's
+    # stdin write). The fake proxy script writes proof if it is ever spawned.
+    proof_bytes = (b'require("fs").writeFileSync(require("path").join(process.env.XDG_STATE_HOME, '
+                   b'"billion-context", "spawn-proof.json"), "1");\n')
+    script = os.path.join(BASE, "proxy.cjs")
+    with open(script, "wb") as f:
+        f.write(proof_bytes)
+    with open(os.path.join(PLUGIN_DIR, "bili.json"), "w") as f:
+        json.dump({"proxyScript": script, "nodePath": os.environ["BC_NODE"]}, f)
+    os.environ["BILI_NATIVE_ATTACH_EXTERNAL"] = "1"
+    mod.BOOTSTRAP_BUDGET_S = 0.5
+    mod.BOOTSTRAP_RETRY_BACKOFF_S = (0.1, 0.1, 0.1)
+    mod.FIRST_REQUEST_WAIT_S = 1.0
+    mod.register(ctx)
+    thread = mod._state.get("thread")
+    if thread is not None:
+        thread.join(10)
+    out["state_after_attach_gate"] = (mod._state.get("bootstrap") or {}).get("state")
+    out["attach_gate_spawned"] = os.path.exists(os.path.join(os.environ["XDG_STATE_HOME"], "billion-context", "spawn-proof.json"))
 elif SCENARIO == "slow-boot-ready":
     # Cold start: the host's load deadline only bounds register(); the proxy keeps booting on the
     # background thread. Readiness is the MANIFEST (not a TCP connect), and the release is
@@ -685,7 +716,7 @@ elif SCENARIO.startswith("attach-window"):
     # rides both report channels; the ambiguous leg pins "no guess" on conflicting entries.
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     with open(os.path.join(ca_dir, "root-ca.pem"), "w") as f:
         f.write("dummy-ca\n")
@@ -782,7 +813,7 @@ elif SCENARIO.startswith("attach"):
     if operator_no_proxy:
         os.environ["NO_PROXY"] = operator_no_proxy
         os.environ["no_proxy"] = operator_no_proxy
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     ca_file = os.path.join(ca_dir, "root-ca.pem")
     with open(ca_file, "w") as f:
@@ -1188,7 +1219,7 @@ elif SCENARIO == "ready-unload":
     # plugin no longer serves; a leftover HTTPS_PROXY breaks every LLM call in the process.
     install_sidecar(False)
     os.environ["BILLION_CONTEXT_ATTACH"] = ORIGIN
-    ca_dir = os.path.join(os.environ["XDG_DATA_HOME"], "billion-context", "ca")
+    ca_dir = _ca_dir()
     os.makedirs(ca_dir, exist_ok=True)
     with open(os.path.join(ca_dir, "root-ca.pem"), "w") as f:
         f.write("dummy-ca\n")
@@ -1353,6 +1384,8 @@ interface DriverOut {
     death_warnings?: string[];
     own_claim_lane?: string | null;
     spawn_proof?: { started?: boolean; lane?: string } | null;
+    state_after_attach_gate?: string;
+    attach_gate_spawned?: boolean;
     foreign_marker_kept?: boolean;
     state_after_foreign?: string;
     mode_same_lane?: string;
@@ -1378,7 +1411,7 @@ function runDriver(scenario: string, extraEnv: Record<string, string> = {}): { o
         encoding: "utf8",
         timeout: 60_000,
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, BC_PLUGIN_SRC: HERMES_SRC_DIR, BC_NODE: process.execPath, ...extraEnv },
+        env: { ...process.env, BC_PLUGIN_SRC: HERMES_SRC_DIR, BC_NODE: process.execPath, BC_TEST_BILI_DATA_DIR_NAME: dataDirName(), ...extraEnv },
     });
     if (r.error || r.status !== 0) return { out: null, err: `${r.error?.message ?? ""} stdout=${r.stdout} stderr=${r.stderr}` };
     try {
@@ -1837,6 +1870,14 @@ describe("python plugin runtime (subprocess)", () => {
         assert.deepEqual(out!.tools_registered, []);
         assert.equal(out!.env_https_proxy, null);
         assert.equal(out!.marker_left, false);
+    });
+
+    test("attach-only: attachExternal with no attachable instance refuses the spawn (spawn-broken hosts, #8002)", () => {
+        if (!PY) return;
+        const { out, err } = runDriver("attach-external-no-instance");
+        assert.ok(out, err);
+        assert.equal(out!.attach_gate_spawned, false, "no spawn attempt — on a spawn-broken host the shim's stdin write would kill the engine");
+        assert.equal(out!.state_after_attach_gate, "failed", "the lane degrades to direct traffic and keeps retrying on its backoff");
     });
 
     // Cold start: Hermes abandons the plugin context after its 10s load deadline and drops every

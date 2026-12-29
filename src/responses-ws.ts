@@ -4,12 +4,13 @@ import type { ResponsesRequestBody } from "acp-kernel/wire";
 import { WebSocket as UpstreamWebSocket, type Dispatcher } from "undici";
 import WebSocket from "ws";
 import { fetchWithTimeout, type FetchOptions } from "./fetch-util.js";
-import { limitsReceiveBytes } from "./knobs.js";
+import { egressPlaneGateOn, limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
-import { markWsLaneTransport, withFetchTransport } from "./fetch-transport.js";
+import { RESPONSE_NOT_FOUND_RE } from "./server/responses-delta-lane.js";
+import { withFetchTransport } from "./fetch-transport.js";
 import { BILI_HOP_HEADER } from "./server/context-window.js";
 import { connectionNamedHeaders, stripRemoteCompactionBetaFeature, UPSTREAM_HOP_HEADERS } from "./server/headers.js";
 import { BILI_TUNNEL_HEADER } from "./tunnel-guard.js";
@@ -61,7 +62,7 @@ function releaseUpstreamWatchdog(response: Response, release: () => void): Respo
  *  exchange got, so callers can route by MECHANISM instead of parsing a generic
  *  message. close_code=1009 with receivedEvents=0 is the size-rejection signature
  *  (the gateway answered our frame); anything else keeps the legacy treatment. */
-export class ResponsesWsUpstreamError extends Error {
+class ResponsesWsUpstreamError extends Error {
     constructor(
         message: string,
         readonly closeCode: number | "none",
@@ -73,22 +74,38 @@ export class ResponsesWsUpstreamError extends Error {
     }
 }
 
+/** Walk the cause chain for a typed WS oversize rejection: close 1009 with ZERO events
+ *  received is a size verdict on our frame — NOT endpoint death and NOT a stream drop.
+ *  Any other close code / any received events / close_code none are deliberately not
+ *  matched (they must keep their existing circuit/alert treatment). Lives with the
+ *  error type (moved from egress-shed.ts when the auto image-shed was removed, #7693).
+ */
+export function extractWsOversizeError(error: unknown): ResponsesWsUpstreamError | undefined {
+    let cur: unknown = error;
+    for (let hop = 0; cur !== null && typeof cur === "object" && hop < 4; hop++) {
+        if (cur instanceof ResponsesWsUpstreamError && cur.closeCode === 1009 && cur.receivedEvents === 0) {
+            return cur;
+        }
+        cur = (cur as { cause?: unknown }).cause;
+    }
+    return undefined;
+}
+
 function object(value: unknown): value is JsonObject {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-// x.ai's Responses WebSocket rejects a stale previous_response_id with an
-// HTTP-style envelope and no top-level type:
-//   {"error":{"message":"gRPC error: Response with id=<id> not found","type":"api_error"}}
-// OpenAI uses {type:"error", error:{code:"previous_response_not_found"}}.
-// Closing the socket on the x.ai frame hides the miss and arms emergency shrink.
-const XAI_RESPONSE_MISSING = /Response with id=\S+ not found/;
-
+// A stale previous_response_id is rejected in provider-specific shapes
+// (pinned by #9392, shared regex from responses-delta-lane):
+//   OpenAI:  {"error":{"code":"previous_response_not_found"}}
+//   x.ai WS: {"error":{"message":"gRPC error: Response with id=<id> not found","type":"api_error"}}
+//   sglang:  {"error":{"code":404,"param":"response_id","message":"Response with id '...' not found."}}
+// Closing the socket on a stale-id frame hides the miss and arms emergency shrink.
 function continuationRejected(error: JsonObject, status: unknown): boolean {
     if (error.code === "previous_response_not_found") return true;
     if (status === 400 && (error.code === undefined || error.code === "invalid_request_error")) return true;
     const message = error.message;
-    return error.type === "api_error" && typeof message === "string" && XAI_RESPONSE_MISSING.test(message);
+    return typeof message === "string" && RESPONSE_NOT_FOUND_RE.test(message);
 }
 
 function untypedErrorEnvelope(frame: unknown): { frame: JsonObject; error: JsonObject } | undefined {
@@ -412,7 +429,7 @@ export class ResponsesWsUpstream {
     // egress. Returns the supplier's response UNCHANGED so the relay forwards it
     // exactly like the non-WS codex lane (2xx→drainSse→WS frames, non-2xx verbatim);
     // cancellation rides the same abort signal the WS leg honors.
-    private async egressHttp(url: string, options: FetchOptions, body: JsonObject, egressTransportFields: JsonObject): Promise<Response> {
+    private async egressHttp(url: string, options: FetchOptions, body: JsonObject, egressTransportFields: JsonObject, previousResponseId?: string): Promise<Response> {
         const stamped = Object.fromEntries(new Headers(options.headers).entries());
         if (this.hopStamp !== undefined && !Object.keys(stamped).includes(BILI_HOP_HEADER)) stamped[BILI_HOP_HEADER] = this.hopStamp;
         stamped[BILI_TUNNEL_HEADER] = "1";
@@ -422,7 +439,11 @@ export class ResponsesWsUpstream {
         // plain HTTP has no such default, so force stream:true or the supplier
         // answers a single JSON body that the SSE-only sink would mislabel as an
         // error frame. (body carries no `stream` — it was stripped above.)
-        const httpBody: JsonObject = { ...body, ...egressTransportFields, stream: true };
+        // #9382: a delta-lane body carries only the delta input and relies on the
+        // upstream-stored response id to chain — re-attach previous_response_id
+        // (an upstream response id is connection-independent, so the fresh HTTP
+        // connection can still reference it). Without it the delta would dangle.
+        const httpBody: JsonObject = { ...body, ...(previousResponseId !== undefined ? { previous_response_id: previousResponseId } : {}), ...egressTransportFields, stream: true };
         const { response, clearTimer } = await fetchWithTimeout(
             url,
             { method: "POST", headers, body: JSON.stringify(httpBody), dispatcher: options.dispatcher },
@@ -438,7 +459,7 @@ export class ResponsesWsUpstream {
         if (options.method !== "POST" || !new URL(url).pathname.endsWith("/responses") || bodyText === undefined) throw new Error("Unsupported request in Responses WebSocket transport");
         const parsed: unknown = JSON.parse(bodyText);
         if (!object(parsed) || !Array.isArray(parsed.input)) throw new Error("Invalid Responses WebSocket request");
-        const { stream, stream_options: streamOptions, background: _background, previous_response_id: _previous, type: _type, ...body } = parsed;
+        const { stream, stream_options: streamOptions, background: _background, previous_response_id: wirePrevId, type: _type, ...body } = parsed;
         // #3063 wire fidelity (WC-017): the codex lane admits stream/stream_options from
         // the client and must forward them verbatim — real codex create frames always carry
         // stream:true (required field), and dropping it made chatgpt.com answer with a
@@ -462,10 +483,27 @@ export class ResponsesWsUpstream {
             if (!isHandshakeRefusal(error)) throw error;
             this.close("ws-refused-http-fallback");
             this.log("debug", "upstream egress mode=http reason=ws-handshake-refused");
-            return this.egressHttp(url, options, body, egressTransportFields);
+            return this.egressHttp(url, options, body, egressTransportFields, egressPlaneGateOn() && typeof wirePrevId === "string" ? wirePrevId : undefined);
         }
         if (this.active) throw new Error("Responses WebSocket exchange already active");
-        const request = this.history.continuation(body);
+        // #9382: when the pipeline's responses delta lane (egress mode) stamped
+        // previous_response_id onto the wire body, that body IS the finished
+        // delta request — forward it verbatim instead of recomputing a delta via
+        // the legacy byte-comparison bypass (#9290 root cause: coreToResponses
+        // rebuilds items without ids, so the prefix check never matches and the
+        // lane silently degrades to a full re-upload). The legacy path still
+        // serves egress-off / full-replay bodies byte-identically. The wire body
+        // carries the DELTA input, so the old continuation() prefix check would
+        // both fail AND mislabel the slice — skip it entirely for these.
+        // #9382 review (ACP_KEEP_RESPONSE_ID): gate on the egress plane so the
+        // delta lane never engages egress-off. Under egress-off the wire body may
+        // still carry the CLIENT's own previous_response_id (ACP_KEEP_RESPONSE_ID),
+        // and treating that as a delta-lane marker would skip continuation() and
+        // forward a stale client id — a behavior change to the full protocol this
+        // PR must not make. The delta lane only stamps previous_response_id under
+        // the egress plane, so egressPlaneGateOn() is the correct discriminator.
+        const deltaLane = egressPlaneGateOn() && typeof wirePrevId === "string";
+        const request = deltaLane ? { ...body, previous_response_id: wirePrevId } : this.history.continuation(body);
         const connection = this.connectionGeneration;
         const { input: _diagnosticInput, ...settings } = body;
         const settingsHash = cacheDiagnosticHash(canonical({ ...settings, ...egressTransportFields }));
@@ -475,12 +513,17 @@ export class ResponsesWsUpstream {
             let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
             let settled = false;
             let ended = false;
-            let retryFull = request.previous_response_id !== undefined;
+            // #9382: the delta lane's wire body carries only the delta input, so a
+            // resend-full from this body would drop the prefix — never retry-full a
+            // delta-lane request; a rejected continuation surfaces to the client,
+            // which recovers with a full replay (the delta lane then decides CREATE).
+            let retryFull = !deltaLane && request.previous_response_id !== undefined;
             let receivedEvents = 0;
             let send = 0;
             const encoder = new TextEncoder();
             // #3701: log the EXACT outbound frame bytes — the upstream gateway judges by
-            // bytes, not tokens, so this number is what the ws-byte-shed ladder targets.
+            // bytes, not tokens; the number is the diagnosis anchor for oversized-frame
+            // rejections (close 1009).
             const sendCreate = (payload: JsonObject): void => {
                 const frameText = JSON.stringify({ ...payload, ...egressTransportFields, type: "response.create" });
                 this.log("info", `upstream send mode=${payload.previous_response_id === undefined ? "full" : "delta"} bytes=${Buffer.byteLength(frameText)}`);
@@ -935,9 +978,9 @@ export class ResponsesWsSession implements WsBridgeSession {
         const res = new ResponsesWsResponse(req, peer);
         res.on("error", () => {});
         this.active = res;
-        // markWsLaneTransport (#3701 Finding 1): the egress-shed byte budget keys on
-        // this tag — managed HTTP transports (dsh-inline) stay out of the shed.
-        void withFetchTransport(markWsLaneTransport((url, options) => this.transport.fetch(url, options)), async () => {
+        // Install the WS-backed fetch as the request transport so the relay's
+        // fetchWithTimeout lands here (lane routing, #3701).
+        void withFetchTransport((url, options) => this.transport.fetch(url, options), async () => {
             try {
                 await this.context.dispatch(req, res);
                 if (res.response) {

@@ -423,14 +423,27 @@ test("#3304 opencode adapter: planned turn stashes the ORIGINAL body text under 
     }
 });
 
-test("#3304 omp adapter: planned turn stashes the ORIGINAL init.body under its turn id", async () => {
+test("#3304 omp adapter: an anchored turn stashes the ORIGINAL init.body under its turn id", async () => {
+    // #9078(F2): omp now shapes via the shared envelope-attach SDK at the fetch
+    // layer (the egress-plane gate is its only switch), so the turn must carry
+    // an anchor to become a real [anchor+delta] cut — and the gate must be on.
+    const prevGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
     try {
         __resetIncrementalClientForTests();
         __resetOmpIncrementalForTests();
         const lane = await fakeLane(true);
         try {
             _setOmpOriginForTest(lane.base);
-            const origText = JSON.stringify({ model: "claude-test", max_tokens: 64, prompt_cache_key: "omp-sid-1", messages: [{ role: "user", content: "hi" }] });
+            const anchorTag = "\x3cbili-anchor rid=\"2\"\x3e\x3c/bili-anchor\x3e";
+            const origText = JSON.stringify({
+                model: "claude-test", max_tokens: 64, prompt_cache_key: "omp-sid-1",
+                messages: [
+                    { role: "user", content: "hi" },
+                    { role: "assistant", content: [{ type: "text", text: "done " + anchorTag }] },
+                    { role: "user", content: "next" },
+                ],
+            });
             const init: RequestInit = { method: "POST", headers: { "content-type": "application/json" }, body: origText };
             await ompIncrementalBeforeSend(UPSTREAM_URL, init);
             const headers = init.headers as Headers;
@@ -444,5 +457,8 @@ test("#3304 omp adapter: planned turn stashes the ORIGINAL init.body under its t
         }
     } finally {
         __resetIncrementalClientForTests();
+        __resetOmpIncrementalForTests();
+        if (prevGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = prevGate;
     }
 });

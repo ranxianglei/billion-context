@@ -1,12 +1,12 @@
 # Egress block flow/state: block canonical history + checkpoint retirement
 
-> #7577 (follow-up to #7439 / #6785). Adds two new tables (`egress_block_flow`, `egress_block_state`) that make the block set a first-class op-log citizen alongside the message view (`egress_flow`/`egress_state`). Retires checkpoints (fork_base/replica/auto) for egress-on sessions in favor of point-fork (4-table copy). Trims the kstate column for egress-on sessions (tsStamps/tokenSnapshot/lastPassIds derivable from flow replay).
+> #7577 (follow-up to #7439 / #6785). Adds two new tables (`egress_block_flow`, `egress_block_state`) that make the block set a first-class op-log citizen alongside the message view (`egress_flow`/`egress_state`). Retires checkpoints (fork_base/replica/auto) for egress-on sessions in favor of point-fork (4-table copy). Trims the kstate column for egress-on sessions (tokenSnapshot/lastPassIds derivable from flow replay; `tsStamps` is a growth set — #9332: never persisted, never re-derived).
 
 ## Tables
 
 | Table | Role | PK |
 |---|---|---|
-| `egress_block_flow` | Append-only block canonical history (I/U/B rows) | `(session_id, op_seq)` |
+| `egress_block_flow` | Append-only block canonical history (I/U/D rows) | `(session_id, op_seq)` |
 | `egress_block_state` | Read replica: latest snapshot per block | `(session_id, block_id)` |
 
 **Dual clocks** (owner ruling 2026-11-24 — the original shared-clock design was
@@ -33,18 +33,15 @@ would start two op_seqs past the last flow row and every egress read's
 | row_type | Meaning |
 |---|---|
 | `I` | Block born (one fold). Payload = full snapshot. |
-| `U` | State change (superseded / reaped / content revision). Payload = full snapshot (no diff). |
-| `B` | Compaction base. Payload = `{entries: [{blockId, snapshot}], watermark}`. |
+| `U` | State change (superseded / content revision). Payload = full snapshot (no diff). |
+| `D` | Block reaped — the row carries the block's **full terminal snapshot** (`reaped: true`), and the `egress_block_state` row is physically deleted in the same transaction (#7773). The retired `B` compaction-base row no longer exists. |
 
 ### Snapshot shape
 
 ```json
 {
   "tier": 1,
-  "startMsgid": "m00001",
-  "startSeq": 1,
-  "endMsgid": "m00005",
-  "endSeq": 5,
+  "coveredRanges": [{ "start": 1, "end": 5 }],
   "supersedesBlockId": null,
   "active": true,
   "reaped": false,
@@ -55,9 +52,11 @@ would start two op_seqs past the last flow row and every egress read's
 
 Self-contained bytes (D2): zero content-CAS refs in both tables.
 
+Coverage is the kernel's multi-interval rid proof (#9120): `coveredRanges` holds one `{start, end}` rid interval per contiguous covered stretch — a protected message or a host-deleted stretch inside the fold range stays a HOLE, never a swallowed span. `[]` = the fold could not prove its coverage (the kernel's honest gap). Pre-#9120 rows carrying the retired `startMsgid`/`startSeq`/`endMsgid`/`endSeq` shape lift to a one-element array on read; a `0/0` row reads as `[]`.
+
 ## kstate sidecar
 
-Every I/U/B row carries a `kstate_json` column: the bounded residual snapshot at write time (<2KB). The 13 residual fields: `viewLatches`, `emergencyTruncateLatch`, `absorbed`, `rules`, `nudge`, `stats`, `terminalStreak`, `nextRuleId`, `deadRefs`, `sweptOrphanCallIds`, `renderDeferredRefs`, `refLedgerAligned`, `timestampsHighWaterRefSeq`. `lastPassIds` is excluded (self-heal field).
+Every I/U/D row carries a `kstate_json` column: the bounded residual snapshot at write time (<2KB). The 13 residual fields: `viewLatches`, `emergencyTruncateLatch`, `absorbed`, `rules`, `nudge`, `stats`, `terminalStreak`, `nextRuleId`, `deadRefs`, `sweptOrphanCallIds`, `renderDeferredRefs`, `refLedgerAligned`, `timestampsHighWaterRefSeq`. `lastPassIds` is excluded (self-heal field).
 
 Replay takes the last sidecar at or before the watermark (else fresh default).
 
@@ -66,13 +65,13 @@ Replay takes the last sidecar at or before the watermark (else fresh default).
 For egress-on sessions:
 - `maybeCutForkBaseAsync` / `createReplica` skip (no fork_base/replica/auto rows).
 - Admin `POST /__bili/replicas` takes the point-fork path for an egress-on parent: `201 {ok, pointFork, sessionId, opSeq, restoredFrom}` — a fresh, independent child session (the parent is never mutated, and the child is a snapshot, not a live alias). Egress-off parents keep the checkpoint behavior; a below-high-water `opSeq` is rejected (400) because it needs the point-reconstruction materializer (follow-up).
-- `persistForkSession` / `cloneSessionRows` use `egressPointFork` (the four tables `egress_state`, `egress_flow`, `egress_block_state`, `egress_block_flow`). The watermark is the **flow clock** (`egressStateMaxSeq` — the reference clock under dual clocks). Fork-to-now (`wm` >= flow high water) copies all four directly (SQL `INSERT…SELECT`); a true point fork (`wm` < flow high water) copies flow rows filtered by `op_seq <= wm` and block rows filtered by `flow_op_seq <= wm`, then rebuilds the state replicas by replaying those rows (a direct copy filtered by the block clock would align two unrelated clocks).
+- `persistForkSession` / `cloneSessionRows` use `egressPointFork` (the four tables `egress_state`, `egress_flow`, `egress_block_state`, `egress_block_flow`). Fork-to-now copies all four directly (SQL `INSERT…SELECT`). A true point fork (#9302) cuts the message ledger **by prefix rid membership** — the child's `egress_flow` is rebuilt in view order (one fresh I op per prefix row, re-anchored via `LAG`, `op_seq` dense via `ROW_NUMBER`) and `egress_state` regenerated by replaying that flow; block rows are cut on `flow_op_seq <= <the prefix I-rows' op_seq>` (the pointer into the flow clock, **not** the block table's own `op_seq` — filtering by the block clock would align two unrelated clocks), then `egress_block_state` is replayed from the copied block flow.
 
 ## kstate trim (D4)
 
-For egress-on sessions, `tsStamps`, `tokenSnapshot`, and `lastPassIds` are excluded from the `sessions.kstate_json` column (derivable from the egress log). The legacy path is byte-identical.
+For egress-on sessions, `tsStamps`, `tokenSnapshot`, and `lastPassIds` are excluded from the `sessions.kstate_json` column. The legacy path is byte-identical. `tsStamps` in particular is a growth set (#9332): never persisted, never re-derived from the ledger clock — the kernel re-fills it from each row's carried `bytes.ts` on the first pass.
 
-On load, the store re-derives `tsStamps` for an egress-on session whose column has no value: each I row's `msgid` is the kernel raw id (the `tsStamps` key) and its `ts` is the first-seen wall clock. A persisted value always wins — the derive only fills the gap the trim left.
+On load, the store derives no `tsStamps` at all (#9332). The old re-derivation keyed each I row's `msgid` to its `ts` — the ledger clock (the append's `nowMs`), which disagrees with the render clock frozen into the row's `bytes.ts`. The kernel's stamp node then re-stamped every live row above the persisted high-water mark, emitting byte-changing U ops on frozen rows: the first compress after every restart died on the egress invariant gate. The load now leaves the field cleared, and the kernel's carried branch re-fills each stamp from the message's own frozen `bytes.ts` (byte-identical) on the first pass.
 
 ## Gating
 

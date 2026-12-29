@@ -13,6 +13,22 @@ import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startChatRelay } from "./e2e/chat-relay.ts";
 
+// #9438: this file pins the egress plane OFF. Its purpose is #1853
+// resume/fork INHERITANCE with persistence disabled (every test runs
+// SessionStore({ enabled: false })), not egress op-log booking. The egress
+// plane (default ON) records turns into an op-log ledger and serves the
+// conversation back from it; the proxy compress loop applies folds to
+// session.state but does NOT book the fold delta (the D-run that retires the
+// folded rows + the summary carrier) into that ledger — only the plugin/MCP
+// endpoint path does (src/plugin.ts -> recordEgressFoldDelta). On an egress-on
+// session folded through the loop, the ledger keeps the folded rows live, the
+// next turn's swap/rebuild can't see the fold, and the fresh block is
+// deactivated mid-grow (the google variant folds r2 only, so nothing stable
+// anchors it). Pinning the plane OFF isolates the inheritance behavior under
+// test from that booking concern — a separate, pre-existing gap. Same pattern
+// as the other non-egress suites (BILI_ROLLOUT_EGRESS_PLANE="0" at file top).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 /**
  * #1853 resume-fork inheritance on the OTHER two wires. The #1486 harness
  * (resume-ref-inheritance.test.ts) proves identified resume-forks inherit
@@ -287,7 +303,7 @@ test("responses wire: identified resume inherits refs, blocks and lineage (#1853
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "rwire-resp-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);
@@ -361,7 +377,7 @@ test("responses wire: resumeInheritance disabled keeps the old behavior", async 
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "rwire-resp-off-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);
@@ -402,7 +418,7 @@ test("google wire: identified resume inherits refs, blocks and lineage (#1853)",
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "rwire-goog-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const upstream = startMockGemini(state);

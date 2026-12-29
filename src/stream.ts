@@ -1,19 +1,17 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, storeCoveredOriginals, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
-import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
+import { type Session, cacheBlockContent, effectiveConfig, markDirty, residentPressure, scrubTurnSeparatorIds, statusInputBaseline, truncatedUpstreamOf, withoutTurnSeparators } from "./session.js";
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
 import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
-import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
-import { recordThreadTail } from "./server/thread-tracking.js";
 import { peekStoredTailView } from "./persist.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
-import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
+import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags, tagEchoStripArmed } from "./loop/tag-echo-filter.js";
 import { maxShrinkPerCompress } from "./fetch-util.js";
 import { compressResult, toolFail, type ProxyToolResult } from "./proxy-tool-result.js";
 import { attachSubagentSessions, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "./subagent-sessions.js";
@@ -22,6 +20,9 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
+import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
+import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
+import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -48,19 +49,18 @@ export type RewriteCtx = {
 // path uses (loop/core.ts executeProxyTool). compress mutates context
 // (handled by applyRanges); the other three are read-only queries whose result
 // becomes a text block replacing the intercepted tool_use.
-export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx): ProxyToolResult {
+export function executeAnthropicProxyTool(toolName: string, args: Record<string, unknown>, ctx: RewriteCtx, callId?: string): ProxyToolResult {
     if (toolName === COMPRESS_TOOL_NAME) {
-        return applyRanges(parseCompressInput(args), ctx);
+        // #9570: this sync lane bypasses the core dispatch chokepoint, so the
+        // attempt is recorded here. callId is threaded from the rewriter and
+        // handed to the parser — the kernel stamps it onto every parsed range,
+        // so the block birth gets the same toolCallId.
+        const result = applyRanges(parseCompressInput(args, callId), ctx);
+        recordCompressAttempt(ctx.session, callId, result);
+        return result;
     }
     if (toolName === "decompress") {
-        const ack = resolveDecompress(args, ctx);
-        // #1179 CCR v2: range-restore rides the same ephemeral channel as
-        // acp_retrieve; this non-stream rewrite has no separate re-request, so
-        // drained injections ride inline right after the ack. Whole-block
-        // decompress queues nothing — behavior unchanged.
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
+        return resolveDecompress(args, ctx);
     }
     if (toolName === "search_context") {
         return executeSearchContextTarget(args, ctx.core, ctx.session.id, ctx.session.state, ctx);
@@ -74,14 +74,6 @@ export function executeAnthropicProxyTool(toolName: string, args: Record<string,
     const absorb = effectiveAbsorbConfig(ctx.session, ctx.config);
     if (absorb?.enabled === true && toolName === (absorb.toolName ?? ABSORB_TOOL_NAME)) {
         return executeAbsorb(args, undefined, absorb, ctx);
-    }
-    if (ccrEnabled(ctx.session) && toolName === retrieveToolName(ctx.session)) {
-        // Non-stream rewrite has no re-request to ride, so the full text rides
-        // inline right after the ack inside the converted text block.
-        const ack = executeRetrieve(args, ctx.session);
-        const injections = drainPendingRetrievals(ctx.session);
-        if (injections.length === 0) return ack;
-        return { ...ack, text: injections.reduce((acc, inj) => `${acc}\n\n${inj.text}`, ack.text) };
     }
     return toolFail(`[Unknown proxy tool: ${toolName}]`);
 }
@@ -241,7 +233,7 @@ const COMPRESS_LOOP_DECAY_MS = 10 * 60 * 1000;
 // design (config-surface discipline, same as COMPRESS_LOOP_THRESHOLD above).
 const COMPRESS_LOOP_DISCHARGE_MIN_TOKENS = 500;
 
-type CompressLoopStreak = { n: number; lastAt: number; cause?: string };
+type CompressLoopStreak = { n: number; lastAt: number; cause?: string; rescued?: boolean };
 
 function readCompressLoopStreak(session: Session): CompressLoopStreak | undefined {
     const v = session.metadata[COMPRESS_LOOP_KEY];
@@ -252,6 +244,7 @@ function readCompressLoopStreak(session: Session): CompressLoopStreak | undefine
         n: Math.max(0, Math.floor(o["n"] as number)),
         lastAt: o["lastAt"] as number,
         ...(typeof o["cause"] === "string" && (o["cause"] as string).length > 0 ? { cause: o["cause"] as string } : {}),
+        ...(o["rescued"] === true ? { rescued: true } : {}),
     };
 }
 
@@ -300,6 +293,85 @@ function armedRefusalReceipt(n: number, decayMinutes: number): string {
     return `[Compression refused: this call carried no usable ranges and the compress circuit breaker is still armed (${n} consecutive failures) — while it stays armed, repeat parse-failure lectures are withheld. Format reminder: 'content' is ONE string holding every range — each block starts with its 'mNNNNN–mNNNNN optional topic' header line followed by its summary markdown, using refs from your visible history. The breaker disarms on one substantial fold (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call. Continue your task without compressing.]`;
 }
 
+// #8193: short refusal for GATE-REJECTED receipts (the ranges parsed, the
+// kernel gate refused them) once the breaker has climbed past its arm moment
+// (n > threshold). The incident (ses_dd2df…, 2026-12-03): 146 consecutive
+// "too small" failures over a protected frontier, each receipt re-broadcast
+// ~300–500 tokens of diagnostics while the model slid the same range +4 refs
+// per round — the full-receipt path #4812 already collapsed for parse
+// failures, but the gate path was never covered. Same invariants: the
+// arm-moment receipt (n == threshold) keeps its verbatim paragraph, and
+// substrate-destruction failures are NEVER collapsed (#2432: the acp_status
+// recovery step must stay visible). Like armedRefusalReceipt it is
+// self-contained and carries no refs (no echo channel, #2146).
+function armedGateRefusalReceipt(n: number, decayMinutes: number): string {
+    return `[Compression refused: the compress circuit breaker is still armed (${n} consecutive failures) and this range folded nothing — while it stays armed, ranges like it keep failing identically and their diagnostics are withheld. Do not re-issue any previously refused range. If an emergency nudge has named a larger compressible range, fold that one instead: one substantial fold clears the breaker (a trivial one that saves almost nothing does not count) or ${decayMinutes} minutes without a failing call disarm it. Otherwise continue your task without compressing.]`;
+}
+
+// #8193: the armed breaker's `!breakerArmed` nudge conjunct welded shut the ONE
+// channel that names foldable mass (the cross-tier emergency nudge) — the
+// incident sat at 70→100% usage with "EMERGENCY T1: max effective pending
+// 88,235" suppressed 132 times while 146 failing compress calls bled the
+// context to overflow. Each armed streak therefore carries a one-shot rescue
+// permission: ONE emergency nudge may punch through the armed gate, and the
+// permission is consumed when the nudge text reaches the wire (no re-issuance
+// while the streak lives). The permission lives on the streak object itself,
+// so it dies with the streak (substantial success / 10 min quiet / cause
+// flip) and restarts with a fresh arm.
+const BREAKER_RESCUE_SUFFIX = ` [BREAKER RESCUE: the compress circuit breaker is still armed from earlier failures. This nudge overrides its STOP order for ONE call: compress one of the ranges it names. One substantial fold clears the breaker (a trivial one that saves almost nothing does not count); if that call fails, stop compressing and continue your task.]`;
+
+/** #8193: the one-shot rescue permission — armed AND not yet rescued this
+ *  streak. */
+export function breakerRescueAvailable(session: Session): boolean {
+    return compressBreakerDetail(session) !== undefined && readCompressLoopStreak(session)?.rescued !== true;
+}
+
+/** #8193: consume the one-shot rescue permission on the live armed streak.
+ *  No-op when the breaker is not armed (or already consumed). */
+export function markBreakerRescued(session: Session): void {
+    const s = readCompressLoopStreak(session);
+    if (!s || s.n < COMPRESS_LOOP_THRESHOLD || s.rescued) return;
+    writeCompressLoopStreak(session, { ...s, rescued: true });
+}
+
+/** #8205: whether the armed breaker grants the one-shot rescue THIS turn.
+ *  The grant follows `modelWantsIt` — a kernel-driven decision
+ *  (`shouldInject`, e.g. the 70–75% escalation-band T2 distill pick or an
+ *  OVER-LIMIT/EMERGENCY max-pending pick) OR a host emergency arm — not only
+ *  the host emergency arm. #8193 wired it to the host arm alone, and
+ *  `emergencyNudge()` refuses to arm over a kernel decision by construction
+ *  (it is the early-advertising path for kernel silence), so a kernel-named
+ *  rescue was still sealed behind an armed breaker: incident 2026-12-03
+ *  armed at usage 68%, the kernel named the 42,042-token T2 pool from 70%
+ *  on, 135 suppressions, zero injections, session died on overflow. The
+ *  kernel re-decides every request against actual pending (cadence +
+ *  minimum-benefit gates intact), so admitting its pick as the one-shot
+ *  rescue is safe; the one-shot consumption (markBreakerRescued) and the
+ *  short refusal receipts are unchanged (#8193). */
+export function breakerRescueGrant(session: Session, modelWantsIt: boolean): boolean {
+    // #2432: a substrate-destruction-armed breaker recovers through the
+    // acp_status + live-range steps carried by its (never-collapsed, see
+    // above) failure receipt — a kernel-named compress prompt would invite
+    // exactly the failing call #2432 sealed (the DSH 0.1.188 shape: host
+    // native compaction destroys the fold substrate, the same range stays
+    // un-anchorable). No rescue in that cause class.
+    if (readCompressLoopStreak(session)?.cause?.startsWith("substrate-destruction")) return false;
+    return modelWantsIt && breakerRescueAvailable(session);
+}
+
+/** #8193/#8205: append the rescue framing to a nudge the breakerRescue
+ *  permission let through (a kernel-named or host-armed emergency nudge
+ *  injected while the breaker is armed) and consume the permission. No-op —
+ *  text untouched — when disarmed OR when the one-shot permission is already
+ *  spent: the one-shot guarantee holds at the wire itself, not only via the
+ *  lane-level nudgeOn admission (a same-request double-injection must not
+ *  double-spend the framing). */
+export function withBreakerRescueSuffix(session: Session, wireText: string): string {
+    if (!breakerRescueAvailable(session)) return wireText;
+    markBreakerRescued(session);
+    return `${wireText}${BREAKER_RESCUE_SUFFIX}`;
+}
+
 // #5986 review fix: the observed failure mode after a compress rejection is the
 // model getting entangled in compression bookkeeping and then stopping out —
 // every parse-failure receipt ends with this explicit return-to-task instruction
@@ -332,7 +404,10 @@ function noteCompressLoopFailure(ctx: RewriteCtx, specLabel: string, errs?: stri
     // from kernel error text would misattribute a gate refusal to content.
     const freshCause = forcedCause ?? (errs !== undefined ? compressFailureCause(errs, ctx.session) : "");
     const cause = freshCause !== "" ? freshCause : streak?.cause;
-    writeCompressLoopStreak(ctx.session, { n, lastAt: now, ...(cause !== undefined ? { cause } : {}) });
+    // #8193: the one-shot rescue permission is per armed STREAK — a reset
+    // (decay / cause flip) rebuilt `streak` to undefined above, so the flag
+    // only carries on the same streak that issued it.
+    writeCompressLoopStreak(ctx.session, { n, lastAt: now, ...(cause !== undefined ? { cause } : {}), ...(streak?.rescued ? { rescued: true } : {}) });
     if (n < COMPRESS_LOOP_THRESHOLD) return "";
     const label = specLabel || "unparseable call";
     if (n === COMPRESS_LOOP_THRESHOLD) {
@@ -384,7 +459,6 @@ export function externalSummaryBreakerRefusal(ctx: RewriteCtx, planFingerprint: 
     const previous = ctx.session.metadata[key];
     const streak = readCompressLoopStreak(ctx.session);
     if (streak?.cause === "external-summary" && ((typeof previous === "string" && previous !== fingerprint) || Date.now() - streak.lastAt > COMPRESS_LOOP_DECAY_MS)) {
-        clearCompressFailures(ctx.session);
         // #7300 reworked clearCompressLoopStreak into a success gate with a
         // substantial-fold guard; a config repair is not a compression success,
         // so erase the streak directly (original #6905 repair semantics).
@@ -769,10 +843,9 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
                 // markers must not endpoint ranges screened against the apply view.
                 messages: withoutTurnSeparators(ctx.messages),
                 state: ctx.session.state,
-                config: ccrEnabled(ctx.session) ? ctx.config : { ...ctx.config, ccr: undefined },
+                config: ctx.config,
                 tokenCount: statusInputBaseline(ctx.session),
                 renderTags: "none",
-                contentStore: contentStoreOf(ctx.session),
                 // #3236: screen advertised tail ranges on the apply class.
                 applyView: ctx.compressMessages,
             });
@@ -834,9 +907,8 @@ function postCompressTail(ctx: RewriteCtx, cleanSuccess: boolean, submitted: Arr
             core: ctx.core,
             messages: ctx.messages,
             state: ctx.session.state,
-            config: ccrEnabled(ctx.session) ? ctx.config : { ...ctx.config, ccr: undefined },
+            config: ctx.config,
             tokenCount: statusInputBaseline(ctx.session),
-            contentStore: contentStoreOf(ctx.session),
             applyView: ctx.compressMessages,
             actionableSpans: remaining,
         });
@@ -1003,6 +1075,13 @@ export function noVisibleContextRefusal(
  *  summary lane (applyConfiguredCompression). */
 export function recoverEvictedView(ctx: RewriteCtx): void {
     if ((ctx.compressMessages ?? ctx.messages).length > 0) return;
+    // #9414: an egress session folds the rid-keyed normed flow, never the
+    // raw unified-store tail. peekStoredTailView returns the client's raw
+    // view (content-hash h_ ids) — folding it births blocks whose coverage
+    // orphans the folded originals. When the closure handed us an empty
+    // egress flow (fold nothing this pass), leave it empty rather than
+    // refilling it with the hash-id window.
+    if (ctx.session.metadata?.egressAuthority === true) return;
     const recovered = peekStoredTailView(ctx.session.id);
     if (recovered && recovered.length > 0) {
         ctx.compressMessages = recovered;
@@ -1491,14 +1570,91 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         return compressResult(`[Compression FAILED: the summary for ${detail} is byte-identical to a display stub currently visible in your history — a ~200-char truncated preview of an already-stored summary, NOT a complete summary. Accepting it would fold those ranges under a fragment and lose everything after the cut (when re-folding the same block, silently shrink its stored summary). Nothing was compressed. Do NOT re-issue the fragment: first restore what you need to summarize (decompress the source block(s), or search_context), then re-issue the compress call with a fresh, complete summary covering the range's key information.${guard}${loopGuard}]`, "refused", 0, "stub-resubmission");
     }
     try {
-        const res = ctx.core.applyCompression({
-            ranges,
-            messages: ctx.compressMessages ?? ctx.messages,
-            state: ctx.session.state,
-            config: ctx.config,
-        });
+        // #9635: the egress fold source (ledger view) — computed ONCE here and
+        // handed to applyCompression as the declaration view (the 'fold' input),
+        // then to the fold booking below. The declaration's ids must live in the
+        // ledger space so every one resolves to a booked row; block creation
+        // still runs on 'messages' (the protection domain is untouched).
+        // Non-egress sessions get no fold view and thus no declaration.
+        const foldSrc = ctx.session.metadata.egressAuthority === true
+            ? egressOpLogSource(ctx.session)
+            : null;
         const beforeIds = new Set(ctx.session.state.blocks.map((b) => b.blockId));
         const beforeSummaries = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b.summary] as const));
+        const foldView = ctx.compressMessages ?? ctx.messages;
+        // #9635 review (kernel agent, CRITICAL): the #2748 image-note footer and
+        // the #2627 turn-sep coverage scrub are host-side mutations of the built
+        // state. The fold booking commits the declaration's state snapshot
+        // (session.state = foldDelta.state), so these MUST land before the
+        // declaration is computed — inside applyCompression, via the fold.finalize
+        // hook — otherwise the booking silently reverts them (its snapshot
+        // predates them) and the booked carriers lose the footer too. For an
+        // egress fold the hook runs them; for non-egress (no fold view → no hook)
+        // the same finalize runs right after the call below.
+        const applyImageFooter = (state: CompressionState) => {
+            const byRaw = state.messageRefs?.byRaw;
+            let messagesById: Map<string, CoreMessage> | undefined;
+            for (const b of state.blocks) {
+                if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
+                if (!messagesById) {
+                    messagesById = new Map();
+                    for (const message of foldView) {
+                        if (!messagesById.has(message.id)) messagesById.set(message.id, message);
+                    }
+                }
+                const notes: string[] = [];
+                for (const id of b.directMessageIds) {
+                    const m = messagesById.get(id);
+                    if (!m) continue;
+                    notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
+                }
+                if (notes.length > 0) {
+                    b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
+                }
+            }
+        };
+        const finalizeFoldState = (state: CompressionState) => {
+            applyImageFooter(state);
+            const scrubbed = scrubTurnSeparatorIds(state.blocks);
+            if (scrubbed > 0) ctx.log(`[acp-proxy: scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)]`);
+        };
+        // #9176/#9235: the fold-time config — egress plane declared from the
+        // SESSION stamp, plus the per-turn reasoning-blank override. Same config
+        // the fold booking used to build inline before the declaration moved here.
+        const foldReasoningBlank = ctx.session.metadata.reasoningBlank as
+            | { enabled?: boolean; threshold?: number; tail?: boolean }
+            | undefined;
+        const res = ctx.core.applyCompression({
+            ranges,
+            messages: foldView,
+            state: ctx.session.state,
+            config: ctx.config,
+            ...(foldSrc !== null && foldSrc.length > 0
+                ? {
+                    fold: {
+                        view: foldSrc,
+                        config: {
+                            ...effectiveConfig(ctx.session, ctx.config),
+                            egressPlaneOn: true,
+                            ...(foldReasoningBlank !== undefined ? { reasoningBlank: foldReasoningBlank } : {}),
+                        },
+                        finalize: finalizeFoldState,
+                    },
+                }
+                : {}),
+        });
+        // Finalize the returned state here whenever the kernel hook did NOT run.
+        // The hook (inside applyCompression) runs only for an egress fold with a
+        // non-empty view AND blocksCreated > 0. Two host-side gaps remain:
+        //   - non-egress (no fold view) → no hook;
+        //   - egress but a no-op fold (blocksCreated === 0) → no hook (the kernel
+        //     skips the declaration for zero blocks) and booking is gated off
+        //     too, yet the pre-#9635 code scrubbed unconditionally after every
+        //     commit. applyImageFooter is a no-op when no new block exists (every
+        //     block is in beforeIds), so this only re-establishes the #2627
+        //     scrub. An egress fold with blocksCreated > 0 was already finalized
+        //     by the hook — do NOT re-run it here (would double the #2748 footer).
+        if (foldSrc === null || foldSrc.length === 0 || res.result.blocksCreated === 0) finalizeFoldState(res.state);
         const r = res.result;
         // #3322: coverage-monotonicity backstop. A committed fold must never
         // leave a previously-covered message without ANY covering block: on
@@ -1535,34 +1691,11 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 return compressResult(receipt, "refused", 0, "gate:coverage-regression");
             }
         }
-        // #2748: host-side image notes append a ref-carrying footer to a new
-        // block's summary AFTER the kernel's length validation — count that
-        // wrapped mass in the net-benefit decision too. Moved above the commit
-        // so the gate sees the real post-wrap size (identical arithmetic to the
-        // old post-commit honesty note, just evaluated before the state lands).
-        {
-            const view = ctx.compressMessages ?? ctx.messages;
-            const byRaw = res.state.messageRefs?.byRaw;
-            let messagesById: Map<string, CoreMessage> | undefined;
-            for (const b of res.state.blocks) {
-                if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
-                if (!messagesById) {
-                    messagesById = new Map();
-                    for (const message of view) {
-                        if (!messagesById.has(message.id)) messagesById.set(message.id, message);
-                    }
-                }
-                const notes: string[] = [];
-                for (const id of b.directMessageIds) {
-                    const m = messagesById.get(id);
-                    if (!m) continue;
-                    notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
-                }
-                if (notes.length > 0) {
-                    b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
-                }
-            }
-        }
+        // #2748: the image-note footer is applied by finalizeFoldState ABOVE the
+        // applyCompression call (before the declaration AND this gate), so the
+        // net-benefit gate still measures the real post-wrap mass — see
+        // applyImageFooter. Moved there by #9635 so the fold booking, which
+        // commits the declaration's state snapshot, does not revert the footer.
         // #2748: net-benefit gate runs BEFORE the commit. applyCompression
         // returns a FRESH cloned state — the assignment below is the act that
         // rewrites the context prefix and re-pays the prefix cache, so the
@@ -1603,28 +1736,26 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             return compressResult(receipt, "refused", 0, "gate:no-net-shrink");
         }
         ctx.session.state = res.state;
-        // #2627 backstop: no committed state may carry outbound-only turn-
-        // separator ids in coverage (a polluted child would otherwise re-
-        // poison higher folds via effectiveMessageIds inheritance). Runs
-        // before CCR/storeCoveredOriginals and subagent mirroring below so
-        // they see clean coverage.
-        {
-            const scrubbed = scrubTurnSeparatorIds(ctx.session.state.blocks);
-            if (scrubbed > 0) ctx.log(`[acp-proxy: scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)]`);
-        }
-        // Cache original content for newly-created blocks. At compress time the
-        // source messages are still in ctx.messages (this round's view, before
-        // the next processTurn folds them) — or in ctx.compressMessages when an
-        // EMPTY-view fold recovered its source from the unified store (#3982);
-        // collecting against [] would leave those blocks uncached for later
-        // decompress/range-restore. Storing the text here lets decompress work
-        // in later rounds where neither carries the originals.
+        // #2627 turn-sep coverage scrub now runs inside finalizeFoldState ABOVE
+        // the commit, so the committed state — and the subagent mirroring below —
+        // already sees clean coverage. (Moved by #9635 so the fold booking, which
+        // commits the declaration's state snapshot, does not revert the scrub.)
+        // Cache original content for newly-created blocks. Collect against the
+        // SAME view the kernel folded against (ctx.compressMessages ??
+        // ctx.messages — the fold input above): on an egress session
+        // compressMessages is the canonical rid-keyed flow (#9414/#9052) while
+        // ctx.messages can be a post-swap window missing folded rows, and an
+        // EMPTY-view fold recovers its source from the unified store (#3982).
+        // Collecting against any other view leaves the block's originals
+        // uncached and decompress silently incomplete (#9659/#9526). Storing the
+        // text here lets decompress work in later rounds where neither carries
+        // the originals.
         // Two views are cached so decompress can honor the `full` flag: `one`
         // (direct messages + nested child summaries) and `full` (all originals).
         // Leaf blocks have no active nested children, so both kernel paths
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
-        const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        const contentSource = ctx.compressMessages ?? ctx.messages;
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
@@ -1635,19 +1766,6 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     one: sameView ? null : { text: one.text, count: one.count },
                     full: { text: full.text, count: full.count },
                 });
-            }
-        }
-        // #1179 CCR v2 (fold-time storing): the moment a fold lands, its covered
-        // originals are still in hand — persist them into the content store so
-        // retrieve-by-ref / range-restore work for FOLDED content, not just
-        // oversized tool results stored at arrival. First-write-wins keeps
-        // arrival-time entries authoritative; reasoning is skipped. Proxy mode
-        // only: plugin-mode agents own their folds, so bili never sees those
-        // originals.
-        if (ccrEnabled(ctx.session)) {
-            const newBlocks = res.state.blocks.filter((b) => !beforeIds.has(b.blockId));
-            if (newBlocks.length > 0) {
-                adoptContentStore(ctx.session, storeCoveredOriginals(contentStoreOf(ctx.session), ctx.compressMessages ?? ctx.messages, res.state, newBlocks.map((b) => b.blockId), defaultCountTokens));
             }
         }
         // #1995 review ④ host-side image-note footer + the #2748 net-benefit
@@ -1678,7 +1796,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 // loops persisted (#4521). eligibilityFailure stays guarded by
                 // compressionRecovery itself (never a guessed span).
                 const recovery = compressionRecovery(ctx);
-                return compressResult(`[Compression no-op: nothing was folded and nothing failed — ${warnText}${recovery.hint} Continue your current task.]`, "applied", 0, "noop");
+                // #9570 review (BLOCKER): the no-op carries the kernel's counter
+                // (always 0 here — nothing was folded). Omitting it made the
+                // loud recordCompressAttempt validation throw on EVERY no-op on
+                // egress sessions, crashing dispatch and resurrecting the #9570
+                // retry storm. The fix is at the source, never a writer coercion.
+                return compressResult(`[Compression no-op: nothing was folded and nothing failed — ${warnText}${recovery.hint} Continue your current task.]`, "applied", 0, "noop", r.tokensCompressed);
             }
             const errs = r.errors.join("; ") || "no blocks created";
             // #2362: machine-readable failure class for the [plugin] execution
@@ -1730,6 +1853,24 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             // above keeps the full kernel text for operators.
             const receiptErrs = loopGuard === "" ? errs : scrubKernelRetryGuidance(errs);
             const cause = compressFailureCause(errs, ctx.session);
+            // #8193: past the arm moment, a gate-rejected range re-broadcasts
+            // its full diagnostics on every sliding retry — the incident's
+            // bleed path (146 × ~300–500 tok → overflow death). Collapse to
+            // the short refusal; the ctx.log line above keeps the full kernel
+            // text for operators. Substrate-destruction stays on the full
+            // receipt (#2432: its acp_status recovery step must remain
+            // visible), and the arm moment (n == threshold) keeps its
+            // verbatim paragraph (#4812 invariant) — the `n > threshold`
+            // condition is what excludes it. The check reads the PERSISTED
+            // (merged) cause, not the fresh one: a stale-ref "too small"
+            // failure under a substrate-destroyed streak must still hand the
+            // model its recovery step (#2432), even when THIS round's kernel
+            // error names no cause.
+            const armedDetail = trackLoop ? compressBreakerDetail(ctx.session) : undefined;
+            if (armedDetail !== undefined && armedDetail.n > COMPRESS_LOOP_THRESHOLD && !armedDetail.cause?.startsWith("substrate-destruction")) {
+                ctx.log(`[acp-proxy: gate-rejected receipt collapsed to short refusal (breaker armed, n=${armedDetail.n}, ${gateReason})`);
+                return compressResult(armedGateRefusalReceipt(armedDetail.n, armedDetail.decayMinutes), "refused", 0, gateReason);
+            }
             let receipt = `[Compression FAILED: ${receiptErrs}${cause ? ` [cause: ${cause}]` : ""}${revNote}${hints}${dropped ? " " + dropped : ""}${applyErrorNote(r)}]`;
             // #2146: when every requested ref is provably stale-generation, the
             // kernel's per-range error text hands those exact phantom numbers
@@ -1841,15 +1982,25 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const coveredIds = new Set<string>();
         for (const b of res.state.blocks) if (b.active) for (const id of b.effectiveMessageIds) coveredIds.add(id);
         let coveredTok = 0;
+        let clientPruned = 0;
         for (const id of coveredIds) {
             const t = viewTokById.get(id);
             if (t !== undefined) coveredTok += t;
+            else clientPruned++;
         }
         const postCtx = Math.max(0, viewTokens - coveredTok);
         const cumSaved = Math.max(0, viewTokens - postCtx);
         const cumShrinkRatio = viewTokens > 0 ? Math.min(1, cumSaved / viewTokens) : 0;
         const ceiling = postCtx > 0 ? Math.floor((100 * anchorTok) / postCtx) : 0;
-        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${r.tokensCompressed}/${viewTokens} tok) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok) foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
+        // #8219: in the client-native-fold lane (#1685) the client deletes the
+        // folded originals from its own resend by design, so the covered ids are
+        // ABSENT from the live view and coveredTok reads 0 — the cumulative
+        // ratio is structurally ~0%, not a zombie. Surface the client-pruned
+        // count so the structural artifact is visible next to the on-wire
+        // covered tokens (the two rows answer "how much is on the wire vs how
+        // much the client already pruned").
+        const prunedNote = clientPruned > 0 ? ` · client-pruned ${clientPruned} covered id(s) off the wire (native-fold lane, cumulative ratio reads on-wire only)` : "";
+        ctx.log(`[acp-compress-obs] shrink ${Math.round(shrinkRatio * 100)}% this-fold (~${r.tokensCompressed}/${viewTokens} tok) · cumulative ${Math.round(cumShrinkRatio * 100)}% (~${cumSaved}/${viewTokens} tok on-wire covered)${prunedNote} foldPoint=${foldPoint} blocks=${r.blocksCreated} anchor≈${anchorTok} tok (${activeBlockCount} active blocks, sys excluded) postCtx≈${postCtx} → next-request cache ceiling ≥${ceiling}%`);
         // #1911: a fold covering most of the live context is a degenerate reset —
         // legitimate as a marathon-session strategy, but it rewrites the whole
         // prefix and leaves only the anchor summaries. Hosts need a
@@ -1983,10 +2134,83 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         msg += tail;
         logMsg += tail;
         ctx.log(`[acp-proxy: ${logMsg}]`);
+        // #9501: book the committed fold into the egress op-log. The per-turn
+        // record seam never emits D (#9232: "fresh rows → I, bound-and-changed
+        // rows → U, unchanged → no op, never D"), so a fold that is never booked
+        // leaves its folded rids LIVE in the flow forever — the ledger diverges
+        // from the outbound view and the session only ever grows. applyRanges is
+        // the single chokepoint EVERY compress path funnels through (wire/loop,
+        // the JSON rewriters, and the plugin handler), so booking here retires
+        // the folded rids for ALL lanes — the wire/loop lanes (codex/claude)
+        // previously committed the fold here and never booked it (#9501). Gating:
+        // egress-authority session + the fold created >= 1 block (blocksCreated
+        // === 0 already returned refused/noop above; outcome here is always
+        // applied|partial). The receipt may gain a fresh incremental anchor tag
+        // (#9076).
+        //
+        // #9501 rule 0: a booking fault must propagate loudly (500), never be
+        // swallowed into an in-band "Compression FAILED" receipt. The fold is
+        // already committed in session.state, so a swallowed fault would (a) tell
+        // the model the fold failed when it committed, (b) leave the ledger with
+        // no D-run — the exact #9501 divergence this fix retires — (c) arm the
+        // compress breaker on a server-side fault, and (d) regress the plugin
+        // lane's former loud 500. Mark (idempotent: recordEgressFoldDelta marks
+        // its own append faults, but the #9414 guard and the flow-replay load
+        // throw BEFORE that catch) and rethrow past the catch-all below.
+        //
+        // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
+        // booking here advances the op-log seq MID-TURN, so the turn's deferred
+        // req batch (buffered at prepare time with the turn-start baseSeq) is
+        // refused by the CAS guard at res-done and dropped — the benign,
+        // self-healing path (#9061: a stale deferred turn is a designed outcome;
+        // the next turn's echo re-records it). The only loss window is a session
+        // that ENDS on a fold turn. Pre-flushing the deferred batch needs its
+        // handle plumbed into applyRanges — tracked as a follow-up; retiring the
+        // folded rids (#9501) is worth the narrow, self-healing tradeoff.
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
-        return compressResult(msg, dropped !== "" || r.errors.length > 0 ? "partial" : "applied", r.blocksCreated);
+        const foldOutcome = dropped !== "" || r.errors.length > 0 ? "partial" : "applied";
+        if (ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0) {
+            // #9570: the fold's machine-readable outcome rides the block rows —
+            // success/failure becomes a payload read (compressResult.code),
+            // never a receipt-text match. The stamp lands on the blocks THIS
+            // fold births (bookEgressCompressFold → buildEgressBlockSnapshots);
+            // the toolCallId is the wire call the fold ran under (the kernel
+            // stamped it onto every parsed range — same id the block's
+            // compressCallId carries).
+            try {
+                // #9570 review (finding 3): built INSIDE the try so a
+                // record-construction fault is marked an egress recording fault
+                // (loud rethrow below) — never misattributed to the compress
+                // failure path (in-band refused receipt + breaker arming) when
+                // the fold is already committed.
+                const foldRecord = buildCompressResultRecord({
+                    code: foldOutcome,
+                    blocksCreated: r.blocksCreated,
+                    tokensCompressed: r.tokensCompressed,
+                    toolCallId: parsed.ranges[0]?.compressCallId,
+                });
+                msg = bookEgressCompressFold({
+                    session: ctx.session,
+                    foldSrc,
+                    fold: res.fold,
+                    receiptText: msg,
+                    compressResult: foldRecord,
+                });
+            } catch (bookErr) {
+                markEgressRecordingFault(bookErr);
+                throw bookErr;
+            }
+        }
+        return compressResult(msg, foldOutcome, r.blocksCreated, undefined, r.tokensCompressed);
     } catch (err) {
+        // #9501 rule 0: an egress booking fault rethrows loudly (500) instead of
+        // being converted into an in-band refused receipt + breaker arming (which
+        // would hide a committed-but-unbooked fold). Mirrors the relay's
+        // egress-fault rethrow and the plugin handler's outer catch. Booking
+        // faults are marked at the call site above; every other fault
+        // (applyCompression / gate) keeps the existing compress-failure handling.
+        if (isEgressRecordingFault(err)) throw err;
         ctx.log(`[acp-proxy: compress failed: ${String(err)}]`);
         const specKey = normalizedSpecKey(ranges);
         const repeatGuard = recordCompressFailure(ctx.session, specKey);
@@ -2011,13 +2235,18 @@ export async function runJsonRewriteAsync(steps: Generator<JsonToolCall, unknown
 }
 
 export function rewriteJsonResponse(body: unknown, ctx: RewriteCtx): unknown {
-    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewrite(rewriteJsonSteps(body, ctx), (call) => executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx, call.id).text);
 }
 
 export async function rewriteJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => call.name === COMPRESS_TOOL_NAME
-        ? (await applyConfiguredCompression(call.args, ctx, call.id, signal)).text
-        : executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text);
+    return runJsonRewriteAsync(rewriteJsonSteps(body, ctx), async (call) => {
+        if (call.name !== COMPRESS_TOOL_NAME) return executeAnthropicProxyTool(call.name, call.args as Record<string, unknown>, ctx).text;
+        // #9570: one-shot Anthropic rewriter lane — records here (bypasses the
+        // core dispatch chokepoint).
+        const result = await applyConfiguredCompression(call.args, ctx, call.id, signal);
+        recordCompressAttempt(ctx.session, call.id, result);
+        return result.text;
+    });
 }
 
 function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
@@ -2048,9 +2277,14 @@ function* rewriteJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCa
     let requestText: string | undefined;
     for (const blk of newContent) {
         const t = (blk as { type?: string; text?: string }).text;
-        if (typeof t === "string" && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t)))) {
+        // #9484: shape machine gated — disarmed ⇒ exact-grammar channels only
+        // (marker lines / bili artifacts), streaming parity.
+        const stripArmed = tagEchoStripArmed();
+        if (typeof t === "string"
+            && ((stripArmed && (containsRenderTagText(t) || containsMarkerLineText(t) || containsBiliInternalText(t) || (absorbArmed && containsToolCallEmissionText(t))))
+                || (!stripArmed && (containsMarkerLineText(t) || containsBiliInternalText(t))))) {
             ctx.log(`[tag-echo] stripped: non-stream model output ACP echo (render tags/markers/internal artifacts): ${t.slice(0, 120).replace(/\n/g, " ")}`);
-            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined);
+            (blk as { text?: string }).text = stripAcpTags(t, absorbArmed, absorbArmed && stripArmed ? (requestText ??= JSON.stringify(ctx.messages)) : undefined, !stripArmed);
         }
     }
     return body;

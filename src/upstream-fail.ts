@@ -326,13 +326,21 @@ export function redactedSkippedProxy(skipped: SkippedProxyInfo): string {
 
 /** #2809 dead-end: a fail-fast failure under UNSET proxy mode reads
  *  "unreachable/blackholed" while the machine's own env/system proxy could
- *  reach the host fine — and no channel ever named that proxy. This appends
- *  the conditional suffix naming it plus the opt-in paths. Only fail-fast
- *  kinds qualify: a post-connect failure may have run on a working path,
- *  where "skipped proxy" would mislead. Diagnostic text only — egress
+ *  reach the host fine — and no channel ever named that proxy. The conditional
+ *  suffix naming it plus the opt-in paths, shared by EVERY surface that renders
+ *  it (per-kind hint, circuit-open fail-fast, /__bili/upstreams — #8173) so the
+ *  actionable wording never drifts between them. Diagnostic text only — egress
  *  decisions never read it. */
+export function skippedProxySuffix(skipped: SkippedProxyInfo | undefined): string {
+    if (!skipped) return "";
+    return `; available proxy ${redactedSkippedProxy(skipped)} (${skipped.source}) was skipped because upstreamProxyMode is unset (direct is the default by design, #346/#357) — follow it with "upstreamProxyMode": "auto" or BILI_UPSTREAM_PROXY_MODE=auto, or give this provider a "proxy" lane`;
+}
+
+/** #2809: append the skipped-proxy suffix to a per-kind hint. Only fail-fast
+ *  kinds qualify: a post-connect failure may have run on a working path, where
+ *  "skipped proxy" would mislead. */
 export function hintWithSkippedProxy(kind: UpstreamFailureKind, skipped: SkippedProxyInfo | undefined): string {
     const base = UPSTREAM_FAIL_HINTS[kind];
     if (!skipped || !isFailFastUpstreamKind(kind)) return base;
-    return `${base}; available proxy ${redactedSkippedProxy(skipped)} (${skipped.source}) was skipped because upstreamProxyMode is unset (direct is the default by design, #346/#357) — follow it with "upstreamProxyMode": "auto" or BILI_UPSTREAM_PROXY_MODE=auto, or give this provider a "proxy" lane`;
+    return `${base}${skippedProxySuffix(skipped)}`;
 }

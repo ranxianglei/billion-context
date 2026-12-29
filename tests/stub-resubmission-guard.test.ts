@@ -37,7 +37,7 @@ function makeCtx(): Ctx {
         session: {
             id: `stub-${Math.random().toString(36).slice(2)}`,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -45,7 +45,7 @@ function makeCtx(): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -116,7 +116,7 @@ function nextRequestView(ctx: Ctx, callId: string, startRef: string, endRef: str
 }
 
 test("#2749 canonical integrity pin: full summary survives save → history reduction → next request → full decompress byte-identical", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "A historical exchange covering setup steps."],
@@ -149,7 +149,7 @@ test("#2749 canonical integrity pin: full summary survives save → history redu
 });
 
 test("#2749 rejects a byte-identical stub re-submission; state unchanged, refusal names the range", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],
@@ -178,7 +178,7 @@ test("#2749 rejects a byte-identical stub re-submission; state unchanged, refusa
 });
 
 test("#2749 self-refold under the block's own stub is blocked (silent-shrink worst variant)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "setup steps discussed early"], ["assistant", "a".repeat(4000)],
@@ -196,7 +196,7 @@ test("#2749 self-refold under the block's own stub is blocked (silent-shrink wor
 });
 
 test("#2749 legitimate summaries still pass: short, ellipsis-prose, and ±1-char drift", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(4000)],
@@ -232,7 +232,7 @@ test("#2749 legitimate summaries still pass: short, ellipsis-prose, and ±1-char
 });
 
 test("#2749 host harvest tracks kernel-emitted stubs (format-drift tripwire)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],

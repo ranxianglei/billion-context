@@ -18,6 +18,8 @@ import { flushPrefixAffinity } from "../src/affinity-persist.ts";
 import { closeServers } from "./server-close-guard.ts";
 
 process.env.NODE_ENV = "test";
+// KDD #25 hermeticity: legacy flush/hydrate assertions — pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #5608 CI triage (windows-latest node-22 shard): both e2e subtests below depend
 // on the phase-1 affinity snapshot surviving into the phase-2 server start
@@ -98,7 +100,7 @@ test("seedTimestampsFromParent: undefined parent or missing ledger is a no-op re
 });
 
 test("applyForkAdoption carries the timestamp ledger into the adopted child (#5608)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const parent = {
         state: {
             blocks: [] as unknown[],
@@ -125,7 +127,7 @@ test("applyForkAdoption carries the timestamp ledger into the adopted child (#56
 });
 
 test("applyForkAdoption without a parent ledger leaves the child stamp-free (honest NULL, node mints on arrival)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const parent = {
         state: {
             blocks: [] as unknown[],
@@ -448,7 +450,7 @@ test("weak-adoption gate: equal-depth replays and truncated subviews start FRESH
 });
 
 test("maybeAdoptResume weak path (via): seeds refs+stamps+blocks and logs the WEAK relationship (#5608)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const { parsed, msgs, parent, child } = weakFixtures();
     const lines: string[] = [];
     const outcome = maybeAdoptResume({
@@ -473,7 +475,7 @@ test("maybeAdoptResume weak path (via): seeds refs+stamps+blocks and logs the WE
 });
 
 test("maybeAdoptResume strong path (no via): success-line phrasing unchanged (#1486 regression guard)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const { parsed, parent, child } = weakFixtures();
     const lines: string[] = [];
     maybeAdoptResume({

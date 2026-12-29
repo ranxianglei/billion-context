@@ -181,9 +181,8 @@ test("seq interval lane flow: stamps ride the body, fold records the interval, o
         assert.equal(blocks.length, 1, `one block recorded: ${JSON.stringify(blocks.map((b) => b.blockId))}`);
         assert.equal(blocks[0]!.startSeq, 1, "store row bounds start at the second covered row (0-based)");
         assert.equal(blocks[0]!.endSeq, 3, "store row bounds end at the fourth covered row (0-based)");
-        const payload = JSON.parse(blocks[0]!.payloadJson) as { startSeq?: number; endSeq?: number };
-        assert.equal(payload.startSeq, 2, "kernel payload bounds start at the second ledger stamp (1-based)");
-        assert.equal(payload.endSeq, 4, "kernel payload bounds end at the fourth ledger stamp (1-based)");
+        const payload = JSON.parse(blocks[0]!.payloadJson) as { coveredRanges?: Array<{ start: number; end: number }> };
+        assert.deepEqual(payload.coveredRanges, [{ start: 2, end: 4 }], "kernel payload ranges start at the second ledger stamp (1-based)");
 
         // the outbound body must serve the summary anchor plus the uncovered
         // tail — the covered originals are suppressed (interval coverage).

@@ -1,5 +1,5 @@
 import { activeBlocks, coveredMessageIds } from "./state.js";
-import type { CompressionState, CoreMessage } from "./types.js";
+import type { CompressionBlock, CompressionState, CoverageRange, CoreMessage } from "./types.js";
 
 export const SUMMARY_HEADER = "[Compressed conversation section]";
 
@@ -54,37 +54,60 @@ export function isCovered(id: string, coveredBases: Set<string>): boolean {
   return coveredBases.has(baseIdOf(id));
 }
 
+/** #9120: the coverage ranges of a block, in canonical order. Reads the
+ *  #9120 multi-interval field; falls back to the retired #4316 layer-3
+ *  single interval (startSeq/endSeq) for states persisted before the
+ *  retirement, so an old kstate keeps exactly its old claim. Never guesses:
+ *  an unproven fold (no ranges, no legacy bounds — including the -1/-1
+ *  "no claim" sentinel of PR #4725 N1) reads as []. */
+export function coveredRangesOf(block: CompressionBlock): CoverageRange[] {
+  if (Array.isArray(block.coveredRanges)) {
+    return block.coveredRanges.filter(
+      (r) =>
+        r != null &&
+        Number.isSafeInteger(r.start) &&
+        Number.isSafeInteger(r.end) &&
+        r.start >= 0 &&
+        r.end >= r.start,
+    );
+  }
+  const legacy = block as unknown as { startSeq?: unknown; endSeq?: unknown };
+  if (
+    typeof legacy.startSeq === "number" &&
+    typeof legacy.endSeq === "number" &&
+    legacy.startSeq >= 0 &&
+    legacy.endSeq >= legacy.startSeq
+  ) {
+    return [{ start: legacy.startSeq, end: legacy.endSeq }];
+  }
+  return [];
+}
+
 /**
- * #4316 layer 3: seq-interval coverage claims. A block that recorded an exact
- * ledger interval (startSeq/endSeq) covers ANY message carrying a ledgerSeq
- * stamp inside that interval — id churn (model switch / re-stamp / re-encode
- * re-mints every content-hash id) cannot invalidate the positional claim.
- * Blocks without bounds contribute nothing; messages without stamps are
- * decided by the id path alone. Both paths run in parallel (union): the id
- * path stays byte-identical for unstamped traffic.
+ * #4316 layer 3 / #9120: seq-interval coverage claims. A block that recorded
+ * exact ledger ranges covers ANY message carrying a ledgerSeq stamp inside
+ * one of them — id churn (model switch / re-stamp / re-encode re-mints every
+ * content-hash id) cannot invalidate the positional claim. #9120: a block
+ * carries MULTIPLE intervals (one compression call can cover several
+ * disjoint segments around protected-message holes), so the claim is the
+ * union of its ranges — a hole stays a hole instead of being swallowed by a
+ * min/max span. Blocks without ranges contribute nothing; messages without
+ * stamps are decided by the id path alone. Both paths run in parallel
+ * (union): the id path stays byte-identical for unstamped traffic.
  *
  * The -1/-1 "no claim" sentinel (PR #4725 N1: storage writes it when a
  * block's covered ids cannot be resolved to transcript rows, e.g. migrated
- * pre-unified-storage folds) contributes nothing — with the historical
- * endSeq >= startSeq guard alone it would pass as a REAL interval and, for
- * the [0,0] placeholder it replaces, suppress the seq-0 message as already
- * folded. [0,0] itself stays a legitimate claim: a block can genuinely
- * cover just seq 0.
+ * pre-unified-storage folds) contributes nothing — coveredRangesOf filters
+ * it out (start >= 0). [0,0] itself stays a legitimate claim: a block can
+ * genuinely cover just seq 0.
  */
 export function coveredSeqIntervals(
   state: CompressionState,
-): Array<{ start: number; end: number }> {
-  const intervals: Array<{ start: number; end: number }> = [];
+): CoverageRange[] {
+  const intervals: CoverageRange[] = [];
   for (const block of state.blocks) {
     if (!block.active) continue;
-    if (
-      typeof block.startSeq === "number" &&
-      typeof block.endSeq === "number" &&
-      block.startSeq >= 0 &&
-      block.endSeq >= block.startSeq
-    ) {
-      intervals.push({ start: block.startSeq, end: block.endSeq });
-    }
+    intervals.push(...coveredRangesOf(block));
   }
   return intervals;
 }
@@ -251,6 +274,10 @@ interface SummaryAnchor {
   blockId: string;
   summary: string;
   topic?: string;
+  /** #9004: the block's booked carrier rid (CompressionBlock.carrierRid),
+   *  stamped onto the rendered carrier as ledgerSeq so the record leg binds
+   *  it by rid. Undefined = not yet booked. */
+  carrierRid?: number;
   insertAt: number;
   /** True when no anchor id was present in the input (the substrate is off
    *  the wire). Unresolved anchors park before the newest user message and
@@ -296,6 +323,7 @@ function collectSummaryAnchors(
         blockId: block.blockId,
         summary: block.summary,
         topic: block.topic,
+        carrierRid: block.carrierRid,
         insertAt: existingIndex,
       });
       continue;
@@ -325,6 +353,7 @@ function collectSummaryAnchors(
       blockId: block.blockId,
       summary: block.summary,
       topic: block.topic,
+      carrierRid: block.carrierRid,
       // Unresolved (no anchor id present in this input): park before the
       // newest user message — see prune() for the #3640/#2733 reasoning.
       // Tail-parking (the pre-#3640 behavior) let stale summaries land after
@@ -574,6 +603,12 @@ function renderSummary(anchor: SummaryAnchor): CoreMessage {
     role: "system",
     contentType: "text",
     text,
+    // #9004: stamp the booked carrier rid as ledgerSeq (the kernel's
+    // message-level rid carrier — stripped from recorded bytes, never on the
+    // wire) so the record leg binds the carrier by rid, retiring its last
+    // msgid-keyed lookup. Absent until the host writes the fold's booking
+    // back — the carrier then enters fresh (#9010).
+    ...(anchor.carrierRid !== undefined ? { ledgerSeq: anchor.carrierRid } : {}),
   };
 }
 

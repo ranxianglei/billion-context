@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createCore, defaultConfig, type CoreMessage } from "acp-kernel";
@@ -8,7 +14,7 @@ import { rewriteResponsesJsonResponseAsync } from "../src/stream-responses.ts";
 import { rewriteGoogleJsonResponseAsync } from "../src/stream-google.ts";
 
 const emission = "\n<parameter=ref>\nm00608\n</parameter>\n<parameter=summary>\nconsume the read output\n</parameter>\n</function>\n</function_calls>";
-const renderTag = '<acp tokens="177" type="text">m00155</acp>';
+const renderTag = '<acp dir="req" tokens="177" type="text">m00155</acp>';
 
 function context(armed: boolean, requestText: string): RewriteCtx {
     const config = defaultConfig(200_000);

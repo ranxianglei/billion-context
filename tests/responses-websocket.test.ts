@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import assert from "node:assert/strict";
 import http from "node:http";
 import https from "node:https";
@@ -34,6 +40,15 @@ process.env.XDG_DATA_HOME = testHome;
 process.env.XDG_CACHE_HOME = testHome;
 
 const user = (text: string): Item => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+
+// #8523: the responses lane tags tool-result text views (render strategy
+// "text-plus-tool-result"), so wire outputs carry the injected acp tag line.
+// These survival tests assert the RESULT survives folds/continuations — strip
+// exactly one leading injected tag before the exact comparison (hex escapes
+// per KDD #2, same idiom as the ref probe in the fold test below). Double or
+// corrupted tags still fail the comparison.
+const stripLeadingAcpTag = (value: unknown): unknown =>
+    typeof value === "string" ? value.replace(/^\x3cacp\s[^\x3e]*\x3em\d+\x3c\/acp\x3e\n?/, "") : value;
 
 test("WS history: expand deltas, exact-prefix continuation, and reset after a fold", () => {
     const history = new ResponsesWsHistory();
@@ -146,7 +161,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
     // #4204: the 429-hold table is process-global (keyed by origin+credential); clear it per fixture so a prior test's hold cannot answer this fixture's first turn locally when the OS reuses the same ephemeral port (#4945 CI flake).
     _resetUpstreamThrottleForTest();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-responses-ws-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const rows: Array<{ request: Item; full: Item[]; headers: http.IncomingHttpHeaders }> = [];
     const snapshots = new Map<string, Item[]>();
@@ -821,7 +836,7 @@ test(`Responses WS: actual fold and successive tool results survive ${terminalOu
             }
             for (const [index, priorCall] of calls.entries()) {
                 assert.ok(next.full.some(item => item.type === "function_call" && item.call_id === priorCall.call_id), `Missing call ${index} in ${terminalOutput} continuation`);
-                assert.ok(next.full.some(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && item.output === `STATUS_RESULT_${index}`), `Missing result ${index} in ${terminalOutput} continuation`);
+                assert.ok(next.full.some(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && stripLeadingAcpTag(item.output) === `STATUS_RESULT_${index}`), `Missing result ${index} in ${terminalOutput} continuation`);
             }
             assert.ok(!JSON.stringify(next.full).includes("OLD-BULKY-SENTINEL"));
             assert.ok(JSON.stringify(next.full).includes("SUMMARY-WS-FOLD"));
@@ -841,7 +856,7 @@ test(`Responses WS: actual fold and successive tool results survive ${terminalOu
                 assert.equal(next.request.previous_response_id, undefined, fault);
                 for (const [i, priorCall] of calls.entries()) {
                     assert.equal(next.full.filter(item => item.type === "function_call" && item.call_id === priorCall.call_id).length, 1, fault);
-                    assert.equal(next.full.filter(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && item.output === `STATUS_RESULT_${i}`).length, 1, fault);
+                    assert.equal(next.full.filter(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && stripLeadingAcpTag(item.output) === `STATUS_RESULT_${i}`).length, 1, fault);
                 }
                 assert.ok(!JSON.stringify(next.full).includes("OLD-BULKY-SENTINEL"));
                 assert.ok(JSON.stringify(next.full).includes("SUMMARY-WS-FOLD"));

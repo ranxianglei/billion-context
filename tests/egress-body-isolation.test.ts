@@ -129,7 +129,7 @@ test("real proxy delivers the original binary payload after an egress plugin cor
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({ port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1", routes: {},
         modelContextLimit: 10_000, kernelConfig: defaultConfig(10_000), compress: { injectTool: false, injectNudge: false },

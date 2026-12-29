@@ -7,6 +7,7 @@ import { sqliteOpenFailureHint } from "../src/storage/shadow.ts";
 import { _resetStorageRuntimeStatusForTest, storageStatusWire } from "../src/storage/runtime-status.ts";
 import { SessionStore } from "../src/persist.ts";
 import { setLogCapture } from "../src/logger.ts";
+import { dataDirName } from "../src/paths.js";
 import { rmrf } from "./tmp-rm.ts";
 
 /**
@@ -43,7 +44,7 @@ test("hint: win32 + CANTOPEN carries the OS-level suspects", () => {
         const hint = sqliteOpenFailureHint(CANT_OPEN);
         assert.ok(hint.includes("win32"), "names the platform");
         assert.ok(hint.includes("antivirus"), "points at AV exclusions");
-        assert.ok(hint.includes("%USERPROFILE%\\.local\\share\\billion-context\\"), "names the exclusion target");
+        assert.ok(hint.includes(`%USERPROFILE%\\.local\\share\\${dataDirName()}\\`), "names the exclusion target");
         assert.ok(hint.includes("deleting the file will not clear a lock"), "corrects the delete-file advice");
     } finally {
         restore();

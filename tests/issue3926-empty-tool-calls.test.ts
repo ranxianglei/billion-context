@@ -104,8 +104,8 @@ function makeLoopCtx(): {
         session: {
             id: "issue3926-empty-tool-calls-loop",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-            pendingRetrievals: [],
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
+
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -144,7 +144,6 @@ test("#3926 openai loop: empty tool_calls stream delivers round-1 text end-to-en
         { model: "gpt", stream: true },
         { url: "http://mock", headers: {} },
         createOpenaiAdapter({ model: "gpt" }),
-        buildCompressSystemPrompt(),
     )) chunks.push(chunk);
     const output = Buffer.concat(chunks).toString("utf8");
     assert.equal((output.match(/"content":"9"/g) ?? []).length, 1, `streamed round-1 text "9" reaches the client exactly once, got: ${output}`);

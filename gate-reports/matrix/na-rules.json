@@ -1,0 +1,26 @@
+{
+  "version": 3,
+  "rules": [
+    {
+      "id": "NA1",
+      "where": { "S": "S1", "C": "CA" },
+      "reason": "fork（POST /__bili/replicas + 四张 egress 表）是 egressPlane 功能，egressPlane 关时端点不开，格无意义"
+    },
+    {
+      "id": "NA2",
+      "where": { "S": "S6", "C": "CA" },
+      "reason": "会话中切出站 wire 依赖 egressPlane（现 W 车道即以 egressPlane 开跑）"
+    },
+    {
+      "id": "NA3",
+      "where": { "wire": "off-diagonal", "S": ["S0", "S1", "S2", "S3", "S4", "S5"] },
+      "reason": "保线代理：protocol 是入站分类器（src/config.ts:57-70 'body must still parse as the declared protocol or it relays verbatim (#1284)'），全 src 无转线代码——稳态格出站 wire 恒等于入站 wire；非对角 wire 对由 S6 会话中切换覆盖（2026-12-01 用户确认，discussion 8043 第五条评论）"
+    },
+    {
+      "id": "NA4",
+      "where": { "wire": "diagonal", "S": "S6" },
+      "reason": "S6 就是会话中切出站 wire 的非对角场景；切到同一 wire 是 no-op"
+    }
+  ],
+  "note": "其余全部有效。S3（回退/撤回）功能尚缺但按总原则全格保留——回归倒逼功能，功能缺失记红不记 N/A（issue #8062）。非对角稳态格不再作为独立运行格，避免对保线代理制造永不可能的期望。"
+}

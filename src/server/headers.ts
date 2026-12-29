@@ -13,6 +13,18 @@ export function safeSessionId(id: string | undefined): string {
 export const NO_IDENTITY_MESSAGE =
     "Missing stable conversation identity. Send one of the headers: x-session-id, x-session-affinity, x-acp-session, x-opencode-session-id, x-opencode-session, x-claude-code-session-id, session-id — or body session_id / prompt_cache_key (responses/openai/anthropic). Requests replaying a conversation history are matched by content prefix affinity (#309); this one carries no usable history signal.";
 
+/** 400 body for requests the egress plane refuses to serve anonymously
+ *  (owner ruling 2026-12-14): with the plane ON, a request with no
+ *  client-provided identity would ride the #309 prefix-affinity lane, but
+ *  those content-derived pfa-* sessions record no lineage and cannot survive
+ *  a proxy restart — every restart silently re-registers the conversation as
+ *  a NEW anonymous session (the gate-local lane B fork-bug evidence). The
+ *  refusal is loud instead of silently lossy. Starts with the same phrase as
+ *  NO_IDENTITY_MESSAGE so clients keying on that prefix see one identity
+ *  error family. */
+export const NO_IDENTITY_EGRESS_MESSAGE =
+    "Missing stable conversation identity while the egress plane is ON. Send one of the headers: x-session-id, x-session-affinity, x-acp-session, x-opencode-session-id, x-opencode-session, x-claude-code-session-id, session-id — or body session_id / prompt_cache_key. With the egress plane ON the anonymous prefix-affinity lane (#309) is refused: its content-derived session ids record no lineage and cannot survive a proxy restart (owner ruling 2026-12-14). Set BILI_ROLLOUT_EGRESS_PLANE=0 (or rollout.features.egressPlane=false) to run the anonymous lane.";
+
 export const UPSTREAM_HOP_HEADERS = new Set([
     "host",
     "content-length",
@@ -30,10 +42,9 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     "x-bili-passthrough",
     // OMP host owns recovery; consume this marker before provider egress.
     BILI_HOST_RECOVERY_OWNER_HEADER,
-    // #5418: watermark fastpath handshake — client→proxy watermark claim and
-    // proxy→client measured total. Pure billing-plane bookkeeping; the A/B
-    // golden (tests/issue5403-watermark-fastpath.test.ts) pins that neither
-    // ever reaches a model endpoint.
+    // #5418: watermark fastpath handshake headers — retired server-side
+    // (#9435), but a stale client may still send them; they are pure
+    // bookkeeping and must never reach a model endpoint, so strip at egress.
     "x-bili-pf-count",
     "x-bili-pf-seq",
     "x-bili-pf-tail-ids",
@@ -49,10 +60,10 @@ export const UPSTREAM_HOP_HEADERS = new Set([
     // must never see it.
     "x-bili-msg-ids",
     // zed cloud lane marker: stamped by the /completions envelope classifier in
-    // handle() so the prepare* layers can tell the zed wire apart (its response
-    // is NDJSON byte-passthrough, so the model-side compress surface is off).
-    // Pure bili-internal bookkeeping like the pf-* handshake above; the real
-    // upstream must never see it.
+    // handle() as wire-level observability of the classification. No in-repo
+    // reader remains - the lane spine receives the zed fact as a LaneArgs field
+    // (noToolInject). Pure bili-internal bookkeeping like the pf-* handshake
+    // above; the real upstream must never see it.
     "x-bili-zed-lane",
     "te",
     "trailer",

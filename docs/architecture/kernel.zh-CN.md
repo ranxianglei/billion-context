@@ -15,10 +15,13 @@
 - **消息 id 永不复用。** 内容哈希 id 与 ref 编号（`mNNNNN`）永远只指一条消息——即使它已死（被编辑/截断/折叠）；模型可以引用它见过的任何编号。
 - **无损往返；受保护工具硬排除；规范节点顺序。** 结构性不变量，人工闸口。
 - **人工评审，永远。** 任何 `kernel/**` 改动与 `src/update.ts` 同档：永不自动合并；PR 正文必须写 `kernel-change: <reason>`（CI `kernel-guard`）。
+- **诊断走注入的 sink，绝不走进程 console（#7791）。** 内核保持无 I/O，回合中的诊断（屏幕丢弃预算、配置校验）经 `Ports.warn` 交给宿主——CLI 车道默认 `console.warn`，bili 的车道走 `src/kernel-warn-channel.ts`：inline 车道只写 bili.log（内嵌宿主里 stderr 就是 TUI），server 车道走 tee logger。
 
 ## 工作机制
 
 **输入。** canonical cores（宿主无关消息形态）+ `CompressionState`——blocks / refs / dead_refs / checkpoints / nudge / tokenSnapshot。判定运行在 `applyCompression` 实际执行的那个数组类上（`applyView`，KDD #12）。
+
+**两个入口（#9160）。** `processTurn` 对全量视图跑完整管线——折叠 pass，以及所有无账本权威的车道。`processTurnIncremental` 只对新 tail 跑 TRANSFORM 节点；决策节点读完整账本视图（`ledgerView`）并自行从中计算保护（宿主算好的 `protectedSnapshot` 交接已在 #9575 退役），全局模块（prune、absorb）只在折叠 pass 运行。openai 车道从第 2 轮起喂它 tail；seed 前缀由账本判定、永不重处理。
 
 **单元投影。** `projectUnit`（`kernel/src/unit-projection.ts`）是**唯一**的可折叠定义（#3236）：边界扩张 → 载体/覆盖/媒体剥离 → 保护区剥离 → turn-integrity → 空判定；返回结构化投影，或返回与 apply 侧逐字节一致的待抛致命错误。推荐侧对最终单元再过一遍、把致命单元降级为 gap——没有 advertise→reject 振荡。
 

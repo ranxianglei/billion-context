@@ -52,7 +52,7 @@
 | antigravity / qoder / copilot / zcode | 各客户端键（antigravity 线上无任何身份头） | 转录布局部分已证（#5825 各线程） | — | 需一次登录态测量才能适配 |
 | grok-shell / kiro | 已识别 | 模型线上无可用的消息级实体（源码证明） | 不适用 | 只有会话半程——按闭合备忘收尾 |
 | aider / jcode / kimi | 无稳定会话键 | 无可用消息 id | 不适用 | 内容哈希回退即最优——按闭合备忘收尾 |
-| codex | 会话已知 | item.id 属 provider 命名空间；自铸 id 两次生产否决（#242/#1474） | 不适用 | 暂缓，等 #5643 裁定 |
+| codex | thread-id / x-codex-turn-metadata（0.147.0） | responses wire `input[].id`：`msg_`/`fco_` 由 codex 自铸（uuidv7，跨轮且跨 resume 稳定——实测），`rs_`/`fc_` 由 provider 签发——逐元素均稳定；bili 历史改写 id（#242/#1474）已修（provider/client id 现逐字透传） | `src/identity-codex.ts`（mode 2 wire-native：对齐投影的全有全无提取，门 `responsesWireIds`） | 已接线（responses wire：提取稳定 host id → stage0 pin；#8279） |
 | trae / amp | — | — | — | 阻塞：外部拿不到构件 |
 
 ## 3. 信任边界

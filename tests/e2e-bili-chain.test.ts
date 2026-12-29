@@ -81,7 +81,7 @@ function chainWarnings(logs: { level: string; msg: string }[]): { level: string;
 }
 
 test("#300: inbound foreign x-bili-hop → B passes through WITHOUT processing", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const logs: { level: string; msg: string }[] = [];
     setLogCapture((level, msg) => logs.push({ level, msg }));
@@ -145,7 +145,7 @@ test("#300: inbound foreign x-bili-hop → B passes through WITHOUT processing",
 });
 
 test("#300: A→B chain → single-layer processing, B warns + passes through", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const logs: { level: string; msg: string }[] = [];
     setLogCapture((level, msg) => logs.push({ level, msg }));

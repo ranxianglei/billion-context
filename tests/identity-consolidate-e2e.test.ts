@@ -19,11 +19,11 @@
  *      why the lane passes the in-memory value);
  *   C. the position frontier is the message frontier, NOT the live-view
  *      length — after a REAL kernel fold the live view is 50 rows while
- *      the frontier is 82. The fold's compaction physically removed the I
- *      rows its base subsumed (#7574), so raw MAX(log_seq) is 0 right
- *      after a fold: the frontier lives in the base payload's highWater,
- *      and the stateless branch must read it through egressMessageHighWater
- *      (the review-critical fix this test pins);
+ *      the frontier is 81 (system sentinel + 80 originals + the carrier). The fold's D ops shrink the STATE view (7773),
+ *      but the flow is append-only and keeps every row it ever wrote, so
+ *      raw MAX(rid) IS the frontier: the stateless branch must read it
+ *      through egressMessageHighWater (the review-critical fix this test
+ *      pins);
  *   D. the R3 latch lands on the SESSIONS row (no l1 row for the sid),
  *      survives a restart, and the operator clear releases it;
  *   F. double-latched migration state (pre-migration l1 latch +
@@ -37,6 +37,12 @@
 
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+// KDD #25: these suites assert the LEGACY table shape (l1 rows, GC, fork
+// reads) while egressPlane=1 — they simulate a pre-gate DB, so force the
+// full table set (the production gate would skip the 12 legacy tables on
+// this fresh test database; the 7-table invariant is covered by
+// tests/eg-sweep-egress-identity.test.ts).
+process.env.BILI_TEST_FORCE_FULL_DDL = "1";
 process.env.BILI_ROLLOUT_PLUGIN_LANE_SERVER_HISTORY = "1";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,10 +58,11 @@ import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap 
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
-import { runStage0 } from "../src/snapshot/stage0.ts";
-import { FoundationRejectError } from "../src/snapshot/plane.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
+import { egressOpLogSource } from "../src/plugin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
 import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-record.ts";
@@ -76,7 +83,7 @@ function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
     const session = {
         id: sessionId,
         meta: { protocol: "anthropic" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {} as Record<string, unknown>,
         state: createInitialState(),
         createdAt: Date.now(),
@@ -84,7 +91,7 @@ function makeCtx(sessionId: string, messages: CoreMessage[] = MESSAGES): Ctx {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
     const ctx = {
         core: createCore(),
@@ -105,7 +112,7 @@ function persistable(ctx: Ctx, messages: CoreMessage[]): never {
         lastMessages: messages as never,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as never;
 }
 
@@ -131,7 +138,6 @@ function closeStore(store: SessionStore, dir: string, db: Db | null): void {
 }
 
 const bm = (id: string): BiliMessage => ({ id, role: "user", content: [{ type: "text", text: id }] } as unknown as BiliMessage);
-const STAGE0_BASE = { lane: "openai", incomingSeqs: null, log: () => {} } as const;
 
 const L1_COUNT = (db: Db, sid: string) => (db.prepare("SELECT count(*) AS n FROM l1_world WHERE sess_raw = ?").get(sid) as { n: number }).n;
 const FLOW_SEQS = (db: Db, sid: string) => (db.prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as { op_seq: number }[]).map((r) => r.op_seq);
@@ -154,16 +160,12 @@ test("A: a legacy (non-egress) session still runs the full l1 path — byte-iden
         const u = () => store.egressOpLogStore();
         const d1 = u()!.snapStage0(sid, ["l1", "l2", "l3", "l4", "l5"]);
         assert.equal(d1.decision.mode, "issue", "first turn issues the cursor (legacy verdict vocabulary)");
-        const r1 = runStage0({ sessionId: sid, msgs: ctx.messages as unknown as BiliMessage[], incomingMsgIds: ["l1", "l2", "l3", "l4", "l5"], pluginMode: true, ...STAGE0_BASE });
-        assert.ok(r1.cohortRan && r1.pinned !== null, "the lane's full-form pin applied");
         assert.equal(L1_COUNT(vd(), sid), 1, "the l1 ledger row landed (legacy path intact)");
         assert.equal(FLOW_SEQS(vd(), sid).length, 0, "no egress flow row for a non-egress session");
 
         const d2 = u()!.snapStage0(sid, ["l1", "l2", "l3", "l4", "l5"]);
-        const r2 = runStage0({ sessionId: sid, msgs: ctx.messages as unknown as BiliMessage[], incomingMsgIds: ["l1", "l2", "l3", "l4", "l5"], pluginMode: true, ...STAGE0_BASE });
         assert.equal(d2.decision.mode, "echo", "second turn echoes from the l1 ledger");
         assert.equal(d2.decision.replay, true);
-        assert.ok(r2.pinned !== null && r2.pinned.length === 5, "the full-form pin re-stamps every turn (#6785: the pin runs on watermark-hit turns too) — the ECHO is the decision, not the pin");
     } finally {
         closeStore(store, dir, db);
     }
@@ -190,32 +192,36 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         // leaves one dormant l1 row; stateless-ness starts at turn 2.
         const d1 = ustore()!.snapStage0(sid, [...ids]);
         assert.equal(d1.decision.mode, "issue", "turn 1 is still the legacy path — the flag is not durable yet");
-        const r1 = runStage0({ sessionId: sid, msgs, incomingMsgIds: [...ids], pluginMode: true, convBound: true, ...STAGE0_BASE });
-        assert.ok(r1.cohortRan && r1.pinned !== null, "the lane's full-form pin applied");
         assert.equal(L1_COUNT(vd(), sid), 1, "the turn-1 legacy l1 row (dormant — never routed again once the flow row exists)");
 
         // turn 1 save: the op log lands
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(row1.length, 6, "system row + 5 messages");
         await store.writeNow(persistable(ctx, ctx.messages));
 
         // turn 2: echo — the same 5 ids are all in the flow, now STATELESS
         const d2 = ustore()!.snapStage0(sid, [...ids]);
-        const r2 = runStage0({ sessionId: sid, msgs, incomingMsgIds: [...ids], pluginMode: true, convBound: true, ...STAGE0_BASE });
         assert.equal(d2.decision.mode, "echo", "the egress verdict is replay math, not ledger math");
         assert.equal(d2.decision.replay, true);
-        assert.equal(d2.decision.window.maxPos, 5, "frontier = MAX(log_seq): the system row is 0 (outside the citation space), the 5 messages 1..5");
-        assert.ok(r2.pinned !== null && r2.pinned.length === 5, "the full-form pin re-stamps every turn (#6785) — the ECHO is the decision, not the pin");
+        assert.equal(d2.decision.window.maxPos, 5, "frontier = MAX(rid): the system row is sentinel 0, the 5 messages rids 1..5");
 
-        // turn 3: grown array — the new id lands AT the frontier, past it
-        const msgs3 = [...msgs, bm("m6")];
+        // turn 3: grown array — the new id lands AT the frontier, past it.
+        // The conversation is the PRODUCTION echo shape: an egress-on session
+        // swaps every paired slot to the ledger-recorded bytes before the
+        // kernel and the record leg ever see them (ruling 7439-5), so turn 3
+        // resends turn 1's rows exactly as recorded — citation-tagged text
+        // (stampEgressOpCitations) — plus the fresh id. The tagged rows bind
+        // BY RID (the declaredRid fallback of #8908's rid-only binding) and
+        // turn 3 adds exactly one row. A bare client-id resend (no tag, no
+        // rid) cannot bind post-#9298 and re-mints every row — a shape the
+        // record leg never sees on this branch (the swap replaces it first).
+        const echoed = row1.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map((r) => JSON.parse(r.bytes) as BiliMessage);
+        const msgs3 = [...echoed, bm("m6")];
         const d3 = ustore()!.snapStage0(sid, [...ids, "m6"]);
-        const r3 = runStage0({ sessionId: sid, msgs: msgs3, incomingMsgIds: [...ids, "m6"], pluginMode: true, convBound: true, ...STAGE0_BASE });
         assert.equal(d3.decision.mode, "anchor");
-        assert.deepEqual(d3.decision.newIdPos, [{ id: "m6", pos: 6 }], "the new id's position comes from MAX(log_seq)");
+        assert.deepEqual(d3.decision.newIdPos, [{ id: "m6", pos: 6 }], "the new id's position comes from MAX(rid)");
         assert.equal(d3.decision.window.maxPos, 6);
-        assert.ok(r3.cohortRan && r3.pinned !== null);
-        const row3 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: msgs3 as unknown as CoreMessage[], systemText: "sys", nowMs: 1_005_000 });
+        const row3 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: msgs3 as unknown as CoreMessage[], systemText: "sys", nowMs: 1_005_000 }));
         assert.equal(row3.length, 7);
         await store.writeNow(persistable(ctx, msgs3));
 
@@ -232,7 +238,6 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
         assert.ok(await store.waitForReplicas(5000), "unified store ready after restart");
         assert.equal(await store.loadAsync(sid), null, "by design on this branch (#7474 P2): an egress-on session lands NO sessions row — the op log is the only authority; nothing to load");
         const d4 = store.egressOpLogStore()!.snapStage0(sid, [...ids, "m6"]);
-        const r4 = runStage0({ sessionId: sid, msgs: msgs3, incomingMsgIds: [...ids, "m6"], pluginMode: true, convBound: true, ...STAGE0_BASE });
         assert.equal(d4.decision.mode, "echo", "echo after restart — the op log is the authority");
         assert.equal(d4.decision.window.maxPos, 6);
         assert.equal(L1_COUNT(vd(), sid), 1, "still just the dormant turn-1 row");
@@ -242,7 +247,7 @@ test("B: an egress-on session runs a STATELESS stage-0 — no l1 row ever, acros
     }
 });
 
-test("C: after a REAL kernel fold the position frontier is MAX(log_seq), not the live-view length", async () => {
+test("C: after a REAL kernel fold the position frontier is MAX(rid), not the live-view length", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-identity-e2e-"));
     let store = openStore(dir);
     let db: Db | null = null;
@@ -255,15 +260,55 @@ test("C: after a REAL kernel fold the position frontier is MAX(log_seq), not the
         await store.writeNow(persistable(ctx, ctx.messages));
         const ustore = () => store.egressOpLogStore();
 
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
-        assert.equal(row1.length, 81, "system + 80");
-        await store.writeNow(persistable(ctx, ctx.messages));
+        // Production-shaped turn 1: the serve pipeline stamps the conversation
+        // BEFORE the kernel sees it (ingressEgressRows: rid mint + r<rid>
+        // re-key + ledgerSeq stamp — id-less rows are the wire shape, the
+        // codec mints no id for them), the kernel runs on the stamped view and
+        // the record leg records THAT stamped view. This is the only shape the
+        // fold booking path works in: egressOpLogSource replays the flow keyed
+        // by the kernel's r<rid> refs, and the ledger bytes must carry the
+        // r<rid> ids for the fold's survivor bytes to compare equal (id churn
+        // would book a U per survivor — the delta path freezes those).
+        const wireMsgs = ctx.messages.map((m) => ({ ...m, id: "" })) as unknown as BiliMessage[];
+        const stamped = ingressEgressRows(ustore() as never, sid, wireMsgs as never, "sys", {});
+        ctx.session.state = createInitialState();
+        const t1 = ctx.core.processTurn({ messages: stamped as never, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" });
+        ctx.session.state = t1.state;
 
-        // the real fold (production applyRanges → next-prepare processTurn)
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: stamped as never, systemText: "sys", nowMs: 1_000_000 }));
+        assert.equal(row1.length, 81, "system + 80");
+        await store.writeNow(persistable(ctx, stamped as unknown as CoreMessage[]));
+
+        // foldSrc through the REAL egressOpLogSource — the production fold
+        // input (#8887): the dense op-log replay with the structured rid baked
+        // at source (stampFlowNumbers), the compress tool folds THIS, never a
+        // raw client resend.
+        const foldSrc = egressOpLogSource(ctx.session as never);
+        assert.ok(foldSrc !== null && foldSrc.length === 80, "foldSrc = the dense 80-row conversation");
+        ctx.messages = foldSrc;
+
+        // the real fold: applyRanges puts the block in the kernel state (the
+        // coverage ranges are proven from the ledgerSeq stamps — #9120) AND
+        // books it into the egress op-log (#9501's bookEgressCompressFold
+        // chokepoint — the D-run retiring the covered rows + the summary I).
+        // The kernel-side computeFoldDelta below is asserted for shape only;
+        // the ledger is NOT re-booked by hand (that double-book is #9553).
+        // #8908 removed D from the normal record path — a plain recordEgressTurn
+        // can never retire rows, so only the fold booker emits the D.
         const res = applyRanges(SPEC(), ctx);
         assert.equal(res.outcome, "applied", `real fold expected, got: ${(res.text ?? "").slice(0, 200)}`);
+        const foldDelta = ctx.core.computeFoldDelta({
+            messages: foldSrc,
+            state: ctx.session.state,
+            config: { ...ctx.config, egressPlaneOn: true },
+            tokenCount: 6000,
+            renderTags: "none",
+        });
+        ctx.session.state = foldDelta.state;
+        assert.equal(foldDelta.deletedIds.length, 31, "the covered 31 ids retire");
+        assert.equal(foldDelta.inserted.length, 1, "the summary carrier lands");
         const folded = ctx.core.processTurn({
-            messages: ctx.messages,
+            messages: foldSrc,
             state: ctx.session.state,
             config: ctx.config,
             tokenCount: 6000,
@@ -271,80 +316,58 @@ test("C: after a REAL kernel fold the position frontier is MAX(log_seq), not the
         }).messages;
         assert.equal(folded.length, 50, "80 - 31 + 1 summary");
 
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000 });
+        // #9553: applyRanges already booked the fold (see above) — read the booked
+        // view. The former manual recordEgressFoldDelta double-booked it, so the
+        // append-only flow kept a second D+I pair and the fingerprint assert below
+        // died on [I x81, D, I, D, I] instead of [I x81, D, I].
+        const row2 = ustore()!.egressStateView(sid);
         assert.equal(row2.length, 51, "system + 50 folded");
         await store.writeNow(persistable(ctx, folded));
 
-        // the split this test pins: the live view SHRANK, the frontier did not —
-        // and the #7574 compaction detail that makes it subtle: the fold's own
-        // writeBase PHYSICALLY removed the I rows it subsumed, so right after a
-        // fold the flow holds the B base row ONLY and raw MAX(log_seq) is 0.
-        // The frontier survives exclusively in the base payload's highWater —
-        // egressMessageHighWater is the rule (same as nextSeqs) that reads it.
+        // the split this test pins: the live view SHRANK, the frontier did not.
+        // The flow is append-only (#7439/7773): the fold's D ops trim the
+        // STATE rows of the covered messages, but the flow keeps every row it
+        // ever wrote, so raw MAX(rid) IS the frontier.
         const view = egressStateView(vd(), sid);
         assert.equal(view.length, 51, "system row + the folded 50 — the live view SHRANK");
         const flowTypes = (vd().prepare("SELECT row_type FROM egress_flow WHERE session_id = ? ORDER BY op_seq").all(sid) as { row_type: string }[]).map((r) => r.row_type);
-        assert.deepEqual(flowTypes, ["B"], "the compaction left only the base row in the flow — everything it subsumed is physically gone");
-        const basePayload = JSON.parse((vd().prepare("SELECT payload FROM egress_flow WHERE session_id = ? AND row_type = 'B' ORDER BY op_seq DESC LIMIT 1").get(sid) as { payload: string }).payload) as { highWater: number };
-        assert.equal(basePayload.highWater, 81, "the system row is 0, the 80 originals 1..80, the fold's summary I-row 81 — the base carries the frontier");
+        // the flow keeps everything (append-only, #7439): turn 1's 81 I rows
+        // intact, then the fold's ops (the -D range for the covered originals,
+        // the -I summary). The 49 survivors' re-render drift is FROZEN by the
+        // 2026-12-16 no-U ruling (the record-only freeze drops it before the
+        // diff — a U row in the egress table is an error), so there are no
+        // U re-render rows. The STATE table in contrast holds the materialized
+        // live view (7773).
+        const expectedFlowTypes = [...Array(81).fill("I"), "D", "I"] as string[];
+        assert.deepEqual(flowTypes, expectedFlowTypes, "the flow keeps everything (append-only, #7439): turn 1's 81 I rows, then the fold's ops (1 D for the covered range, 1 I summary) — survivor re-renders are frozen, no U rows — the state plane is materialized, no base row");
+        const stateRows = (vd().prepare("SELECT COUNT(*) AS n FROM egress_state WHERE session_id = ?").get(sid) as { n: number }).n;
+        assert.equal(stateRows, 51, "the state table is the materialized live view (7773) — 51 live rows, no op copies, no base row");
+        const highWater = (vd().prepare("SELECT COALESCE(MAX(rid), 0) AS m FROM egress_flow WHERE session_id = ?").get(sid) as { m: number }).m;
+        assert.equal(highWater, 81, "the system row is sentinel 0, the 80 originals rids 1..80, the fold's summary I-row 81 — the flow's MAX(rid) IS the frontier");
 
         // a steady-state turn echoing three LIVE ids: the verdict carries the
-        // FRONTIER as maxPos. Pre-fix (raw MAX(log_seq), no base fallback) this
-        // computed 0 the turn right after every fold — and every persisted
-        // witness from this session on would have lied about where the world's
-        // positions live; under the live-length math it would say 50.
-        const tail = view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).slice(-3).map((r) => r.msgid);
+        // FRONTIER as maxPos. This computed 0 the turn right after every fold
+        // under the pruned-flow build (raw MAX(rid) with nothing left
+        // above the floor) — under the append-only flow it is the max rid
+        // of the retained rows, and under the live-length math it would say 50.
+        // The echoed ids are the BYTES ids, not the msgid column: an id-less
+        // wire client's rows carry server r<rid> stamps whose stored msgid is
+        // demoted to "" (egress-record.ts Path A — the r-root IS the
+        // identity), and the pin ledger reads the bytes id back out (store.ts
+        // egressRowPinId) — the served conversation the client echoes carries
+        // exactly those ids (rebuildCoreFromLog serves bytes verbatim).
+        const tail = view
+            .filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID)
+            .slice(-3)
+            .map((r) => (JSON.parse(r.bytes) as { id: string }).id);
         const d = store.egressOpLogStore()!.snapStage0(sid, tail);
         assert.equal(d.decision.mode, "echo", "the live tail is all in the flow — echo");
-        assert.equal(d.decision.window.maxPos, 81, "maxPos = 81 (the base highWater) — NOT 0 (raw MAX(log_seq) post-compaction) and NOT 50 (the live count)");
-        runStage0({ sessionId: sid, msgs: tail.map(bm), incomingMsgIds: tail, pluginMode: true, convBound: true, ...STAGE0_BASE });
+        assert.equal(d.decision.window.maxPos, 81, "maxPos = 81 (the base highWater) — NOT 0 (raw MAX(rid) post-compaction) and NOT 50 (the live count)");
     } finally {
         closeStore(store, dir, db);
     }
 });
 
-test("D: the R3 latch lands on the sessions row, survives a restart, and the clear releases it", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "bili-identity-e2e-"));
-    let store = openStore(dir);
-    let db: Db | null = null;
-    const vd = () => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
-    const sid = "sess-egress-r3";
-    try {
-        const ctx = makeCtx(sid, [bm("a"), bm("b"), bm("c")]);
-        ctx.session.metadata["egressAuthority"] = true;
-        await store.writeNow(persistable(ctx, ctx.messages));
-        // NO op log turn here — deliberately: the R3 fault path requires an
-        // EMPTY ledger (the #7574 exemption). With a non-empty ledger the
-        // mismatching tail silently degrades to the full signal (drift-class
-        // contract: never rejects); on an empty ledger a BROKEN short array
-        // (duplicate entry) is a collection fault (B1/D2). The host declares
-        // the channel but collects only 2 of 3; the sid is NOT convBound
-        // (no pluginAgent → the claim row is the proxy namespace → the store
-        // lookup says false).
-        const bad = () => runStage0({ sessionId: sid, msgs: ctx.messages as unknown as BiliMessage[], incomingMsgIds: ["a", "a"], pluginMode: true, ...STAGE0_BASE });
-        assert.throws(() => bad(), FoundationRejectError, "strike 1 → 400");
-        assert.throws(() => bad(), FoundationRejectError, "strike 2 → 400");
-        const r3 = bad();
-        assert.equal(r3.pinned, null, "strike 3 latches — the turn degrades to content-derived ids, no throw");
-        assert.equal(store.snapR3Latched(sid), true, "the store-level latch read is latched (sessions carrier)");
-
-        const col = (vd().prepare("SELECT r3_latched_at FROM sessions WHERE session_id = ?").get(sid) as { r3_latched_at: number | null }).r3_latched_at;
-        assert.ok(col != null && col > 0, "the latch timestamp is on the SESSIONS row");
-        assert.equal(L1_COUNT(vd(), sid), 0, "and nowhere on l1 — the placeholder-row ceremony is retired");
-        assert.ok(store.snapR3LatchedList().some((r) => r.sessRaw === sid), "the roster sees it");
-
-        // ---- RESTART: a restarted proxy must not re-arm the broken host ---
-        await store.closeQuietly();
-        _resetStoreForTest();
-        store = openStore(dir);
-        assert.ok(await store.waitForReplicas(5000), "unified store ready after restart");
-        assert.equal(store.snapR3Latched(sid), true, "the latch persisted");
-        assert.equal(store.snapR3LatchClear(sid), sid, "one clear reports the release (returns the sid — the sessions carrier was latched)");
-        assert.equal(store.snapR3Latched(sid), false, "the session is fully unlatched");
-    } finally {
-        closeStore(store, dir, db);
-    }
-});
 
 test("F: double-latched migration state — one clear releases BOTH carriers (review M1)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-identity-e2e-"));
@@ -390,7 +413,7 @@ test("E: GC and manual archive — the idle egress-on session with a recent op l
         assert.ok(ustore(), "unified store ready");
         // idle egress-on: the sessions row is 40 days old, the OP LOG is fresh
         vd().prepare("INSERT INTO sessions (session_id, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?)").run(eSid, OLD, OLD, JSON.stringify({ egressAuthority: true }));
-        recordEgressTurn({ store: ustore()!, sessionId: eSid, prev: undefined, conversation: [bm("e1")] as unknown as CoreMessage[], systemText: "sys", nowMs: now });
+        recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: eSid, prev: undefined, conversation: [bm("e1")] as unknown as CoreMessage[], systemText: "sys", nowMs: now }));
         // legacy twins: 40 days old, no op log, a couple of content rows each
         const contentHash = (s: string) => {
             const bytes = Buffer.from(`${s} body`);

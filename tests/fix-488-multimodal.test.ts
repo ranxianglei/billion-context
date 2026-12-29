@@ -12,6 +12,8 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
 import { REMOTE_IMAGE_TOKENS, imageTokensInParsedBody, imageTokensInRawBody } from "../src/image-tokens.ts";
+import { responsesToCore, patchResponsesInput } from "acp-kernel/wire";
+import { makeFoldHarness } from "./helpers/preflight-fold.ts";
 
 // Issue #488: (A) image bytes were invisible to every payload-size decision
 // while being forwarded verbatim, so multimodal payloads blew past the window
@@ -108,16 +110,16 @@ function longInput() {
     return input;
 }
 
-async function startProxy(upstreamPort: number): Promise<{ proxy: http.Server; url: string }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+async function startProxy(upstreamPort: number, window: number = 10_000): Promise<{ proxy: http.Server; url: string }> {
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
         host: "127.0.0.1",
         upstream: "http://127.0.0.1",
-        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-resp": { context: 10_000 } } } },
-        modelContextLimit: 10_000,
-        kernelConfig: defaultConfig(10_000),
+        routes: { [`http://127.0.0.1:${upstreamPort}`]: { models: { "gpt-resp": { context: window } } } },
+        modelContextLimit: window,
+        kernelConfig: defaultConfig(window),
         compress: { injectTool: true, injectNudge: true },
         promptCache: { routing: "auto" },
         sessionHeader: "x-acp-session",
@@ -140,51 +142,35 @@ async function startProxy(upstreamPort: number): Promise<{ proxy: http.Server; u
 }
 
 test("e2e #488-B (Responses): preflight summary requests carry store:false so codex relays accept them", async () => {
-    let summaryCalls = 0;
-    const summaryBodies: unknown[] = [];
-    const upstream = http.createServer((req, res) => {
-        const chunks: Buffer[] = [];
-        req.on("data", (c: Buffer) => chunks.push(c));
-        req.on("end", () => {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { stream?: boolean };
-            if (parsed.stream === false) {
-                summaryCalls += 1;
-                summaryBodies.push(parsed);
-                res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ output_text: SUMMARY_TEXT }));
-                return;
-            }
-            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-            res.write(completed(1000));
-            res.end();
-        });
+    // #9437: egress is default-ON, so a plain e2e request (startServer + fetch)
+    // ALWAYS latches the session and preflight skips the fold by design. Drive
+    // preflightCompressIfNeeded directly over a NON-latched session whose
+    // messages come from responsesToCore. The contract this test pins is the
+    // fold MECHANISM: every preflight summary request keeps store:false (codex
+    // relays reject store-ful summary requests with 400, killing the rescue).
+    const body = { model: "gpt-resp", stream: true, instructions: "You are the test coding agent.", input: longInput() };
+    const projection = responsesToCore(body, {});
+    const h = await makeFoldHarness({
+        messages: projection.msgs,
+        mode: "overflow",
+        protocol: "responses",
+        model: "gpt-resp",
+        summaryText: SUMMARY_TEXT,
+        fixedWindow: 10_000,
+        configWindow: 10_000,
+        wireBodyFor: (msgs) => JSON.stringify({ ...body, input: patchResponsesInput(projection, msgs) }),
+        preparedExtra: { responsesProjection: projection },
     });
-    upstream.listen(0, "127.0.0.1");
-    await once(upstream, "listening");
-    const upstreamPort = (upstream.address() as { port: number }).port;
-    const { proxy, url } = await startProxy(upstreamPort);
-
     try {
-        // Fresh session replaying an oversized raw history (~13k > 10k window,
-        // lastInputTokens=0) — preflight must run its summarization rescue.
-        const r = await fetch(url, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "resp-sess-b", instructions: "You are the test coding agent.", input: longInput() }),
-        });
-        assert.equal(r.status, 200, "oversized restored session's request succeeds");
-        await r.text();
-
-        assert.ok(summaryCalls >= 1, `preflight summarization ran (got ${summaryCalls})`);
-        for (const b of summaryBodies) {
-            assert.equal((b as { store?: unknown }).store, false, "preflight summary request keeps store:false");
+        await h.run();
+        assert.ok(h.summaryCalls() >= 1, "preflight summarization ran (got " + h.summaryCalls() + ")");
+        for (const raw of h.summaryRequests) {
+            const b = JSON.parse(raw) as { store?: unknown };
+            assert.equal(b.store, false, "preflight summary request keeps store:false");
         }
-
-        const s = listSessions().find((x) => x.meta.label === "resp-sess-b");
-        assert.ok(s, "session exists");
-        assert.ok((s!.state.blocks ?? []).some((b) => b.active), "compression block recorded from preflight");
+        assert.ok(h.activeBlocks().length > 0, "compression block recorded from preflight");
     } finally {
-        await closeAll(proxy, upstream);
+        await h.teardown();
     }
 });
 
@@ -277,10 +263,20 @@ test("e2e #488-A2 (Responses): image tokens count toward the output-budget clamp
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    const { proxy, url } = await startProxy(upstreamPort);
+    // The clamp window must sit where the text-only control still fits a 5k
+    // output request but an image-bearing turn does not. Under egress-on the
+    // responses wire rebuild currently duplicates input (#9493), so this turn's
+    // estimate is inflated (~11.7k tok: 3 image slots, not the 2 the client
+    // sent). 16_000 is chosen so the clamp still fires on the inflated estimate
+    // (->4096) AND keeps firing once #9493 is fixed (2 images, ~9.6k tok, still
+    // clamped), while the text-only control (~5.3k tok) stays unclamped. If a
+    // kernel prompt change grows the injected system+tools estimate the control
+    // can clamp too — the assertion below says so explicitly rather than
+    // failing as a bare number mismatch.
+    const { proxy, url } = await startProxy(upstreamPort, 16_000);
 
     try {
-        // Control: text-only input vs the 10k window — a 5k output request fits, no clamp.
+        // Control: text-only input vs the 16k window — a 5k output request fits, no clamp.
         const r1 = await fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -289,9 +285,10 @@ test("e2e #488-A2 (Responses): image tokens count toward the output-budget clamp
         assert.equal(r1.status, 200);
         await r1.text();
 
-        // Same shape plus two 2048×1536 screenshots (pixel-billed: 2 × 2,125 =
-        // 4,250 image tokens): input+output would overflow the 10k window, so
-        // the outgoing max_output_tokens must be clamped.
+        // Same shape plus two 2048×1536 screenshots. Under egress-on the wire
+        // rebuild duplicates the image (#9493), and even the two client images
+        // alone push input+output past the 16k window, so the outgoing
+        // max_output_tokens must be clamped.
         const shot = `data:image/png;base64,${realPngB64(2048, 1536)}`;
         const r2 = await fetch(url, {
             method: "POST",
@@ -301,7 +298,7 @@ test("e2e #488-A2 (Responses): image tokens count toward the output-budget clamp
         assert.equal(r2.status, 200);
         await r2.text();
 
-        assert.equal(forwardedMaxOutput[0], 5_000, "text-only request keeps its requested output budget");
+        assert.equal(forwardedMaxOutput[0], 5_000, "text-only request keeps its requested output budget (a clamp here means the window is too small for the current system+tools size — see the band note above startProxy)");
         assert.ok(forwardedMaxOutput.length >= 2, "image-bearing request was forwarded");
         assert.ok(forwardedMaxOutput[1] < 5_000, `image tokens shrink the output budget (got ${forwardedMaxOutput[1]})`);
         assert.ok(forwardedMaxOutput[1] >= 1024, "clamp stays above the floor");

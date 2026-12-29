@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { stripAcpTags, createTagEchoFilter } from "../src/loop/tag-echo-filter.ts";
 
 const LT = "\x3c";
-const OPEN = `${LT}acp tokens="2" type="text">`;
+const OPEN = `${LT}acp dir="req" tokens="2" type="text">`;
 const BARE_OPEN = `${LT}acp>`;
 const CLOSE = `${LT}/acp>`;
 
@@ -93,15 +93,15 @@ test("streaming: chunk boundary splits do not leak the orphan unit", () => {
 
 test("streaming: EOF after an opening — refs-only tails drop, mixed tails release", () => {
     assert.equal(streamChunks([BARE_OPEN, "m01233"]), "");
-    assert.equal(streamChunks([`${LT}acp tokens="2" type="text">`, "m01233"]), "");
-    assert.equal(streamChunks([`${LT}acp tokens="2" type="text">`, "m01233 m01234"]), "");
+    assert.equal(streamChunks([`${LT}acp dir="req" tokens="2" type="text">`, "m01233"]), "");
+    assert.equal(streamChunks([`${LT}acp dir="req" tokens="2" type="text">`, "m01233 m01234"]), "");
     assert.equal(streamChunks([BARE_OPEN, "see m01233"]), "see m01233");
     assert.equal(streamChunks(["note m01233"]), "note m01233");
 });
 
 test("streaming: swallow inner decision — refs-only body drops, prose body releases", () => {
-    assert.equal(streamChunks([`${LT}acp tokens="2" type="text">`, `m01233 m01234${CLOSE}`]), "");
-    assert.equal(streamChunks([`${LT}acp tokens="2" type="text">`, `x m01233${CLOSE}`]), "x m01233");
+    assert.equal(streamChunks([`${LT}acp dir="req" tokens="2" type="text">`, `m01233 m01234${CLOSE}`]), "");
+    assert.equal(streamChunks([`${LT}acp dir="req" tokens="2" type="text">`, `x m01233${CLOSE}`]), "x m01233");
 });
 
 test("streaming: over-budget refs-only tail discards, over-budget mixed tail releases", () => {

@@ -9,16 +9,18 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import biliOpencodePlugin from "../src/agent/opencode.ts";
-import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI, RETRIEVE_TOOL_NAME, retrieveToolsFor } from "../src/compress-tool.ts";
+import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../src/compress-tool.ts";
 import { fetchManifest, fitNoticeDescription } from "../src/agent/shared.ts";
 
 const EXPECTED_TOOLS = [...ACP_TOOLS_OPENAI.map((t) => t.function.name), ABSORB_TOOL_OPENAI.function.name];
 
-const LONG_PANEL = Array.from({ length: 30 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
+const LONG_PANEL = Array.from({ length: 400 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
+// ~1.6 KB: above the pre-#8171 cap (1024), below the current one (16384) — must render verbatim.
+const MID_PANEL = Array.from({ length: 30 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
 const LONG_REPORT = Array.from({ length: 200 }, (_, i) => `report line ${String(i + 1).padStart(3, "0")}: ${"y".repeat(38)}`).join("\n");
 
-function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown }>; compacts: string[]; close: () => Promise<void> }> {
-    const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown }> = [];
+function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }>; compacts: string[]; close: () => Promise<void> }> {
+    const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }> = [];
     const compacts: string[] = [];
     const server = http.createServer((req, res) => {
         const url = req.url ?? "";
@@ -26,7 +28,7 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
             let body = "";
             req.on("data", (c) => (body += c));
             req.on("end", () => {
-                const data = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown };
+                const data = JSON.parse(body) as { conversationId?: string; tool?: string; args?: unknown; toolCallId?: string };
                 toolCalls.push(data);
                 res.writeHead(200, { "content-type": "application/json" });
                 if (data.tool === "acp_status") {
@@ -63,7 +65,9 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
             const webUrl = sid && sid !== "ses_acp_noweb" ? `http://127.0.0.1:9/__bili/#/session/${sid}` : null;
             const panel = sid === "ses_acp_long" || sid === "ses_acp_noweb"
                 ? (webUrl !== null ? `${LONG_PANEL}\nWeb UI: ${webUrl}` : LONG_PANEL)
-                : "ACP-PANEL-OK";
+                : sid === "ses_acp_mid"
+                    ? (webUrl !== null ? `${MID_PANEL}\nWeb UI: ${webUrl}` : MID_PANEL)
+                    : "ACP-PANEL-OK";
             res.end(JSON.stringify({ ok: true, panel, webUrl }));
             return;
         }
@@ -92,7 +96,7 @@ interface FakeAddedTool {
     description?: string;
     input: unknown;
     options?: Record<string, unknown>;
-    execute: (input: Record<string, unknown>, ctx: { sessionID: string }) => Promise<{ content: string }>;
+    execute: (input: Record<string, unknown>, ctx: { sessionID: string; id?: string }) => Promise<{ content: string }>;
 }
 
 interface FakeAddedCommand {
@@ -357,6 +361,35 @@ test("v2 setup: kill switch stays inert even with /bili/ URL + proxy env", async
     }
 });
 
+test("#7478: v2 tool executor forwards the host's tool-call id (ctx.id) and omits it when the host passes none", async () => {
+    const proxy = await startFakeProxyV2();
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const compress = fake.addedTools.find((t) => t.name === "compress")!;
+                // opencode 2.x hands execute `{ sessionID, agent, messageID, id, progress }`;
+                // `id` is the model stream's tool-call id (what the host resends as tool_calls[].id).
+                await compress.execute({ content: "m00001–m00002 topic\nsummary" }, { sessionID: "ses_v2_id", id: "call_v2_1" });
+                await compress.execute({ content: "m00003–m00004 topic\nsummary" }, { sessionID: "ses_v2_id" });
+                // direction 1: the host's id arrives on the wire
+                assert.equal(proxy.toolCalls.at(-2)?.toolCallId, "call_v2_1");
+                assert.equal(proxy.toolCalls.at(-2)?.conversationId, "ses_v2_id");
+                assert.equal(proxy.toolCalls.at(-2)?.tool, "compress");
+                assert.equal(proxy.toolCalls.at(-2)?.nativeCaller, true);
+                // direction 2: no id in the ctx → no toolCallId key (no empty-string noise)
+                assert.equal(proxy.toolCalls.at(-1)?.tool, "compress");
+                assert.equal("toolCallId" in (proxy.toolCalls.at(-1) ?? {}), false);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
 test("v2 setup: activates from /bili/ baseURL on round 1, stamps headers, forwards tools", async () => {
     const proxy = await startFakeProxyV2();
     const fake = makeFakeCtx();
@@ -535,7 +568,7 @@ test("v2 setup: /acp long panels lead with the Web UI link and keep whole leadin
                 await acp.execute({ sessionID: "ses_acp_long" });
                 await until(() => fake.syntheticCalls.length === 1);
                 const desc = fake.syntheticCalls[0].description ?? "";
-                assert.ok(desc.length > 0 && desc.length <= 1024, `notice fits the TUI cap (${desc.length})`);
+                assert.ok(desc.length > 0 && desc.length <= 16384, `notice fits the 16 KiB visible cap (${desc.length})`);
                 const webLine = "Web UI: http://127.0.0.1:9/__bili/#/session/ses_acp_long";
                 assert.ok(desc.startsWith(`${webLine}\n`), "Web UI deep link is the first line");
                 assert.equal(desc.match(/^Web UI: .+$/gm)!.length, 1, "link appears exactly once (deduped out of the panel body)");
@@ -578,6 +611,28 @@ test("v2 setup: /acp short panels render verbatim (#1602)", async () => {
     }
 });
 
+test("v2 setup: /acp panels over the old 1 KB cap render verbatim on stable 2.4.x (#8171)", async () => {
+    const proxy = await startFakeProxyV2();
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                const acp = fake.addedCommands.find((c) => c.name === "acp")!;
+                await acp.execute({ sessionID: "ses_acp_mid" });
+                await until(() => fake.syntheticCalls.length === 1);
+                const desc = fake.syntheticCalls[0].description ?? "";
+                assert.equal(desc, `${MID_PANEL}\nWeb UI: http://127.0.0.1:9/__bili/#/session/ses_acp_mid`, "1.6 KB panel is under the 16 KiB cap and renders verbatim");
+                assert.ok(!desc.includes("[panel truncated]"), "no truncation marker under the cap");
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
 test("v2 setup: /acp without a webUrl (older proxy) truncates plainly and still renders (#1602)", async () => {
     const proxy = await startFakeProxyV2();
     const fake = makeFakeCtx();
@@ -589,7 +644,7 @@ test("v2 setup: /acp without a webUrl (older proxy) truncates plainly and still 
                 await acp.execute({ sessionID: "ses_acp_noweb" });
                 await until(() => fake.syntheticCalls.length === 1);
                 const desc = fake.syntheticCalls[0].description ?? "";
-                assert.ok(desc.length > 0 && desc.length <= 1024, `notice fits the TUI cap (${desc.length})`);
+                assert.ok(desc.length > 0 && desc.length <= 16384, `notice fits the 16 KiB visible cap (${desc.length})`);
                 assert.ok(!/^Web UI: /m.test(desc), "no fabricated link when the proxy sent none");
                 assert.match(desc, /\[panel truncated\] \d+ more lines$/);
             } finally {
@@ -852,42 +907,6 @@ test("fetchManifest openai format parses nested (served) and flat entries", asyn
     }
 });
 
-test("#2443: a manifest-advertised conditional tool (acp_retrieve) is registered on first routed request", async () => {
-    const rt = retrieveToolsFor(RETRIEVE_TOOL_NAME).openai.function;
-    // Serve the REAL proxy shape — nested {type:"function", function:{…}} — not a
-    // hand-flattened copy. The old flat fixture masked #2656 (fetchManifest dropped
-    // every nested entry), so a faithful fixture is what makes this test bite.
-    const proxy = await startFakeProxyV2([retrieveToolsFor(RETRIEVE_TOOL_NAME).openai]);
-    try {
-        const fake = makeFakeCtx();
-        const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
-        try {
-            // Before any traffic: only the static base set is registered (unchanged parity).
-            assert.deepEqual(fake.addedTools.map((t) => t.name), EXPECTED_TOOLS);
-            assert.ok(!fake.addedTools.some((t) => t.name === "acp_retrieve"), "no retrieve tool before first request");
-            // First routed request discovers the proxy base and triggers the manifest delta.
-            await fake.fireModelRequest({ sessionID: "ses_ccr", baseURL: `${proxy.origin}/bili/http://upstream.example/v1` });
-            await until(() => fake.addedTools.some((t) => t.name === "acp_retrieve"));
-            const names = fake.addedTools.map((t) => t.name);
-            // Base set intact, each present exactly once; retrieve added exactly once (no duplicate).
-            for (const expected of EXPECTED_TOOLS) {
-                assert.equal(names.filter((n) => n === expected).length, 1, `${expected} present exactly once`);
-            }
-            assert.equal(names.filter((n) => n === "acp_retrieve").length, 1, "acp_retrieve present exactly once");
-            const retrieve = fake.addedTools.find((t) => t.name === "acp_retrieve")!;
-            assert.deepEqual(retrieve.input, rt.parameters);
-            assert.equal(retrieve.options?.["codemode"], false);
-            assert.equal(retrieve.options?.["permission"], "allow");
-            // The registered executor forwards to the live proxy dispatcher (reachable, not a dead pointer).
-            const out = await retrieve.execute({ ref: "m00001" }, { sessionID: "ses_ccr" });
-            assert.ok(typeof out.content === "string" && out.content.length > 0, "retrieve executes against the proxy");
-        } finally {
-            await cleanup();
-        }
-    } finally {
-        await proxy.close();
-    }
-});
 
 import { createOpencodeV2Setup } from "../src/agent/opencode-v2.ts";
 

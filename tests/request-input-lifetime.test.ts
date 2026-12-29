@@ -12,7 +12,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const OVERFLOW = JSON.stringify({ error: { type: "invalid_request_error", message: "prompt is too long: 130000 tokens > 128000 maximum" } });
 const RETRY_REJECTION = JSON.stringify({ error: { type: "invalid_request_error", message: "refold retry rejected" } });
@@ -33,7 +33,7 @@ for (const scenario of ["success", "refold", "declined", "throwing", "rejected"]
         const body = JSON.stringify({ model: "test-model", stream: true, input: [{ role: "user", content: "Continue." }] });
         const prepared: Prepared = {
             body, session, processedMessages: messages, originalMessages: messages,
-            protocol: "responses", stream: true, compressInjected: false,
+            protocol: "responses", stream: true, compressInjected: false, flowSystem: "",
         };
         const opts: ProxyOptions = {
             host: "127.0.0.1", port: 0, upstream: url, routes: {},

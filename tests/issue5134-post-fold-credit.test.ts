@@ -53,7 +53,7 @@ function incidentSession(overrides: Partial<Session["stats"]> = {}): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
         transient: {},
     };
 }
@@ -65,7 +65,7 @@ const towerHistory = (): CoreMessage[] => [
 ];
 
 test("T1 credited post-fold baseline rides the meter (incident shape)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const s = incidentSession();
     const r1 = effectiveTokenCount(s, towerHistory());
     assert.deepEqual(r1, { tokens: 180_353, source: "usage" }, "credited anchor wins over the stale pre-fold grade");
@@ -132,7 +132,7 @@ test("T7 normal path (size guard not firing) is byte-identical", () => {
 });
 
 test("E2E real fold -> next sizing -> processTurn: no false pressure T2; the old baseline reproduces it", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const core = createCore();
     const base = defaultConfig(375_000);
     const config: Config = {

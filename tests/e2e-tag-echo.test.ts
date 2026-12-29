@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import assert from "node:assert";
 import http from "node:http";
 import { once } from "node:events";
@@ -15,7 +21,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 // appears in this file's source.
 const LT = "\x3c";
 const GT = "\x3e";
-const TAG = (id: string, tokens = 177) => `${LT}acp tokens="${tokens}" type="text"${GT}${id}${LT}/acp${GT}`;
+const TAG = (id: string, tokens = 177) => `${LT}acp dir="req" tokens="${tokens}" type="text"${GT}${id}${LT}/acp${GT}`;
 const OPEN_MARK = `${LT}acp `;
 const CLOSE_MARK = `${LT}/acp${GT}`;
 
@@ -49,7 +55,7 @@ function startHarness(scripts: string[][]): Promise<Harness> {
     return (async () => {
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const proxy = await startServer({
             port: 0,

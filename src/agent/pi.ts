@@ -11,7 +11,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { wrapCacheReport, wrapRuleReport } from "../acp-panel.js";
+import { packageRootFrom } from "../version.js";
 import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
+import { createEnvelopeAttach, zipWireEntries, type EnvelopeEntry } from "./envelope-attach.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
 import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
@@ -525,8 +527,17 @@ export function stampPromptCacheKey(event: unknown, ctx: Ctx, agent: string): Re
     const payload = (event as { payload?: unknown } | undefined)?.payload;
     if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return undefined;
     const p = payload as Record<string, unknown>;
-    if (!Array.isArray(p.messages)) return undefined;
-    if (p.input !== undefined) return undefined;
+    // #9114: conversation-shape gate — a pck may only be stamped onto a body
+    // that carries a conversation array. detectWireFormat names the wire from
+    // the array key (messages/contents/input); undefined = no conversation at
+    // all, where there is no identity to carry. (A Gemini countTokens preview
+    // DOES carry `contents` and gets stamped — harmless: the probe excludes
+    // countTokens, prepareGoogleCountTokens strips the pck before the real
+    // upstream, and the session binding is the same conversation.) The old
+    // messages-only gate (plus the explicit `input` reject) was the
+    // structural limit that left google/responses turns without a client
+    // identity — such turns full-resent under a content-fingerprint key.
+    if (detectWireFormat(p) === undefined) return undefined;
     if (typeof p.prompt_cache_key === "string" && p.prompt_cache_key.trim().length > 0) return undefined;
     const sid = sessionIdOf(ctx);
     if (sid === undefined || sid.length === 0) return undefined;
@@ -581,33 +592,82 @@ function bodyProxyVisible(ctx: Ctx, agent: string): boolean {
 // LANE-INDEPENDENT send path. The incremental lane stamps its own msgIds on
 // the delta it diverts (and early-returns before this line); this covers the
 // turns the lane shape-gates away (#3433: OpenAI-family full resends) plus
-// every other full-resend for both pi and omp. Core-aligned via the kernel
-// wireIndex proof (coreAlignEnvelopeIds); ANY mismatch bails to no field —
-// byte-identical to today, never a misaligned array. The pairing source is
+// every other full-resend for both pi and omp. Element-aligned via
+// coreAlignEnvelopeIds (the kernel splits one wire element into N cores on
+// agentic turns; the server dual-modes the pin — per-core when 1:1, wire-
+// groups with derived sibling ids when split, #7439 follow-up); ANY pairing
+// mismatch bails to no field — byte-identical to before, never a misaligned
+// array. The pairing source is
 // the live branch (ctx.sessionManager.getBranch) — the same source the
 // incremental lane and the watermark channel use, so no new collector.
+// Diagnostic (2026-12-01, P4 red herring): a silent bail here meant a live
+// pi rode the LEGACY lane for a whole workday with zero signal in any log.
+// Every bail records WHY; attachEnvelope logs the "should have stamped"
+// bails once per reason (steady-state bails — gate off, no sid — never log).
+let envelopeBailReason: string | undefined;
+function setEnvelopeBail(why: string): void {
+    envelopeBailReason = why;
+}
+const loggedEnvelopeBails: Set<string> = new Set();
+function logEnvelopeBail(): void {
+    const why = envelopeBailReason ?? "unknown";
+    if (loggedEnvelopeBails.has(why)) return;
+    loggedEnvelopeBails.add(why);
+    if (loggedEnvelopeBails.size > 32) loggedEnvelopeBails.clear();
+    console.error(`bili-plugin: envelope bail — ${why} — this request rides the legacy lane`);
+}
+
+// #8098 (T1 review finding 5, legacy-lane analogue): the watermark
+// (x-bili-pf-tail-ids) lane cleared the id channel SILENTLY when the lane
+// walker bailed — the field incident (a stamped session silently re-based to
+// h_ ids) rode the legacy lane with zero signal in any log. Once per
+// (session, reason) — the same cadence as the envelope bail log above.
+const loggedLegacyBails = new Set<string>();
+function logLegacyLaneBail(sid: string, why: string): void {
+    const key = `${sid}\u0000${why}`;
+    if (loggedLegacyBails.has(key)) return;
+    if (loggedLegacyBails.size > 64) loggedLegacyBails.clear();
+    loggedLegacyBails.add(key);
+    console.error(`bili-plugin: legacy id lane bail — sid=${sid} — ${why} — this request rides without host msgids (content-derived ids mint server-side; if this session was stamped before, the server's hard gate decides whether that is recoverable)`);
+}
+
 function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: Ctx): string[] | undefined {
     try {
         const fmt = detectWireFormat(parsed);
-        if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") return undefined; // google stays content-derived (#6525 v1)
+        if (fmt !== "openai" && fmt !== "anthropic" && fmt !== "responses") {
+            setEnvelopeBail(`wire format "${fmt}" not lane-aligned (google stays content-derived)`);
+            return undefined; // google stays content-derived (#6525 v1)
+        }
         const wire = fmt === "responses" ? parsed.input : parsed.messages;
-        if (!Array.isArray(wire) || wire.length === 0) return undefined;
+        if (!Array.isArray(wire) || wire.length === 0) {
+            setEnvelopeBail("no wire messages in the body");
+            return undefined;
+        }
         let branch: unknown;
         try {
             branch = ctx.sessionManager?.getBranch?.();
         } catch {
             branch = undefined;
         }
-        if (branch === null || branch === undefined) return undefined;
+        if (branch === null || branch === undefined) {
+            setEnvelopeBail("sessionManager.getBranch unavailable");
+            return undefined;
+        }
         const wireAligned = fmt === "anthropic"
-            ? laneMsgIdsForWire(wire, branch)
+            ? laneMsgIdsForWire(wire, branch, { elementAligned: true })
             : fmt === "responses"
             ? laneMsgIdsForResponsesWire(wire, branch)
             : laneMsgIdsForOpenAiWire(wire, branch);
-        if (wireAligned === undefined) return undefined; // pairing not provable — degrade
-        return coreAlignEnvelopeIds(fmt, wireAligned, wire, parsed);
-    } catch {
-        return undefined; // kernel converter threw on a malformed payload — never stamp
+        if (wireAligned === undefined) {
+            setEnvelopeBail(`branch/wire pairing not provable (${fmt} lane walker bail: unsupported part, drift, or leftover branch entries)`);
+            return undefined; // pairing not provable — degrade
+        }
+        const aligned = coreAlignEnvelopeIds(wireAligned, wire);
+        if (aligned === undefined) setEnvelopeBail("core align dropped the ids (element count mismatch after the lane walk)");
+        return aligned;
+    } catch (err) {
+        setEnvelopeBail(`id walker threw: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined; // never stamp on an unexpected throw
     }
 }
 
@@ -618,6 +678,99 @@ function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: C
 // visible). Gated by bodyProxyVisible so a blind-tunneled request is never
 // stamped (#1403).
 export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForTest, stampMsgIdEnvelope as _stampMsgIdEnvelopeForTest };
+// ── Incremental turn client (#8994 — the x_bili_env envelope is retired) ──
+// The client sends an ORDINARY request body whose conversation is truncated
+// client-side to [anchor + delta]: the anchor is the last element carrying the
+// server's reply tag (dir="res"), re-derived from the conversation the client
+// already holds (idless — no ack, no on-disk boundary state). No anchor (first
+// turn, or compaction rewrote history) → the full conversation goes out and the
+// server full-parses it. Both the plugin and proxy channels ride ONE server
+// path (rid de-dup + tailKey + deferred booking). The shared protocol half
+// lives in ./envelope-attach.ts (the incremental client SDK — pi/omp ride it,
+// dsh rides the same instance shape); this module supplies pi's host seam.
+const envelopeAttach = createEnvelopeAttach();
+
+/** The OUTBOUND body's non-system wire elements as {id, msg}, 1:1 with
+ *  `payload.messages` minus the leading system/developer run. The ids come
+ *  from the same proof walker the legacy full-resend stamp uses
+ *  (resolveEnvelopeIdsForFullResend — element-aligned: one id per wire
+ *  element, multi-part/tool-call bundles included), so a drifted branch or
+ *  an exotic shape bails to undefined (legacy path) before any envelope is
+ *  built. `msg` is the wire element verbatim: the server re-canonicalizes
+ *  it (openaiToCore), the ledger rows are server-owned. */
+export function envelopeWireEntriesOf(
+    payload: Record<string, unknown>,
+    ctx: Ctx,
+): EnvelopeEntry[] | undefined {
+    const ids = resolveEnvelopeIdsForFullResend(payload, ctx);
+    if (ids === undefined) return undefined;
+    // 4-LANE (2026-12-04): the entries zip against whatever wire this turn
+    // speaks — the vendor conversation key differs per wire (google
+    // `contents`, responses `input`, openai/anthropic `messages`), and the
+    // leading system-run strip applies to the openai wire only (the other
+    // wires carry system in their own top-level fields, covered by the
+    // SDK's per-wire x_bili_system extraction).
+    const wire = detectWireFormat(payload);
+    if (wire === undefined) {
+        setEnvelopeBail("wire format undetectable — cannot prove the envelope entries");
+        return undefined;
+    }
+    const convKey = wire === "google" ? "contents" : wire === "responses" ? "input" : "messages";
+    const zipped = zipWireEntries(payload[convKey], ids, wire);
+    if (zipped === undefined) {
+        setEnvelopeBail(`ids/wire length mismatch on ${wire} (${ids.length} ids vs ${Array.isArray(payload[convKey]) ? (payload[convKey] as unknown[]).length : 0} wire elements)`);
+        return undefined;
+    }
+    return zipped;
+}
+
+/** Shape the outbound body for the incremental turn (#8994 — the x_bili_env
+ *  envelope and minimal body are retired). The shared SDK truncates the
+ *  conversation client-side to [anchor + delta] (anchor = the last element
+ *  carrying the server's dir="res" reply tag, re-derived from the conversation
+ *  the client holds — idless, no ack / on-disk boundary); a fresh process
+ *  (e.g. `pi --continue` after a restart, #8782) holds no anchor yet, so its
+ *  first turn ships the full conversation and the server full-parses it.
+ *  Returns the body to send, or `undefined` = the ordinary full body goes out
+ *  unchanged (egress gate off, or a should-not-shape bail). The gate/wire
+ *  checks + truncation are the shared SDK's (envelope-attach.ts); this wrapper
+ *  is pi's host seam (sid from ctx) + the once-per-reason bail log. */
+function attachEnvelope(payload: Record<string, unknown>, ctx: Ctx): Record<string, unknown> | undefined {
+    const sid = sessionIdOf(ctx);
+    if (sid === undefined || sid.length === 0) return undefined;
+    const out = envelopeAttach.attach(payload, sid, () => envelopeWireEntriesOf(payload, ctx));
+    if (out === undefined && envelopeAttach.lastBail !== "") {
+        setEnvelopeBail(envelopeAttach.lastBail);
+        logEnvelopeBail(); // gate + lane passed — this one SHOULD have stamped
+    }
+    return out;
+}
+
+export { attachEnvelope as _attachEnvelopeForTest };
+
+/** Record the ack from a response. Only consulted for the sid that just
+ *  sent an envelope — a concurrent legacy response never stamps the state.
+ *  200 + well-formed ack → remember; anything else → keep the prior ack
+ *  (#8738) and surface the fault via `lastError`; the next turn re-appends
+ *  from the retained boundary (a mid-session `create` is fenced, 2026-12-15). */
+// 2026-12-04 ruling (no legacy fallback): a session that 400s keeps its ack
+// and the fault recurs visibly through client.lastError — no silent legacy
+// lane (there is none) and no quiet create-resend (removed, #8738). Log it
+// once per (sid, fault).
+const loggedEnvelopeFaults = new Set<string>();
+function noteEnvelopeResponse(event: unknown, sid: string): void {
+    const e = event as { status?: unknown; headers?: Record<string, unknown> };
+    envelopeAttach.noteResponse(sid, e.status as number, e.headers);
+    const err = envelopeAttach.client.lastError;
+    if (err !== "") {
+        const key = `${sid}\u0000${err}`;
+        if (loggedEnvelopeFaults.has(key)) return;
+        loggedEnvelopeFaults.add(key);
+        if (loggedEnvelopeFaults.size > 64) loggedEnvelopeFaults.clear();
+        console.error(`bili-plugin: envelope FAULT for ${sid} — ${err} — the session retries the envelope next turn (no fallback lane exists); check client/server version skew or the payload shape`);
+    }
+}
+
 function stampMsgIdEnvelope(
     event: unknown,
     ctx: Ctx,
@@ -800,7 +953,7 @@ function noProxyWarning(agent: string): string {
 
 const RETRY_INTERVAL_MS = 10000;
 
-type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[] };
+type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[]; truncateOk?: boolean };
 
 // #2708: pi rebuilds its executable tool list per request — _refreshToolRegistry() walks
 // the live extension instances' tool maps into _toolRegistry, and setActiveToolsByName()
@@ -1113,8 +1266,16 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         let agentProvidersDone = false;
         // #2185 方案 A: this bundle's own file path, registered per session so
         // pi-subagents children load it deterministically (see module header).
+        // #8131/KDD #26: import.meta.url can now be a shared dist/chunks/*.js,
+        // so register the CANONICAL pi entry instead of wherever this factory
+        // happened to bundle into. Self-registration is pi-only (omp never
+        // registers — selfRegisterForSession answers "not-pi"), so the fixed
+        // path is exact. In dev/tsx checkouts without a built dist/ the
+        // canonical file does not exist — fall back to this module's own
+        // path (pre-#8131 behavior) so registration still works from source.
         const subagentReg: SubagentSelfRegState = {};
-        const entryFile = fileURLToPath(import.meta.url);
+        const canonicalPiEntry = path.join(packageRootFrom(import.meta.url), "dist", "agent", "pi.js");
+        const entryFile = fs.existsSync(canonicalPiEntry) ? canonicalPiEntry : fileURLToPath(import.meta.url);
         // #1217: -p single-shot fires round 1 before session_start's manifest
         // fetch can resolve, leaving the request unmarked → anonymous
         // proxy-mode session. Prime the fetch at load time: the launcher
@@ -1178,9 +1339,10 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // takes over Pi's in its own session_before_compact handler, which
         // never runs once an earlier handler returned cancel. Accepted
         // evidence, in order: (1) local — we stamped
-        // x-bili-plugin-conversation for this session id (tools registered
-        // AND a request routed through the proxy), or omp's identity register
-        // succeeded; (2) remote — the proxy confirms it carries the
+        // x-bili-plugin-conversation for this session id AND the build reached
+        // toolsReady (proof a request actually routed through the proxy, #9078
+        // review), or omp's identity register succeeded; (2) remote — the proxy
+        // confirms it carries the
         // conversation id (/__bili/plugin/status ok). A non-http(s) baseUrl
         // vetoes by default (opt-in via BILI_NON_HTTP_PROVIDERS below only
         // widens the candidate set; carriage evidence still decides). Hosts
@@ -1572,6 +1734,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         });
         pi.on("before_provider_headers", async (event, ctx) => {
             try {
+                // #9078 (F1): per-request truncation permit. Cleared at the top of
+                // every header dispatch and set only once the conversation identity
+                // has actually been stamped, so the before_provider_request cut gate
+                // can never truncate a request whose identity stamping bailed early
+                // (proxyBase undefined / headers unusable / a throw). "truncated =>
+                // identified" then holds per request, not just per session (#9078 review).
+                state.truncateOk = false;
                 // #4894: record this request's window FIRST — the
                 // proxy-readiness return right below is precisely the
                 // degraded direct-send path the guard measures against, so
@@ -1607,14 +1776,22 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 // claimed only once tools are registered (#162). In launcher mode
                 // the manifest fetch is primed at extension load time (#1217), so
                 // by round 1 registration has almost always completed.
-                if (state.toolsReady === true) {
-                    const sid = sessionIdOf(ctx);
-                    if (sid !== undefined) headers["x-bili-plugin-conversation"] = sid;
-                    if (sid !== undefined && sid.length > 0) {
-                        state.carriedSids ??= new Set();
-                        state.carriedSids.add(sid);
-                    }
-                    headers["x-bili-plugin"] = agent;
+                // #9078 (F1): session identity + conversation purpose are stamped
+                // as soon as a sid exists — NOT gated on tool registration. The
+                // ownership marker (x-bili-plugin, stamped below) stays gated on
+                // toolsReady because it doubles as "the client owns the ACP tools
+                // natively — skip wire-level injection" (#162): claiming it before
+                // tools are registered would make the proxy withhold tools from a
+                // session that has none. The server trusts the conversation
+                // identity on EITHER the ownership marker OR the purpose sentinel
+                // (session-id.ts), so a registration-failed pi session is still
+                // identifiable — it truncates to [anchor+delta] instead of
+                // silently full-resending (the client-side twin of the #9072-H1
+                // fix). The purpose sentinel is an identity-trust signal ONLY;
+                // steering/classification still requires the marker (#6880).
+                const sid = sessionIdOf(ctx);
+                if (sid !== undefined) {
+                    headers["x-bili-plugin-conversation"] = sid;
                     // #6884: pi's leg of the #6880/#6883 declaration (cross-agent
                     // session-id audit, discussions/6884): pi has NO auxiliary
                     // LLM calls — no title-gen, no compaction summarizer, no
@@ -1624,13 +1801,42 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     // session's main conversation turn. Stamp the "conversation"
                     // sentinel on every dispatch (the plugin.ts
                     // PLUGIN_PURPOSE_CONVERSATION wire constant, inlined like
-                    // dsh-native) and the server classifies by declaration:
-                    // the body heuristics (budget <= 200 demotion, single-shot
-                    // shapes) can no longer demote a real turn to the #388 side
-                    // passthrough — a one-shot `pi -p` with a small maxTokens
-                    // and no tools would otherwise never enter the kernel
-                    // pipeline and silently lose compression state.
+                    // dsh-native). HONEST SCOPE (#9078 review): the sentinel is an
+                    // IDENTITY-TRUST signal — the server trusts the conversation
+                    // id on it (session-id.ts) so a registration-failed pi still
+                    // truncates. It is NOT a classification signal on its own: the
+                    // server's "main turn" declaration (declaredPiMainTurn) needs
+                    // the sentinel AND the ownership marker, and the marker is
+                    // marker-gated (pluginPurposeHeader, #6880). So the #6884
+                    // body-heuristic protection (budget <= 200 demotion, single-shot
+                    // shapes no longer demoting a real turn to the #388 side
+                    // passthrough) only engages for a pi session that HAS the
+                    // marker (toolsReady) — exactly as before #9078. A registration-
+                    // failed pi's identity is used for trust + truncation, but its
+                    // classification still falls back to the body heuristics (#6884's
+                    // registration-failed gap is pre-existing and unchanged here).
                     headers["x-bili-plugin-purpose"] = "conversation";
+                    // #9078 (F1): identity is now on the wire for THIS request —
+                    // permit the truncation gate downstream to cut it to [anchor+delta].
+                    state.truncateOk = true;
+                }
+                if (state.toolsReady === true) {
+                    headers["x-bili-plugin"] = agent;
+                    // #9078 (review): compaction-ownership evidence (carriedSids)
+                    // requires toolsReady — reaching it means the manifest was
+                    // fetched FROM the proxy, i.e. a request actually routed
+                    // through it. A registration-failed pi session never
+                    // accumulated this evidence, so ownsCompaction falls through
+                    // to the status probe (proxy down → probe fails → native
+                    // compaction proceeds — the safe side, #395). Without this
+                    // gate the F1 identity-only stamp would let a registration-
+                    // failed session cancel native compaction on a proxy-down
+                    // direct-send, where the proxy never carried the conversation
+                    // and nobody would compact (session overflow).
+                    if (sid !== undefined && sid.length > 0) {
+                        state.carriedSids ??= new Set();
+                        state.carriedSids.add(sid);
+                    }
                     // #3248: when the lane advertises incremental turns, declare
                     // the divert intent. Declaring is safe — the lane shape-tests
                     // the body, so full-resend turns (retries, dead conversations,
@@ -1764,6 +1970,12 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             }
             const ids = laneMsgIdsForWire(payload.messages, branch);
             if (ids !== undefined && body.messages.every((m) => lanePinnableContent(m.content))) {
+                // DO-NOT-RELAX (review #7738): laneMsgIdsForWire is core-aligned — a
+                // merged tool_result user message pushes N ids for ONE wire message —
+                // so this tail-slice is only correct because the lanePinnableContent
+                // guard above rejects any multi-core delta message. If that guard is
+                // ever relaxed (e.g. to allow image-array deltas), a merged-toolres
+                // delta would mis-stamp the group head with the last core's id.
                 const sliced = ids.slice(ids.length - body.messages.length);
                 if (sliced.length === body.messages.length && validateMsgIds(sliced, sliced.length).ok) body.msgIds = sliced;
             }
@@ -1825,14 +2037,22 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     } catch {
                         branch = undefined;
                     }
-                    pfChannel.pfCaptureIds(
-                        pfSid,
-                        Array.isArray(msgs) && msgs.length > 0
-                            ? wireMessagesLookAnthropic(msgs)
-                                ? laneMsgIdsForWire(msgs, branch)
-                                : laneMsgIdsForOpenAiWire(msgs, branch)
-                            : undefined,
-                    );
+                    const laneIsAnthropic = Array.isArray(msgs) && msgs.length > 0 && wireMessagesLookAnthropic(msgs);
+                    const ids = Array.isArray(msgs) && msgs.length > 0
+                        ? laneIsAnthropic
+                            ? laneMsgIdsForWire(msgs, branch)
+                            : laneMsgIdsForOpenAiWire(msgs, branch)
+                        : undefined;
+                    // #8098 (T1 review finding 5, legacy-lane analogue of the
+                    // envelope bail log): a walker bail on a REAL conversation
+                    // used to clear the id channel silently — the field
+                    // incident (a stamped session re-based to h_ ids) rode
+                    // this lane with zero signal in any log. Once per
+                    // (session, lane) — steady-state empty sessions never log.
+                    if (ids === undefined && Array.isArray(msgs) && msgs.length > 0) {
+                        logLegacyLaneBail(pfSid, `${laneIsAnthropic ? "anthropic" : "openai"} lane walker bail (unsupported part, drift, or leftover branch entries) — the request rides without host msgids`);
+                    }
+                    pfChannel.pfCaptureIds(pfSid, ids);
                 }
             }
             // #4491 omp msgids: snapshot the branch's stable entry ids BEFORE
@@ -1902,7 +2122,40 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             // omp, original payload for pi) and returns undefined to leave
             // the request byte-identical when the envelope can't be stamped.
             const pck = stampPromptCacheKey(event, ctx, agent);
-            return stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
+            const out = stampMsgIdEnvelope(event, ctx, agent, pck) ?? pck;
+            // Incremental turn (#8994 — the x_bili_env envelope is retired):
+            // the shared SDK truncates the conversation to [anchor + delta] in
+            // place (an ordinary body — model + scalars + the truncated
+            // conversation); a bail leaves the body byte-identical.
+            // #9078 (F1): the conversation identity is stamped (and trusted by
+            // the server) as soon as a sid exists — independent of tool
+            // registration — so a turn is always recognizable. pi stamps
+            // x-bili-plugin-conversation + the purpose sentinel in
+            // before_provider_headers (whenever a sid exists); the server trusts
+            // them via the purpose sentinel (session-id.ts); and attachEnvelope
+            // truncates only when a sid exists. The cut is further gated on
+            // state.truncateOk — a per-request permit the header dispatch sets
+            // ONLY after it has actually stamped the identity, cleared at the top
+            // of every dispatch. So "truncated => identified" holds per request:
+            // a request whose identity stamping bailed early (proxyBase undefined,
+            // unusable headers, a throw) is NEVER cut here — it rides full, which
+            // is a cost, not a silent prefix loss. A registration-failed pi session
+            // whose identity DID stamp still truncates to [anchor+delta] (the
+            // client-side twin of the #9072-H1 server fix). A cold start (no anchor
+            // yet) is not truncated — pickCutIndex returns -1 and the full body rides.
+            // #9078 (F2): hosts that truncate at their fetch-chokepoint
+            // beforeSend (envelopeAtFetchLayer — omp, mirroring opencode-native/
+            // dsh-native) must NOT also truncate here — the registry declares it,
+            // no adapter-side name gate (#3417).
+            if (out !== null && typeof out === "object" && !Array.isArray(out) && state.truncateOk === true && !hostProfileFor(agent).envelopeAtFetchLayer) {
+                try {
+                    const replaced = attachEnvelope(out as Record<string, unknown>, ctx);
+                    if (replaced !== undefined) return replaced;
+                } catch {
+                    // envelope is best-effort — a throw keeps the legacy path
+                }
+            }
+            return out;
         });
         // #3248 incremental turns: the ack channel. after_provider_response
         // fires with status + headers BEFORE the stream is consumed, so the
@@ -1916,6 +2169,10 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             try {
                 const sid = sessionIdOf(ctx);
                 if (sid === undefined || sid.length === 0) return;
+                // Plugin envelope ack (discussions/7978) — settles the
+                // envelope turn; the incremental ack block below is a
+                // different lane state (anthropic wire) and never overlaps.
+                noteEnvelopeResponse(event, sid);
                 const pending = pendingIncrementalAcks.get(sid);
                 if (pending === undefined) return;
                 const status = (event as { status?: unknown }).status;

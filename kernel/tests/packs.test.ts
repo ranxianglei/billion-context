@@ -25,6 +25,7 @@ import {
   buildCompressHybridSystemPrompt,
   defaultPrompts,
   ACP_TOOLS_OPENAI,
+  WHEN_NOT_TO_COMPRESS,
   type Pack,
   type PackSource,
 } from "../src/index.js";
@@ -427,11 +428,12 @@ test("#2335: lean pack's TOP-LEVEL promptSections drive the proxy builders — c
   assert.ok(JSON.stringify(tools).includes("batch multiple ranges into ONE call"));
 });
 
-test("#2335: no-override builder output stays byte-identical (philosophy/howToCompress as tri-state sections must not drift)", () => {
+test("#2335: no-override builder output stays byte-identical (philosophy/whenNotToCompress/howToCompress as tri-state sections must not drift)", () => {
   // The old builders hardcoded [prompts.compressPhilosophy, prompts.howToCompressRules, ...sections];
-  // the section-list form must reproduce exactly that for every builder.
+  // the section-list form must reproduce exactly that for every builder — with the
+  // whenNotToCompress gate block now sitting between philosophy and howToCompress.
   const prompts = defaultPrompts;
-  const expectFunction = [prompts.compressPhilosophy, prompts.howToCompressRules].join("\n\n");
+  const expectFunction = [prompts.compressPhilosophy, WHEN_NOT_TO_COMPRESS, prompts.howToCompressRules].join("\n\n");
   const builtFunction = buildCompressSystemPrompt(prompts);
   assert.ok(builtFunction.startsWith(expectFunction));
   const builtText = buildCompressTextSystemPrompt(prompts);

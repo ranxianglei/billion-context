@@ -372,7 +372,7 @@ test("batched compress: no rewrite when all sibling blocks are live", () => {
   assert.equal(parseContent(kept.text).length, 2, "both live entries retained");
 });
 
-test("batched compress: fully removed when all sibling blocks consumed", () => {
+test("batched compress: RETAINED as the summary carrier when sibling blocks are presence-lost (#8312)", () => {
   const state: CompressionState = {
     ...createInitialState(),
     blocks: [
@@ -406,10 +406,14 @@ test("batched compress: fully removed when all sibling blocks consumed", () => {
     },
   ];
   const result = hideConsumedCompressCalls(state, messages);
-  assert.equal(result.hidden, 1, "fully-consumed batch removed");
-  assert.equal(
+  // #8312: the batched call carries both sibling summaries in its args. Even
+  // with every sibling block presence-lost (inactive), the call is the carrier
+  // — hiding it would strand both summaries and trip the syncBlocks ratchet.
+  // Only true orphans (no block) get swept.
+  assert.equal(result.hidden, 0, "batched call retained — it carries both summaries");
+  assert.ok(
     result.messages.find((m) => m.toolCallId === "call-batch"),
-    undefined,
+    "the batched compress call stays in the view",
   );
 });
 

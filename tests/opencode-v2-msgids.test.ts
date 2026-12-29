@@ -15,15 +15,21 @@ test("v2 extraction: full usable list stamps comma-joined", () => {
     assert.equal(stampedMsgIdsHeaderFromMessages(turn("msg_abc123", "msg_def456")), "msg_abc123,msg_def456");
 });
 
-test("v2 extraction: missing id on ANY entry poisons the whole turn", () => {
-    assert.equal(opencodeV2MsgIdList([{ id: "msg_a" }, {}]), undefined);
-    assert.equal(opencodeV2MsgIdList([null, { id: "msg_a" }]), undefined);
-    assert.equal(stampedMsgIdsHeaderFromMessages([{ id: "msg_a" }, { role: "assistant" }]), undefined);
+// JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0): the client
+// does NOT prove ids or degrade the whole turn. A message without a usable
+// host id rides positionally as "" and the SERVER assigns its identity; a
+// foreign-shaped id rides verbatim and the SERVER validates it. The list
+// stays count-aligned with the post-hoist core so the server's positional pin
+// lines up.
+test("v2 extraction: a missing id rides as \"\" — the server assigns identity (no whole-turn poison)", () => {
+    assert.deepEqual(opencodeV2MsgIdList([{ id: "msg_a" }, {}]), ["msg_a", ""]);
+    assert.deepEqual(opencodeV2MsgIdList([null, { id: "msg_a" }]), ["", "msg_a"]);
+    assert.equal(stampedMsgIdsHeaderFromMessages([{ id: "msg_a" }, { role: "assistant" }]), "msg_a,");
 });
 
-test("v2 extraction: foreign-shaped ids never ride", () => {
+test("v2 extraction: foreign-shaped ids ride verbatim — the server validates (no client-side proof)", () => {
     for (const bad of ["mvs_deadbeef", "acp_summary_x", "msg_", "", "msg_a b", "msg_a\u00e9tail", "msg_..a"]) {
-        assert.equal(opencodeV2MsgIdList(turn("msg_ok", bad)), undefined, `foreign id ${JSON.stringify(bad)} must poison`);
+        assert.deepEqual(opencodeV2MsgIdList(turn("msg_ok", bad)), ["msg_ok", bad], `foreign id ${JSON.stringify(bad)} rides verbatim`);
     }
 });
 
@@ -31,7 +37,7 @@ test("v2 extraction: non-message-array inputs degrade", () => {
     assert.equal(opencodeV2MsgIdList(undefined), undefined);
     assert.equal(opencodeV2MsgIdList(null), undefined);
     assert.equal(opencodeV2MsgIdList([]), undefined);
-    assert.equal(opencodeV2MsgIdList(["not-an-object" as unknown as { id?: string; role?: string }]), undefined);
+    assert.deepEqual(opencodeV2MsgIdList(["not-an-object" as unknown as { id?: string; role?: string }]), [""], "a non-object message rides as \"\" — the server assigns identity");
 });
 
 // #6525/#6539 core alignment: the header must align to the POST-HOIST core
@@ -75,9 +81,9 @@ test("v2 core-align: only a leading system run → nothing to pin", () => {
     assert.equal(stampedMsgIdsHeaderFromMessages(lead(["system"])), undefined);
 });
 
-test("v2 core-align: a poison entry after the leading run still kills the stamp", () => {
-    // system is skipped, but the missing id on the user message poisons.
-    assert.equal(opencodeV2MsgIdList([{ id: "msg_s", role: "system" }, { role: "user" }]), undefined);
+test("v2 core-align: a missing id after the leading run rides as \"\" (no whole-turn poison)", () => {
+    // system is skipped; the missing id on the user message rides positionally as "".
+    assert.deepEqual(opencodeV2MsgIdList([{ id: "msg_s", role: "system" }, { role: "user" }]), [""]);
 });
 
 test("v2 stamp budget: >4096 ids or >16KiB joined degrades without riding", () => {
@@ -130,13 +136,14 @@ test("v2 parity pin: an all-leading-run turn hoists to ZERO core messages and th
     assert.equal(opencodeV2MsgIdList(hostTurn(["system", "system"])), undefined, "plugin: nothing left to pin → no stamp (aligned: there is no core count to match)");
 });
 
-test("v2 parity pin: a head-neutral tooling item keeps the kernel's head run OPEN — the plugin side CANNOT express that and must degrade", () => {
+test("v2 parity pin: a head-neutral tooling item keeps the kernel's head run OPEN — the plugin rides positionally, the server's count check is the backstop", () => {
     // Kernel side (pinned): additional_tools / mcp_list_tools inside the
     // leading run do not break sysDevHead — the system after them still
-    // hoists. The plugin's contiguous-run skip cannot express this nuance,
-    // and that asymmetry is SAFE only because the head-neutral item carries
-    // no msg_ id: the whole turn degrades (no header) and the server never
-    // sees a miscounted list. Pin both halves of that contract.
+    // hoists. The plugin's contiguous-run skip cannot express this nuance.
+    // JUST SEND (owner principle 2026-12-11 / AGENTS.md principle 0): the
+    // plugin no longer degrades locally — it rides positionally (the un-id'd
+    // head-neutral item as "") and the SERVER's count-parity validation is the
+    // backstop that rejects a miscounted list (the turn then rides legacy).
     const core = responsesToCore({
         model: "test-model",
         input: [
@@ -147,10 +154,10 @@ test("v2 parity pin: a head-neutral tooling item keeps the kernel's head run OPE
     } as ResponsesRequestBody);
     assert.equal(core.systemParts.length, 1, "kernel: the system AFTER the tooling item still hoists (head stayed open)");
     // Plugin side: the same turn arrives as host messages; the tooling item
-    // has no msg_ id → poison → the whole turn degrades.
-    assert.equal(
+    // has no msg_ id → rides as ""; the system + user keep their ids.
+    assert.deepEqual(
         opencodeV2MsgIdList([{ id: undefined, role: "additional_tools" }, { id: "msg_s1", role: "system" }, { id: "msg_u1", role: "user" }]),
-        undefined,
-        "plugin: the unexpressible nuance degrades the whole turn (no miscounted list ever rides)",
+        ["", "msg_s1", "msg_u1"],
+        "plugin: JUST SEND — rides positionally; the server's count validation rejects the miscount (no local degrade)",
     );
 });

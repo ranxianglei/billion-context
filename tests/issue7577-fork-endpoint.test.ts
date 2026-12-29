@@ -33,6 +33,7 @@ process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 import { createSession, _resetSessionsForTest, peekSession } from "../src/session.js";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.js";
+import { planEgressTurn } from "../src/server/egress-turn-planner.js";
 import type { CoreMessage } from "acp-kernel";
 
 const M = (id: string, text: string, role: string = "user"): CoreMessage => ({ id, role, contentType: "text", text }) as CoreMessage;
@@ -64,13 +65,11 @@ test("(c) forkEgressSnapshot: egress-on parent forks to now — loadable, conten
         const ops: EgressOpLogStore = {
             egressAppendTurn: (s, o, b, n) => ustore!.egressAppendTurn(s, o, b, n),
             egressStateView: (s) => ustore!.egressStateView(s),
-            egressStateViewAt: (s, x) => ustore!.egressStateViewAt(s, x),
             egressStateMaxSeq: (s) => ustore!.egressStateMaxSeq(s),
-            egressStateBaseSeq: (s) => ustore!.egressStateBaseSeq?.(s),
-            egressStateTruncateAfter: (s, x) => ustore!.egressStateTruncateAfter(s, x),
+
         };
         const msgs: CoreMessage[] = [M("m1", "hello world"), M("m2", "hi there", "assistant")];
-        const recorded = recordEgressTurn({ store: ops, sessionId: "parent-eg", prev: undefined, conversation: msgs, systemText: "sys", nowMs: 1000 });
+        const recorded = recordEgressTurn(planEgressTurn({ store: ops, sessionId: "parent-eg", prev: undefined, conversation: msgs, systemText: "sys", nowMs: 1000 }));
         // the view carries the system row too; assert the two message rows are present
         assert.ok(recorded.some((r) => r.msgid === "m1") && recorded.some((r) => r.msgid === "m2"), "m1 and m2 recorded on the parent");
         // #7577 (dual clocks, owner ruling 2026-11-24): the fork watermark
@@ -92,8 +91,8 @@ test("(c) forkEgressSnapshot: egress-on parent forks to now — loadable, conten
         const parentView = ustore.egressStateView("parent-eg");
         assert.equal(childView.length, parentView.length, "child inherited every egress row");
         assert.deepEqual(
-            childView.map((r) => [r.msgid, r.bytes, r.ref]),
-            parentView.map((r) => [r.msgid, r.bytes, r.ref]),
+            childView.map((r) => [r.msgid, r.bytes, r.rid]),
+            parentView.map((r) => [r.msgid, r.bytes, r.rid]),
             "child egress content is byte-equal to the parent's",
         );
         // the kernel-state marker was COPIED at fork time (snapshot, not alias)

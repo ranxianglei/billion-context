@@ -52,19 +52,20 @@ import {
     readProxyInstanceFile,
     readStartingMarker,
     removeStartingMarker,
+    sessionsDirsDiffer,
     SPAWN_FINGERPRINT_ENV,
     writeZonePort,
     type ProxyInstanceFile,
     type ProxyStartingMarker,
 } from "./instance.js";
-import { stateDir } from "./paths.js";
+import { dataDirName, sessionsDir, stateDir } from "./paths.js";
 import { TWIN_ADOPT_EXIT_CODE } from "./listen-policy.js";
 import { tcpConnectable } from "./liveness.js";
 import { selfPackageRoot, isBiliPiEntry, ompPluginLoadedFrom, dshNativeInstalled, claudeNativeInstalled, piPackageStrings } from "./plugin-install.js";
 import { dshProfileFromArgs } from "./dsh-channel.js";
 import { applyOmpFirstEventTimeout, applyOmpMessageThreadsOff, envMillis } from "./agent/native-bootstrap.js";
 import { logHostEvent } from "./agent/host-log.js";
-import { compactionDisablePatchRows } from "./agent/dsh-compaction-disable.js";
+import { compactionDisablePatchRows, nativeCompactionEnabled } from "./agent/dsh-compaction-disable.js";
 import { log as teeLog, logTimestamp } from "./logger.js";
 import { VERSION } from "./version.js";
 import { classifyStartupFailure } from "./startup-failure-page.js";
@@ -170,7 +171,7 @@ import { conflictRemediation } from "./conflict-watch.js";
 import { conflictScanEnabled, isDesignBenign, scanClientPlugins } from "./thirdparty-scan.js";
 
 export const LAUNCHER_DEFAULT_HOST = "127.0.0.1";
-export const LAUNCH_CLIENTS = ["pi", "codex", "claude", "omp", "opencode", "hermes", "dsh", "codebuddy", "qoder", "trae", "jcode", "kimi", "gemini", "iflow", "qwen", "mcode", "aider", "copilot", "amp", "crush", "zed", "goose", "antigravity", "kiro", "pi-test", "pi-inline", "opencode-inline"] as const;
+export const LAUNCH_CLIENTS = ["pi", "codex", "claude", "omp", "opencode", "hermes", "dsh", "codebuddy", "qoder", "trae", "jcode", "kimi", "gemini", "iflow", "qwen", "mcode", "aider", "copilot", "amp", "crush", "zed", "goose", "antigravity", "kiro", "pi-test", "pi-inline", "opencode-inline", "dsh-inline"] as const;
 export type ClientName = (typeof LAUNCH_CLIENTS)[number];
 type BaseClientName = "claude" | "codex" | "pi" | "omp" | "opencode" | "hermes" | "dsh" | "codebuddy" | "qoder" | "trae" | "jcode" | "kimi" | "gemini" | "iflow" | "qwen" | "mcode" | "aider" | "copilot" | "amp" | "crush" | "zed" | "goose" | "antigravity" | "kiro";
 
@@ -394,7 +395,7 @@ export function isLaunchClient(value: string): value is ClientName {
 }
 
 export function baseClientName(client: ClientName): BaseClientName {
-    return client === "pi-test" || client === "pi-inline" ? "pi" : client === "opencode-inline" ? "opencode" : client;
+    return client === "pi-test" || client === "pi-inline" ? "pi" : client === "opencode-inline" ? "opencode" : client === "dsh-inline" ? "dsh" : client;
 }
 
 /** `pi-test` injects `--no-extensions` so the billion-context-pi client extension doesn't double-compress alongside the proxy. */
@@ -479,12 +480,12 @@ export interface DiscoveredRoutes {
 
 export function resolveCaCertPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "root-ca.pem");
+    return path.join(base, dataDirName(), "ca", "root-ca.pem");
 }
 
 export function resolveCombinedCaPath(env: NodeJS.ProcessEnv): string {
     const base = env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-    return path.join(base, "billion-context", "ca", "combined-ca.pem");
+    return path.join(base, dataDirName(), "ca", "combined-ca.pem");
 }
 
 export function extractDomains(upstreams: string[]): string[] {
@@ -3635,6 +3636,16 @@ export function writeDshAcpPatch(dshHome: string, entryName?: string): string | 
     // not run.
     const gateUrl = pluginUrl === DSH_BARE_ENTRY ? `${DSH_BARE_ENTRY}/dsh-compaction-gate` : pathToFileURL(selfDistFile("agent/dsh-compaction-gate.js")).href;
     const dir = `${dshHome}-bili`;
+    // #7154/BILI_DSH_NATIVE_COMPACTION: the launcher overlay is the env-aware
+    // runtime carrier. Default OFF stands the native /compact command down
+    // (command-compact disabled:true, matching dsh.bundle.patch.yml); ON drops
+    // the row so the host command stays mounted and its explicit summarize call
+    // reaches the provider through the guard (#1729). The static bundle patch
+    // cannot read env, so its command-compact row stays disabled:true — a
+    // bundle-install profile flips it via its own cordis.patch.yml.
+    const commandCompactBlock = nativeCompactionEnabled()
+        ? ""
+        : "# #7154: keep in sync with dsh.bundle.patch.yml — /compact drives the host compaction call the #1729 wire guard refuses unconditionally, so on a bili-owned lane it can only fail (and dsh blames the model for it)\n- id: command-compact\n  disabled: true\n";
     try {
         fs.mkdirSync(dir, { recursive: true });
     } catch {
@@ -3643,7 +3654,7 @@ export function writeDshAcpPatch(dshHome: string, entryName?: string): string | 
     writeOverlayFileAtomic(
         dir,
         ".bili-acp.patch.yml",
-        `- insert:\n    - id: bili-native\n      name: ${pluginUrl}\n    - id: bili-compaction-gate\n      name: ${gateUrl}\n- id: compaction-basic\n  config:\n    auto: false\n# #7154: keep in sync with dsh.bundle.patch.yml — /compact drives the host compaction call the #1729 wire guard refuses unconditionally, so on a bili-owned lane it can only fail (and dsh blames the model for it)\n- id: command-compact\n  disabled: true\n# #3354/#3662: keep in sync with dsh.bundle.patch.yml — web-profile presets run their own compaction-basic in nested rows no patch layer can address by id (#1772); these gates make them wait for the load-time overlay the always-on bili-compaction-gate entry registers (vendored from deshark42/dsh-compaction-basic-disable, MIT)\n${compactionDisablePatchRows()}# #2605: keep in sync with dsh.bundle.patch.yml — a patch replaces the row's whole config, so every default code is restated\n- id: llm-deepseek\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n- id: llm-deepseek-account\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n`,
+        `- insert:\n    - id: bili-native\n      name: ${pluginUrl}\n    - id: bili-compaction-gate\n      name: ${gateUrl}\n- id: compaction-basic\n  config:\n    auto: false\n${commandCompactBlock}# #3354/#3662: keep in sync with dsh.bundle.patch.yml — web-profile presets run their own compaction-basic in nested rows no patch layer can address by id (#1772); these gates make them wait for the load-time overlay the always-on bili-compaction-gate entry registers (vendored from deshark42/dsh-compaction-basic-disable, MIT)\n${compactionDisablePatchRows()}# #2605: keep in sync with dsh.bundle.patch.yml — a patch replaces the row's whole config, so every default code is restated\n- id: llm-deepseek\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n- id: llm-deepseek-account\n  config:\n    retryPolicy:\n      mode: normal\n      retryableCodes: [EMPTY_RESPONSE, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, MALFORMED_RESPONSE]\n`,
     );
     const file = path.join(dir, ".bili-acp.patch.yml");
     try {
@@ -4206,6 +4217,12 @@ function instanceShapeMismatch(inst: ProxyInstanceFile, opts: LaunchOptions, for
     // #2905: a foreign DECLARED lane is attachable only when the operator
     // listed it in native.attachLanePriority — isolation by default (#1225/#1232).
     if (opts.lane !== undefined && inst.lane !== undefined && inst.lane !== opts.lane && !foreignLanes.includes(inst.lane)) return "lane-mismatch";
+    // #7861: store identity is shape. Per-config `sessions.dir` (#7804) lets
+    // two same-shape peers serve DIFFERENT stores — riding one would write
+    // this client's sessions (and its subagents') into the other's directory.
+    // Pre-#5046 markers record no dir → "not proven apart" → attach stays
+    // allowed (same conservative rule as the #394/#5046 warning in instance.ts).
+    if (inst.sessionsDir !== undefined && sessionsDirsDiffer(sessionsDir(), inst.sessionsDir)) return "sessions-dir-mismatch";
     if (inst.host !== opts.host || inst.passthrough !== resolveRecordedPassthrough(opts.passthrough)) return "host-or-passthrough-mismatch";
     // #3436: each cell wants what a spawned child will RECORD, not the raw
     // caller input — the child records loadOptions' gated mitm tier and the
@@ -5944,6 +5961,28 @@ export async function ensureProxyRunning(
         sleepImpl,
     );
 
+    // #8002: the last gate before the spawn ladder — hosts without real child
+    // processes (e.g. the iOS dsh runtime's child_process simulation layer)
+    // make a spawn FATAL TO THE HOST: the shim's simulated stdin pipe throws
+    // ENXIO asynchronously inside its own stream internals, an
+    // uncaughtException no try/catch around spawn() can reach, which kills
+    // the engine and trips the host's safe mode. A spawn is never the right
+    // answer on such a host: when the user declared "my proxies are
+    // external" (attachExternal), every attach alternative above is
+    // exhausted — refuse the spawn with an actionable error instead. Every
+    // native lane's bootstrap catch degrades to passthrough + warn + a
+    // periodic recovery retry, which re-probes and attaches the moment an
+    // external proxy appears. Default (unset) behavior is untouched: the
+    // gate only fires behind the explicit opt-in.
+    if (attachExternal) {
+        throw new Error(
+            `bili: native.attachExternal=true (or BILI_NATIVE_ATTACH_EXTERNAL=1) but no attachable bili proxy instance exists — ` +
+                `attach-only mode refuses to spawn a session-owned proxy (on hosts without real child processes a spawn can crash the host itself). ` +
+                `Start an external proxy (e.g. bili start) and this lane will attach to it on its next retry; until then model traffic goes direct (uncompressed). ` +
+                `Remove the setting to allow a session-owned spawn again.`,
+        );
+    }
+
     // #407: no probe-release-rebind. The child binds the preferred port
     // itself and retries on EADDRINUSE, reporting the real origin through
     // the instance file via this launchToken.
@@ -7182,6 +7221,65 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         process.exit(inlineCode ?? 0);
         return;
     }
+    // `bili dsh-inline` (#9179/#8957): launch dsh on the IN-PROCESS engine —
+    // no proxy is spawned at all. BILI_DSH_INLINE outranks ambient attach envs
+    // in planNativeDsh, so the child's bili plugin arms inline mode by itself
+    // (the loopback engine serves the /__bili management face + the inline
+    // egress). The plugin must be loadable here: with no proxy there is no
+    // wire-mode fallback, so a missing plugin would silently run uncompressed.
+    // Plugin loading mirrors the proxy lane MINUS the settings.yaml URL rewrite
+    // (no proxy to route through): the resolvable shim + NODE_PATH, plus the
+    // --patch overlay when the target profile is not persistently installed.
+    if (params.client === "dsh-inline") {
+        const dshPlugin = selfDistFile("agent/dsh-native.js");
+        if (dshPlugin === undefined || !fs.existsSync(dshPlugin)) {
+            console.error(
+                "bili: dsh-inline needs the bili dsh plugin entry (dist/agent/dsh-native.js missing) — reinstall billion-context or run `bili plugin install dsh`.",
+            );
+            process.exit(2);
+            return;
+        }
+        // Clean slate for the child: a stale inherited BILLION_CONTEXT_PROXY
+        // would make planNativeDsh ATTACH instead of arming the in-process
+        // engine, and inherited proxy/MITM env has nothing to do inline (no
+        // TLS is terminated in this lane).
+        const inlineEnv = stripInheritedProxy(process.env);
+        delete inlineEnv.BILLION_CONTEXT_PROXY;
+        delete inlineEnv.BILI_MITM_HOSTS;
+        inlineEnv.BILI_DSH_INLINE = "1";
+        // Plugin resolvability + mount, same as the proxy lane minus the
+        // settings.yaml rewrite. The shim seeds <dshHome>/node_modules so the
+        // ESM walk-up from the profile resolves billion-context; NODE_PATH
+        // points dsh's CJS scanner at it. The --patch overlay mounts the
+        // bili-native entry only when the profile is not persistently
+        // installed (a persistent install already mounts it — a second entry
+        // would hard-fail dsh boot, #2360).
+        const dshHomeDir = resolveDshHome(process.env);
+        writeDshClientShim(dshHomeDir);
+        const dshNm = path.join(dshHomeDir, "node_modules");
+        const prevNodePath = inlineEnv.NODE_PATH;
+        inlineEnv.NODE_PATH = prevNodePath !== undefined && prevNodePath.length > 0 ? dshNm + path.delimiter + prevNodePath : dshNm;
+        let inlineArgs = params.clientArgs;
+        const targetProfile = dshProfileFromArgs(params.clientArgs);
+        if (!dshNativeInstalled(process.env, targetProfile)) {
+            const dshAcpPatch = writeDshAcpPatch(dshHomeDir, dshPluginEntry(dshHomeDir));
+            if (dshAcpPatch) inlineArgs = dshArgsWithPatch(inlineArgs, dshAcpPatch);
+        }
+        console.error("bili: dsh-inline — compression runs inside dsh (in-process engine); no proxy is started.");
+        const { command, prefixArgs } = resolveClientCommand("dsh", process.env, deps.platform ?? process.platform);
+        let inlineCode = 0;
+        try {
+            inlineCode = await runClient(command, [...prefixArgs, ...inlineArgs], inlineEnv, {
+                spawnImpl: deps.spawnImpl,
+                platform: deps.platform,
+            });
+        } catch (err) {
+            console.error("bili: failed to launch dsh-inline: " + (err instanceof Error ? err.message : String(err)));
+            inlineCode = 1;
+        }
+        process.exit(inlineCode ?? 0);
+        return;
+    }
     if (base === "omp" && routes.httpRewrites.length > 0) {
         const ompExt = selfDistFile("agent/omp.js");
         const extAvailable = (ompExt !== undefined && fs.existsSync(ompExt)) || ompPluginLoadedFrom(ompRealHome);
@@ -7390,7 +7488,7 @@ export async function runLaunch(params: RunLaunchParams, deps: LauncherDeps = {}
         const usesProxyEnv = routes.httpsDomains.length > 0 || routes.httpEnvRoutes.length > 0;
         env = usesProxyEnv ? stripInheritedProxy(process.env) : stripInternalLauncherChannels(process.env);
         env.BILLION_CONTEXT_PROXY = origin;
-        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com");
+        env.DEEPSEEK_BASE_URL = wrapUpstream(origin, "https://api.deepseek.com/anthropic");
         if (usesProxyEnv) {
             const caBundle = resolveCombinedCaPath(process.env);
             env.HTTPS_PROXY = origin;

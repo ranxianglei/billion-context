@@ -64,10 +64,10 @@ test("#1870 web surface: /__bili/overview and /__bili/status share one updateRea
     // dir rejects loudly by design (#1937) — pin an existing temp dir.
     const prevSessionsDir = process.env.BILI_SESSIONS_DIR;
     const prevStorageMode = process.env.BILI_STORAGE_UNIFIED;
-    process.env.BILI_STORAGE_UNIFIED = "legacy";
+    process.env.BILI_STORAGE_UNIFIED = "full";
     const sessionsDir = mkdtempSync(path.join(tmpdir(), "bili-update-banner-"));
     process.env.BILI_SESSIONS_DIR = sessionsDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstreamPort = await freePort(); // never contacted — management endpoints only
     const opts: ProxyOptions = {

@@ -1,3 +1,10 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createTagEchoFilter } from "../src/loop/tag-echo-filter.ts";
@@ -30,7 +37,7 @@ function tag(ref: string, tokens = 9): string {
     return `${OPEN}tokens="${tokens}" type="text">${ref}${CLOSE}`;
 }
 
-const HEAD = `${LT}acp tokens="12" type="text" time="2026-11-13 17:51:02"`;
+const HEAD = `${LT}acp dir="req" tokens="12" type="text" time="2026-11-13 17:51:02"`;
 
 test("#5192: a tag head discarded by flush() is reported as a drain drop", () => {
     const { drops, onDrop } = recorder();
@@ -95,7 +102,7 @@ test("#5192: a swallowed tag tail discarded at EOF is reported as a drain drop",
     // A complete opening tag followed by content, but no close: the stream
     // died mid-tag. The opening tag is an ordinary strip; the swallowed tail
     // held at EOF is a drain drop (previously silent).
-    assert.equal(f.push(`prose ${LT}acp tokens="12" type="text">m00582`), "prose ");
+    assert.equal(f.push(`prose ${LT}acp dir="req" tokens="12" type="text">m00582`), "prose ");
     assert.equal(f.flush(), "");
     assert.equal(drops.length, 2, "the drain drop must not be swallowed by the one-shot notice");
     assert.equal(drops[0]!.duringDrain, false, "the opening tag strip is an ordinary drop");
@@ -108,7 +115,7 @@ test("#5192: a swallowed tag tail drain drop is reported even after an earlier s
     const f = createTagEchoFilter(onDrop);
     // An earlier completed tag claims the one-shot strip notice; the swallowed
     // tail of a later unclosed tag is a drain drop (previously silent).
-    assert.equal(f.push(`前${tag("m00011")}中${LT}acp tokens="12" type="text">m00582`), "前中");
+    assert.equal(f.push(`前${tag("m00011")}中${LT}acp dir="req" tokens="12" type="text">m00582`), "前中");
     assert.equal(f.flush(), "");
     assert.equal(drops.length, 2, "the drain drop must not be swallowed by the one-shot notice");
     assert.equal(drops[1]!.snippet, "m00582");

@@ -50,6 +50,7 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { assertPortDead } from "../port-race.js";
+import { dataDirName } from "../../src/paths.js";
 
 const DSH_BIN = process.env.E2E_DSH_BIN ?? "dsh";
 const DSH_SCRIPT = DSH_BIN.endsWith(".js") || DSH_BIN.endsWith(".mjs") || DSH_BIN.endsWith(".cjs");
@@ -570,7 +571,7 @@ type SessionFile = {
 };
 
 function sessionFiles(ctx: Ctx): { file: string; parsed: SessionFile }[] {
-  const dir = path.join(ctx.xdg.data, "billion-context", "sessions");
+  const dir = path.join(ctx.xdg.data, dataDirName(), "sessions");
   const out: { file: string; parsed: SessionFile }[] = [];
   try {
     for (const prov of fs.readdirSync(dir)) {

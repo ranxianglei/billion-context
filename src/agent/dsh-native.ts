@@ -36,15 +36,15 @@
 //      hosts degrade to the pre-#2604 labelless behavior, never block boot.
 // Native auto-compaction stands down on BOTH planes: the INSTALLER/LAUNCHER
 // patch file keeps the host-plane row at auto:false, and the always-on
-// bili-compaction-gate entry (dsh-compaction-gate.ts) disables the web-profile
-// PRESET instances at load time (#3354, vendored from
+// bili-compaction-gate entry (dsh-compaction-gate.ts) suppresses auto mode in
+// the web-profile PRESET instances at load time (#3354, vendored from
 // deshark42/dsh-compaction-basic-disable — see dsh-compaction-disable.ts);
 // this module only DECLARES that the lane is owned, so a disabled or
 // kill-switched bili-native leaves the presets bootable with stock compaction
 // instead of pending on a service no one provides anymore (#3662).
-// dsh has no compaction event hook to observe a manual /compact, so its
-// boundary is left to the kernel's natural ingest diff (#395 gap, acceptable:
-// manual /compact is rare and auto mode is off).
+// DSH owns manual /compact admission, summarization, events and persistence.
+// The host observes its command-linked lifecycle and lets that auxiliary
+// model request reach the provider before ACP can claim or forge a response.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
@@ -58,12 +58,16 @@ import { ensureProxyRunning, LAUNCHER_DEFAULT_HOST, requestInstanceShutdown } fr
 import { isVersionNewer } from "../update.js";
 import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
-import { adminRelayEnabled, resolveResignSettings } from "../config.js";
+import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
-import { dshContextTabEnabled, dshContextTabLabel, limitsDecodedBytes } from "../knobs.js";
+import { dshContextTabEnabled, dshContextTabLabel, guardrailRepetition, limitsDecodedBytes } from "../knobs.js";
+import { createIdenticalCallGuard } from "./tool-guardrails.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
-import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
+import { INLINE_ORIGIN } from "./inline-origin.js";
+import { installInlineTransport } from "./pi-inline.js";
+import { getInlineEngine } from "./inline-engine-ref.js";
+import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEndpoints, installNativeFetchIntercept, liveStateSlotEffect, noteRoutedOrigin, observeRoutedOrigin, routedBiliModelUrl, setDeclaredModelEndpoints, withTimeout, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
@@ -71,11 +75,14 @@ import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyV
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
+import { createEnvelopeAttach, zipWireEntries } from "./envelope-attach.js";
+
 import { clearIncrementalProbe, createPrepareDirectSend, INCREMENTAL_TURN_MARKER_HEADER, INCREMENTAL_TURN_ID_HEADER, newIncrementalTurnId, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, rememberOriginalBody, sweepStale, wireMessagesLookAnthropic, type IncrementalWireMessage } from "./incremental-client.js";
-import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap } from "./dsh-compaction-disable.js";
+import { compactionCoverageText, declareDshCompactionActive, detectCompactionOverlayGap, nativeCompactionEnabled } from "./dsh-compaction-disable.js";
 import { maskUrlForDiagnostics } from "../log-mask.js";
 import { mediaBytesOfWireBody } from "./media-bytes.js";
 import { conversationRecallStats, learnConversation, recallBoundaryOfMessages, recallConversation, recallHistoryFingerprints, recallLaneHasEntries, recallLaneKey } from "./conversation-recall.js";
+import { configureSessionGate, gateAllowsSession, readSessionGateRemote, writeSessionGate, _resetSessionGateForTest } from "./dsh-session-gate.js";
 export { sideShapedBody } from "./fork-adopt.js";
 export { mediaBytesOfWireBody } from "./media-bytes.js";
 
@@ -152,6 +159,9 @@ type ToolDefinition = {
     execute: (args: Record<string, unknown>, exec: ToolExec) => Promise<unknown>;
 };
 
+type PromptAssembly = { tools: Array<{ name: string }> };
+type PromptAssemblyHook = (assembly: PromptAssembly, context: { agent?: AgentLike }, next: () => Promise<PromptAssembly>) => Promise<PromptAssembly>;
+
 type CommandOutcome = { kind: "success" | "error"; text: string };
 
 export type PluginContext = {
@@ -175,7 +185,7 @@ export type PluginContext = {
     // cordis ctx.on covers both shapes — webserver/index-inject gathers
     // per-startup rows for the web index (__BILI__ global for the settings
     // entry), while session/created and session/event feed the title channel.
-    on?: (event: string, listener: ((table: Array<{ kind: string; name?: string; value?: unknown }>) => void) | ((session: { id?: unknown }, event: { type?: unknown; data?: { title?: unknown } }) => void) | ((raw: unknown, next: () => unknown) => unknown) | ((options: { sessionId?: unknown }, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>), options?: { global?: boolean }) => void;
+    on?: (event: string, listener: ((table: Array<{ kind: string; name?: string; value?: unknown }>) => void) | ((session: { id?: unknown }, event: { type?: unknown; data?: { title?: unknown } }) => void) | ((raw: unknown, next: () => unknown) => unknown) | PromptAssemblyHook | ((options: { sessionId?: unknown }, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>), options?: { global?: boolean }) => void;
     // #3354: cordis service registry — the load-time compaction-disable overlay
     // publishes its gate service here so the preset inject entries latch on it.
     // Optional: hosts without a registry skip the gate without breaking boot.
@@ -212,9 +222,19 @@ export function shouldBootstrapNativeDsh(env: NodeJS.ProcessEnv): boolean {
  *  probe first (#983), stamp plugin headers, rewrite raw model URLs like
  *  spawn mode, and fall back to spawning when the attach target is dead
  *  (at startup, #983, or at runtime, #1130). */
-export function planNativeDsh(env: NodeJS.ProcessEnv): { mode: "off" | "attach" | "spawn"; attachOrigin?: string } {
+export function planNativeDsh(env: NodeJS.ProcessEnv, fileInline: boolean | undefined = undefined): { mode: "off" | "attach" | "spawn" | "inline"; attachOrigin?: string } {
     if (env.BILLION_CONTEXT_PLUGIN === "0" || env.BILI_NATIVE_DSH === "0") return { mode: "off" };
     if (env.BILI_PROVIDER_REWRITES !== undefined) return { mode: "off" };
+    // #3278 parity with the pi lane: BILI_DSH_INLINE=1 runs the compression
+    // pipeline IN-PROCESS (inline engine, no proxy process). Same two-layer
+    // resolution as planNativePi/planNativeOpencode: env > config file
+    // (dsh.inline) > default (spawn/attach). An explicit 0/false in either
+    // layer keeps today's attach/spawn ladder; an ANNOUNCED attach target
+    // still outranks the DEFAULT posture, but not an explicit inline choice.
+    const inlineEnv = env.BILI_DSH_INLINE?.trim().toLowerCase();
+    const inlineOff = inlineEnv === "0" || inlineEnv === "false" || inlineEnv === "no" || inlineEnv === "off";
+    const inlineOn = inlineEnv !== undefined && inlineEnv.length > 0 && !inlineOff;
+    if (!inlineOff && (inlineOn || fileInline === true)) return { mode: "inline" };
     const attachOrigin = nativeAttachOrigin(env) ?? proxyEnvOrigin(env);
     if (attachOrigin !== undefined) return { mode: "attach", attachOrigin };
     return { mode: "spawn" };
@@ -244,6 +264,14 @@ type RegisterState = {
 };
 
 const register: RegisterState = { base: undefined, toolsReady: false, dead: false, retryAt: 0, pending: undefined, failStreak: 0, lastRegistrationError: undefined, giveUpSeq: 0 };
+
+// #3278 parity: inline mode binds a pseudo-origin no browser can dial. The
+// browser-facing admin origin is the engine's loopback web listener (published
+// once it boots) — never the pseudo-origin. The admin relay stays governed by
+// security.adminRelay alone (fail-closed), exactly as in attach/spawn mode.
+// Reset by every activation, set by the inline arm.
+let inlineModeActive = false;
+let inlineWebOrigin: string | undefined;
 
 // #3616: generation of the origin plane. Each non-off apply() (and each test
 // reset) establishes a new world; an in-flight verify/spawn flight from an
@@ -531,12 +559,29 @@ function modelInfoRetryCooldownMs(): number {
     const parsed = raw === undefined ? Number.NaN : Number(raw);
     return Number.isFinite(parsed) && parsed >= 0 ? parsed : MODEL_INFO_RETRY_COOLDOWN_MS;
 }
+// #5841: how long the first request of a process waits for the model-window
+// resolve before giving up and sending un-folded (today's behavior). The host
+// catalog read is in-process and fast; the bound only catches a wedged host
+// adapter so a resolve can never stall request dispatch indefinitely.
+const MODEL_INFO_WARM_TIMEOUT_MS = 3_000;
+// #5841: the #1812 cooldown-retry stops the failure-shaped cache from latching
+// for the PROCESS lifetime, but the cooldown (30s default) outlives a single
+// request turn — so a resumed session whose FIRST request is the only request
+// still sent its whole history un-folded and overflowed the host's real window.
+// The warm below therefore retries the resolve inside its own (smaller) budget
+// instead of waiting out the cooldown. Bounded so a model the host genuinely
+// cannot resolve degrades to today's windowless behavior after ~this budget,
+// not after the full warm timeout.
+const MODEL_WINDOW_WARM_RETRY_BUDGET_MS = 2_500;
+const MODEL_WINDOW_WARM_BACKOFF_MS = 100;
+const MODEL_WINDOW_WARM_BACKOFF_MAX_MS = 400;
 const modelInfo: {
     byKey: Map<string, ModelInfoEntry>;
     refreshingKeys: Set<string>;
     retryAtByKey: Map<string, number>;
+    inflight: Map<string, Promise<void>>;
     services?: { llm?: PluginContext["llm"]; agentDefaultModel?: PluginContext["agentDefaultModel"] };
-} = { byKey: new Map(), refreshingKeys: new Set(), retryAtByKey: new Map() };
+} = { byKey: new Map(), refreshingKeys: new Set(), retryAtByKey: new Map(), inflight: new Map() };
 
 function modelInfoKey(provider: string, model: string): string {
     return `${provider}\u0000${model}`;
@@ -620,11 +665,11 @@ export function bodyOverWindowDetail(
     return sharedBodyOverWindowDetail(body?.bytes, rawBodyStringOf(init), declaredWindow);
 }
 
-function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }): void {
+function refreshModelInfo(origin: string | undefined, target?: { provider: string; model: string }, opts?: { force?: boolean }): Promise<void> {
     const svc = modelInfo.services;
-    if (svc === undefined) return;
+    if (svc === undefined) return Promise.resolve();
     const sel = target ?? globalModelTarget(svc);
-    if (sel === undefined) return;
+    if (sel === undefined) return Promise.resolve();
     const provider = sel.provider;
     const model = sel.model;
     const key = modelInfoKey(provider, model);
@@ -632,10 +677,18 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     // window (or the service has no resolver at all). A failure-shaped cache
     // ({provider, model}, no contextWindow) retries after the cooldown.
     const cached = modelInfo.byKey.get(key);
-    if (cached !== undefined && cached.contextWindow !== undefined) return;
+    if (cached !== undefined && cached.contextWindow !== undefined) return Promise.resolve();
+    // #5841: `force` lets the awaited pre-send warm re-resolve past a failure
+    // cooldown — the boot-race window is ~1s, far shorter than the cooldown, so
+    // waiting it out would leave a single-request (resumed) turn windowless.
     const retryAt = modelInfo.retryAtByKey.get(key);
-    if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt) return;
-    if (modelInfo.refreshingKeys.has(key)) return;
+    if (cached !== undefined && retryAt !== undefined && Date.now() < retryAt && opts?.force !== true) return Promise.resolve();
+    // #5841: an in-flight resolve is AWAITED, not skipped, so the first request of
+    // a process blocks on the window instead of racing past it. The inflight map is
+    // both the "already running" marker and the awaitable handle (replaces the old
+    // refreshingKeys-only guard, which fire-and-forget left un-awaitable).
+    const inflight = modelInfo.inflight.get(key);
+    if (inflight !== undefined) return inflight;
     // The host registers llm as a service object, so resolveModelInfo needs its
     // receiver; called detached below, this threw
     // "Cannot read properties of undefined (reading 'resolveModelInfoFor')"
@@ -645,11 +698,11 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
     if (resolve === undefined) {
         modelInfo.byKey.set(key, { provider, model });
         evictModelInfoEntries();
-        return;
+        return Promise.resolve();
     }
     modelInfo.refreshingKeys.add(key);
     modelInfo.retryAtByKey.set(key, Date.now() + modelInfoRetryCooldownMs());
-    void Promise.resolve()
+    const flight = Promise.resolve()
         .then(() => resolve(provider, model))
         .then((info) => {
             // Per-key commit (#2381): the entry belongs to its OWN key, so a
@@ -678,6 +731,7 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
         })
         .finally(() => {
             modelInfo.refreshingKeys.delete(key);
+            modelInfo.inflight.delete(key);
             const entry = modelInfo.byKey.get(key);
             if (entry !== undefined && origin !== undefined) {
                 void reportRuntimeInfo(origin, {
@@ -689,6 +743,36 @@ function refreshModelInfo(origin: string | undefined, target?: { provider: strin
                 }).catch(() => {});
             }
         });
+    modelInfo.inflight.set(key, flight);
+    return flight;
+}
+
+// #5841: retry the window resolve until the cache holds a window or the retry
+// budget expires. A boot-time catalog race (#1812) fails the FIRST resolve of a
+// fresh process; the #1812 cooldown would only re-resolve after the cooldown
+// elapses, which outlives a single request turn — so a resumed session whose
+// first (only) request is the one that must not send un-folded history went out
+// windowless and overflowed the host's real window. Retrying inside the warm
+// closes that gap. The caller wraps this in withTimeout so a WEDGED host resolve
+// (one that never settles) still degrades instead of stalling dispatch; this
+// loop's own budget only bounds the fast-fail-retry path.
+async function warmModelWindow(origin: string | undefined, target: { provider: string; model: string }): Promise<void> {
+    const key = modelInfoKey(target.provider, target.model);
+    const deadline = Date.now() + MODEL_WINDOW_WARM_RETRY_BUDGET_MS;
+    let backoff = MODEL_WINDOW_WARM_BACKOFF_MS;
+    for (;;) {
+        await refreshModelInfo(origin, target, { force: true });
+        if (modelInfo.byKey.get(key)?.contextWindow !== undefined) return;
+        // No resolver to retry against (host has no llm service / no
+        // resolveModelInfo): retrying cannot help, so stop instead of burning
+        // the whole budget on a guaranteed failure.
+        const svc = modelInfo.services;
+        if (svc?.llm?.resolveModelInfo === undefined) return;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return;
+        await new Promise<void>((resolve) => { setTimeout(resolve, Math.min(backoff, remaining)); });
+        backoff = Math.min(backoff * 2, MODEL_WINDOW_WARM_BACKOFF_MAX_MS);
+    }
 }
 
 function errMessage(err: unknown): string {
@@ -915,6 +999,53 @@ export async function rotatePinnedStaleProxy(origin: string): Promise<boolean> {
     }
 }
 
+// #9415: identical-call loop breaker for THIS lane. The pi/omp lane gets
+// guardrails.repetition through wireToolGuardrails' tool_call/tool_result
+// events; this lane registers tools directly and never fires those events, so
+// without this the knob was dead here (issue #9415: one turn burned 655
+// identical refused compress calls over 3h). Same tracker/thresholds/config
+// as the pi lane: warn from the 3rd consecutive identical call, final refusal
+// at the 5th, refusal of every further identical call after that.
+//
+// Terminal-action divergence: the pi lane kills the turn (ctx.abort()) at the
+// abort threshold. This lane's tool execute has no turn-kill primitive
+// (PluginContext exposes no abort equivalent), so abort-level actions
+// CONVERGE TO CONTINUED REFUSAL: the identical call is blocked for the rest
+// of the session until ANY argument changes or the tool switches. The loop
+// still breaks — the identical call simply never executes again.
+//
+// Config resolution: guardrailRepetition() is read ONCE here at module load
+// (the pi lane re-resolves per plugin bootstrap). A hot config reload of
+// guardrails.repetition therefore needs a process restart to take effect on
+// this lane — documented, not silently divergent.
+//
+// Tracker lifecycle: per-session trackers are created lazily and never
+// disposed — this lane's PluginContext surface exposes no session-destroyed
+// event (the pi lane disposes its trackers on session_shutdown). The map is
+// bounded by the number of distinct sessions in the process lifetime and each
+// entry is small (counters + last fingerprint), so growth is negligible; a
+// resumed session intentionally keeps its count rather than resetting the
+// breaker mid-loop.
+let identicalCallGuard = createIdenticalCallGuard({ repetition: guardrailRepetition() });
+
+/** Test hook: re-resolve the guard (config may have changed since module load). */
+export function _resetIdenticalCallGuardForTest(): void {
+    identicalCallGuard = createIdenticalCallGuard({ repetition: guardrailRepetition() });
+}
+
+// dsh-honest notice text: the pi lane's abort notice claims "The turn has been
+// aborted", which is false here (no turn-kill primitive) — these texts state
+// what actually happens on this lane (continued refusal).
+function repetitionWarnNotice(toolName: string, count: number): string {
+    return `\n\n[ACP guardrail: WARNING — you have issued ${count} CONSECUTIVE identical \`${toolName}\` calls in quick succession (same tool, equivalent arguments — key order aside). If nothing changed since the last result, re-issuing this exact call will not help; if you are deliberately waiting/polling external state, one LONGER wait beats repeated short polls. Identical calls escalate to a hard refusal if repeated.]`;
+}
+function repetitionRefuseNotice(toolName: string, count: number): string {
+    return `[ACP guardrail: REFUSED — you issued ${count} consecutive identical \`${toolName}\` calls in quick succession (equivalent arguments, key order aside). This call was refused and NOT executed. FINAL WARNING: if the very next call is identical again, EVERY identical call will be refused for the rest of this session. If you were waiting/polling external state, issue ONE longer wait instead (larger duration argument) or stop and report to the user. Changing the tool or ANY argument restarts the count.]`;
+}
+function repetitionBlockNotice(toolName: string, count: number): string {
+    return `[ACP guardrail: BLOCKED — you issued ${count} consecutive identical \`${toolName}\` calls in quick succession despite the final refusal. This call was refused and NOT executed. This lane keeps refusing EVERY identical call for the rest of the session — changing ANY argument or switching tools is the only way through. You MUST change strategy: use different arguments, a different tool, or stop and report to the user. Do not re-issue the identical call.]`;
+}
+
 function toolDefinition(tool: ManifestTool): ToolDefinition {
     return {
         name: tool.name,
@@ -935,11 +1066,35 @@ function toolDefinition(tool: ManifestTool): ToolDefinition {
             if (typeof sid !== "string" || sid.length === 0) {
                 throw new Error(`bili tool ${tool.name} requires an owning agent session`);
             }
-            const out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
+            if (!gateAllowsSession(sid)) {
+                throw new Error("ACP is disabled for this session");
+            }
+            // #9415: identical-call loop breaker (see identicalCallGuard above).
+            const outcome = identicalCallGuard.note(sid, tool.name, args, exec.callId);
+            if (outcome.block) {
+                // note() already cleaned the pending start; the refusal IS the
+                // action — the call never reaches the proxy.
+                throw new Error(outcome.action === "final-refuse"
+                    ? repetitionRefuseNotice(tool.name, outcome.count)
+                    : repetitionBlockNotice(tool.name, outcome.count));
+            }
+            let out: Awaited<ReturnType<typeof forwardTool>>;
+            try {
+                out = await forwardTool(base, sid, tool.name, args, exec.signal, true, exec.callId);
+            } finally {
+                // Feed the duration back: a legitimately slow identical call
+                // (>=5s, e.g. long polling) restarts the run — same evidence
+                // the pi lane collects from tool_result (#5225). The failure
+                // path feeds too: a fast failure carries no duration evidence.
+                identicalCallGuard.complete(sid, exec.callId);
+            }
+            // warn level: the call ran; append the trailing notice (the pi lane
+            // appends it to the tool_result — same escalation semantics).
+            const text = outcome.action === "warn" ? `${out.text}${repetitionWarnNotice(tool.name, outcome.count)}` : out.text;
             // #2204: dsh tool results are plain strings — a business failure
             // throws so the host renders an error, not success text.
-            if (out.failed) throw new Error(out.text);
-            return out.text;
+            if (out.failed) throw new Error(text);
+            return text;
         },
     };
 }
@@ -1351,22 +1506,37 @@ function dshFpContent(content: unknown): unknown {
         if (b === null || typeof b !== "object") return b;
         const o = b as Record<string, unknown>;
         if (o.type === "tool-call") return { type: "toolCall", id: o.id, name: o.name };
+        // dsh names its thinking block `reasoning` with a `text` field; the
+        // fingerprint walker (branchCandidates, pi-msgids.ts) only recognises
+        // the pi-ai `thinking`/`thinking`+`thinkingSignature` shape. Without
+        // this normalisation a reasoning-ONLY assistant (a degenerate turn that
+        // ended on max_tokens with thinking present and no visible text / tool
+        // calls) is invisible to the candidate pool, yet the wire still carries
+        // it (the reasoning block serialises to a text element) — the walk then
+        // hits a wire assistant element with no candidate and bails the whole
+        // turn to content-derived ids, which the #8098 twin guard 400s as an
+        // h_ re-mint on every subsequent turn (the dsh-anthropic 400-loop).
+        if (o.type === "reasoning") {
+            const out: Record<string, unknown> = { type: "thinking" };
+            if (typeof o.text === "string") out.thinking = o.text;
+            if (typeof o.thinkingSignature === "string") out.thinkingSignature = o.thinkingSignature;
+            return out;
+        }
         return b;
     });
 }
 
 /** #6525: resolve the envelope (carrier ①) id array for a full-resend model
- *  body — CORE-aligned (== the post-hoist core count the server validates
- *  against, prepare-openai/anthropic) or undefined (degrade to
+ *  body — PER-WIRE-ELEMENT aligned (post-lead) or undefined (degrade to
  *  content-derived ids, never guess). Pure — unit-testable without a plugin
  *  ctx. Never re-implements the host's wire transforms: the pi-ai lockstep
  *  walkers (the SAME functions the pi/omp lanes pin with) prove
  *  wire-element ⇔ host-message pairing by order-preserving fingerprints and
- *  bail all-or-nothing; the kernel's own converters then prove the pin is
- *  core-alignable via the #3642 wireIndex back-pointer — every non-leading
- *  wire element must own exactly ONE core (parallel tool calls /
- *  reasoning+text / text+image parts split one host message into N cores,
- *  and N cores cannot share one host id: validateMsgIds rejects duplicates).
+ *  bail all-or-nothing. Element-granular, NOT core-granular (#7439
+ *  follow-up): the kernel splits one wire element into N cores (parallel
+ *  tool calls / reasoning+text / text+image parts), and the server dual-modes
+ *  the pin — per-core when every element is 1:1, wire-groups with derived
+ *  sibling ids when split.
  */
 function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: unknown): string[] | undefined {
     const fmt = detectWireFormat(parsed);
@@ -1389,15 +1559,15 @@ function resolveEnvelopeMsgIds(parsed: Record<string, unknown>, hostMessages: un
         entries.push({ type: "message", id: mm.id, message: { role: dshFpRole(mm.role), content: dshFpContent(mm.content), toolCallId: mm.toolCallId } });
     }
     const wireAligned = fmt === "anthropic"
-        ? laneMsgIdsForWire(wire, entries)
+        ? laneMsgIdsForWire(wire, entries, { elementAligned: true })
         : fmt === "responses"
         ? laneMsgIdsForResponsesWire(wire, entries)
         : laneMsgIdsForOpenAiWire(wire, entries);
     if (wireAligned === undefined) return undefined; // pairing not provable — degrade
-    // Shared core-alignment proof (pi-msgids.ts) — the SAME function the pi/omp
+    // Shared element-alignment (pi-msgids.ts) — the SAME function the pi/omp
     // lanes stamp with (review M1: the inline copy was a cherry-pick artifact;
     // any future fix to the proof must land once, not per-host).
-    return coreAlignEnvelopeIds(fmt, wireAligned, wire, parsed);
+    return coreAlignEnvelopeIds(wireAligned, wire);
 }
 
 /** #6525: the full-resend envelope's body field name, DUPLICATED from
@@ -2017,7 +2187,7 @@ async function maybeNegotiatedClaim(url: string, init: RequestInit | undefined):
     const messages = (body as { messages?: unknown }).messages;
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
     const sid = recallConversation(laneKey, recallHistoryFingerprints(messages));
-    if (sid === undefined) return undefined;
+    if (sid === undefined || !gateAllowsSession(sid)) return undefined;
     pendingNegotiatedStamps.set(init, sid);
     const stats = conversationRecallStatsLine();
     persistClientEvent(`bili-native-dsh: model request NEGOTIATED back onto session — takeover gate recalled ${maskUrlForDiagnostics(laneKey)} as a known continuation${stats}; compression and guards stay armed (#4082)`);
@@ -2074,8 +2244,12 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
 }
 
 export async function apply(ctx: PluginContext): Promise<void> {
-    const plan = planNativeDsh(process.env);
+    const plan = planNativeDsh(process.env, loadConfigFile().dsh?.inline);
     if (plan.mode === "off") return;
+    // A fresh activation decides the relay face from scratch (inline may have
+    // been switched off by an env change between lifecycles).
+    inlineModeActive = false;
+    inlineWebOrigin = undefined;
     // #3616: a fresh activation is a fresh origin world — in-flight recoveries
     // from the previous world are superseded here (their late landings must not
     // write this world's register/state). Off-mode arms nothing and bumps
@@ -2093,6 +2267,13 @@ export async function apply(ctx: PluginContext): Promise<void> {
 
     const owner = beginToolsOwner(ctx);
     register.dead = false;
+    // #9180: the session gate's source of truth is the server's session_ext
+    // store; point the plugin-side cache/relay at THIS engine's own HTTP
+    // surface (proxy origin in spawn/attach, the inline loopback origin in
+    // inline mode). register.base ?? state.origin mirrors the relay's base
+    // resolution.
+    configureSessionGate({ getBase: () => register.base ?? state.origin });
+
     // #3380: a fresh activation starts a clean registration cycle — stale
     // failure bookkeeping from the previous context must not carry over
     // (back-off would resume mid-ladder, the notice would stay spent).
@@ -2138,8 +2319,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // non-string origin as unresolved and keeps polling /bili/origin, and
         // readCtxTabFace() only needs contextTab/contextTabLabel. Mirrors the
         // /bili/origin route expression below so snapshot ≡ route at any instant.
-        const origin = currentOrigin();
-        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }) });
+        table.push({ kind: "global", name: "__BILI__", value: withCtxTabFace(publishedOrigin()) });
     });
 
     // #2604: follow the host session name (dsh-session-title service). Every
@@ -2147,11 +2327,28 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // user rename — latest-wins); `session/created` seeds resumed sessions
     // whose title predates this process. Fire-and-forget: a title push must
     // never block session publication or the driver chain.
+    const manualCompactions = new Map<string, string>();
     if (typeof ctx.on === "function") {
         ctx.on("session/created", (session: { id?: unknown }) => {
             seedDshSessionTitle(session);
         });
-        ctx.on("session/event", (session: { id?: unknown }, event: { type?: unknown; data?: { title?: unknown } }) => {
+        ctx.on("session/event", (session: { id?: unknown }, event: {
+            type?: unknown;
+            data?: { title?: unknown; compactionId?: unknown; sourceCommandId?: unknown; turn?: unknown };
+        }) => {
+            const sid = session.id;
+            const compact = event?.data;
+            if (typeof sid === "string" && typeof compact?.compactionId === "string") {
+                if (event.type === "compaction/start") {
+                    if (compact.turn === null && typeof compact.sourceCommandId === "string") {
+                        manualCompactions.set(sid, compact.compactionId);
+                    } else {
+                        manualCompactions.delete(sid);
+                    }
+                } else if (event.type === "compaction/end" && manualCompactions.get(sid) === compact.compactionId) {
+                    manualCompactions.delete(sid);
+                }
+            }
             if (event?.type !== "session/title") return;
             const title = event.data?.title;
             if (typeof title !== "string" || title.length === 0) return;
@@ -2167,18 +2364,105 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // the origin live on a named route instead; the client half polls it
     // while unresolved. Missing webServer (TUI/headless profiles) keeps the
     // snapshot row as the only source.
+    // The browser-facing admin origin. Spawn/attach: the proxy origin, or null
+    // for the same-origin admin relay (#3373). Inline: the pseudo-origin is
+    // not dialable by any browser, so publish the engine's loopback web
+    // listener once it boots — unless the operator opted into the same-origin
+    // admin relay. Both the snapshot row and the live route read this one
+    // function so they can never disagree.
+    const publishedOrigin = (): { origin: string | null; relay?: true } => {
+        if (inlineModeActive) {
+            if (adminRelayEnabled()) return { origin: null, relay: true };
+            return { origin: inlineWebOrigin ?? null };
+        }
+        const origin = currentOrigin();
+        return origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null };
+    };
     const originRoute = {
         kind: "exact" as const,
         path: "/bili/origin",
         handler: (_req: unknown, res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: (body?: string) => void }): void => {
-            const origin = currentOrigin();
-            // #3373: relay mode ⇒ the client derives its base from the probe
-            // response URL itself; the loopback origin is useless (and leaky)
-            // to a remote browser. #4237: same Context-tab face flags as the
-            // snapshot row.
-            const body = JSON.stringify(withCtxTabFace(origin !== undefined && adminRelayEnabled() ? { origin: null, relay: true } : { origin: origin ?? null }));
+            // #4237: same Context-tab face flags as the snapshot row.
+            const body = JSON.stringify(withCtxTabFace(publishedOrigin()));
             res.writeHead(200, { "content-type": "application/json" });
             res.end(body);
+        },
+    };
+    // Per-session million-context gate route (served on the dsh web entry, the
+    // same entry the composer model menu talks to): GET returns the gate, POST
+    // flips one session. The client bundle (dsh-native-client.ts) owns the
+    // menu row + switch and reads/writes through this route.
+    type GateRes = {
+        writeHead: (status: number, headers?: Record<string, string>) => void;
+        end: (body?: string) => void;
+    };
+    const sendGateJson = (res: GateRes, status: number, payload: Record<string, unknown>): void => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+    };
+    const sessionGateRoute = {
+        kind: "exact" as const,
+        path: "/bili/session-gate",
+        handler: (req: unknown, res: GateRes): void | Promise<void> => {
+            const request = req as { method?: string; url?: string; text?: () => Promise<string>; [Symbol.asyncIterator]?: () => AsyncIterator<unknown> };
+            if (request.method === "GET") {
+                // #9180: per-session read through the engine's HTTP surface to
+                // the server's session_ext store ("mc:enabled"). The query
+                // rides req.url like the admin relay's own requests do.
+                return (async () => {
+                    const query = new URL(request.url ?? "", "http://127.0.0.1").searchParams.get("sessionId") ?? "";
+                    if (query.trim().length === 0 || query.trim().length > 256) {
+                        sendGateJson(res, 400, { ok: false, error: "sessionId is required" });
+                        return;
+                    }
+                    try {
+                        const enabled = await readSessionGateRemote(query);
+                        sendGateJson(res, 200, { ok: true, sessionId: query.trim(), enabled });
+                    } catch (err) {
+                        sendGateJson(res, 503, { ok: false, error: err instanceof Error ? err.message : String(err) });
+                    }
+                })();
+            }
+            if (request.method !== "POST") {
+                sendGateJson(res, 405, { ok: false, error: "method not allowed" });
+                return;
+            }
+            return (async () => {
+                try {
+                    let bodyText: string | undefined;
+                    if (typeof request.text === "function") {
+                        bodyText = await request.text();
+                    } else if (typeof request[Symbol.asyncIterator] === "function") {
+                        const chunks: Uint8Array[] = [];
+                        for await (const chunk of request as AsyncIterable<Uint8Array | string>) {
+                            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+                        }
+                        bodyText = Buffer.concat(chunks).toString("utf8");
+                    }
+                    let payload: unknown;
+                    try {
+                        payload = JSON.parse(bodyText ?? "");
+                    } catch {
+                        sendGateJson(res, 400, { ok: false, error: "invalid JSON body" });
+                        return;
+                    }
+                    const rec = payload !== null && typeof payload === "object" ? (payload as { sessionId?: unknown; enabled?: unknown }) : undefined;
+                    const sessionId = rec !== undefined && typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+                    if (sessionId.length === 0) {
+                        sendGateJson(res, 400, { ok: false, error: "sessionId is required" });
+                        return;
+                    }
+                    if (rec === undefined || typeof rec.enabled !== "boolean") {
+                        sendGateJson(res, 400, { ok: false, error: "enabled must be a boolean" });
+                        return;
+                    }
+                    const enabled = await writeSessionGate(sessionId, rec.enabled);
+                    sendGateJson(res, 200, { ok: true, sessionId, enabled });
+                } catch (err) {
+                    persistClientEvent(`bili-native-dsh: session-gate write failed — ${err instanceof Error ? err.message : String(err)}`);
+                    sendGateJson(res, 500, { ok: false, error: "session-gate write failed" });
+                }
+            })();
         },
     };
     const adminRelayRoute = {
@@ -2231,6 +2515,17 @@ export async function apply(ctx: PluginContext): Promise<void> {
         });
     }
 
+    if (typeof ctx.inject === "function" && typeof ctx.on === "function") {
+        ctx.inject(["systemPrompt"], (sub) => {
+            sub.on?.("system-prompt/assemble", async (_assembly: PromptAssembly, { agent }: { agent?: AgentLike }, next: () => Promise<PromptAssembly>) => {
+                const result = await next();
+                const sid = agent?.session?.id;
+                if (typeof sid !== "string" || gateAllowsSession(sid) || owner.definitions.size === 0) return result;
+                return { ...result, tools: result.tools.filter((tool) => !owner.definitions.has(tool.name)) };
+            });
+        });
+    }
+
     if (typeof ctx.inject === "function") {
         // Cordis inject: fires once the service is available, re-runs on
         // change; the effect disposes the prior registration on each re-run
@@ -2242,22 +2537,26 @@ export async function apply(ctx: PluginContext): Promise<void> {
             if (typeof sub.effect === "function") sub.effect(() => {
                 const offOrigin = ws.register(originRoute);
                 const offRelay = ws.register(adminRelayRoute);
+                const offGate = ws.register(sessionGateRoute);
                 // The effect's return value is how dsh disposes this
-                // registration on re-run — combine both route disposers or
+                // registration on re-run — combine ALL route disposers or
                 // stale duplicates accumulate in the router table.
                 return () => {
                     offOrigin?.();
                     offRelay?.();
+                    offGate?.();
                 };
             }, "bili: panel routes (origin + admin relay)");
             else {
                 ws.register(originRoute);
                 ws.register(adminRelayRoute);
+                ws.register(sessionGateRoute);
             }
         });
     } else if (ctx.webServer !== undefined) {
         ctx.webServer.register(originRoute);
         ctx.webServer.register(adminRelayRoute);
+        ctx.webServer.register(sessionGateRoute);
     }
 
     // #1295: declared custom-wire endpoints — the SAME config source the proxy
@@ -2299,6 +2598,38 @@ export async function apply(ctx: PluginContext): Promise<void> {
         } else {
             state.ready = Promise.resolve(undefined);
         }
+    } else if (plan.mode === "inline") {
+        // #3278 parity with the pi lane: the pseudo-origin is frozen
+        // SYNCHRONOUSLY so readyOrigin() short-circuits per request and no
+        // health probe can target a host that never listens; the fetch link
+        // installed here routes that traffic into the in-process engine. No
+        // proxy process exists, no respawn can ever fire, and tools/acp/panel
+        // calls ride the same in-process pipeline (their absolute INLINE_ORIGIN
+        // URLs are served by the chain link, never by a socket).
+        state.attach = false;
+        inlineModeActive = true;
+        installInlineTransport();
+        state.origin = INLINE_ORIGIN;
+        register.base = INLINE_ORIGIN;
+        state.ready = Promise.resolve(INLINE_ORIGIN);
+        state.respawn = () => Promise.resolve(INLINE_ORIGIN);
+        state.onGiveUp = () => {};
+        // Codex Responses WS lane (#3278 follow-up): the pseudo-origin is never
+        // dialable, so the WS wrapper rewrites to the engine's loopback bridge
+        // instead; a failed bridge settles undefined and that lane degrades
+        // DIRECT while HTTP compression keeps running in-process.
+        state.wsOrigin = (async () => (await getInlineEngine()).wsOrigin)().catch(() => undefined);
+        // The browser-facing admin surface: the engine's loopback web listener
+        // (127.0.0.1:<ephemeral>, /__bili only) — NOT the pseudo-origin. Published
+        // once it boots so the snapshot row and /bili/origin hand the client a
+        // dialable URL; undefined keeps the client in its degraded/poll state.
+        const inlineActivation = originGen;
+        void (async () => {
+            const origin = await getInlineEngine().then((engine) => engine.webOrigin).catch(() => undefined);
+            if (originGen === inlineActivation && inlineModeActive) inlineWebOrigin = origin;
+        })();
+        markNativeHost(process.env, "dsh");
+        persistClientEvent("bili-native-dsh: inline mode — compression runs in-process, no proxy server will be started");
     } else if (process.env.NODE_TEST_CONTEXT === undefined) {
         markNativeHost(process.env, "dsh");
         const start = singleFlight(bootstrap);
@@ -2461,7 +2792,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
                 if (again.state === "ok") {
                     persistClientEvent(`bili-native-dsh: takeover gate attribution recovered after ${attempt} settle-retr${attempt === 1 ? "y" : "ies"} — ${gateKeyOf(url)} claimed (#2924)`);
                     noteAttrRecovery();
-                    return true;
+                    return gateAllowsSession(again.sid);
                 }
                 if (again.state === "none") return refuseUnattributed(url, again, body, init);
             }
@@ -2528,20 +2859,48 @@ export async function apply(ctx: PluginContext): Promise<void> {
         }
         return refuse(url, attr, body);
     };
+    const gateOptOutsNoticed = new Set<string>();
+    const noteSessionGateOptOut = (sid: string): void => {
+        if (gateOptOutsNoticed.has(sid)) return;
+        if (gateOptOutsNoticed.size >= 256) gateOptOutsNoticed.clear();
+        gateOptOutsNoticed.add(sid);
+        persistClientEvent(`bili-native-dsh: session ${sid} is NOT enabled for million-context — model traffic goes DIRECT (uncompressed)`);
+    };
+    state.isNativeDshCompaction = () => {
+        // BILI_DSH_NATIVE_COMPACTION (default OFF): with the switch off the
+        // native manual /compact is not mounted at all (both patch carriers
+        // stand command-compact down) and the wire guards stay authoritative —
+        // every compaction-shaped call is refused exactly as on master.
+        if (!nativeCompactionEnabled()) return false;
+        const scoped = dispatchScope.getStore();
+        return scoped?.purpose === "compaction"
+            && (manualCompactions.has(scoped.sid) || !gateAllowsSession(scoped.sid));
+    };
     state.takeoverGate = (url, body, init) => {
-        // #1295: an operator-declared endpoint is explicitly "this URL IS my
-        // model API" — declaration outranks heuristic attribution (a provider
-        // plugin's LLM call may run outside dsh's ALS initiator scope). The
-        // proxy-side body disambiguation still guards against same-path
-        // non-conversation payloads being misrouted.
-        if (matchModelEndpoint(getDeclaredModelEndpoints(), url) !== undefined) return true;
+        // #1295: endpoint declaration proves a model URL, but it cannot prove
+        // session membership. In all-sessions mode it retains the existing
+        // fallback for provider plugins that run outside DSH attribution.
+        const declaredEndpoint = matchModelEndpoint(getDeclaredModelEndpoints(), url) !== undefined;
         const attr = attributionOf(ctx);
         if (attr.state === "ok") {
             threwStreak = 0;
             threwGiveUpNoticed = false;
+            hostDyingNoticed = false;
             noteAttrRecovery();
+            // Per-session enablement gate (the dsh host side of
+            // /bili/session-gate): an unclaimed verdict is the opt-out — the
+            // request goes DIRECT, uncompressed, exactly like a refused
+            // attribution, but WITHOUT the takeover-health refusal accounting.
+            if (!gateAllowsSession(attr.sid)) {
+                noteSessionGateOptOut(attr.sid);
+                return false;
+            }
             return true;
         }
+        // No session to consult — the per-session gate is open by default for
+        // unattributed dispatches on a declared endpoint (the historical
+        // fallback for provider plugins outside DSH attribution).
+        if (declaredEndpoint) return true;
         // #4082: before refusing an unattributed dispatch, try the negotiated
         // recall — the body itself may prove it is a known session's
         // continuation (retry / model switch shape). A claim here routes the
@@ -2573,10 +2932,27 @@ export async function apply(ctx: PluginContext): Promise<void> {
             });
         }
         if (attr.state === "threw") {
+            // #8051: the host's own service container is gone (its error names
+            // an inactive context — the host is quitting, self-updating or
+            // rebuilding its runtime). That context never self-heals in-process
+            // (#3578), so settle-retry is pure latency and a direct send would
+            // ride the dying host with an unbound session — refuse locally with
+            // the full-restart remedy instead. The first ok attribution (plugin
+            // re-apply after an in-process rebuild, or a fresh agent scope)
+            // clears the latch above: the self-heal leg.
+            if (HOST_DYING_CONTEXT.test(attr.message)) {
+                if (!hostDyingNoticed) {
+                    hostDyingNoticed = true;
+                    persistClientEvent(`bili-native-dsh: the host is quitting or restarting (session identity lost: ${attr.message}) — bili now refuses model requests locally (422) instead of sending them uncompressed; fully quit and reopen the app to continue, the conversation is saved on disk (#8051)`);
+                }
+                noteAttrRefusal("threw", { message: attr.message, endpoint: maskUrlForDiagnostics(gateKeyOf(url)) });
+                return "refuse-host-dying";
+            }
             return settleThrewAttribution(attr.message, url, body, init).then((verdict) => {
                 if (verdict === true) {
                     threwStreak = 0;
                     threwGiveUpNoticed = false;
+                    hostDyingNoticed = false;
                 } else {
                     threwStreak += 1;
                     if (threwStreak >= threwRetry.giveUpStreak && !threwGiveUpNoticed) {
@@ -2789,6 +3165,20 @@ export async function apply(ctx: PluginContext): Promise<void> {
         await maybeForkAdoptBeforeSend(ctx, init);
         await maybeIncrementalNative(url, init);
         await maybeStampEnvelopeMsgIds(ctx, url, init);
+        // #5841: warm the model-window cache BEFORE headersFor reads it. The
+        // first request of a process used to fire refreshModelInfo (async) from
+        // headersFor itself and then stamp synchronously from a still-empty
+        // cache, so a fresh session sent its whole history un-folded and
+        // overflowed the host's real window (dsh reports 16K; bili sized against
+        // its configured 262K). headersFor is sync (it must stay so — the fetch
+        // path consults it without awaiting), so the wait lives here, in the
+        // awaited pre-send slot. Bounded: a wedged host resolve degrades to
+        // today's behavior instead of stalling dispatch. headersFor then finds a
+        // warm cache and stamps x-bili-plugin-context-window on this very request.
+        const winTarget = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
+        if (winTarget !== undefined) {
+            await withTimeout(warmModelWindow(register.base, winTarget), MODEL_INFO_WARM_TIMEOUT_MS);
+        }
         emitHostParseDiagnostic(init);
     };
     // #3304: the dsh swap stamps the turn id atomically with the body, so the
@@ -2822,6 +3212,33 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // pipeline — dropping it is a separate follow-up, not this PR.
     const INC_PENDING_TTL_MS = 30_000; // matches omp-native / opencode-native
     const incPendingAcks = new Map<string, { sid: string; url: string; messages: IncrementalWireMessage[]; system: unknown; base: string; at: number }>();
+    // #8187 → #8994: the shared attach SDK is now stateless [anchor+delta]
+    // (the anchor lives on the conversation's res tag — no base/append cmd,
+    // no ack bookkeeping, no minimal-body build). Bail reasons (unsupported
+    // wire, walker failure) degrade to the legacy biliMsgIds full-resend
+    // stamp below — and log once per (session, reason) via logDshEnvelopeBail.
+    // #8753 → #8994: dsh runs one-shot per turn (`dsh headless --session-id`),
+    // so the in-memory ack boundary dies with the process — that no longer
+    // matters: the anchor is resolved server-side from the recorded ledger,
+    // and a restarted turn's whole branch re-anchors in that same request.
+    // The host-side boundary persistence this used to need (dsh-envelope-acks/)
+    // is gone.
+    const dshEnvelope = createEnvelopeAttach();
+    // 2026-12-04 review (PR #8225): the pre-attach bails used to ride the
+    // legacy lane SILENTLY — a gate-on session whose id seam cannot prove
+    // pairing for a turn full-resent with zero signal in any log (the same
+    // field failure mode pi.ts logLegacyLaneBail exists for). Mirror that
+    // once-per-(session, reason) cadence. Gate-off / no-sid bails keep
+    // lastBail empty (per-call reset in the SDK), so steady state stays silent.
+    const loggedDshEnvelopeBails = new Set<string>();
+    function logDshEnvelopeBail(sid: string | undefined, why: string): void {
+        if (!sid) return;
+        const key = `${sid}\u0000${why}`;
+        if (loggedDshEnvelopeBails.has(key)) return;
+        if (loggedDshEnvelopeBails.size > 64) loggedDshEnvelopeBails.clear();
+        loggedDshEnvelopeBails.add(key);
+        console.error(`bili-native-dsh: envelope bail — sid=${sid} — ${why} — this request rides the legacy x-bili-msg-ids full-resend lane (byte-identical to pre-envelope behavior); the legacy channel stays server-supported until #8187 item 1 retires it`);
+    }
     async function maybeIncrementalNative(url: string, init: RequestInit | undefined): Promise<void> {
         if (!register.toolsReady || init === undefined) return;
         const attr = attributionOf(ctx);
@@ -2880,6 +3297,24 @@ export async function apply(ctx: PluginContext): Promise<void> {
         incPendingAcks.set(turnId, { sid, url, messages: parsed.messages as IncrementalWireMessage[], system: "system" in parsed ? parsed.system : undefined, base, at: Date.now() });
     }
     state.onResponse = (_url, response, headers) => {
+        // #8187: new-Envelope ack bookkeeping — the server answers the minimal
+        // envelope body with x-bili-ack "<base_rid>" on 200; the
+        // shared SDK records it so the next dispatch stamps `append` with a
+        // fresh anchor. ANY non-200 must reach the SDK too: its noteResponse
+        // records the fault through `lastError`, so a stuck session stays
+        // visible instead of failing silently. The old self-heal (drop the ack
+        // on any failure → the next turn re-creates) was REMOVED — the ack is
+        // kept now, so a hard fault no longer triggers a silent create-resend
+        // (and could not: with create FENCED on a non-empty ledger, 2026-12-15,
+        // a forgotten ack would make the next create reject and spend the
+        // session — this seam is mandatory). The conversation header is stamped
+        // by the client on every envelope turn, and the SDK's own `sent` set
+        // filters to envelope dispatches — so it alone is the gate (pi
+        // precedent, pi.ts noteEnvelopeResponse).
+        const conversationId = headers?.["x-bili-plugin-conversation"];
+        if (conversationId !== undefined) {
+            dshEnvelope.noteResponse(conversationId, response.status, response.headers);
+        }
         const turnId = headers?.[INCREMENTAL_TURN_ID_HEADER];
         if (turnId === undefined) return; // not an incremental dispatch — nothing to attribute (#3329)
         const pending = incPendingAcks.get(turnId);
@@ -2936,21 +3371,96 @@ export async function apply(ctx: PluginContext): Promise<void> {
     // the pluginLaneServerHistory rollout (prepare-openai/anthropic).
     let envelopeStampedFor: string | undefined; // one log line per session
     async function maybeStampEnvelopeMsgIds(ctx: PluginContext, _url: string, init: RequestInit | undefined): Promise<void> {
-        if (!register.toolsReady || init === undefined) return;
+        const __dbgEnv = process.env.GATE_ENVELOPE_DEBUG !== undefined;
+        if (__dbgEnv) persistClientEvent(`[envelope-debug] ENTER toolsReady=${register.toolsReady} init=${init === undefined ? "undef" : "set"}`);
+        if (!register.toolsReady || init === undefined) {
+            if (__dbgEnv) persistClientEvent("[envelope-debug] EARLY-RETURN toolsReady/init");
+            return;
+        }
         const attr = attributionOf(ctx);
-        if (attr.state !== "ok") return; // non-plugin traffic carries no msgid channel
+        if (attr.state !== "ok") {
+            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN attr.state=${attr.state}`);
+            return;
+        } // non-plugin traffic carries no msgid channel
+        // #6880 side dispatches (declared auxiliary purpose — title-gen,
+        // auto-review, single-shot aux) ride the server's SIDE LANE:
+        // passthrough + tag strip only, kernel state untouched — and that
+        // lane has no envelope splice. Attaching there would ship the
+        // minimal body (bili-only fields, NO vendor conversation) verbatim
+        // to the upstream, which 400s it and leaks the internal fields on
+        // the wire (egressplane gate finding, dsh session-title lane). Side
+        // calls were never part of the id-seam population either. Main
+        // turns carry attr.purpose UNDEFINED (the "conversation" sentinel
+        // is applied only at header-stamp time), so this can't false-fire.
+        if (attr.purpose !== undefined) {
+            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN purpose=${attr.purpose}`);
+            return;
+        }
         // Explicit guard (review m2): once the incremental lane diverted this
         // request it owns the body — the delta form pins msgIds itself and the
         // envelope must not re-stamp it. The marker header is set atomically
         // with the swap, so its presence IS the "lane diverted" flag (the
         // walker's delta-shape bail was the only guard before; keep both).
-        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) return;
+        if (new Headers(init.headers).has(INCREMENTAL_TURN_MARKER_HEADER)) {
+            if (__dbgEnv) persistClientEvent("[envelope-debug] EARLY-RETURN incremental-marker");
+            return;
+        }
         const body = init.body;
-        if (typeof body !== "string" || body.length === 0) return; // stream/Request bodies ride content-derived
+        if (typeof body !== "string" || body.length === 0) {
+            if (__dbgEnv) persistClientEvent(`[envelope-debug] EARLY-RETURN body=${typeof body}:${typeof body === "string" ? body.length : "n/a"}`);
+            return;
+        } // stream/Request bodies ride content-derived
         const parsed = (await parsedBodyOnce(init)) as Record<string, unknown> | undefined;
         if (parsed === undefined) return;
-        const coreAligned = resolveEnvelopeMsgIds(parsed, dispatchScope.getStore()?.messages);
-        if (coreAligned === undefined) return;
+        const __dbgStore = dispatchScope.getStore();
+        const __dbgHost = __dbgStore?.messages;
+        if (__dbgEnv) {
+            const __fmt = detectWireFormat(parsed);
+            const __shape = Array.isArray(__dbgHost)
+                ? `len=${__dbgHost.length}`
+                : `hostMessages=${typeof __dbgHost}`;
+            persistClientEvent(`[envelope-debug] scope=${__dbgStore === undefined ? "none" : "set"} ${__shape} fmt=${__fmt}`);
+            // Wire dump: role/type per item + reminder flag, so a bail is traceable.
+            const __wire = __fmt === "responses" ? parsed.input : parsed.messages;
+            if (Array.isArray(__wire)) {
+                const __desc = __wire.slice(0, 60).map((it, idx) => {
+                    if (it === null || typeof it !== "object") return `${idx}:?`;
+                    const o = it as Record<string, unknown>;
+                    const role = typeof o.role === "string" ? o.role : "?";
+                    const typ = typeof o.type === "string" ? o.type : "-";
+                    let txt = "";
+                    const c = o.content;
+                    if (typeof c === "string") {
+                        txt = c;
+                    } else if (Array.isArray(c)) {
+                        for (const p of c) {
+                            if (p !== null && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string") {
+                                txt += (p as Record<string, unknown>).text as string;
+                            }
+                        }
+                    }
+                    const rem = txt.trimStart().startsWith("<system-reminder>") ? "/REM" : "";
+                    return `${idx}:${role}/${typ}${rem}`;
+                });
+                persistClientEvent(`[envelope-debug] wire[${__wire.length}] ${__desc.join(" ")}`);
+            }
+            // Store dump: role per message.
+            if (Array.isArray(__dbgHost)) {
+                const __roles = __dbgHost.slice(0, 60).map((m, idx) => {
+                    if (m === null || typeof m !== "object") return `${idx}:?`;
+                    const mm = m as Record<string, unknown>;
+                    return `${idx}:${typeof mm.role === "string" ? mm.role : "?"}`;
+                });
+                persistClientEvent(`[envelope-debug] store[${__dbgHost.length}] ${__roles.join(" ")}`);
+            }
+        }
+        const coreAligned = resolveEnvelopeMsgIds(parsed, __dbgHost);
+        if (coreAligned === undefined) {
+            if (process.env.GATE_ENVELOPE_DEBUG !== undefined) {
+                persistClientEvent(`[envelope-debug] resolveEnvelopeMsgIds BAIL — hostMessages=${Array.isArray(__dbgHost) ? __dbgHost.length : typeof __dbgHost} fmt=${detectWireFormat(parsed)} wireLen=${Array.isArray(parsed.input) ? parsed.input.length : Array.isArray(parsed.messages) ? (parsed.messages as unknown[]).length : "?"}`);
+            }
+            return;
+        }
         // #7064 §8: steady-state suppression — the pf tail-ids channel
         // (captured at the pfCaptureIds site above, same chokepoint) carries
         // anchor+new and the server pins the prefix from the ledger; the
@@ -2963,7 +3473,37 @@ export async function apply(ctx: PluginContext): Promise<void> {
         // themselves (two-form rule: the full form is always accepted), so
         // it rides there — suppression is a per-WIRE decision, not a
         // per-session one.
-        const fmt = detectWireFormat(parsed) as string | undefined;
+        const fmt = detectWireFormat(parsed);
+        // #8994: the [anchor+delta] attach — the shared walker walks the SAME
+        // wire (all four: openai/anthropic/google/responses) and stamps the
+        // res anchor + delta entries over the conversation. On success the
+        // request ships the anchored body. On ANY pre-attach bail the legacy
+        // biliMsgIds full-resend stamp below runs untouched.
+        // Scoping note (2026-12-04 review): the no-fallback ruling banned the
+        // SILENT post-400 lane switch (a malformed attach must retry its wire
+        // loudly); this is a different, pre-existing case — a turn the walker
+        // cannot prove ids for rides the legacy channel, which the server
+        // still supports. Such bails log once per (session, reason) instead
+        // of going quiet.
+        if (fmt !== undefined) {
+            const convKey = fmt === "google" ? "contents" : fmt === "responses" ? "input" : "messages";
+            const env = dshEnvelope.attach(
+                parsed as Record<string, unknown>,
+                attr.sid,
+                () => zipWireEntries(parsed[convKey], coreAligned, fmt),
+            );
+            if (env !== undefined) {
+                init.body = JSON.stringify(env);
+                if (envelopeStampedFor !== attr.sid) {
+                    envelopeStampedFor = attr.sid;
+                    persistClientEvent(`dsh-incremental: forwarding [anchor+delta] on ${fmt} wire — no envelope; legacy msg-id stamp disabled for this session`);
+                }
+                return;
+            }
+            if (dshEnvelope.lastBail) logDshEnvelopeBail(attr.sid, dshEnvelope.lastBail);
+        } else {
+            logDshEnvelopeBail(attr.sid, "wire format undetectable — envelope skipped");
+        }
         // #6785 review fix (owner): compare in the SAME space T was measured
         // in — the server stamps x-bili-pf-seq from the WIRE element total
         // (scanMessagesSpans over the messages array, leading bili-ps- system
@@ -3120,7 +3660,7 @@ export async function apply(ctx: PluginContext): Promise<void> {
             // trace so a field log can tell "overlay registered" from "profile
             // shape unconfirmed".
             nonWebTraceLogged = true;
-            persistClientEvent("profile bundles do not include @deepseek-ai/dsh-web-app — the #3354 load-time compaction-disable middleware is registered anyway (it rewrites any entry's nested compaction-basic/command-compact rows through cordis' version-sensitive internal 'internal/config' hook, covering custom presets as of #4147), but no web-profile disable note applies here; if dsh native auto-compaction still lands in this profile, apply the #2474 full-snapshot override of preset-standard (docs/configuration.md) — and note the #1729 wire guard now refuses such native compaction calls unconditionally (the #2028 allowDshCompaction opt-in was removed in #3651)." + gateCoverageSuffix());
+            persistClientEvent("profile bundles do not include @deepseek-ai/dsh-web-app — the #3354 load-time compaction-disable middleware is registered anyway (it configures any entry's nested compaction-basic rows through cordis' version-sensitive internal 'internal/config' hook, covering custom presets as of #4147), but no web-profile disable note applies here; if dsh native auto-compaction still lands in this profile, apply the #2474 full-snapshot override of preset-standard (docs/configuration.md) — and note the #1729 wire guard still protects ACP sessions against unverified compaction requests." + gateCoverageSuffix());
         }
     }
 
@@ -3183,6 +3723,9 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     activeCtx = undefined;
     if (toolsOwner !== undefined) toolsOwner.closed = true;
     toolsOwner = undefined;
+    // #9180: the gate cache is per-engine-surface state — a reset scenario
+    // must not inherit the previous scenario's learned flags.
+    _resetSessionGateForTest();
     // #2187: apply() now reaches the respawn arming on every plan, so a stale
     // single-flight wrapper (capturing a previous test's spawn stub) must not
     // survive a reset.
@@ -3200,6 +3743,8 @@ export function _resetRegisterForTest(base: string | undefined, toolsReady = fal
     register.lastRegistrationError = undefined;
     register.giveUpSeq = 0;
     regAdoptLogged = false;
+    inlineModeActive = false;
+    inlineWebOrigin = undefined;
     modelInfo.byKey.clear();
     modelInfo.refreshingKeys.clear();
     modelInfo.retryAtByKey.clear();
@@ -3339,6 +3884,23 @@ export function _resetCompactionCoverageNoteForTest(): void {
 const DEFAULT_THREW_RETRY = { attempts: 3, delayMs: 250, giveUpStreak: 3 };
 let threwRetry = { ...DEFAULT_THREW_RETRY };
 
+/** #8051: dead-context signature — the host's DI container rewrites the
+ *  service-lookup error to `cannot get required service "<name>" in inactive
+ *  context` when the providing fiber has been unloaded (reflect.ts in
+ *  deepseek-harness's vendored cordis — the only cordis message that can
+ *  reach attr.message through currentInitiator()). A per-AGENT disposal
+ *  throws a different message ("agent initiator scope is disposed"), which
+ *  keeps the #2924 settle-retry semantics; this one means the whole host
+ *  runtime went down and can never recover in-process, so the gate refuses
+ *  locally instead of retrying/direct. The regex is pinned to the lookup
+ *  shape deliberately: cordis' OTHER "inactive context" message (fiber.ts,
+ *  "cannot create effect on inactive context") has no path into
+ *  attr.message today, and if a future host ever surfaces a different
+ *  wording the safe behavior is the pre-#8051 settle/retry, not a
+ *  misclassified refusal.
+ */
+const HOST_DYING_CONTEXT = /cannot get required service .* in inactive context/;
+
 /** Test hook (#2924/#3581): override the `threw` settle-retry cadence (merge;
  *  missing fields keep production defaults); no argument restores all defaults. */
 export function _setThrewRetryForTest(cfg?: Partial<typeof DEFAULT_THREW_RETRY>): void {
@@ -3354,10 +3916,11 @@ let attrHealth: { state: "ok" | "none" | "threw"; refusals: number; since: numbe
 let attrReportedRefusals = 0;
 let threwStreak = 0;
 let threwGiveUpNoticed = false;
+let hostDyingNoticed = false;
 
 /** Test hook (#3581): snapshot the attribution-health counters and give-up latch. */
-export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; threwStreak: number; gaveUp: boolean } {
-    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), threwStreak, gaveUp: threwGiveUpNoticed };
+export function _attributionHealthForTest(): { state: "ok" | "none" | "threw"; refusals: number; since: number; error?: string; endpoint?: string; threwStreak: number; gaveUp: boolean; hostDying: boolean } {
+    return { state: attrHealth.state, refusals: attrHealth.refusals, since: attrHealth.since, ...(attrHealth.error !== undefined ? { error: attrHealth.error } : {}), ...(attrHealth.endpoint !== undefined ? { endpoint: attrHealth.endpoint } : {}), threwStreak, gaveUp: threwGiveUpNoticed, hostDying: hostDyingNoticed };
 }
 
 /** Test hook (#3581): reset the attribution-health counters between scenarios. */
@@ -3366,6 +3929,7 @@ export function _resetAttributionHealthForTest(): void {
     attrReportedRefusals = 0;
     threwStreak = 0;
     threwGiveUpNoticed = false;
+    hostDyingNoticed = false;
 }
 
 /** Test hook (#2924): seed the model-info cache the gate's oversize arm

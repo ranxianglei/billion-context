@@ -59,6 +59,19 @@ test("isProxyToolFor: acp_rule opt-in — on only when enabled (#1399)", () => {
     assert.equal(isProxyToolFor(RULE_TOOL_NAME, session, off), true);
 });
 
+test("#9151: egress-on forces rules off at the source predicate (rules field is retired)", () => {
+    const on: Config = { ...defaultConfig(200000), rules: { enabled: true } };
+    const session = makeSession();
+    storeEffectiveRules(session, on);
+    assert.equal(effectiveRulesEnabled(session, on), true, "sanity: enabled when the session is not egress-on");
+    // egress-on retires the rules field — the feature must read disabled no matter
+    // what was stamped, so the plugin tool API and the streaming-loop dispatch
+    // cannot populate state.rules (same cache-break rationale as absorb).
+    session.metadata["egressAuthority"] = true;
+    assert.equal(effectiveRulesEnabled(session, on), false, "egress-on: rules disabled at the source predicate");
+    assert.equal(isProxyToolFor(RULE_TOOL_NAME, session, on), false, "egress-on: acp_rule tool is not proxied");
+});
+
 test("effectiveRulesConfig: session metadata wins over fallback; absent stored block falls through", () => {
     const on: NonNullable<Config["rules"]> = { enabled: true };
     const session = makeSession();

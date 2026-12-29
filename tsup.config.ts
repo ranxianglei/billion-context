@@ -4,7 +4,7 @@ import { defineConfig } from "tsup";
 
 export default [
 defineConfig({
-    entry: ["src/index.ts", "src/mcp.ts", "src/claude-mcp-entry.ts", "src/claude-native-bootstrap.ts", "src/claude-subagent-hook.ts", "src/agent/pi.ts", "src/agent/pi-native.ts", "src/agent/omp.ts", "src/agent/omp-native.ts", "src/agent/opencode.ts", "src/agent/opencode-native.ts", "src/agent/dsh-acp.ts", "src/agent/dsh-native.ts", "src/agent/dsh-compaction-gate.ts", "src/kimi/native-mcp.ts", "src/kimi/bootstrap-hook.ts", "src/zcode/mcp-entry.ts", "src/zcode/bootstrap-hook.ts"],
+    entry: ["src/index.ts", "src/mcp.ts", "src/claude-mcp-entry.ts", "src/claude-native-bootstrap.ts", "src/claude-subagent-hook.ts", "src/agent/pi.ts", "src/agent/pi-native.ts", "src/agent/envelope-client.ts", "src/agent/omp.ts", "src/agent/omp-native.ts", "src/agent/opencode.ts", "src/agent/opencode-native.ts", "src/agent/dsh-acp.ts", "src/agent/dsh-native.ts", "src/agent/dsh-compaction-gate.ts", "src/kimi/native-mcp.ts", "src/kimi/bootstrap-hook.ts", "src/zcode/mcp-entry.ts", "src/zcode/bootstrap-hook.ts", "src/inline-engine.ts"],
     format: ["esm"],
     target: "node20",
     platform: "node",
@@ -21,6 +21,9 @@ defineConfig({
     // the build if any relative import()/require() text ever reappears.
     esbuildOptions(options) {
         options.minifyWhitespace = true;
+        // Shared code lands in dist/chunks/ with content-hashed names: stable
+        // across builds for identical input, unique per content change.
+        options.chunkNames = "chunks/bili-[hash]";
         // #2186: billion-context-pi-subagents is inlined via noExternal, and
         // its ONLY runtime host import is a namespace import of
         // @earendil-works/pi-coding-agent (config-dir reads CONFIG_DIR_NAME,
@@ -35,7 +38,24 @@ defineConfig({
     // #3777: maps used to ship in the npm tarball (~109 MiB) with no runtime
     // consumer; keep off — local debugging only, do not commit.
     sourcemap: false,
-    splitting: false,
+    // Layout contract (#8074 follow-up to #3425/#3516/#4008/#1234):
+    //   - entries share their module graph through esbuild CODE CHUNKS under
+    //     dist/chunks/ (static relative imports; Node resolves them at load
+    //     time). Every consumer lane ships the WHOLE package (npm install,
+    //     in-place tarball copy in src/update.ts, dsh profile bundle), so
+    //     sibling chunk files are always present. Nothing may copy a single
+    //     dist file in isolation — that was the old single-file contract and
+    //     it is what forced every 6.5+ MB duplication per entry.
+    //   - src/inline-engine.ts stays the one deliberately SEPARATE ENTRY:
+    //     host entries must never import it STATICALLY (a static import pulls
+    //     the whole server graph into the entry's own chunk at load time —
+    //     that is what made cold starts ~0.8s, #8074). They load it at first
+    //     use via src/agent/inline-engine-ref.ts (opaque runtime specifier),
+    //     so spawn-mode hosts never parse it at all.
+    //   - scripts/check-dist-import-annotations.mjs still fails the build if
+    //     relative import()/require() CALL text appears (real static
+    //     chunk imports are plain `import ... from "./chunks/..."` and pass).
+    splitting: true,
     shims: false,
     // acp-kernel is a BUILD-TIME dependency: tsup inlines it into dist so the
     // published artifact is self-contained (zero runtime deps). Without

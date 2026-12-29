@@ -11,6 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 // #1195: wire clients (omp/pi on the plain proxy path) treat an upstream
 // context-overflow 400 as FATAL — they end the session on the first error, so
@@ -147,7 +148,7 @@ async function recordedUpstream(
     return { server, port: (server.address() as { port: number }).port, bodies };
 }
 
-test("e2e #1195 A: stated-window overflow is rescued within the SAME request — folded body re-sent upstream, client sees the retry's 200", async (t) => {
+test("e2e #1195 A: stated-window overflow — eg-ON declines (the 400 passes through, no resend), eg-OFF rescues within the SAME request (folded body re-sent, client sees the retry's 200)", async (t) => {
     const upstream = await recordedUpstream((call, res) => {
         if (call === 0) {
             res.writeHead(400, { "content-type": "application/json" });
@@ -158,7 +159,7 @@ test("e2e #1195 A: stated-window overflow is rescued within the SAME request —
         }
     });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // The operator declared 400k — the upstream just proved the REAL window is 128k.
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
@@ -177,7 +178,25 @@ test("e2e #1195 A: stated-window overflow is rescued within the SAME request —
     const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() });
     const headers = { "content-type": "application/json", "x-acp-session": "refold-a" };
 
+    const egOn = egressPlaneGateOn();
     const r1 = await fetch(url, { method: "POST", headers, body });
+    if (egOn) {
+        // #9568 ruling: eg mode does NOT rescue an over-window turn. The #9103
+        // skip holds and the fold gate blocks the nudge-only resend, so the
+        // upstream 400 passes through verbatim. The one-shot arm still fires.
+        assert.equal(r1.status, 400, "eg mode declines the over-window turn — the 400 passes through");
+        const r1decline = await r1.text();
+        assert.equal(r1decline, STATED_OVERFLOW_BODY_128K, "the upstream 400 body is byte-identical");
+        assert.equal(upstream.bodies.length, 1, "only the raw oversized forward — no summary, no retry");
+        const sDecline = listSessions().find((x) => x.id === "refold-a");
+        assert.ok(sDecline, "session exists");
+        assert.equal(sDecline!.metadata.confirmedContextLimits, undefined, "#987: nothing learned");
+        assert.equal(sDecline!.stats.lastInputTokens, 130000, "the arm books the upstream-measured size (#3450)");
+        assert.equal(sDecline!.stats.overflowArmTokens, 128000, "the one-shot arm fired at the stated window");
+        assert.equal(sDecline!.stats.lastInputTokensSource, "overflow-arm", "the arm is the ceiling evidence (#857)");
+        return;
+    }
+    // ---- eg-OFF: the #1195 in-request rescue (unchanged) ----
     assert.equal(r1.status, 200, "the client never sees the 400 — the turn is rescued in-request");
     assert.match(r1.headers.get("content-type") ?? "", /text\/event-stream/);
     const r1text = await r1.text();
@@ -202,7 +221,7 @@ test("e2e #1195 B: an unfoldable payload passes the ORIGINAL overflow 400 throug
         res.end(STATED_OVERFLOW_BODY_128K);
     });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
     await once(proxy, "listening");
@@ -235,7 +254,7 @@ test("e2e #1195 B: an unfoldable payload passes the ORIGINAL overflow 400 throug
     assert.equal(s!.metadata.confirmedContextLimits, undefined, "#987: nothing learned");
 });
 
-test("#2777: a failed compress after an accepted overflow fold keeps the fold for the next turn", async (t) => {
+test("#2777: a failed compress after an accepted overflow fold keeps the fold for the next turn (eg-OFF rescue path — eg-ON declines the fold outright)", async (t) => {
     const upstream = await recordedUpstream((call, res) => {
         if (call === 0) {
             res.writeHead(400, { "content-type": "application/json" });
@@ -245,7 +264,7 @@ test("#2777: a failed compress after an accepted overflow fold keeps the fold fo
             res.end(call === 1 ? failedCompressSse() : okSse());
         }
     });
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
     await once(proxy, "listening");
@@ -263,6 +282,17 @@ test("#2777: a failed compress after an accepted overflow fold keeps the fold fo
         headers: { "content-type": "application/json", "x-acp-session": "refold-2777" },
         body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() }),
     });
+    if (egressPlaneGateOn()) {
+        // #9568 ruling: eg mode does NOT rescue an over-window turn — no fold is
+        // accepted, so the failed-compress-after-an-accepted-fold path never
+        // starts. The upstream 400 passes through verbatim.
+        assert.equal(response.status, 400, "eg mode declines the over-window turn — the 400 passes through");
+        const declineText = await response.text();
+        assert.equal(declineText, STATED_OVERFLOW_BODY_128K, "the upstream 400 body is byte-identical");
+        assert.equal(upstream.bodies.length, 1, "only the raw oversized forward — no fold, no compress");
+        return;
+    }
+    // ---- eg-OFF: the #2777 fold-then-failed-compress path (unchanged) ----
     assert.equal(response.status, 200);
     const stream = await response.text();
     const forwards = () => upstream.bodies.filter((raw) => (JSON.parse(raw) as { stream?: boolean }).stream !== false);
@@ -292,7 +322,7 @@ test("#2777: a failed compress after an accepted overflow fold keeps the fold fo
     assert.ok(f[3].length < f[0].length, "rebuild stays smaller than the rejected original");
 });
 
-test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the RETRY's verdict, not the stale first 400 — and the arm stays for the next turn", async (t) => {
+test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the RETRY's verdict, not the stale first 400 — and the arm stays for the next turn (eg-OFF; eg-ON declines before any retry)", async (t) => {
     const upstream = await recordedUpstream((call, res) => {
         if (call === 0) {
             res.writeHead(400, { "content-type": "application/json" });
@@ -303,7 +333,7 @@ test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the R
         }
     });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
     await once(proxy, "listening");
@@ -321,7 +351,25 @@ test("e2e #1195 C: when the folded retry is ALSO rejected, the client sees the R
     const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() });
     const headers = { "content-type": "application/json", "x-acp-session": "refold-c" };
 
+    const egOn = egressPlaneGateOn();
     const r1 = await fetch(url, { method: "POST", headers, body });
+    if (egOn) {
+        // #9568 ruling: eg mode does NOT rescue an over-window turn — there is
+        // no folded retry, so the client sees the ORIGINAL 400 verbatim (the
+        // retry's verdict never comes). The one-shot arm still fires.
+        assert.equal(r1.status, 400, "eg mode declines — the original 400 passes through");
+        const r1decline = await r1.text();
+        assert.equal(r1decline, STATED_OVERFLOW_BODY_128K, "the client sees the ORIGINAL 400 (no retry was sent)");
+        assert.ok(r1decline.includes("prompt is too long"), "the original overflow verdict");
+        assert.equal(upstream.bodies.length, 1, "only the raw oversized forward — no summary, no retry");
+        const s = listSessions().find((x) => x.id === "refold-c");
+        assert.ok(s, "session exists");
+        assert.equal(s!.stats.lastInputTokens, 130000, "the arm books the upstream-measured size (#3450)");
+        assert.equal(s!.stats.overflowArmTokens, 128000, "#1110 arm record stays at the stated window");
+        assert.equal(s!.metadata.confirmedContextLimits, undefined, "#987: nothing learned");
+        return;
+    }
+    // ---- eg-OFF: the #1195 C retry-rejection path (unchanged) ----
     assert.equal(r1.status, 400, "the retry's rejection reaches the client");
     const r1text = await r1.text();
     assert.ok(r1text.includes("retry-after-refold"), "the RETRY's body is what the client sees");
@@ -369,7 +417,7 @@ for (const scenario of ["fits-before-refold", "fits-after-refold", "still-oversi
             } }));
         }, () => JSON.stringify({ choices: [{ message: { role: "assistant", content: SUMMARY_TEXT }, finish_reason: "stop" }] }));
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const proxy = await startServer(proxyBaseOptions(upstream.port, 400_000));
         await once(proxy, "listening");
@@ -391,6 +439,19 @@ for (const scenario of ["fits-before-refold", "fits-after-refold", "still-oversi
         const sends = upstream.bodies
             .map(raw => JSON.parse(raw) as { stream?: boolean; max_tokens: number })
             .filter(body => body.stream === true);
+        // #9568 ruling: on the egress plane an over-window turn is NOT rescued.
+        // The #9103 skip holds, so no fold/refold happens — the upstream 400
+        // passes through and only the raw forward hit the wire. The budget-only
+        // scenarios (fits-before-refold, budget-retry-rate-limited) never fold
+        // and are unaffected, so they fall through unchanged.
+        const overflowScenarios = ["fits-after-refold", "still-oversized", "mismatched-output"];
+        if (egressPlaneGateOn() && overflowScenarios.includes(scenario)) {
+            assert.equal(response.status, 400, `eg mode declines the over-window turn (${scenario})`);
+            assert.match(responseText, /exceeds the model's maximum context length/, "the upstream context-length verdict reaches the client");
+            assert.equal(sends.length, 1, "only the raw oversized forward hit the wire — no refold");
+            assert.ok(!JSON.stringify(sends).includes(SUMMARY_TEXT), "no fold summary anywhere");
+            return;
+        }
         if (scenario === "budget-retry-rate-limited") {
             assert.equal(response.status, 429);
             assert.equal(response.headers.get("retry-after"), "12");

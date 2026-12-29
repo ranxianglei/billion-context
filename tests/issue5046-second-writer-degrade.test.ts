@@ -115,7 +115,7 @@ after(() => {
     else process.env.BILI_LAUNCHER_LANE = savedLauncherLane;
 });
 
-test("#5046/B final (2026-10-31): live SAME-lane foreign holder ⇒ open succeeds (the formerly-bricked shape), info reported, lock taken over, status wire names the peer", () => {
+test("#5046/B final (2026-10-31): live SAME-lane foreign holder ⇒ open succeeds (the formerly-bricked shape), info reported, first writer's lock record kept (#8167), status wire names the peer", () => {
     if (!engineAvailable) return;
     _resetStorageRuntimeStatusForTest();
     const state = freshState();
@@ -131,7 +131,7 @@ test("#5046/B final (2026-10-31): live SAME-lane foreign holder ⇒ open succeed
         assert.ok(shadow, "a live same-lane foreign holder must NOT block startup anymore");
         assert.ok(logs.some((m) => m.includes("supported topology")), "#5082/#5091 shared-topology info notice expected");
         assert.ok(!logs.some((m) => m.includes("REFUSED")), "no refusal wording may remain");
-        assert.equal(lockHolderPid(sessions), process.pid, "lockfile takeover behavior is unchanged");
+        assert.equal(lockHolderPid(sessions), foreign.pid, "#8167: the live first writer's lock record is kept, not overwritten");
         // Loud-but-not-blocking: the web/status wire still surfaces the peer.
         withEnv({ BILI_STORAGE_UNIFIED: "shadow" }, () => {
             const wire = storageStatusWire();
@@ -174,7 +174,7 @@ test("#5046/B negative: live DIFFERENT-lane foreign holder ⇒ still opens (supp
         const shadow = UnifiedShadow.maybeOpen(sessions, { BILI_STORAGE_UNIFIED: "shadow" }, (r) => r as LegacySessionLike);
         assert.ok(shadow, "cross-lane sharing is the supported topology — must still open");
         assert.ok(logs.some((m) => m.includes("supported topology")), "#5091 shared-topology info notice expected");
-        assert.equal(lockHolderPid(sessions), process.pid, "cross-lane takeover keeps the existing behavior");
+        assert.equal(lockHolderPid(sessions), foreign.pid, "#8167: cross-lane too — the first writer's record is kept, not overwritten");
         shadow!.close();
     });
     setLogCapture(null);

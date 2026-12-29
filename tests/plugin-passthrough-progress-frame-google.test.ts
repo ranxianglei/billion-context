@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pipePluginChatWithStrip } from "../src/plugin.ts";
@@ -141,7 +147,7 @@ async function visible(
   return visibleText(chunks.join(""));
 }
 
-const HEAD = '<acp tokens="3';
+const HEAD = '<acp dir="req" tokens="3';
 const REST = '1" type="text" time="2026-11-06 15:30:10">m00039';
 
 test("google: a text-less progress frame inside a paired render tag does not leak the tag's tail", async () => {
@@ -164,7 +170,7 @@ test("google: a text-less progress frame inside an unclosed render tag yields th
 test("google: a text-less progress frame at every chunk boundary leaves the visible text unchanged", async () => {
   const contents = [
     ..."前の文章。",
-    ...`<acp tokens="31" type="text" time="2026-11-06 15:30:10">m00039</acp>`,
+    ...`<acp dir="req" tokens="31" type="text" time="2026-11-06 15:30:10">m00039</acp>`,
     ..."後の文章",
   ];
   const without = await visible(contents, () => false);

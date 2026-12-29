@@ -7,6 +7,13 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { assertPortDead } from "../port-race.js";
 
+// These e2e suites assert the NON-egress path (preflight-fold compression +
+// provider routing via the fake upstream). The egress plane is ON by default
+// since 3da8707ea and changes both behaviors, so pin it OFF here to keep the
+// suites testing what they assert. Dedicated egress coverage lives under
+// tests/egress-*.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const CODEX_BIN = process.env.E2E_CODEX_BIN ?? "codex";
 const DIST = process.env.E2E_BILI_DIST ?? path.resolve(import.meta.dirname, "../../dist/index.js");
 const MODEL = process.env.E2E_MODEL ?? "qwen3.8-27b";

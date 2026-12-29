@@ -7,6 +7,12 @@ import { SessionStore } from "../src/persist.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 import type { Session } from "../src/session.ts";
 
+// KDD #25: this suite contracts the LEGACY kv budget (4 MB byte limit on
+// every key). The eg-plane 256-char cap is covered by
+// tests/eg-sweep-egress-identity.test.ts (A4) with the flag on; pin the flag
+// off so host configs cannot flip the cap on and break these assertions.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 /**
  * #3069 extension namespaces (schema v4): session_ext (per-session
  * arbitrary state) and kv_store (namespaced cross-session state).
@@ -29,14 +35,14 @@ process.env.BILI_CONFIG_FILE = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "bili-ext-hermetic-")),
     "no-config.json",
 );
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 function withMode<T>(mode: string, fn: () => T): T {
     process.env.BILI_STORAGE_UNIFIED = mode;
     try {
         return fn();
     } finally {
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
     }
 }
 
@@ -191,15 +197,15 @@ test("v3 databases migrate to v11 in place, idempotently", async () => {
     }
 });
 
-test("legacy-only instances fail fast with the 501-able message", async () => {
+test("instances without a unified store fail fast with the 501-able message", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ext-legacy-"));
     try {
-        withMode("legacy", () => {
+        withMode("full", () => {
             const store = new SessionStore({ dir: tmp + "/sessions", enabled: true, debounceMs: 60000 });
             try {
                 assert.equal(store.replicasAvailable(), false);
-                assert.throws(() => store.setSessionExt("s", "k", 1), /legacy-only/);
-                assert.throws(() => store.setKv("ns", "k", 1), /legacy-only/);
+                assert.throws(() => store.setSessionExt("s", "k", 1), /runs without one/);
+                assert.throws(() => store.setKv("ns", "k", 1), /runs without one/);
             } finally {
                 store.closeQuietly();
             }

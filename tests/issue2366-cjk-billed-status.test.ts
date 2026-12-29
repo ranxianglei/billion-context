@@ -95,8 +95,7 @@ function makeCtx(messages: CoreMessage[], o?: CtxOverrides): {
                 requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0,
                 lastInputTokens: o?.lastInputTokens ?? 0,
                 ...(o?.source !== undefined ? { lastInputTokensSource: o.source as never } : {}),
-                compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0,
-                storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0,
+                compressCreditTokens: 0, contextTokens: 0,
             },
             metadata: {
                 ...(o?.contextTokensAt !== undefined ? { contextTokensAt: o.contextTokensAt } : {}),
@@ -108,7 +107,7 @@ function makeCtx(messages: CoreMessage[], o?: CtxOverrides): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         } as unknown as Session,
     };
 }
@@ -181,7 +180,7 @@ test("#2366 B: PRESSURE NOTE fires at high billed pressure with exhausted compre
     const out = handleAcpStatus({}, ctx).text;
     assert.ok(out.includes("Nudge: idle"), `nudge idle in this state (got: ${out.slice(0, 400)})`);
     assert.ok(out.includes("PRESSURE NOTE"), "pressure note present");
-    assert.ok(out.includes("% of the 200000-token limit"), "note names the limit");
+    assert.ok(out.includes("% of the 200000-token window"), "note names the window");
     assert.ok(out.includes("continue the task instead of folding again"), "note advises against repeated small folds");
 });
 

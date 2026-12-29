@@ -176,7 +176,7 @@ function filler(i: number): string {
 }
 
 async function startProxy(upstreamPort: number, model: string, path: string): Promise<{ proxy: http.Server; url: string }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

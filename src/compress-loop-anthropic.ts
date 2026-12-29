@@ -45,11 +45,11 @@
 import { MAX_LOOP_ROUNDS } from "./loop/index.js";
 import { isProxyToolFor } from "./absorb.js";
 import { withSessionLock } from "./session.js";
-import { drainPendingRetrievals } from "./store.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
+import { recordCompressAttempt } from "./compress-result.js";
 import { executeAnthropicProxyTool, type RewriteCtx } from "./stream.js";
 
 interface Block {
@@ -126,15 +126,13 @@ export async function compressLoopAnthropicJson(
             const res = await withSessionLock(session, () => call.name === COMPRESS_TOOL_NAME
                 ? applyConfiguredCompression(call.input, ctx, call.id, options.signal)
                 : Promise.resolve(executeAnthropicProxyTool(call.name, call.input, ctx)));
+            // #9570: non-stream Anthropic loop lane — records here (bypasses
+            // the core dispatch chokepoint). Gated on the tool name: only the
+            // compress branch produces a compress verdict.
+            if (call.name === COMPRESS_TOOL_NAME) recordCompressAttempt(ctx.session, call.id, res);
             results.push(res.text);
         }
-        // #1097: retrieval injections ride the re-request after their ack
-        // (same channel as the streaming loop, core.ts:1467). Decompress/retrieve
-        // results already carry theirs inline (executeAnthropicProxyTool), so
-        // this sweep only picks up what the executor did not drain.
-        const injections = drainPendingRetrievals(session);
         const userTurn: Array<Record<string, unknown>> = proxyCalls.map((call, i) => ({ type: "tool_result", tool_use_id: call.id ?? "", content: results[i] }));
-        for (const inj of injections) userTurn.push({ type: "text", text: inj.text });
         const messages = Array.isArray(requestBody.messages) ? [...(requestBody.messages as unknown[])] : [];
         requestBody.messages = [
             ...messages,

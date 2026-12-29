@@ -19,7 +19,7 @@ import { markdownToHtml } from "./markdown.js";
 import { displaySessionTitle, firstBlockTopicLead } from "../session-title.js";
 import { contextAnalysisView, type ContextAnalysisView } from "../context-analysis.js";
 import { log } from "../logger.js";
-import { dataDir } from "../paths.js";
+import { dataDir, sessionsDirRelocated } from "../paths.js";
 import { isExternalSummaryBlock } from "../external-summary-marker.js";
 import { readdirSync, statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
@@ -83,6 +83,7 @@ interface WebSessionSummary {
     /** true when the per-request cache ledger holds samples — the token
      *  fields above then include ledger-measured usage (max with stats). */
     hasLedger?: boolean;
+    hasEgress?: boolean; // #B4 (KDD#25): egress op-log records present — a single-turn egress session is not an empty stub
     /** Display-name fallback: collapsed lead of the first compression block's topic/summary. */
     firstBlockHint?: string;
     /** Parent session for a subagent/derived session, when the host stamped
@@ -257,17 +258,9 @@ interface WebOverview {
 interface WebSessionDetail extends WebSessionSummary {
     lastInputTokens: number;
     compressCreditTokens: number;
-    retrieveCalls: number;
-    retrieveHits: number;
-    retrieveMisses: number;
-    storedBytes: number;
-    storeBytesSaved: number;
-    /** #3671 direction 4: decompress usage — whole-block restores, how many of
-     *  those had a cheaper precise path available at restore time (#1336), and
-     *  range restores. Lets a human judge what the retained originals are worth. */
+    /** #3671 direction 4: decompress usage — whole-block restores. Lets a human
+     *  judge what the retained originals are worth. */
     wholeBlockRestores: number;
-    wholeBlockRestoresPreciseAvailable: number;
-    rangeRestores: number;
     activePack?: string;
     /** Which client produced this session (plugin agent name or header/UA hint). */
     clientHint?: string;
@@ -388,9 +381,9 @@ function yieldToGc(): Promise<void> {
 
 /** Recursive *.json walk under the sessions dir, stat-based (metadata only,
  *  no decoding). Excludes dotfiles (.bili-migration-* markers), temp files
- *  (.tmp-* kernel temps, *.tmp-enc-* codec temps) and CCR content-store
- *  envelopes (*.content-store.json — payload bytes, not session records; they
- *  would fail validation anyway and can be huge). A TOP-LEVEL failure (missing
+ *  (.tmp-* kernel temps, *.tmp-enc-* codec temps) and legacy content-store
+ *  sidecars (*.content-store.json — pre-#9228 payload bytes, not session
+ *  records; they would fail validation anyway and can be huge). A TOP-LEVEL failure (missing
  *  dir / EACCES) throws so callers can distinguish "no data" from "unreadable";
  *  subdirectory failures skip that subtree. */
 async function walkSessionFiles(dir: string): Promise<Array<{ abs: string; mtimeMs: number; size: number }>> {
@@ -485,14 +478,14 @@ const DATA_DIR_INFRA_ENTRIES = new Set(["ca"]);
 
 /** #2180: a top-level ENOENT means "pristine" — no session file can exist
  *  anywhere — only when the DEFAULT layout is in effect: BILI_SESSIONS_DIR
- *  unset AND the XDG data root either absent or holding ONLY bili's own infra
+ *  unset AND no `sessions.dir` config key AND the XDG data root either absent or holding ONLY bili's own infra
  *  dirs (a fresh install where ensureRootCA() already ran). An explicit
  *  override pointing nowhere, or a data root containing anything else, stays
  *  loud (#1937): silence there would hide a moved/misconfigured path while
  *  real sessions sit elsewhere. */
 function isPristineSessionsRoot(error: unknown): boolean {
     if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") return false;
-    if (process.env.BILI_SESSIONS_DIR) return false;
+    if (sessionsDirRelocated()) return false;
     let entries: string[];
     try {
         statSync(dataDir());
@@ -812,7 +805,9 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
         lastSeen: row.updatedAt,
         restored: true,
     };
-    return summaryOf(source, false);
+    const s = summaryOf(source, false);
+    if ((row.egressRecords ?? 0) > 0) s.hasEgress = true;
+    return s;
 }
 
 function hitPct(input: number, cached: number): number | null {
@@ -1061,7 +1056,7 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
  *  compression blocks, no cache ledger (startup & test stubs). Hidden from every
  *  list (#1426 user ask); still reachable through a direct detail link. */
 function isEmptyStub(s: WebSessionSummary): boolean {
-    return (s.requests ?? 0) <= 1 && (s.contextTokens ?? 0) === 0 && (s.blocks ?? 0) === 0 && !s.hasLedger;
+    return (s.requests ?? 0) <= 1 && (s.contextTokens ?? 0) === 0 && (s.blocks ?? 0) === 0 && !s.hasLedger && !(s.hasEgress ?? false);
 }
 
 let lastHiddenEmpty = 0;
@@ -1566,19 +1561,20 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         ...summaryOf(session, live),
         lastInputTokens: session.stats.lastInputTokens,
         compressCreditTokens: session.stats.compressCreditTokens,
-        retrieveCalls: session.stats.retrieveCalls,
-        retrieveHits: session.stats.retrieveHits,
-        retrieveMisses: session.stats.retrieveMisses,
-        storedBytes: session.stats.storedBytes,
-        storeBytesSaved: session.stats.storeBytesSaved,
         wholeBlockRestores: session.stats.wholeBlockRestores ?? 0,
-        wholeBlockRestoresPreciseAvailable: session.stats.wholeBlockRestoresPreciseAvailable ?? 0,
-        rangeRestores: session.stats.rangeRestores,
         ...(session.meta.activePack ? { activePack: session.meta.activePack } : {}),
         ...(clientHint ? { clientHint } : {}),
         ...(engineLane ? { engineLane } : {}),
         ...(typeof session.metadata["biliVersion"] === "string" ? { biliVersion: session.metadata["biliVersion"] as string } : {}),
-        ...(typeof session.metadata["storageMode"] === "string" ? { storageMode: session.metadata["storageMode"] as string } : {}),
+        // Egress-on sessions have no file/DB copy at all — the per-turn unified
+        // ingest is frozen (KDD #23) and the identity row's metadata whitelist
+        // (KDD #25) drops the storageMode stamp, so the stamp is structurally
+        // absent. Surface the REAL carrier instead of letting the client's
+        // "legacy" fallback lie (#155 honest-output class).
+        ...(() => {
+            if (session.metadata["egressAuthority"] === true) return { storageMode: "egress" as const };
+            return typeof session.metadata["storageMode"] === "string" ? { storageMode: session.metadata["storageMode"] as string } : {};
+        })(),
         // #3756 follow-up: snapshot-render shadow observability (compute the
         // view, never emit it) — surfaced so the panel can prove the render
         // engine healthy across the fleet before the rollout flip.

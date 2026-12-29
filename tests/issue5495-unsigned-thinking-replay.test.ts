@@ -35,7 +35,7 @@ function makeCtx(): LoopCtx {
         session: {
             id: "issue5495-unsigned-test",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -43,7 +43,7 @@ function makeCtx(): LoopCtx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: () => {},
     };
@@ -135,7 +135,6 @@ test("#5495: unsigned thinking on an anthropic lane replays verbatim on the comp
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) {
             out += chunk.toString();
         }
@@ -165,7 +164,6 @@ test("#5495: same replay on the acp_status path (both proxy-tool append sites sh
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) { /* drain */ }
     } finally {
         probe.restore();
@@ -207,7 +205,6 @@ test("#5495 negative control: a round that SAW a signature keeps the requirement
             { model: "claude-test", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) { /* drain */ }
     } finally {
         probe.restore();
@@ -239,7 +236,6 @@ test("#5495: 'must be passed back' 400 propagates — no degraded strip-retry, l
             { model: "deepseek-v4-flash", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) {
             out += chunk.toString();
         }
@@ -271,7 +267,6 @@ test("#5495 contrast: a neutral 400 still gets the degraded strip-retry (exclusi
             { model: "claude-test", max_tokens: 512, stream: true },
             { url: "http://mock", headers: {} },
             adapter,
-            SYS_PROMPT,
         )) { /* drain */ }
     } finally {
         probe.restore();

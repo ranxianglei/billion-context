@@ -293,8 +293,6 @@ export function mitmHandshakeTimeoutMs(): number {
 const DEFAULT_LIMITS_RECEIVE_BYTES = 5 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_DECODED_BYTES = 10 * 1024 * 1024 * 1024;
 const DEFAULT_LIMITS_OUTBOUND_BYTES = 5 * 1024 * 1024 * 1024;
-const DEFAULT_WS_OUTBOUND_BYTES = 10 * 1024 * 1024;
-const DEFAULT_HTTP_OUTBOUND_BYTES = 10 * 1024 * 1024;
 // #5794 → #7426: disabled by default (0 = no ingest cap, all lanes). The original
 // 32 MiB cost band was a proxy for "beyond every model window", but on the re-send
 // lanes (opencode/dsh re-send the ENTIRE raw ledger every turn and bili folds it)
@@ -330,32 +328,6 @@ export function limitsDecodedBytes(): number {
 export function limitsOutboundBytes(): number {
     const v = tInt("BILI_OUTBOUND_BODY_BYTES", loadConfigFile().network?.outboundBodyBytes);
     return Number.isFinite(v) && v > 0 ? Math.floor(v) : DEFAULT_LIMITS_OUTBOUND_BYTES;
-}
-
-/** BILI_WS_OUTBOUND_BYTES > network.wsOutboundBytes > 10 MiB. Soft egress byte budget for the
- *  WebSocket lane (#3701): above it, older non-protected images are archived/downscaled from
- *  the OUTBOUND COPY before sending, because the observed WS gateway rejects oversized frames
- *  with close 1009 and zero events regardless of token usage. The default sits below the
- *  smallest failing observation (16.1 MiB) with margin, above the smallest success (11.5 MiB);
- *  it is a bili-side budget, not a proven upstream limit. 0 disables the pre-send shed
- *  (legacy send-as-is). The HTTP lane is unaffected: its hard refusal cap stays
- *  network.outboundBodyBytes. */
-export function limitsWsOutboundBytes(): number {
-    const v = tInt("BILI_WS_OUTBOUND_BYTES", loadConfigFile().network?.wsOutboundBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_WS_OUTBOUND_BYTES;
-}
-
-/** BILI_HTTP_OUTBOUND_BYTES > network.httpOutboundBytes > 10 MiB. Soft egress byte budget for the
- *  plain/proxy/pi-native HTTP relay lane (#3909): above it, older non-protected images are shed from
- *  the OUTBOUND COPY before sending, because an image-dense session can carry tens of MiB of base64
- *  that upstreams reject on raw bytes / pixel-decode CPU (Cloudflare Worker 503) while token-space
- *  folding stays below its trigger. Applies only when no managed transport is installed; the WS lane
- *  uses network.wsOutboundBytes and managed HTTP transports (inline-engine / dsh-inline) are never
- *  shed (#3701 Finding 1). 0 disables the pre-send shed (legacy send-as-is). The hard refusal cap
- *  stays network.outboundBodyBytes. */
-export function limitsHttpOutboundBytes(): number {
-    const v = tInt("BILI_HTTP_OUTBOUND_BYTES", loadConfigFile().network?.httpOutboundBytes);
-    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_HTTP_OUTBOUND_BYTES;
 }
 
 /** BILI_INGEST_BODY_BYTES > network.ingestBodyBytes > 0 (disabled). Cost band for
@@ -552,17 +524,6 @@ export function sessionResidentHardMaxBytes(): number {
     return Number.isFinite(v) && v >= 0 ? Math.floor(v) : sessionResidentMaxBytes();
 }
 
-/** BILI_SESSION_CONTENT_STORE_PIN (1/true): keep each session's CCR content
- *  store ({byRef}/{byHash} originals) RESIDENT in memory instead of folding
- *  it away after its save lands (#4788 phase 2, discussion #3916-E; the
- *  store re-materializes on first touch from the unified ccr mirror or the
- *  .content-store.json sidecar — payload-first write order, #2674). Unset,
- *  0/false or any other value = fold (the default). */
-export function contentStorePinned(env: NodeJS.ProcessEnv = process.env): boolean {
-    const raw = env.BILI_SESSION_CONTENT_STORE_PIN?.trim().toLowerCase();
-    return raw === "1" || raw === "true";
-}
-
 interface GcSettings {
     enabled: boolean;
     maxAgeMs: number;
@@ -635,7 +596,7 @@ export function updateStaggerMaxDelayMs(): number | undefined {
     return Number.isInteger(v) && v >= 0 ? Math.floor(v) : undefined;
 }
 
-// --- CCR / codex / misc host-adjacent knobs ---
+// --- codex / misc host-adjacent knobs ---
 
 /** BILI_PUBLIC_SNAPSHOT_CAP_BYTES > plugin.snapshotCapBytes > 100 MiB (#2017
  *  D-B). Caps the raw wire-history snapshot retained per plugin session for
@@ -655,18 +616,6 @@ export function publicSnapshotCapBytes(): number {
             return typeof f === "number" && Number.isFinite(f) ? f : NaN;
         })();
     return Number.isFinite(v) && v >= 0 ? v : 104_857_600;
-}
-
-/** BILI_CCR_RETRIEVAL_TTL_MS > ccrRetrievalTtlMs > 600000. */
-export function ccrRetrievalTtlMs(): number {
-    const envRaw = process.env.BILI_CCR_RETRIEVAL_TTL_MS;
-    const v = envRaw === undefined || envRaw === ""
-        ? (() => {
-            const f = loadConfigFile().ccrRetrievalTtlMs;
-            return typeof f === "number" ? f : NaN;
-        })()
-        : Number(envRaw);
-    return Number.isFinite(v) && v >= 0 ? v : 10 * 60 * 1000;
 }
 
 export type CodexCompactMode = "intercept" | "pass";
@@ -746,6 +695,33 @@ export function pluginBypassOverride(): PluginBypassOverride {
 export function decompressTmpCap(): number {
     const v = tIntLoose("BILI_DECOMPRESS_TMP_CAP", loadConfigFile().decompressTmpCap);
     return Number.isFinite(v) && v > 0 ? v : 50;
+}
+
+// --- session-metadata retention caps (compress block) ---
+// These bound engine state that is rewritten as one metadata blob per save;
+// all three are resolved once at import (the callers are module-level
+// constants), so a config-file edit takes effect on the next start.
+
+/** BILI_CACHE_LEDGER_LINES_MAX > compress.cacheLedgerLinesMax > 0 (unlimited).
+ *  Bounds the cache-ledger `lines` window kept inside session.metadata;
+ *  0 disables the cap. */
+export function cacheLedgerLinesMax(): number {
+    const v = tNumLoose("BILI_CACHE_LEDGER_LINES_MAX", loadConfigFile().compress?.cacheLedgerLinesMax);
+    return Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0;
+}
+
+/** BILI_FOLD_MAX_ORDER > compress.foldMaxOrder > 32768 (floor 1024). Cap on
+ *  the persisted fold alignment backbone (foldAnchorOrder/foldPositions). */
+export function foldMaxOrder(): number {
+    const v = tNumLoose("BILI_FOLD_MAX_ORDER", loadConfigFile().compress?.foldMaxOrder);
+    return Number.isFinite(v) ? Math.max(1024, Math.floor(v)) : 32768;
+}
+
+/** BILI_FOLD_FAST_RESEND_DELTA > compress.foldFastResendDelta > 512. Longest
+ *  appended tail (wire messages) still treated as a clean resend. */
+export function foldFastResendDelta(): number {
+    const v = tNumLoose("BILI_FOLD_FAST_RESEND_DELTA", loadConfigFile().compress?.foldFastResendDelta);
+    return Number.isFinite(v) && v > 0 ? Math.floor(v) : 512;
 }
 
 // --- image rescale (#3400) ---
@@ -876,8 +852,10 @@ export function dumpGcMaxTotalBytes(): number | null {
     return null;
 }
 
-/** BILI_DUMP_MAX_AGE_DAYS > diagnostics.maxAgeDays > off (null). Age cap for debug dump
- *  dirs (#2412); floor 1 h; 0/negative/non-numeric = off. */
+/** BILI_DUMP_MAX_AGE_DAYS > diagnostics.maxAgeDays > 3 days. Age cap for debug dump
+ *  dirs (#2412; default-on 3-day retention per owner ruling 2026-12-04 — active body
+ *  capture measured at ~63 GB/day can fill a disk in days, and write-only dirs have no
+ *  other rotation); floor 1 h; explicit 0/negative/non-numeric in EITHER tier = off. */
 export function dumpGcMaxAgeMs(): number | null {
     const envRaw = process.env.BILI_DUMP_MAX_AGE_DAYS;
     if (envRaw !== undefined) {
@@ -885,8 +863,14 @@ export function dumpGcMaxAgeMs(): number | null {
         return Number.isFinite(d) && d > 0 ? Math.max(1 / 24, d) * 86_400_000 : null;
     }
     const f = fileDiag().maxAgeDays;
-    if (typeof f === "number" && Number.isFinite(f) && f > 0) return Math.max(1 / 24, f) * 86_400_000;
-    return null;
+    if (typeof f === "number" && Number.isFinite(f)) {
+        // Explicit 0/negative in the file tier = deliberate off (same contract as the env tier).
+        return f > 0 ? Math.max(1 / 24, f) * 86_400_000 : null;
+    }
+    // A present-but-non-numeric file value kept the pre-#2412-default contract
+    // (treated as off) instead of silently upgrading to the 3-day default.
+    if (f !== undefined && f !== null) return null;
+    return 3 * 86_400_000;
 }
 
 /** ACP_RENDER_NONE > diagnostics.renderNone > false (any non-empty env value enables). */
@@ -975,6 +959,65 @@ export function fileStorageUnified(): string | undefined {
     return typeof v === "string" ? v : undefined;
 }
 
+/** KDD #25 (discussions/7735) + the single-gate unification (discussions/7773
+ *  follow-up, PR #7738): THE one "egressPlane on?" read for the whole plane —
+ *  store creation (which tables a fresh DB gets), kv256, affinity retirement
+ *  AND every runtime behavior (arming, frozen ingest, serving-from-log, route
+ *  table persistence). featureEnabled() is NOT usable in any of them:
+ *  it resolves against the install id (rolloutInstallId), whose first-call
+ *  bootstrap performs the wx file race — a side effect that must not fire
+ *  from inside UnifiedStore.open — and two predicates that can disagree
+ *  (percent bucketing vs boolean) manufacture mixed states: a
+ *  `{ percent: 100 }` config armed routing while the DDL/kv/affinity side
+ *  stayed legacy. Mirrors rollout.resolveInternal's tiers minus install-id
+ *  bucketing: env force ("0"/"false" = off, anything else set = on), then
+ *  the explicit config boolean. DEFAULT-ON since the 2026-12-09 owner
+ *  ruling: unset / `true` / an object without `enabled: false` all mean ON;
+ *  only an explicit off (env "0"/"false" or config `false` / `enabled:
+ *  false`) turns the plane off. The rollout percent field for egressPlane
+ *  remains intentionally inert — staged GA goes through `enabled: true` /
+ *  the env var, not bucketing. */
+export function egressPlaneGateOn(): boolean {
+    const envRaw = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
+    const raw = loadConfigFile().rollout?.features?.egressPlane;
+    if (raw === false) return false;
+    if (raw === true) return true;
+    if (typeof raw === "object" && raw !== null) return raw.enabled !== false;
+    return true;
+}
+
+/** #9484 (owner ruling 2026-12-26): the render-tag echo filter (#206 family,
+ *  src/loop/tag-echo-filter.ts) is a SHAPE-GUESSING stripper — it counts
+ *  quote parity and scans attribute columns for `<` to decide which spans
+ *  are the model imitating render tags. Under the egress plane that guessing
+ *  has no job left (the plane holds every message's exact rid and identity
+ *  binding) and its false positives eat real reply bytes (#9465: a truncated
+ *  real kernel-tag echo swallowed 612 chars of prose, leaving a 16-char
+ *  husk). So: plane ON ⇒ the machine is DISABLED by default; this knob is
+ *  the escape hatch — env BILI_ROLLOUT_TAG_ECHO_IN_EGRESS ("0"/"false"=off,
+ *  anything set = on) or rollout.features.tagEchoInEgress (true/false, or
+ *  {enabled: true} — an empty object stays OFF). DEFAULT is the opposite of
+ *  the plane's: unset means OFF.
+ *  "Res-only" holds structurally in every mode: every application site is a
+ *  model-OUTPUT stream (res adapters / output rewriters); request (req)
+ *  bytes are never the filter's input — render tags on req are system-stamped
+ *  and exact, and the inbound raw stage keeps foreign literals byte-intact
+ *  (#1357). Tiering mirrors egressPlaneGateOn (env force, then explicit
+ *  config), minus install-id bucketing. */
+export function tagEchoInEgress(): boolean {
+    const envRaw = process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS;
+    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
+    const raw = loadConfigFile().rollout?.features?.tagEchoInEgress;
+    if (raw === false) return false;
+    if (raw === true) return true;
+    // review m1 (#9484): only an EXPLICIT enabled:true arms — {} /
+    // {enabled: undefined} must land on the OFF default, not silently ON
+    // the way egressPlaneGateOn's "!== false" reading would.
+    if (typeof raw === "object" && raw !== null) return raw.enabled === true;
+    return false;
+}
+
 export function fileStorageJsonWriter(): string | undefined {
     const v = loadConfigFile().storage?.jsonWriter;
     return typeof v === "string" ? v : undefined;
@@ -1008,10 +1051,10 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
 }
 
 
-/** Tiered storage-migration switch (#2671): legacy | shadow | full | sqlite.
+/** Tiered storage-migration switch (#2671): shadow | full | sqlite.
  *  Lives here per the env-var discipline — env tier BILI_STORAGE_UNIFIED
- *  (1/true = shadow, full/unified = full, sqlite = pure-sqlite, 0/false/legacy/
- *  garbage = legacy) wins over the config-file `storage.unified` value (strict
+ *  (1/true = shadow, full/unified = full, sqlite = pure-sqlite; 0/false/
+ *  legacy/garbage THROW per #9272) wins over the config-file `storage.unified` value (strict
  *  spellings). "sqlite" is a first-class spelling that behaves exactly like
  *  "full" for the store machinery (index is the load path, unified-first reads)
  *  but flips the `storage.jsonWriter` DEFAULT to off — the SQLite index becomes
@@ -1019,14 +1062,32 @@ export function fileStorageWalJournalSizeLimit(): number | undefined {
  *  absent default is pure-sqlite: after the dual-write fleet ran since #3818
  *  with digest reconciliation holding, JSON envelopes stop being written by
  *  default; explicit "full" keeps the historical #3818 semantics (dual-write
- *  by default), and "legacy" remains the one-line escape hatch. Future
- *  spellings follow the same shape (mysql = network backend mode, json =
- *  envelope-only alias for legacy). */
-export type StorageMode = "legacy" | "shadow" | "full";
+ *  by default). "legacy" (the pure-JSON lane) is RETIRED (#9272): there is no
+ *  JSON-only mode anymore, so a legacy or garbage spelling refuses the lane
+ *  instead of silently degrading onto one. Future spellings follow the same
+ *  shape (mysql = network backend mode). */
+export type StorageMode = "shadow" | "full";
 
-/** Resolve the unified-storage level. Pure: env + file tier value in, mode out
- *  (total function — never throws; an explicit legacy or a garbage spelling
- *  degrades to legacy, only full absence lands on the default). */
+/** #9272: the retired-spelling refusal. "legacy" (and the old boolean
+ *  spellings that used to land on it via the garbage bucket) names a storage
+ *  mode that no longer exists; a garbage spelling must not silently pick one
+ *  either. Both refuse the lane with the valid options spelled out. */
+function retiredStorageModeError(value: string, tier: string): Error {
+    const retired = value === "legacy" || value === "0" || value === "false";
+    const quoted = JSON.stringify(value);
+    const what = retired
+        ? `${quoted} named the retired legacy (pure-JSON) storage mode — it is gone (#9272); there is no JSON-only lane anymore`
+        : `unknown ${tier} spelling ${quoted} — the retired legacy mode is not an option (#9272)`;
+    return new Error(
+        `[storage] ${what}. Valid choices: "shadow" (double-write dry-run), "full" (unified-first reads, dual-write), "sqlite" (pure-SQLite, no JSON envelope). Unset means the pure-SQLite default.`,
+    );
+}
+
+/** Resolve the unified-storage level. Pure: env + file tier value in, mode
+ *  out. NOT total since #9272: a retired spelling ("legacy", and the old
+ *  0/false boolean legacy meaning) and a garbage spelling both THROW — the
+ *  lane refuses instead of silently degrading onto a mode that no longer
+ *  exists. Only full absence lands on the default. */
 /** #3901/#3463: session retention window in days. Sessions whose
  *  updated_at is older than the cutoff are archived by gc() (export +
  *  tombstone + CAS release). 0 disables the age sweep entirely. env
@@ -1047,21 +1108,22 @@ export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUni
     if (raw) {
         if (raw === "full" || raw === "unified" || raw === "sqlite") return "full";
         if (raw === "1" || raw === "true" || raw === "shadow") return "shadow";
-        return "legacy";
+        throw retiredStorageModeError(raw, "BILI_STORAGE_UNIFIED");
     }
     const file = fileUnified?.trim().toLowerCase();
     if (file === "full" || file === "sqlite") return "full";
     if (file === "shadow") return "shadow";
-    if (file) return "legacy";
+    if (file) throw retiredStorageModeError(file, "storage.unified");
     return "full";
 }
 
 /** Whether the RAW unified selection is the pure-sqlite posture: the spelling
  *  is "sqlite" (either tier) or absent everywhere (the default flipped to
- *  pure-sqlite). Explicit "full"/"shadow"/"legacy" (and garbage, which degrades
- *  to legacy) are not. This — not the resolved machine mode — decides the
- *  jsonWriter default, so `full` and `sqlite` stay distinct knobs even though
- *  both resolve to the same store machinery. */
+ *  pure-sqlite). Explicit "full"/"shadow" are not. This — not the resolved
+ *  machine mode — decides the jsonWriter default, so `full` and `sqlite` stay
+ *  distinct knobs even though both resolve to the same store machinery.
+ *  (#9272: garbage and retired legacy spellings never reach a resolved lane —
+ *  resolveStorageMode throws on them first.) */
 export function unifiedSelectionIsSqlite(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): boolean {
     const raw = env.BILI_STORAGE_UNIFIED?.trim().toLowerCase();
     if (raw) return raw === "sqlite";
@@ -1090,7 +1152,7 @@ export function resolveJsonWriterChoice(env: NodeJS.ProcessEnv = process.env, fi
  *  enumerates the index union since #2992). Explicit "full" keeps the
  *  historical #3818 dual-write default. An explicit on/off at either tier
  *  overrides the default. Only honored when the effective mode is full on the
- *  sqlite backend — under shadow/legacy the JSON file remains the sole source
+ *  sqlite backend — under shadow the JSON file remains the sole source
  *  of truth, and the persist constructor ignores a requested off with a
  *  one-time warning. Rollback: storage.jsonWriter=on or
  *  BILI_STORAGE_JSON_WRITER=1 (index-only sessions keep loading via the boot
@@ -1103,7 +1165,7 @@ export function effectiveJsonWriterOff(env: NodeJS.ProcessEnv = process.env, fil
 
 /** Was off REQUESTED explicitly (env spelling or file "off")? Used by the
  *  persist constructor to warn once when the request cannot take effect
- *  (shadow/legacy/encryption/network backend), distinguishing it from the
+ *  (shadow/network backend), distinguishing it from the
  *  pure-sqlite default being in effect. */
 export function jsonWriterOffRequested(env: NodeJS.ProcessEnv = process.env, fileValue?: string): boolean {
     return resolveJsonWriterChoice(env, fileValue) === "off";

@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 // #1295 review F9: coverage for the commandcode plugin pipe
 // (pipePluginJsonlWithStrip), the commandcode branches of the three
 // stream-error emitters, and settleToolCalls' duplicate-name raw-line replay.
@@ -9,7 +15,7 @@ import { pipePluginJsonlWithStrip } from "../src/plugin.ts";
 import { emitStreamError, emitUpstreamTruncation, emitPreflightError } from "../src/stream-error.ts";
 
 const LT = "\x3c";
-const TAG = (ref: string) => `${LT}acp tokens="2" type="text">${ref}${LT}/acp>`;
+const TAG = (ref: string) => `${LT}acp dir="req" tokens="2" type="text">${ref}${LT}/acp>`;
 
 function makeCollector(): { res: http.ServerResponse; out(): string } {
     const chunks: Buffer[] = [];
@@ -85,7 +91,7 @@ test("plugin JSONL pipe: a render tag split across deltas is stripped as one uni
     const finish = JSON.stringify({ type: "finish", finishReason: "stop" });
     const { res, out } = makeCollector();
     await pipePluginJsonlWithStrip(jsonlStream([
-        JSON.stringify({ type: "text-delta", text: `hi ${LT}acp tokens="2" type="text">m0` }),
+        JSON.stringify({ type: "text-delta", text: `hi ${LT}acp dir="req" tokens="2" type="text">m0` }),
         JSON.stringify({ type: "text-delta", text: `0001${LT}/acp> there` }),
         finish,
     ]), res);

@@ -30,7 +30,7 @@ function snapshot(requests: number, nextBlockId: number, orphan = true): Session
 async function fixture(t: TestContext, indexed: Session, envelope?: Session) {
     const dir = mkdtempSync(join(root, "case-"));
     if (envelope) {
-        process.env.BILI_STORAGE_UNIFIED = "legacy";
+        process.env.BILI_STORAGE_UNIFIED = "full";
         const writer = new SessionStore({ dir, enabled: true });
         try {
             await writer.writeNow(envelope);

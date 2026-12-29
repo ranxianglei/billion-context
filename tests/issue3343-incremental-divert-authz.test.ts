@@ -8,6 +8,10 @@
 //   2. the synthetic re-entry carries the caller's real socket identity.
 
 import assert from "node:assert/strict";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// incremental divert auth/authz (#3343), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 import http from "node:http";
 import { Readable } from "node:stream";
 import { once } from "node:events";

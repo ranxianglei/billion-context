@@ -8,6 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+    allIsolatedRunsDeterministic,
     classifyPhaseFailure,
     countNotOkEntries,
     describeDrainPass,
@@ -15,6 +16,7 @@ import {
     extractDrainCancelledTests,
     extractSwallowedFiles,
     extractTapCounts,
+    extractTimeoutFailures,
     shouldDrainPass,
 } from "../scripts/ci-failure-shapes.mjs";
 
@@ -530,4 +532,161 @@ test("describeDrainPass: counts both attempts, names the lost tests, never claim
     assert.match(msg, /pull_request/);
     assert.match(msg, /fresh runners and stay strict/);
     assert.doesNotMatch(msg, /genuine failure/);
+});
+
+// #7819: the per-test bound (--test-timeout) fired. On 24+ the not-ok entry
+// is a test NAME; on 22.24.0 it was the FILE (observed). Both tails can carry
+// fail=0/cancelled>0 — the #3665 drain signature — which is exactly why
+// test-timeout must classify FIRST and never drain (#4212's DRAIN-PASS must
+// not pass a hung test on a merge gate).
+const TIMEOUT_TAP_TEST_LEVEL = [
+    "TAP version 13",
+    "    # Subtest: hangs with a leaked handle",
+    "    not ok 1 - hangs with a leaked handle",
+    "      ---",
+    "      duration_ms: 900012.5",
+    "      failureType: 'testTimeoutFailure'",
+    "      error: 'test timed out after 900000ms'",
+    "      ...",
+    "# tests 12",
+    "# pass 11",
+    "# fail 0",
+    "# cancelled 1",
+].join("\n");
+
+const TIMEOUT_TAP_FILE_LEVEL = [
+    "TAP version 13",
+    "not ok 3 - tests/incremental-lane.test.ts",
+    "  ---",
+    "  duration_ms: 900005.2",
+    "  failureType: 'testTimeoutFailure'",
+    "  error: 'test timed out after 900000ms'",
+    "  ...",
+    "# tests 529",
+    "# pass 528",
+    "# fail 0",
+    "# cancelled 1",
+].join("\n");
+
+test("classifyPhaseFailure: test-level testTimeoutFailure -> test-timeout, names the test", () => {
+    const v = classifyPhaseFailure(TIMEOUT_TAP_TEST_LEVEL, baseToFile);
+    assert.equal(v.kind, "test-timeout");
+    if (v.kind !== "test-timeout") return;
+    assert.deepEqual(v.names, ["hangs with a leaked handle"]);
+    assert.equal(v.count, 1);
+});
+
+test("classifyPhaseFailure: file-level testTimeoutFailure (node 22 shape) -> test-timeout", () => {
+    const v = classifyPhaseFailure(TIMEOUT_TAP_FILE_LEVEL, baseToFile);
+    assert.equal(v.kind, "test-timeout");
+    if (v.kind !== "test-timeout") return;
+    assert.deepEqual(v.names, ["tests/incremental-lane.test.ts"]);
+});
+
+test("classifyPhaseFailure: a timeout tail is NEVER the drain shape (anti-masking)", () => {
+    for (const tap of [TIMEOUT_TAP_TEST_LEVEL, TIMEOUT_TAP_FILE_LEVEL]) {
+        const v = classifyPhaseFailure(tap, baseToFile);
+        assert.notEqual(v.kind, "cancelled-drain");
+        assert.equal(v.kind, "test-timeout");
+        const counts = extractTapCounts(tap);
+        assert.ok(counts !== null && counts.fail === 0 && counts.cancelled > 0, "the drain-signature tail is real");
+        assert.equal(shouldDrainPass(v, v, "pull_request"), false);
+    }
+    const pure = classifyPhaseFailure(DRAIN_TAP, baseToFile);
+    assert.equal(pure.kind, "cancelled-drain");
+    assert.equal(shouldDrainPass(pure, pure, "pull_request"), true);
+});
+
+test("extractTimeoutFailures: empty on clean TAP, finds both granularities", () => {
+    assert.deepEqual(extractTimeoutFailures(CONCRETE_TAP), []);
+    assert.deepEqual(extractTimeoutFailures(DRAIN_TAP), []);
+    assert.deepEqual(extractTimeoutFailures(TIMEOUT_TAP_TEST_LEVEL), ["hangs with a leaked handle"]);
+    assert.deepEqual(extractTimeoutFailures(TIMEOUT_TAP_FILE_LEVEL), ["tests/incremental-lane.test.ts"]);
+});
+
+test("describeRetryOutcome: test-timeout verdict says deterministic hang, not runner flake", () => {
+    const v = classifyPhaseFailure(TIMEOUT_TAP_FILE_LEVEL, baseToFile);
+    const msg = describeRetryOutcome(v);
+    assert.match(msg, /DETERMINISTIC/);
+    assert.match(msg, /#7819/);
+    assert.doesNotMatch(msg, /fresh runner/);
+});
+
+test("#7819: the failureType quoting is not pinned (future reporters)", () => {
+    // A reporter change from 'single' to "double" quotes must not silently
+    // reclassify a timeout as the drain shape — that would re-open the
+    // #4212 DRAIN-PASS masking hole on a merge gate.
+    const dqTimeout = TIMEOUT_TAP_TEST_LEVEL.replace(
+        "failureType: 'testTimeoutFailure'",
+        'failureType: "testTimeoutFailure"',
+    );
+    const v = classifyPhaseFailure(dqTimeout, baseToFile);
+    assert.equal(v.kind, "test-timeout");
+    assert.deepEqual(extractTimeoutFailures(dqTimeout), ["hangs with a leaked handle"]);
+    // Symmetry: the drain shape keeps working with double quotes too.
+    const dqDrain = DRAIN_TAP.replace(
+        /failureType: 'cancelledByParent'/g,
+        'failureType: "cancelledByParent"',
+    );
+    assert.equal(classifyPhaseFailure(dqDrain, baseToFile).kind, "cancelled-drain");
+    assert.deepEqual(extractDrainCancelledTests(dqDrain), extractDrainCancelledTests(DRAIN_TAP));
+});
+
+// The swallowed path's isolated-re-run determinism gate decides whether the
+// bounded full-phase retry is SKIPPED (every re-run reproduced -> the second
+// full shard window could only re-prove determinism) or KEPT (anything
+// inconclusive -> the retry may still go green). BOTH directions (#3617).
+test("all isolated re-runs reproduced or re-hung -> deterministic, retry skipped", () => {
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: 1, signal: null, watchdog: { stalled: false } },
+        ]),
+        true,
+    );
+    // a re-hung file (the watchdog killed it in isolation too) counts as
+    // reproduced-deterministic — #7819: a hang reproduces.
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: null, signal: "SIGKILL", watchdog: { stalled: true } },
+        ]),
+        true,
+    );
+});
+
+test("any PASSED / spawn-error / signal-killed re-run keeps the bounded retry", () => {
+    // PASSED in isolation = load-dependent flake candidate -> the retry may go green.
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: 0, signal: null, watchdog: { stalled: false } },
+        ]),
+        false,
+    );
+    // spawn error (code -1): the file never ran -> inconclusive.
+    assert.equal(
+        allIsolatedRunsDeterministic([{ code: -1, signal: null, watchdog: { stalled: false } }]),
+        false,
+    );
+    // signal kill OUTSIDE the watchdog (e.g. an OOM kill): inconclusive -> retry.
+    assert.equal(
+        allIsolatedRunsDeterministic([{ code: null, signal: "SIGSEGV", watchdog: { stalled: false } }]),
+        false,
+    );
+    // watchdog/exit race: the watchdog fired but the child exited 0 cleanly —
+    // a re-run that exited clean is a PASS, never a deterministic break.
+    assert.equal(
+        allIsolatedRunsDeterministic([
+            { code: 1, signal: null, watchdog: { stalled: false } },
+            { code: 0, signal: null, watchdog: { stalled: true } },
+        ]),
+        false,
+    );
+});
+
+test("empty or garbage isolation results never skip the retry", () => {
+    assert.equal(allIsolatedRunsDeterministic([]), false);
+    assert.equal(allIsolatedRunsDeterministic([null]), false);
+    assert.equal(allIsolatedRunsDeterministic(undefined), false);
 });

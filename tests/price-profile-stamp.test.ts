@@ -71,7 +71,7 @@ function optsFor(upstreamPort: number, withPriceProfile: boolean): ProxyOptions 
 }
 
 test("priceProfile stamp: provider-level priceProfile stamps session.metadata; a later unstamped lane clears it (#1279)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     _resetSessionsForTest();
@@ -138,7 +138,7 @@ test("priceProfile stamp: provider-level priceProfile stamps session.metadata; a
 });
 
 test("priceProfile stamp: registry pricing is the default when no level configures one; user config wins wholesale (#1279 follow-up)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({}, {
         "somehost/claude-reg": { input: 2, output: 8, cache_read: 0.2 },
     });

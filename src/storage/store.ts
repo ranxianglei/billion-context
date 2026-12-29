@@ -20,32 +20,35 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, existsSync, unlinkSync, statSync, openSync, fsyncSync, fchmodSync, closeSync, renameSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { log as loggerLog } from "../logger.js";
+import { sessionsDir } from "../paths.js";
 import { openSqliteDatabase, type SqliteDatabase, type SqliteEngineName, type SqliteEngineSource } from "./driver.js";
+import type { CompressionBlock } from "../../kernel/src/types.js";
+import { coveredRangesOf } from "../../kernel/src/prune.js";
 import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.js";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
-import { hydrateSlimCcrStore } from "./slim.js";
 import {
     egressAppendTurn,
-    egressStateAt,
-    egressStateBaseSeq,
     egressStateRead,
     egressStateView,
-    egressFork,
+    egressRowHighWater,
     egressMessageHighWater,
+    egressResolveForkOpSeq as egressResolveForkOpSeqInDb,
+    egressConversationAtOpSeq as egressConversationAtOpSeqInDb,
     EgressStateCorruptError,
+    EgressFullTableLoadError,
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
-import { featureEnabled } from "../rollout.js";
+import { egressAppendFoldTurn, type EgressFoldBlockWrite } from "./egress-fold.js";
+import { egressPlaneGateOn } from "../knobs.js";
+import { elementOfCore } from "../msgid-pin.js";
+import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import {
     diffBlockSet,
     egressBlockAppend,
-    egressBlockCompact,
-    egressBlockReplay,
     egressBlockView,
-    egressPointFork,
-    serializeKstateResidual,
-    serializeKstateResidualFromKstateJson,
+    egressForkAtOpSeq,
+    KSTATE_CONSTANTS_KEY,
     type EgressBlockOp,
     type EgressBlockSnapshot,
 } from "./egress-block.js";
@@ -61,12 +64,29 @@ import {
     snapR3LatchedListOnSessions,
 } from "./snap.js";
 import { FoundationRejectError, stage0Decide, type Stage0Result } from "../snapshot/plane.js";
-import { EGRESS_SYSTEM_MSGID } from "./egress-record.js";
+import { EGRESS_SYSTEM_MSGID, type EgressIdentityInput } from "./egress-record.js";
+import {
+    egressUsageAppend,
+    egressUsageDelete,
+    egressUsageRows,
+    readUsageStats,
+    writeUsageStats,
+    writeUsageStatsBestEffort,
+    USAGE_STAT_KEY,
+    type EgressUsageEvent,
+    type EgressUsageRow,
+} from "./egress-usage.js";
+import {
+    PROXY_STATE_KEY,
+    readProxyState,
+    writeProxyState,
+    writeProxyStateBestEffort,
+    type ProxyStateValue,
+} from "./proxy-state.js";
 import { recordIntegrityOutcome, recordSecondProcessOwner, recordBackupOutcome } from "./runtime-status.js";
 import { integrityModeFor, writeIntegrityCache, scheduleBackgroundIntegrityCheck, backgroundIntegrityInflightForTests, noteIntegrityCheckRun } from "./integrity-check.js";
 import { sqliteCorruptionDetail } from "./sqlite-errors.js";
 import { listInstances, type RegistryEntry } from "../instance.js";
-import type { MessageContentStore } from "acp-kernel";
 
 /** #3250: run a PASSIVE wal_checkpoint every N successful ingests. The
  *  built-in autocheckpoint alone cannot guarantee reclamation in a long-lived
@@ -140,6 +160,11 @@ export interface SessionRow {
      *  point needs its own carrier. NULL = no egress copy (egress-off or
      *  the MySQL lane, which has no egress tables). */
     forkEgressWatermark?: number | null;
+    /** #8753 ①: the session's egress base — rid of the last acked non-system
+     *  view element, written explicitly on every successful ack (NOT derived
+     *  from egress_state, so a future retract can re-point it at an earlier
+     *  message). NULL = never acked → the base-echo check skips. */
+    egressBaseRid?: number | null;
     protocol?: string | null;
     label?: string | null;
     title?: string | null;
@@ -166,8 +191,6 @@ export interface SessionRow {
      *  pluginSnapshotSeqs?: number[]|null} (loadLegacyView's contract).
      *  Content itself lives in messages. */
     tailJson: string;
-    /** Verbatim CCR store JSON (dying subsystem, Phase 3 removes it). */
-    ccrJson: string | null;
     /** #3133 ingest watermark: highest absolute message seq whose bytes this
      *  index has verified (NULL = no trusted prefix → next save ingests
      *  fully). Computed by ingestSession only (delta provenance or full-path
@@ -247,10 +270,17 @@ export interface BlockRow {
     payloadJson: string;
     /** #7439 ruling 2: self-contained summary bytes (inline, no content JOIN). */
     summaryBytes?: string | null;
-    /** #7439 ruling 2: msgid of the first message in the block. */
-    startMsgid?: string | null;
-    /** #7439 ruling 2: msgid of the last message in the block. */
-    endMsgid?: string | null;
+    /* #9120: startMsgid/endMsgid RETIRED — the msgid coverage lane is gone;
+     * coverage is CompressionBlock.coveredRanges (multi-interval, rid space)
+     * inside payloadJson. The start_msgid/end_msgid COLUMNS stay in the DDL
+     * (nothing reads or writes them any more). */
+    /** #7439 follow-up (C6): kernel-attested coverage bounds in the 1-based
+     *  flow display space (CoreMessage.ledgerSeq / refs #4316 L3). Bound when
+     *  the kernel could prove the fold covered a single contiguous span of
+     *  stamped messages; absent otherwise. Egress-on sessions bind block seq
+     *  coordinates from these (ingestSession); eg-off never reads them. */
+    provenStartSeq?: number;
+    provenEndSeq?: number;
 }
 
 export interface RefRow {
@@ -259,23 +289,6 @@ export interface RefRow {
     /** Verbatim ref token ("m00123" or "BLOCKED"). */
     ref: string;
     refNum: number | null;
-}
-
-export interface CcrEntryRow {
-    ord: number;
-    key: string;
-    content: string;
-    /** #5744: sha256(content) from the planner — unchanged entries skip the
-     *  CAS bump/release round-trips entirely on steady-state ingests. */
-    contentHash: string;
-    /** #6785 step 6: the original text behind entry.hash (the byHash half
-     *  of the content store) — the slim ccr_json envelope has no bytes of
-     *  its own, the CAS behind these rows is the content home. */
-    origContent: string | null;
-    /** null with origContent null — the entry HAS a hash but its byHash
-     *  bytes are missing (the file lane stays authority); "" = hashless
-     *  entry (no original exists) or a legitimate empty original. */
-    origHash: string | null;
 }
 
 /** One checkpoint/replica row (Phase 2, #2671). `state_hash` never leaves
@@ -341,6 +354,13 @@ export interface CheckpointRow {
     firstTopic: string | null;
     firstSummary: string | null;
     activeCompressedTokens: number;
+    /** #B4 (KDD#25): non-system egress_state rows — set on a 7-table (egress)
+     *  instance (where the legacy `blocks` table is absent and the blocks
+     *  fields are zero); a >0 count marks a session that has egress records,
+     *  so isEmptyStub doesn't mistake a single-turn egress session for an
+     *  empty stub. Always 0 on legacy instances (their block/ledger signals
+     *  already cover it). */
+    egressRecords: number;
 }
 
 /** #3928: per-session footprint inside index.db, backing `bili sessions ls`.
@@ -356,10 +376,14 @@ export interface SessionStorageStats {
         blocks: number;
         deadRefs: number;
         refs: number;
-        ccrEntries: number;
         /** #6785 step 7: the reaped-block journal rows (orphan_blocks). */
         orphanBlocks: number;
         sessionExt: number;
+        egressState: number;
+        egressFlow: number;
+        egressBlockState: number;
+        egressBlockFlow: number;
+        egressUsage: number;
         checkpoints: number;
         pinnedCheckpoints: number;
         /** #5874: the L1 identity entry this session owns (l1_world, keyed
@@ -368,9 +392,7 @@ export interface SessionStorageStats {
         /** #6785 step 8: the row-backed CompressionState fields (state_fields). */
         stateFields: number;
     };
-    /** Bytes held in inline JSON columns of this session's rows (sessions
-     *  record + blocks payload_json + session_ext value_json) — everything
-     *  except the content-addressed blobs. */
+    /** Logical bytes of inline session, extension, block and egress payloads. */
     inlineBytes: number;
     /** CAS payload bytes whose last references are released by deletion. */
     casExclusiveBytes: number;
@@ -403,7 +425,6 @@ export interface IngestSessionInput {
     blocks: BlockRow[];
     deadRefs: { ord: number; ref: string; refNum: number; recordedAt: number }[];
     refs: RefRow[];
-    ccrEntries: CcrEntryRow[];
     /** Plan-space pointer sequences (indices into `messages`), if the caller
      *  has them. ingestSession rewrites both the rows and these pointers to
      *  absolute seqs before insert — see remapPlanSeqs. */
@@ -421,6 +442,11 @@ export interface IngestSessionInput {
      *  keeps only the bounded fields; rows are upserted on change and a row
      *  for a field that becomes undefined is dropped (bounded ≤ 9). */
     stateFields?: Record<string, string>;
+    /** #9438: egress-on sessions mirror the bounded kernel constants into
+     *  session_ext "kstate:constants" at ingest time (the fold-time write in
+     *  egressAppendFoldTurn stays authoritative). Set by planIngest for
+     *  egress-on plans only; absent/empty → no write. */
+    kstateConstants?: Record<string, unknown>;
 }
 
 /** Extension-namespace guards (#3069): keys/namespaces are non-empty
@@ -453,6 +479,26 @@ export function serializeExtValue(value: unknown): string {
     return json;
 }
 
+/** kv_store value hard cap (KDD #25, discussions/7735): kv_store is the
+ *  small-config surface (install id, notices, host flags), NOT a blob
+ *  store — every value must stay at 256 characters after serialization.
+ *  The frozen whitelist holds the two KNOWN growing keys still in service
+ *  (each with a retirement path — see docs/deprecations.md); adding an
+ *  entry is a review event and must be registered there too. The 4 MB
+ *  serializeExtValue ceiling above stays as the last-resort tripwire for
+ *  the session_ext side of the API. */
+export const KV_VALUE_MAX_CHARS = 256;
+export const KV_VALUE_WHITELIST = new Set(["prefix-affinity|v1", "plugin-conversations|table"]);
+
+export function assertKvValueSize(namespace: string, key: string, value: unknown): void {
+    if (KV_VALUE_WHITELIST.has(`${namespace}|${key}`)) return;
+    const json = JSON.stringify(value);
+    const size = json === undefined ? 0 : json.length;
+    if (size > KV_VALUE_MAX_CHARS) {
+        throw new Error(`[storage] kv value too large: ${namespace}|${key} = ${size} chars (max ${KV_VALUE_MAX_CHARS} — eg-plane cap: retire the payload or add a registered whitelist entry, discussions/7735)`);
+    }
+}
+
 /** Escapes LIKE metacharacters for the ESCAPE '\\' clause used by listKv. */
 function likeEscape(prefix: string): string {
     return prefix.replace(/[\\%_]/g, (ch) => "\\" + ch);
@@ -471,6 +517,62 @@ function effectiveIdsOfPayload(payload: string | null): string[] {
         return [];
     }
 }
+
+/** #7836-PartA stores egress op-log rows keyed by the WIRE-ELEMENT msgid
+ *  (split cores share the element id), but the pin ledger is CORE-granular
+ *  (#7439-Part2: stage0 dedupes by wire element over per-core `#pN` ids).
+ *  A row is the FULL core message JSON (egress-serve rebuilds from it), so
+ *  the ledger reads the per-core id back out of `bytes`; a row whose
+ *  payload has no usable id falls back to the stored msgid — which for
+ *  pre-Path-A rows IS the per-core id, so old logs keep working unchanged.
+ *  Never throws: the pin degrades to a full signal on any mismatch, it must
+ *  not reject. */
+function egressRowPinId(row: EgressViewRow): string {
+    const bytes = row.bytes;
+    if (typeof bytes === "string" && bytes.length > 0) {
+        try {
+            const m = JSON.parse(bytes) as { id?: unknown };
+            // The content-hash shape (deriveMessageId: "h_" + 16 hex, optional
+            // ClusterCounter _<N> suffix, optional #pN part ordinal) is a
+            // FINGERPRINT, never a client identity — the stored msgid already
+            // demoted it to "" (#8514/#8452: h_ ids are unrecordable on the
+            // log; record-at-generation orphans and id-less rows carry none).
+            // #8781: the egress plane used to mint a transient flow placeholder
+            // (`acp_flow`/`acp_flow_N`, kernel FLOW_PLACEHOLDER_RE) INSTEAD of
+            // the content hash — the same kind of server-minted, non-client id,
+            // so it fell back to the stored msgid too. #8949 retired the
+            // placeholder: the codec mints "" (no id), which the length>0 guard
+            // below already falls back; the placeholder arm stays for legacy rows.
+            // Returning either here would put a minted id into the pin ledger,
+            // which (a) breaks the #8692 contract the lane-pin tests pin
+            // ("no content-derived ids may survive the turn") and (b) lets a
+            // degraded view element whose minted id COLLIDES with an orphan's
+            // captured-reply hash match it at-rank in tryEgressPin's
+            // identity-at-rank check (which lacks the MINTED_ROW_RE guard the
+            // first check has) and get stamped with the orphan's fingerprint —
+            // the echo then never lands under its host msgid (the
+            // envelope-ack-gating append-convergence regression). Fall back to
+            // the stored msgid instead: "" for orphan/id-less rows (the
+            // server-issued rid is their identity), unchanged for host rows
+            // and for pre-#8514 rows whose stored msgid IS the h_ id.
+            if (
+                typeof m.id === "string" &&
+                m.id.length > 0 &&
+                !EGRESS_MINTED_PIN_ID_RE.test(m.id) &&
+                !FLOW_PLACEHOLDER_RE.test(elementOfCore(m.id).element)
+            )
+                return m.id;
+        } catch {
+            // Non-JSON payload (defensive; rows are core JSON) — fall back below.
+        }
+    }
+    return row.msgid;
+}
+
+/** The kernel content-hash id shape (EGRESS_H_ROOT_RE) plus the #pN part
+ *  ordinal a split element's siblings derive — egressRowPinId sees the RAW
+ *  bytes.id, where EGRESS_H_ROOT_RE alone would miss the part form. */
+const EGRESS_MINTED_PIN_ID_RE = /^h_[0-9a-f]{16}(?:_\d+)?(?:#p\d+)?$/;
 
 /**
  * #4175: raised when PRAGMA quick_check fails at open. Migrations must never
@@ -566,7 +668,26 @@ export class UnifiedStore {
     /** #4175: the live foreign pid found holding <db>.lock at open, if any. */
     private readonly foreignLockHolder: { pid: number } | null;
     private readonly lockPath: string | null;
+    /** KDD #25: whether the legacy payload tables exist in THIS database
+     *  (an egress-mode fresh store skips creating them — discussions/7735).
+     *  Missing = "no data" for the legacy read getters below: the egress-on
+     *  read path must work on a 7-table instance (fork endpoint, session
+     *  load), not 503 on the first `no such table: messages`. Probed once
+     *  at open (the group is created atomically, so one probe covers all
+     *  twelve); fault → true (assume present = pre-gate behavior). */
+    private legacyTablesPresent = true;
     private readonly dbPath: string;
+    /** #8167: true when this store sits at the ONE path every bili peer
+     *  resolves by default (the machine-global sessions dir's index.db) —
+     *  the only place another process can target the SAME file. There,
+     *  close() must skip the normal handle close: a kernel close of a
+     *  shared WAL connection can unlink a live peer's -wal/-shm (the
+     *  incident's misstep). A store on any other path (tests' tmp dirs,
+     *  per-lane scratch) has no possible peer, so it keeps the normal
+     *  close and releases its handle for the caller's cleanup (Windows
+     *  cannot delete a file a live handle pins, #2771/#4347). Static path
+     *  equality at open — no peer probing, no race. */
+    readonly sharedTopology: boolean;
     /** #4609: a check that RAN IN THIS LIFETIME (sync scan or background
      * verdict) said the file set is sound — a clean close then refreshes the
      * verdict cache onto the post-checkpoint stats so the next boot skips
@@ -597,14 +718,40 @@ export class UnifiedStore {
         this.lockPath = lockPath;
         this.foreignLockHolder = foreignLockHolder;
         this.dbPath = dbPath;
+        // #8167: the shared-topology class is a static fact about the PATH
+        // (is this the dir every peer's sessionsDir() resolves to?), never a
+        // probe for live peers — see the field comment above.
+        this.sharedTopology = dbPath === join(sessionsDir(), "index.db");
+        // KDD #25: probe the legacy group ONCE per open (it is created
+        // atomically, so one table answers for all twelve); a fault means
+        // "assume present" (pre-gate behavior — every query stays live).
+        try {
+            this.legacyTablesPresent =
+                (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").get() as { 1?: number } | undefined) !== undefined;
+        } catch {
+            this.legacyTablesPresent = true;
+        }
+    }
+
+    /** KDD #25: whether the legacy table group (messages, content, blocks,
+     *  refs, dead_refs, orphan_blocks, conversations, …) exists
+     *  in this store's DB. Egress-plane fresh DBs create only the core group
+     *  (schema.ts STORAGE_DDL_V1_CORE) — read getters above return "no data"
+     *  and the write path degrades to core-only ingest on this flag. */
+    hasLegacyTables(): boolean {
+        return this.legacyTablesPresent;
     }
 
     static open(
         path: string,
         engine?: SqliteEngineName,
-        opts?: { walJournalSizeLimitBytes?: number },
+        opts?: { walJournalSizeLimitBytes?: number; legacyTables?: boolean },
     ): UnifiedStore {
         mkdirSync(dirname(path), { recursive: true });
+        // #8167: is THIS open at the shared sessions dir (the one path every
+        // peer resolves by default)? Failure paths below close the handle
+        // only when NO peer can be sharing the WAL — see close().
+        const sharedHere = path === join(sessionsDir(), "index.db");
         const { db, engine: used, source } = openSqliteDatabase(path, engine);
         // The pre-migration quick_check below runs BEFORE the storagePragmas
         // loop installs the connection's busy handler — on a bare handle the
@@ -681,8 +828,17 @@ export class UnifiedStore {
                 // shadow's integrity guard (#4175) and left the corrupt set in
                 // place forever. Transient shapes (BUSY/IOERR/CANTOPEN) stay raw:
                 // quarantining a locked-but-healthy index would be the bug.
+                // #8167: same shared-topology rule as close() — a normal close
+                // of a connection whose WAL may be shared can unlink the peer's
+                // -wal/-shm, and a corrupt file is exactly when a live peer (the
+                // writer doing the damage) is most likely to still hold it.
+                // PRIVATE path: close as before (pre-#8167 behavior — the
+                // #2771 move-aside flow relies on this failed open freeing the
+                // file; Windows EBUSY, #4347). SHARED path: the file stays
+                // open until PROCESS EXIT — acceptable, a corrupt index means
+                // this lane is down anyway and the operator restarts.
                 recordIntegrityOutcome(path, false, Date.now() - started, String(err).slice(0, 400));
-                db.close();
+                if (!sharedHere) db.close();
                 const detail = sqliteCorruptionDetail(err);
                 if (detail !== null) {
                     // 2026-10-30 owner policy (final form): this FRESH in-boot
@@ -700,8 +856,11 @@ export class UnifiedStore {
                 // Same policy as the throwing-scan branch above: throw the typed
                 // signal (shadow layer alarms + starts without the index),
                 // persist nothing — every future boot rechecks with its own
-                // live scan.
-                db.close();
+                // live scan. #8167 shared-topology rule as in close():
+                // PRIVATE path closes (frees the file), SHARED path keeps the
+                // handle open until process exit (a close could unlink a live
+                // peer's -wal/-shm).
+                if (!sharedHere) db.close();
                 throw new StorageIntegrityError(path, verdict.slice(0, 400));
             }
             // #7156 review: never cache an ok verdict stamped while a live
@@ -726,15 +885,24 @@ export class UnifiedStore {
         // withdrawn — no lane condition blocks anymore. The real hazard, two
         // instances writing the SAME session, has its own per-session alarm
         // (the #3923 split-brain contest). A dead pid means a stale lock:
-        // take it over.
+        // take it over. #8167: a LIVE foreign pid means the first writer owns
+        // the file — record it as our holder but do NOT overwrite it. The
+        // 12-02 incident: every opener re-stamped the lock with its own pid,
+        // so the file tracked the LAST writer; when the first instance exited
+        // the "who exists" record had silently followed the wrong process.
+        // Now the file records the FIRST live writer and its lifetime is that
+        // writer's lifetime (close() unlinks only a file that still records
+        // our own pid).
         const lockPath = `${path}.lock`;
         let foreignLockHolder: { pid: number } | null = null;
+        let stampLock = true;
         try {
             if (existsSync(lockPath)) {
                 const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
                 const pid = typeof parsed.pid === "number" ? parsed.pid : null;
                 if (pid !== null && pid !== process.pid && processAlive(pid)) {
                     foreignLockHolder = { pid };
+                    stampLock = false;
                     // When stale entries share the pid (restarted instance),
                     // the newest startedAt is the live one.
                     const peer = listInstances()
@@ -752,7 +920,7 @@ export class UnifiedStore {
                     recordSecondProcessOwner(pid, { lane: peer?.lane, instanceId: peer?.instanceId, benign: true });
                 }
             }
-            writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
+            if (stampLock) writeFileSync(lockPath, JSON.stringify({ pid: process.pid, boot: Date.now() }));
         } catch (err) {
             loggerLog("warn", `[storage] lockfile discipline skipped for ${path}: ${String(err)}`);
         }
@@ -796,18 +964,40 @@ export class UnifiedStore {
                 }
                 db.exec(pragma);
             }
-            migrateSchema(db);
+            migrateSchema(db, {
+                // egress-mode table creation gate (KDD #25, discussions/7735):
+                // an eg-mode fresh database gets only the core trio plus the
+                // egress groups — the 12 legacy tables are probed back in on
+                // a later open once egressPlane is off (migrateSchema).
+                // The on/off DECISION is made by the caller (UnifiedShadow
+                // .maybeOpen): evaluating featureEnabled() here would run the
+                // install-id bootstrap (rolloutInstallId's wx file race) in
+                // the middle of a store open — a side effect that breaks
+                // fresh-install id semantics (rollout-identity suites).
+                // BILI_TEST_FORCE_FULL_DDL (TEST-ONLY escape hatch) lives at
+                // that call site: suites asserting the LEGACY table shape
+                // while egressPlane=1 simulate a pre-gate DB and set it.
+                // Direct UnifiedStore.open callers default to the full set.
+                legacyTables: opts?.legacyTables ?? true,
+            });
         } catch (err) {
-            // The handle we just opened must not leak when the file turns out
-            // to be corrupt: the #2771 fallback tells operators to MOVE the
-            // file aside by hand (backed up first) to reset the index — and
-            // Windows refuses to move a file a live process still holds open.
-            // Close, then rethrow — the shadow layer alarms and starts WITHOUT
-            // the index (files left exactly in place; no cache writes at all).
+            // #8167 shared-topology rule as in close(): a close of a WAL
+            // connection that may be SHARED can run the kernel's
+            // last-connection checkpoint+unlink of -wal/-shm, deleting a
+            // live peer's journal (the incident's misstep), and a file
+            // that is corrupt or schema-broken is exactly when a live
+            // peer may still hold it. PRIVATE path: close as before
+            // (pre-#8167 behavior — the #2771 move-aside flow relies on
+            // this failed open freeing the file; Windows EBUSY, #4347).
+            // SHARED path: PROCESS EXIT frees the file, not this failed
+            // open (deferred accordingly); a failed open means this lane
+            // is down anyway. The shadow layer alarms and starts WITHOUT
+            // the index (files left exactly in place; no cache writes at
+            // all).
+            if (!sharedHere) db.close();
             // #5108/#4816: large stores (> sync threshold) skip the pre-migration
             // scan, so a corruption can surface HERE first — classify it the same
             // way instead of letting an unexplained raw driver error out.
-            db.close();
             const detail = sqliteCorruptionDetail(err);
             if (detail !== null) throw new StorageIntegrityError(path, detail.slice(0, 400));
             throw err;
@@ -881,13 +1071,23 @@ export class UnifiedStore {
     /** Async callers need a separate connection: an await must not let a
      *  normal save on this store join the reader's transaction. */
     async readSnapshotAsync<T>(read: (reader: UnifiedStore) => Promise<T>): Promise<T> {
-        const { db, engine, source } = openSqliteDatabase(this.dbPath, this.engine);
+        // #8167: this helper connection opens READ-ONLY. A normal close of a
+        // writable WAL connection tries the main file's EXCLUSIVE lock and,
+        // if it wins, checkpoints and unlinks -wal/-shm — with a live peer
+        // that deletes the peer's journal (the incident's misstep). SQLite
+        // guarantees a read-only close never reaches that path, so the
+        // helper cannot delete shared state even though the #8167 hard exit
+        // leaves every other connection open. query_only stays as defense in
+        // depth on the reader store itself. NOTE: never add a checkpoint
+        // here — wal_checkpoint on a read-only connection fails with
+        // "disk I/O error" (probed 2026-12-03 against node:sqlite).
+        const { db, engine, source } = openSqliteDatabase(this.dbPath, this.engine, { readOnly: true });
         try {
             db.exec("PRAGMA query_only = ON; BEGIN DEFERRED");
             const reader = new UnifiedStore(db, engine, source, null, null, this.dbPath);
             return await read(reader);
         } finally {
-            db.close(); // closing rolls back the read-only transaction
+            db.close(); // read-only close: rolls back the transaction; cannot delete shared state (#8167)
         }
     }
 
@@ -908,7 +1108,35 @@ export class UnifiedStore {
         } catch (err) {
             loggerLog("warn", `[storage] WAL checkpoint on close failed: ${String(err)}`);
         }
-        this.db.close();
+        if (this.sharedTopology) {
+            // #8167: shared-topology store (the machine-global sessions dir —
+            // the one path another bili process can target) → HARD EXIT: the
+            // handle stays open and is reclaimed at process exit. SQLite's
+            // close of a WAL connection first tries to take the main file's
+            // EXCLUSIVE lock and, when it wins (its "I am the last connection"
+            // test), checkpoints and UNLINKS -wal/-shm. That test is
+            // unknowable from the app: other processes' locks on the file are
+            // not visible to us, so a close that believes it is last can delete
+            // a live peer's journal — the incident's exact misstep (instance
+            // B's exit unlinked instance A's -wal/-shm, inode 32, 32MB, while
+            // A still served). Making the test safe would require a kernel
+            // hook we do not have (node:sqlite exposes no pre-close fd check),
+            // so the only safe rule here is: never run a normal close on a
+            // connection whose WAL may be shared. The PASSIVE checkpoint above
+            // already converged the replay tail; the leftover -wal/-shm and
+            // the handle die with the last REAL holder of the directory, which
+            // is always the correct moment to reclaim them. opencode made the
+            // same hard exit for this bug class: its storage.ts keeps the
+            // index.db handle open until process exit (shutdown is an exit,
+            // not a dispose).
+        } else {
+            // #8167: a store on a private path has no possible peer (no other
+            // process resolves its sessionsDir() here), so the normal close is
+            // safe — and required: it releases the handle for the caller's
+            // cleanup (Windows cannot delete a file a live handle pins,
+            // #2771/#4347; closeQuietly's contract, persist.ts).
+            this.db.close();
+        }
         // #4609: a clean close of a VERIFIED store refreshes the PASS memo onto
         // post-checkpoint stats so the next boot skips the rescan. FAIL verdicts
         // are alarm-only by owner policy (2026-10-30) and are never cached,
@@ -938,13 +1166,25 @@ export class UnifiedStore {
             }
         }
         // #4175: release the ownership lockfile on a clean close so the next
-        // open in another process is not told a dead pid holds it. When a
-        // foreign holder was reported at open we never owned the lock — leave it.
-        if (this.lockPath !== null && this.foreignLockHolder === null) {
+        // open in another process is not told a dead pid holds it. #8167:
+        // only a lockfile that still records US may be unlinked — the file
+        // records the FIRST live writer (later openers no longer overwrite
+        // it), so a content check subsumes the old foreignLockHolder test and
+        // removes the incident misstep: the first instance exiting must not
+        // delete a lockfile that records a different live instance, and a
+        // later instance must not delete the first writer's existence record.
+        // Whoever's pid the file holds owns its lifetime.
+        if (this.lockPath !== null) {
             try {
-                unlinkSync(this.lockPath);
+                const parsed = JSON.parse(readFileSync(this.lockPath, "utf8")) as { pid?: unknown };
+                const pid = typeof parsed.pid === "number" ? parsed.pid : null;
+                if (pid === process.pid) {
+                    unlinkSync(this.lockPath);
+                } else {
+                    loggerLog("info", `[storage] leaving ${this.lockPath} in place on close: it records pid ${pid}, not ours (${process.pid}) — the first live writer owns the file's lifetime (#8167)`);
+                }
             } catch {
-                /* best-effort: a stale lock is taken over at next open */
+                /* best-effort: a missing or unreadable lock needs no cleanup; a stale one is taken over at next open */
             }
         }
     }
@@ -957,8 +1197,13 @@ export class UnifiedStore {
     /** #4612: a live pid besides ours currently writing this db — the union of
      *  two evidence sources: (1) the foreign holder captured at open, re-validated
      *  for liveness (it may have exited since); (2) a fresh read of <db>.lock
-     *  pointing at another live pid — every opener overwrites the lockfile with
-     *  its own pid on open, so this catches an instance that started AFTER us.
+     *  pointing at another live pid — #8167: the file records the FIRST live
+     *  writer (later openers no longer overwrite it), so this source proves the
+     *  first writer's liveness even when we opened second. A LATER writer is
+     *  invisible to the file, so this guard cannot see it: the #4612 refusal is
+     *  best-effort, only as strong as the two sources above. The #394 instance
+     *  warning and the per-session split-brain contest are informational alarms
+     *  — neither refuses a full VACUUM, so neither backs this guard up.
      *  Null when no live foreign writer is provably present; an unreadable
      *  lockfile means "no evidence" (fail-open) — callers need proof of
      *  liveness to refuse, not certainty of absence. */
@@ -1102,6 +1347,40 @@ export class UnifiedStore {
         return null;
     }
 
+    /** #9438: the bounded kernel constants get a durable home at EVERY
+     *  unified ingest of an egress-on session — not just at fold time
+     *  (#9151 wrote session_ext "kstate:constants" only atomically with a
+     *  fold). Without this, a persisted-but-never-folded parent forks a
+     *  stateless child: the fork's cold load serves the unified side (the
+     *  #4323 richness rule), which the #9151 kstate gate kept state-poorer,
+     *  silently dropping nudge/stats/terminalStreak/nextRuleId/
+     *  timestampsHighWaterRefSeq/refLedgerAligned. The fold-time write
+     *  (egressAppendFoldTurn) stays authoritative — this only keeps the row
+     *  fresh between folds, in the SAME transaction as the sessions upsert.
+     *  Envelope imports follow the #7156 discipline: a foreign envelope must
+     *  not regress stored lifetime counters (same stats.requests guard as
+     *  the stats_json CASE in the upserts; any missing side → overwrite,
+     *  mirroring SQL's NULL comparison). */
+    private applyKstateConstants(s: SessionRow, input: IngestSessionInput, opts?: { envelopeImport?: boolean }): void {
+        const constants = input.kstateConstants;
+        if (constants === undefined || Object.keys(constants).length === 0) return;
+        if (opts?.envelopeImport === true) {
+            const stored = this.getSessionExt(s.sessionId, KSTATE_CONSTANTS_KEY);
+            if (stored !== null && stored !== undefined && typeof stored === "object") {
+                const requestsOf = (v: unknown): number | null => {
+                    const stats = (v as Record<string, unknown>).stats;
+                    if (stats === null || stats === undefined || typeof stats !== "object") return null;
+                    const n = (stats as Record<string, unknown>).requests;
+                    return typeof n === "number" && Number.isFinite(n) ? n : null;
+                };
+                const storedReq = requestsOf(stored);
+                const incomingReq = requestsOf(constants);
+                if (storedReq !== null && incomingReq !== null && storedReq >= incomingReq) return;
+            }
+        }
+        this.setSessionExt(s.sessionId, KSTATE_CONSTANTS_KEY, constants);
+    }
+
     /** #6785 step 8: row-backed CompressionState fields — one row per field,
      *  upserted only on change (a steady-state flush writes zero rows) and
      *  a row for a row-backed field that becomes undefined is DROPPED (the
@@ -1109,34 +1388,41 @@ export class UnifiedStore {
      *  with no incoming rows keep their column copy (the read path falls
      *  back to it); rows always win over the column on read. */
     private applyStateFields(sessionId: string, fields: Record<string, string>): void {
-        const existing = this.db
-            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
-            .all(sessionId) as { field: string; value_json: string }[];
+        const existing = this.stateFieldCache.get(sessionId) ?? this.readStateFieldRows(sessionId);
         const upsert = this.db.prepare(
             "INSERT INTO state_fields (session_id, field, value_json) VALUES (?, ?, ?) " +
             "ON CONFLICT(session_id, field) DO UPDATE SET value_json = excluded.value_json",
         );
-        for (const r of existing) {
-            if (fields[r.field] === undefined) {
-                this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?").run(sessionId, r.field);
+        for (const field of Object.keys(existing)) {
+            if (fields[field] === undefined) {
+                this.db.prepare("DELETE FROM state_fields WHERE session_id = ? AND field = ?").run(sessionId, field);
             }
         }
         for (const [field, valueJson] of Object.entries(fields)) {
-            const row = existing.find((r) => r.field === field);
-            if (row && row.value_json === valueJson) continue;
+            if (existing[field] === valueJson) continue;
             upsert.run(sessionId, field, valueJson);
         }
+        this.stateFieldCache.set(sessionId, { ...fields });
+    }
+
+    private readStateFieldRows(sessionId: string): Record<string, string> {
+        if (!this.legacyTablesPresent) return {}; // KDD #25: missing legacy group = no data
+        const rows = this.db
+            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
+            .all(sessionId) as { field: string; value_json: string }[];
+        const out: Record<string, string> = {};
+        for (const r of rows) out[r.field] = r.value_json;
+        return out;
     }
 
     /** #6785 step 8: the unbounded CompressionState field rows (null when
      *  the session has none — legacy sessions read from the column). */
     getStateFields(sessionId: string): Record<string, string> | null {
-        const rows = this.db
-            .prepare("SELECT field, value_json FROM state_fields WHERE session_id = ?")
-            .all(sessionId) as { field: string; value_json: string }[];
-        if (rows.length === 0) return null;
-        const out: Record<string, string> = {};
-        for (const r of rows) out[r.field] = r.value_json;
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data
+        const out = this.readStateFieldRows(sessionId);
+        const keys = Object.keys(out);
+        if (keys.length === 0) return null;
+        this.stateFieldCache.set(sessionId, { ...out });
         return out;
     }
 
@@ -1145,6 +1431,7 @@ export class UnifiedStore {
      *  in depth: after any ingest the column is NULL). null = no orphans
      *  anywhere (callers keep their "null ⇒ skip merge" semantics). */
     getOrphanViews(sessionId: string): Record<string, { one: unknown; full: unknown }> | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data
         const rows = this.db
             .prepare("SELECT block_id, one_json, full_json FROM orphan_blocks WHERE session_id = ?")
             .all(sessionId) as { block_id: string; one_json: string | null; full_json: string }[];
@@ -1194,6 +1481,132 @@ export class UnifiedStore {
         });
     }
 
+    /** #7857 review F3: core-tables-only ingest for instances whose DB has
+     *  no legacy group (egress-plane fresh DBs, schema.ts). Same transaction
+     *  shape as the full path's head — the core `sessions` upsert (byte-for
+     *  byte the same SQL/semantics) plus the row-backed kstate fields
+     *  (session_ext IS a core table) — everything that writes the legacy
+     *  group is skipped instead of crashing. The orphan journal keeps its
+     *  MERGE semantics in the sessions column (the orphan_blocks table is
+     *  legacy; getOrphanViews unions the column, so the data stays
+     *  readable). last_ingested_seq stays NULL: without messages rows the
+     *  delta trust ladder has nothing to vouch for (primeIngestTrust does
+     *  exactly that on a foreign process boundary). */
+    private ingestCoreSessionOnly(
+        s: SessionRow,
+        input: IngestSessionInput,
+        opts?: { completeLog?: boolean; envelopeImport?: boolean },
+    ): boolean {
+        this.db.transaction((): void => {
+            // stored-column ∪ incoming — the applyOrphanBlocks merge minus
+            // the legacy table rows (which cannot exist here).
+            let orphansJson = s.orphansJson ?? null;
+            const col = this.getOrphansJson(s.sessionId);
+            if (col !== null) {
+                const merged: Record<string, unknown> = {};
+                let colParsed: unknown = null;
+                try {
+                    colParsed = JSON.parse(col);
+                } catch { /* corrupt stored journal → start fresh */ }
+                if (colParsed && typeof colParsed === "object") Object.assign(merged, colParsed);
+                if (orphansJson !== null) {
+                    let inc: unknown = null;
+                    try {
+                        inc = JSON.parse(orphansJson);
+                    } catch { /* corrupt incoming → drop it, keep stored */ }
+                    if (inc && typeof inc === "object") Object.assign(merged, inc);
+                }
+                orphansJson = Object.keys(merged).length > 0 ? JSON.stringify(merged) : null;
+            }
+            // #6785 step 8 write side: state_fields is a LEGACY table. In
+            // the 7-table shape the row-backed kstate fields ride the
+            // kstate_json column instead — getStateFields already returns
+            // null here ("missing = no data"), so the load path reads them
+            // back from the column (rows-win-over-column degenerates to the
+            // column, which now carries everything).
+            let kstateJson = s.kstateJson;
+            const stateFields = input.stateFields ?? {};
+            if (Object.keys(stateFields).length > 0) {
+                let col: Record<string, unknown> = {};
+                try {
+                    const parsed = JSON.parse(s.kstateJson || "{}") as unknown;
+                    if (parsed && typeof parsed === "object") col = parsed as Record<string, unknown>;
+                } catch { /* corrupt stored kstate → rebuild from the rows */ }
+                for (const [f, valueJson] of Object.entries(stateFields)) {
+                    try { col[f] = JSON.parse(valueJson); } catch { /* corrupt field → skip it */ }
+                }
+                kstateJson = JSON.stringify(col);
+            }
+            this.db
+                .prepare(
+                    `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
+                       status, created_at, updated_at, next_block_id, next_run_id,
+                       meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq, orphans_json)
+                     VALUES (@sessionId, @parentSessionId, @forkPointSeq, @protocol, @label, @title, @hostTitle, @namespace, @origin,
+                       @status, @createdAt, @updatedAt, @nextBlockId, @nextRunId,
+                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @lastIngestedSeq, @orphansJson)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                       parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
+                       fork_point_seq = CASE WHEN sessions.parent_session_id IS NULL THEN excluded.fork_point_seq ELSE sessions.fork_point_seq END,
+                       protocol = excluded.protocol,
+                       label = excluded.label,
+                       title = excluded.title,
+                       host_title = excluded.host_title,
+                       namespace = excluded.namespace,
+                       origin = excluded.origin,
+                       status = excluded.status,
+                       updated_at = excluded.updated_at,
+                       next_block_id = excluded.next_block_id,
+                       next_run_id = excluded.next_run_id,
+                       meta_json = excluded.meta_json,
+                       -- #7156: identical guard to the full path — an ENVELOPE
+                       -- import must never regress stored lifetime counters.
+                       stats_json = CASE
+                           WHEN @statsGuard = 1
+                                AND json_valid(sessions.stats_json)
+                                AND json_valid(excluded.stats_json)
+                                AND json_extract(excluded.stats_json, '$.requests') IS NOT NULL
+                                AND json_extract(sessions.stats_json, '$.requests')
+                                    >= json_extract(excluded.stats_json, '$.requests')
+                           THEN sessions.stats_json
+                           ELSE excluded.stats_json
+                       END,
+                       metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
+                       kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
+                       tail_json = excluded.tail_json,
+                       last_ingested_seq = excluded.last_ingested_seq,
+                       orphans_json = excluded.orphans_json`,
+                )
+                .run({
+                    sessionId: s.sessionId,
+                    parentSessionId: s.parentSessionId ?? null,
+                    forkPointSeq: s.forkPointSeq ?? null,
+                    protocol: s.protocol ?? null,
+                    label: s.label ?? null,
+                    title: s.title ?? null,
+                    hostTitle: s.hostTitle ?? null,
+                    namespace: s.namespace ?? "proxy",
+                    origin: s.origin ?? null,
+                    status: s.status ?? "active",
+                    createdAt: s.createdAt,
+                    updatedAt: s.updatedAt,
+                    nextBlockId: s.nextBlockId,
+                    nextRunId: s.nextRunId,
+                    metaJson: s.metaJson,
+                    statsJson: s.statsJson,
+                    metadataJson: s.metadataJson,
+                    kstateJson,
+                    tailJson: s.tailJson,
+                    statsGuard: opts?.envelopeImport === true ? 1 : 0,
+                    lastIngestedSeq: null,
+                    orphansJson,
+                });
+
+            // #9438: the bounded constants ride the same tx (7-table shape).
+            this.applyKstateConstants(s, input, opts);
+        });
+        return true;
+    }
     /** Ingests one session plan as a single transaction. Full path (no
      *  `delta`): identity-based absolute-seq remap of every plan row; the
      *  watermark becomes the abs seq backing the plan's LAST tail message
@@ -1228,14 +1641,56 @@ export class UnifiedStore {
      *  foreign writer's partial counts). Organic saves pass the flag off and
      *  keep the authoritative-set discipline.
      */
+
+    /** Steady-state saves re-send the SAME ref array. Reading it back
+     *  (103k rows on a long session) and diffing it in JS was the last
+     *  per-save stall (~600 ms). The applied state is memoized as
+     *  (digest of the incoming set, stamp = count:max(ord) of the table);
+     *  when the DB still shows the memoized stamp and the incoming digest
+     *  matches, the reconcile is provably a no-op and is skipped whole. */
+    private refsSyncMemo = new Map<string, { digest: string; stamp: string }>();
+
+    /** The last state_fields map this process wrote or observed for a
+     *  session. The change check in applyStateFields otherwise re-reads every
+     *  field row on each save — a long session carries multi-megabyte
+     *  tsStamps/lastPassIds rows there, so the read alone cost ~150 ms per
+     *  save to discover that nothing had changed. Invalidated wherever the
+     *  rows are deleted, and dropped after a rolled-back ingest so the next
+     *  save re-reads instead of diffing against a snapshot that never
+     *  committed. */
+    private stateFieldCache = new Map<string, Record<string, string>>();
+
+    /** Retired-row count per session, recorded by the last ingest —
+     *  a change means a covered id's live span may have moved, so the
+     *  steady-state shortcut must not apply. */
+    private retiredCountMemo = new Map<string, number>();
+
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; forkBirth?: boolean },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
-        const ok = this.db.transaction((): boolean => {
+        if (!this.legacyTablesPresent) {
+            // KDD #25 WRITE side (#7857 review F3): an egress-plane fresh DB
+            // does not create the legacy group (messages, content, blocks,
+            // refs, dead_refs, orphan_blocks, conversations,
+            // message_media — schema.ts STORAGE_DDL_V1_LEGACY), and the read
+            // getters already treat "missing = no data" (:1227/:1242/…).
+            // The write path must too: a session whose egress authority is
+            // never armed (e.g. served while the egress plane gate is off)
+            // keeps the legacy ingest path, and its first `no such table: messages`
+            // rolled back the WHOLE ingest transaction — including the core
+            // `sessions` upsert — so the metadata row (pluginAgent, title)
+            // was lost permanently in pure-sqlite mode and every subsequent
+            // save re-crashed (the #7857 gate opencode lane-claim red). Core
+            // tables only; the legacy projection is simply absent for these
+            // sessions (their history is not projected anywhere else —
+            // non-armed sessions have no egress op log either).
+            return this.ingestCoreSessionOnly(s, input, opts);
+        }
+        const runIngest = (): boolean => this.db.transaction((): boolean => {
             let messages: MessageRow[];
             let watermark: number | null;
             if (reanchor) {
@@ -1361,7 +1816,7 @@ export class UnifiedStore {
                 messages = full.messages;
                 watermark = full.watermark;
                 // #3285: authoritative-set discipline for messages — same as
-                // blocks / refs / dead_refs / ccr_entries below, but ONLY when
+                // blocks / refs / dead_refs below, but ONLY when
                 // completeLog says the plan IS the whole log (the raw tail).
                 // Envelope-only plans are pruned renders (bounded folded view,
                 // #2960 ⑤; folded-resident re-renders, persist ②a caveat), and
@@ -1446,10 +1901,10 @@ export class UnifiedStore {
                 .prepare(
                     `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
                        status, created_at, updated_at, next_block_id, next_run_id,
-                       meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json)
+                       meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq, orphans_json)
                      VALUES (@sessionId, @parentSessionId, @forkPointSeq, @protocol, @label, @title, @hostTitle, @namespace, @origin,
                        @status, @createdAt, @updatedAt, @nextBlockId, @nextRunId,
-                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @ccrJson, @lastIngestedSeq, @orphansJson)
+                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @lastIngestedSeq, @orphansJson)
                      ON CONFLICT(session_id) DO UPDATE SET
                        parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
                        fork_point_seq = CASE WHEN sessions.parent_session_id IS NULL THEN excluded.fork_point_seq ELSE sessions.fork_point_seq END,
@@ -1486,7 +1941,6 @@ export class UnifiedStore {
                        metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
                        kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
                        tail_json = excluded.tail_json,
-                       ccr_json = CASE WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
                        last_ingested_seq = excluded.last_ingested_seq,
                        -- #6780: no same-value skip here (or for the #6325 columns): an unchanged
                        -- OVERFLOW blob (a JSON column big enough to spill onto overflow pages) is
@@ -1515,7 +1969,6 @@ export class UnifiedStore {
                     metadataJson: s.metadataJson,
                     kstateJson: s.kstateJson,
                     tailJson: s.tailJson,
-                    ccrJson: s.ccrJson,
                     statsGuard: opts?.envelopeImport === true ? 1 : 0,
                     lastIngestedSeq: watermark,
                     // #4216/#4242: orphan journal rides the normal upsert with
@@ -1527,6 +1980,10 @@ export class UnifiedStore {
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
             this.applyStateFields(s.sessionId, input.stateFields ?? {});
+
+            // #9438: the bounded constants ride the same tx for egress-on
+            // plans (the fold-time write stays authoritative — see planIngest).
+            this.applyKstateConstants(s, input, opts);
 
             // Identity index (#2960 R2.1): claim (namespace, conversation_id)
             // → session_id. ON CONFLICT DO NOTHING — first claimant wins; while
@@ -1594,14 +2051,14 @@ export class UnifiedStore {
                 start_ref: number | null; end_ref: number | null; tier: number;
                 summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
                 active: number; created_at: number; covered_hash: string; payload_json: string;
-                summary_bytes: Buffer | null; start_msgid: string | null; end_msgid: string | null;
+                summary_bytes: Buffer | null;
             };
             const storedBlocks = new Map<string, StoredBlockRow>();
             for (const row of this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
-                    "summary_bytes, start_msgid, end_msgid " +
+                    "summary_bytes " +
                     "FROM blocks WHERE session_id = ?",
                 )
                 .all(s.sessionId) as StoredBlockRow[]) {
@@ -1639,8 +2096,81 @@ export class UnifiedStore {
             // sentinel — a [0,0] would read back as a REAL claim over seq 0
             // and suppress the seq-0 message (PR #4725 N1); -1 keeps the
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
+            let egressOn = false;
+            {
+                // #9072-A3: egress authority is an identity flag. Empty/absent
+                // metadata is a legitimate legacy state (the latch is not set
+                // yet) → not egress-on. But NON-EMPTY metadata that fails to
+                // parse is CORRUPTION: reading it as "not egress-on" would
+                // silently skip the egress block-ledger gate below (:2380) and
+                // corrupt the ledger. Fail loud instead — rule 0: an identity
+                // flag is never silently downgraded. (Mirrors the authoritative
+                // isEgressOnSession gate, which treats null/"" as "{}".)
+                const mdText = (s.metadataJson ?? "").trim();
+                if (mdText !== "") {
+                    let md: unknown;
+                    try {
+                        md = JSON.parse(mdText);
+                    } catch (err) {
+                        throw new Error(`[storage] session ${s.sessionId}: metadataJson is corrupt — cannot decide egress authority, refusing to silently downgrade (#9072-A3): ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                    // #9072-A3: a non-object JSON (null / array / number /
+                    // string) parses but is not a metadata map — reading it
+                    // would yield undefined and silently downgrade the identity
+                    // flag. Require a real object (rule 0).
+                    if (typeof md !== "object" || md === null || Array.isArray(md)) {
+                        throw new Error(`[storage] session ${s.sessionId}: metadataJson is not a JSON object — cannot decide egress authority, refusing to silently downgrade (#9072-A3): ${mdText.slice(0, 80)}`);
+                    }
+                    egressOn = (md as Record<string, unknown>)["egressAuthority"] === true;
+                }
+            }
+            // Steady-state detection — every incoming block is the
+            // stored row, byte for byte. Then nothing below can produce a
+            // write: the coverage span queries (40-50k covered ids on a long
+            // session, 400-600 ms) and the per-block re-stamp loop are both
+            // pure overhead. Compared here (one memcmp per block) instead of
+            // after the fact, because the span work runs BEFORE the loop.
+            let blocksUnchanged = !skipIncomingBlocks && storedBlocks.size === input.blocks.length;
+            if (blocksUnchanged) {
+                for (const b of input.blocks) {
+                    const ex = storedBlocks.get(b.blockId);
+                    if (
+                        !ex ||
+                        ex.ord !== b.ord ||
+                        ex.tier !== b.tier ||
+                        ex.summary_hash !== b.summaryHash ||
+                        (ex.one_hash ?? null) !== (b.oneHash ?? null) ||
+                        ex.active !== (b.active ? 1 : 0) ||
+                        ex.created_at !== b.createdAt ||
+                        ex.covered_hash !== b.coveredHash ||
+                        ex.payload_json !== b.payloadJson ||
+                        (ex.supersedes_block_id ?? null) !== (b.supersedesBlockId ?? null) ||
+                        (ex.start_ref ?? null) !== (b.startRef ?? null) ||
+                        (ex.end_ref ?? null) !== (b.endRef ?? null)
+                    ) {
+                        blocksUnchanged = false;
+                        break;
+                    }
+                }
+            }
+            // #4801 guard: a retirement re-demotes covered ids (the stored
+            // bound may no longer be the live one), so any change in the
+            // retired-row count since the last ingest forces the exact path.
+            if (blocksUnchanged) {
+                const retiredRow = this.db
+                    .prepare("SELECT COUNT(*) AS c FROM messages WHERE session_id = ? AND retired_at IS NOT NULL")
+                    .get(s.sessionId) as { c: number };
+                const retiredCount = Number(retiredRow.c);
+                if (this.retiredCountMemo.get(s.sessionId) !== retiredCount) blocksUnchanged = false;
+                this.retiredCountMemo.set(s.sessionId, retiredCount);
+            }
+            // The span map is read ONLY by boundsForCovered — the
+            // non-egress path. An egress-on session binds its bounds to the
+            // flow view instead, so resolving every covered id through
+            // point queries on the 100k-row transcript was dead work on
+            // every save (the single largest per-save cost, 400-600 ms).
             const seqSpanById = new Map<string, [number, number]>();
-            if (!skipIncomingBlocks && input.blocks.length > 0) {
+            if (!egressOn && !blocksUnchanged && !skipIncomingBlocks && input.blocks.length > 0) {
                 // point query over the covered ids only (PR #4725 N3): a
                 // full-session scan per save taxed every session with blocks.
                 const wanted = new Set<string>();
@@ -1688,46 +2218,23 @@ export class UnifiedStore {
                 } catch { /* malformed payload: keep the no-claim sentinel */ }
                 return hi < 0 ? [-1, -1] : [lo, hi];
             };
-            // #7439-2: msgid coordinates — ONE-TIME alignment with the egress
-            // flow view, zero joins thereafter. Only sessions the flow has
-            // recorded have coordinates (every other session stays NULL). The
-            // view (bounded egress_state serving read) is read LAZILY and only
-            // when some block actually needs (re-)stamping — steady-state
-            // saves never pay it. A corrupt/absent flow degrades to NULL
-            // (summary_bytes carries the read); it must never fail the save.
-            let egressPos: Map<string, number> | null = null;
-            const msgidBoundsForCovered = (payloadJson: string): [string | null, string | null] => {
-                if (egressPos === null) {
-                    try {
-                        // #7574: coordinates come from the op log only while
-                        // the plane is ON (see snapPinLiveIds).
-                        egressPos = featureEnabled("egressPlane")
-                            ? new Map(this.snapEgressPinLiveIds(s.sessionId).map((id, i) => [id, i] as const))
-                            : new Map();
-                    } catch {
-                        egressPos = new Map();
-                    }
-                }
-                let lo = -1;
-                let hi = -1;
-                let loId: string | null = null;
-                let hiId: string | null = null;
-                try {
-                    const cov = JSON.parse(payloadJson) as { effectiveMessageIds?: string[]; directMessageIds?: string[] };
-                    for (const id of [...(cov.effectiveMessageIds ?? []), ...(cov.directMessageIds ?? [])]) {
-                        const p = egressPos.get(id);
-                        if (p === undefined) continue;
-                        if (lo < 0 || p < lo) { lo = p; loId = id; }
-                        if (hi < 0 || p > hi) { hi = p; hiId = id; }
-                    }
-                } catch { /* malformed payload: keep the no-claim sentinel */ }
-                return hi < 0 ? [null, null] : [loId, hiId];
-            };
+            // #9120: the msgid coordinate lane is RETIRED. Block coverage is
+            // the kernel's own multi-interval proof (CompressionBlock.
+            // coveredRanges), carried verbatim in payloadJson and in the
+            // egress block ledger — no egress-view read, no per-id resolution
+            // on every save (the old lane read the whole flow view once and
+            // point-looked-up every covered id to derive start_msgid /
+            // end_msgid; the rid IS the address on this plane, #9013).
             const blocksUpsert = this.db.prepare(
+                // #9120: start_msgid/end_msgid are RETIRED (the msgid coverage
+                // lane is gone — coverage is the kernel's coveredRanges in
+                // payload_json). The columns stay in the DDL (no migration)
+                // but are no longer written: new rows carry NULL, existing
+                // rows keep stale values that nothing reads.
                 `INSERT INTO blocks (block_id, session_id, ord, start_seq, end_seq, start_ref, end_ref, tier,
                    summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json,
-                   summary_bytes, start_msgid, end_msgid)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   summary_bytes)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                   ON CONFLICT(session_id, block_id) DO UPDATE SET
                     ord = excluded.ord,
                     start_seq = CASE WHEN excluded.start_seq >= 0 THEN excluded.start_seq ELSE blocks.start_seq END,
@@ -1737,17 +2244,41 @@ export class UnifiedStore {
                     supersedes_block_id = excluded.supersedes_block_id, active = excluded.active,
                     created_at = excluded.created_at, covered_hash = excluded.covered_hash,
                     payload_json = excluded.payload_json,
-                    summary_bytes = COALESCE(excluded.summary_bytes, blocks.summary_bytes),
-                    start_msgid = COALESCE(excluded.start_msgid, blocks.start_msgid),
-                    end_msgid = COALESCE(excluded.end_msgid, blocks.end_msgid)`,
+                    summary_bytes = COALESCE(excluded.summary_bytes, blocks.summary_bytes)`,
             );
-            // #7577: collect the transcript-resolved coordinates per block so
-            // the egress block recorder (below) can build self-contained
-            // snapshots without re-reading the egress flow view.
-            const blockCoords = new Map<string, { startSeq: number; endSeq: number; startMsgid: string | null; endMsgid: string | null }>();
             for (const b of input.blocks) {
                 if (skipIncomingBlocks) continue;
-                const [bStartSeq, bEndSeq] = boundsForCovered(b.payloadJson);
+                const unchangedRow = blocksUnchanged ? storedBlocks.get(b.blockId) : undefined;
+                if (unchangedRow) {
+                    // Nothing to re-stamp (see blocksUnchanged): the stored
+                    // row IS the resolved one — the per-block equality check
+                    // below would skip the write anyway.
+                    continue;
+                }
+                let bStartSeq: number;
+                let bEndSeq: number;
+                if (egressOn) {
+                    // Proven (kernel-attested, 1-based flow space): a flow fold D's its
+                    // covered ids in the SAME turn, so the flow read cannot see them; the
+                    // kernel's own attested bound is the exact one. A block without
+                    // attested bounds gets the honest no-claim sentinel. The flow-view
+                    // bridge is retired (2026-12-21, owner ruling: egress-on does not
+                    // support pre-arm/legacy sessions; off-to-on auto-migration is a
+                    // separate future feature, not this bridge).
+                    const ps = b.provenStartSeq;
+                    const pe = b.provenEndSeq;
+                    const provenOk = typeof ps === "number" && typeof pe === "number"
+                        && ps >= 1 && pe >= ps;
+                    if (provenOk) {
+                        bStartSeq = ps;
+                        bEndSeq = pe;
+                    } else {
+                        bStartSeq = -1;
+                        bEndSeq = -1;
+                    }
+                } else {
+                    [bStartSeq, bEndSeq] = boundsForCovered(b.payloadJson);
+                }
                 // #5744: steady-state saves re-send every block byte-identical.
                 // When the effective post-upsert row equals the stored row the
                 // whole write (and its CAS bump/release dance, which nets to
@@ -1755,21 +2286,11 @@ export class UnifiedStore {
                 // per unchanged block. #4608 bound preservation makes "the
                 // incoming -1 keeps the stored value" part of the equality.
                 const ex = storedBlocks.get(b.blockId);
-                // #7439-2 self-contained columns: a row already stamped with
-                // UNCHANGED coverage carries its stored values forward (no
-                // view read, no rewrite); anything else is (re-)computed.
-                const selfContainedStale = ex !== undefined && ex.payload_json === b.payloadJson
-                    && ex.summary_bytes !== null && ex.start_msgid !== null && ex.end_msgid !== null;
-                let bStartMsgid: string | null;
-                let bEndMsgid: string | null;
-                if (selfContainedStale) {
-                    bStartMsgid = ex.start_msgid;
-                    bEndMsgid = ex.end_msgid;
-                } else {
-                    [bStartMsgid, bEndMsgid] = msgidBoundsForCovered(b.payloadJson);
-                }
-                blockCoords.set(b.blockId, { startSeq: bStartSeq, endSeq: bEndSeq, startMsgid: bStartMsgid, endMsgid: bEndMsgid });
-                const incomingSummaryBytes = b.summaryBytes ?? b.summary;
+                // b.summary is a LAZY getter (LazyBlockContents) —
+                // materializing 118 MB of summaries just to compare them was
+                // the block loop's cost. Nothing below compares the text any
+                // more (summary_hash is its content address), so the bytes are
+                // only materialized on the write path.
                 if (ex &&
                     ex.ord === b.ord &&
                     (bStartSeq < 0 || bStartSeq === ex.start_seq) &&
@@ -1784,11 +2305,13 @@ export class UnifiedStore {
                     ex.created_at === b.createdAt &&
                     ex.covered_hash === b.coveredHash &&
                     ex.payload_json === b.payloadJson &&
-                    (ex.summary_bytes === null ? null : Buffer.from(ex.summary_bytes).toString("utf8")) === incomingSummaryBytes &&
-                    (ex.start_msgid ?? null) === bStartMsgid &&
-                    (ex.end_msgid ?? null) === bEndMsgid) {
+                    // summary_hash is the content address of these bytes (putContent
+                    // hashes them), so a matching hash already proves equality — decoding
+                    // 118 MB of stored summary text per save was the block phase's cost.
+                    ex.summary_bytes !== null) {
                     continue;
                 }
+                const incomingSummaryBytes = b.summaryBytes ?? b.summary;
                 const summaryHash = this.putContent(b.summary, b.summaryHash);
                 const oneHash = b.one === null ? null : this.putContent(b.one, b.oneHash ?? undefined);
                 // Re-ingest of the same block id replaces the row (dry-run
@@ -1803,7 +2326,7 @@ export class UnifiedStore {
                 // against the +1 bump and cannot reach zero while the row
                 // itself holds the reference.
                 // Re-saves bind the TRANSCRIPT-resolved bounds, never the
-                // plan-local b.startSeq/endSeq: those are positions in THIS
+                // plan-local block bounds: those are positions in THIS
                 // plan's log, and once a covered id's old generation is
                 // tombstoned (an in-place edit lands the new one past
                 // max(seq)) they no longer coincide with absolute seqs —
@@ -1826,8 +2349,6 @@ export class UnifiedStore {
                     b.coveredHash,
                     b.payloadJson,
                     incomingSummaryBytes,
-                    bStartMsgid,
-                    bEndMsgid,
                 );
                 if (ex) {
                     if (ex.summary_hash === summaryHash) this.releaseContent(summaryHash);
@@ -1839,44 +2360,87 @@ export class UnifiedStore {
                 }
             }
 
-            // #7577: EGRESS BLOCK LIFECYCLE LOG — record the block set for
-            // egress-on sessions (dual clocks: the block table numbers itself;
-            // each row carries the flow watermark pointer). Snapshots are
-            // built from the incoming blocks + the transcript-resolved
-            // coordinates collected above. Gated on the egress-on latch (set
-            // by resolveEgressAuthority) AND a non-envelope save (envelope
-            // imports preserve the stored lineage — the block flow is not
-            // updated for them). A live block leaving the set emits a terminal
-            // reaped U (D6), not a DELETE + orphan_blocks copy.
-            if (!skipIncomingBlocks) {
-                let egressOn = false;
-                try {
-                    const meta = JSON.parse(s.metadataJson) as Record<string, unknown>;
-                    egressOn = meta["egressAuthority"] === true;
-                } catch { /* metadataJson parse failure → not egress-on */ }
+            // #7577: EGRESS BLOCK LIFECYCLE LOG on the unified-index leg.
+            // Egress-on sessions normally record their block ledger inside
+            // recordEgressTurn (see egress-lane-io.ts); this path covers
+            // unified ingest that still runs while the egress latch is set
+            // (notably a plane rollback), so both recorders must emit the
+            // same full snapshot shape. Dual clocks remain: the block table
+            // numbers itself and every row carries the flow watermark pointer.
+            // Snapshots are built from the incoming blocks plus the
+            // transcript-resolved coordinates collected above. Gated on the
+            // egress-on latch AND a non-envelope save (envelope imports
+            // preserve the stored lineage). A live block leaving the set emits
+            // a terminal reaped U (D6), not a DELETE + orphan_blocks copy.
+            // #9658: forkBirth — a fork's birth ingest must NOT reconcile the
+            // egress block ledger. egressForkAtOpSeq copied the block tables
+            // VERBATIM (INSERT...SELECT) before this ingest runs; the twin
+            // recorder below re-derives block ops from the incoming birth state
+            // and would D-reap copied blocks the birth state doesn't carry, or
+            // U-them whenever the birth serialization differs from the copied
+            // snapshot. forkBirth skips the reconcile; the copied ledger stands.
+            if (!skipIncomingBlocks && !blocksUnchanged && !opts?.forkBirth) {
                 if (egressOn) {
+                    // 2026-12-04 (#8242, owner ruling: coords computed ONCE at
+                    // birth) — twin of the egress-leg carry-forward
+                    // (ledgerEgressBlocks): an existing block CARRIES its
+                    // stored coords forward. The covered rids are one-shot —
+                    // the first turn after a fold they D-retire and leave the
+                    // flow view, so re-resolving every turn collapses the
+                    // coords to 0/0, emits a spurious U per turn, and
+                    // clobbers the stored birth coords. Only a brand-new
+                    // block (I) uses the resolved cascade.
+                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const currentBlocks = new Map<string, EgressBlockSnapshot>();
                     for (const b of input.blocks) {
-                        const coords = blockCoords.get(b.blockId);
-                        if (!coords) continue;
+                        const carried = prevBlocks.get(b.blockId);
+                        let kernelBlock: CompressionBlock | null = null;
+                        try {
+                            kernelBlock = b.payloadJson ? JSON.parse(b.payloadJson) as CompressionBlock : null;
+                        } catch {
+                            kernelBlock = null;
+                        }
+                        // #9120: coverage is the kernel's multi-interval proof
+                        // (coveredRanges). An existing block CARRIES its birth
+                        // ranges forward (#8242 — the fold's covered ids D-retire
+                        // in the same turn, so re-resolution is impossible and
+                        // wrong); a brand-new block reads the ranges off the
+                        // incoming kernel block. No egress-view read, no msgid
+                        // coordinates — the rid IS the address (#9013).
+                        const coveredRanges = carried !== undefined && !carried.reaped
+                            ? carried.coveredRanges
+                            : kernelBlock !== null ? coveredRangesOf(kernelBlock) : [];
                         currentBlocks.set(b.blockId, {
                             tier: b.tier,
-                            startMsgid: coords.startMsgid,
-                            startSeq: coords.startSeq,
-                            endMsgid: coords.endMsgid,
-                            endSeq: coords.endSeq,
+                            coveredRanges,
                             supersedesBlockId: b.supersedesBlockId,
                             active: b.active,
                             reaped: false,
                             one: b.one,
                             full: b.summary,
+                            summaryText: typeof kernelBlock?.summary === "string" ? kernelBlock.summary : null,
+                            runId: typeof kernelBlock?.runId === "string" ? kernelBlock.runId : null,
+                            effectiveMessageIds: Array.isArray(kernelBlock?.effectiveMessageIds) ? [...kernelBlock.effectiveMessageIds] : null,
+                            directMessageIds: Array.isArray(kernelBlock?.directMessageIds) ? [...kernelBlock.directMessageIds] : null,
+                            directBlockIds: Array.isArray(kernelBlock?.directBlockIds) ? [...kernelBlock.directBlockIds] : null,
+                            compressedTokens: typeof kernelBlock?.compressedTokens === "number" ? kernelBlock.compressedTokens : null,
+                            createdAt: typeof kernelBlock?.createdAt === "number" ? kernelBlock.createdAt : null,
+                            survivedCount: typeof kernelBlock?.survivedCount === "number" ? kernelBlock.survivedCount : null,
+                            generation: null,
+                            expanded: kernelBlock?.expanded === true ? true : null,
+                            block: kernelBlock,
                         });
                     }
-                    const prevBlocks = this.egressBlockView(s.sessionId);
                     const blockOps = diffBlockSet(prevBlocks, currentBlocks);
                     if (blockOps.length > 0) {
-                        const kstateResidual = serializeKstateResidualFromKstateJson(s.kstateJson);
-                        this.egressBlockAppendOps(s.sessionId, blockOps, kstateResidual, Date.now());
+                        // #9151 follow-up: the block-table kstate_json column
+                        // is a WRITE-ONLY historical snapshot. This ingest twin
+                        // holds only the SessionRow (whose kstate column the
+                        // egress-on ingest gate has emptied), so no residual is
+                        // available here — the fold path (egress-record.ts
+                        // computeFoldBlockPlan, with the in-memory state) writes
+                        // the real snapshot. Best-effort "{}" for this mirror.
+                        this.egressBlockAppendOps(s.sessionId, blockOps, "{}", Date.now());
                     }
                 }
             }
@@ -1923,6 +2487,22 @@ export class UnifiedStore {
             // mid-batch and rolls the whole ingest back. If a future producer
             // can reorder survivors upward, add a delete-all fallback around
             // the write phase below.
+            const refsParts: string[] = new Array(input.refs.length);
+            let refsMaxOrd = -1;
+            for (let i = 0; i < input.refs.length; i++) {
+                const r = input.refs[i];
+                if (r.ord > refsMaxOrd) refsMaxOrd = r.ord;
+                refsParts[i] = r.ord + "\u0000" + r.rawId + "\u0000" + r.ref + "\u0000" + (r.refNum ?? "");
+            }
+            const refsDigest = sha256Hex(refsParts.join("\u0001"));
+            const refsStampRow = this.db
+                .prepare("SELECT COUNT(*) AS c, COALESCE(MAX(ord), -1) AS m FROM refs WHERE session_id = ?")
+                .get(s.sessionId) as { c: number; m: number };
+            const refsStamp = Number(refsStampRow.c) + ":" + Number(refsStampRow.m);
+            const refsMemo = this.refsSyncMemo.get(s.sessionId);
+            const refsUnchanged =
+                refsMemo !== undefined && refsMemo.digest === refsDigest && refsMemo.stamp === refsStamp;
+            if (!refsUnchanged) {
             const oldRefs = new Map<string, { ord: number; ref: string; refNum: number | null }>();
             for (const row of this.db
                 .prepare("SELECT raw_id, ord, ref, ref_num FROM refs WHERE session_id = ?")
@@ -1967,64 +2547,28 @@ export class UnifiedStore {
                         .run(...params);
                 }
             }
+            this.refsSyncMemo.set(s.sessionId, {
+                digest: refsDigest,
+                stamp: input.refs.length + ":" + refsMaxOrd,
+            });
+            if (this.refsSyncMemo.size > 128) {
+                const oldest = this.refsSyncMemo.keys().next();
+                if (!oldest.done) this.refsSyncMemo.delete(oldest.value);
+            }
+            }
 
-            // ccr_entries: the content store is a map whose keys can be
-            // dropped — the final state must be EXACTLY the incoming set.
-            // #5744: steady state no longer pays DELETE-all + re-INSERT-all
-            // (which also destroyed and recreated every CAS blob via
-            // release-to-zero each save). Unchanged entries (same key → same
-            // ord AND same content hash) are skipped entirely — no CAS
-            // round-trips. Changed/absent rows are deleted FIRST (frees their
-            // PK ords so renumbered swaps cannot collide), their old hashes
-            // released while nothing references them anymore (#4242
-            // redirect-then-release), then the changed+new entries are
-            // put+inserted.
-            const incomingCcr = new Map<string, CcrEntryRow>();
-            for (const e of input.ccrEntries) incomingCcr.set(e.key, e);
-            const storedCcr = this.db
-                .prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ?")
-                .all(s.sessionId) as Array<{ ord: number; ccr_key: string; content_hash: string; orig_hash: string | null }>;
-            const changedCcrKeys: string[] = [];
-            const unchangedCcrKeys = new Set<string>();
-            const releasedOldCcrHashes: string[] = [];
-            for (const row of storedCcr) {
-                const inc = incomingCcr.get(row.ccr_key);
-                if (!inc) {
-                    changedCcrKeys.push(row.ccr_key);
-                    releasedOldCcrHashes.push(row.content_hash);
-                    if (row.orig_hash !== null) releasedOldCcrHashes.push(row.orig_hash);
-                    continue;
-                }
-                // #6785 step 6: the orig half joins the unchanged test — a
-                // pre-step-6 row (orig NULL) or an archived-restore row
-                // re-puts its original on the next save and self-heals.
-                if (row.ord !== inc.ord || row.content_hash !== inc.contentHash || row.orig_hash !== inc.origHash) {
-                    changedCcrKeys.push(row.ccr_key);
-                    releasedOldCcrHashes.push(row.content_hash);
-                    if (row.orig_hash !== null) releasedOldCcrHashes.push(row.orig_hash);
-                } else {
-                    unchangedCcrKeys.add(row.ccr_key);
-                }
-            }
-            if (changedCcrKeys.length > 0) {
-                for (let i = 0; i < changedCcrKeys.length; i += SEQ_SPAN_QUERY_BATCH) {
-                    const keys = changedCcrKeys.slice(i, i + SEQ_SPAN_QUERY_BATCH);
-                    this.db
-                        .prepare(`DELETE FROM ccr_entries WHERE session_id = ? AND ccr_key IN (${keys.map(() => "?").join(", ")})`)
-                        .run(s.sessionId, ...keys);
-                }
-            }
-            for (const hash of releasedOldCcrHashes) this.releaseContent(hash);
-            for (const e of input.ccrEntries) {
-                if (unchangedCcrKeys.has(e.key)) continue;
-                const hash = this.putContent(e.content, e.contentHash);
-                const orig = e.origContent === null ? null : this.putContent(e.origContent, e.origHash ?? undefined);
-                this.db
-                    .prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)")
-                    .run(s.sessionId, e.ord, e.key, hash, orig);
-            }
             return true;
         });
+        let ok = false;
+        try {
+            ok = runIngest();
+        } finally {
+            // A throw rolls the transaction back but skips the explicit
+            // `ok === false` cleanup, leaving the cache holding values the
+            // database no longer has; the next successful save would then
+            // skip writing them.
+            if (!ok) this.stateFieldCache.delete(s.sessionId);
+        }
         if (ok) this.maybeCheckpointWal();
         return ok;
     }
@@ -2124,16 +2668,15 @@ export class UnifiedStore {
             const live = this.snapPinLiveIds(sid);
             const known = new Set(live);
             const seqs = opts?.seqs ?? null;
-            // Two cursors (egress-state.nextSeqs semantics): op_seq orders
-            // EVERY row (B/I/D/U) and is the seqs-carrier guard; log_seq
-            // numbers I rows only and is never reused across folds (D rows
-            // keep their log_seq gone). The message frontier is the highest
-            // number EVER ISSUED — MAX(log_seq) over the rows, falling back
-            // to the newest base's highWater once a compaction physically
-            // removed the I rows it subsumes (#7574 leaves only the B row —
-            // the exact rule nextSeqs applies, egressMessageHighWater).
-            // live.length understates it after any fold, so derive positions
-            // from it, not the live view (discussions/7591 review L1:
+            // Single cursor (egress-state.nextSeqs semantics): op_seq orders
+            // EVERY row (I/D/U) as a dense op page and is the seqs-carrier
+            // guard; it is NOT a message number. The message number is the
+            // row's rid, issued once (MAX(rid) over the WHOLE flow, retired
+            // rows included) and never re-issued across folds. The message
+            // frontier is that highest number EVER ISSUED — the exact rule
+            // nextSeqs applies (egressMessageHighWater). live.length
+            // understates it after any fold, so derive positions from it,
+            // not the live view (discussions/7591 review L1:
             // bookkeeping-only, but the persisted witness must stay truthful).
             // NOTE (review L2): the arm turn itself — runStage0 runs in the
             // lane BEFORE the egress flag is latched to the sessions row —
@@ -2268,22 +2811,17 @@ export class UnifiedStore {
         return rows.map((r) => r.msg_id);
     }
 
-    /** #7474 P2 (ruling 7439): the pin ledger of an egress-on session lives
-     *  in the op log — egress_state is the compaction-bounded serving read, and
-     *  these sessions stop growing the messages projection entirely, so the
-     *  messages-row read would freeze at the arm turn. Order = log_seq = view
-     *  order (the pin's 0-based index ⇔ position contract); the constant system
-     *  row is not part of the msgid ledger. */
-    snapEgressPinLiveIds(sid: string): string[] {
-        const view = egressStateRead(this.db, sid);
-        return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map((r) => r.msgid);
-    }
+    /* #9120: snapEgressPinLiveIds RETIRED — its only caller was the msgid
+     * coverage lane (msgidBoundsForCovered), gone with #9120. The pin ledger
+     * read below (snapPinLiveIds) inlines the same view lookup itself. */
 
     /** #7474 P2 (ruling 7439): ONE pin-ledger entry for both storage
      *  authorities — the egress op log when the session has one, the messages
-     *  rows otherwise (identical output for every non-egress session). A
-     *  corrupt op log degrades to the messages ledger: the tail-overlap check
-     *  then mismatches and takes the full signal — never a reject.
+     *  rows otherwise (identical output for every non-egress session). An
+     *  EMPTY/absent op log falls through to the messages ledger (legitimate);
+     *  a CORRUPT op log that even the rebuild could not recover from propagates
+     *  instead of degrading (#9072-A11 — a stale/wrong pin source risks tag
+     *  drift, and the old "never a reject" fallback hid the corruption).
      *
      *  #7574: the op log is the ledger only while the plane is ON for this
      *  install. Once it is switched off nothing maintains the log, while the
@@ -2292,14 +2830,14 @@ export class UnifiedStore {
      *  from a view frozen at the switch. Off = the messages ledger, exactly
      *  as on an install that never ran the plane. */
     snapPinLiveIds(sid: string): string[] {
-        if (featureEnabled("egressPlane")) {
-            try {
-                const view = egressStateRead(this.db, sid);
-                if (view.length > 0) {
-                    return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map((r) => r.msgid);
-                }
-            } catch {
-                // EgressStateCorruptError — degrade to the messages ledger below.
+        if (egressPlaneGateOn()) {
+            // #9072-A11: a CORRUPT op log propagates — it must NOT silently
+            // degrade to the messages ledger (the old "never a reject" fallback
+            // hid the corruption and risked tag drift). The legitimate empty/
+            // no-flow case (view.length === 0) falls through below, not a catch.
+            const view = egressStateRead(this.db, sid);
+            if (view.length > 0) {
+                return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
             }
         }
         return this.snapMsgIdLiveIds(sid);
@@ -2332,7 +2870,7 @@ export class UnifiedStore {
      *  Read / clear / list stay dual-carrier (a superset, always correct). */
     snapR3Latch(sid: string): void {
         try {
-            if (featureEnabled("egressPlane")) {
+            if (egressPlaneGateOn()) {
                 snapR3LatchWriteOnSession(this.db, sid, Date.now());
             } else {
                 // egressPlane off → legacy l1 carrier, byte-identical to
@@ -2408,14 +2946,94 @@ export class UnifiedStore {
 
 
     /** #6785 perf (proposal discussions/7398): EGRESS STATE LOG — op-log
-     *  outbound view. The four methods below are the store surface over
-     *  src/storage/egress-state.ts (dual table: bounded state + total flow).
-     *  Corruption throws EgressStateCorruptError — callers degrade the whole
-     *  session to the legacy full path (never a partial view). */
-    /** Record one turn (guarded, validated, appended, compacted — one
-     *  transaction; src/storage/egress-state.ts egressAppendTurn). */
+     *  outbound view. The methods below are the store surface over
+     *  src/storage/egress-state.ts (dual table: materialized live state +
+     *  total append-only flow, 7773). Corruption throws EgressStateCorruptError
+     *  — callers degrade the whole session per the ladder (never a partial
+     *  view). */
+    /** Record one turn (guarded, validated, appended, applied to the live
+     *  view — one transaction; src/storage/egress-state.ts egressAppendTurn). */
     egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number): EgressViewRow[] {
         return egressAppendTurn(this.db, sessionId, ops, nowMs, { baseSeq });
+    }
+
+    /** Fold write (discussions/8312): the message batch AND the block batch
+      *  in ONE transaction — either both commit or neither does. Same guard
+      *  contract as egressAppendTurn (src/storage/egress-fold.ts). */
+    egressAppendFold(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null): EgressViewRow[] {
+        return egressAppendFoldTurn(this.db, sessionId, ops, nowMs, { baseSeq }, block);
+    }
+
+    /** Minimal identity row for an egress-on session (KDD #25,
+     *  discussions/7735). Landed from the egress seam on EVERY armed turn —
+     *  idempotent upsert = self-healing, and updated_at advancing each turn
+     *  keeps the session visible to the list/GC/stale sweeps that all scan
+     *  FROM sessions. Payload columns (stats/kstate/tail/last_ingested_
+     *  seq/orphans/next_*) are deliberately never touched: an egress-on row
+     *  carries identity + metadata only, matching the #7591 freeze.
+     *  Conflict semantics mirror the ingest upsert below: first PARENT wins
+     *  (a point-fork child's parent + fork_point_seq, written by the fork
+     *  path, survive every later identity pass); descriptive columns and
+     *  updated_at are latest-wins.
+     *  Same transaction: the arm turn's stage-0 ran BEFORE the egress latch
+     *  and left one dead l1_world row ("one dead l1 row that is never read
+     *  again" — the pre-#7735 NOTE); it is removed here with guards that
+     *  never touch an armed row, an R3 breaker latch row (witness '' +
+     *  r3_latched_at set), or any bound row. An eg-mode fresh DB has no
+     *  l1_world table at all — the cleanup is best-effort there. */
+    ensureEgressIdentity(input: EgressIdentityInput): void {
+        // Snapshot the sess_raw resolution BEFORE the INSERT below: the
+        // arm turn wrote its l1 row while this session was still legacy
+        // (binding = host conversation id), and once the identity row lands
+        // isEgressOnSession flips true and snapSessRawOf would return the
+        // sid — the wrong key for the dead row. A fresh eg-mode DB has no
+        // conversations table at all — fall back to the sid alone (there
+        // can be no l1 row there either).
+        let raws = new Set<string>([input.sessionId]);
+        try {
+            raws.add(this.snapSessRawOf(input.sessionId));
+        } catch (err) {
+            // 2026-12-22 (rule 0 — 兜底移除): narrow the swallow to the ONLY
+            // expected case — a fresh eg-mode DB has no conversations table.
+            // Any other failure (SQLITE_BUSY, corruption, …) is a real fault.
+            if (!/no such table/i.test(String((err as Error)?.message ?? err))) throw err;
+        }
+        this.db.transaction(() => {
+            this.db.prepare(`
+                INSERT INTO sessions (
+                    session_id, parent_session_id, protocol, label, title, host_title,
+                    namespace, origin, status, created_at, updated_at, meta_json, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
+                    protocol = excluded.protocol,
+                    label = excluded.label,
+                    title = excluded.title,
+                    host_title = excluded.host_title,
+                    namespace = excluded.namespace,
+                    origin = excluded.origin,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    meta_json = excluded.meta_json,
+                    metadata_json = excluded.metadata_json
+            `).run(
+                input.sessionId, input.parentSessionId, input.protocol, input.label,
+                input.title, input.hostTitle, input.namespace, input.origin,
+                input.createdAt, input.updatedAt, input.metaJson, input.metadataJson,
+            );
+            try {
+                this.db.prepare(`
+                    DELETE FROM l1_world
+                    WHERE ledger_id = ? AND sess_raw IN (${[...raws].map(() => "?").join(", ")})
+                      AND armed_at IS NULL AND r3_latched_at IS NULL AND witness_probe <> ''
+                `).run(input.sessionId, ...raws);
+            } catch (err) {
+                // 2026-12-22 (rule 0 — 兜底移除): only "l1_world never created"
+                // (fresh eg-mode DB) is expected; rethrow everything else (this is
+                // inside db.transaction — a real fault rolls the whole booking back).
+                if (!/no such table/i.test(String((err as Error)?.message ?? err))) throw err;
+            }
+        });
     }
 
     /** The serving read: state replay + comparison with the log; a damaged
@@ -2425,81 +3043,205 @@ export class UnifiedStore {
         return egressStateRead(this.db, sessionId);
     }
 
-    /** Rollback reconstruction at any op_seq at or above the newest base. */
-    egressStateViewAt(sessionId: string, logSeq: number): EgressViewRow[] {
-        return egressStateAt(this.db, sessionId, logSeq);
+    /** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a
+     *  client anchor {rid?, time?} (rid wins when both). null = stale anchor
+     *  (the fork route fails loud, never silently repositions). */
+    egressResolveForkOpSeq(sessionId: string, anchor: { rid?: number; time?: number }): number | null {
+        return egressResolveForkOpSeqInDb(this.db, sessionId, anchor);
     }
 
-    /** Renumber (2026-11-25, egress-plane.md §10): the client's raw system
-     *  (A) — the latest system row's sysIn. The incremental lane's sticky
-     *  input stops living in the inc:system ext column for egress-on
-     *  sessions (reads consult this first; the ext write stays for legacy). */
-    egressSystemInput(sessionId: string): string | null {
-        const row = this.db
-            .prepare(
-                "SELECT payload FROM egress_state WHERE session_id = ? AND msgid = 'egress-system' ORDER BY op_seq DESC LIMIT 1",
-            )
-            .get(sessionId) as { payload?: string } | undefined;
-        if (!row?.payload) return null;
+    /** #9355 op_seq fork: replay the flow prefix (op_seq <= watermark) into a
+     *  view - the conversation as it stood at the fork point. The in-memory
+     *  source for the fork route's child construction (the DB-level child
+     *  state is rebuilt by egressForkAtOpSeq). */
+    egressConversationAtOpSeq(sessionId: string, watermark: number): EgressViewRow[] {
+        return egressConversationAtOpSeqInDb(this.db, sessionId, watermark);
+    }
+
+    // ── egress_debug (wire evidence table, 2026-11-29 owner ruling; renamed
+    //    eg_debug→egress_debug 2026-11-30) ─────────────────────────────────
+    // ONE row per forwarded request: inc_headers = client→bili as received,
+    // out_headers = bili→upstream actually forwarded, resp_headers + status =
+    // upstream reply. `ids` = the id channels observed (a SEPARATE plane from
+    // the header JSON — body biliMsgIds is a body field, the pf-tail-ids /
+    // branch-ids headers are headers; never folded into the header columns).
+    // Evidence table: NEVER pruned. Every method is fire-and-forget guarded —
+    // debug logging must never break the request path.
+
+    /** Insert the request row (IN + OUT known); returns the row id (0 on any
+     *  failure — the caller then skips the response update). */
+    egDebugInsert(args: {
+        sessionId: string;
+        ts: number;
+        url: string | null;
+        incHeaders: string | null;
+        outHeaders: string | null;
+        ids: string | null;
+    }): number {
         try {
-            const p = JSON.parse(row.payload) as { sysIn?: unknown };
-            return typeof p.sysIn === "string" ? p.sysIn : null;
+            const r = this.db.prepare(
+                "INSERT INTO egress_debug (session_id, ts, url, inc_headers, out_headers, ids) VALUES (?, ?, ?, ?, ?, ?)",
+            ).run(args.sessionId, args.ts, args.url, args.incHeaders, args.outHeaders, args.ids);
+            return typeof r.lastInsertRowid === "number" ? r.lastInsertRowid : 0;
         } catch {
-            return null;
+            return 0;
         }
     }
 
+    /** Fill in the upstream response (status + headers) for a live row. */
+    egDebugSetResponse(rowId: number, status: number, respHeaders: string | null): void {
+        if (rowId <= 0) return;
+        try {
+            this.db.prepare("UPDATE egress_debug SET status = ?, resp_headers = ? WHERE id = ?").run(status, respHeaders, rowId);
+        } catch { /* evidence table — never throw into the request path */ }
+    }
+
+    /** Renumber (2026-11-25, egress-plane.md §10): the client's raw system
+     *  (A) — the live system row's sys_in column (7773: the state row holds
+     *  it directly; it was payload-embedded in the old op-copy shape).
+     *  The incremental lane's sticky input stops living in the inc:system ext
+     *  column for egress-on sessions (reads consult this first; the ext
+     *  write stays for legacy).
+     *  #9275: the system row is addressed by its canonical identity — rid 0,
+     *  the sentinel #9013 names ("the system row is the sentinel rid 0 in
+     *  every validation") — NOT by the retired msgid identity. The msgid
+     *  column survives as birth metadata only and must not be an access key
+     *  (#9013: "none of them addresses a log row by it"). rid 0 ⟺ the system
+     *  row, always (messages get rid >= 1; EGRESS_R_ROOT_RE = r[1-9]), so
+     *  this is the same row the msgid query returned — zero behavior change. */
+    egressSystemInput(sessionId: string): string | null {
+        const row = this.db
+            .prepare(
+                "SELECT sys_in FROM egress_state WHERE session_id = ? AND rid = 0 LIMIT 1",
+            )
+            .get(sessionId) as { sys_in?: string | null } | undefined;
+        return typeof row?.sys_in === "string" && row.sys_in !== "" ? row.sys_in : null;
+    }
+
     egressStateMaxSeq(sessionId: string): number {
-        // op_seq is the row-ordering high-water (log_seq is the per-message
-        // number and only I rows carry it — it is not the row cursor).
+        // op_seq is the dense op-page cursor; the per-message number is the
+        // row's rid (I rows only, never re-issued) and is not a row cursor.
         const row = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
         return Number(row.mx) || 0;
     }
 
-    /** op_seq of the newest base row (0 = the session has none). */
-    egressStateBaseSeq(sessionId: string): number {
-        return egressStateBaseSeq(this.db, sessionId);
+    /** #8514 defense (sticky tier): has this session EVER held a real,
+     *  client-issued msgid? The op log is append-only, so a single I row with
+     *  a non-empty, non-`egress-system` msgid is durable proof — a FOLD that
+     *  retires those rows (egress_flow D ops + block summary) cannot demote a
+     *  host session back to idless, which is exactly the view-based
+     *  `ledgerHasHostIds` check's blind spot. Only an operator reset (which
+     *  deletes the rows) clears the proof. Bounded: an index scan that stops
+     *  at the first match (LIMIT 1); an idless session scans its own rows once.
+     *
+     *  SERVER-ISSUED ids are NOT client proof and are excluded: `egress-system`
+     *  (the system row), `''` (the #8514 demoted-h_ identity), and the fold's
+     *  `acp_summary_<blockId>` summary carrier. The carrier is minted by the
+     *  SERVER at fold time, so counting it would arm this sticky gate on a
+     *  session that NEVER carried a client id — the first fold of a pure
+     *  #8514 idless session would then 400 every subsequent legitimate
+     *  kernel-minted message (a session-level false-positive brick). The
+     *  `acp_summary_` prefix is the kernel's reserved anchor namespace (see
+     *  msgid-pin.ts RESERVED_PREFIX); no client id can carry it. The
+     *  `acp_turn_sep_*` Responses ordering separator (turn-separator.ts, #2627)
+     *  is the same kind of kernel-minted, outbound-only protocol artifact — it
+     *  never reaches a client's resent history, so counting it would arm this
+     *  sticky gate on a pure record-only / idless lane the moment a fold or an
+     *  ordering repair mints one (the opencode2proxyreview brick). */
+    egressHasHostMsgid(sessionId: string): boolean {
+        const row = this.db.prepare(
+            `SELECT 1 AS hit FROM egress_flow
+              WHERE session_id = ? AND row_type = 'I'
+                AND msgid IS NOT NULL AND msgid <> '' AND msgid <> 'egress-system'
+                AND msgid NOT GLOB 'acp_summary_*'
+                AND msgid NOT GLOB 'acp_turn_sep_*'
+              LIMIT 1`,
+        ).get(sessionId);
+        return row !== undefined;
     }
 
-    egressStateTruncateAfter(sessionId: string, opSeq: number): number {
-        // #7574: one step — two separate DELETEs could leave the state
-        // truncated and the flow not (a crash between them), which the
-        // twin check would then report as corruption on every read.
-        return this.db.transaction(() => {
-            const a = this.db.prepare(`DELETE FROM egress_state WHERE session_id = ? AND op_seq > ?`).run(sessionId, opSeq);
-            const b = this.db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sessionId, opSeq);
-            return Number(a.changes) + Number(b.changes);
-        });
+    /** 2026-11-27 (row ids): highest rid issued in the flow (0 = none) —
+     *  the allocator for a session's next row ids. */
+    egressStateMaxRid(sessionId: string): number {
+        return egressRowHighWater(this.db, sessionId);
     }
 
-    /** Ruling 7439 (fork = whole-table copy): copy the parent's entire egress
-     *  op log (BOTH tables, every row) to the child session_id inside the
-     *  CALLER's transaction — the child inherits the parent's full canonical
-     *  number space and retired marks, so its next number continues where the
-     *  parent stopped and nothing is ever re-issued across the fork. No-op
-     *  (false) when the parent has no egress rows. */
-    egressForkSession(parentId: string, childId: string): boolean {
-        return egressFork(this.db, parentId, childId) > 0;
+    /** #8716: the msgid a message number (rid) was issued for. rid is one-shot
+     *  and the flow is append-only (never physically deleted), so the mapping
+     *  survives a fold retiring the row from the live view. Uses the
+     *  (session_id, rid) index. I rows only — U rows carry their target's rid,
+     *  D rows carry NULL, so the I row is the birth identity. */
+    egressFlowMsgidByRid(sessionId: string, rid: number): string | null {
+        const row = this.db
+            .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
+            .get(sessionId, rid) as { msgid: string | null } | undefined;
+        return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
-    /** #7398: delete the session's egress op-log rows (state AND flow).
-     *  Egress rows are self-contained (ruling 7439-1: the bytes live in the
-     *  rows) — there is no content-CAS to release. Runs inside the caller's
-     *  sweep transaction. */
+    /** #7398: delete the session's egress op-log rows (state AND flow AND
+     *  the usage event stream). Egress rows are self-contained (ruling
+     *  7439-1: the bytes live in the rows) — there is no content-CAS to
+     *  release. Runs inside the caller's sweep transaction. */
     deleteEgressOps(sessionId: string): void {
         this.db.transaction(() => {
             this.db.prepare("DELETE FROM egress_state WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM egress_flow WHERE session_id = ?").run(sessionId);
             // #7577: the block lifecycle log rides the same session — delete it too.
             this.deleteEgressBlockOps(sessionId);
+            // egress_usage event stream + its materialized stats row.
+            egressUsageDelete(this.db, sessionId);
+            this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, USAGE_STAT_KEY);
+            // #9413: the proxy-state snapshot row rides the same session.
+            this.db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(sessionId, PROXY_STATE_KEY);
         });
     }
 
+    /** Egress usage event stream (8th egress table, owner ruling 2026-11-27):
+     *  append-only S/F/M events — the restart-survival source of the cache
+     *  ledger on 7+1-table instances. */
+    egressUsageAppend(sessionId: string, events: readonly EgressUsageEvent[]): number {
+        return egressUsageAppend(this.db, sessionId, events);
+    }
+
+    egressUsageRows(sessionId: string): EgressUsageRow[] {
+        return egressUsageRows(this.db, sessionId);
+    }
+
+    /** The materialized stats row (session_ext "usage:stats", <=1024 chars —
+     *  the fast read; the stream is truth). */
+    readUsageStats(sessionId: string): string | null {
+        return readUsageStats(this.db, sessionId);
+    }
+
+    writeUsageStats(sessionId: string, json: string): void {
+        writeUsageStats(this.db, sessionId, json);
+    }
+
+    writeUsageStatsBestEffort(sessionId: string, json: string, log: (msg: string) => void): boolean {
+        return writeUsageStatsBestEffort(this.db, sessionId, json, log);
+    }
+
+    /** #9413: the proxy-state snapshot row (session_ext "bili:state",
+     *  <=512 chars — the usage anchor + self-heal record that the frozen
+     *  eg sessions row cannot carry; the live session is truth, the row is
+     *  a derived fast read re-written on every settlement). */
+    readProxyState(sessionId: string): ProxyStateValue | null {
+        return readProxyState(this.db, sessionId);
+    }
+
+    writeProxyState(sessionId: string, value: ProxyStateValue): void {
+        writeProxyState(this.db, sessionId, value);
+    }
+
+    writeProxyStateBestEffort(sessionId: string, value: ProxyStateValue, log: (msg: string) => void): boolean {
+        return writeProxyStateBestEffort(this.db, sessionId, value, log);
+    }
 
     /** #7577: EGRESS BLOCK LIFECYCLE LOG — the store surface over
-     *  src/storage/egress-block.ts (dual table: bounded state replica + total
-     *  flow, sharing the egress_flow op_seq clock). Corruption throws
-     *  EgressBlockCorruptError — callers degrade per the degrade ladder. */
+     *  src/storage/egress-block.ts (dual table: materialized live block view +
+     *  append-only flow, 7773). Corruption throws EgressBlockCorruptError — in
+     *  eg mode it propagates loudly (rule 0, no degrade ladder); non-eg callers
+     *  may still degrade per the legacy ladder. */
     egressBlockAppendOps(sessionId: string, ops: EgressBlockOp[], kstateJson: string | null, nowMs: number): number[] {
         return egressBlockAppend(this.db, sessionId, ops, kstateJson, nowMs);
     }
@@ -2508,51 +3250,19 @@ export class UnifiedStore {
         return egressBlockView(this.db, sessionId);
     }
 
-    /** Fork/rollback reconstruction of the block set at the block's OWN
-     *  op_seq x (dual clocks — this is egress_block_flow's sequence, not the
-     *  flow watermark), plus the kstate sidecar from the last row at/before
-     *  x. */
-    egressBlockReplay(sessionId: string, x: number): { blocks: Map<string, EgressBlockSnapshot>; kstate: string | null } {
-        return egressBlockReplay(this.db, sessionId, x);
-    }
-
-    egressBlockCompact(sessionId: string, blocks: Map<string, EgressBlockSnapshot>, kstateJson: string | null, nowMs: number): number {
-        return egressBlockCompact(this.db, sessionId, blocks, kstateJson, nowMs);
-    }
-
-    /** The block table's own op_seq high-water (dual clocks — diagnostic
-     *  only; the point-fork watermark is the FLOW clock, egressStateMaxSeq,
-     *  because every block row's flow_op_seq pointer <= the flow MAX). */
-    egressBlockMaxSeq(sessionId: string): number {
-        const block = this.db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_block_flow WHERE session_id = ?`).get(sessionId) as { mx: number };
-        return Number(block.mx) || 0;
-    }
-
-    /** #7577 D5: point fork — copy the parent's egress + block op logs up to
-     *  (and including) FLOW watermark wm to the child (one transaction; the
-     *  child inherits the parent's number space). Block rows are selected by
-     *  their flow_op_seq pointer. wm = egressStateMaxSeq is the whole-copy
-     *  special case. */
-    egressPointForkSession(parentId: string, childId: string, wm: number): boolean {
-        return egressPointFork(this.db, parentId, childId, wm) > 0;
-    }
-
-    /** #7577 (b): tsStamps for an egress-on session is NOT persisted (the
-     *  write path trims it — see ingest.ts KSTATE_TRIM_FIELDS); it is DERIVED
-     *  from the live egress view, where each row's msgid IS the kernel raw
-     *  message id and ts is the first-observed wall clock. Returns null when
-     *  the session has no egress rows (egress-off) or a corrupt log. */
-    egressTsStamps(sessionId: string): Record<string, number> | null {
-        try {
-            const view = egressStateView(this.db, sessionId);
-            const out: Record<string, number> = {};
-            for (const row of view) {
-                if (row.ts !== undefined) out[row.msgid] = row.ts;
-            }
-            return Object.keys(out).length > 0 ? out : null;
-        } catch {
-            return null;
-        }
+    /** #7577 D5 / #9302 / #9355: fork copy — copy the parent's egress + block op logs
+     *  to the child (one transaction). forkOpSeq is the op_seq watermark that defines
+     *  the fork point: null → whole-table copy (fork-to-now); a number W → POINT fork,
+     *  the child inherits the parent's ledger AS IT STOOD AT op_seq W. The flow prefix
+     *  (op_seq <= W) is copied verbatim — the parent's op_seq is dense (#7574), so the
+     *  prefix is contiguous and every I anchor resolves on replay — then the state is
+     *  REGENERATED by replaying that flow (the state tables are live snapshots of the
+     *  flow, ruling 7773 — never cut directly). Historical-fork semantic: W picks an
+     *  exact write-order position, so a fork at W taken BEFORE a compaction fold yields
+     *  the conversation AS IT WAS pre-fold (the fold's D ops live above W and are not
+     *  copied). Block rows align on the same watermark via their flow_op_seq pointer. */
+    egressForkAtOpSeqSession(parentId: string, childId: string, forkOpSeq: number | null): boolean {
+        return egressForkAtOpSeq(this.db, parentId, childId, forkOpSeq) > 0;
     }
 
     /** Delete the session's block op-log rows (state AND flow). Runs inside
@@ -2804,6 +3514,24 @@ export class UnifiedStore {
         this.db.prepare("UPDATE sessions SET last_ingested_seq = NULL WHERE session_id = ?").run(sessionId);
     }
 
+    /** #8753 ①: read the session's egress base (last acked non-system view
+     *  rid). NULL when never acked (pre-upgrade session, or no envelope ack
+     *  yet) — the base-echo check skips on NULL. */
+    getEgressBaseRid(sessionId: string): number | null {
+        const row = this.db
+            .prepare("SELECT egress_base_rid FROM sessions WHERE session_id = ?")
+            .get(sessionId) as { egress_base_rid?: number | null } | undefined;
+        if (!row || row.egress_base_rid === null || row.egress_base_rid === undefined) return null;
+        return Number(row.egress_base_rid);
+    }
+
+    /** #8753 ①: record the session's egress base on a successful ack. The
+     *  base is the rid of the last acked non-system view element; stored
+     *  explicitly (not derived) so a future retract can re-point it. */
+    setEgressBaseRid(sessionId: string, rid: number): void {
+        this.db.prepare("UPDATE sessions SET egress_base_rid = ? WHERE session_id = ?").run(rid, sessionId);
+    }
+
     /** #3285 (2026-11-21 per-session rework): watermark trust does not cross
      *  process boundaries — a watermark vouches "the writer that set it
      *  verified this prefix" but carries no writer identity, so under the
@@ -2831,8 +3559,10 @@ export class UnifiedStore {
 
     /** #3248 lane-ownership probe for the message sweep (#3285): every ext
      *  key the incremental lane persists is "inc:"-prefixed, so any such key
-     *  marks a session whose messages table the lane consumes positionally. */
-    private hasLaneExt(sessionId: string): boolean {
+     *  marks a session whose messages table the lane consumes positionally.
+     *  Also used by the legacy-fork-adopt gate (#8212) to refuse adoption
+     *  onto a lane-owned raw key. */
+    hasLaneExt(sessionId: string): boolean {
         return this.db.prepare("SELECT 1 FROM session_ext WHERE session_id = ? AND key LIKE 'inc:%' LIMIT 1").get(sessionId) !== undefined;
     }
 
@@ -2846,6 +3576,7 @@ export class UnifiedStore {
      *  never collide with an existing slot — rows above the watermark,
      *  e.g. a fold's summary, are expected and harmless). */
     probeIngestBoundary(sessionId: string, seq: number): { msgId: string; contentHash: string; maxSeq: number } | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data (the delta path degrades to the full ingest)
         const row = this.db
             .prepare("SELECT msg_id, content_hash FROM messages WHERE session_id = ? AND seq = ?")
             .get(sessionId, seq) as { msg_id: string; content_hash: string } | undefined;
@@ -2861,6 +3592,7 @@ export class UnifiedStore {
      *  id-only by design (content-derived ids make a rewrite visible without
      *  re-serializing a potentially MB-sized row). */
     headRowMsgId(sessionId: string, seq: number): string | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data
         const row = this.db
             .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND seq = ?")
             .get(sessionId, seq) as { msg_id: string } | undefined;
@@ -2873,6 +3605,7 @@ export class UnifiedStore {
      *  for turn-key derivation. Content bytes resolved via CAS; rows whose
      *  blob is gone are skipped. Read-only. */
     messagesForIds(sessionId: string, msgIds: readonly string[], includeNeighbors: boolean): { seq: number; msgId: string; content: string }[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const CHUNK = 500;
         const rows = new Map<number, { seq: number; msgId: string; contentHash: string }>();
@@ -2923,6 +3656,7 @@ export class UnifiedStore {
      *  come back absent; retired rows (rewound/undo history) stay excluded,
      *  matching every other view-lane reader. */
     messageContentByRefNums(sessionId: string, refNums: readonly number[]): MessageRefContentRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (refNums.length === 0) return [];
         const nums = [...new Set(refNums)];
         const CHUNK = 500;
@@ -2948,6 +3682,20 @@ export class UnifiedStore {
      *  ids come back absent and retired rows stay excluded, exactly like the
      *  ref-number sibling. */
     messageContentByMsgIds(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        // #8378: egress-on sessions freeze the unified projection (#7474 P2
+        // egressProjectionFrozen), and a 7-table install (KDD #25) has no
+        // messages table at all — the legacy query below then answers [] for
+        // exactly the messages the web detail page needs to hydrate, and
+        // every folded block message renders "gone from the session". The op
+        // log IS the authority for these sessions (ruling 7439): serve from
+        // egress_flow's self-contained I/U bytes instead. Fold-covered
+        // messages keep their I rows forever ("pruned ≠ gone", #4738); a
+        // per-message D row (a real delete) still excludes, matching the
+        // retired-row discipline of the legacy query.
+        if (egressPlaneGateOn() && this.egressFlowHasRows(sessionId)) {
+            return this.messageContentByMsgIdsFromFlow(sessionId, msgIds);
+        }
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (msgIds.length === 0) return [];
         const ids = [...new Set(msgIds)];
         const CHUNK = 500;
@@ -2961,6 +3709,144 @@ export class UnifiedStore {
                 const base = this.getContent(r.content_hash);
                 if (base !== null) out.push({ msgId: r.msg_id, role: r.role, kind: r.kind, content: this.hydrateMedia(base) });
             }
+        }
+        return out;
+    }
+
+    /** #8378: does this session have ANY egress op-log row? The authority
+     *  test for the content lookup below — same shape as the pin channel's
+     *  ledger probe (snapPinLiveIds): false when the egress tables are
+     *  absent (legacy install) or the session simply never armed, so a
+     *  legacy session never takes the flow branch. */
+    private egressFlowHasRows(sessionId: string): boolean {
+        try {
+            const row = this.db.prepare("SELECT 1 AS one FROM egress_flow WHERE session_id = ? LIMIT 1").get(sessionId) as { one?: number } | undefined;
+            return row !== undefined;
+        } catch {
+            return false;
+        }
+    }
+
+    /** #8378: message bodies from the egress op log — the LAST I/U row's
+     *  self-contained core JSON per (msgid, part ordinal). Requested ids may
+     *  be head element ids or part-suffixed wire ids (elem#pN): both decode
+     *  through elementOfCore to the (msgid, part_num) pair the flow table
+     *  stores (head rows carry part_num NULL; the ordinal is the INT the
+     *  #pN suffix carries, 2026-12-02 owner re-ruling #8098). Last-write-wins
+     *  by op_seq mirrors the state materializer (a U edits in place); a
+     *  per-message D row excludes the key (a real delete — retired-row
+     *  discipline), while the fold's RANGE D rows carry no msgid and never
+     *  enter this lookup, so folded messages stay readable. Unknown ids come
+     *  back absent; role is read from the stored core JSON (the bytes ARE
+     *  the final message — no media hydration, no conversion).
+     *  #9013: U flow rows write NULL msgid (the rid IS the address), so the
+     *  U pass resolves by RID — the latest U per rid overrides its birth
+     *  row's bytes — and a third pass indexes reminted rows by the id field
+     *  INSIDE the U's bytes (a fork re-render re-mints element ids; the
+     *  request may carry the reminted id, which has no I row of its own).
+     *  Birth keys still come from the I rows' (msgid, part_num). */
+    private messageContentByMsgIdsFromFlow(sessionId: string, msgIds: readonly string[]): MessageIdContentRow[] {
+        if (msgIds.length === 0) return [];
+        const ids = [...new Set(msgIds)];
+        const keyOf = (msgid: string, partNum: number | null): string => `${msgid}\u0000${partNum ?? 0}`;
+        // Requested wire ids grouped by their flow-table key (several ids
+        // could decode to one row only through aliasing — the map keeps the
+        // output keyed to the REQUESTED id, never the storage key).
+        const wanted = new Map<string, string[]>();
+        const elements = new Set<string>();
+        for (const id of ids) {
+            const { element, ordinal } = elementOfCore(id);
+            elements.add(element);
+            const key = keyOf(element, ordinal === 0 ? null : ordinal);
+            const list = wanted.get(key);
+            if (list === undefined) wanted.set(key, [id]);
+            else list.push(id);
+        }
+        const latest = new Map<string, { type: string | null; bytes: string; rid?: number }>();
+        const deleted = new Set<string>();
+        const elems = [...elements];
+        const CHUNK = 500;
+        for (let i = 0; i < elems.length; i += CHUNK) {
+            const chunk = elems.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            for (const r of this.db
+                .prepare(`SELECT msgid, part_num, rid, row_type, type, bytes FROM egress_flow WHERE session_id = ? AND msgid IN (${ph}) ORDER BY op_seq ASC`)
+                .all(sessionId, ...chunk) as { msgid: string; part_num: number | null; rid: number | null; row_type: string; type: string | null; bytes: string | null }[]) {
+                const key = keyOf(r.msgid, r.part_num === null ? null : Number(r.part_num));
+                if (r.row_type === "D") {
+                    deleted.add(key);
+                    latest.delete(key);
+                    continue;
+                }
+                if (r.bytes === null) continue; // range-D / twin-less rows carry nothing to serve
+                latest.set(key, { type: r.type, bytes: r.bytes, rid: r.rid ?? undefined });
+            }
+        }
+        // Pass 2 (#9013) — the U rows by RID: the rid is the row's sole
+        // address (the U flow row's msgid column is NULL). Last-write-wins by
+        // op_seq per rid; the U's bytes override the birth row's.
+        const keysByRid = new Map<number, string[]>();
+        for (const [key, hit] of latest) {
+            if (hit.rid === undefined || hit.rid < 1) continue;
+            const list = keysByRid.get(hit.rid);
+            if (list === undefined) keysByRid.set(hit.rid, [key]);
+            else list.push(key);
+        }
+        const rids = [...keysByRid.keys()];
+        for (let i = 0; i < rids.length; i += CHUNK) {
+            const chunk = rids.slice(i, i + CHUNK);
+            const ph = chunk.map(() => "?").join(",");
+            for (const r of this.db
+                .prepare(`SELECT rid, type, bytes FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND rid IN (${ph}) ORDER BY op_seq ASC`)
+                .all(sessionId, ...chunk) as { rid: number; type: string | null; bytes: string | null }[]) {
+                if (r.bytes === null) continue;
+                for (const key of keysByRid.get(r.rid) ?? []) {
+                    const hit = latest.get(key);
+                    if (hit !== undefined) latest.set(key, { type: r.type ?? hit.type, bytes: r.bytes, rid: hit.rid });
+                }
+            }
+        }
+        // Pass 3 (#9013) — reminted rows: a U whose bytes carry a DIFFERENT
+        // id than its birth key (a fork re-render re-mints element ids while
+        // the rid tag survives). The request may carry the reminted id, which
+        // has no I row — index the U rows by the id inside their bytes
+        // (json path, json_valid-guarded) for the ids pass 1 could not resolve.
+        const unresolved: string[] = [];
+        const unresolvedElems = new Set<string>();
+        for (const id of ids) {
+            const { element, ordinal } = elementOfCore(id);
+            const key = keyOf(element, ordinal === 0 ? null : ordinal);
+            if (!latest.has(key) && !deleted.has(key)) {
+                unresolved.push(id);
+                unresolvedElems.add(element);
+            }
+        }
+        if (unresolved.length > 0) {
+            const probe = [...new Set([...unresolved, ...unresolvedElems])];
+            for (let i = 0; i < probe.length; i += CHUNK) {
+                const chunk = probe.slice(i, i + CHUNK);
+                const ph = chunk.map(() => "?").join(",");
+                for (const r of this.db
+                    .prepare(`SELECT rid, type, bytes, json_extract(bytes, '$.id') AS bid FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND json_valid(bytes) AND json_extract(bytes, '$.id') IN (${ph}) ORDER BY op_seq ASC`)
+                    .all(sessionId, ...chunk) as { rid: number; type: string | null; bytes: string | null; bid: string | null }[]) {
+                    if (r.bytes === null || typeof r.bid !== "string") continue;
+                    const { element, ordinal } = elementOfCore(r.bid);
+                    const key = keyOf(element, ordinal === 0 ? null : ordinal);
+                    if (wanted.has(key) && !deleted.has(key)) latest.set(key, { type: r.type, bytes: r.bytes, rid: r.rid });
+                }
+            }
+        }
+        const out: MessageIdContentRow[] = [];
+        for (const [key, rawIds] of wanted) {
+            if (deleted.has(key)) continue;
+            const hit = latest.get(key);
+            if (hit === undefined) continue;
+            let role = "";
+            try {
+                const parsed = JSON.parse(hit.bytes) as { role?: unknown };
+                if (typeof parsed.role === "string") role = parsed.role;
+            } catch { /* unparsable bytes: the consumer's storedMessageText degrades to null the same way */ }
+            for (const raw of rawIds) out.push({ msgId: raw, role, kind: hit.type ?? "text", content: hit.bytes });
         }
         return out;
     }
@@ -2997,49 +3883,51 @@ export class UnifiedStore {
     deleteSession(sessionId: string): void {
         this.db.transaction(() => {
             const refs: string[] = [];
-            for (const m of this.db
-                .prepare("SELECT content_hash FROM messages WHERE session_id = ?")
-                .all(sessionId) as { content_hash: string }[]) refs.push(m.content_hash);
-            // #3762: media mappings ride the message sweep — one release per
-            // mapping row, then the rows go.
-            for (const mm of this.db
-                .prepare("SELECT media_hash FROM message_media WHERE session_id = ?")
-                .all(sessionId) as { media_hash: string }[]) refs.push(mm.media_hash);
-            for (const b of this.db
-                .prepare("SELECT summary_hash, one_hash FROM blocks WHERE session_id = ?")
-                .all(sessionId) as { summary_hash: string; one_hash: string | null }[]) {
-                refs.push(b.summary_hash);
-                if (b.one_hash !== null) refs.push(b.one_hash);
+            // KDD #25: a 7-table instance (egressPlane on, legacy group not
+            // created) has none of the CAS projection tables — skip the
+            // legacy sweep (there is no legacy data to sweep) but ALWAYS
+            // delete the egress op log + the identity row: an unguarded
+            // leading query would roll the whole transaction back on the
+            // missing table and silently keep every row of the session.
+            if (this.legacyTablesPresent) {
+                for (const m of this.db
+                    .prepare("SELECT content_hash FROM messages WHERE session_id = ?")
+                    .all(sessionId) as { content_hash: string }[]) refs.push(m.content_hash);
+                // #3762: media mappings ride the message sweep — one release per
+                // mapping row, then the rows go.
+                for (const mm of this.db
+                    .prepare("SELECT media_hash FROM message_media WHERE session_id = ?")
+                    .all(sessionId) as { media_hash: string }[]) refs.push(mm.media_hash);
+                for (const b of this.db
+                    .prepare("SELECT summary_hash, one_hash FROM blocks WHERE session_id = ?")
+                    .all(sessionId) as { summary_hash: string; one_hash: string | null }[]) {
+                    refs.push(b.summary_hash);
+                    if (b.one_hash !== null) refs.push(b.one_hash);
+                }
+                // Checkpoints: pinned replicas keep their rows + CAS refcounts; the
+                // rest die with the session.
+                for (const cp of this.db
+                    .prepare("SELECT cp_id, state_hash FROM checkpoints WHERE session_id = ? AND pinned = 0")
+                    .all(sessionId) as { cp_id: string; state_hash: string }[]) {
+                    this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id);
+                    refs.push(cp.state_hash);
+                }
+                this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+                this.stateFieldCache.delete(sessionId);
+                this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
+                this.db.prepare("DELETE FROM conversations WHERE session_id = ?").run(sessionId);
+                // #5874: the L1 identity entry rides the session (keyed by
+                // ledger_id); no orphan may survive (T6).
+                this.db.prepare("DELETE FROM l1_world WHERE ledger_id = ?").run(sessionId);
             }
-            for (const e of this.db
-                .prepare("SELECT content_hash, orig_hash FROM ccr_entries WHERE session_id = ?")
-                .all(sessionId) as { content_hash: string; orig_hash: string | null }[]) {
-                refs.push(e.content_hash);
-                if (e.orig_hash !== null) refs.push(e.orig_hash);
-            }
-            // Checkpoints: pinned replicas keep their rows + CAS refcounts; the
-            // rest die with the session.
-            for (const cp of this.db
-                .prepare("SELECT cp_id, state_hash FROM checkpoints WHERE session_id = ? AND pinned = 0")
-                .all(sessionId) as { cp_id: string; state_hash: string }[]) {
-                this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id);
-                refs.push(cp.state_hash);
-            }
-            this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
             this.deleteEgressOps(sessionId);
-            this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM conversations WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
-            // #5874: the L1 identity entry rides the session (keyed by
-            // ledger_id); no orphan may survive (T6).
-            this.db.prepare("DELETE FROM l1_world WHERE ledger_id = ?").run(sessionId);
             for (const hash of refs) this.releaseContent(hash);
             // #4796 follow-up: scoped collection over this session's own
             // released hashes (see collectZeroRefIn) — never the whole table.
@@ -3047,51 +3935,57 @@ export class UnifiedStore {
         });
     }
 
-    /** #3928: per-session storage footprint for `bili sessions ls`. Counts
-     *  never cascade into each other: inline bytes cover only JSON columns,
-     *  CAS bytes only content-addressed blobs; the CAS split compares the
-     *  global refcount with this deletion's per-hash release count. */
+    /** #3928: per-session logical footprint for ls/rm. Inline payloads and
+     *  exclusive CAS blobs are disjoint. eg_debug survives session deletion. */
     sessionStorageStats(sessionId: string): SessionStorageStats {
+        const coreRows = { sessions: 0, sessionExt: 0, egressState: 0, egressFlow: 0, egressBlockState: 0, egressBlockFlow: 0, egressUsage: 0 };
+        const totals = this.db.prepare(`
+            SELECT 'sessions' AS kind, COUNT(*) AS n, SUM(
+                LENGTH(CAST(meta_json AS BLOB)) + LENGTH(CAST(stats_json AS BLOB)) + LENGTH(CAST(metadata_json AS BLOB)) +
+                LENGTH(CAST(kstate_json AS BLOB)) + LENGTH(CAST(tail_json AS BLOB)) +
+                COALESCE(LENGTH(CAST(orphans_json AS BLOB)), 0)
+            ) AS bytes FROM sessions WHERE session_id = ?
+            UNION ALL SELECT 'sessionExt', COUNT(*), SUM(LENGTH(CAST(value_json AS BLOB))) FROM session_ext WHERE session_id = ?
+            UNION ALL SELECT 'egressState', COUNT(*), SUM(LENGTH(CAST(bytes AS BLOB)) + COALESCE(LENGTH(CAST(sys_in AS BLOB)), 0) + COALESCE(LENGTH(CAST(payload AS BLOB)), 0))
+                FROM egress_state WHERE session_id = ?
+            UNION ALL SELECT 'egressFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)) + COALESCE(LENGTH(CAST(bytes AS BLOB)), 0))
+                FROM egress_flow WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockState', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_block_state WHERE session_id = ?
+            UNION ALL SELECT 'egressBlockFlow', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB)))
+                FROM egress_block_flow WHERE session_id = ?
+            UNION ALL SELECT 'egressUsage', COUNT(*), SUM(LENGTH(CAST(payload AS BLOB))) FROM egress_usage WHERE session_id = ?
+        `).all(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { kind: keyof typeof coreRows; n: number; bytes: number | null }[];
+        let inlineBytes = 0;
+        for (const row of totals) {
+            coreRows[row.kind] = row.n;
+            inlineBytes += row.bytes ?? 0;
+        }
+        const emptyProjection = {
+            conversations: 0, messages: 0, media: 0, blocks: 0, deadRefs: 0, refs: 0,
+            orphanBlocks: 0, checkpoints: 0, pinnedCheckpoints: 0, l1Entries: 0, stateFields: 0,
+        };
+        if (!this.legacyTablesPresent) {
+            return { rows: { ...coreRows, ...emptyProjection }, inlineBytes, casExclusiveBytes: 0, casExclusiveBlobs: 0, casSharedBlobs: 0 };
+        }
         const counts = this.db
             .prepare(
                 "SELECT " +
-                    "(SELECT COUNT(*) FROM sessions WHERE session_id = ?) AS sessions, " +
                     "(SELECT COUNT(*) FROM conversations WHERE session_id = ?) AS conversations, " +
                     "(SELECT COUNT(*) FROM messages WHERE session_id = ?) AS messages, " +
                     "(SELECT COUNT(*) FROM message_media WHERE session_id = ?) AS media, " +
                     "(SELECT COUNT(*) FROM blocks WHERE session_id = ?) AS blocks, " +
                     "(SELECT COUNT(*) FROM dead_refs WHERE session_id = ?) AS deadRefs, " +
                     "(SELECT COUNT(*) FROM refs WHERE session_id = ?) AS refs, " +
-                    "(SELECT COUNT(*) FROM ccr_entries WHERE session_id = ?) AS ccrEntries, " +
                     "(SELECT COUNT(*) FROM orphan_blocks WHERE session_id = ?) AS orphanBlocks, " +
-                    "(SELECT COUNT(*) FROM session_ext WHERE session_id = ?) AS ext, " +
-                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS cps, " +
-                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCps, " +
+                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ?) AS checkpoints, " +
+                    "(SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND pinned = 1) AS pinnedCheckpoints, " +
                     "(SELECT COUNT(*) FROM l1_world WHERE ledger_id = ?) AS l1Entries, " +
                     "(SELECT COUNT(*) FROM state_fields WHERE session_id = ?) AS stateFields",
             )
-            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as {
-            sessions: number; conversations: number;
-            messages: number; media: number; blocks: number; deadRefs: number;
-            refs: number; ccrEntries: number; orphanBlocks: number; ext: number; cps: number; pinnedCps: number;
-            l1Entries: number; stateFields: number;
-        };
-        const inlineBytes =
-            ((this.db
-                .prepare(
-                    "SELECT COALESCE(SUM(LENGTH(CAST(meta_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(stats_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(metadata_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(kstate_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(tail_json AS BLOB))), 0) + COALESCE(SUM(LENGTH(CAST(ccr_json AS BLOB))), 0) " +
-                        "+ COALESCE(SUM(LENGTH(CAST(orphans_json AS BLOB))), 0) AS b " +
-                        "FROM sessions WHERE session_id = ?",
-                )
-                .get(sessionId) as { b: number }).b ?? 0) +
-            ((this.db
-                .prepare("SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b FROM blocks WHERE session_id = ?")
-                .get(sessionId) as { b: number }).b ?? 0) +
-            ((this.db
-                .prepare("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) AS b FROM session_ext WHERE session_id = ?")
-                .get(sessionId) as { b: number }).b ?? 0);
+            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as typeof emptyProjection;
+        inlineBytes += (this.db
+            .prepare("SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) AS b FROM blocks WHERE session_id = ?")
+            .get(sessionId) as { b: number }).b;
         const cas = this.db
             .prepare(
                 `WITH owned_refs(hash, released) AS (
@@ -3099,8 +3993,6 @@ export class UnifiedStore {
                     UNION ALL SELECT media_hash, 1 FROM message_media WHERE session_id = ?
                     UNION ALL SELECT summary_hash, 1 FROM blocks WHERE session_id = ?
                     UNION ALL SELECT one_hash, 1 FROM blocks WHERE session_id = ? AND one_hash IS NOT NULL
-                    UNION ALL SELECT content_hash, 1 FROM ccr_entries WHERE session_id = ?
-                    UNION ALL SELECT orig_hash, 1 FROM ccr_entries WHERE session_id = ? AND orig_hash IS NOT NULL
                     UNION ALL SELECT state_hash, CASE WHEN pinned = 0 THEN 1 ELSE 0 END FROM checkpoints WHERE session_id = ?
                  ), releases AS (SELECT hash, SUM(released) AS n FROM owned_refs GROUP BY hash)
                  SELECT COALESCE(SUM(CASE WHEN r.n > 0 AND c.refcount <= r.n THEN c.byte_len ELSE 0 END), 0) AS exclusiveBytes,
@@ -3108,24 +4000,9 @@ export class UnifiedStore {
                         COALESCE(SUM(CASE WHEN c.refcount > r.n THEN 1 ELSE 0 END), 0) AS sharedBlobs
                    FROM releases r JOIN content c ON c.hash = r.hash`,
             )
-            .get(sessionId, sessionId, sessionId, sessionId, sessionId, sessionId, sessionId) as { exclusiveBytes: number; exclusiveBlobs: number; sharedBlobs: number };
+            .get(sessionId, sessionId, sessionId, sessionId, sessionId) as { exclusiveBytes: number; exclusiveBlobs: number; sharedBlobs: number };
         return {
-            rows: {
-                sessions: counts.sessions,
-                conversations: counts.conversations,
-                messages: counts.messages,
-                media: counts.media,
-                blocks: counts.blocks,
-                deadRefs: counts.deadRefs,
-                refs: counts.refs,
-                ccrEntries: counts.ccrEntries,
-                orphanBlocks: counts.orphanBlocks,
-                sessionExt: counts.ext,
-                checkpoints: counts.cps,
-                pinnedCheckpoints: counts.pinnedCps,
-                l1Entries: counts.l1Entries,
-                stateFields: counts.stateFields,
-            },
+            rows: { ...coreRows, ...counts },
             inlineBytes,
             casExclusiveBytes: cas.exclusiveBytes,
             casExclusiveBlobs: cas.exclusiveBlobs,
@@ -3171,7 +4048,7 @@ export class UnifiedStore {
                 candidates.push({ sessionId: r.session_id, label: r.label ?? undefined, updatedAt: r.updated_at });
             }
         }
-        const zeroRef = this.contentZeroRefReport();
+        const zeroRef = this.legacyTablesPresent ? this.contentZeroRefReport() : { rows: 0, bytesTotal: 0 };
         const pageSize = (this.db.prepare("PRAGMA page_size").get() as { page_size?: number } | undefined)?.page_size ?? 4096;
         return {
             cutoff: archiveAfterDays > 0 ? now - archiveAfterDays * 86_400_000 : null,
@@ -3191,9 +4068,20 @@ export class UnifiedStore {
      *  (#2671/#394) may hold a read transaction; busy_timeout already
      *  absorbs most contention. Throws when all attempts fail: the deletion
      *  itself is already committed, the caller reports the shrink as
-     *  partial. #7674 note: this stays TRUNCATE — vacuum is an explicit
-     *  operator request, so the reclaim is a requested shrink, not the
-     *  implicit engine-internal truncate that the corruption came from. */
+     *  partial. #7674 note: with NO known live peer this stays TRUNCATE —
+     *  vacuum is an explicit operator request, so the reclaim is a
+     *  requested shrink, not the implicit engine-internal truncate that the
+     *  corruption came from. #8167 note: with a live bili peer PRESENT the
+     *  checkpoint degrades TRUNCATE→PASSIVE — the truncate could reclaim
+     *  journal frames the peer still reads (the #7156 "2nd reference to
+     *  page" signature is exactly what that produces); the cost is that the
+     *  file does not shrink below the peer's read horizon until the peer
+     *  exits and a later vacuum truncates. Known limit (same as the #7156
+     *  integrity-cache gate): detection is best-effort dual-evidence, so a
+     *  FIRST writer cannot see a LATER peer in the lockfile — the
+     *  unconditional fix for the delete class is the #8167 hard exit
+     *  (shared-topology close(): no db.close() while the WAL may be
+     *  shared; private stores close normally). */
     vacuum(mode: "full" | "incremental"): void {
         if (mode === "incremental") {
             this.db.exec("PRAGMA incremental_vacuum");
@@ -3203,7 +4091,12 @@ export class UnifiedStore {
         for (let attempt = 0; attempt < 3; attempt++) {
             try {
                 this.db.exec("VACUUM");
-                this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                if (this.activeForeignWriter() === null) {
+                    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+                } else {
+                    loggerLog("warn", `[storage] VACUUM checkpoint downgraded TRUNCATE→PASSIVE for ${this.dbPath}: a live bili peer may still need the WAL floor (#8167/#7156); the file will not shrink below its read horizon`);
+                    this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+                }
                 return;
             } catch (err) {
                 lastErr = err;
@@ -3225,7 +4118,7 @@ export class UnifiedStore {
     static readonly BLOCK_ARCHIVE_LOG_NAME = "block-archive.jsonl";
 
     /** #3901/#3463: archive one session. The full row bodies (messages,
-     *  blocks, refs, dead refs, ccr, session_ext, unpinned checkpoints) are
+     *  blocks, refs, dead refs, session_ext, unpinned checkpoints) are
      *  exported verbatim — content bodies included — as ONE JSON line
      *  appended to `<archiveDir>/archive.jsonl` (the single append-only log;
      *  a crash mid-append leaves at most one truncated line which the
@@ -3265,7 +4158,6 @@ export class UnifiedStore {
         const blocks = (this.db.prepare("SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const refsRows = (this.db.prepare("SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const deadRefs = (this.db.prepare("SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
-        const ccr = (this.db.prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord").all(sessionId) as Record<string, unknown>[]);
         const ext = (this.db.prepare("SELECT key, value_json, updated_at FROM session_ext WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
         const checkpoints = (this.db.prepare("SELECT cp_id, seq_at, block_set_hash, kind, created_at, pinned, label, state_hash FROM checkpoints WHERE session_id = ?").all(sessionId) as Record<string, unknown>[]);
         // #6785 step 7: the reaped-block journal rides the archive too.
@@ -3276,7 +4168,6 @@ export class UnifiedStore {
         for (const m of messages) wanted.add(m.content_hash as string);
         for (const mm of mediaMaps) wanted.add(mm.media_hash as string);
         for (const b of blocks) { wanted.add(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) wanted.add(b.one_hash as string); }
-        for (const e of ccr) { wanted.add(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) wanted.add(e.orig_hash as string); }
         for (const cp of checkpoints) if (cp.pinned === 0) wanted.add(cp.state_hash as string);
         const content: Record<string, string> = {};
         for (const hash of wanted) {
@@ -3295,7 +4186,7 @@ export class UnifiedStore {
         // and every failed attempt would add another full copy. The line
         // still reaches the log before COMMIT, so a committed sweep always
         // has its export.
-        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, ccrEntries: ccr, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
+        const archiveLine = JSON.stringify({ version: 1, sessionId, archivedAt: Date.now(), session: row, content, messages, mediaMaps, blocks, refs: refsRows, deadRefs, sessionExt: ext, checkpoints, orphanBlocks: orphans, stateFields }) + "\n";
         // --- sweep the row bodies (refcount discipline; pinned checkpoints survive) ---
         let contentRowsDeleted = 0;
         this.db.transaction(() => {
@@ -3303,17 +4194,16 @@ export class UnifiedStore {
             for (const m of messages) rel.push(m.content_hash as string);
             for (const mm of mediaMaps) rel.push(mm.media_hash as string);
             for (const b of blocks) { rel.push(b.summary_hash as string); if (b.one_hash !== null && b.one_hash !== undefined) rel.push(b.one_hash as string); }
-            for (const e of ccr) { rel.push(e.content_hash as string); if (e.orig_hash !== null && e.orig_hash !== undefined) rel.push(e.orig_hash as string); }
             for (const cp of checkpoints) if (cp.pinned === 0) { rel.push(cp.state_hash as string); this.db.prepare("DELETE FROM checkpoints WHERE cp_id = ?").run(cp.cp_id); }
             this.db.prepare("DELETE FROM messages WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM message_media WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM orphan_blocks WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM state_fields WHERE session_id = ?").run(sessionId);
+            this.stateFieldCache.delete(sessionId);
             this.deleteEgressOps(sessionId);
             this.db.prepare("DELETE FROM dead_refs WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM refs WHERE session_id = ?").run(sessionId);
-            this.db.prepare("DELETE FROM ccr_entries WHERE session_id = ?").run(sessionId);
             this.db.prepare("DELETE FROM session_ext WHERE session_id = ?").run(sessionId);
             this.db.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId);
             for (const hash of rel) this.releaseContent(hash);
@@ -3341,7 +4231,6 @@ export class UnifiedStore {
             blocks: Record<string, unknown>[];
             refs: Record<string, unknown>[];
             deadRefs: Record<string, unknown>[];
-            ccrEntries: Record<string, unknown>[];
             sessionExt: Record<string, unknown>[];
             checkpoints: Record<string, unknown>[];
             orphanBlocks?: Record<string, unknown>[];
@@ -3399,11 +4288,6 @@ export class UnifiedStore {
                 addRef(b.summary_hash);
                 addRef(b.one_hash);
             }
-            for (const e of dump.ccrEntries) {
-                addRef(e.content_hash);
-                const eh = (e as { orig_hash?: unknown }).orig_hash;
-                if (typeof eh === "string") addRef(eh);
-            }
             for (const cp of dump.checkpoints) {
                 if (!this.getCheckpoint(cp.cp_id as string)) addRef(cp.state_hash);
             }
@@ -3432,8 +4316,6 @@ export class UnifiedStore {
             for (const r of dump.refs) insRef.run(sessionId, r.ord, r.raw_id, r.ref, r.ref_num ?? null);
             const insDead = this.db.prepare("INSERT INTO dead_refs (session_id, ord, ref, ref_num, recorded_at) VALUES (?, ?, ?, ?, ?)");
             for (const d of dump.deadRefs) insDead.run(sessionId, d.ord, d.ref, d.ref_num, d.recorded_at);
-            const insCcr = this.db.prepare("INSERT INTO ccr_entries (session_id, ord, ccr_key, content_hash, orig_hash) VALUES (?, ?, ?, ?, ?)");
-            for (const e of dump.ccrEntries) insCcr.run(sessionId, e.ord, e.ccr_key, e.content_hash, typeof (e as { orig_hash?: unknown }).orig_hash === "string" ? (e as { orig_hash: string }).orig_hash : null);
             const insExt = this.db.prepare("INSERT INTO session_ext (session_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)");
             for (const x of dump.sessionExt) {
                 insExt.run(sessionId, x.key, x.value_json, typeof x.updated_at === "number" && Number.isFinite(x.updated_at) ? x.updated_at : Date.now());
@@ -3447,12 +4329,12 @@ export class UnifiedStore {
             for (const f of dump.stateFields ?? []) insStateField.run(sessionId, f.field, f.value_json);
             this.db
                 .prepare(`UPDATE sessions SET parent_session_id = ?, fork_point_seq = ?, protocol = ?, label = ?, title = ?, host_title = ?, namespace = ?, origin = ?,
-                    created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, ccr_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`)
+                    created_at = ?, updated_at = ?, next_block_id = ?, next_run_id = ?, meta_json = ?, stats_json = ?, metadata_json = ?, kstate_json = ?, tail_json = ?, last_ingested_seq = ?, orphans_json = ?, status = 'active' WHERE session_id = ?`)
                 .run(
                     sess.parentSessionId ?? null, sess.forkPointSeq ?? null, sess.protocol ?? null, sess.label ?? null,
                     sess.title ?? null, sess.hostTitle ?? null, sess.namespace ?? "proxy", sess.origin ?? null,
                     sess.createdAt, sess.updatedAt, sess.nextBlockId, sess.nextRunId,
-                    sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson, sess.ccrJson ?? null,
+                    sess.metaJson, sess.statsJson, sess.metadataJson, sess.kstateJson, sess.tailJson,
                     sess.lastIngestedSeq ?? null, sess.orphansJson ?? null, sessionId,
                 );
         });
@@ -3592,10 +4474,13 @@ export class UnifiedStore {
     /** #3901/#3463: age-sweep GC. Sessions whose updated_at is older than
      *  the retention cutoff are archived (export + sweep); zero-ref content
      *  rows left by any path are collected. `vacuum: 'full'` additionally
-     *  rebuilds the database file. `vacuum: 'incremental'` hands the
-     *  freelist back without the rewrite, but only on a file whose header
-     *  says auto_vacuum=INCREMENTAL (see storagePragmas); on a file created
-     *  with auto_vacuum=0 it is a no-op until one full VACUUM converts it. */
+     *  rebuilds the database file — and since #8215 every opener arms
+     *  auto_vacuum=0, so the full rewrite is also the one-time migration
+     *  that converts a legacy INCREMENTAL-layout header to 0. `vacuum:
+     *  'incremental'` hands the freelist back without the rewrite, but only
+     *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
+     *  default 0-layout it is a no-op — reclamation there is the offline
+     *  full rewrite only. */
     gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that
@@ -3629,10 +4514,15 @@ export class UnifiedStore {
                 if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
             }
         }
-        const zero = this.db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
-        if (zero.n > 0) {
-            loggerLog("info", `[#4796] gc: collecting ${zero.n} zero-ref content rows in batches of ${GC_ZERO_REF_BATCH_SIZE}`);
-            contentRowsDeleted += this.collectZeroRefContent(GC_ZERO_REF_BATCH_SIZE);
+        // KDD #25: the CAS lives in the legacy group — a 7-table instance
+        // has no content table, so the sweep (the report below it) is
+        // skipped, not a crash that aborts the whole gc run.
+        if (this.legacyTablesPresent) {
+            const zero = this.db.prepare("SELECT COUNT(*) AS n FROM content WHERE refcount <= 0").get() as { n: number };
+            if (zero.n > 0) {
+                loggerLog("info", `[#4796] gc: collecting ${zero.n} zero-ref content rows in batches of ${GC_ZERO_REF_BATCH_SIZE}`);
+                contentRowsDeleted += this.collectZeroRefContent(GC_ZERO_REF_BATCH_SIZE);
+            }
         }
         if (opts.vacuum === "full") {
             const sizeBefore = this.dbFileSize();
@@ -3825,6 +4715,10 @@ export class UnifiedStore {
     }
 
     setKv(namespace: string, key: string, value: unknown): void {
+        // KDD #25: the 256-char cap is eg-plane discipline only (the egress
+        // plane is SQLite-only; legacy mode keeps the historical 4 MB budget —
+        // pre-existing legacy keys may already hold large values).
+        if (egressPlaneGateOn()) assertKvValueSize(namespace, key, value);
         validateExtKey(namespace, "namespace");
         validateExtKey(key, "key");
         const valueJson = serializeExtValue(value);
@@ -3993,7 +4887,7 @@ export class UnifiedStore {
 
     counts(): Record<string, number> {
         const out: Record<string, number> = {};
-        for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "ccr_entries", "content", "checkpoints"]) {
+        for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "content", "checkpoints"]) {
             const row = this.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number };
             out[t] = row.n;
         }
@@ -4011,6 +4905,50 @@ export class UnifiedStore {
         return (this.db.prepare("SELECT session_id FROM sessions ORDER BY session_id").all() as { session_id: string }[]).map(
             (r) => r.session_id,
         );
+    }
+
+    /** #8206: indexed prefix scan for `|sub:` sibling rows updated strictly
+     *  after `afterUpdatedAt`. Uses PRIMARY KEY range bounds (`:` → `;`) so
+     *  sessions with no siblings touch one leaf page. */
+    listSubLanesAfter(rawId: string, afterUpdatedAt: number): { sessionId: string; updatedAt: number; blocks: number }[] {
+        const prefix = `${rawId}|sub:`;
+        const upper = `${rawId}|sub;`;
+        if (!this.legacyTablesPresent) {
+            const rows = this.db
+                .prepare(
+                    `SELECT session_id AS sessionId, updated_at AS updatedAt
+                       FROM sessions
+                      WHERE session_id >= ? AND session_id < ? AND updated_at > ?
+                      ORDER BY updated_at DESC`,
+                )
+                .all(prefix, upper, afterUpdatedAt) as { sessionId: string; updatedAt: number }[];
+            return rows.map((r) => ({ sessionId: r.sessionId, updatedAt: r.updatedAt, blocks: 0 }));
+        }
+        return this.db
+            .prepare(
+                `SELECT s.session_id AS sessionId, s.updated_at AS updatedAt,
+                        (SELECT COUNT(*) FROM blocks b WHERE b.session_id = s.session_id) AS blocks
+                   FROM sessions s
+                  WHERE s.session_id >= ? AND s.session_id < ? AND s.updated_at > ?
+                  ORDER BY s.updated_at DESC`,
+            )
+            .all(prefix, upper, afterUpdatedAt) as { sessionId: string; updatedAt: number; blocks: number }[];
+    }
+
+    /** #8206: last `limit` live non-summary ingested message identities for a
+     *  session, oldest-to-newest. Reads only `messages` (no CAS hydration). */
+    tailMessageIdentities(sessionId: string, limit: number): { msgId: string; identity: string }[] {
+        if (!this.legacyTablesPresent || limit <= 0) return [];
+        const rows = this.db
+            .prepare(
+                `SELECT msg_id, identity
+                   FROM messages
+                  WHERE session_id = ? AND retired_at IS NULL AND msg_id NOT LIKE 'acp_summary_%'
+                  ORDER BY seq DESC
+                  LIMIT ?`,
+            )
+            .all(sessionId, limit) as { msg_id: string; identity: string }[];
+        return rows.reverse().map((r) => ({ msgId: r.msg_id, identity: r.identity }));
     }
 
     /** Identity lookup (#2960 R2.1): resolve the durable (namespace,
@@ -4121,6 +5059,47 @@ export class UnifiedStore {
      *  compressed-token sum). Replaces the bounded envelope-file decode the
      *  disk index performs per refresh. */
     webSummaryRows(): WebSummaryRow[] {
+        // #B4 (KDD#25): a 7-table (egress) instance does NOT create the legacy
+        // CAS projection tables — the `blocks` CTE below would throw "no such
+        // table: blocks" and the whole list would crash to the disk walk, where
+        // egress sessions (no JSON files) are missing → the panel shows 0.
+        // When the legacy group is absent, query the sessions table alone
+        // (blocks-derived fields zero/NULL) and count the egress_state rows so
+        // a single-turn egress session isn't mistaken for an empty stub
+        // (isEmptyStub checks egressRecords).
+        if (!this.legacyTablesPresent) {
+            const rows = this.db
+                .prepare(
+                    `SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
+                            s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
+                            s.stats_json AS statsJson, s.metadata_json AS metadataJson,
+                            (SELECT COUNT(*) FROM egress_state es
+                              WHERE es.session_id = s.session_id AND es.msgid <> 'egress-system') AS egressRecords
+                     FROM sessions s`,
+                )
+                .all() as Array<{
+                    sessionId: string; title: string | null; hostTitle: string | null; label: string | null;
+                    protocol: string | null; origin: string | null; status: string; updatedAt: number;
+                    statsJson: string; metadataJson: string; egressRecords: number;
+                }>;
+            return rows.map((r) => ({
+                sessionId: r.sessionId,
+                title: r.title ?? undefined,
+                hostTitle: r.hostTitle ?? undefined,
+                label: r.label ?? undefined,
+                protocol: r.protocol ?? undefined,
+                origin: r.origin ?? undefined,
+                status: r.status,
+                updatedAt: r.updatedAt,
+                statsJson: r.statsJson,
+                metadataJson: r.metadataJson,
+                blocks: 0,
+                firstTopic: null,
+                firstSummary: null,
+                activeCompressedTokens: 0,
+                egressRecords: r.egressRecords ?? 0,
+            }));
+        }
         // #7156: a corrupt/empty payload_json (e.g. left by an interrupted
         // .recover) made json_extract throw "malformed JSON" and fail the WHOLE
         // .all() — the panel then silently fell back to 0 historical sessions.
@@ -4182,6 +5161,7 @@ export class UnifiedStore {
             firstTopic: r.firstTopic,
             firstSummary: r.firstSummary,
             activeCompressedTokens: r.activeCompressed ?? 0,
+            egressRecords: 0,
         }));
     }
 
@@ -4231,6 +5211,16 @@ export class UnifiedStore {
         return row?.metadata_json ?? null;
     }
 
+    // #9658: write a session's metadata_json verbatim (the retry/idempotency path
+    // reads it back through the lazy metadata proxy and recoverCompletedFork's
+    // viewForAsync, so the fork receipt must live HERE — the kernel envelope is
+    // not what resolveForkConversation reads). Used to merge the fork receipt into
+    // the birth-ingest row, which was written before adoption derived it.
+    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): void {
+        this.db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?")
+            .run(JSON.stringify(metadata), sessionId);
+    }
+
     getOrphansJson(sessionId: string): string | null {
         const row = this.db.prepare("SELECT orphans_json FROM sessions WHERE session_id = ?")
             .get(sessionId) as { orphans_json: string | null } | undefined;
@@ -4257,9 +5247,9 @@ export class UnifiedStore {
     getSessionRow(sessionId: string): SessionRow | null {
         const row = this.db
             .prepare(
-                `SELECT session_id, parent_session_id, fork_point_seq, fork_egress_watermark, protocol, label, title, host_title, namespace, origin, status,
+                `SELECT session_id, parent_session_id, fork_point_seq, fork_egress_watermark, egress_base_rid, protocol, label, title, host_title, namespace, origin, status,
                         created_at, updated_at, next_block_id, next_run_id,
-                        meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json
+                        meta_json, stats_json, metadata_json, kstate_json, tail_json, last_ingested_seq, orphans_json
                  FROM sessions WHERE session_id = ?`,
             )
             .get(sessionId) as Record<string, unknown> | undefined;
@@ -4269,6 +5259,7 @@ export class UnifiedStore {
             parentSessionId: (row.parent_session_id as string | null) ?? null,
             forkPointSeq: (row.fork_point_seq as number | null) ?? null,
             forkEgressWatermark: (row.fork_egress_watermark as number | null) ?? null,
+            egressBaseRid: (row.egress_base_rid as number | null | undefined) ?? null,
             protocol: (row.protocol as string | null) ?? null,
             label: (row.label as string | null) ?? null,
             title: (row.title as string | null) ?? null,
@@ -4285,7 +5276,6 @@ export class UnifiedStore {
             metadataJson: row.metadata_json as string,
             kstateJson: row.kstate_json as string,
             tailJson: row.tail_json as string,
-            ccrJson: (row.ccr_json as string | null) ?? null,
             lastIngestedSeq: (row.last_ingested_seq as number | null | undefined) ?? null,
             orphansJson: (row.orphans_json as string | null | null | undefined) ?? null,
         };
@@ -4310,6 +5300,7 @@ export class UnifiedStore {
      *  drop the newest live rows from the cloned child. Null when the session
      *  has no live rows. */
     lastLiveSeq(sessionId: string): number | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data
         const row = this.db
             .prepare("SELECT MAX(seq) AS m FROM messages WHERE session_id = ? AND retired_at IS NULL")
             .get(sessionId) as Record<string, unknown>;
@@ -4342,7 +5333,7 @@ export class UnifiedStore {
      *  so neither ledger rows nor a half-initialized child survive failure.
      *  An unmirrored parent with initial still creates that snapshot and
      *  returns true, without inventing ledger lineage or copied rows. */
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): boolean {
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkOpSeq?: number | null): boolean {
         if (initial && initial.session.sessionId !== childId) throw new Error("cloneSessionRows: initial session does not match child");
         if (parentId === childId) throw new Error("cloneSessionRows: conflicting fork lineage (child equals parent)");
         return this.db.transaction(() => {
@@ -4363,7 +5354,10 @@ export class UnifiedStore {
                     // A legacy-only parent has no ledger to clone. Still
                     // create the prepared child atomically rather than
                     // falling back to an unchecked upsert after releasing
-                    // this transaction.
+                    // this transaction. #9302: completeLog below is a no-op
+                    // here — nothing was copied, so the historian sweep has
+                    // nothing to retire (the main path uses {} for the same
+                    // reason: the fork child's plan is its complete log).
                     if (!initial) return false;
                     if (!this.ingestSession(initial, undefined, { completeLog: true })) throw new Error("cloneSessionRows: initial child ingest failed");
                     return true;
@@ -4386,61 +5380,77 @@ export class UnifiedStore {
                     if (existing.parentSessionId === parentId && existing.forkPointSeq === throughSeq) return true;
                     throw new Error("cloneSessionRows: conflicting fork lineage");
                 }
-                const already = this.db
-                    .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ?")
-                    .get(childId) as Record<string, unknown>;
+                // KDD #25: missing legacy group = no data — the messages table
+                // doesn't exist on a fresh eg instance, so there are no child
+                // rows to conflict with.
+                const already = this.legacyTablesPresent
+                    ? this.db
+                        .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ?")
+                        .get(childId) as Record<string, unknown>
+                    : { n: 0 };
                 if ((already.n as number) > 0) throw new Error("cloneSessionRows: conflicting fork lineage (child already has messages)");
             }
-            this.db
-                .prepare(
-                    `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
-                     SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
-                     WHERE session_id = ? AND seq <= ?`,
-                )
-                .run(childId, parentId, throughSeq);
-            this.db
-                .prepare(
-                    `INSERT INTO message_media (session_id, seq, media_hash)
-                     SELECT ?, seq, media_hash FROM message_media
-                     WHERE session_id = ? AND seq <= ?`,
-                )
-                .run(childId, parentId, throughSeq);
-            // One refcount bump per COPIED ROW — the same discipline as the
-            // insert path (putContent per landed row) and every release path
-            // (deleteSession/gc/retire release per row). DISTINCT here
-            // under-counted when one session attached the same media bytes to
-            // two messages (two mapping rows, one hash → +1 instead of +2):
-            // deleting the child then the parent dropped the count to zero
-            // while a third session still referenced the bytes, and the
-            // zero-ref sweep deleted live media. (For message content the
-            // serialized JSON embeds the message id, so distinct == per-row
-            // there — but per-row is the invariant, not the optimization.)
-            const hashes = this.db
-                .prepare("SELECT content_hash AS h FROM messages WHERE session_id = ?")
-                .all(childId) as Record<string, unknown>[];
-            for (const row of hashes) this.putContentRef(row.h as string);
-            const media = this.db
-                .prepare("SELECT media_hash AS h FROM message_media WHERE session_id = ?")
-                .all(childId) as Record<string, unknown>[];
-            for (const row of media) this.putContentRef(row.h as string);
-            // Ruling 7439 (fork = whole-table copy): the egress op log is
-            // self-contained (bytes + canonical numbers in its own tables),
-            // so the fork copies BOTH tables wholesale in this same
-            // transaction — the child inherits the parent's full number
-            // space and retired marks, nothing is re-issued across the
-            // fork, and no other logic changes. No-op when the parent has
-            // no egress rows (proxy-mode / egress-off sessions).
-            // #7577 (dual clocks, owner ruling 2026-11-24): the watermark is
-            // the FLOW clock (egressStateMaxSeq — the flow table keeps its
-            // exclusive number pool). The point fork copies ALL FOUR tables
-            // (egress_state, egress_flow, egress_block_state, egress_block_flow):
-            // block rows align on wm via their flow_op_seq pointer, so the
-            // child inherits the parent's block set as of that flow point.
-            this.egressPointForkSession(parentId, childId, this.egressStateMaxSeq(parentId));
-            // #7658: record the egress fork point next to the (often NULL)
-            // unified fork_point_seq — the FLOW watermark the four tables
-            // were copied at. NULL when the parent has no egress rows.
-            const egressWatermark = this.egressStateMaxSeq(parentId) > 0 ? this.egressStateMaxSeq(parentId) : null;
+            // KDD #25: the messages/message_media tables don't exist on a fresh
+            // eg instance — the egress op log is the content authority for
+            // egress-on sessions, so the legacy copy degrades to a no-op. The
+            // egress op-log copy below (egressPointForkSession) and the lineage
+            // row still run: they are the real content authority for egress-on
+            // and must always happen.
+            if (this.legacyTablesPresent) {
+                this.db
+                    .prepare(
+                        `INSERT INTO messages (session_id, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts)
+                         SELECT ?, seq, msg_id, ref, ref_num, role, kind, content_hash, identity, retired_at, ts FROM messages
+                         WHERE session_id = ?`,
+                    )
+                    .run(childId, parentId);
+                this.db
+                    .prepare(
+                        `INSERT INTO message_media (session_id, seq, media_hash)
+                         SELECT ?, seq, media_hash FROM message_media
+                         WHERE session_id = ?`,
+                    )
+                    .run(childId, parentId);
+                // One refcount bump per COPIED ROW — the same discipline as the
+                // insert path (putContent per landed row) and every release path
+                // (deleteSession/gc/retire release per row). DISTINCT here
+                // under-counted when one session attached the same media bytes to
+                // two messages (two mapping rows, one hash → +1 instead of +2):
+                // deleting the child then the parent dropped the count to zero
+                // while a third session still referenced the bytes, and the
+                // zero-ref sweep deleted live media. (For message content the
+                // serialized JSON embeds the message id, so distinct == per-row
+                // there — but per-row is the invariant, not the optimization.)
+                const hashes = this.db
+                    .prepare("SELECT content_hash AS h FROM messages WHERE session_id = ?")
+                    .all(childId) as Record<string, unknown>[];
+                for (const row of hashes) this.putContentRef(row.h as string);
+                const media = this.db
+                    .prepare("SELECT media_hash AS h FROM message_media WHERE session_id = ?")
+                    .all(childId) as Record<string, unknown>[];
+                for (const row of media) this.putContentRef(row.h as string);
+            }
+            // #7577 (dual clocks, owner ruling 2026-11-24) / #9302 / #9355: the fork
+            // copies the parent's egress ledger up to the fork point. forkOpSeq is the
+            // op_seq watermark that defines it; null/undefined → whole-table copy
+            // (fork-to-now, or an egress-off parent). egressForkAtOpSeq copies the flow
+            // prefix (op_seq <= W) verbatim and REGENERATES the child's state by replay
+            // (the parent's op_seq is dense #7574, so the prefix is contiguous and every
+            // I anchor resolves). Historical-fork semantic: W picks an exact write-order
+            // position, so a fork at W taken before a compaction fold yields the
+            // conversation as it was pre-fold. Block rows align on the same watermark.
+            const parentEgressMax = this.egressStateMaxSeq(parentId);
+            const cutForkOpSeq = forkOpSeq ?? null;
+            this.egressForkAtOpSeqSession(parentId, childId, cutForkOpSeq);
+            // #7658: record the egress fork point next to the (often NULL) unified
+            // fork_point_seq — the FLOW op_seq at which the copied prefix completes
+            // (the fork point for a point cut; the parent's high water for a
+            // whole-copy). NULL when the parent has no egress rows. For a point cut
+            // the child's own flow I-MAX(op_seq) IS that completion point.
+            const forkWatermark = cutForkOpSeq !== null
+                ? (this.db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS m FROM egress_flow WHERE session_id = ? AND row_type = 'I'").get(childId) as { m: number }).m
+                : parentEgressMax;
+            const egressWatermark = parentEgressMax > 0 ? forkWatermark : null;
             this.db
                 .prepare(
                     `INSERT INTO sessions (session_id, created_at, updated_at, parent_session_id, fork_point_seq, fork_egress_watermark)
@@ -4458,7 +5468,11 @@ export class UnifiedStore {
                     throughSeq,
                     egressWatermark,
                 );
-            if (initial && !this.ingestSession(initial, undefined, { completeLog: true })) throw new Error("cloneSessionRows: initial child ingest failed");
+            // #9658: forkBirth — the egress block ledger was copied verbatim by
+            // egressForkAtOpSeq above; this birth ingest fills the unified leg
+            // only and must not re-reconcile the block ledger (it would D-reap or
+            // U-mutate the copied blocks — see the recorder gate in ingestSession).
+            if (initial && !this.ingestSession(initial, undefined, { forkBirth: true })) throw new Error("cloneSessionRows: initial child ingest failed");
             return true;
         });
     }
@@ -4558,6 +5572,7 @@ export class UnifiedStore {
         // the full historian record (export/diagnostics) opt in.
         // #5155: fromSeqExclusive narrows the scan to rows appended after a
         // recorded pointer — hot-path pointer upkeep must not walk the table.
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         if (opts?.seqs?.length === 0) return [];
         const seqFilter = opts?.seqs ? ` AND seq IN (${opts.seqs.map(() => "?").join(",")})` : "";
         const afterClause = !opts?.seqs && opts?.fromSeqExclusive !== undefined ? " AND seq > ?" : "";
@@ -4630,6 +5645,7 @@ export class UnifiedStore {
     }
 
     getBlocks(sessionId: string, opts?: { limit: number; offset?: number }): (BlockRow & { summaryHash: string; oneHash: string | null })[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         const rows = this.db
             .prepare(
                 `SELECT b.block_id, b.ord, b.start_seq, b.end_seq, b.start_ref, b.end_ref, b.tier, b.summary_hash, b.one_hash,
@@ -4664,6 +5680,7 @@ export class UnifiedStore {
     }
 
     getDeadRefs(sessionId: string): { ord: number; ref: string; refNum: number; recordedAt: number }[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         const rows = this.db
             .prepare("SELECT ord, ref, ref_num, recorded_at FROM dead_refs WHERE session_id = ? ORDER BY ord")
             .all(sessionId) as Record<string, unknown>[];
@@ -4676,6 +5693,7 @@ export class UnifiedStore {
     }
 
     getRefs(sessionId: string): RefRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         const rows = this.db
             .prepare("SELECT ord, raw_id, ref, ref_num FROM refs WHERE session_id = ? ORDER BY ord")
             .all(sessionId) as Record<string, unknown>[];
@@ -4687,46 +5705,4 @@ export class UnifiedStore {
         }));
     }
 
-    getCcr(sessionId: string): MessageContentStore | null {
-        const row = this.db
-            .prepare("SELECT ccr_json FROM sessions WHERE session_id = ?")
-            .get(sessionId) as { ccr_json: string | null } | undefined;
-        if (!row || row.ccr_json === null) return null;
-        try {
-            const parsed = JSON.parse(row.ccr_json) as MessageContentStore & { ccrSlim?: number };
-            // #6785 step 6: slim envelope — the column keeps key→hash only;
-            // the bytes come back through the CAS via ccr_entries (same
-            // reconstruction as the view leg, one definition in slim.ts).
-            // A slim row with an empty ledger degrades to the file path.
-            if (parsed.ccrSlim === 1) {
-                const entries = this.getCcrEntries(sessionId);
-                return hydrateSlimCcrStore(parsed, entries);
-            }
-            if (parsed && typeof parsed === "object" && parsed.version === 1
-                && parsed.byHash && typeof parsed.byHash === "object"
-                && parsed.byRef && typeof parsed.byRef === "object") {
-                return parsed;
-            }
-        } catch {
-            // fall through: a corrupt mirror degrades to the file path
-        }
-        return null;
-    }
-
-    getCcrEntries(sessionId: string): CcrEntryRow[] {
-        const rows = this.db
-            .prepare("SELECT ord, ccr_key, content_hash, orig_hash FROM ccr_entries WHERE session_id = ? ORDER BY ord")
-            .all(sessionId) as Record<string, unknown>[];
-        return rows.map((r) => ({
-            ord: r.ord as number,
-            key: r.ccr_key as string,
-            content: this.getContent(r.content_hash as string) ?? "",
-            contentHash: r.content_hash as string,
-            // #6785 step 6: null (not "") marks pre-step-6 rows — callers
-            // degrade to the full envelope / file lane instead of
-            // reconstructing an empty original.
-            origContent: r.orig_hash === null || r.orig_hash === undefined ? null : this.getContent(r.orig_hash as string) ?? null,
-            origHash: r.orig_hash === null || r.orig_hash === undefined ? null : (r.orig_hash as string),
-        }));
-    }
 }

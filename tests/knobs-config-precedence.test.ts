@@ -101,7 +101,6 @@ test("defaults: no env, no file", () => {
     assert.equal(gc.intervalMs, 3_600_000);
     assert.equal(knobs.updateRegistryBase(), undefined);
     assert.equal(knobs.updateCheckIntervalMs(), 180_000);
-    assert.equal(knobs.ccrRetrievalTtlMs(), 10 * 60 * 1000);
     assert.equal(knobs.publicSnapshotCapBytes(), 104_857_600);
     assert.equal(knobs.codexCompactMode(), "intercept");
     assert.equal(knobs.decompressTmpCap(), 50);
@@ -174,7 +173,6 @@ test("file tier: every migrated block resolves from the config file", () => {
     assert.equal(gc.intervalMs, 60000);
     assert.equal(knobs.updateRegistryBase(), "https://registry.example.invalid");
     assert.equal(knobs.updateCheckIntervalMs(), 2500);
-    assert.equal(knobs.ccrRetrievalTtlMs(), 300000);
     assert.equal(knobs.codexCompactMode(), "pass");
     assert.equal(knobs.decompressTmpCap(), 7);
     assert.equal(knobs.bodyDumpEnabled(), true);
@@ -267,7 +265,6 @@ test("garbage file values fall back to defaults, never throw", () => {
     assert.equal(knobs.upstreamTimeoutMs(), UPSTREAM_TIMEOUT_MS);
     assert.equal(knobs.replayMaxAttempts(), REPLAY_MAX_ATTEMPTS);
     assert.equal(knobs.persistTailTokens(), 16384);
-    assert.equal(knobs.ccrRetrievalTtlMs(), 10 * 60 * 1000);
 });
 
 test("historical parsing quirks survive migration", () => {
@@ -321,10 +318,11 @@ test("hot reload: rewriting the file between calls changes resolution", () => {
     assert.equal(knobs.streamKeepAliveMs(), 15_000);
 });
 
-test("dump GC caps: default off, floors, explicit-off env wins (#2412)", () => {
+test("dump GC caps: age defaults to 3 days, floors, explicit-off env wins (#2412)", () => {
     clearConfig();
     assert.equal(knobs.dumpGcMaxTotalBytes(), null);
-    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+    // Default-on 3-day age cap (owner ruling 2026-12-04); the byte cap stays opt-in.
+    assert.equal(knobs.dumpGcMaxAgeMs(), 3 * 86_400_000);
 
     setConfig({ diagnostics: { maxTotalBytes: 8 * 1024 * 1024, maxAgeDays: 7 } });
     assert.equal(knobs.dumpGcMaxTotalBytes(), 8 * 1024 * 1024);
@@ -338,6 +336,14 @@ test("dump GC caps: default off, floors, explicit-off env wins (#2412)", () => {
     // 0/negative file values = off
     setConfig({ diagnostics: { maxTotalBytes: 0, maxAgeDays: -3 } });
     assert.equal(knobs.dumpGcMaxTotalBytes(), null);
+    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+
+    // A present-but-non-numeric file value = off (the deliberate gate): it keeps
+    // the pre-#2412-default contract instead of silently upgrading to the 3-day
+    // default, so a malformed config never changes retention behavior.
+    setConfig({ diagnostics: { maxAgeDays: "7" } });
+    assert.equal(knobs.dumpGcMaxAgeMs(), null);
+    setConfig({ diagnostics: { maxAgeDays: true } });
     assert.equal(knobs.dumpGcMaxAgeMs(), null);
 
     // a SET env var always wins over the file tier — including explicit off

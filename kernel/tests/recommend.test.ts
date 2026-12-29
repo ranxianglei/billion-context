@@ -54,12 +54,10 @@ function toolMsg(id: string, toolName: string): CoreMessage {
 function assignAll(
   messages: CoreMessage[],
   state = createInitialState(),
-  opts?: { isProtected?: (m: CoreMessage) => boolean },
 ) {
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
-    isProtected: opts?.isProtected,
   }).map;
   return state;
 }
@@ -196,27 +194,31 @@ test("buildCompressibleRanges: groups contiguous compressible messages", () => {
   assert.equal(ranges.protected.length, 0);
 });
 
-test("buildCompressibleRanges: protected tools get BLOCKED, excluded from compressible", () => {
+test("buildCompressibleRanges: protected tools are excluded from compressible and listed under protected (#9575)", () => {
   const messages = [
     msg("a", "x".repeat(2000)),
     toolMsg("p", "skill"),
     msg("c", "z".repeat(2000)),
   ];
-  const state = assignAll(messages, undefined, {
-    isProtected: (m) => m.contentType === "tool-call" && m.toolName === "skill",
-  });
+  const state = assignAll(messages);
   const ranges = buildCompressibleRanges(
     messages,
     state,
     config({ protectedTools: ["skill"] }),
   );
-  assert.equal(
-    ranges.compressible.length,
-    1,
-    "a and c form one contiguous range",
-  );
+  // #9575: the protected tool now carries a real ref (m00002) and sits in the
+  // `protected` list instead of being BLOCKED. a and c are no longer
+  // ref-adjacent (the protected message consumes a slot), so they form two
+  // separate ranges rather than one contiguous m00001-m00002.
+  assert.equal(ranges.compressible.length, 2, "a and c are separate ranges");
   assert.equal(ranges.compressible[0]!.startRef, "m00001");
-  assert.equal(ranges.compressible[0]!.endRef, "m00002");
+  assert.equal(ranges.compressible[0]!.endRef, "m00001");
+  assert.equal(ranges.compressible[1]!.startRef, "m00003");
+  assert.equal(ranges.compressible[1]!.endRef, "m00003");
+  assert.ok(
+    ranges.protected.some((p) => p.startRef === "m00002"),
+    `protected tool listed under protected: ${JSON.stringify(ranges.protected)}`,
+  );
 });
 
 test("buildCompressibleRanges: protected zone splits compressible groups", () => {
@@ -461,7 +463,13 @@ test("buildCompressibleRanges: CJK-aware countTokens inflates Chinese pending vs
   ];
   const state = assignAll(messages);
 
-  const chars4 = buildCompressibleRanges(messages, state, config());
+  const chars4 = buildCompressibleRanges(
+    messages,
+    state,
+    config(),
+    undefined,
+    (t) => Math.ceil(t.length / 4),
+  );
   const cjk = buildCompressibleRanges(
     messages,
     state,
@@ -483,11 +491,25 @@ test("buildCompressibleRanges: CJK-aware countTokens inflates Chinese pending vs
   );
 });
 
-test("buildCompressibleRanges: default countTokens preserves chars/4 legacy behavior", () => {
+test("buildCompressibleRanges: default countTokens is the production estimator (ASCII parity, CJK-aware)", () => {
+  // #8434 F-4: the default used to be chars/4 (estimateTextTokens); it is now
+  // unified on defaultCountTokens so a caller that omits countTokens can no
+  // longer drift from the apply/screen side. ASCII content scores identically
+  // under both estimators, so the legacy parity assertion still holds; the
+  // CJK line pins the new behavior (1 tok/char, not chars/4).
   const messages = [msg("a", "x".repeat(40))];
   const state = assignAll(messages);
   const ranges = buildCompressibleRanges(messages, state, config());
   assert.equal(ranges.compressible[0]!.tokens, 10, "chars/4 of 40 chars = 10");
+
+  const cjkMessages = [msg("a", "日".repeat(40))];
+  const cjkState = assignAll(cjkMessages);
+  const cjkRanges = buildCompressibleRanges(cjkMessages, cjkState, config());
+  assert.equal(
+    cjkRanges.compressible[0]!.tokens,
+    40,
+    "CJK-aware default: 40 chars = 40 tokens (not 10)",
+  );
 });
 
 test("computeProtectedRefs: injected countTokens sizes the recent-token zone", () => {

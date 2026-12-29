@@ -169,7 +169,7 @@ async function drive(sc: Scenario, sessionId: string): Promise<string[]> {
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const proxyOptions: ProxyOptions = {
             port: 0,
@@ -182,7 +182,7 @@ async function drive(sc: Scenario, sessionId: string): Promise<string[]> {
                 injectTool: true,
                 injectNudge: true,
                 absorb: { enabled: true, contextThresholdPct: sc.absorbPct },
-                ...(sc.ccr ? { ccr: { enabled: true, minToolTokens: 50 } } : {}),
+                ...(sc.ccr ? { } : {}),
             },
             promptCache: { routing: "auto" },
             sessionHeader: "x-acp-session",

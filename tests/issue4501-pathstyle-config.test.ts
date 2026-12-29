@@ -55,7 +55,7 @@ async function startRig(declaredOutput?: number): Promise<Rig> {
     // opts.upstream + urlPath, and providers.* keys must match that same URL.
     const origin = `http://127.0.0.1:${upstreamPort}`;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const proxy = await startServer({

@@ -59,6 +59,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import os from "node:os";
+import { dataDirName } from "../../src/paths.js";
 
 const DSH_BIN = process.env.E2E_DSH_BIN ?? "dsh";
 const GATE = process.env.ACP_TEST_E2E_DSH_NATIVE === "1";
@@ -485,7 +486,7 @@ function buildRig(tag: string, withAutoReview: boolean): Rig {
         stopAndFlush,
         persistedSessions: () => ({
             state: JSON.stringify(readDir(path.join(xdg.state, "billion-context", "sessions"))),
-            data: JSON.stringify(readDir(path.join(xdg.data, "billion-context", "sessions"))),
+            data: JSON.stringify(readDir(path.join(xdg.data, dataDirName(), "sessions"))),
         }),
         cleanup: () => { if (process.env.E2E_KEEP_ARTIFACTS === "1") return; try { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(outDir, { recursive: true, force: true }); } catch { /* best-effort */ } },
     };

@@ -109,7 +109,7 @@ test("#1027: gateway-hosted deepseek model gets proactive strict-echo repair, no
     setLogCapture((level, msg) => captured.push({ level, msg }));
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-semc-"));
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const seenBodies: string[] = [];
     let n = 0;
     const { proxy, upstream, proxyPort, upstreamPort } = await startHarness((bodyText, res) => {

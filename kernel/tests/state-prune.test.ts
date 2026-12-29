@@ -133,6 +133,39 @@ test("prune removes covered messages and injects summary at anchor", () => {
   assert.equal(result[2]!.id, "m4");
 });
 
+test("prune: a block carrying carrierRid stamps its carrier with ledgerSeq (#9004)", () => {
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({
+      blockId: "b1",
+      summary: "the summary",
+      effectiveMessageIds: ["m2", "m3"],
+      carrierRid: 7,
+    }),
+  );
+  const messages = [msg("m1"), msg("m2"), msg("m3"), msg("m4")];
+  const result = prune(messages, state);
+  const carrier = result.find((m) => m.id === "acp_summary_b1");
+  assert.ok(carrier, "carrier injected");
+  assert.equal(carrier.ledgerSeq, 7, "block.carrierRid stamped as the carrier's ledgerSeq");
+});
+
+test("prune: a block WITHOUT carrierRid renders a carrier with no ledgerSeq — legacy (#9004)", () => {
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({
+      blockId: "b1",
+      summary: "the summary",
+      effectiveMessageIds: ["m2", "m3"],
+    }),
+  );
+  const messages = [msg("m1"), msg("m2"), msg("m3"), msg("m4")];
+  const result = prune(messages, state);
+  const carrier = result.find((m) => m.id === "acp_summary_b1");
+  assert.ok(carrier, "carrier injected");
+  assert.equal(carrier.ledgerSeq, undefined, "no carrierRid → no ledgerSeq (a legacy block books fresh on its first record)");
+});
+
 test("prune preserves first user message even when covered", () => {
   const state = createInitialState();
   state.blocks.push(

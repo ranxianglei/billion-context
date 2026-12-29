@@ -45,7 +45,7 @@ test("google lane records the k̂ denominator and learns the calibration factor 
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
     _resetSessionsForTest();
     setRegistryForTest({});
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
 
     // Fake Gemini: replies with a text frame + stop frame, both carrying
     // usageMetadata whose promptTokenCount is 3x the chars/4 caliber of the

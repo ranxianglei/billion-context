@@ -15,10 +15,13 @@ The decision core of the whole product: given canonical cores plus the session's
 - **Message ids are never reused.** A content-hash id and a ref number (`mNNNNN`) denote exactly one message forever, even after it dies — the model can cite any number it has ever seen.
 - **Lossless round-trip; protected-tool hard exclusion; canonical node order.** Structural invariants, human-gated.
 - **Human-only review, always.** Any `kernel/**` change sits at the same tier as `src/update.ts`: no auto-merge, ever; PR body must declare `kernel-change: <reason>` (CI `kernel-guard`).
+- **Diagnostics ride an injected sink, never the process console (#7791).** The core stays I/O-free, so mid-turn diagnostics (screen-drop budget, config validation) reach the host through `Ports.warn` — default `console.warn` for CLI lanes, `src/kernel-warn-channel.ts` for bili's: inline lanes write bili.log only (in an embedded host, stderr IS the TUI), server lanes go through the tee logger.
 
 ## How it works
 
 **Input.** Canonical cores (host-agnostic message form) plus `CompressionState` — blocks / refs / dead_refs / checkpoints / nudge / tokenSnapshot. The judgment runs on the EXACT array class `applyCompression` executes on (`applyView`, KDD #12).
+
+**Two entry points (#9160).** `processTurn` runs the full pipeline over the whole view — the fold path, and every lane without ledger authority. `processTurnIncremental` runs the TRANSFORM nodes over the fresh tail only; the decision nodes read the full ledger view (`ledgerView`) and compute protection from it themselves (the host-computed `protectedSnapshot` hand-off was retired in #9575), and the global modules (prune, absorb) run only on the fold pass. The openai lane feeds it the tail from turn 2 onward; the seed prefix is judged from the ledger and never reprocessed.
 
 **Unit projection.** `projectUnit` (`kernel/src/unit-projection.ts`) is the ONLY foldability definition (#3236): boundary widen → carrier/coverage/media carve → protected-zone carve → turn-integrity → emptiness, returning either a structured projection or the ready-to-throw fatal error byte-identical to the apply side. The recommend side re-screens final units through it and demotes fatal units to gaps — no advertise→reject oscillation.
 

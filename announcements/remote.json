@@ -1,4 +1,28 @@
 {
   "v": 1,
-  "entries": []
+  "entries": [
+    {
+      "id": "dsh-219-old-session-rebase",
+      "kind": "warning",
+      "tone": "warn",
+      "title": {
+        "en": "Old DSH sessions on 0.1.219 may lose compressed context — start a new session",
+        "zh-CN": "DSH 老会话升级 0.1.219 后可能丢失压缩上下文——建议开新会话"
+      },
+      "desc": {
+        "en": "0.1.219 changed message-ID matching (#8098). Continuing an OLD session after upgrading: IDs switch from legacy h_… to DSH-native UUIDs, so compression records stop matching and get misread as a host-native compaction — compression state is wiped (rebase). A host reinstall + restore does too (#8365). Result: folded history replays raw, context balloons, cache misses; severe cases hit context-limit errors. Start a new session after upgrading; if you must keep it, watch for ballooning requests or context-limit errors and abandon it early. New sessions are unaffected. Fix progress: #8362.",
+        "zh-CN": "0.1.219 调整了消息 ID 匹配方式(#8098 相关)。升级后继续老会话(升级前已积累压缩/折叠历史的会话)时,消息 ID 从旧格式 h_… 切到 DSH 原生 UUID,已有压缩记录对不上号,被误判为「宿主刚做了原生压缩」而整份清空(rebase);宿主重装后恢复老会话同样触发(#8365)。后果:折叠历史原文回灌、上下文暴涨、前缀缓存 miss(成本与延迟上升),严重时上游报上下文超限、会话无法继续。建议:升级后直接开新会话;不便切换时留意「Sent to LLM」体积暴涨、压缩怎么压都不降、反复 context limit 报错,尽早弃用老会话。新会话不受影响。根因已定位,修复进展见 #8362。"
+      },
+      "hint": {
+        "en": "For DSH users with sessions created before the upgrade; new sessions are unaffected. Collapsing cache hits or repeated context-limit errors in an old session mean this issue — switch to a new session early.",
+        "zh-CN": "适用对象:有升级前老会话的 DSH 用户;新会话不受影响。老会话若出现缓存命中骤降、上下文反复超限,即为本问题,请尽早切新会话。"
+      },
+      "ctaLabel": "See #8362",
+      "ctaUrl": "https://github.com/ranxianglei/billion-context/issues/8362",
+      "versions": ["0.1.219"],
+      "dismiss": "persistent",
+      "priority": 70,
+      "publishedAt": "2026-12-08T01:05:00Z"
+    }
+  ]
 }

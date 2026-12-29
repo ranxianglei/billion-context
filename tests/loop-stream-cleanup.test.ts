@@ -24,10 +24,9 @@ function context(protocol: LoopCtx["protocol"] = "openai"): LoopCtx {
         session: {
             id: "loop-stream-cleanup", meta: {},
             stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0,
-                cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0,
-                retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+                cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0 },
             metadata: {}, createdAt: Date.now(), lastSeen: Date.now(), state: createInitialState(),
-            blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+            blockContents: new Map(), inFlight: 0, persisted: false,
         },
         log: () => {},
     };
@@ -36,7 +35,7 @@ function context(protocol: LoopCtx["protocol"] = "openai"): LoopCtx {
 function loop(stream: ReadableStream<Uint8Array>, adapter = createOpenaiAdapter(requestBody),
     url = "http://127.0.0.1:1/unused", ctx = context()) {
     return runCompressLoop(stream, ctx, requestBody, { url, headers: { "content-type": "application/json" } },
-        adapter, buildCompressSystemPrompt());
+        adapter);
 }
 
 function openStream(frame: string, rejectCancel = false) {

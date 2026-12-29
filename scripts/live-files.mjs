@@ -39,7 +39,6 @@ export const LIVE_FILES = [
     "tests/opencode-native.test.ts",
     "tests/overlay-busy-lock.test.ts",
     "tests/pi-native.test.ts",
-    "tests/plugin-fork.test.ts",
     "tests/port-zone-live.test.ts",
     "tests/port-zone.test.ts",
     "tests/release-ci-gate.test.ts",
@@ -142,6 +141,17 @@ export const LIVE_FILES = [
     "tests/pack-install.test.ts",
     // Runs the Linux janitor shell against per-case local API fixtures; no ports or credentials.
     "tests/ci-janitor-fork-heads.test.ts",
+    // Spawns short-lived `bash -c` children executing the extracted ci.yml plan
+    // script with env fixtures; results land in mkdtemp dirs — no ports, no
+    // credentials, no long-lived listeners, safe under --test-concurrency.
+    "tests/ci-stale-pr-gate.test.ts",
+    // #7858: spawns `node --import tsx src/index.ts -c <name> sessions ls`
+    // in an mkdtemp XDG sandbox (hermetic dirs, no network/ports/creds).
+    "tests/cli-config-flag-store.test.ts",
+    // #7806: spawns short-lived fake `git`/`npm` PATH-shim children against
+    // mkdtemp dirs (shimmed global root, fixture source tree); no network,
+    // no ports, no credentials, safe under --test-concurrency.
+    "tests/install-ref.test.ts",
     // Heap-bounded log readers in isolated children; private files, no sockets.
     "tests/web-logs-query.test.ts",
     // Native-zstd absence is simulated in an isolated Node child; it binds
@@ -161,6 +171,63 @@ export const LIVE_FILES = [
     // mkdtemp-isolated per test, so the zone band is irrelevant; the entry is
     // for the tripwire, like #5046/#4612.
     "tests/storage-backup-repair.test.ts",
+    // #8167: two real `node --import tsx` store children on one mkdtemp
+    // index.db (cross-process lock ownership); binds no ports, no servers,
+    // children SIGKILL'd in t.after, so the zone band is irrelevant — the
+    // entry is for the SPAWN_RE tripwire alone, like #5046/#4612.
+    "tests/issue8167-lock-lifecycle.test.ts",
+    // #8314: egress restart-survival e2e — spawns ONE real bili proxy child
+    // (dist/index.js start) on a fixed port (EGRESS_E2E_PROXY_PORT, default
+    // 19942, re-probed free before every restart); hermetic upstream stub
+    // (#9044 fork-e2e pattern) drives the fold-survival flow, so it never
+    // skips and is CI-safe, per-run mkdtemp XDG sandbox, child detached
+    // and SIGTERM'd → process-group SIGKILL'd in teardown. No zone band is
+    // needed (explicit --port, no zone env) — the entry is for the SPAWN_RE
+    // tripwire alone, like #5631's restart-survival rows.
+    "tests/egress-restart-e2e.test.ts",
+    // #7819 stopgap: CI hang watchdog + --test-timeout unit coverage
+    // (scripts/ci-watchdog.mjs). E2E cases spawn short-lived sleeper children
+    // and SIGKILL their own tree — registered for the SPAWN_RE tripwire alone,
+    // no zone band needed (nothing listens; kill targets only own children).
+    "tests/ci-watchdog.test.ts",
+    // #9327: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (fixed-hash PASS case + control-DB FAIL case).
+    // The child binds no ports, starts no servers — registered for the
+    // SPAWN_RE tripwire alone, like #7819's ci-watchdog rows.
+    "tests/gate-egress-db-assert-9327.test.ts",
+    // #9361: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (M1 active-flip DB + M3 claim-theft DB, both
+    // PASS cases). The child binds no ports, starts no servers —
+    // registered for the SPAWN_RE tripwire alone, like the #9327 row.
+    "tests/gate-egress-db-assert-9361.test.ts",
+    // #9368: gate egress-db-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against a mkdtemp
+    // synthetic index.db (three detail-list-cap planes: dangling=25,
+    // live-rids-missing=25, msgid-mismatch=25 — each pins the 20-entry
+    // display cap + "(+N more)" marker with full counts). The child binds
+    // no ports, starts no servers — registered for the SPAWN_RE tripwire
+    // alone, like the #9327/#9361 rows.
+    "tests/gate-egress-db-assert-9368.test.ts",
+    // gate eg-mode-assert e2e — spawnSync a one-shot
+    // `node scripts/gate/eg-mode-assert.mjs --json` child against a mkdtemp
+    // synthetic index.db (the user-enumerated eg-on invariant planes: eg<->state
+    // join, post-compression summary, nudge sanity, rid/op_seq density, U audit,
+    // misc reconciliation; raw-SQL precedent gate-egress-db-assert-9327/9361).
+    // The child binds no ports, starts no servers — registered for the SPAWN_RE
+    // tripwire alone, like the rows above.
+    "tests/gate-eg-mode-assert.test.ts",
+    // #9368: gate egress-db-assert detail-cap e2e — spawnSync a one-shot
+    // `node scripts/gate/egress-db-assert.mjs` child against mkdtemp synthetic
+    // index.db planes (raw SQL, precedent 9327/9361); the child binds no ports,
+    // starts no servers — registered for the SPAWN_RE tripwire alone, like the
+    // rows above. Late addition: #9431 merged without this row, leaving the CI
+    // test-leg tripwire red on master; registered under #9435.
+    "tests/gate-egress-db-assert-9368.test.ts",
+    // #9591: hash-guard CLI smoke spawns the guard script (zero deps, binds
+    // no ports); zone band is belt-and-braces — the entry is for the tripwire
+    "tests/egress-dupwrite-guard.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;

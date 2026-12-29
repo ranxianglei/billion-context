@@ -348,7 +348,7 @@ test("wrap: a 150-char '=' separator line (margin under threshold) does NOT trip
 });
 
 test("wrap: acp-tag flood still trips as acp-enumeration with the text lane active", async () => {
-    const tag = `\x3cacp tokens="0" type="text">m02040\x3c/acp\x3c/acp>\n`;
+    const tag = `\x3cacp dir="req" tokens="0" type="text">m02040\x3c/acp\x3c/acp>\n`;
     const parts: Uint8Array[] = [];
     for (let i = 0; i < 265; i++) parts.push(enc.encode(tag));
     const verdicts: RunawayVerdict[] = [];
@@ -399,7 +399,7 @@ test("knob: threshold 0 disables the lane — 5000-char same-codepoint run strea
 
 test("knob: threshold 0 disables ONLY the text-run lane — acp-tag flood still trips (#3406)", async () => {
     await withEnv({ BILI_GUARDRAIL_TEXT_RUN_THRESHOLD: "0" }, async () => {
-        const tag = `\x3cacp tokens="0" type="text">m02040\x3c/acp\x3c/acp>\n`;
+        const tag = `\x3cacp dir="req" tokens="0" type="text">m02040\x3c/acp\x3c/acp>\n`;
         const parts: Uint8Array[] = [];
         for (let i = 0; i < 265; i++) parts.push(enc.encode(tag));
         const verdicts: RunawayVerdict[] = [];

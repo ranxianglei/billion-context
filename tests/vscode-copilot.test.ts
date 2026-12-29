@@ -69,7 +69,7 @@ function parseSseEvents(raw: string): Record<string, unknown>[] {
 }
 
 test("vscode-copilot #177 (1): OpenAI streaming final chunk carries total_tokens", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const upstream = http.createServer((req, res) => {
@@ -152,7 +152,7 @@ test("vscode-copilot #177 (1): OpenAI streaming final chunk carries total_tokens
 });
 
 test("vscode-copilot #177 (2): client cancel aborts upstream and frees the session lock", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let reqCount = 0;

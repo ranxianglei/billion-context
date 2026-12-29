@@ -40,7 +40,7 @@ const LITELLM_OVERFLOW_BODY = JSON.stringify({
     },
 });
 
-const CJK_TURN = "据".repeat(20_000);
+const CJK_TURN = "据".repeat(16_000);
 
 function proxyBaseOptions(upstreamPort: number, window: number): ProxyOptions {
     return {
@@ -84,7 +84,7 @@ for (const format of ["openai", "litellm"] as const) test(`e2e #3900 (${format})
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstreamPort, 30_000));
     await once(proxy, "listening");
@@ -159,7 +159,7 @@ test("e2e #3900 negative: without stated counts the estimator learns nothing (le
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstreamPort, 30_000));
     await once(proxy, "listening");

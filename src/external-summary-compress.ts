@@ -123,7 +123,28 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         return compressResult("[Compression FAILED: no selected range passed the existing kernel protection checks. Nothing compressed.]", "refused", 0);
     }
     const batch = await plan.summarize(work, signal);
-    if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) return compressResult("[Compression FAILED: cancelled or session changed while generating external summaries. Nothing compressed.]", "refused", 0);
+    if (signal?.aborted || ctx.session.state !== state || ctx.session.revisionEpoch !== revision) {
+        // #8146: split the two reasons apart. A SESSION CHANGE (the revision
+        // moved under the summary) is benign — the conversation advanced, the
+        // model may legitimately retry on the new revision — so it keeps its
+        // receipt and stays OUT of the consecutive-failure count. A CALLER
+        // ABORT (the host gave up on this tool call — the OpenCode tool
+        // timeout shape) is not benign: a summary WAS dispatched and never
+        // arrived, the fold cannot land, and the receipt the caller would
+        // have read is undelivered. Counting it is what bounds the loop: the
+        // streak grows, the breaker arms, and the next call is refused BEFORE
+        // another dispatch instead of repeating forever. Nothing is folded
+        // either way — a cancelled summary is never applied (no stale summary
+        // reaches a newer revision).
+        const sessionMoved = ctx.session.state !== state || ctx.session.revisionEpoch !== revision;
+        const dispatched = batch.results.some((result) => result.attempts.length > 0);
+        if (!sessionMoved && signal?.aborted === true && dispatched) {
+            const advice = "the call that asked for the summary ended before the summary did, so the external-summary budget is longer than the caller's own timeout — raise the host's tool timeout or lower budget.targetTimeoutMs / budget.totalTimeoutMs; the fold cannot land until one of them fits";
+            const guard = recordExternalSummaryFailure(ctx, parsed.ranges, advice);
+            return compressResult(`[Compression FAILED: the caller cancelled while generating external summaries. Nothing compressed. ${advice}]${guard}`, "refused", 0);
+        }
+        return compressResult("[Compression FAILED: cancelled or session changed while generating external summaries. Nothing compressed.]", "refused", 0);
+    }
     const successful: ParsedRange[] = [];
     for (const [index, result] of batch.results.entries()) {
         if (result.status === "success") successful.push({ ...valid[index], summary: result.summary, compressCallId: newExternalCallId() });

@@ -38,6 +38,14 @@ import { once } from "node:events";
 const testRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bc-2791-crosswire-"));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = testRoot;
 
+// Owner ruling 2026-12-14: with the egress plane ON (the DEFAULT since the
+// 2026-12-09 ruling), anonymous requests are refused (400) instead of being
+// served on the #309 prefix-affinity lane. This suite proves ANONYMOUS
+// cross-wire continuity, so it pins the legacy lane (plane OFF); the
+// egress-plane side is pinned by c6-egress-seq-authority / c7-switch-matrix
+// and tests/egress-identity-required.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 const { startServer } = await import("../src/server.ts");
 const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
 const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
@@ -109,7 +117,7 @@ test("cross-wire switch keeps the anonymous session AND its fold attached end-to
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",
@@ -258,7 +266,7 @@ test("cross-wire switch onto the responses and google lanes keeps the session AN
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",

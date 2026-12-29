@@ -90,6 +90,11 @@ export function detectGenerationBoundary(
     messages: readonly CoreMessage[],
     log?: (level: string, msg: string) => void,
 ): boolean {
+    // #8372: with the egress plane on, the database is the session authority.
+    // Text-shaped mNNNNN citations in documents or tool results are not evidence
+    // of a model generation change; scanning them can mutate the standing system
+    // prompt and create a system U row after a process restart.
+    if (session.metadata?.egressAuthority === true) return false;
     if (readGenerationBoundary(session)) return true;
     // A generation boundary only exists at the start of a new session generation
     // (first request after a model/upstream switch restarts the ref ledger at m00001).

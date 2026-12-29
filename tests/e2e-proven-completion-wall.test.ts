@@ -157,7 +157,7 @@ test("e2e #3450 follow-up: a proven completion wall outlives the arm — the nex
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const url = (port: number) => `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${port}/v1/messages`;
@@ -226,7 +226,7 @@ test("e2e #3450 follow-up: a proven share above the #896 cap is reserved in full
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${proving.port}/v1/messages`;

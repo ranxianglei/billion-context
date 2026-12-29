@@ -9,7 +9,7 @@ import { openSqliteDatabase } from "../src/storage/driver.ts";
 import type { CoreMessage } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
-process.env.BILI_STORAGE_UNIFIED = "legacy"; // hermetic tier baseline; tests drive UnifiedStore directly
+process.env.BILI_STORAGE_UNIFIED = "full"; // hermetic tier baseline; tests drive UnifiedStore directly
 
 /**
  * #4801 review (P2 storage): a block's start_seq/end_seq describe what the
@@ -60,7 +60,7 @@ function session(id: string, tail: CoreMessage[]): LegacySessionLike {
         lastMessages: tail,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     };
 }
 

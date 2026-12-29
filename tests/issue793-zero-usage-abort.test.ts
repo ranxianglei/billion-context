@@ -118,7 +118,7 @@ const messageStop = ev("message_stop", { type: "message_stop" });
 let logs: string[] = [];
 
 beforeEach(() => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     logs = [];
     setLogCapture((level, msg) => logs.push(`${level} ${msg}`));
 });
@@ -206,12 +206,6 @@ function makeCtx(id: string, logSink?: string[]): {
                 contextTokens: 0,
                 lastInputTokens: 112712,
                 compressCreditTokens: 0,
-                retrieveCalls: 0,
-                retrieveHits: 0,
-                retrieveMisses: 0,
-                storedBytes: 0,
-                storeBytesSaved: 0,
-                rangeRestores: 0,
             },
             metadata: {},
             state: createInitialState(),
@@ -220,7 +214,7 @@ function makeCtx(id: string, logSink?: string[]): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => {
             logSink?.push(m);
@@ -231,7 +225,7 @@ function makeCtx(id: string, logSink?: string[]): {
 async function drain(stream: ReadableStream<Uint8Array>, ctx: ReturnType<typeof makeCtx>): Promise<string> {
     const adapter = createAnthropicAdapter(ANTHROPIC_BODY);
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, ANTHROPIC_BODY, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, ANTHROPIC_BODY, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");

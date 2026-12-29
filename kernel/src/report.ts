@@ -12,7 +12,12 @@ import { tierActionHint } from "./compress.js";
 import {
   COMPRESS_EXCHANGE_KEEP_RECENT,
   collectAgedCompressCallIds,
+  collectFailedCompressCallIds,
+  collectLatestProtected,
+  collectProtectedToolCallIds,
   isCompressToolName,
+  isMessageLatestProtected,
+  isMessageProtectedWithPairing,
 } from "./protected.js";
 import { computeProtectedRefs } from "./recommend.js";
 import {
@@ -106,6 +111,11 @@ interface VisibleMessageInfo {
   /** Present for tool halves; lets the drill-down label BLOCKED compress
    *  receipts aged vs newest without re-scanning the message array. */
   toolCallId?: string;
+  /** #9575: hard-protected (compress receipt / protectedTools / latest /
+   *  unrecoverable media). Not a fold target — excluded from the ranges view
+   *  (which must equal buildCompressibleRanges.compressible) and listed in the
+   *  protected section instead. */
+  isProtected?: boolean;
 }
 
 /** A rendered block-summary node still resident in the view (id
@@ -118,10 +128,35 @@ interface SummaryNodeRow {
   tokens: number;
 }
 
+/** #9575: the hard-protected message id set, computed with the SAME predicate
+ *  buildCompressibleRanges uses for its protectedMsgs branch so the ranges view
+ *  (which must equal buildCompressibleRanges.compressible) can exclude and
+ *  split at protected entries. Kept in lockstep with recommend.ts branch-5. */
+function collectProtectedMessageIds(
+  messages: CoreMessage[],
+  config: Config,
+): Set<string> {
+  const protectedCallIds = collectProtectedToolCallIds(messages, config);
+  const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
+  const latest = collectLatestProtected(messages, config);
+  for (const id of latest.callIds) protectedCallIds.add(id);
+  const ids = new Set<string>();
+  for (const msg of messages) {
+    if (
+      isMessageProtectedWithPairing(msg, config, protectedCallIds, failedCompressCallIds) ||
+      isMessageLatestProtected(msg, latest)
+    ) {
+      ids.add(msg.id);
+    }
+  }
+  return ids;
+}
+
 function collectVisible(
   messages: CoreMessage[],
   state: CompressionState,
   countTokens: (t: string) => number,
+  protectedIds?: Set<string>,
 ): {
   visible: VisibleMessageInfo[];
   summaryTokens: number;
@@ -173,7 +208,7 @@ function collectVisible(
     // view now shows them in a labeled section instead, and splits there,
     // exactly where the nudge table splits.
     if (isRenderedSummaryMessage(message)) {
-      if (ref !== BLOCKED_REF && tokens > 0) {
+      if (ref && tokens > 0) {
         const blockId = summaryBlockIdOf(message.id);
         if (blockId !== null) {
           summaryNodes.push({ ref, blockId, tokens });
@@ -191,6 +226,7 @@ function collectVisible(
             : undefined) ??
           "tool")
         : "text";
+      const isProtected = protectedIds?.has(message.id) === true;
       visible.push({
         ref,
         tokens,
@@ -200,15 +236,19 @@ function collectVisible(
         isUser: message.role === "user",
         gapBefore: pendingGap,
         toolCallId: message.toolCallId,
+        isProtected,
       });
       // #2663: a live checkpoint carrier stays listed (it IS visible mass) but
       // must not be bridged across by a range row — the apply side refuses to
       // fold it in a plain range, exactly like buildCompressibleRanges screens
       // it. Stale carriers keep the old (no-gap) behavior.
-      pendingGap = isLiveCheckpointCarrier(message, state);
+      // #9575: a protected message likewise opens a gap — it is NOT a fold
+      // target, so the ranges view must split here exactly where
+      // buildCompressibleRanges splits (it skips protected entries).
+      pendingGap = isLiveCheckpointCarrier(message, state) || isProtected;
       return;
     }
-    if (ref !== BLOCKED_REF && tokens > 0) pendingGap = true;
+    if (ref && tokens > 0) pendingGap = true;
   });
   return { visible, summaryTokens, summaryNodes };
 }
@@ -274,10 +314,15 @@ export function buildStatusReport(
     );
   }
 
+  const protectedIds =
+    options.config && options.originalMessages
+      ? collectProtectedMessageIds(options.originalMessages, options.config)
+      : undefined;
   const { visible, summaryTokens, summaryNodes } = collectVisible(
     messages,
     state,
     countTokens,
+    protectedIds,
   );
 
   if (scope === "uncompressed") {
@@ -480,12 +525,15 @@ function renderUncompressedRanges(
   // only and the pinned mass gets its own labeled section below. Same splits,
   // same mass, no phantom "mX–BLOCKED ⚠ not foldable" rows (#6936: the
   // internal sentinel must never reach a model-facing label).
-  const blockedRows = visible.filter((m) => m.ref === BLOCKED_REF);
-  const rangeable = visible.filter((m) => m.ref !== BLOCKED_REF);
-  // Clean sessions keep the historical header byte-for-byte; pinned rows are
-  // appended as `+ N unrefed` only when present.
+  // #9575: protected messages now carry real refs (BLOCKED retired). They are
+  // NOT fold targets — buildCompressibleRanges lists them under `protected`,
+  // never `compressible` — so the ranges view excludes them and splits at their
+  // position (collectVisible sets gapBefore on the follower). `rangeable` must
+  // therefore equal buildCompressibleRanges.compressible.
+  const protectedRows = visible.filter((m) => m.isProtected === true);
+  const rangeable = visible.filter((m) => m.ref !== BLOCKED_REF && m.isProtected !== true);
   lines.push(
-    `UNCOMPRESSED — ${formatTokens(totalTokens)} | ${rangeable.length} visible messages${blockedRows.length > 0 ? ` + ${blockedRows.length} unrefed` : ""}`,
+    `UNCOMPRESSED — ${formatTokens(totalTokens)} | ${visible.length} visible messages`,
   );
   lines.push("");
   if (visible.length === 0 && summaryNodes.length === 0) {
@@ -558,7 +606,7 @@ function renderUncompressedRanges(
     // (original, state, config) triple — share the per-pass O(n) derivations
     // instead of re-scanning the whole history per row (status refresh on a
     // long session).
-    const shared = buildProjectionShared(original, state, config);
+    const shared = buildProjectionShared(original, state, config, countTokens);
     const splitDescOf = (p: UnitProjection): string => {
       const parts: string[] = [];
       if (p.splitTurnCount > 0) parts.push(`${p.splitTurnCount} turn(s)`);
@@ -668,16 +716,16 @@ function renderUncompressedRanges(
   // line is PROTECTED MASS, #7463). Compress receipts carry the #4348 truth:
   // aged ones ARE consumed by any fold that spans their position, the newest
   // few are working memory.
-  if (blockedRows.length > 0) {
-    const blockedTokens = blockedRows.reduce((s, m) => s + m.tokens, 0);
+  if (protectedRows.length > 0) {
+    const blockedTokens = protectedRows.reduce((s, m) => s + m.tokens, 0);
     lines.push("");
     lines.push(
-      `UNREFED MESSAGES — ${blockedRows.length} msg(s), ${formatTokens(blockedTokens)} (protected rows — no m-ref to cite; cannot be folded by name)`,
+      `PROTECTED MESSAGES — ${protectedRows.length} msg(s), ${formatTokens(blockedTokens)} (pinned — not fold targets; cite refs on either side to fold around them)`,
     );
     const isCompressRow = (m: VisibleMessageInfo) =>
       config ? isCompressToolName(m.tool, config) : m.tool === "compress";
-    const compressRows = blockedRows.filter(isCompressRow);
-    const otherRows = blockedRows.filter((m) => !isCompressRow(m));
+    const compressRows = protectedRows.filter(isCompressRow);
+    const otherRows = protectedRows.filter((m) => !isCompressRow(m));
     if (compressRows.length > 0) {
       const cTokens = compressRows.reduce((s, m) => s + m.tokens, 0);
       const callIds = new Set<string>();
@@ -738,11 +786,10 @@ function renderMessageDrilldown(
   const lines = [header, `Sorted by ${sort}`, ""];
   const shown = filtered.slice(0, limit);
   for (const message of shown) {
-    // #7536: a bare "BLOCKED (x) compress" row read as uncompressible junk;
-    // the fold gate (kernel #4348) says otherwise for the aged ones. Label
-    // with the same split the gate uses.
+    // #7536/#9575: protected rows carry real refs now (BLOCKED retired); label
+    // aged vs newest with the same split the fold gate (#4348) uses.
     let suffix = "";
-    if (message.ref === BLOCKED_REF) {
+    if (message.isProtected === true) {
       if (blockedInfo?.isCompress(message.tool)) {
         suffix =
           message.toolCallId && blockedInfo.agedIds.has(message.toolCallId)
@@ -753,7 +800,7 @@ function renderMessageDrilldown(
       }
     }
     lines.push(
-      `  ${message.ref === BLOCKED_REF ? "(unrefed)" : message.ref} (${formatTokens(message.tokens)}) ${message.tool}${suffix}`,
+      `  ${message.ref} (${formatTokens(message.tokens)}) ${message.tool}${suffix}`,
     );
   }
   if (filtered.length > shown.length) {

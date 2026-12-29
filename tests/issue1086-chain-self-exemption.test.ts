@@ -197,7 +197,7 @@ function incidentBody(): string {
 }
 
 test("#1086 T1: self-produced artifacts (local processed state) are processed normally", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetChainWarningsForTest();
     setRegistryForTest({});
@@ -234,7 +234,7 @@ test("#1086 T1: self-produced artifacts (local processed state) are processed no
 });
 
 test("#1086 T2: fresh plugin-mode session (declarations only) is processed, not judged a chain", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetChainWarningsForTest();
     setRegistryForTest({});
@@ -383,7 +383,7 @@ test("#1218/#1357: a content-detected conversation owns a real session; /acp sho
 });
 
 test("#1086 T4: chainContentDetection=false disables the content fallback entirely", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetChainWarningsForTest();
     setRegistryForTest({});
@@ -421,7 +421,7 @@ test("#1100 T6: BILI_PERSIST=0 + restart ⇒ replayed own session is processed, 
     // Post-restart shape: store disabled (BILI_PERSIST=0) and memory cleared, so this
     // instance cannot prove ownership of the ACP artifacts the client re-sends. Pre-#1100
     // that read as "chain" → passthrough forever (#1086 symptom); it must be processed.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetChainWarningsForTest();
     setRegistryForTest({});
@@ -492,7 +492,7 @@ async function readSseText(resp: Response): Promise<string> {
 }
 
 test("#1086 T5 liveness: plain-client chat session keeps compressing as it grows", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetChainWarningsForTest();
     setRegistryForTest({});

@@ -37,7 +37,7 @@ interface Harness {
 }
 
 async function startProxy(upstream: http.Server): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-issue1284-${process.pid}-${Date.now()}`);
     const biliConfig = path.join(root, "billion-context.json");

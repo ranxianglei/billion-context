@@ -9,9 +9,10 @@ export interface PipelineContext {
    */
   readonly tokenCountSource?: "usage" | "estimate";
   readonly countTokens: (text: string) => number;
-  /** Per-session CCR content store for this turn (ccr-store node updates it
-   *  via effects.ccr; processTurn echoes it back in the result). */
-  readonly contentStore: import("./content-store.js").MessageContentStore;
+  /** #9160: the FULL authoritative view (ledger seed + tail) that decision
+   *  nodes (recommend) judge foldability on — set by processTurnIncremental
+   *  only. undefined = judge on the node's own input (the full pass). */
+  readonly ledgerView?: CoreMessage[];
 }
 
 export interface NodeEffects {
@@ -34,6 +35,9 @@ export interface NodeEffects {
    *  pre-transform-snapshot node so the view-latch node can replay latched
    *  bytes for messages the transform nodes dropped or rewrote. */
   preTransformMessages?: CoreMessage[];
+  /** #9176: refs (mNNNNN) of reasoning messages the reasoning-blank node blanked
+   *  this turn (processTurn / processTurnIncremental echo these onto the result). */
+  reasoningBlankRefs?: string[];
   readonly [key: string]: unknown;
 }
 

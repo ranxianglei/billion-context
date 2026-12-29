@@ -22,6 +22,7 @@
  */
 import { execFile } from "node:child_process";
 import { log as loggerLog } from "./logger.js";
+import { dataDirName } from "./paths.js";
 
 const ICACLS_ABSOLUTE = "C:\\Windows\\System32\\icacls.exe";
 
@@ -67,7 +68,7 @@ export function startupFailureHints(err: unknown): string | undefined {
         return [
             "bili: startup failed because the OS refused a file operation (a permission/lock issue, not a code fault):",
             '      - Windows: check the Node runtime\'s integrity label FIRST — icacls "<path-to-node.exe>"; a Low label makes every write to Medium-labeled files fail EPERM while ACLs look correct (#5154). Fix: icacls "<path-to-node.exe>" /setintegritylevel Medium.',
-            "      - Windows: exclude %USERPROFILE%\\.local\\share\\billion-context\\ from antivirus/Defender real-time scanning (docs/configuration.md, AV exclusions); OneDrive placeholder files under the profile dir cause the same refusal (#3823).",
+            `      - Windows: exclude %USERPROFILE%\\.local\\share\\${dataDirName()}\\ from antivirus/Defender real-time scanning (docs/configuration.md, AV exclusions); OneDrive placeholder files under the profile dir cause the same refusal (#3823).`,
             "      - Transient boot-time lockers clear on their own — retrying after a minute often succeeds.",
         ].join("\n");
     }

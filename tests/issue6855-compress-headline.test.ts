@@ -26,7 +26,7 @@ function makeCtx(): Ctx {
         session: {
             id: "issue6855-headline",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -34,7 +34,7 @@ function makeCtx(): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -50,7 +50,7 @@ function seedTurn(ctx: Ctx, turns: Array<[string, string]>): void {
 const LONG_SUMMARY = "summary of a test compress call — decisions, artifacts, next steps recorded";
 
 test("#6855: clamped endId → headline names the effective range, warning keeps the requested one", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     // 8 long messages: the protected zone keeps only the last 3 visible,
     // so m00001–m00005 is foldable. Highest allocated ref is m00008.
@@ -65,7 +65,7 @@ test("#6855: clamped endId → headline names the effective range, warning keeps
 });
 
 test("#6855: in-bounds call → headline unchanged (no over-clamping)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, Array.from({ length: 8 }, (_, i) => (i % 2 ? ["assistant", "y".repeat(6000)] : ["user", "x".repeat(6000)])) as Array<[string, string]>);
     const out = applyRanges(parseCompressedInputSafe("m00001", "m00005", LONG_SUMMARY), ctx).text;
@@ -74,7 +74,7 @@ test("#6855: in-bounds call → headline unchanged (no over-clamping)", () => {
 });
 
 test("#6855: pure function — only kernel-confirmed clamps are re-stated", () => {
-    const clampNote = 'endId="m00007" is above this session\'s highest allocated ref (m00003) — clamped to it (refs are minted in order and never pre-allocated, so higher numbers do not exist yet). The range folds up to the last visible message.';
+    const clampNote = 'endId="m00007" is above this session\'s highest allocated ref (m00003) — clamped to it (refs are minted in order and never pre-allocated, so higher numbers do not exist yet); the fold lands at m00003, the last visible message at or below the frontier.';
     // clamped by the kernel (note present) → effective end shown
     assert.equal(
         effectiveCompressedDetail([{ startRef: "m00001", endRef: "m00007" }], 3, [clampNote]),

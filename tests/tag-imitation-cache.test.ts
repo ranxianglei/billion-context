@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 // Full-loop tag in/out experiment (#3198 round 2): does the tag pipeline
 // (inject → model imitates → filter → client persists → resend → rebuild)
 // keep the OUTBOUND request bodies append-stable when the model actively
@@ -81,9 +87,9 @@ function imitationFor(body: string, turn: number): string {
         const ref = refs[Math.floor(rnd() * refs.length)]!;
         const shape = Math.floor(rnd() * 5);
         switch (shape) {
-            case 0: parts.push(`context from \x3cacp tokens="2" type="text"\x3e${ref}\x3c/acp\x3e`); break;
-            case 1: parts.push(`earlier \x3cacp tokens="2" type="text"\x3e${ref}\x3c/acip\x3e notes`); break;
-            case 2: parts.push(`see \x3cacp tokens="2" type="text"\x3ethe recorded module notes ${i}\x3c/acp\x3e for details`); break;
+            case 0: parts.push(`context from \x3cacp dir="req" tokens="2" type="text"\x3e${ref}\x3c/acp\x3e`); break;
+            case 1: parts.push(`earlier \x3cacp dir="req" tokens="2" type="text"\x3e${ref}\x3c/acip\x3e notes`); break;
+            case 2: parts.push(`see \x3cacp dir="req" tokens="2" type="text"\x3ethe recorded module notes ${i}\x3c/acp\x3e for details`); break;
             case 3: parts.push(`as noted in ${ref} previously`); break;
             case 4: parts.push(`folded range ${ref} and ${refs[(Math.floor(rnd() * refs.length))] ?? ref}`);
         }
@@ -345,7 +351,7 @@ async function driveWire(wire: Wire, sessionId: string, model: string, ctx: numb
         upstream.listen(0, "127.0.0.1");
         await listen(upstream);
         const upstreamPort = (upstream.address() as { port: number }).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         proxy = await startServer(proxyOptions(upstreamPort, model, ctx));
         await listen(proxy);

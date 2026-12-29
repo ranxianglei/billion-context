@@ -122,7 +122,7 @@ async function startHarness(upstream: http.Server, over: Partial<ProxyOptions> =
 }
 
 function freshState(): void {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
 }

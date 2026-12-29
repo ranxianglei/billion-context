@@ -126,7 +126,7 @@ function requestThroughProxy(
 }
 
 test("POST: a 302 is passed through to the client, NOT followed (no POST→GET downgrade to 405); compression stays on", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const targetSeen = { hit: false, method: null as string | null };
@@ -161,7 +161,7 @@ test("POST: a 302 is passed through to the client, NOT followed (no POST→GET d
 });
 
 test("GET: a 302 is passed through to the client, NOT followed", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const targetSeen = { hit: false, method: null as string | null };

@@ -8,6 +8,16 @@ process.env.NODE_ENV = "test";
 // socket drop → immediate 502 → arm); pin the legacy no-retry budget so the
 // first drop still surfaces as 502 instead of being transparently replayed.
 process.env.BILI_REPLAY_RETRY_MAX = "1";
+// #9559: the #604 self-heal this suite pins is the LEGACY plane's — arm on
+// upstream 5xx, then the kernel's emergency-truncate node shrinks the retry.
+// Since the #9235 owner ruling (2026-12-24) the egress plane NEVER
+// emergency-truncates (clips rewrite mid-history bytes, breaking the prefix
+// cache; reclaim on that plane is fold's job, and true overflow surfaces
+// upstream for the host force-refold), so with the plane ON the armed retry is
+// never truncated and the hidden-tolerance relay keeps answering 5xx. Pin the
+// plane OFF — the egress overflow shape has its own net
+// (kernel/tests/issue9235-no-emergency-truncate-egress.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
@@ -37,7 +47,15 @@ import { listSessions, type Session } from "../src/session.ts";
 
 const WINDOW = 32_000;
 const RELAY_WINDOW = 29_500; // the relay's hidden tolerance (tokens, chars/4)
-const BIG = 12_000; // chars per tool_result (well over minOutputTokens 1000)
+// The when-not-to-compress gate section (~+450 est-tokens on every outbound
+// body) moved this constant down from 12_000: at 12_000 the ~97%-of-window
+// payload crossed the preflight trigger and the 401 test saw a preflight-fold
+// stamp instead of a clean pass-through. #8326: the user-characterization bullet
+// grew the injected compress prompt ~191 est-tokens and re-crossed that trigger
+// (the 401 test's session got armed by the #5974 corrective probe), so 11_600
+// restores the margin — the 5xx arm keeps ~8.5k of headroom over the 0.95×window
+// floor, far more than the ~450 est-tokens this trims.
+const BIG = 11_600; // chars per tool_result (well over minOutputTokens 1000)
 const STEPS = 9; // big tool steps (outside the protected recent zone)
 
 const RELAY_ERROR_BODY = JSON.stringify({
@@ -147,7 +165,7 @@ function makeRelay(opts: RelayOpts) {
 }
 
 async function startProxy(upstreamPort: number, saves?: string[]): Promise<{ proxy: http.Server; port: number }> {
-    const store = new SessionStore({ enabled: false });
+    const store = new SessionStore({ enabled: true });
     if (saves) {
         const orig = store.scheduleSave.bind(store);
         store.scheduleSave = ((s: Session) => { saves.push(s.id); return orig(s); }) as typeof store.scheduleSave;
