@@ -66,7 +66,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, KSTATE_NUDGE_KEY, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
@@ -964,6 +964,23 @@ export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toS
                 `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
                  SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
+            // #9689 gap-fill: fork-to-now inherits the parent's live nudge in memory
+            // (plugin.ts #9355), but the four-table copy never carried the session_ext
+            // fast keys — a child that restarted BEFORE its first recorded turn would
+            // cold-load with the DEFAULT nudge, silently losing the parent's pressure
+            // state (the per-turn kstate:nudge write lives in egressAppendTurnBody,
+            // which the forkBirth ingest does not traverse). Copy the parent's
+            // kstate:nudge row here so it survives that window. fork-to-now ONLY: a
+            // POINT fork does not inherit the parent's nudge in memory either
+            // (plugin.ts guards the clone with forkToNow), so its child starts from the
+            // default and must not be handed the parent's row. Idempotent re-fork: drop
+            // any prior child row first, matching the four tables' replace semantics.
+            db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(toSessionId, KSTATE_NUDGE_KEY);
+            db.prepare(
+                `INSERT INTO session_ext (session_id, key, value_json, updated_at)
+                 SELECT ?, key, value_json, ? FROM session_ext
+                 WHERE session_id = ? AND key = ?`,
+            ).run(toSessionId, Date.now(), fromSessionId, KSTATE_NUDGE_KEY);
         } else {
             // POINT fork at op_seq W. egress_flow: copy the prefix (op_seq <= W)
             // VERBATIM, preserving the parent's op_seq. The parent's op_seq is dense

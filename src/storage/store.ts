@@ -1353,7 +1353,7 @@ export class UnifiedStore {
      *  fold). Without this, a persisted-but-never-folded parent forks a
      *  stateless child: the fork's cold load serves the unified side (the
      *  #4323 richness rule), which the #9151 kstate gate kept state-poorer,
-     *  silently dropping nudge/stats/terminalStreak/nextRuleId/
+     *  silently dropping stats/terminalStreak/nextRuleId/
      *  timestampsHighWaterRefSeq/refLedgerAligned. The fold-time write
      *  (egressAppendFoldTurn) stays authoritative — this only keeps the row
      *  fresh between folds, in the SAME transaction as the sessions upsert.

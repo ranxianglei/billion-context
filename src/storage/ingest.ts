@@ -587,7 +587,7 @@ function finishPlan(
 
 
     // #9151 (owner ruling): egress-on sessions write NO kernel state to the
-    // unified legs. The bounded CONSTANTS (nudge, stats, terminalStreak,
+    // unified legs. The bounded CONSTANTS (stats, terminalStreak,
     // nextRuleId, timestampsHighWaterRefSeq, refLedgerAligned) ride the
     // session_ext KV (written on fold — see egress-record.ts
     // computeFoldBlockPlan); the growth sets are retired (the cold rebuild
@@ -617,7 +617,7 @@ function finishPlan(
     // between folds. Without it a persisted-but-never-folded parent forks a
     // stateless child: the fork's cold load serves the unified side (#4323
     // richness), which the #9151 gate above kept state-poorer, silently
-    // dropping nudge/stats/terminalStreak/nextRuleId/
+    // dropping stats/terminalStreak/nextRuleId/
     // timestampsHighWaterRefSeq/refLedgerAligned.
     const kstateConstants = egressOn
         // session.state is the LegacySessionLike persistence view (index-signature
