@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildSessionCacheReport, getCacheLedger, handleAcpCache, recordCacheSample } from "../src/cache-ledger.ts";
+import { LEDGER_LINES_CAP, buildSessionCacheReport, getCacheLedger, handleAcpCache, recordCacheSample } from "../src/cache-ledger.ts";
 import type { Session } from "../src/session.ts";
 
 function session(id: string): Session {
@@ -22,14 +22,17 @@ test("cache reports remain available when one size bucket exceeds the argument l
     const full = handleAcpCache(s, { detail: "full" });
     assert.deepEqual([summary.outcome, full.outcome], ["success", "success"], `${summary.text}\n${full.text}`);
     assert.match(summary.text, /ACP CACHE REPORT \(large-cache-bucket\)/);
-    assert.match(full.text, /LINE ITEMS \(last 512 of 150000\):/);
+    // #8347: lines are capped, so the full view lists the retained window and
+    // reports the honest omitted count. The line-derived stability diagnostics
+    // (sizeBuckets) now reflect the retained window; agg-based totals stay lossless.
+    assert.match(full.text, new RegExp(`LINE ITEMS \\(last ${LEDGER_LINES_CAP} of 150000\\):`));
     const report = buildSessionCacheReport(s);
-    assert.deepEqual(report.stability.sizeBuckets, [{ lo: 0, hi: 20_000, n: count, hitMedian: 90, hitMin: 50 }]);
+    assert.deepEqual(report.stability.sizeBuckets, [{ lo: 0, hi: 20_000, n: LEDGER_LINES_CAP, hitMedian: 90, hitMin: 50 }]);
     assert.equal(report.totals.requests, count);
     assert.equal(report.totals.balanced, true);
-    assert.equal(report.lines.length, count);
-    assert.equal(report.linesOmitted, 0);
-    assert.equal(getCacheLedger(s).lines.length, count);
+    assert.equal(report.lines.length, LEDGER_LINES_CAP);
+    assert.equal(report.linesOmitted, count - LEDGER_LINES_CAP);
+    assert.equal(getCacheLedger(s).lines.length, LEDGER_LINES_CAP);
 });
 
 test("bucket minima and medians keep their numeric values and unknown exclusions", () => {
