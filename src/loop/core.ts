@@ -5,6 +5,7 @@ import {
     type CoreMessage,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
+import type { EgressPendingTurn } from "../server/egress-pending.js";
 import { estimateCoreMessages } from "../preflight.js";
 import { estimateWireOverhead } from "../server/budget.js";
 import { handleAcpStatus } from "../acp-status.js";
@@ -248,6 +249,12 @@ export interface LoopCtx {
     skipCarrierBooking?: boolean;
     session: Session;
     reply?: HandoffReply;
+    /** #9756: this request's deferred egress-batch handle (the relay lanes
+     *  plumb it from Prepared.egressPendingHandle). The fold booking
+     *  (bookEgressCompressFold via applyRanges) pre-flushes it BEFORE
+     *  advancing the op-log seq, so the turn's stamped rids land instead of
+     *  being CAS-dropped and skipped forever. */
+    egressPendingHandle?: EgressPendingTurn;
     log: (msg: string) => void;
     proxyUrl?: string;
     /** #2809: diagnostic-only — the proxy the auto chain would have picked

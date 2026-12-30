@@ -23,6 +23,7 @@ import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDE
 import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
+import type { EgressPendingTurn } from "./server/egress-pending.js";
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -50,6 +51,13 @@ export type RewriteCtx = {
      *  plugin tool handler; wire/loop/preflight folds leave it unset and
      *  book carriers unconditionally (#9556). */
     skipCarrierBooking?: boolean;
+    /** #9756: this request's deferred egress-batch handle (Prepared's,
+     *  plumbed by the relay lanes). The fold booking pre-flushes it BEFORE
+     *  advancing the op-log seq, so the turn's stamped rids land instead of
+     *  being CAS-dropped and skipped forever. Absent on paths that build no
+     *  reply (tool-API / preflight) — the booking then falls back to every
+     *  pending registered for the session. */
+    egressPendingHandle?: EgressPendingTurn;
 };
 
 // Dispatch all four ACP proxy tools to the same logic the OpenAI/Responses
@@ -2206,15 +2214,20 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // own append faults, but the #9414 guard and the flow-replay load
         // throw BEFORE that catch) and rethrow past the catch-all below.
         //
-        // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
-        // booking here advances the op-log seq MID-TURN, so the turn's deferred
-        // req batch (buffered at prepare time with the turn-start baseSeq) is
-        // refused by the CAS guard at res-done and dropped — the benign,
-        // self-healing path (#9061: a stale deferred turn is a designed outcome;
-        // the next turn's echo re-records it). The only loss window is a session
-        // that ENDS on a fold turn. Pre-flushing the deferred batch needs its
-        // handle plumbed into applyRanges — tracked as a follow-up; retiring the
-        // folded rids (#9501) is worth the narrow, self-healing tradeoff.
+        // #9501 review (handoff-response.ts CAS interaction — FIXED by #9756):
+        // booking here advances the op-log seq MID-TURN, which used to strand
+        // the turn's deferred req batch (buffered at prepare time with the
+        // turn-start baseSeq): the res-done flush hit the CAS guard and was
+        // dropped, and the rids the ingress leg had stamped on those rows
+        // never landed while the summary carrier booked above them — permanent
+        // holes in the flow's rid space (density gate check4). The booking now
+        // PRE-FLUSHES the deferred batch first (preFlushEgressPendingForFold,
+        // handle plumbed via RewriteCtx.egressPendingHandle; session-list
+        // fallback on reply-less paths), so the stamped rids land before the
+        // seq moves. The res-done flush is then CAS-refused exactly like a fold
+        // turn's deferred batch always was — the CAS is the double-write guard
+        // (#9061 self-heal semantics unchanged; a session that ENDS on a fold
+        // turn no longer loses the batch).
         // #1875: blocksCreated > 0 with parse-dropped entries or per-range apply
         // errors is a PARTIAL fold — neither clean applied nor refused.
         const foldOutcome = dropped !== "" || r.errors.length > 0 ? "partial" : "applied";
@@ -2256,6 +2269,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     // summary (set by the plugin tool handler); proxy-mode
                     // folds leave it unset (#9556).
                     skipCarrierBooking: ctx.skipCarrierBooking,
+                    // #9756: this request's deferred batch — pre-flushed
+                    // inside the booking before the seq advances.
+                    egressPendingHandle: ctx.egressPendingHandle,
                     // #9725: the post-fold state the gated commit above would
                     // have installed. The booking's no-flow skip path commits
                     // it (fold lives in memory, warned UNBOOKED — the
