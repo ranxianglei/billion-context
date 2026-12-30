@@ -48,13 +48,16 @@ function listen(server: http.Server): Promise<void> {
     return once(server, "listening").then(() => undefined);
 }
 
-const body = (turn: number): string =>
+// #9732: turn 1 bootstraps the (empty-ledger) conversation; a turn > 1 is an
+// anchored incremental resend that carries the previous turn's server-stamped
+// reply as the fork point (#9633 retired the full-history path), so the gate
+// sees an anchor-lost fork instead of a bootstrap against a non-empty ledger.
+const body = (turn: number, echo?: string): string =>
     JSON.stringify({
         model: MODEL, stream: false, max_tokens: 4096,
-        messages: [
-            { role: "user", content: `f3 conversation turn ${turn}` },
-            ...(turn > 1 ? [{ role: "assistant", content: "ok" }] : []),
-        ],
+        messages: turn > 1 && echo !== undefined
+            ? [{ role: "assistant", content: echo }, { role: "user", content: `f3 conversation turn ${turn}` }]
+            : [{ role: "user", content: `f3 conversation turn ${turn}` }],
     });
 
 test("#7857 F3: a non-pinned session persists its core row on a 7-table egress DB (no no-such-table crash, metadata survives repeated saves)", async () => {
@@ -112,8 +115,12 @@ test("#7857 F3: a non-pinned session persists its core row on a 7-table egress D
         };
         // Two turns of the same (non-pinned) conversation: the FIRST save
         // pre-fix crashed AND the SECOND re-crashed (WARN on every save).
-        await postOk(post(body(1)), "turn 1");
-        await postOk(post(body(2)), "turn 2");
+        // #9732: turn 2 is an anchored incremental resend carrying turn 1's
+        // server-stamped reply as the fork point (#9633 retired the full path).
+        const r1 = await post(body(1));
+        assert.equal(r1.status, 200, `turn 1 (got ${r1.status}: ${r1.text.slice(0, 300)})`);
+        const reply1 = ((JSON.parse(r1.text) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content) ?? "";
+        await postOk(post(body(2, reply1)), "turn 2");
 
         const candidates = [
             join(dataDir(), "sessions", "index.db"), // XDG_DATA_HOME=dir; local (tsx) builds use the channel-suffixed data root
