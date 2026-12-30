@@ -17,7 +17,11 @@
  * (bookEgressCompressFold.skipCarrierBooking, set by handlePluginTool and
  * passed through applyRanges); the default path (#9556 protection) books
  * carriers unconditionally. A later fold retires the compress call rows
- * themselves (t2's D-run / hide-consumed #8312) — never a carrier.
+ * themselves (t2's D-run / hide-consumed #8312) — never a carrier. The
+ * external-summary entry (externalSummary config) is the flag's only sanctioned
+ * exception: there the args carry a placeholder and the real summary lands only
+ * on the block, so the carrier is booked there even on the plugin channel
+ * (#9740 / review 3A MINOR-1).
  *
  * These pins drive the REAL fold machinery (ingressEgressRows →
  * processTurn → recordEgressTurn → egressOpLogSource → applyCompression — the
@@ -182,6 +186,16 @@ test("#9740 wiring tripwire: the carrier filter is GATED on the plugin-channel f
     // #9501: the plugin handler must NOT book a fold inline — the applyRanges
     // chokepoint books for every lane; a second inline booking would double-book.
     assert.doesNotMatch(plugin, /recordEgressFoldDelta\(/, "plugin.ts must delegate fold booking to the applyRanges chokepoint (no inline recordEgressFoldDelta)");
+
+    // #9740 (review 3A MINOR-1): the external-summary entry is the flag's only
+    // sanctioned exception — its args carry the "External summary requested."
+    // placeholder and the real summary lands only on the block (synthetic call
+    // id, #4311 can never exempt), so the carrier there is the summary's ONLY
+    // wire record, not a double-record. The no-plan entry keeps the flag (there
+    // the model's own summary is in the args and a carrier WOULD double-record).
+    const external = read("../src/external-summary-compress.ts");
+    assert.match(external, /ranges: successful \}, \{ \.\.\.ctx, skipCarrierBooking: undefined \}/, "the external-summary fold entry must clear skipCarrierBooking (#9740/3A)");
+    assert.match(external, /if \(!plan\) return applyRanges\(parseCompressInput\(input, callId\), ctx\)/, "the no-plan entry must keep the plugin-channel flag (#9740/3A)");
 
     // The model lane must NOT stamp a compression channel anymore (#9373's mechanism).
     assert.doesNotMatch(handle, /compressChannel/, "handle.ts must not stamp compressChannel (#9373 mechanism removed by #9556)");
