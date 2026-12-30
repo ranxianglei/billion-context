@@ -338,7 +338,8 @@ export class SqliteBackend implements StorageBackend {
         return Promise.resolve(this.store.sessionSummaries());
     }
     webSummaryRows(): Promise<WebSummaryRow[]> {
-        return Promise.resolve(this.store.webSummaryRows());
+        // #9712: the sync store streams — materialize for the async face.
+        return Promise.resolve([...this.store.webSummaryRows()]);
     }
     verifyProjections(sessionId: string): Promise<{ ok: true; checks: number } | { ok: false; error: string }> {
         return Promise.resolve(this.store.verifyProjections(sessionId));

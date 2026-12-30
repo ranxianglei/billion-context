@@ -1497,8 +1497,9 @@ export class UnifiedShadow {
         return false;
     }
 
-    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates). */
-    webSummaryRows(): WebSummaryRow[] {
+    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates).
+     *  #9712: rows stream lazily — the iterable is ONE-SHOT. */
+    webSummaryRows(): Iterable<WebSummaryRow> {
         if (this.sync === null) return [];
         return this.sync.webSummaryRows();
     }
@@ -1799,7 +1800,10 @@ export class UnifiedShadow {
     }
 
     webSummaryRowsAsync(): Promise<WebSummaryRow[]> {
-        return this.viaAsync([], () => this.webSummaryRows(), () => this.backend!.webSummaryRows());
+        // #9712: the sync arm streams — materialize for the async face's
+        // array contract (this is the small-store path; large ledgers run
+        // sync-first anyway).
+        return this.viaAsync([], () => [...this.webSummaryRows()], () => this.backend!.webSummaryRows());
     }
 
     lookupConversationAsync(namespace: string, conversationId: string): Promise<string | null> {

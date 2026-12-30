@@ -363,6 +363,41 @@ export interface CheckpointRow {
     egressRecords: number;
 }
 
+/** Raw egress-branch SQL row of webSummaryRows (#9712): sessions + egress_state
+ *  count, stats/metadata JSON carried as TEXT for the caller to parse. */
+interface WebSummaryEgressSqlRow {
+    sessionId: string;
+    title: string | null;
+    hostTitle: string | null;
+    label: string | null;
+    protocol: string | null;
+    origin: string | null;
+    status: string;
+    updatedAt: number;
+    statsJson: string;
+    metadataJson: string;
+    egressRecords: number;
+}
+
+/** Raw legacy-branch SQL row of webSummaryRows (#9712): sessions + the blocks
+ *  CTE aggregates (first-topic/first-summary lead, active token sum). */
+interface WebSummaryLegacySqlRow {
+    sessionId: string;
+    title: string | null;
+    hostTitle: string | null;
+    label: string | null;
+    protocol: string | null;
+    origin: string | null;
+    status: string;
+    updatedAt: number;
+    statsJson: string;
+    metadataJson: string;
+    blocks: number;
+    firstTopic: string | null;
+    firstSummary: string | null;
+    activeCompressed: number | null;
+}
+
 /** #3928: per-session footprint inside index.db, backing `bili sessions ls`.
  *  CAS ownership follows the references deleteSession releases: several
  *  references within one session can own one blob, while a pinned checkpoint
@@ -5057,8 +5092,19 @@ export class UnifiedStore {
     /** #2960 R2.2: web list rows — sessions table + block aggregates in one
      *  SQL (payload json_extract for the first-block lead and active-block
      *  compressed-token sum). Replaces the bounded envelope-file decode the
-     *  disk index performs per refresh. */
-    webSummaryRows(): WebSummaryRow[] {
+     *  disk index performs per refresh.
+     *
+     *  #9712 (web-panel OOM): the ledger grew past ~61.6k sessions carrying
+     *  ~540MB of stats_json/metadata_json TEXT, and the previous .all()
+     *  materialized ALL of it in one engine call (node:sqlite
+     *  StatementSync::All) — a ~1.4GB heap spike that OOM-killed a 512MB
+     *  process the moment the admin panel hit /__bili/pricing. The statement
+     *  is still PREPARED eagerly here (a broken schema keeps failing at call
+     *  time, preserving the #7156 contract: unifiedWebSummaries → null →
+     *  disk walk), but rows STREAM through iterate() when the engine offers
+     *  it, so peak heap is one row. Engines without iterate() (minimal test
+     *  seams) keep the .all() path. The returned iterable is ONE-SHOT. */
+    webSummaryRows(): Iterable<WebSummaryRow> {
         // #B4 (KDD#25): a 7-table (egress) instance does NOT create the legacy
         // CAS projection tables — the `blocks` CTE below would throw "no such
         // table: blocks" and the whole list would crash to the disk walk, where
@@ -5068,21 +5114,15 @@ export class UnifiedStore {
         // a single-turn egress session isn't mistaken for an empty stub
         // (isEmptyStub checks egressRecords).
         if (!this.legacyTablesPresent) {
-            const rows = this.db
-                .prepare(
-                    `SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
-                            s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
-                            s.stats_json AS statsJson, s.metadata_json AS metadataJson,
-                            (SELECT COUNT(*) FROM egress_state es
-                              WHERE es.session_id = s.session_id AND es.msgid <> 'egress-system') AS egressRecords
-                     FROM sessions s`,
-                )
-                .all() as Array<{
-                    sessionId: string; title: string | null; hostTitle: string | null; label: string | null;
-                    protocol: string | null; origin: string | null; status: string; updatedAt: number;
-                    statsJson: string; metadataJson: string; egressRecords: number;
-                }>;
-            return rows.map((r) => ({
+            const stmt = this.db.prepare(
+                `SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
+                        s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
+                        s.stats_json AS statsJson, s.metadata_json AS metadataJson,
+                        (SELECT COUNT(*) FROM egress_state es
+                          WHERE es.session_id = s.session_id AND es.msgid <> 'egress-system') AS egressRecords
+                 FROM sessions s`,
+            );
+            return this.streamWebSummaryRows<WebSummaryEgressSqlRow>(stmt, (r) => ({
                 sessionId: r.sessionId,
                 title: r.title ?? undefined,
                 hostTitle: r.hostTitle ?? undefined,
@@ -5102,51 +5142,34 @@ export class UnifiedStore {
         }
         // #7156: a corrupt/empty payload_json (e.g. left by an interrupted
         // .recover) made json_extract throw "malformed JSON" and fail the WHOLE
-        // .all() — the panel then silently fell back to 0 historical sessions.
+        // scan — the panel then silently fell back to 0 historical sessions.
         // Guard each extract with json_valid so a bad row degrades to NULL
         // (skipped by the filters, ignored by SUM) instead of killing the list.
-        const rows = this.db
-            .prepare(
-                `WITH bl AS (
-                     SELECT b.session_id, b.ord, b.active,
-                            CASE WHEN json_valid(b.payload_json) THEN b.payload_json END AS payload
-                     FROM blocks b
-                 )
-                 SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
-                        s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
-                        s.stats_json AS statsJson, s.metadata_json AS metadataJson,
-                        (SELECT COUNT(*) FROM bl WHERE bl.session_id = s.session_id) AS blocks,
-                        (SELECT json_extract(bl.payload, '$.topic') FROM bl
-                          WHERE bl.session_id = s.session_id
-                            AND (json_extract(bl.payload, '$.topic') IS NOT NULL
-                                 OR json_extract(bl.payload, '$.summary') IS NOT NULL)
-                          ORDER BY bl.ord LIMIT 1) AS firstTopic,
-                        (SELECT json_extract(bl.payload, '$.summary') FROM bl
-                          WHERE bl.session_id = s.session_id
-                            AND (json_extract(bl.payload, '$.topic') IS NOT NULL
-                                 OR json_extract(bl.payload, '$.summary') IS NOT NULL)
-                          ORDER BY bl.ord LIMIT 1) AS firstSummary,
-                        (SELECT COALESCE(SUM(json_extract(bl.payload, '$.compressedTokens')), 0)
-                          FROM bl WHERE bl.session_id = s.session_id AND bl.active = 1) AS activeCompressed
-                  FROM sessions s`,
-            )
-            .all() as Array<{
-                sessionId: string;
-                title: string | null;
-                hostTitle: string | null;
-                label: string | null;
-                protocol: string | null;
-                origin: string | null;
-                status: string;
-                updatedAt: number;
-                statsJson: string;
-                metadataJson: string;
-                blocks: number;
-                firstTopic: string | null;
-                firstSummary: string | null;
-                activeCompressed: number | null;
-            }>;
-        return rows.map((r) => ({
+        const stmt = this.db.prepare(
+            `WITH bl AS (
+                 SELECT b.session_id, b.ord, b.active,
+                        CASE WHEN json_valid(b.payload_json) THEN b.payload_json END AS payload
+                 FROM blocks b
+             )
+             SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
+                    s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
+                    s.stats_json AS statsJson, s.metadata_json AS metadataJson,
+                    (SELECT COUNT(*) FROM bl WHERE bl.session_id = s.session_id) AS blocks,
+                    (SELECT json_extract(bl.payload, '$.topic') FROM bl
+                      WHERE bl.session_id = s.session_id
+                        AND (json_extract(bl.payload, '$.topic') IS NOT NULL
+                             OR json_extract(bl.payload, '$.summary') IS NOT NULL)
+                      ORDER BY bl.ord LIMIT 1) AS firstTopic,
+                    (SELECT json_extract(bl.payload, '$.summary') FROM bl
+                      WHERE bl.session_id = s.session_id
+                        AND (json_extract(bl.payload, '$.topic') IS NOT NULL
+                             OR json_extract(bl.payload, '$.summary') IS NOT NULL)
+                      ORDER BY bl.ord LIMIT 1) AS firstSummary,
+                    (SELECT COALESCE(SUM(json_extract(bl.payload, '$.compressedTokens')), 0)
+                      FROM bl WHERE bl.session_id = s.session_id AND bl.active = 1) AS activeCompressed
+              FROM sessions s`,
+        );
+        return this.streamWebSummaryRows<WebSummaryLegacySqlRow>(stmt, (r) => ({
             sessionId: r.sessionId,
             title: r.title ?? undefined,
             hostTitle: r.hostTitle ?? undefined,
@@ -5163,6 +5186,40 @@ export class UnifiedStore {
             activeCompressedTokens: r.activeCompressed ?? 0,
             egressRecords: 0,
         }));
+    }
+
+    /** #9712: stream web-list rows one at a time. Statement failure stays at
+     *  CALL time (the caller's #7156 fallback): node:sqlite defers statement
+     *  compilation to the FIRST STEP, so the probe below steps once up front
+     *  — a broken schema throws there, before the caller can treat the
+     *  stream as good. The row the probe fetched is carried into the stream
+     *  (one row of buffering is the contract's cost). A mid-scan database
+     *  error surfaces from the iteration site — logged here, then re-thrown
+     *  so the caller's fallback still fires. */
+    private streamWebSummaryRows<R>(
+        stmt: ReturnType<SqliteDatabase["prepare"]>,
+        map: (r: R) => WebSummaryRow,
+    ): Iterable<WebSummaryRow> {
+        const iter = stmt.iterate?.();
+        if (!iter) {
+            // Engine without streaming (minimal test-seam statement): old path.
+            return (stmt.all() as unknown[]).map((r) => map(r as R));
+        }
+        // Call-time probe step (throws on schema/SQL errors, see above).
+        const probe = iter.next();
+        // Capture ONE generator instance: [Symbol.iterator]() hands the SAME
+        // stream back every time, so re-iteration resumes/exhausts instead of
+        // silently re-running the query with a stale probe row (#9712 one-shot).
+        const stream = function* (): Generator<WebSummaryRow> {
+            try {
+                if (!probe.done) yield map(probe.value as R);
+                for (const row of iter) yield map(row as R);
+            } catch (err) {
+                loggerLog("warn", `[storage] webSummaryRows: stream failed mid-scan: ${String(err)} — caller falls back to the disk-index walk`);
+                throw err;
+            }
+        }();
+        return { [Symbol.iterator]: () => stream };
     }
 
     private getContent(hash: string): string | null {

@@ -2648,8 +2648,13 @@ export class SessionStore {
      *  answer; shadow mode (#3199) serves them as a BASELINE the caller must
      *  reconcile against the JSON tree (see webSummaryBaseline) — shadow rows
      *  may lag files never yet recorded, and ghost rows must be dropped there.
-     *  Null → the web falls back to the bounded disk index walk. */
-    unifiedWebSummaries(): import("./storage/store.js").WebSummaryRow[] | null {
+     *  Null → the web falls back to the bounded disk index walk.
+     *  #9712: rows stream lazily (the iterable is ONE-SHOT) so a 60k-session
+     *  ledger no longer materializes ~540MB of stats/metadata TEXT per panel
+     *  request. Statement failures stay at CALL time (the catch below keeps
+     *  the #7156 fallback contract); mid-stream errors surface at the
+     *  consumer's iteration site and must be caught there. */
+    unifiedWebSummaries(): Iterable<import("./storage/store.js").WebSummaryRow> | null {
         if (this.webSummaryBaseline() === null) return null;
         const shadow = this.shadow;
         if (!shadow) return null;

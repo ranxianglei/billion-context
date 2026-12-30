@@ -453,7 +453,7 @@ const SHADOW_ROW_STALE_WINDOW_MS = 5 * 60 * 1000;
  *  filenames derive from the session id (sha256 prefix), so row→file needs no
  *  stat and no decode — the walk's own basenames are the join key (the same
  *  three candidates liveCoveredPaths builds per live id). */
-function rowClaimsByBasename(rows: WebSummaryRow[]): Map<string, WebSummaryRow> {
+function rowClaimsByBasename(rows: Iterable<WebSummaryRow>): Map<string, WebSummaryRow> {
     const claims = new Map<string, WebSummaryRow>();
     for (const r of rows) {
         const candidates = [
