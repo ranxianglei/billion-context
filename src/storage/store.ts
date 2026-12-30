@@ -5216,9 +5216,14 @@ export class UnifiedStore {
     // viewForAsync, so the fork receipt must live HERE — the kernel envelope is
     // not what resolveForkConversation reads). Used to merge the fork receipt into
     // the birth-ingest row, which was written before adoption derived it.
-    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): void {
-        this.db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?")
+    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): boolean {
+        const r = this.db.prepare("UPDATE sessions SET metadata_json = ? WHERE session_id = ?")
             .run(JSON.stringify(metadata), sessionId);
+        // #9676: report whether the row existed — the fork receipt re-drive
+        // needs to tell "receipt written to a committed row" from "no row at
+        // all (!cloned degenerate fork: the kernel envelope is the copy that
+        // survives a restart there)".
+        return r.changes > 0;
     }
 
     getOrphansJson(sessionId: string): string | null {

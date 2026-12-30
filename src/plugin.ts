@@ -1871,6 +1871,95 @@ function forkChildHeldBySameParent(child: string, parent: string): boolean {
     return registeredIds.get(child)?.parentConversationId === parent;
 }
 
+/** #9676: re-drive the receipt of a fork that died in the commit/receipt
+ *  window. persistForkSession commits the child row (ledger copy + birth
+ *  ingest, carrying the forkPending marker) and only THEN writes the receipt
+ *  through setSessionMetadata; a crash or postClone throw in between left the
+ *  row durable WITHOUT a receipt, and replay answered 409 CHILD_CONFLICT
+ *  forever — the child id poisoned, manual DB cleanup the only way out.
+ *  The marker makes the state self-describing: re-derive the receipt from the
+ *  state the child ACTUALLY serves (its cold ledger load — the birth seed does
+ *  not survive a crash, and this is the same #9658 ledger-truth rule the
+ *  adoption hook follows), retire the marker, persist the receipt through the
+ *  same sink the birth path uses, and let the normal replay answer 200.
+ *  Returns false — and changes nothing — unless the row carries a marker
+ *  matching THIS request: no marker, a payload mismatch, a missing parent, or
+ *  any unexpected failure keeps the documented 409 contract.
+ *  Concurrency note: the re-driven receipt derives from the child's COLD
+ *  state. If the original request is somehow still alive and completes its
+ *  adoption concurrently, the two receipts can report different
+ *  childRevision values (seeded vs cold view); the end state converges to
+ *  whichever receipt lands last (both are valid for the same requestHash)
+ *  and every later replay stays consistent. Millisecond window,
+ *  self-correcting, no poison. */
+async function redrivePendingForkReceipt(existing: Session, request: ForkRequest, requestHash: string): Promise<boolean> {
+    if (existing.metadata.publicForkReceipt !== undefined) return false; // complete — nothing to re-drive
+    const pending = existing.metadata.forkPending as { requestHash?: unknown; forkOpSeq?: unknown; forkToNow?: unknown } | undefined;
+    if (!pending) return false;
+    if (pending.requestHash !== requestHash || typeof pending.forkOpSeq !== "number" || typeof pending.forkToNow !== "boolean") return false;
+    try {
+        // The straddle rule is adoption's: a parent block covering rawIds on
+        // BOTH sides of the fork point cannot ride the fork. On a crash retry
+        // it runs against the parent's CURRENT blocks — a parent that folded
+        // after the crash reports the fold as it stands now (the child's held
+        // set comes from its own durable load).
+        let crossing: { blockId: string }[] = [];
+        if (!pending.forkToNow) {
+            const parent = await resolveForkConversation(request.parentConversationId);
+            if (!parent) return false;
+            const heldRawIds = new Set(Object.keys(existing.state.messageRefs.byRaw));
+            crossing = parent.state.blocks.filter((b) => {
+                const held = b.effectiveMessageIds.filter((id) => heldRawIds.has(id));
+                return held.length > 0 && held.length < b.effectiveMessageIds.length;
+            });
+        }
+        const response: ForkResponse = {
+            ok: true,
+            status: crossing.length > 0 ? "expanded" : "exact",
+            parentConversationId: request.parentConversationId,
+            childConversationId: request.childConversationId,
+            sessionId: existing.id,
+            forkOpSeq: pending.forkOpSeq,
+            childRevision: forkSnapshot(existing).parentRevision,
+            expandedBlocks: crossing.map((b) => b.blockId),
+            inheritedBlocks: existing.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })),
+            replayed: false,
+        };
+        const metadata = { ...existing.metadata };
+        delete metadata.forkPending;
+        metadata.publicForkReceipt = { requestHash, response };
+        // Persist before the in-memory swap counts: replay() answers 200 from
+        // the in-memory receipt, so a write that lands nowhere must not leave
+        // one behind ("200 ⇒ persisted"). The envelope fallback serializes
+        // memory, so it has to see the new metadata; on any failure the
+        // previous object goes back and the documented 409 stands.
+        const previous = existing.metadata;
+        existing.metadata = metadata;
+        let persisted = false;
+        try {
+            // !cloned degenerate fork: writeSessionMetadata finds no unified
+            // row — the kernel envelope is the durable copy (loadSync
+            // organically imports it on the next cold load). Flush the receipt
+            // into the envelope so the retry heals there too.
+            persisted = getStore().writeSessionMetadata(existing.id, metadata) || getStore().flushSync(existing);
+        } catch (err) {
+            existing.metadata = previous;
+            throw err;
+        }
+        if (!persisted) {
+            existing.metadata = previous;
+            return false;
+        }
+        loggerLog("warn", `[plugin] fork ${existing.id}: re-drove a pending fork receipt (#9676 commit/receipt window)`);
+        return true;
+    } catch (err) {
+        // Unexpected failure: keep the marker so a later retry can re-drive;
+        // fall through to the documented 409 contract.
+        loggerLog("warn", `[plugin] fork ${existing.id}: pending receipt re-drive failed, keeping the 409 contract: ${String(err)}`);
+        return false;
+    }
+}
+
 export async function handlePluginFork(payload: string, res: ServerResponse): Promise<void> {
     let request: ForkRequest;
     try { request = parseForkRequest(payload); }
@@ -1878,7 +1967,15 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
     const requestHash = forkHash(request);
     const replay = async (): Promise<boolean> => {
         await getStore().recoverCompletedFork(request.childConversationId);
-        const existing = await resolveForkConversation(request.childConversationId);
+        let existing = await resolveForkConversation(request.childConversationId);
+        // #9676: a durable child WITHOUT a receipt but carrying the birth-time
+        // forkPending marker is a fork caught in the commit/receipt window —
+        // re-drive the receipt before answering, so the retry heals instead of
+        // poisoning the child id forever. A payload mismatch is not re-driven.
+        if (existing && await redrivePendingForkReceipt(existing, request, requestHash)) {
+            await getStore().recoverCompletedFork(request.childConversationId);
+            existing = await resolveForkConversation(request.childConversationId);
+        }
         if (!existing) return false;
         const receipt = existing.metadata.publicForkReceipt as { requestHash?: unknown; response?: unknown } | undefined;
         if (receipt?.requestHash === requestHash) forkReply(res, 200, { ...(receipt.response as Record<string, unknown>), replayed: true });
@@ -2099,6 +2196,17 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.metadata.publicSnapshotTextComparable = true;
             for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
+            // #9676: birth-time pending-fork marker. The child row commits
+            // (ledger copy + birth ingest) BEFORE the receipt is written —
+            // a crash or postClone throw in that window used to leave a
+            // durable child WITHOUT a receipt, and every retry answered 409
+            // CHILD_CONFLICT (child id poisoned; manual DB cleanup the only
+            // way out). The marker rides the SAME ingest as the row
+            // (planIngest serializes metadata_json atomically with the birth
+            // state), so a retry can re-drive the receipt instead — see
+            // redrivePendingForkReceipt. Retired the moment a receipt lands
+            // (the adoption hook and the !cloned fallback below).
+            child.metadata.forkPending = { requestHash, forkOpSeq, forkToNow };
             // #728 nudge sizing: seed the child's next outbound view estimate so
             // the nudge is live from turn 1 (a real usage report takes precedence
             // immediately and every prepare* overwrites it with the measured
@@ -2179,18 +2287,16 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                 // The receipt is built from the ADOPTED (ledger) state, so it can
                 // only be written after the birth ingest committed the ledger copy
                 // (the old route built it from the hand-constructed state before
-                // publishing). Trade-off, stated honestly: a crash or a postClone
-                // throw between the ledger copy and the setSessionMetadata write in
-                // persistForkSession leaves the child row durable but WITHOUT a
-                // receipt. recoverCompletedFork only repairs the kernel envelope
-                // from a unified row that ALREADY carries a receipt — it never
-                // re-derives one — so retrying that incomplete fork lands on 409
-                // CHILD_CONFLICT and the child id stays poisoned (the client must
-                // use a fresh id). The window is the loadAsync duration (ms) and
-                // the child DATA is complete. Closing it needs a birth-time pending
-                // marker plus a retry path that re-runs adoption; that is a
-                // deliberate follow-up, not done here to keep this PR's receipt
-                // semantics exactly equal to the adopted state.
+                // publishing). #9676: a crash or postClone throw between the
+                // ledger copy and the setSessionMetadata write in
+                // persistForkSession used to leave the child row durable WITHOUT
+                // a receipt, and every retry answered 409 CHILD_CONFLICT — the
+                // child id poisoned until manual DB cleanup. The birth-time
+                // forkPending marker makes that window self-describing:
+                // redrivePendingForkReceipt re-derives the receipt from the state
+                // the child actually serves, so the retry heals. Writing the
+                // receipt now also retires the marker (same metadata write).
+                delete child.metadata.forkPending;
                 child.metadata.publicForkReceipt = { requestHash, response: adoptionResponse };
             };
             // #9355: publishForkSession cuts the egress ledger at the resolved
@@ -2248,6 +2354,9 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
                     inheritedBlocks: child.state.blocks.map((b) => ({ id: b.blockId, tier: b.tier, active: b.active, expanded: b.expanded === true })),
                     replayed: false,
                 };
+                // #9676: the receipt write retires the birth-time marker here
+                // too (same metadata write the next session save persists).
+                delete child.metadata.forkPending;
                 child.metadata.publicForkReceipt = { requestHash, response: adoptionResponse };
             }
             recordPluginSession(request.childConversationId, child.id);

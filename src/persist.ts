@@ -4091,6 +4091,18 @@ export class SessionStore {
         this.dropResidentMetadata(session);
     }
 
+    /** #9676: write a session's metadata_json verbatim through the shadow
+     *  store — the same sink persistForkSession uses for the fork receipt
+     *  write. Used by the fork receipt re-drive (plugin.ts
+     *  redrivePendingForkReceipt): retire the birth-time forkPending marker
+     *  and persist the re-derived receipt in ONE write. Returns whether a
+     *  row existed to write — false on a backend-mode shadow and on the
+     *  !cloned degenerate fork (no unified row; there the kernel envelope is
+     *  the durable copy). */
+    writeSessionMetadata(id: string, metadata: Record<string, unknown>): boolean {
+        return this.shadow?.setSessionMetadata(id, metadata) ?? false;
+    }
+
     async recoverCompletedFork(id: string): Promise<void> {
         await this.ready();
         if (this.loadEnvelope(id) !== null) return;

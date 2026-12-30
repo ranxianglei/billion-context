@@ -1940,8 +1940,11 @@ export class UnifiedShadow {
      * with CHILD_CONFLICT instead of replaying. Fork publication runs on the
      * sync (UnifiedStore) shadow SessionStore opens; a backend-mode shadow
      * does not publish forks, so the write is a no-op there. */
-    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): void {
-        this.sync?.setSessionMetadata(sessionId, metadata);
+    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): boolean {
+        // #9676: false when no sync row exists (backend-mode shadow, or the
+        // !cloned degenerate fork) — the receipt re-drive falls back to the
+        // kernel envelope flush in that case.
+        return this.sync?.setSessionMetadata(sessionId, metadata) ?? false;
     }
 
     setSessionExtAsync(sessionId: string, key: string, value: unknown): Promise<void> {
