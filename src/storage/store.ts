@@ -202,6 +202,15 @@ export interface SessionRow {
     orphansJson?: string | null;
 }
 
+interface RemapRow {
+    seq: number;
+    msg_id: string;
+    identity: string;
+    content_hash: string;
+    retired_at: number | null;
+    ref: string | null;
+}
+
 export interface MessageRow {
     seq: number;
     msgId: string;
@@ -1843,10 +1852,8 @@ export class UnifiedStore {
                     for (const m of messages) {
                         incomingIds.add(`${m.msgId}\u0000${m.identity ?? identityOfStoredContent(m.content)}`);
                     }
-                    const staleRows = this.db
-                        .prepare("SELECT seq, msg_id, identity, retired_at FROM messages WHERE session_id = ?")
-                        .all(s.sessionId) as { seq: number; msg_id: string; identity: string; retired_at: number | null }[];
-                    for (const row of staleRows) {
+                    // Remap already read this session inside the same transaction.
+                    for (const row of full.storedBySeq.values()) {
                         if (incomingIds.has(`${row.msg_id}\u0000${row.identity}`)) {
                             // #4390 rewind-redo: the identity came back —
                             // reactivate the tombstone at its original seq.
@@ -3317,7 +3324,11 @@ export class UnifiedStore {
     /** Full-ingest path of ingestSession, extracted for readability: the
      *  absolute-seq remap plus the #3133 watermark alignment decision.
      *  Mutates input.session.tailJson (pointer sequences become absolute). */
-    private remapPlanToAbsolute(input: IngestSessionInput): { messages: MessageRow[]; watermark: number | null } {
+    private remapPlanToAbsolute(input: IngestSessionInput): {
+        messages: MessageRow[];
+        watermark: number | null;
+        storedBySeq: Map<number, RemapRow>;
+    } {
         const s = input.session;
         // Absolute-seq remap (#2671 soak finding): planIngest assigns seq
         // RELATIVE to the current snapshot's log (pluginSnapshot first,
@@ -3330,10 +3341,9 @@ export class UnifiedStore {
         // keeps its old seq; new identities continue after max(seq).
         const existing = this.db
             .prepare("SELECT seq, msg_id, identity, content_hash, retired_at, ref FROM messages WHERE session_id = ?")
-            .all(s.sessionId) as { seq: number; msg_id: string; identity: string; content_hash: string; retired_at: number | null; ref: string | null }[];
+            .all(s.sessionId) as RemapRow[];
         const seqByIdentity = new Map<string, number>();
-        const hashBySeq = new Map<number, string>();
-        const storedRefBySeq = new Map<number, string | null>();
+        const storedBySeq = new Map<number, RemapRow>();
         const retiredSeqs: number[] = [];
         let nextSeq = 0;
         for (const row of existing) {
@@ -3344,8 +3354,7 @@ export class UnifiedStore {
             // clears the tombstone when the identity comes back.
             if (row.retired_at !== null) retiredSeqs.push(row.seq);
             seqByIdentity.set(`${row.msg_id}\u0000${row.identity}`, row.seq);
-            hashBySeq.set(row.seq, row.content_hash);
-            storedRefBySeq.set(row.seq, row.ref);
+            storedBySeq.set(row.seq, row);
             if (row.seq + 1 > nextSeq) nextSeq = row.seq + 1;
         }
         // #3133 watermark gate (full path): the watermark names the abs seq
@@ -3381,12 +3390,12 @@ export class UnifiedStore {
                 // the replay matches the authoritative view again, and a
                 // corrupted row heals on the next full ingest.
                 const fresh = m.contentHash ?? sha256Hex(m.content);
-                const stored = hashBySeq.get(abs);
-                if (stored !== undefined && stored !== fresh) repairs.push({ seq: abs, msgId: m.msgId, from: stored, to: fresh, content: m.content });
+                const stored = storedBySeq.get(abs);
+                if (stored && stored.content_hash !== fresh) repairs.push({ seq: abs, msgId: m.msgId, from: stored.content_hash, to: fresh, content: m.content });
                 // #6947: minted-ref backfill for turn-final write-back rows.
                 // Never "BLOCKED" (a byRaw-only token, #ingest note) and never
                 // over an already-stored ref.
-                if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && storedRefBySeq.get(abs) === null) {
+                if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && stored?.ref === null) {
                     refBackfills.push({ seq: abs, ref: m.ref, refNum: m.refNum });
                 }
             }
@@ -3431,6 +3440,7 @@ export class UnifiedStore {
                     const leftoverMedia = selMedia.all(s.sessionId, l.seq) as { media_hash: string }[];
                     delMedia.run(s.sessionId, l.seq);
                     delRow.run(s.sessionId, l.seq);
+                    storedBySeq.delete(l.seq);
                     // Every deleted row owned one refcount on r.to (bumped at
                     // its insert) and each of its mapping rows owned one on
                     // its media hash. Deleting without releasing is a
@@ -3451,7 +3461,10 @@ export class UnifiedStore {
         if (retiredSeqs.length > 0) {
             const presentedSeqs = new Set(messages.map((m) => m.seq));
             for (const seq of retiredSeqs) {
-                if (presentedSeqs.has(seq)) this.db.prepare("UPDATE messages SET retired_at = NULL WHERE session_id = ? AND seq = ?").run(s.sessionId, seq);
+                const row = storedBySeq.get(seq);
+                if (!row || !presentedSeqs.has(seq)) continue;
+                this.db.prepare("UPDATE messages SET retired_at = NULL WHERE session_id = ? AND seq = ?").run(s.sessionId, seq);
+                row.retired_at = null;
             }
         }
         const remapSeqs = (seqs: number[] | null | undefined): number[] | null | undefined =>
@@ -3464,7 +3477,7 @@ export class UnifiedStore {
             ...(pluginSnapshotSeqs !== undefined ? { pluginSnapshotSeqs } : {}),
             ...(tailSeqs !== undefined ? { tailSeqs } : {}),
         });
-        return { messages, watermark };
+        return { messages, watermark, storedBySeq };
     }
 
     /** #3133: the session's ingest watermark — the absolute seq backing the
