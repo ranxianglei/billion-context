@@ -190,12 +190,14 @@ test("#9501 rule 0: a fold-booking fault propagates loudly (the relay/plugin sur
 
         // Fail the fold's single-write path (appendEgressTurnBatch ->
         // egressAppendFold) — the seam a CAS rejection / a rejected block batch
-        // faults at. applyRanges commits the fold to session.state BEFORE
-        // booking, so a swallowed fault would leave a committed fold with no
-        // D-run (the #9501 divergence) AND report "refused" to the model AND arm
-        // the compress breaker on a server-side fault. The fix marks the fault
-        // and rethrows, so applyRanges must THROW — never return a refused
-        // receipt for an already-committed fold (rule 0).
+        // faults at. The fix marks the fault and rethrows, so applyRanges must
+        // THROW — never return a refused receipt (rule 0). #9725: the fold is
+        // no longer committed to session.state before booking (the pre-booking
+        // commit is gated off for egress folds), so the loud fault must ALSO
+        // leave session.state PRE-fold — memory and ledger agreeing on "not
+        // folded" — asserted below.
+        // #9725: snapshot the PRE-fold state — the fault path must not move it.
+        const preFoldState = structuredClone(session.state);
         const u = store.egressOpLogStore()!;
         type FoldStore = { egressAppendFold: unknown };
         const origAppendFold = (u as unknown as FoldStore).egressAppendFold;
@@ -207,6 +209,14 @@ test("#9501 rule 0: a fold-booking fault propagates loudly (the relay/plugin sur
                 () => applyRanges(parsed, ctx as never, { loopTracking: false }),
                 /simulated egress fold-booking fault/,
                 "a booking fault must propagate (applyRanges throws) — not be swallowed into an in-band refused receipt (rule 0)",
+            );
+            // #9725: the loud throw must NOT have folded memory — session.state
+            // stays PRE-fold, so a retry starts from a state consistent with
+            // the (unbooked) ledger: no two-plane divergence.
+            assert.deepStrictEqual(
+                session.state,
+                preFoldState,
+                "#9725: a booking fault must leave session.state PRE-fold (memory folded / ledger not is the divergence this fix retires)",
             );
         } finally {
             (u as unknown as FoldStore).egressAppendFold = origAppendFold;

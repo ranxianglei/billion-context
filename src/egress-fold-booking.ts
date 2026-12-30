@@ -19,7 +19,7 @@
  * moved here so the booking and the plugin handler share one implementation
  * with no import cycle.
  */
-import { type FoldDeltaResult, type CoreMessage, highestUsedIndex } from "acp-kernel";
+import { type FoldDeltaResult, type CoreMessage, type CompressionState, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
@@ -123,8 +123,10 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
  * and returns the receipt unchanged when the fold has nothing to book against
  * (no unified store, or an empty flow — the synthetic/test shape). A booking
  * failure is NOT caught here: it propagates so the caller surfaces a 500
- * (rule 0 — the fold is already committed in session.state, so the error must
- * be loud, never swallowed into a warn).
+ * (rule 0 — never swallowed into a warn). #9725: the caller's pre-booking
+ * commit is gated off for exactly the calls that reach this function, so a
+ * booking fault leaves session.state PRE-fold — the two planes never diverge;
+ * the loud 500 lets the model retry from a consistent state.
  */
 export function bookEgressCompressFold(args: {
     session: Session;
@@ -148,6 +150,13 @@ export function bookEgressCompressFold(args: {
      *  on callers that don't track the outcome (the record leg); blocks born
      *  without it simply carry no record. */
     compressResult?: CompressResultRecord;
+    /** #9725: the post-fold in-memory state the caller committed (or would have
+     *  committed) before calling. The no-flow skip path below commits it — the
+     *  fold lives in memory, warned UNBOOKED — exactly as the old caller-side
+     *  pre-commit did. A booking FAULT commits nothing: the caller's commit is
+     *  gated off, so session.state stays PRE-fold and the two planes agree.
+     *  Absent on direct drivers that manage their own commit. */
+    unbookedState?: CompressionState;
 }): string {
     const { session } = args;
     let receiptText = args.receiptText;
@@ -159,6 +168,12 @@ export function bookEgressCompressFold(args: {
         // stamp implies a flow). The fold stays committed but UNBOOKED, so make
         // the skip visible instead of silent (rule 0); the receipt returns
         // unchanged.
+        // #9725: this skip is the ONE path that commits without booking — the
+        // caller's pre-booking commit is gated off for every call that reaches
+        // this function, so commit the caller's post-fold state here (the
+        // historical "fold lives in memory" behavior, preserved). The warn
+        // stays loud.
+        if (args.unbookedState) session.state = args.unbookedState;
         loggerLog("warn", `[${session.id}] [egress-fold] compress fold created blocks but the egress flow is empty/unavailable — fold committed but NOT booked into the op-log (#9501). The block plane carries NO verdict for this fold; session_ext["compress:last-result"] still records the attempt — reconcile the two planes if they disagree (#9570)`);
         return receiptText;
     }
@@ -255,6 +270,10 @@ export function bookEgressCompressFold(args: {
     // session.state would still be PRE-fold, so "state folded / ledger not
     // folded" divergence (the #9682 amplifier) is impossible. The commit is a
     // plain assignment that cannot fail, so "booked => committed" holds.
+    // #9725: this is now the SOLE committer for egress folds — the caller's
+    // pre-booking commit (applyRanges) is gated off (willBookEgressFold), so
+    // the invariant holds end-to-end: fault => neither plane moved, booked =>
+    // both planes folded.
     session.state = foldDelta.state;
     // #9635/#2627 belt-and-suspenders: the declaration's state snapshot is
     // taken AFTER the #2627 turn-sep scrub — the finalize hook scrubs inside
