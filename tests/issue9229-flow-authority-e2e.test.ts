@@ -34,6 +34,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startFakeUpstream } from "./wire-contract-fakes.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-issue9229-e2e-"));
 process.env.BILI_CONFIG_FILE = path.join(dir, "no-config.json");
@@ -88,7 +89,7 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
     };
 }
 
-async function sendTurn(h: Harness, sessionId: string, system: unknown, extra: Record<string, unknown> = {}): Promise<number> {
+async function sendTurn(h: Harness, sessionId: string, system: unknown, extra: Record<string, unknown> = {}): Promise<{ status: number; text: string }> {
     const res = await fetch(`${h.proxyUrl}/v1/messages`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": sessionId },
@@ -96,7 +97,7 @@ async function sendTurn(h: Harness, sessionId: string, system: unknown, extra: R
     });
     const text = await res.text();
     if (res.status !== 200) console.error(`[e2e-9229] turn status ${res.status}: ${text.slice(0, 2000)}`);
-    return res.status;
+    return { status: res.status, text };
 }
 
 function tableSystem(store: SessionStore, sessionId: string): string | undefined {
@@ -115,7 +116,7 @@ test("#9229 e2e: the outbound system renders the flow table's row — flattening
             { type: "text", text: "E2E-SYS-A-1", cache_control: { type: "ephemeral" } },
             { type: "text", text: "E2E-SYS-A-2", cache_control: { type: "ephemeral" } },
         ]);
-        assert.equal(res1, 200, "turn 1 completes");
+        assert.equal(res1.status, 200, "turn 1 completes");
 
         const booked1 = tableSystem(h.store, sessionId);
         assert.ok(booked1 !== undefined && booked1.length > 0, "turn 1 booked a system row");
@@ -129,14 +130,19 @@ test("#9229 e2e: the outbound system renders the flow table's row — flattening
         assert.equal(blocks1[0].text, booked1, "wire system text === booked table row (the ruling: 表是啥渲染啥)");
         assert.deepEqual(blocks1[0].cache_control, { type: "ephemeral" }, "the client's first breakpoint is carried");
 
+        // #9675/#9732: the full-history path is retired. Turn 2 keeps the proxy's turn-1 reply
+        // (stamps and all) in the conversation and appends the new user turn, as a real host does;
+        // a hardcoded assistant turn is a bootstrap against a non-empty ledger and is refused 500.
+        const echo = clientReplyFromProxy("anthropic", res1.text, true);
+        assert.ok(echo, "turn 1 returns a model reply the host can keep");
         const res2 = await sendTurn(h, sessionId, "E2E-SYS-B", {
             messages: [
                 { role: "user", content: "hi" },
-                { role: "assistant", content: [{ type: "text", text: "ok" }] },
+                echo,
                 { role: "user", content: "again" },
             ],
         });
-        assert.equal(res2, 200, "turn 2 completes");
+        assert.equal(res2.status, 200, "turn 2 completes");
         const booked2 = tableSystem(h.store, sessionId);
         assert.ok(booked2 !== undefined && booked2.includes("E2E-SYS-B"), `table follows the change: ${booked2}`);
         assert.ok(!booked2.includes("E2E-SYS-A"), "the table never resurrects the old head");

@@ -32,6 +32,7 @@ import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { KNOWN_AUXILIARY_PURPOSES, isSideRequest } from "../src/server/side-request.ts";
 import { DSH_COMPACTION_INSTRUCTION_PREFIX } from "../src/server/dsh-compaction-guard.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 // ---- unit pins -------------------------------------------------------------
 
@@ -245,13 +246,21 @@ test("v2: a system change on a declared conversation stays on the raw key (no dr
         const base = [{ role: "user", content: "hello" }, { role: "assistant", content: "hi" }];
         // turn 1, undeclared (pre-#6883 plugin shape): the legacy ladder
         // anchors the persona on the raw key.
-        await h.dshSend("conv7", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: MAIN_SYSTEM }, ...base] });
+        const t1 = await h.dshSend("conv7", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: MAIN_SYSTEM }, ...base] });
+        assert.equal(t1.status, 200);
+        // #9732: the full-history path is retired — turn 2 keeps the proxy's
+        // own turn-1 reply (stamps and all) as the fork point and appends the
+        // delta after it. The drifted system text still rides the body ahead
+        // of the fork, which is what the raw-key assertions below watch.
+        const reply1 = clientReplyFromProxy("openai", JSON.stringify(t1.body), false);
+        assert.ok(reply1 !== null, "turn-1 reply must carry a model message to fork on");
         // turn 2: the SAME conversation, new plugin, but its system text has
-        // drifted (dsh version bump) and the history is history-disjoint.
+        // drifted (dsh version bump); the body carries turn-1's stamped reply
+        // (reply1) ahead of the fresh user content.
         // Legacy ladder: all continuation evidence fails → |sub:<fp> fork
         // (the #5517/#5656 drift cluster). Declared: the raw id IS the
         // identity — one session, no fork, blocks never orphan.
-        const r = await h.dshSend("conv7", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: MAIN_SYSTEM + " (v2 instructions)" }, { role: "user", content: "completely different fresh context" }, { role: "user", content: "keep going" }] }, undefined, "conversation");
+        const r = await h.dshSend("conv7", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: MAIN_SYSTEM + " (v2 instructions)" }, reply1, { role: "user", content: "completely different fresh context" }, { role: "user", content: "keep going" }] }, undefined, "conversation");
         assert.equal(r.status, 200);
         assert.equal(resolveConversation("conv7").session?.stats.requests ?? 0, 2, "both turns live on the raw session");
         assert.deepEqual(await h.subSessions("conv7"), [], "no |sub: drift lane off declared traffic");

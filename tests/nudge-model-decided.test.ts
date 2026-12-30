@@ -19,6 +19,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 function okJson(promptTokens: number): string {
     return JSON.stringify({
@@ -32,7 +33,7 @@ function okJson(promptTokens: number): string {
 // Same 29-message history as plugin-nudge-injection.test.ts: 50k/64k = 78%
 // arms the OVER-LIMIT tier-1 nudge deterministically (not EMERGENCY, so it
 // routes through the model-decided path when enabled).
-function turn2Messages(): Record<string, unknown>[] {
+function turn2Messages(reply1: unknown): unknown[] {
     const longText = "y".repeat(20_000);
     const filler: { role: "user" | "assistant"; content: string }[] = [];
     for (let i = 1; i <= 12; i++) {
@@ -41,7 +42,7 @@ function turn2Messages(): Record<string, unknown>[] {
     }
     return [
         { role: "user", content: "hello" },
-        { role: "assistant", content: "ok" },
+        reply1,
         { role: "user", content: "continue" },
         { role: "assistant", content: longText },
         ...filler,
@@ -126,12 +127,18 @@ async function runScenario(sessionId: string, modelDecided: boolean, verdict: st
             body: JSON.stringify({ model: "deepseek-v4-flash", max_tokens: 64_000, messages: [{ role: "user", content: "hello" }] }),
         });
         assert.equal(r1.status, 200);
-        await r1.text();
+        // #9732: the full-history path is retired. A real host keeps the server's
+        // stamped reply (anchor and all); echo it as the fork point so the egress
+        // probe takes the anchor-lost path instead of rejecting a bootstrap against
+        // a non-empty ledger. The filler turns after it are the append-only delta.
+        const r1Text = await r1.text();
+        const reply1 = clientReplyFromProxy("openai", r1Text, false);
+        assert.ok(reply1 !== null, "turn-1 reply must be capturable to echo as the fork point");
 
         const r2 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: "deepseek-v4-flash", max_tokens: 64_000, messages: turn2Messages() }),
+            body: JSON.stringify({ model: "deepseek-v4-flash", max_tokens: 64_000, messages: turn2Messages(reply1) }),
         });
         assert.equal(r2.status, 200);
         await r2.text();

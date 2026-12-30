@@ -30,6 +30,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { startFakeUpstream } from "./wire-contract-fakes.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-issue9275-e2e-"));
 process.env.BILI_CONFIG_FILE = path.join(dir, "no-config.json");
@@ -84,7 +85,7 @@ async function startHarness(fakeUrl: string): Promise<Harness> {
     };
 }
 
-async function sendTurn(h: Harness, sessionId: string, system: unknown, extra: Record<string, unknown> = {}): Promise<number> {
+async function sendTurn(h: Harness, sessionId: string, system: unknown, extra: Record<string, unknown> = {}): Promise<{ status: number; text: string }> {
     const res = await fetch(`${h.proxyUrl}/v1/messages`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": sessionId },
@@ -92,7 +93,7 @@ async function sendTurn(h: Harness, sessionId: string, system: unknown, extra: R
     });
     const text = await res.text();
     if (res.status !== 200) console.error(`[e2e-9275] turn status ${res.status}: ${text.slice(0, 2000)}`);
-    return res.status;
+    return { status: res.status, text };
 }
 
 function tableSystem(store: SessionStore, sessionId: string): string | undefined {
@@ -114,18 +115,23 @@ test("#9275 e2e: a declare-once client keeps its system on the wire from turn 2 
 
         // Turn 1: the client declares its system ONCE.
         const res1 = await sendTurn(h, sessionId, "E2E-9275-SYS-A");
-        assert.equal(res1, 200, "turn 1 completes");
+        assert.equal(res1.status, 200, "turn 1 completes");
         assert.ok(rawSystem(h.store, sessionId)?.includes("E2E-9275-SYS-A"), "turn 1 books the RAW client system");
 
+        // #9675/#9732: the full-history path is retired. Turn 2 keeps the proxy's turn-1 reply
+        // (stamps and all) in the conversation and appends the new user turn, as a real host does;
+        // a hardcoded assistant turn is a bootstrap against a non-empty ledger and is refused 500.
+        const echo1 = clientReplyFromProxy("anthropic", res1.text, true);
+        assert.ok(echo1, "turn 1 returns a model reply the host can keep");
         // Turn 2: the client sends NO system (declare-once + rely-on-cache).
         const res2 = await sendTurn(h, sessionId, undefined, {
             messages: [
                 { role: "user", content: "hi" },
-                { role: "assistant", content: [{ type: "text", text: "ok" }] },
+                echo1,
                 { role: "user", content: "again" },
             ],
         });
-        assert.equal(res2, 200, "turn 2 completes");
+        assert.equal(res2.status, 200, "turn 2 completes");
 
         const booked2 = tableSystem(h.store, sessionId);
         assert.ok(booked2 !== undefined && booked2.includes("E2E-9275-SYS-A"), `the omission turn does not degrade the booked system: ${booked2?.slice(0, 200)}`);
@@ -138,16 +144,18 @@ test("#9275 e2e: a declare-once client keeps its system on the wire from turn 2 
         assert.ok(wire2.includes("Compression Philosophy"), "the wire keeps bili's blocks alongside the client head");
 
         // Turn 3: the client sends a NEW system — client truth wins.
+        const echo2 = clientReplyFromProxy("anthropic", res2.text, true);
+        assert.ok(echo2, "turn 2 returns a model reply the host can keep");
         const res3 = await sendTurn(h, sessionId, "E2E-9275-SYS-C", {
             messages: [
                 { role: "user", content: "hi" },
-                { role: "assistant", content: [{ type: "text", text: "ok" }] },
+                echo1,
                 { role: "user", content: "again" },
-                { role: "assistant", content: [{ type: "text", text: "ok" }] },
+                echo2,
                 { role: "user", content: "third" },
             ],
         });
-        assert.equal(res3, 200, "turn 3 completes");
+        assert.equal(res3.status, 200, "turn 3 completes");
         const booked3 = tableSystem(h.store, sessionId);
         assert.ok(booked3 !== undefined && booked3.includes("E2E-9275-SYS-C"), `the table follows the new system: ${booked3?.slice(0, 200)}`);
         assert.ok(!booked3.includes("E2E-9275-SYS-A"), "the old head does not resurrect in the table");

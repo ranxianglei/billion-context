@@ -35,6 +35,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { emitNudgeInjected, onNudgeInjected, _resetNudgeDebugForTest, nudgeDebugMeta, nudgeTurnKey, type NudgeDebugEvent } from "../src/nudge-debug.ts";
 import { debugEnabled } from "../src/knobs.ts";
 import { createBiliPlugin, nudgeNotifyText } from "../src/agent/pi.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 // ---------- bus unit ----------
 
@@ -297,18 +298,24 @@ test("nudge-debug e2e (anthropic wire): bus event text is byte-identical to the 
     const off = onNudgeInjected((e) => events.push(e));
     try {
         const url = `${h.origin}/bili/${h.upstreamUrl}/v1/messages`;
-        const post = (session: string) => fetch(url, {
+        const post = (session: string, messages: unknown[]) => fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": session },
-            body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, system: SYSTEM, messages: ANTHROPIC_MESSAGES() }),
+            body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, system: SYSTEM, messages }),
         });
 
-        const r1 = await post("nudgedbg-anth-a");
+        const r1 = await post("nudgedbg-anth-a", ANTHROPIC_MESSAGES());
         assert.equal(r1.status, 200);
-        await r1.text();
+        const r1Text = await r1.text();
         assert.equal(events.length, 0, "turn 1 (under the band) injects no nudge");
 
-        const r2 = await post("nudgedbg-anth-a");
+        // #9675/#9732: the full-history path is retired. Turn 2 keeps the proxy's turn-1 reply
+        // (stamps and all) in the conversation and appends the new user turn, as a real host does;
+        // re-posting the same static history is a bootstrap against a non-empty ledger (500).
+        const echo = clientReplyFromProxy("anthropic", r1Text, true);
+        assert.ok(echo, "turn 1 returns a model reply the host can keep");
+        const turn2 = [...ANTHROPIC_MESSAGES(), echo, { role: "user", content: [{ type: "text", text: "Turn 8: continue the working session." }] }];
+        const r2 = await post("nudgedbg-anth-a", turn2);
         assert.equal(r2.status, 200);
         await r2.text();
 
@@ -322,7 +329,7 @@ test("nudge-debug e2e (anthropic wire): bus event text is byte-identical to the 
         assert.ok(typeof ev.turnKey === "string" && ev.turnKey.length > 0, "record metadata: turn key");
 
         const body = JSON.parse(h.captured[1]!) as { messages: Array<{ role: string; content: string | Array<{ type?: string; text?: string }> }> };
-        const sent = ANTHROPIC_MESSAGES().length;
+        const sent = turn2.length;
         assert.equal(body.messages.length, sent + 1, "exactly one nudge message appended");
         const last = body.messages[body.messages.length - 1]!;
         assert.equal(last.role, "user");
@@ -339,16 +346,21 @@ test("nudge-debug e2e (openai wire): bus event text is byte-identical to the inj
     const off = onNudgeInjected((e) => events.push(e));
     try {
         const url = `${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`;
-        const post = (session: string) => fetch(url, {
+        const post = (session: string, messages: unknown[]) => fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": session },
-            body: JSON.stringify({ model: MODEL, max_tokens: 1024, messages: OPENAI_MESSAGES() }),
+            body: JSON.stringify({ model: MODEL, max_tokens: 1024, messages }),
         });
 
-        const r1 = await post("nudgedbg-openai-a");
+        const r1 = await post("nudgedbg-openai-a", OPENAI_MESSAGES());
         assert.equal(r1.status, 200);
-        await r1.text();
-        const r2 = await post("nudgedbg-openai-a");
+        const r1Text = await r1.text();
+        // #9675/#9732: turn 2 keeps the proxy's turn-1 reply (stamps and all) and appends the new
+        // user turn — see the anthropic case above.
+        const echo = clientReplyFromProxy("openai", r1Text, false);
+        assert.ok(echo, "turn 1 returns a model reply the host can keep");
+        const turn2 = [...OPENAI_MESSAGES(), echo, { role: "user", content: "Turn 8: continue the working session." }];
+        const r2 = await post("nudgedbg-openai-a", turn2);
         assert.equal(r2.status, 200);
         await r2.text();
 
@@ -363,7 +375,11 @@ test("nudge-debug e2e (openai wire): bus event text is byte-identical to the inj
         // The openai lane injects its own lane message into `messages` on the
         // armed turn (see issue3910's non-vacuity guard), so compare against
         // the turn-1 count instead of an absolute +1.
-        assert.equal(t2.messages.length, t1.messages.length + 1, "exactly one nudge message appended vs turn 1");
+        // The conversation grew by the kept reply and the new user turn, so compare the
+        // non-conversation overhead (the system message the openai lane adds) with turn 1: the
+        // same overhead plus exactly one nudge.
+        const overhead1 = t1.messages.length - OPENAI_MESSAGES().length;
+        assert.equal(t2.messages.length, turn2.length + overhead1 + 1, "exactly one nudge message appended vs turn 1");
         const last = t2.messages[t2.messages.length - 1]!;
         assert.equal(last.role, "user");
         assert.equal(ev.text, textOf(last.content), "bus event text === the exact bytes sent upstream");

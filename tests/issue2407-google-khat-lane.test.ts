@@ -116,7 +116,18 @@ test("google lane records the k̂ denominator and learns the calibration factor 
             const raw = await res.text();
             assert.ok(res.ok, `turn ${t}: HTTP ${res.status}: ${raw.slice(0, 300)}`);
             assert.ok(raw.includes("data:"), `turn ${t}: not an SSE reply: ${raw.slice(0, 120)}`);
-            hist.push({ role: "model", parts: [{ text: `ok ${t}` }] });
+            // #9675/#9732: the full-history path is retired. A real host keeps
+            // the proxy's reply — stamps and all — as its model turn; echoing it
+            // gives the egress probe its fork point (the anchor rides the reply).
+            // The old hardcoded `ok ${t}` turn is a bootstrap against a non-empty
+            // ledger and is refused with 500.
+            const parts: Item[] = [];
+            for (const frame of raw.split("\n")) {
+                if (!frame.startsWith("data: ")) continue;
+                const chunk = JSON.parse(frame.slice(6)) as { candidates?: { content?: { parts?: Item[] } }[] };
+                for (const part of chunk.candidates?.[0]?.content?.parts ?? []) parts.push(part);
+            }
+            hist.push({ role: "model", parts });
         }
 
         // The loop settles usage after the client body completes; give the
