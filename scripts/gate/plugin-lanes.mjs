@@ -183,6 +183,49 @@ function must(bin, args, opts = {}) {
   if (r.status !== 0) throw new Error(`${bin} ${args.join(" ")} exited ${r.status}\n${r.stdout.slice(-2000)}\n${r.stderr.slice(-2000)}`);
   return r;
 }
+// Async counterpart of sh() for the long-running agent turns. sh() is
+// spawnSync, which BLOCKS the event loop — fine for the short setup/assert
+// helpers, fatal for turns: lanes run concurrently (main()'s Promise.all
+// laneWorkers, PAR default 4), so a hung host (e.g. opencode v1's plugin
+// subsystem deadlocking after the internal plugins load, #9384) would freeze
+// EVERY lane for the full timeout while spawnSync sits in the blocking call —
+// one stuck lane serializes the whole "parallel" gate (observed 2026-12-30
+// full-1230: compress-health warmup+t1..t4 all exit-null, each wedging the
+// run 300-600s). shAsync spawns non-blocking; detached lets the child lead its
+// own process group so the timeout SIGKILLs the whole group (the host may have
+// spawned children). Mirrors sh()'s return shape { status, pid, stdout,
+// stderr }; status is null on timeout, exactly like spawnSync. stdio is
+// ["ignore","pipe","pipe"]: turns pass the prompt as argv (never stdin), and
+// NOT inheriting the parent pipes avoids the detached-child-holds-the-tee-pipe
+// wedge that bit the recorder (2026-11-14).
+function shAsync(bin, args, opts = {}) {
+  return new Promise((resolve) => {
+    const tmo = opts.timeout ?? TMO;
+    const MAX = 64 * 1024 * 1024; // match sh()'s maxBuffer
+    let child;
+    try {
+      child = spawn(bin, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    } catch (e) {
+      resolve({ status: null, pid: -1, stdout: "", stderr: String(e) });
+      return;
+    }
+    let stdout = "", stderr = "", timedOut = false, done = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+    }, tmo);
+    const finish = (obj) => { if (!done) { done = true; clearTimeout(timer); resolve(obj); } };
+    if (child.stdout) child.stdout.on("data", (d) => { if (stdout.length < MAX) stdout += d; });
+    if (child.stderr) child.stderr.on("data", (d) => { if (stderr.length < MAX) stderr += d; });
+    child.on("error", (e) => finish({ status: null, pid: child.pid, stdout, stderr: String(e) }));
+    child.on("close", (code) => finish({
+      status: timedOut ? null : code,
+      pid: child.pid,
+      stdout,
+      stderr: stderr + (timedOut ? `\n[killed: gate turn timeout after ${tmo}ms]` : ""),
+    }));
+  });
+}
 async function freePort() {
   return new Promise((resolve) => {
     const s = net.createServer();
@@ -1542,7 +1585,7 @@ const dshTurn = async (ctx, prompt, sid, tag) => {
   const args = ["--profile", "headless", "headless"];
   if (sid.v) args.push("--session-id", sid.v);
   args.push("--json", prompt);
-  const r = sh("dsh", args, { cwd: ctx.workDir, env: ctx.dshEnv, timeout: ctx.TMO });
+  const r = await shAsync("dsh", args, { cwd: ctx.workDir, env: ctx.dshEnv, timeout: ctx.TMO });
   ctx.lastHostPid = r.pid;
   fs.appendFileSync(path.join(ctx.laneDir, "turn-stderr.log"), `\n=== ${tag} exit=${r.status} ===\n${r.stderr}\n`);
   const { sid: s, final } = parseEvents(r.stdout);
@@ -1631,12 +1674,12 @@ function oc2SetWindow(ctx, w) {
   }
 }
 
-function oc2Turn(ctx, prompt, sid, tag) {
+async function oc2Turn(ctx, prompt, sid, tag) {
   const oc2 = (process.env.GATE_OC2_BIN || "npx --yes @opencode/cli@2").trim().split(/\s+/);
   const args = [...oc2.slice(1), "run", "--standalone", "--auto", "--format", "json", "-m", `openai/${MODEL_MAIN}`];
   if (sid.v) args.push("-s", sid.v);
   args.push(prompt);
-  const r = sh(oc2[0], args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+  const r = await shAsync(oc2[0], args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
   ctx.lastHostPid = r.pid;
   if (!sid.v) {
     // --format json emits event lines; capture the session id either from
@@ -1877,7 +1920,7 @@ export const RECIPES = {
       const args = ["-p", "--model", `gate/${MODEL_MAIN}`];
       if (sid.v || tag !== "t1") args.push("--continue");
       args.push(prompt);
-      const r = sh("pi", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      const r = await shAsync("pi", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       ctx.lastHostPid = r.pid;
       return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout, pid: r.pid };
     },
@@ -1921,7 +1964,7 @@ export const RECIPES = {
       const args = ["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--output-last-message", out];
       if (tag !== "t1") args.push("resume", "--last");
       args.push(prompt);
-      const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      const r = await shAsync("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       // The egress plane's anchor rides as a separate assistant message, so
       // --output-last-message is the anchor, not the answer. Prefer the
       // transcript's last non-anchor agent message; fall back to the CLI's
@@ -1965,7 +2008,7 @@ export const RECIPES = {
     // see runLane: absorbs the v1 CLI's one-time storage migration
     async warmup(ctx) {
       const model = MODEL1.model.split(",")[0];
-      const r = sh((process.env.GATE_OC1_BIN || "opencode").trim(),
+      const r = await shAsync((process.env.GATE_OC1_BIN || "opencode").trim(),
         ["run", "-m", `gate/${model}`, "--dangerously-skip-permissions", "Reply with the single word READY."],
         { cwd: ctx.workDir, env: ctx.env, timeout: 600_000 });
       // sh() swallows exit codes — throw so runLane logs "warmup failed"
@@ -1983,7 +2026,7 @@ export const RECIPES = {
       const args = ["run", "-m", `gate/${model}`, "--dangerously-skip-permissions"];
       if (sid.v) args.push("-s", sid.v);
       args.push(prompt);
-      const r = sh((process.env.GATE_OC1_BIN || "opencode").trim(), args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      const r = await shAsync((process.env.GATE_OC1_BIN || "opencode").trim(), args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       ctx.lastHostPid = r.pid;
       // v1 CLI does NOT print the session id — capture it from storage:
       // newest ses_*.json under $XDG_DATA_HOME/opencode/storage (message/ &
@@ -2153,7 +2196,7 @@ export const RECIPES = {
         args.push("--continue");
       }
       args.push(prompt);
-      const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      const r = await shAsync("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
     },
     // claude-code's unfoldable floor sits near SMALL_WINDOW — a fixed 24576
@@ -2233,7 +2276,7 @@ RECIPES.codexreview = {
     const args = ["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--output-last-message", out];
     if (!first) args.push("resume", "--last");
     args.push(prompt);
-    const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+    const r = await shAsync("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
     const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
     // Rescan until the rollout file is found: sid.v may already have been
     // recovered from egress_flow by the lane (plane fallback) while the scan
@@ -2275,7 +2318,7 @@ RECIPES.claudereview = {
     if (first) args.push("--session-id", ctx.claudeIdentity.sessionId);
     else args.push("--continue");
     args.push(prompt);
-    const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+    const r = await shAsync("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
     // Rescan-until-found, same as codexreview (sid.v may come from the lane's
     // egress_flow recovery while the transcript scan missed earlier turns).
     if (!sid.v || !ctx.hostStorePath) {
