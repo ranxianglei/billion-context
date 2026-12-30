@@ -1,5 +1,6 @@
 import { splitDemotedThinking } from "./demoted-thinking.js";
 import { isSummaryMessageId } from "../prune.js";
+import { sameWireGroup } from "./wire-group.js";
 import {
   CANONICAL_IMAGE_TEXT,
   canonicalToolArgs,
@@ -415,6 +416,7 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
     reasoning: string | null;
     reasoningPresent: boolean;
   } | null = null;
+  let pendingLast: BiliMessage | null = null;
   const flush = () => {
     if (!pending) return;
     const reasoning =
@@ -446,6 +448,7 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
       });
     }
     pending = null;
+    pendingLast = null;
   };
   for (const m of messages) {
     if (m.role === "assistant") {
@@ -453,6 +456,13 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
       // emission order always matches core order (a run left open across an
       // assistant turn would emit after it and scramble the conversation).
       flushUserRun();
+      // #9746: an unindexed rid GAP between adjacent assistant cores means
+      // the ledger deleted rows between them — they are different wire
+      // messages and must not merge into one assistant emission.
+      if (pending !== null && pendingLast !== null && !sameWireGroup(pendingLast, m)) {
+        flush();
+        pendingLast = null;
+      }
       if (!pending)
         pending = {
           text: null,
@@ -460,6 +470,7 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
           reasoning: null,
           reasoningPresent: false,
         };
+      pendingLast = m;
       if (m.reasoningPresent) pending.reasoningPresent = true;
       if (m.contentType === "reasoning") {
         pending.reasoning =
@@ -528,13 +539,22 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
         // user cores from ONE wire message are a RUN that rebuilds as ONE
         // wire message (multi-part content array when any core carries
         // media/opaque sidecars, plain string otherwise). A wireIndex step
-        // (or a core without one — kernel-rendered) still joins the run;
-        // cores from DIFFERENT wire messages (both indexed) rebuild as
-        // separate messages, byte-shaped like the host sent them. The
-        // assistant run closes here first (mirror of the assistant branch).
+        // splits the run; cores from DIFFERENT wire messages (both indexed)
+        // rebuild as separate messages, byte-shaped like the host sent them.
+        // #9746: when NEITHER core carries a wireIndex (the ledger-rebuilt
+        // leg — bytes strip the stamp), the core ids carry the evidence: an
+        // element-rid GAP (r1 → r161) means the ledger deleted rows between
+        // them, so they emit as separate messages; equal (parts of one
+        // message) or consecutive rids still join the run. The assistant run
+        // closes here first (mirror of the assistant branch).
         flush();
         const prev = userRun[userRun.length - 1];
         if (prev && prev.wireIndex !== undefined && m.wireIndex !== undefined && prev.wireIndex !== m.wireIndex) {
+          flushUserRun();
+        } else if (prev && !sameWireGroup(prev, m)) {
+          // #9746: unindexed rid GAP — the ledger deleted rows between two
+          // user cores from different wire messages; they emit separately so
+          // unchanged leading bytes stay byte-exact.
           flushUserRun();
         }
         userRun.push(m);
