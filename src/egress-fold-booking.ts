@@ -195,9 +195,13 @@ export function bookEgressCompressFold(args: {
         throw new Error(`[${session.id}] [egress-fold] #9635 contract violation: a valid foldSrc arrived with no fold declaration — applyCompression must declare whenever a fold input is given`);
     }
     // #9689 goal ⑥ (record-before-commit): the state commit + turn-sep scrub
-    // moved to AFTER recordEgressFoldDelta below — a booking failure must leave
-    // session.state PRE-fold so the two planes never diverge (the #9682
-    // amplifier). The record's post-fold inputs are read from foldDelta.state.
+    // run AFTER recordEgressFoldDelta below, so a booking failure means THIS
+    // function's own commit never runs — the function never commits a fold
+    // the ledger rejected (the #9682 amplifier). The record's post-fold
+    // inputs are read from foldDelta.state. End-to-end the caller has already
+    // committed the post-fold state (see #9706), so a record fault still
+    // leaves the session folded / the ledger unfolded until a restart rebuilds
+    // it — narrow, self-healing.
     const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
     // #9362: complete the fold's reasoning-reclaim declaration —
     // every reasoning rid the delta carries, not just the ones the
