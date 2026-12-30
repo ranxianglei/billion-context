@@ -161,7 +161,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 
 **规则。**
 
-1. **`rid` ≡ 消息编号。** `I` 时从**整个** flow 的 `MAX(rid) + 1` 发号（含已退役行——flow append-only 永不裁剪，所以前沿总能看见所有发过的 rid）。会话内稠密、**一次性**：`D` 永久退役其 rid，`I` 拿新号。写入口拒绝任何 ≤ 前沿的 `I`（`duplicate row id …` / 一次性守卫）——事故形态变成硬错误且无任何写入；日志停在最后一个健康点。
+1. **`rid` ≡ 消息编号。** `I` 时从**整个** flow 的 `MAX(rid) + 1` 发号（含已退役行——flow append-only 永不裁剪，所以前沿总能看见所有发过的 rid）。会话内稠密、**一次性**：`D` 永久退役其 rid，`I` 拿新号。写入口拒绝任何 ≤ 前沿的 `I`（`duplicate row id …` / 一次性守卫）——事故形态变成硬错误且无任何写入；日志停在最后一个健康点。陈旧前沿的 turn 中例外（#9555，#9756 重切）：fold carrier 的 `I` 在**该 turn 的新鲜行尚未记录时**被 book（prepare 时盖戳、res-done 时记录）。book 会先**预冲刷（pre-flush）**该 turn 的 deferred req 批次（#9756——批次仍携带 turn 起始的 baseSeq，CAS 守卫放行，盖过戳的 rid 在 seq 推进**之前**落账）：store 前沿不滞后，carrier 直接落在已记录的 in-flight 发号之上，没有跳号。`highestUsedIndex` 下限保留为纵深防御，覆盖 pre-flush 覆盖不到的一种情形——并发写者移动了 seq（CAS 拒绝，#9061）：carrier 仍落在每一个 in-flight 发号之上。跳号**不合法**：rid 空间必须从 0 起稠密（稠密门 `scripts/gate/eg-mode-assert.mjs` check4 见洞即失败），且 rid 永不重用来填洞。
 2. **system 行是哨兵 `rid 0`——不是可寻址消息，不耗号。** 内核活计数器从 1 开始稠密编号且从不给 system 行发号；冷重建（`m` + rid）就不能为它占槽——2026-11-28 第一版（system 拿 rid 1）让每次冷重建恰好比活空间超前 1，每个会话首次重启改写全部 tag。`rid 0` 是标记值：永不与真号冲突、锚点可以指向它、内核 overlay 构建 refs 时跳过 `egress-system` msgid（同旧）。
 3. **活路径每个请求从 rid 空间盖戳。** 渲染前四个 lane 全跑 `stampEgressRids`：把本次请求的对话对存储视图 diff（与 record lane 同一个 `diffEgressView` 分配器），每个没有匹配 `ledgerSeq` 的内核消息盖上其行将携带的 rid。这是**唯一的发号点**——内核 `assignRefs` 保留已盖戳的号、永不重发，所以无论号来自盖戳还是（egress gate 关闭的降级路径）内核自计数，编号都在 rid 空间。重启后视图重放 + 盖戳**逐字复现**同一组号，diff 看到相同字节，任何重启后的第一轮**零 `U` op、字节不变**（验收测试对未折叠、折叠前、折叠后三种形态都断言字节相等）。
 4. **U op 永不带编号。** 改一行不改变其 rid；一行搬家 = `D`+`I`，**消耗**一个新 rid（旧号保持已花）。退役的 `+U num` / demote / re-home 机制整体删除——只有一个发号人就没有东西要对账。
