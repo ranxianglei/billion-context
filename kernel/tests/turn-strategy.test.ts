@@ -131,8 +131,21 @@ test("TurnStrategy + applyCompression + prune: N anchors survive, content become
     "all five turn anchors (user messages) must survive the fold, got: " +
       JSON.stringify(ids),
   );
-  assert.ok(
-    ids.some((id) => id.startsWith("acp_summary_")),
-    "a summary carrier must be injected, got: " + JSON.stringify(ids),
+  // Grouping: the five turns fold into EXACTLY ONE summary block (not one per
+  // turn). The arrangement (where the carrier lands relative to the anchors)
+  // is experimental — only the counts are asserted here.
+  const carriers = ids.filter((id) => id.startsWith("acp_summary_"));
+  assert.equal(
+    carriers.length,
+    1,
+    "the five turns must fold into exactly ONE summary (grouping), got: " +
+      JSON.stringify(ids),
+  );
+  const contentSurvivors = ids.filter((id) => /^a\d$/.test(id));
+  assert.equal(
+    contentSurvivors.length,
+    0,
+    "turn content (assistant messages) must be folded away, got: " +
+      JSON.stringify(ids),
   );
 });

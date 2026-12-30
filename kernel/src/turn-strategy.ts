@@ -7,8 +7,8 @@
  *
  *   - A turn starts at a turn ANCHOR (classifyTurnMessages: the user message
  *     whose nearest visible predecessor is assistant/system/reasoning or none).
- *   - Consecutive SMALL turns are grouped into one fold range (pressure-driven,
- *     via mergeRangesToThreshold's minCompressRange accumulation).
+ *   - Consecutive SMALL turns are grouped into one fold range (accumulated to
+ *     the pressure target config.compress.minCompressRange; <=0 => one range).
  *   - Each fold range STARTS at its turn's anchor and spans the turn content.
  *
  * Why the range starts at the anchor (the decisive mechanism):
@@ -37,7 +37,6 @@ import { isToolMessage } from "./message-kind.js";
 import { countMessageTokens } from "./tokenize.js";
 import {
   computeProtectedRefs,
-  mergeRangesToThreshold,
   screenRecommendedUnits,
 } from "./recommend.js";
 import type {
@@ -82,17 +81,45 @@ export class TurnStrategy implements RecommendStrategy {
       .sort((a, b) => a - b);
     if (anchorIdx.length === 0) return emptyProposal();
 
-    // One range per turn, STARTING at the turn's anchor. Turn k spans
-    // [anchorIdx[k], anchorIdx[k+1]-1]; the last turn runs to the array end.
-    // Including the anchor is what makes #3953 carve (preserve) it instead of
-    // truncating at it (see the file header).
+    // Group consecutive turns into fold ranges. A group's range STARTS at the
+    // group's first anchor — that is what makes #3953 CARVE every anchor in the
+    // group (keeping the N user messages visible) instead of truncating at the
+    // first interior one (see the file header). Small consecutive turns
+    // accumulate into one range; a range is emitted once its accumulated chars
+    // reach the pressure target (config.compress.minCompressRange) or at the
+    // last turn. target <= 0 => group ALL consecutive turns into one range (the
+    // "N turns -> 1 summary" shape). The final partial group is always emitted.
+    //
+    // v1 groups explicitly here instead of via mergeRangesToThreshold, which
+    // DROPS still-sub-threshold trailing segments; nudge-pressure-driven sizing
+    // is future tuning.
+    const target = config.compress.minCompressRange;
     const turnRanges: CompressibleRange[] = [];
+    let groupStart = anchorIdx[0]!;
+    let groupChars = 0;
     for (let k = 0; k < anchorIdx.length; k++) {
-      const start = anchorIdx[k]!;
-      const end =
+      const turnStart = anchorIdx[k]!;
+      const turnEnd =
         k + 1 < anchorIdx.length ? anchorIdx[k + 1]! - 1 : messages.length - 1;
-      const range = buildSpanRange(messages, start, end, state, countTokens);
-      if (range) turnRanges.push(range);
+      for (let i = turnStart; i <= turnEnd; i++) {
+        groupChars += messages[i]?.text?.length ?? 0;
+      }
+      const isLast = k === anchorIdx.length - 1;
+      const reachedTarget = target > 0 && groupChars >= target;
+      if (reachedTarget || isLast) {
+        const range = buildSpanRange(
+          messages,
+          groupStart,
+          turnEnd,
+          state,
+          countTokens,
+        );
+        if (range) turnRanges.push(range);
+        if (!isLast) {
+          groupStart = anchorIdx[k + 1]!;
+          groupChars = 0;
+        }
+      }
     }
     if (turnRanges.length === 0) return emptyProposal();
     const contextRanges: ContextRanges = {
@@ -100,15 +127,8 @@ export class TurnStrategy implements RecommendStrategy {
       protected: [],
     };
 
-    // Group consecutive small turns up to the pressure threshold, then screen.
-    // The screen runs the projection, which #3953-carves the anchors out.
-    const mergedUnits = mergeRangesToThreshold(
-      turnRanges,
-      config.compress.minCompressRange,
-    );
-    if (mergedUnits.length === 0) {
-      return { ranges: [], contextRanges, mergedUnits: [] };
-    }
+    // Screen the grouped ranges. The projection #3953-carves each range's
+    // leading anchor (and any interior protected message) out of the fold.
     const screenProtectedRefs = computeProtectedRefs(
       messages,
       state,
@@ -116,7 +136,7 @@ export class TurnStrategy implements RecommendStrategy {
       countTokens,
     );
     const ranges = screenRecommendedUnits(
-      mergedUnits,
+      turnRanges,
       messages,
       state,
       config,
@@ -124,7 +144,7 @@ export class TurnStrategy implements RecommendStrategy {
       input.warn,
       countTokens,
     );
-    return { ranges, contextRanges, mergedUnits };
+    return { ranges, contextRanges, mergedUnits: turnRanges };
   }
 }
 
