@@ -1083,6 +1083,24 @@ async function runLane(agent, recipe) {
     const preambleOnWire = reqs.some((r) => TURN_MODE_WIRE_RE.test(JSON.stringify(r.body || {})));
     record(agent, "turn-mode preamble rides the wire nudge", !wireNudge || preambleOnWire,
       wireNudge ? (preambleOnWire ? "wire:nudge+preamble" : "wire:nudge-seen-but-preamble-MISSING (#9753 TURN-MODE COMPRESSION not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
+    // #9753 post-fold SHAPE at the wire: when the run folded, the turn shape
+    // must be visible — the summary carrier (acp_summary_) present AND turn
+    // anchors (user messages) still on the post-fold wire. "N anchors +
+    // 1 summary, content folded." Unit tests assert the exact counts; this is
+    // the wire-level proxy for the marathon/review lanes.
+    const foldHappened = logHas(biliLog, /Compressed m/);
+    const carrierOnWire = reqs.some((r) => /acp_summary_/.test(JSON.stringify(r.body || {})));
+    let userAnchorOnTail = false;
+    for (const r of reqs.slice(-10)) {
+      const b = r.body || {};
+      const input = b.input || b.messages || [];
+      if (Array.isArray(input) && input.some((m) => m && m.role === "user")) { userAnchorOnTail = true; break; }
+    }
+    record(agent, "post-fold wire shape: carrier + user anchors",
+      !foldHappened || (carrierOnWire && userAnchorOnTail),
+      foldHappened
+        ? (carrierOnWire && userAnchorOnTail ? "wire:carrier+user-anchors (turn shape ok)" : "BROKEN turn shape: carrier=" + carrierOnWire + " userAnchorsOnTail=" + userAnchorOnTail)
+        : "no fold this run (vacuous — carrier only appears after a fold)");
   }
 
   const noise = logUnknownTools(biliLog, 3);
