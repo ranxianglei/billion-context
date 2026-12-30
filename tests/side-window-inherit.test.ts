@@ -160,7 +160,13 @@ test("e2e: the model gate holds at the parent — a child on another model is no
     const rig = await startRig();
     try {
         reportParent(PARENT, "claude-sonnet-4-5");
-        assert.equal(await effectiveWindow(rig, `${PARENT}:side:15b3f37086a59857`), 200_000, "stale window from a different model must not be inherited");
+        // Fresh client-minted child id (#9732): the egress ledger persists on
+        // disk across the file's tests and the inheritance test above booked
+        // rows under its snowflake — this first-turn child must probe a
+        // legitimate bootstrap against an empty ledger, not a retired
+        // full-history resend. The gate under test (model inequality) is
+        // unchanged; snowflake values are arbitrary per client convention.
+        assert.equal(await effectiveWindow(rig, `${PARENT}:side:0d2c4b6a8e1f7395`), 200_000, "stale window from a different model must not be inherited");
     } finally {
         await closeRig(rig);
     }
