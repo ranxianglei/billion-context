@@ -13,6 +13,11 @@ import { _resetPluginStateForTest, resolveConversation } from "../src/plugin.ts"
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
+import { clientReplyFromProxy, type EchoWire } from "./helpers/egress-echo.ts";
+
+/** A turn slot the harness fills with the proxy's last reply (stamps and all). */
+const PROXY_REPLY = Symbol("proxy reply");
+type Turn = string | typeof PROXY_REPLY;
 
 const root = mkdtempSync(join(tmpdir(), "bili-outbound-provenance-"));
 test.after(() => rmSync(root, { recursive: true, force: true }));
@@ -33,7 +38,9 @@ async function harness(wire: Wire) {
     _resetPluginStateForTest();
     resetToolRingForTest();
     _setForTest({});
-    const store = new SessionStore({ dir: join(root, "sessions"), enabled: true });
+    // One sessions dir per harness: the store loads what an earlier test left on disk, and a
+    // reloaded "outbound" session carries its usage/estimate state into the next scenario.
+    const store = new SessionStore({ dir: mkdtempSync(join(root, "sessions-")), enabled: true });
     _setStoreForTest(store);
     let usage = false;
     let fail = false;
@@ -64,14 +71,25 @@ async function harness(wire: Wire) {
     const paddr = proxy.address();
     assert(paddr && typeof paddr === "object");
     const origin = `http://127.0.0.1:${paddr.port}`;
-    const send = async (texts: string[], model = "model-test") => {
-        const messages = texts.map((content, i) => ({ role: i % 2 === 0 ? "user" : "assistant", content }));
-        const body = wire === "google" ? { contents: texts.map((text, i) => ({ role: i % 2 === 0 ? "user" : "model", parts: [{ text }] })), generationConfig: { maxOutputTokens: 1024 } }
-            : wire === "responses" ? { model, input: messages, max_output_tokens: 1024, stream: false }
+    // #9675/#9732: the full-history path is retired. A real host keeps the proxy's reply in its
+    // conversation and resends it next turn; a hardcoded assistant turn is a bootstrap against a
+    // non-empty ledger and is refused with 500. The harness keeps the last client-visible reply.
+    let lastReply: unknown = null;
+    const send = async (turns: Turn[], model = "model-test") => {
+        const isReply = (turn: Turn) => turn === PROXY_REPLY;
+        const role = (i: number, modelRole: string) => (i % 2 === 0 ? "user" : modelRole);
+        // messages[] / contents[] take the reply as one element; responses input[] takes its output items.
+        const messages = turns.map((turn, i) => (isReply(turn) ? lastReply : { role: role(i, "assistant"), content: turn }));
+        const contents = turns.map((turn, i) => (isReply(turn) ? { role: "model", parts: lastReply } : { role: role(i, "model"), parts: [{ text: turn }] }));
+        const input = turns.flatMap((turn, i) => (isReply(turn) ? (lastReply as unknown[]) : [{ role: role(i, "assistant"), content: turn }]));
+        const body = wire === "google" ? { contents, generationConfig: { maxOutputTokens: 1024 } }
+            : wire === "responses" ? { model, input, max_output_tokens: 1024, stream: false }
                 : { model, messages, max_tokens: 1024, stream: false };
         const endpoint = wire === "anthropic" ? "/v1/messages" : wire === "openai" ? "/v1/chat/completions" : wire === "responses" ? "/v1/responses" : `/v1beta/models/${model}:generateContent`;
         const r = await fetch(`${origin}/bili/${upstreamUrl}${endpoint}`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "fixture", "x-bili-plugin-conversation": "outbound" }, body: JSON.stringify(body) });
-        assert.equal(r.status, fail ? 503 : 200, await r.text());
+        const text = await r.text();
+        assert.equal(r.status, fail ? 503 : 200, text);
+        lastReply = clientReplyFromProxy(wire as EchoWire, text, false) ?? lastReply;
     };
     const status = async (): Promise<Status> => {
         const r = await fetch(origin + "/__bili/plugin/status?conversationId=outbound");
@@ -117,7 +135,7 @@ for (const wire of ["anthropic", "openai", "responses", "google"] as const) {
                 h.setUsage(false);
                 if (scenario === "upstream-failure") h.setFail();
                 now = 1791049003000;
-                await h.send([...history, "prior response", "x".repeat(7500)], scenario === "model-switch" ? "model-switched" : "model-test");
+                await h.send([...history, PROXY_REPLY, "x".repeat(7500)], scenario === "model-switch" ? "model-switched" : "model-test");
                 const after = await h.status();
                 assert.equal(after.contextTokensSource, "estimate");
                 assert(after.contextTokens > 18000, JSON.stringify(after));
