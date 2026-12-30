@@ -54,6 +54,10 @@ import { DSH_TITLE_SYSTEM_PREFIX } from "../src/server/side-request.ts";
 
 const WINDOW = 400_000;
 const mainMsg = (n: number) => ({ role: "user", content: `main turn ${n} `.repeat(120) });
+// #9675/#9633: last server-stamped reply per conversation, used as the resend
+// fork point (echo) so a resent main turn is an anchored incremental, not a
+// re-bootstrap. Keyed per conversation id.
+const stampedReply = new Map<string, { content: string; sentLen: number }>();
 
 const testRoot = mkdtempSync(join(tmpdir(), "bili-side-iso-"));
 test.after(() => { _resetStoreForTest(); rmSync(testRoot, { recursive: true, force: true }); });
@@ -93,14 +97,22 @@ async function harness() {
     const proxy = await startServer(opts);
     await once(proxy, "listening");
     const origin = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
-    // dsh-shaped sender (anthropic wire: system TOP-LEVEL, messages replay raw).
+    // #9675/#9633: the full-history path is retired. A resent MAIN turn carries
+    // the last server-STAMPED reply as the fork point (echo) so the gate treats it
+    // as an anchored incremental instead of re-bootstrapping. Side/bypass traffic
+    // is passthrough (never booked); the dir="res" guard means only genuinely
+    // stamped replies seed the echo, so side requests cannot contaminate it.
     const dshSend = async (conversationId: string, msgs: unknown[], agent: string | undefined, system: string, maxTokens = 1024, tools?: unknown[], extraHeaders?: Record<string, string>) => {
+        const echo = stampedReply.get(conversationId);
+        const sendMsgs = echo && msgs.length >= echo.sentLen ? [{ role: "assistant", content: echo.content }, ...msgs.slice(echo.sentLen)] : msgs;
         const headers: Record<string, string> = { "content-type": "application/json", "x-acp-session": conversationId, "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conversationId };
         if (agent !== undefined) headers["x-bili-plugin-agent"] = agent;
         if (extraHeaders !== undefined) Object.assign(headers, extraHeaders);
-        const body: Record<string, unknown> = { model: "claude-test", max_tokens: maxTokens, stream: false, system, messages: msgs };
+        const body: Record<string, unknown> = { model: "claude-test", max_tokens: maxTokens, stream: false, system, messages: sendMsgs };
         if (tools !== undefined) body.tools = tools;
-        return fetch(`${origin}/bili/${upstream.url}/v1/messages`, { method: "POST", headers, body: JSON.stringify(body) });
+        const resp = await fetch(`${origin}/bili/${upstream.url}/v1/messages`, { method: "POST", headers, body: JSON.stringify(body) });
+        try { const t = await resp.clone().text(); const j = JSON.parse(t) as { content?: { text?: string }[]; choices?: { message?: { content?: string } }[] }; const reply = j.content?.[0]?.text ?? j.choices?.[0]?.message?.content; if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(conversationId, { content: reply, sentLen: msgs.length }); } catch { /* best-effort capture */ }
+        return resp;
     };
     const settle = async (conv: string): Promise<void> => {
         const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);

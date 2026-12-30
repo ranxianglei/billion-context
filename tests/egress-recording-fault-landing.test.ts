@@ -103,22 +103,31 @@ test("rule 0 / item-3: eg-mode recording fault reaches the dispatch funnel's egr
         await listen(srv);
         const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
         const sid = "rec-funnel";
+        // #9675/#9633: the full-history path is retired. A resend carries the last
+        // server-stamped reply as the fork point (echo) so the gate treats it as an
+        // anchored incremental instead of re-bootstrapping a non-empty ledger.
+        const stampedReply = new Map<string, { content: string; sentLen: number }>();
         const call = async (text: string): Promise<{ status: number; text: string }> => {
+            const messages = [
+                { role: "user", content: "q" },
+                { role: "assistant", content: "a" },
+                { role: "user", content: text },
+            ];
+            const echo = stampedReply.get(sid);
+            const sendMessages = echo && messages.length >= echo.sentLen ? [{ role: "assistant", content: echo.content }, ...messages.slice(echo.sentLen)] : messages;
             const resp = await fetch(`${base}/v1/chat/completions`, {
                 method: "POST",
                 headers: { "content-type": "application/json", "x-acp-session": sid },
                 body: JSON.stringify({
                     model: MODEL, stream: false,
-                    messages: [
-                        { role: "user", content: "q" },
-                        { role: "assistant", content: "a" },
-                        { role: "user", content: text },
-                    ],
-                    biliMsgIds: ["host-0", "host-1", `host-${text.length}`],
+                    messages: sendMessages,
+                    biliMsgIds: sendMessages.map((_, i) => `host-${i}`),
                 }),
                 signal: AbortSignal.timeout(30_000),
             });
-            return { status: resp.status, text: await resp.text() };
+            const respText = await resp.text();
+            try { const j = JSON.parse(respText) as { choices?: { message?: { content?: string } }[] }; const reply = j.choices?.[0]?.message?.content; if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(sid, { content: reply, sentLen: messages.length }); } catch { /* best-effort capture */ }
+            return { status: resp.status, text: respText };
         };
         const settle = async (): Promise<void> => {
             const race = (p: Promise<unknown>, ms: number) => Promise.race([p, new Promise((r) => setTimeout(() => r(false), ms))]);
