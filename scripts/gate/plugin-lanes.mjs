@@ -1414,6 +1414,19 @@ async function runReviewLane(agent, recipe) {
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
     }
   }
+  // ---- #9753 turn-strategy shape gate (T1..T6) — turn-strategy lanes only ----
+  // The review R1..R8 verdict above reconciles ledger MECHANICS; this gates the
+  // turn-strategy SHAPE: turn anchors preserved, a carrier per fold, no anchor
+  // deleted, no double-fold. Owner ruling 2026-12-30: permanent gate for any
+  // lane running recommendStrategy:"turn". SKIPs (exit 2) when the plane is absent.
+  if (recipe.biliCompress && recipe.biliCompress.recommendStrategy === "turn" && sid.v && biliDb && fs.existsSync(biliDb)) {
+    const t = spawnSync("node", [path.join(HERE, "turn-shape-assert.mjs"), "--bili-db", biliDb, "--session", sid.v], { encoding: "utf8", timeout: 60_000 });
+    if (t.status !== 2) {
+      const failLines = String(t.stdout || "").split("\n").filter((l) => l.startsWith("FAIL"));
+      record(agent, "turn-shape DB gate (T1..T6: anchors preserved, carrier present, no double-fold)", t.status === 0,
+        t.status === 0 ? "all turn-shape checks pass" : failLines.map((l) => l.slice(0, 180)).join("; ").slice(0, 400));
+    }
+  }
   // ---- generic eg-mode DB calibration (user-enumerated eg-on invariants) ----
   // Same generic eg<->state reconciliation as runLane: join, post-compression
   // summary, nudge sanity, rid/op_seq density, U audit, misc. Complements the
