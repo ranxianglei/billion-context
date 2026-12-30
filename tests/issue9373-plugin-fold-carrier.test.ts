@@ -273,7 +273,10 @@ test("#9740 behavior: the plugin-channel booking lands NO carrier row — D-run 
         receiptText: "folded receipt B",
     });
     const viewB = b.st.egressStateView(b.sid);
-    const carrierB = viewB.find((r) => r.msgid === "acp_summary_b1");
+    // Prefix-match, not the hardcoded "acp_summary_b1": if the kernel ever
+    // ships multi-block folds, this must not silently assert against the
+    // wrong block (review 2A-3).
+    const carrierB = viewB.find((r) => (r.msgid ?? "").startsWith("acp_summary_"));
     assert.ok(carrierB, "the default path still books the carrier (#9556: the pruned client's only summary landing point)");
-    assert.equal(b.session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(carrierB!.rid!), "the carrier ref is bound at record time (#9004/#9514)");
+    assert.equal(b.session.state.messageRefs.byRaw[carrierB!.msgid!], indexToRef(carrierB!.rid!), "the carrier ref is bound at record time (#9004/#9514)");
 });

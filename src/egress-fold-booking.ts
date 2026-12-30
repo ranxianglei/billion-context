@@ -226,9 +226,12 @@ export function bookEgressCompressFold(args: {
     // rides the client's resent history — books no carriers. The D-run,
     // block ledger, and state commit are booked either way (#8887), and a
     // later fold retires the compress call rows themselves (t2's D-run /
-    // hide-consumed #8312) — never a carrier. Proxy-mode folds keep the
-    // unconditional booking: there the call is ephemeral or absent, and the
-    // carrier is the pruned client's only summary path. Accepted tradeoff
+    // hide-consumed #8312) — never a carrier. Every fold WITHOUT the flag
+    // keeps the unconditional booking — proxy wire/loop/relay folds (the
+    // call is ephemeral), preflight folds (no call exists at all, #470), and
+    // degraded plugin sessions (#2155 flips them to the wire lane): there
+    // the call is ephemeral or absent, and the carrier is the pruned
+    // client's only summary path. Accepted tradeoff
     // (#9740): when a pruned PLUGIN client echoes nothing, the summary
     // lands on the wire only while the proxy's capture of the compress
     // response is still in the flow (issue7478's negative lane: the

@@ -914,17 +914,22 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // already be in the flow + block ledger.
         const flowAfter = ustore.egressStateView("p12");
         // #9740 (owner ruling 2026-12-30, supersedes the #9556 booking rule):
-        // the plugin channel books NO `acp_summary` carrier row. The compress
-        // pair itself carries the summary — the call row is the egress capture
-        // of the model's tool_call, the result row the client's echo — so a
-        // carrier row was a SECOND record of the same summary in the flow (the
-        // observed double-record: `79 | I | 77 | acp_summary_b1` beside the
-        // call row). The #8887 invariant — the fold is booked AT COMPRESS
-        // TIME, not deferred to a later turn — is carried by the covered-cell
-        // D-run and the eg block ledger below. Accepted trade-off: when a
-        // pruned plugin client echoes nothing, the summary rides the wire
-        // only while the proxy's captured compress call is still in the flow
-        // (issue7478's negative lane); the block ledger always retains it.
+        // the plugin channel books NO `acp_summary` carrier row. In a real
+        // plugin session the compress pair itself carries the summary — the
+        // model's tool_call is captured into the flow with its full summary
+        // arguments, and the client's re-sent pair keeps it visible on the
+        // wire — so a carrier row was a SECOND record of the same summary in
+        // the flow (the observed double-record: `79 | I | 77 | acp_summary_b1`
+        // beside the call row). This harness drives compress through the real
+        // client tool channel WITHOUT a model turn, so it pins the booking
+        // rule itself, not the capture mechanics (those are pinned by
+        // issue7478's opencode lane). The #8887 invariant — the fold is
+        // booked AT COMPRESS TIME, not deferred to a later turn — is carried
+        // by the covered-cell D-run and the eg block ledger below. Accepted
+        // trade-off: when a pruned plugin client echoes nothing, the summary
+        // rides the wire only while the proxy's captured compress call is
+        // still in the flow (issue7478's negative lane); the block ledger
+        // always retains it.
         assert(!flowAfter.some((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_")), "the plugin-mode fold books no carrier row (#9740: the compress pair carries the summary)");
 
         // The covered cells (message-2/3/4) are retired; head/tail survive.
