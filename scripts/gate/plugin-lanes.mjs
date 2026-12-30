@@ -1062,17 +1062,18 @@ async function runLane(agent, recipe) {
     const noteOnWire = reqs.some((r) => TURN_NOTE_WIRE_RE.test(JSON.stringify(r.body || {})));
     record(agent, "turn-aligned note rides the wire nudge", !wireNudge || noteOnWire,
       wireNudge ? (noteOnWire ? "wire:nudge+note" : "wire:nudge-seen-but-note-MISSING (#8432 note not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
-    // (2) Anchor protection at the wire: the t1 user message is a turn anchor
-    // — post-fold wire requests must still carry it verbatim. Every fold
-    // path makes the LAST request post-fold (preflight folds before
-    // forwarding the overshooting request; a model-side fold is followed by
-    // more requests; with no fold the anchor is trivially on the wire and
-    // the fold assertion above is the red one). Checking the last 10
-    // requests absorbs host-side request-shape quirks.
+    // (2) First-user-message (prune pin) at the wire: the t1 user message is
+    // the FIRST user message, pinned on the wire by prune's firstUserIndex
+    // (prefix-cache anchor). Post-fold wire requests must still carry it
+    // verbatim. (Owner directive 2026-12-31: turn-anchor PROTECTION was
+    // removed — non-first anchors now fold like ordinary messages — but the
+    // FIRST user message still survives via the prune pin, so this wire check
+    // stays valid, just for a different reason.) Last 10 requests absorb
+    // host-side request-shape quirks.
     const tail = reqs.slice(-10);
     const anchorSeen = tail.some((r) => JSON.stringify(r.body || {}).includes(TURN_ANCHOR_WIRE_PROBE));
-    record(agent, "turn anchor verbatim on post-fold wire", anchorSeen,
-      anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — anchor protection not visible at the wire`);
+    record(agent, "first user message (prune pin) verbatim on post-fold wire", anchorSeen,
+      anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — first-user prune pin not visible at the wire`);
   }
 
   // #9753 turn-STRATEGY (GATE_TURN_STRATEGY=1): the TURN-MODE COMPRESSION preamble
@@ -1416,8 +1417,9 @@ async function runReviewLane(agent, recipe) {
   }
   // ---- #9753 turn-strategy shape gate (T1..T6) — turn-strategy lanes only ----
   // The review R1..R8 verdict above reconciles ledger MECHANICS; this gates the
-  // turn-strategy SHAPE: turn anchors preserved, a carrier per fold, no anchor
-  // deleted, no double-fold. Owner ruling 2026-12-30: permanent gate for any
+  // turn-strategy SHAPE: first user message survives (prune pin), user messages
+  // fold like ordinary messages (Rule 4 removed 2026-12-31), a carrier per fold,
+  // no double-fold. Owner ruling 2026-12-30/31: permanent gate for any
   // lane running recommendStrategy:"turn". SKIPs (exit 2) when the plane is absent.
   if (recipe.biliCompress && recipe.biliCompress.recommendStrategy === "turn" && sid.v && biliDb && fs.existsSync(biliDb)) {
     const t = spawnSync("node", [path.join(HERE, "turn-shape-assert.mjs"), "--bili-db", biliDb, "--session", sid.v], { encoding: "utf8", timeout: 60_000 });

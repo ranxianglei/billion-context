@@ -2,37 +2,30 @@
 // turn-shape-assert.mjs — #9753 turn-strategy egress-DB shape gate.
 //
 // Verifies that a fold under the turn-aligned strategy (recommendStrategy:"turn")
-// leaves the CORRECT shape in the egress ledger. This is a permanent gate for the
-// turn strategy (owner ruling 2026-12-30): run it with --turn on the opencode2turn
-// lane (and any future turn-strategy lane). It is mode-generic and additive — it
-// only reads the plane and never mutates, and it is independent of review-db-assert
-// (R1..R8), which keeps reconciling the ledger mechanics.
+// leaves the CORRECT shape in the egress ledger. Permanent gate for the turn
+// strategy (owner ruling 2026-12-30/31). Mode-generic, read-only, independent
+// of review-db-assert (R1..R8), which keeps reconciling ledger mechanics.
 //
 // Usage: node turn-shape-assert.mjs --bili-db <index.db> --session <ses_...> [--dump]
 // Exit:  0 = all pass (or vacuous), 1 = a turn-shape violation, 2 = SKIP (db absent).
 //
-// The turn-strategy contract this encodes (see kernel/src/turn-strategy.ts +
-// turn-anchors.ts + the #3953 carve):
-//   * a TURN ANCHOR is a user message of <= ANCHOR_MAX tokens; it MUST survive any
-//     fold (it is carved, never covered/deleted) — this holds whether the fold spans
-//     several turns (multi-turn: N anchors + 1 carrier) or a single turn;
-//   * an OVERSIZED user message (> ANCHOR_MAX tokens) is NOT an anchor — it is
-//     foldable (owner point 7: t2 picks these up); covering it is correct, not a bug;
+// Contract (owner directive 2026-12-31 — Rule 4 + 8000 cap + steer carve REMOVED):
+//   * turn protection lives ONLY in the recommendation layer (TurnStrategy emits
+//     turn-aligned ranges). The protection/projection layer does NOT special-case
+//     user messages, so user messages FOLD like ordinary messages (the old
+//     "anchors survive every fold" invariant is GONE — that was the bug).
+//   * the FIRST user message is the sole exception: prune's firstUserIndex pin
+//     (prefix-cache anchor) keeps it on the wire. It MUST survive.
 //   * a fold (>=1 block) must leave >=1 surviving acp_summary carrier;
-//   * D (delete) ranges remove CONTENT, never an anchor;
 //   * no rid is folded twice (covered by two blocks).
 //
-// Checks T1..T6:
-//   T1  every normal anchor (user, tokens<=ANCHOR_MAX) survives in egress_state and
-//       appears in NO block coveredRanges and NO D range;
-//   T2  oversized users are foldable — reported, never failed;
-//   T3  >=1 block  =>  >=1 surviving acp_summary carrier (count reported; exact
-//       wire ARRANGEMENT is informational only — the unit tests assert counts, not
-//       carrier position, so we do not lock position here);
-//   T4  no anchor rid appears in any D range;
-//   T5  no rid is covered by two blocks' coveredRanges;
-//   T6  shape classification (informational): per-block multi-turn (>=1 anchor hole
-//       or >=2 covered segments) vs single-turn; flags one-turn-multi-block.
+// Checks:
+//   T1  HARD  the first user message survives in egress_state (prune pin);
+//   T2  info  user messages are foldable — how many folded (covered/D'd);
+//   T3  HARD  >=1 block => >=1 surviving acp_summary carrier;
+//   T4  info  the first user message is NOT inside any D (delete) range;
+//   T5  HARD  no rid is covered by two blocks' coveredRanges (no double-fold);
+//   T6  info  per-block covered-segment counts.
 
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
@@ -45,7 +38,6 @@ const dump = argv.includes("--dump");
 if (!biliPath || !fs.existsSync(biliPath)) { console.error("SKIP bili-db absent — " + (biliPath || "<no path>")); process.exit(2); }
 if (!sess) { console.error("FAIL session — --session <ses_...> required"); process.exit(1); }
 
-const ANCHOR_MAX = 8000; // TURN_ANCHOR_MAX_TOKENS — keep in sync with kernel/src/turn-anchors.ts
 const db = new DatabaseSync("file:" + biliPath + "?mode=ro", { readOnly: true });
 const results = [];
 const record = (name, ok, note) => { results.push({ name, ok, note }); console.log((ok ? "PASS" : "FAIL") + " " + name + (note ? " — " + note : "")); };
@@ -62,8 +54,7 @@ for (const r of iRows) { const p = j(r.payload); if (r.rid != null) ridInfo[r.ri
 const stateRids = new Set(stateRows.map((s) => s.rid));
 
 const userRids = Object.keys(ridInfo).map(Number).filter((r) => ridInfo[r].role === "user");
-const normalUser = userRids.filter((r) => ridInfo[r].tokens <= ANCHOR_MAX);
-const oversizedUser = userRids.filter((r) => ridInfo[r].tokens > ANCHOR_MAX);
+const firstUser = userRids.length ? Math.min(...userRids) : null;
 const carriers = stateRows.filter((s) => s.type === "acp_summary").map((s) => s.rid);
 
 // rid -> [blockIds covering it]; blockId -> coveredRanges
@@ -78,48 +69,46 @@ const dRanges = dRows.map((d) => j(d.payload)).filter((p) => p && p.start != nul
 const dSet = new Set();
 for (const r of dRanges) for (let x = r.start; x <= r.end; x++) dSet.add(x);
 
-// ---- T1: anchors survive, never covered, never D'd ----
-const t1v = normalUser.filter((r) => !stateRids.has(r) || (coveredBy[r] && coveredBy[r].length) || dSet.has(r));
-record("T1 turn anchors preserved (user<=" + ANCHOR_MAX + "tok survive, never covered/D'd)", t1v.length === 0,
-  t1v.length === 0 ? normalUser.length + " anchor(s) all survive" : "VIOLATION: anchor(s) " + t1v.join(",") + " covered/deleted");
+const isFolded = (r) => !stateRids.has(r) || (coveredBy[r] && coveredBy[r].length > 0) || dSet.has(r);
 
-// ---- T2: oversized users foldable (informational) ----
-const overFolded = oversizedUser.filter((r) => !stateRids.has(r));
-record("T2 oversized user foldable (informational)", true,
-  oversizedUser.length + " oversized: " + (oversizedUser.map((r) => r + "(" + ridInfo[r].tokens + "tok)").join(",") || "none") + "; folded: " + (overFolded.join(",") || "none"));
+// ---- T1 (HARD): first user message survives (prune firstUserIndex pin) ----
+const t1ok = firstUser === null || stateRids.has(firstUser);
+record("T1 first user message survives (prune pin)", t1ok,
+  firstUser === null ? "no user messages yet (vacuous)" : stateRids.has(firstUser) ? "first user rid=" + firstUser + " in egress_state" : "VIOLATION: first user rid=" + firstUser + " MISSING from egress_state (prune pin broken)");
 
-// ---- T3: carrier presence + count (arrangement informational) ----
+// ---- T2 (info): user messages are foldable ----
+const foldedUsers = userRids.filter(isFolded);
+record("T2 user messages foldable (informational)", true,
+  userRids.length + " user rid(s): " + foldedUsers.length + " folded (covered/D'd), " + (userRids.length - foldedUsers.length) + " surviving (first=prune pin + recent/below-pressure)");
+
+// ---- T3 (HARD): carrier presence + count ----
 const hasBlocks = blockRows.length > 0;
 const t3ok = !hasBlocks || carriers.length >= 1;
 record("T3 fold produces >=1 surviving acp_summary carrier", t3ok,
   !hasBlocks ? "no folds this run (vacuous)" : blockRows.length + " block(s) -> " + carriers.length + " carrier(s) [rid " + (carriers.join(",") || "-") + "]");
 
-// ---- T4: no anchor in any D range ----
-const t4v = normalUser.filter((r) => dSet.has(r));
-record("T4 no turn anchor in any D (delete) range", t4v.length === 0,
-  t4v.length === 0 ? dRanges.length + " D range(s), 0 anchors touched" : "VIOLATION: anchor(s) " + t4v.join(",") + " inside a D range");
+// ---- T4 (info): first user message not in any D range ----
+const t4ok = firstUser === null || !dSet.has(firstUser);
+record("T4 first user message not deleted (informational)", t4ok,
+  firstUser === null ? "no user messages (vacuous)" : t4ok ? "first user rid=" + firstUser + " not in any D range" : "NOTE: first user rid=" + firstUser + " inside a D range (prune pin keeps it on the wire regardless)");
 
-// ---- T5: no double-cover ----
+// ---- T5 (HARD): no double-cover ----
 const t5d = Object.entries(coveredBy).filter(([, bs]) => new Set(bs).size > 1);
 record("T5 no rid covered by two blocks (no double-fold)", t5d.length === 0,
   t5d.length === 0 ? "every rid covered <=1x" : "VIOLATION: " + t5d.slice(0, 10).map(([r, bs]) => r + "->" + [...new Set(bs)].join("+")).join(", "));
 
-// ---- T6: shape classification (informational) ----
-const shapeNotes = [];
-for (const b of blockRows) {
+// ---- T6 (info): shape classification ----
+const shapeNotes = blockRows.map((b) => {
   const cr = blockCR[b.block_id] || [];
-  const lo = cr.length ? cr[0].start : 0, hi = cr.length ? cr[cr.length - 1].end : 0;
-  const holes = normalUser.filter((r) => r >= lo && r <= hi && !(coveredBy[r] || []).includes(b.block_id));
-  const multi = holes.length >= 1 || cr.length >= 2;
-  shapeNotes.push(b.block_id + ":" + (multi ? "multi-turn" : "single-turn") + "(anchorHoles:" + (holes.join(",") || "none") + ", segs:" + cr.length + ")");
-}
+  return b.block_id + "(segs:" + cr.length + (cr.length ? ",rid" + cr[0].start + "-" + cr[cr.length - 1].end : "") + ")";
+});
 record("T6 shape classification (informational)", true, shapeNotes.join(" | ") || "no blocks");
 
 if (dump) {
   console.log("\n--- DUMP (wire order by pos) ---");
   const st = db.prepare("SELECT pos, rid, type, role FROM egress_state WHERE session_id=? ORDER BY pos").all(sess);
   for (const s of st) {
-    const mark = s.role === "user" ? "  <== USER" + (ridInfo[s.rid] && ridInfo[s.rid].tokens > ANCHOR_MAX ? "(OVERSIZED)" : "(anchor)") : (s.type === "acp_summary" ? "  <== CARRIER" : "");
+    const mark = s.role === "user" ? (s.rid === firstUser ? "  <== USER (FIRST/prune-pin)" : "  <== USER") : (s.type === "acp_summary" ? "  <== CARRIER" : "");
     console.log(String(s.pos).padStart(4) + " | rid=" + String(s.rid).padStart(4) + " | " + (s.type || "-") + " | " + (s.role || "-") + mark);
   }
 }
