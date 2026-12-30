@@ -24,7 +24,7 @@ import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
-import { isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
+import { isFoldCarrierId, isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
 import {
     egressBlockLedgerFor,
@@ -157,6 +157,17 @@ export function bookEgressCompressFold(args: {
      *  gated off, so session.state stays PRE-fold and the two planes agree.
      *  Absent on direct drivers that manage their own commit. */
     unbookedState?: CompressionState;
+    /** #9740: set by the plugin-channel tool handler. The compress
+     *  call+result pair rides the client's resent history and its arguments
+     *  carry the summary (prune's #4311 exemption keys off exactly that),
+     *  so booking an acp_summary carrier row too would record the SAME
+     *  summary twice in the flow. The carrier I-ops are filtered out here;
+     *  the D-run, block ledger, and state commit are unchanged. Proxy-mode
+     *  folds (wire/loop/preflight — no flag) book carriers unconditionally:
+     *  there the tool call is ephemeral (never enters client history) or
+     *  absent entirely, and the carrier is the summary's only landing point
+     *  (#9556). */
+    skipCarrierBooking?: boolean;
 }): string {
     const { session } = args;
     let receiptText = args.receiptText;
@@ -206,19 +217,45 @@ export function bookEgressCompressFold(args: {
     const reasoningReclaimRids = foldReasoningReclaimRids(foldDelta.reasoningBlankRefs);
     // #9556: the acp_summary carrier row is the summary's ONLY landing
     // point for a pruned client — one that folds but never echoes the
-    // compress tool-call pair back. #9373 dropped it on the plugin channel
-    // on the theory that the summary always rides the echoed pair, but a
-    // pruned client echoes no pair, so dropping the carrier lost the summary
-    // entirely: the block lost its visibility signal, died, and the summary
-    // never reached the wire. Book the carrier unconditionally. The
-    // double-visibility concern (echoed pair AND carrier) is a RENDER-time
-    // problem, not a booking-time one: when the client DOES echo the pair
-    // with a real receipt, reconcile binds the block's compressCallId and
-    // prune's #4311 exemption suppresses the kernel anchor; the booked
-    // carrier row itself is dropped by rebuildMessages as an
-    // already-rendered copy. The D-run, U ops, and the block ledger were
-    // booked either way (#8887).
-    const foldInserted = foldDelta.inserted;
+    // compress tool-call pair back. A client that DOES echo the pair is
+    // served by the pair itself: reconcile binds the block's compressCallId
+    // and prune's #4311 exemption suppresses the kernel anchor, so the
+    // summary rides the call arguments and a booked carrier row is a second
+    // record of the same summary. #9740 (owner ruling 2026-12-30): the
+    // plugin channel — where the native compress call+result pair normally
+    // rides the client's resent history — books no carriers. The D-run,
+    // block ledger, and state commit are booked either way (#8887), and a
+    // later fold retires the compress call rows themselves (t2's D-run /
+    // hide-consumed #8312) — never a carrier. Every fold WITHOUT the flag
+    // keeps the unconditional booking — proxy wire/loop/relay folds (the
+    // call is ephemeral), preflight folds (no call exists at all, #470), and
+    // degraded plugin sessions (#2155 flips them to the wire lane): there
+    // the call is ephemeral or absent, and the carrier is the pruned
+    // client's only summary path. Accepted tradeoff
+    // (#9740): when a pruned PLUGIN client echoes nothing, the summary
+    // lands on the wire only while the proxy's capture of the compress
+    // response is still in the served view (issue7478's negative lane:
+    // the captured call is the sole carrier). An un-echoed capture has
+    // no ledger ref (it was never presented to the kernel), so it is
+    // not part of any fold's input and a fold's D-run cannot retire it
+    // (#9570: retirement only from declared deletedIds) — an ECHOED
+    // capture is what a later fold's D-run retires (hide-consumed
+    // #8312). Once the capture leaves the served view the summary is
+    // lost on the wire — the block ledger still retains it for
+    // decompress.
+    // Invariant (review B-3, hardening note): on this channel `inserted`
+    // carries carriers ONLY — the fold pipeline's sole non-carrier insertion
+    // source is remint's h_ content-hash renumbering
+    // (kernel/src/instance-reid.ts), and egressOpLogSource never admits h_
+    // ids — so the filter drops whole chains and cannot leave a survivor
+    // pointing at a filtered id. Should a future change admit non-carrier
+    // insertions here, their afterId must be rewired through the filtered
+    // carriers first; until then a dangling afterId stays a loud
+    // EgressIdentityFaultError rather than being silently spliced — a broken
+    // invariant should surface, not be absorbed.
+    const foldInserted = args.skipCarrierBooking === true
+        ? foldDelta.inserted.filter((ins) => !isFoldCarrierId(ins.message.id))
+        : foldDelta.inserted;
     // #9555: the rid frontier the store knows is STALE mid-turn — this
     // turn's fresh rows were stamped by ingressEgressRows (ledgerSeq +
     // r<rid> id, the kernel's byRaw already carries their m<rid> refs)

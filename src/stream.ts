@@ -43,6 +43,13 @@ export type RewriteCtx = {
      *  lanes pin their round's own processTurn offer (#4227); a lane without
      *  one falls back to the live recompute below. */
     lastNudge?: NudgeDecision;
+    /** #9740: this fold runs on the plugin channel — the compress call+result
+     *  pair rides the client's resent history and carries the summary, so
+     *  the fold's acp_summary carrier rows are filtered out of the egress
+     *  booking (bookEgressCompressFold.skipCarrierBooking). Set only by the
+     *  plugin tool handler; wire/loop/preflight folds leave it unset and
+     *  book carriers unconditionally (#9556). */
+    skipCarrierBooking?: boolean;
 };
 
 // Dispatch all four ACP proxy tools to the same logic the OpenAI/Responses
@@ -2244,6 +2251,11 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
+                    // #9740: plugin-channel folds book no carriers — the
+                    // compress pair riding the client's history carries the
+                    // summary (set by the plugin tool handler); proxy-mode
+                    // folds leave it unset (#9556).
+                    skipCarrierBooking: ctx.skipCarrierBooking,
                     // #9725: the post-fold state the gated commit above would
                     // have installed. The booking's no-flow skip path commits
                     // it (fold lives in memory, warned UNBOOKED — the
