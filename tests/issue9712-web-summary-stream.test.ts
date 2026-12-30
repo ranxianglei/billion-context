@@ -181,7 +181,7 @@ test("#9712 mid-scan failure: surfaces from the iteration site, logged, re-throw
         // web-summary statement streams its FIRST row, then blows up.
         setDatabaseSyncFactoryForTests((path: string): NodeSqliteDatabase => {
             const real = new DatabaseSync(path);
-            const realAny = real as unknown as NodeSqliteDatabase & { prepare: (sql: string) => NodeSqliteStatement };
+            const realAny = real as unknown as NodeSqliteDatabase & { prepare: (sql: string) => ReturnType<NodeSqliteDatabase["prepare"]> };
             const wrapped: NodeSqliteDatabase = {
                 exec: (sql) => realAny.exec(sql),
                 prepare: (sql: string) => {
