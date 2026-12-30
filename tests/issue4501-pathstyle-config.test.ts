@@ -135,15 +135,23 @@ test("#4501 control: the SAME path-style request with NO declared ceiling forwar
     const rig = await startRig(undefined);
     try {
         const url = `http://127.0.0.1:${rig.proxyPort}/v1/chat/completions`;
+        // Fresh session ids (#9732): the on-disk egress ledger persists across
+        // the file's tests and the ceiling test above booked rows under SESSION
+        // — the control's single-turn body must probe a legitimate bootstrap
+        // against an EMPTY ledger, not a retired full-history resend. The dsh
+        // lane also keys on the conversation header, so both move together; the
+        // request shape (path-style, verbatim mid-band) is unchanged.
+        const controlSession = SESSION + "-control";
+        const headers = { ...HEADERS, "x-acp-session": controlSession, "x-bili-plugin-conversation": controlSession };
         const body = { model: MODEL, max_tokens: 8192, tools: TOOL, messages: [{ role: "user", content: "hello" }] };
-        const r = await fetch(url, { method: "POST", headers: HEADERS, body: JSON.stringify(body) });
+        const r = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
         assert.equal(r.status, 200);
         await r.text();
 
         const fwd = rig.lastBody;
         assert.ok(fwd, "upstream received the request");
         assert.equal(fwd?.max_tokens, 8192, "with no known ceiling bili cannot judge collapse from intent — forwarded verbatim");
-        const s = getSession(SESSION);
+        const s = getSession(controlSession);
         assert.ok(s, "session row exists");
         // The unrescuable mid-band takes the healthy branch (collapse needs a
         // known ceiling), which poisons the high-water with the starved value —
