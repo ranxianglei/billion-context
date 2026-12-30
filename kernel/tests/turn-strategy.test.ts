@@ -93,7 +93,7 @@ test("TurnStrategy: proposes a turn-aligned range starting at the first anchor",
   );
 });
 
-test("TurnStrategy + applyCompression + prune: N anchors survive, content becomes one summary", () => {
+test("TurnStrategy + applyCompression: turn anchors are COVERED by the fold (Rule 4 removed), content becomes one summary", () => {
   const messages = fiveTurns();
   const state = assignAll(messages);
   const strategy = new TurnStrategy();
@@ -124,12 +124,22 @@ test("TurnStrategy + applyCompression + prune: N anchors survive, content become
 
   const pruned = prune(messages, result.state);
   const ids = pruned.map((m) => m.id);
-  const survivors = ids.filter((id) => /^u\d$/.test(id));
+  // #9753 (owner directive 2026-12-31): Rule 4 (turn-anchor soft-zone
+  // protection) was REMOVED. Turn anchors are no longer carved out by #3953 —
+  // they are COVERED by the fold like any other message. The old assertion
+  // ("all five anchors survive on the wire") encoded the removed behavior that
+  // made user messages accumulate on the wire forever. The fold must now COVER
+  // all five anchors (the prune wire may still pin the very first user message
+  // as a prefix-cache anchor — that is a prune placement detail, not protection).
+  const block = result.state.blocks.find((b) => b.active);
+  const anchorsCovered = ["u1", "u2", "u3", "u4", "u5"].filter((id) =>
+    block?.effectiveMessageIds.includes(id),
+  );
   assert.equal(
-    survivors.length,
+    anchorsCovered.length,
     5,
-    "all five turn anchors (user messages) must survive the fold, got: " +
-      JSON.stringify(ids),
+    "all five turn anchors must be COVERED by the fold (Rule 4 removed), got: " +
+      JSON.stringify(block?.effectiveMessageIds),
   );
   // Grouping: the five turns fold into EXACTLY ONE summary block (not one per
   // turn). The arrangement (where the carrier lands relative to the anchors)

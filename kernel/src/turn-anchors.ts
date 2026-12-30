@@ -44,7 +44,7 @@
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import { virtualToolPathOf } from "./protected.js";
-import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
+import { defaultCountTokens } from "./tokenize.js";
 
 /** Protection cap (#8432): user messages larger than this (estimated tokens)
  *  are neither anchors nor steers — they stay foldable like ordinary work. */
@@ -98,7 +98,7 @@ export function classifyTurnMessages(
   messages: CoreMessage[],
   covered: ReadonlySet<string>,
   config: Pick<Config, "turnAligned" | "messagePathOf">,
-  countTokens: (text: string) => number = defaultCountTokens,
+  _countTokens: (text: string) => number = defaultCountTokens,
 ): TurnClassification {
   if (config.turnAligned !== true) return EMPTY_CLASSIFICATION;
 
@@ -109,21 +109,15 @@ export function classifyTurnMessages(
   // then reads the arrays instead of re-scanning the tail per message.
   const n = messages.length;
   const invisible = new Array<boolean>(n);
-  const overCap = new Array<boolean>(n);
   for (let i = 0; i < n; i++) {
     const msg = messages[i]!;
     invisible[i] = isInvisibleToTurns(msg, covered, config);
-    overCap[i] =
-      msg.role === "user" &&
-      countMessageTokens(msg, countTokens) > TURN_ANCHOR_MAX_TOKENS;
   }
 
   for (let i = 0; i < n; i++) {
     const msg = messages[i]!;
     if (msg.role !== "user") continue;
     if (invisible[i]) continue;
-    // Protection cap: over-cap user messages stay foldable (#8432 point 8).
-    if (overCap[i]) continue;
 
     // Effective predecessor = nearest message that carries turn-work signal.
     let j = i - 1;

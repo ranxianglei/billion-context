@@ -152,19 +152,15 @@ export function computeProtectedRefs(
     }
   }
 
-  // Rule 4 (#8432): turn-aligned mode — every turn-anchor user message joins
-  // the soft zone, so recommended ranges never span a turn boundary and the
-  // #3953 truncation keeps anchors out of manual ranges too. Gated by
-  // turnAligned ALONE (not by preserveN): the mode is an independent opt-in.
-  // Mid-turn appends (steers) are NOT zone members — they are span-safe
-  // carve members (buildCompressibleRanges / filterProtectedToolMessages).
-  if (config.turnAligned === true) {
-    const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
-    for (const id of anchors) {
-      const ref = state.messageRefs.byRaw[id];
-      if (ref) result.add(ref);
-    }
-  }
+  // #9753 (owner directive 2026-12-31): Rule 4 (#8432 turn-anchor soft-zone
+  // protection) REMOVED. Turn anchors are NO LONGER blanket-protected — they
+  // fold like any other message. Turn alignment now lives ENTIRELY in the
+  // recommendation layer (TurnStrategy emits turn-aligned ranges); there is no
+  // projection-level anchor immunity. The old Rule 4 added every turn anchor to
+  // the protected zone, which made #3953 carve it at EVERY fold tier — so user
+  // messages accumulated on the wire forever and no compression could reclaim
+  // them. (The last user message is still protected by Rule 3; recent context
+  // is unaffected.)
 
   // #2886: close the tool-pair gap. neverPreserveRecentTools drops big-result
   // tools (read/bash/...) from `visible`, so a matching tool-result can never

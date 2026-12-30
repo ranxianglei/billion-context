@@ -85,6 +85,8 @@ export const TIER2_DISTILL_RULES = `TIER 2 COMPRESSION — DISTILLATION
 
 You are compressing historical summaries (not raw conversation). These summaries have already captured the details. Your job is to DISTILL them: extract only what matters for future work, discard the process.
 
+Each tier-1 block is TURN-ALIGNED: it covers one or more complete user turns (a turn = one request + all work done to fulfill it, up to the next request). Write the distilled summary as a TASK FLOW, STRICTLY turn-bounded — never merge two turns' content into one bullet; keep turn order. Lead with these fields: turns spanned (total count of user turns), main goal, work done (outcome-first), direction changes (if the task pivoted, else "none"), key decisions.
+
 KEEP — these are the only things that survive distillation:
 - Decisions and their rationale ("chose X over Y because Z" — the "because" is load-bearing).
 - Final outcomes: version numbers shipped, PR numbers merged/closed, bugs fixed or deferred.
@@ -117,7 +119,7 @@ SIZE TARGET: 50-150 tokens per source block (excluding the header). If you can't
 
 export const TIER3_CONDENSE_RULES = `TIER 3 COMPRESSION — ULTRA-CONDENSATION
 
-You are compressing distilled summaries (Tier 2) into ultra-condensed facts (Tier 3). The distilled summaries already contain only decisions and outcomes. Your job is to reduce them to bare factual references.
+You are compressing distilled summaries (Tier 2) into ultra-condensed facts (Tier 3). The distilled summaries already contain only decisions and outcomes. Your job is to reduce them to bare factual references. Tier-2 blocks are TURN-ALIGNED (each covers a span of user turns); keep the turn count and stay strictly turn-bounded — one line per turn or turn-group, never merge two turns' facts into one line.
 
 PRIORITY — when a source block has more facts than the size target allows, keep in this order:
 1. Shipped outcomes (versions released, PRs merged) — these are permanent record.
