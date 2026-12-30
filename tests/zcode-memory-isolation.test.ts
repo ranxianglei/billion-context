@@ -165,7 +165,7 @@ for (const plugin of [false, true]) test(`memory tool rounds isolate state and m
         assert.ok(parent.state.blocks.some((b) => b.active));
         main.push({ role: "user", content: "Continue the main conversation after the fold." });
         await hostTurn(r, main);
-        const mainWireBefore = structuredClone(r.captured.at(-1)!.body.messages);
+        const mainWireBefore = structuredClone(r.captured.at(-1)!.body.messages) as Message[];
         const before = structuredClone({ state: parent.state, stats: parent.stats, lastMessages: parent.lastMessages, conflicts: parent.metadata.conflictEvents });
         const chainBefore = structuredClone(prefixAffinity.peekChain(PARENT));
         const childId = zcodeMemoryConversation(PARENT, attribution())!;
