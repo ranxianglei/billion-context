@@ -157,6 +157,10 @@ export function preFlushEgressPendingForFold(args: {
     handle?: EgressPendingTurn;
 }): void {
     const store = getStore()?.egressOpLogStore();
+    // Invariant: unreachable via bookEgressCompressFold — its no-flow skip
+    // (same store singleton) returned before the pre-flush call, so a fold
+    // reaching here always had a store. The guard stays for direct callers;
+    // a silent return here would only ever mean "no store, nothing to land".
     if (!store) return;
     const targets = args.handle !== undefined ? [args.handle] : listEgressPendingForSession(args.sessionId);
     for (const pending of targets) {
@@ -174,6 +178,12 @@ export function preFlushEgressPendingForFold(args: {
             });
         } catch (err) {
             if (err instanceof EgressConcurrentWriteError) {
+                // Symmetry note: NOT wrapped in egressPlaneGateOn() (unlike the
+                // analogous suppressions in handoff-response.ts finalizeStream/
+                // save) — harmless asymmetry: bookEgressCompressFold is only
+                // reachable on egress-authority sessions, so this catch can only
+                // run on the plane. The refusal itself is the designed benign
+                // signal (#9061/#8970 precedent), not a rule-0 swallow.
                 loggerLog("warn", `[${args.sessionId}] [egress-fold] #9756 pre-flush refused by the CAS guard — a concurrent writer moved the seq; the deferred batch self-heals via the next turn's echo re-record (${String(err)})`);
                 continue;
             }

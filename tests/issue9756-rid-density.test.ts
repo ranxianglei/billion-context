@@ -182,33 +182,41 @@ function setup(withInflight: boolean, withPending: boolean) {
     return { st, dbPath, sid, config, session, foldSrc, fold: res.fold, pending, turn2 };
 }
 
-/** The gate check4 density predicate over the flow table's I rows — read
- *  DIRECTLY off the sqlite file exactly the way scripts/gate/eg-mode-assert.mjs
- *  does: every rid from the system sentinel 0 up, contiguous, no duplicates,
- *  no NULL rids among I rows. (egressFlowMsgidByRid cannot serve here: the
- *  record leg writes I rows with msgid "" for plain rows, and that helper
- *  maps empty msgid to null.) */
-function flowIRids(dbPath: string, sid: string): Array<number | null> {
+/** The FULL gate check4 predicate over the flow table — read DIRECTLY off the
+ *  sqlite file exactly the way scripts/gate/eg-mode-assert.mjs does: I-row
+ *  rids dense from the system sentinel 0 (no holes, no duplicates, no NULLs)
+ *  AND op_seq dense from 1 over ALL row types. (egressFlowMsgidByRid cannot
+ *  serve here: the record leg writes I rows with msgid "" for plain rows, and
+ *  that helper maps empty msgid to null.) */
+function assertFlowDense(dbPath: string, sid: string, maxRid: number) {
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
         const rows = db.prepare(
-            "SELECT rid FROM egress_flow WHERE session_id = ? AND row_type = 'I' ORDER BY op_seq"
-        ).all(sid) as Array<{ rid: number | null }>;
-        return rows.map((r) => r.rid);
+            "SELECT row_type, rid, op_seq FROM egress_flow WHERE session_id = ? ORDER BY op_seq"
+        ).all(sid) as Array<{ row_type: string; rid: number | null; op_seq: number }>;
+        assert.ok(rows.length > 0, "the flow has rows");
+        // op_seq dense from 1 over ALL row types (gate check4 opOk).
+        assert.equal(rows[0]!.op_seq, 1, "op_seq starts at 1 (gate check4)");
+        for (let i = 1; i < rows.length; i++) {
+            assert.equal(rows[i]!.op_seq, rows[i - 1]!.op_seq + 1,
+                "op_seq dense from 1 (gate check4): gap before op_seq " + rows[i]!.op_seq);
+        }
+        const flowI = rows.filter((r) => r.row_type === "I");
+        assert.ok(flowI.length > 0, "the flow has I rows");
+        const nullRidI = flowI.filter((r) => r.rid === null || r.rid === undefined).length;
+        assert.equal(nullRidI, 0, "no NULL rid among I rows (gate check4 nullRidI)");
+        const iRids = flowI.map((r) => r.rid).filter((x): x is number => x !== null && x !== undefined);
+        const uniq = [...new Set(iRids)].sort((a, b) => a - b);
+        assert.equal(uniq[0], 0, "system sentinel rid 0 recorded (gate check4)");
+        const dupRids = [...new Set(iRids.filter((x, i) => iRids.indexOf(x) !== i))];
+        assert.equal(dupRids.length, 0, "no duplicate I rids (gate check4 dupRids): " + dupRids.join(","));
+        for (let i = 0; i < uniq.length; i++) {
+            assert.equal(uniq[i], i, "rid space dense from 0: uniq[" + i + "]=" + uniq[i] + " — holes fail the gate (#9756 / check4)");
+        }
+        assert.ok(uniq[uniq.length - 1] >= maxRid, "max recorded rid " + uniq[uniq.length - 1] + " >= " + maxRid);
     } finally {
         db.close();
     }
-}
-function assertFlowDense(dbPath: string, sid: string, maxRid: number) {
-    const rids = flowIRids(dbPath, sid);
-    assert.ok(rids.length > 0, "the flow has I rows");
-    assert.ok(!rids.some((r) => r === null), "no NULL rid among I rows (gate check4 nullRidI)");
-    const uniq = [...new Set(rids as number[])].sort((a, b) => a - b);
-    assert.equal(uniq[0], 0, "system sentinel rid 0 recorded (gate check4)");
-    for (let i = 0; i < uniq.length; i++) {
-        assert.equal(uniq[i], i, "rid space dense from 0: uniq[" + i + "]=" + uniq[i] + " — holes fail the gate (#9756 / check4)");
-    }
-    assert.ok(uniq[uniq.length - 1] >= maxRid, "max recorded rid " + uniq[uniq.length - 1] + " >= " + maxRid);
 }
 
 test("#9756 positive: the fold pre-flushes the deferred batch — the in-flight rids land, the flow stays dense, the carrier skips nothing", { timeout: 60_000 }, () => {
@@ -281,6 +289,15 @@ test("#9756 negative: nothing pending → the pre-flush is a no-op; the carrier 
     assertFlowDense(dbPath, sid, 11);
 });
 
+// NOTE (review): the density assertion below holds because the simulated
+// concurrent writer re-records the INGRESS-STAMPED rows (turn2 carries the
+// r<rid> ids the real ingress leg minted), so the rows re-bind to the SAME
+// rids. A real race whose echo lacks the tags re-mints fresh rids and the
+// original mints stay holes — that is the pre-existing self-heal path (#9061:
+// the batch's CONTENT lands next turn; a skipped number can remain). The
+// pre-flush cannot prevent it: the CAS refusal is the designed concurrent-
+// writer signal, and the fold must proceed (the #9555 floor keeps the carrier
+// clear of the stamped numbers).
 test("#9756 CAS race: a concurrent writer moved the seq → the pre-flush warns and continues; the fold still books and the rows land exactly once (today's self-heal path, no regression)", { timeout: 60_000 }, () => {
     const { st, dbPath, sid, session, foldSrc, fold, pending, turn2 } = setup(true, true);
     assert.ok(pending, "the deferred batch registered a pending turn");
@@ -332,4 +349,89 @@ test("#9756 CAS race: a concurrent writer moved the seq → the pre-flush warns 
         ledger: taken.ledger,
         nudgeJson: taken.nudgeJson,
     }), EgressConcurrentWriteError, "the stale batch can never double-write");
+});
+
+test("#9756 fallback: no handle (the tool-API/preflight paths build no reply) → the session-list fallback lands the registered batch; density holds, the carrier lands above the frontier", { timeout: 60_000 }, () => {
+    const { st, dbPath, sid, session, foldSrc, fold, pending } = setup(true, true);
+    assert.ok(pending, "the deferred batch registered a pending turn");
+
+    // The plugin-channel tool handler (src/plugin.ts executeProxyToolAsync)
+    // and the preflight path pass NO handle — the pre-flush falls back to
+    // every pending registered for the session (newest first), which is the
+    // issue's opencode-lane repro path.
+    bookEgressCompressFold({ session, foldSrc, fold, receiptText: "folded receipt " });
+
+    assertFlowDense(dbPath, sid, 14);
+    const view = st.egressStateView(sid);
+    const carrier = view.find((r) => r.msgid === "acp_summary_b1");
+    assert.ok(carrier, "the carrier row is booked into the op-log");
+    assert.equal(carrier.rid, 14, "the carrier lands directly above r13 — the fallback landed the batch");
+    for (const rid of [11, 12, 13]) {
+        assert.ok(view.some((r) => r.rid === rid), "r" + rid + " live in the post-fold view");
+    }
+    // Single write: the fallback flushed WITHOUT taking — res-done still
+    // finds the pending, and its flush is CAS-refused (the seq moved).
+    const taken = takeEgressPending(pending);
+    assert.ok(taken, "the pending stays registered for res-done");
+    assert.throws(() => appendEgressTurnBatch({
+        store: st,
+        sessionId: sid,
+        ops: taken.ops,
+        baseSeq: taken.baseSeq,
+        nowMs: taken.nowMs,
+        prev: taken.prev,
+        ledger: taken.ledger,
+        nudgeJson: taken.nudgeJson,
+    }), EgressConcurrentWriteError, "the res-done flush is CAS-refused — no double write");
+});
+
+test("#9756 × #9740: skipCarrierBooking (plugin channel) + the pre-flush — the in-flight rids still land, NO carrier row is booked, no rid is consumed for it (the flow stays dense; review B1's open question pinned)", { timeout: 60_000 }, () => {
+    const { st, dbPath, sid, session, foldSrc, fold, pending } = setup(true, true);
+    assert.ok(pending, "the deferred batch registered a pending turn");
+
+    bookEgressCompressFold({
+        session,
+        foldSrc,
+        fold,
+        receiptText: "folded receipt ",
+        skipCarrierBooking: true,
+        egressPendingHandle: pending,
+    });
+
+    // The pre-flush runs regardless of the carrier filter: the in-flight rids
+    // land BEFORE the booking advances the seq. The flow stays dense {0..13}.
+    assertFlowDense(dbPath, sid, 13);
+    const view = st.egressStateView(sid);
+    // NO carrier row — the filter dropped the fold's only inserted op, so rid
+    // 14 is never issued (the flow's frontier stays at 13; no hole is born).
+    assert.equal(view.find((r) => r.msgid === "acp_summary_b1"), undefined,
+        "skipCarrierBooking books no carrier row");
+    // No write-back happened (syncCarrierRidsFromLedger found no carrier row):
+    // the block's carrierRid stays undefined, so a later fold that DOES book
+    // carriers takes the carrier fresh (#9010) — never colliding with a stale
+    // rid, and the kernel never mints a carrier ref for an unbooked row (the
+    // fold pipeline has no assignRefs pass; the ledgerSeq stamp comes from
+    // block.carrierRid, which only exists once a carrier row was booked).
+    const blocks = (session.state as unknown as { blocks: Array<{ carrierRid?: number }> }).blocks;
+    assert.ok(blocks.length > 0, "the fold still birthed its block");
+    assert.ok(blocks.every((b) => b.carrierRid === undefined),
+        "no carrier rid write-back on the skip channel");
+    // The in-flight rows survived the fold (the D-run retired only r1..r5).
+    for (const rid of [11, 12, 13]) {
+        assert.ok(view.some((r) => r.rid === rid), "r" + rid + " live in the post-fold view");
+    }
+    // Single write: the pending stays registered; res-done's flush is
+    // CAS-refused (the pre-flush already landed the batch).
+    const taken = takeEgressPending(pending);
+    assert.ok(taken, "the pending stays registered for res-done");
+    assert.throws(() => appendEgressTurnBatch({
+        store: st,
+        sessionId: sid,
+        ops: taken.ops,
+        baseSeq: taken.baseSeq,
+        nowMs: taken.nowMs,
+        prev: taken.prev,
+        ledger: taken.ledger,
+        nudgeJson: taken.nudgeJson,
+    }), EgressConcurrentWriteError, "the res-done flush is CAS-refused — no double write");
 });
