@@ -131,9 +131,13 @@ test("coreToAnthropic: rid gap splits same-role blocks into separate messages", 
   assert.equal((merged[0] as { content: unknown[] }).content.length, 2);
 });
 
-test("coreToGoogle: rid gap splits user runs", () => {
-  const split = coreToGoogle([core("r1", "user", "A"), core("r161", "user", "B")]);
-  assert.equal(split.length, 2);
+test("coreToGoogle: a rid gap does NOT split — Gemini requires alternating roles, the same-role merge is mandatory normalization (#3939 pins)", () => {
+  // google.ts docstring (:19/:382/:397) + tests/wire-google.test.ts pin the
+  // alternation contract: two adjacent user contents would be rejected
+  // upstream. A ledger rid gap therefore keeps the legacy merge on this
+  // lane — the fold-point cache loss stays, no unreachable shape is emitted.
+  const out = coreToGoogle([core("r1", "user", "A"), core("r161", "user", "B")]);
+  assert.equal(out.length, 1);
   const merged = coreToGoogle([core("r1", "user", "A"), core("r2", "user", "B")]);
   assert.equal(merged.length, 1);
 });
@@ -145,4 +149,19 @@ test("coreToResponses: rid gap splits the user run into separate items", () => {
     );
   assert.equal(userItems(coreToResponses([core("r1", "user", "A"), core("r161", "user", "B")])).length, 2);
   assert.equal(userItems(coreToResponses([core("r1", "user", "A"), core("r2", "user", "B")])).length, 1);
+});
+
+test("coreToResponses: rawResponsesItem sidecars survive a rid-gap split verbatim", () => {
+  const rawA = { type: "message", role: "user", content: [{ type: "input_text", text: "A" }] };
+  const rawB = { type: "message", role: "user", content: [{ type: "input_text", text: "B" }] };
+  const out = coreToResponses([
+    core("r1", "user", "A", { rawResponsesItem: rawA }),
+    core("r161", "user", "B", { rawResponsesItem: rawB }),
+  ]);
+  const messages = out.filter((i) => (i as { type?: string }).type === "message");
+  assert.equal(messages.length, 2);
+  // each run is a single core whose display text matches its sidecar → the
+  // native item is pushed verbatim (id binding #2929 intact across the split)
+  assert.deepEqual(messages[0], rawA);
+  assert.deepEqual(messages[1], rawB);
 });

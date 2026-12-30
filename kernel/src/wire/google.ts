@@ -7,7 +7,6 @@ import {
   imageMediaFingerprint,
 } from "./identity.js";
 import type { BiliMessage } from "./bili-message.js";
-import { sameWireGroup } from "./wire-group.js";
 
 // Gemini native wire (`generativelanguage.googleapis.com`, /v1beta/models/<m>:
 // generateContent|streamGenerateContent|countTokens). Two properties of this
@@ -404,13 +403,8 @@ export function coreToGoogle(messages: BiliMessage[], opts?: { model?: string })
     reasoning: GooglePart[];
     text: GooglePart[];
     calls: GooglePart[];
-    lastCore?: BiliMessage;
   } | null = null;
-  let user: {
-    responses: GooglePart[];
-    content: GooglePart[];
-    lastCore?: BiliMessage;
-  } | null = null;
+  let user: { responses: GooglePart[]; content: GooglePart[] } | null = null;
   const flushModel = () => {
     if (!model) return;
     const parts = [...model.reasoning, ...model.text, ...model.calls];
@@ -429,10 +423,7 @@ export function coreToGoogle(messages: BiliMessage[], opts?: { model?: string })
   for (const m of messages) {
     if (m.role === "assistant") {
       flushUser();
-      // #9746: unindexed rid GAP — different wire messages, separate runs.
-      if (model !== null && model.lastCore !== undefined && !sameWireGroup(model.lastCore, m)) flushModel();
       if (!model) model = { reasoning: [], text: [], calls: [] };
-      model.lastCore = m;
       if (m.contentType === "reasoning") {
         const rp = reasoningPart(m);
         if (rp) model.reasoning.push(rp);
@@ -441,10 +432,7 @@ export function coreToGoogle(messages: BiliMessage[], opts?: { model?: string })
       else model.text.push(...contentParts(m));
     } else {
       flushModel();
-      // #9746: unindexed rid GAP — different wire messages, separate runs.
-      if (user !== null && user.lastCore !== undefined && !sameWireGroup(user.lastCore, m)) flushUser();
       if (!user) user = { responses: [], content: [] };
-      user.lastCore = m;
       if (m.role === "tool" || m.contentType === "tool-result")
         user.responses.push(...toolResultParts(m));
       else user.content.push(...contentParts(m));

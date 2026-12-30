@@ -461,7 +461,6 @@ export function coreToOpenai(messages: BiliMessage[]): OpenAIMessage[] {
       // messages and must not merge into one assistant emission.
       if (pending !== null && pendingLast !== null && !sameWireGroup(pendingLast, m)) {
         flush();
-        pendingLast = null;
       }
       if (!pending)
         pending = {
