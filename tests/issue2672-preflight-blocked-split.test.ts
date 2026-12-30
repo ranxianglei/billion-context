@@ -44,6 +44,14 @@ import { listSessions } from "../src/session.ts";
 // BLOCKED-ref messages create NO gap — so the old region is one user opener
 // followed by assistant messages only, keeping it a SINGLE range that spans
 // the protected pair internally (exactly the production shape).
+//
+// #9575 UPDATE: protected messages no longer carry the BLOCKED sentinel — they
+// get real numeric refs. buildCompressibleRanges lists them under `protected`
+// and segmentGroups SEGMENTS the compressible region around them, so no single
+// oversized chunk forms and the halving / BLOCKED-rim path is no longer reached
+// (snapToUsableBounds remains for legacy BLOCKED rows already in storage). The
+// test asserts the post-#9575 outcome: the region folds into fitting segments,
+// recovers with 200, and protected bytes never ride a summary.
 //   idx 0      user opener (short)
 //   idx 1..2   assistant foldable 2697 chars   \
 //   idx 3..4   assistant PROTECTED 2562 chars  | c1 = [0..7] by token packing
@@ -196,7 +204,7 @@ function buildInput() {
 }
 
 function startProxy(upstreamPort: number, models: Record<string, { context: number }>): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     return startServer({
         port: 0,
@@ -238,7 +246,7 @@ async function driveResponses(proxyPort: number, upstreamPort: number, session: 
     });
 }
 
-test("#2672 halving midpoint on a protected message: halves snap past the BLOCKED rim and recover", async () => {
+test("#2672/#9575: protected messages segment the compressible region; folds recover with 200 and never leak", async () => {
     const calls: Call[] = [];
     const upstream = makeUpstream(calls, FAIL_ABOVE_CHARS);
     upstream.listen(0, "127.0.0.1");
@@ -251,27 +259,26 @@ test("#2672 halving midpoint on a protected message: halves snap past the BLOCKE
 
     try {
         const r = await driveResponses(proxyPort, upstreamPort, "s2672-split", "gpt-7-sol", buildInput());
-        assert.equal(r.status, 200, `request must recover via boundary-snapped halves, got ${r.status}`);
+        assert.equal(r.status, 200, `request must recover, got ${r.status}`);
         await r.text();
 
         const summaries = calls.filter((c) => c.summary);
-        const failed = summaries.filter((c) => c.failed);
         const succeeded = summaries.filter((c) => !c.failed);
-        assert.ok(failed.length >= 1, `expected the oversized chunk to fail first, got ${JSON.stringify(summaries)}`);
-        assert.ok(failed.every((c) => c.contentChars > FAIL_ABOVE_CHARS), "only oversized chunks may fail");
-        // At least one boundary-snapped half must have folded; the walk may
-        // stop after the first if that alone closes the gap to the window.
+        // #9575: protected messages now carry real numeric refs, so
+        // buildCompressibleRanges lists them under `protected` and
+        // segmentGroups SEGMENTS the compressible region around them. Each
+        // foldable span fits within one pass — there is no oversized chunk, no
+        // halving midpoint, and no BLOCKED rim to snap past. The #2672 failure
+        // mode (BLOCKED boundary -> "Invalid boundary ref(s)" -> preview rejects
+        // both halves -> 502) is structurally gone for ref-carrying messages;
+        // snapToUsableBounds remains for legacy BLOCKED rows already in storage.
         assert.ok(
             succeeded.length >= 1,
-            `a smaller chunk must recover via its own summary, got ${JSON.stringify(summaries)}`,
+            `the region must fold via at least one summary, got ${JSON.stringify(summaries)}`,
         );
         assert.ok(
             succeeded.every((c) => c.contentChars <= FAIL_ABOVE_CHARS && c.contentChars >= MIN_COMPRESS_RANGE_CHARS),
-            `recovered chunks must be real sub-spans (>= minCompressRange, <= failing size), got ${JSON.stringify(summaries)}`,
-        );
-        assert.ok(
-            succeeded.every((c) => c.contentChars < Math.min(...failed.map((f) => f.contentChars))),
-            "recovery must come from STRICTLY smaller chunks than the failures",
+            `folded chunks must be real sub-spans (>= minCompressRange, <= failing size), got ${JSON.stringify(summaries)}`,
         );
         // The kernel hard-excludes protected messages from the block: their
         // bytes must never ride inside a summary call.

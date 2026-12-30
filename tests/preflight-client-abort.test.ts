@@ -15,7 +15,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 const SUMMARY = "SUMMARY: preserve the task goal, exact acceptance criteria and next step; the repeated fixture output is disposable.";
 
 afterEach(() => {
@@ -62,7 +62,7 @@ function fixture(url: string, window = 6000) {
     const prepared: Prepared = {
         body: JSON.stringify({ model: "test-model", stream: true, input: messages.map(m => ({ role: m.role, content: m.text })) }),
         session, processedMessages: messages, originalMessages: messages,
-        protocol: "responses", stream: true, compressInjected: false,
+        protocol: "responses", stream: true, compressInjected: false, flowSystem: "",
     };
     const req = new http.IncomingMessage(new net.Socket());
     req.method = "POST";

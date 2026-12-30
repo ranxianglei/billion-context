@@ -6,6 +6,11 @@
 // Direction asserts (#3617): every accept shape lifts exactly the aligned ids;
 // every reject class returns undefined (⇒ whole-turn degrade to content-derived
 // h_) and NEVER lifts a partial / misaligned list.
+// retired-module pin: identity-codex — src/identity-codex.ts has had no
+// production caller since aa89b88 (prepare-responses thinned to a runLane
+// shell, dropping the codex-specific wire-id extraction). This file pins the
+// retired module's behavior (#8276 wire-native identity, #3617 direction
+// asserts) so the algebra stays pinned if the lane is ever re-wired.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { responsesToCore } from "acp-kernel/wire";

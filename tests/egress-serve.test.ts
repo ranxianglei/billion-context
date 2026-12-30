@@ -13,9 +13,11 @@ import assert from "node:assert/strict";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, type BiliMessage } from "acp-kernel/wire";
 import { hardenOpenaiAssistantContent, systemToUser } from "../src/util.ts";
-import { egressAppendTurn, egressFlowWalkBack, egressStateAt, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
-import { rebuildCoreFromLog, rebuildOutboundFromLog } from "../src/storage/egress-serve.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
+import { serveOpenaiOutbound } from "../src/server/lane-converters.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import * as fs from "node:fs";
@@ -25,7 +27,7 @@ import * as path from "node:path";
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-serve-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 interface Harness {
     db: ReturnType<typeof openSqliteDatabase>["db"];
@@ -41,13 +43,7 @@ function open(): Harness {
         egressAppendTurn: (sid: string, ops: Parameters<typeof egressAppendTurn>[2], baseSeq: number, nowMs: number) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid: string) => egressStateRead(db, sid),
  
-        egressStateViewAt: (sid: string, seq: number) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid: string) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid: string, seq: number) => {
-            const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            return Number(b.changes);
-        },
-        egressFlowWalkBack: (sid: string) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -93,10 +89,10 @@ test("byte identity: plain text conversation rebuilds EXACTLY the legacy element
     try {
         const S = "sess-s1";
         const msgs: BiliMessage[] = [M("a", "hello"), M("b", "world", "assistant"), M("c", "third")];
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: "SYS", nowMs: 1000 });
-        const reb = rebuildOutboundFromLog(view);
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: "SYS", nowMs: 1000 }));
+        const reb = serveOpenaiOutbound(view);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "rebuilt elements are byte-identical to the legacy chain (modulo the record-time tag layer, #8856)");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!)), JSON.stringify(legacyChain(msgs)), "rebuilt elements are byte-identical to the legacy chain (modulo the record-time tag layer, #8856)");
         // steady turn: tail append keeps identity on the replayed (table) view.
         // #8908: the record leg's conversation is the requestCore REBUILT from the
         // log (rebuildCoreFromLog) plus the new reply — exactly what the production
@@ -107,11 +103,11 @@ test("byte identity: plain text conversation rebuilds EXACTLY the legacy element
         // instead of re-sending the original client-id messages.
         const requestCore = rebuildCoreFromLog(view);
         assert.ok(requestCore !== null);
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [...requestCore, M("d", "fourth", "assistant")], systemText: "SYS", nowMs: 2000 });
+        view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [...requestCore, M("d", "fourth", "assistant")], systemText: "SYS", nowMs: 2000 }));
         const fromTable = egressStateView(H.db, S);
-        const reb2 = rebuildOutboundFromLog(fromTable);
+        const reb2 = serveOpenaiOutbound(fromTable);
         assert.ok(reb2 !== null);
-        assert.equal(JSON.stringify(stripLeadingTags(reb2!.elements)), JSON.stringify(legacyChain([...msgs, M("d", "fourth", "assistant")])), "table-replayed view stays byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb2!)), JSON.stringify(legacyChain([...msgs, M("d", "fourth", "assistant")])), "table-replayed view stays byte-identical");
     } finally {
         close(H);
     }
@@ -122,10 +118,10 @@ test("byte identity: acp_summary rows re-voice to user exactly like the legacy c
     try {
         const S = "sess-s2";
         const msgs: BiliMessage[] = [M("a", "hello"), { id: "acp_summary_1", role: "system", contentType: "text", text: "<summary>...</summary>" } as BiliMessage, M("c", "third")];
-        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
-        const reb = rebuildOutboundFromLog(view);
+        const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 }));
+        const reb = serveOpenaiOutbound(view);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "summary re-voicing is byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!)), JSON.stringify(legacyChain(msgs)), "summary re-voicing is byte-identical");
     } finally {
         close(H);
     }
@@ -136,9 +132,9 @@ test("degrade #1: corrupted row bytes → null (whole turn stays legacy)", () =>
     try {
         const S = "sess-s3";
         const msgs: BiliMessage[] = [M("a", "hello"), M("b", "world", "assistant")];
-        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
+        const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 }));
         const corrupted = view.map((r) => r.msgid === "a" ? { ...r, bytes: "not-json{{" } : r);
-        assert.equal(rebuildOutboundFromLog(corrupted), null, "any corrupt row nulls the whole rebuild");
+        assert.equal(serveOpenaiOutbound(corrupted), null, "any corrupt row nulls the whole rebuild");
     } finally {
         close(H);
     }
@@ -149,9 +145,9 @@ test("degrade #2: empty row bytes / bad role → null", () => {
     try {
         const S = "sess-s4";
         const msgs: BiliMessage[] = [M("a", "hello")];
-        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
+        const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 }));
         const empty = view.map((r) => r.msgid === "a" ? { ...r, bytes: "" } : r);
-        assert.equal(rebuildOutboundFromLog(empty), null, "an empty-bytes row is unrebuildable");
+        assert.equal(serveOpenaiOutbound(empty), null, "an empty-bytes row is unrebuildable");
         const badRole = view.map((r) => r.msgid === "a" ? { ...r, bytes: JSON.stringify({ id: "a", role: "weird", contentType: "text", text: "x" }) } : r);
         assert.equal(rebuildCoreFromLog(badRole), null, "a role outside the core whitelist is unrebuildable");
         void S;
@@ -167,10 +163,10 @@ test("byte identity: tool rows rebuild (the CAS body carries the sidecars)", () 
         const callMsg = { id: "t0", role: "assistant", contentType: "tool-call", text: "\"{\\\"q\\\":1}\"", toolCallId: "call_1", toolName: "bash" } as BiliMessage;
         const toolMsg = { id: "t1", role: "tool", contentType: "text", text: "result", toolCallId: "call_1", toolName: "bash" } as BiliMessage;
         const msgs: BiliMessage[] = [M("a", "hello"), callMsg, toolMsg, M("b", "after", "assistant")];
-        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 });
-        const reb = rebuildOutboundFromLog(view);
+        const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: msgs, systemText: undefined, nowMs: 1000 }));
+        const reb = serveOpenaiOutbound(view);
         assert.ok(reb !== null, "tool rows rebuild — the recorded CAS bytes are the full core message (toolCallId/toolName included)");
-        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(msgs)), "tool-heavy conversation is byte-identical to the legacy chain");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!)), JSON.stringify(legacyChain(msgs)), "tool-heavy conversation is byte-identical to the legacy chain");
     } finally {
         close(H);
     }
@@ -181,14 +177,14 @@ test("byte identity survives compaction: fold shape → base row → still ident
     try {
         const S = "sess-s6";
         const five: BiliMessage[] = [M("a", "1"), M("b", "2", "assistant"), M("c", "3"), M("d", "4", "assistant"), M("e", "5")];
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: five, systemText: undefined, nowMs: 1000 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: five, systemText: undefined, nowMs: 1000 }));
         const folded: BiliMessage[] = [M("a", "1"), { id: "acp_summary_9", role: "system", contentType: "text", text: "<summary>2..4</summary>" } as BiliMessage, M("e", "5")];
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: folded, systemText: undefined, nowMs: 2000, fold: true });
+        view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: folded, systemText: undefined, nowMs: 2000, fold: true }));
         const fromTable = egressStateView(H.db, S);
         assert.equal(fromTable.length, 3, "view is the folded shape (a + summary + e)");
-        const reb = rebuildOutboundFromLog(fromTable);
+        const reb = serveOpenaiOutbound(fromTable);
         assert.ok(reb !== null);
-        assert.equal(JSON.stringify(stripLeadingTags(reb!.elements)), JSON.stringify(legacyChain(folded)), "post-compaction rebuild is byte-identical");
+        assert.equal(JSON.stringify(stripLeadingTags(reb!)), JSON.stringify(legacyChain(folded)), "post-compaction rebuild is byte-identical");
     } finally {
         close(H);
     }

@@ -65,7 +65,7 @@ async function forwardedTurn2(sessionId: string, extraHeaders: Record<string, st
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

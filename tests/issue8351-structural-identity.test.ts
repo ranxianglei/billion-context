@@ -7,17 +7,10 @@ import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressAppendTurn,
-    egressFork,
-    egressFlowWalkBack,
-    egressMaterializeState,
-    egressStateAt,
-    egressStateRead,
-    type EgressViewRow,
-} from "../src/storage/egress-state.ts";
-import { egressPointFork } from "../src/storage/egress-block.ts";
+import { egressAppendTurn, egressFork, egressStateRead, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { egressForkAtOpSeq } from "../src/storage/egress-block.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { biliStructKeys, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 
 const quiet = () => {};
@@ -30,15 +23,8 @@ function open() {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare("SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
         egressStateMaxRid: (sid) => (db.prepare("SELECT COALESCE(MAX(rid), 0) AS mx FROM egress_flow WHERE session_id = ?").get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const removed = db.prepare("DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?").run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(removed.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -107,14 +93,14 @@ function deletesCovering(rows: ReturnType<typeof readFlow>, rid: number) {
 }
 
 function recordTurn(store: EgressOpLogStore, sessionId: string, conversation: BiliMessage[], systemText = "sys") {
-    return recordEgressTurn({
+    return recordEgressTurn(planEgressTurn({
         store,
         sessionId,
         prev: undefined,
         conversation,
         systemText,
         nowMs: Date.now(),
-    });
+    }));
 }
 
 // The record step in the shape the LANES use it (post-#8312: the lanes call
@@ -236,11 +222,11 @@ test("#8351 flow type is populated for I, U and single-type D", () => {
     const taggedUser = message("m1", "user", "text", ridTag + "hello");
     try {
         recordTurn(H.store, sessionId, [taggedUser]);
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [taggedUser], systemText: "sys-updated", nowMs: Date.now() });
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [taggedUser], systemText: "sys-updated", nowMs: Date.now() }));
         // #8908: the record path (upsert) never emits D — retirement rides the
         // compress fold or a reanchor turn. This test pins the D TYPE, so its
         // retiring turn must reanchor (the user row leaves the view).
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: "sys-updated", reanchor: true, nowMs: Date.now() });
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: "sys-updated", reanchor: true, nowMs: Date.now() }));
 
         const flow = readFlow(H.db, sessionId);
         const insertTypes = flow.filter((row) => row.row_type === "I").map((row) => row.type);
@@ -262,7 +248,7 @@ test("#8351 mixed-type D remains NULL instead of guessing one type", () => {
         recordTurn(H.store, sessionId, [t.user, t.call, t.receipt]);
         // #8908: D is produced only by the fold or a reanchor turn (the record
         // path upserts, never retires) — the empty turn here must reanchor.
-        recordEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: undefined, reanchor: true, nowMs: Date.now() });
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId, prev: undefined, conversation: [], systemText: undefined, reanchor: true, nowMs: Date.now() }));
         const deleted = readFlow(H.db, sessionId).find((row) => row.row_type === "D");
         assert.ok(deleted);
         assert.equal(deleted.type, null);
@@ -284,12 +270,18 @@ test("#8351 every flow fork path preserves the type column", () => {
         assert.deepEqual(readFlow(H.db, wholeChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const nowChild = "issue8351-fork-now";
-        egressPointFork(H.db, parent, nowChild, parentFlow.at(-1)!.op_seq);
+        // #9355: fork-to-now is forkOpSeq=null (the four tables copy verbatim).
+        egressForkAtOpSeq(H.db, parent, nowChild, null);
         assert.deepEqual(readFlow(H.db, nowChild).map((row) => row.type), parentFlow.map((row) => row.type));
 
         const pointChild = "issue8351-fork-point";
-        const watermark = parentFlow[1].op_seq;
-        egressPointFork(H.db, parent, pointChild, watermark);
+        // #9355: a point fork cuts at an op_seq watermark — the flow rows with
+        // op_seq <= W are copied and the state is rebuilt by replay. Fork after the
+        // 2nd flow row (system + the first message): W = the 2nd row's op_seq, so the
+        // child's flow is exactly the first two rows (the fixture is unfolded, so the
+        // flow op order == the view order and W maps cleanly to a message boundary).
+        const pointOpSeq = parentFlow[1]!.op_seq;
+        egressForkAtOpSeq(H.db, parent, pointChild, pointOpSeq);
         assert.deepEqual(readFlow(H.db, pointChild).map((row) => row.type), parentFlow.slice(0, 2).map((row) => row.type));
     } finally {
         H.db.close();

@@ -59,6 +59,42 @@ export function wrapV1Internal(inner: Record<string, unknown>, meta: Record<stri
     return { ...meta, request: inner };
 }
 
+// #9258: cross-protocol arm — a v1internal CLIENT (agy) whose upstream is a
+// standard Google Generative Language endpoint. The client's `/v1internal:{method}`
+// path carries no model (it lives in the envelope; the inner standard request has
+// none), so rewrite it to the standard model path the upstream actually routes:
+// `/v1beta/models/{model}:{method}`. The query string (e.g. `?alt=sse` for
+// streaming) is preserved. Throws when the envelope carries no model or the path
+// is not a `/v1internal:*` endpoint — a standard-Google endpoint cannot be
+// addressed without one, and a silent fallback would ship a request the upstream
+// 404s on (rule 0: fail loud, never paper over).
+//
+// This replaces the WHOLE pathname, so it is exact for origin-root upstreams
+// (api.modelgo.ai, generativelanguage.googleapis.com). Two known limits (both fine
+// for the documented targets, worth a follow-up otherwise): a prefix-mounted gateway
+// (https://gw/proxy/v1internal:…) loses its /proxy prefix; and after the rewrite the
+// in-relay route lookups (resolveCompress / image billing / resign) match the
+// /v1beta/… URL, so a route KEY embedding the /v1internal: path segment stops matching
+// on standard routes — prefer host-level keys (https://api.modelgo.ai), which match
+// before and after the rewrite.
+export function rewriteV1InternalPathToGoogle(url: string, model: string | undefined): string {
+    if (model === undefined || model === "") {
+        throw new Error('[acp-proxy] v1internalEgress:"standard" requires the request envelope to carry a model — the standard-Google endpoint is addressed as /v1beta/models/{model}:{method}');
+    }
+    let u: URL;
+    try {
+        u = new URL(url);
+    } catch {
+        throw new Error(`[acp-proxy] v1internalEgress:"standard" could not parse the upstream URL "${url}"`);
+    }
+    const m = /\/v1internal:(streamGenerateContent|generateContent|countTokens)$/.exec(u.pathname);
+    if (m === null) {
+        throw new Error(`[acp-proxy] v1internalEgress:"standard" expected a /v1internal:{method} path, got "${u.pathname}"`);
+    }
+    u.pathname = `/v1beta/models/${encodeURIComponent(model.replace(/^models\//, ""))}:${m[1]}`;
+    return u.href;
+}
+
 const CONVERSATION_ID_RE = /Conversation ID:\s*([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/;
 
 function systemInstructionText(inner: Record<string, unknown>): string {

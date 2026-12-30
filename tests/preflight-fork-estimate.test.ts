@@ -142,7 +142,7 @@ test("e2e: fork/fresh session (lastInputTokens=0) whose realistic size fits the 
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({
@@ -244,7 +244,7 @@ test("e2e: fresh session whose history genuinely fits the window → no prefligh
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({

@@ -17,7 +17,7 @@ function googleFrame(payload: string): string {
 }
 
 async function googleOutput(wire: Buffer, chunkSize: number): Promise<string> {
-    const adapter = createGoogleAdapter({}, undefined, undefined, "gemini-test");
+    const adapter = createGoogleAdapter({}, undefined, "gemini-test");
     const parts: Buffer[] = [];
     for await (const event of adapter.parseStream(chunks(wire, chunkSize), 1)) {
         if (event.kind === "meta") parts.push(event.chunk);

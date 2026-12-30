@@ -14,7 +14,7 @@ import { _resetPckProbeForTest } from "../src/pck-probe.ts";
 import { resolveRelayAffinityPck } from "../src/session-id.ts";
 import type { ConversationIdentity } from "../src/session-id.ts";
 import { parsePromptCacheRouting } from "../src/config.ts";
-import { resolvePromptCacheKey } from "../src/server/prepare-responses.ts";
+import { resolvePromptCacheKey } from "../src/server/lane-converters.ts";
 import { PCK_NOTICE_ID, dismissedUpgradeNotices, dismissUpgradeNotice, pckNoticeActive } from "../src/pck-notice.ts";
 import type { Server } from "node:http";
 
@@ -125,7 +125,7 @@ async function startHarness(routing: "disabled" | "auto"): Promise<{ proxyPort: 
     const upstreamPort = (upstream.address() as { port: number }).port;
 
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy: Server = await startServer({
         port: 0,

@@ -14,17 +14,26 @@
 //     the acp refs in the forwarded body and, once the live span grows past
 //     GROWTH refs since the last fold, answers ONE compress tool call
 //     covering [minRef, maxRef-KEEP];
-//   - the driver emulates the plugin host: after a compress call it FOLDS
-//     client-side (dead span -> one summary block + the last KEEP messages)
-//     and clears the watermark (full re-anchor next turn) — exactly like a
-//     real host, so the wire stays bounded (~KEEP messages, ~0.8MB) while the
-//     server ledger keeps growing (folded rows are never un-ingested);
+//   - ANCHORED INCREMENTAL PROTOCOL (#9633 retired the full-history re-book,
+//     #9675 migrates this harness to it): the driver is a faithful plugin
+//     host — it APPENDS every model reply to the conversation, and the server
+//     stamps each booked reply with its <bili-anchor rid="N"> (openai wire:
+//     reasoning_content), so every resend after the first carries the anchor
+//     and the server books only the delta after it (no bootstrap re-book);
+//   - after a compress call the driver executes the fold SERVER-SIDE through
+//     the plugin tool channel (POST /__bili/plugin/tool — exactly what the
+//     real hosts do), which retires the dead span's ledger rows so the live
+//     window stays bounded, then FOLDS client-side (dead span -> one summary
+//     block + the last KEEP messages) like the host;
 //   - one real bili proxy (in-process, egressPlane ON via BILI_ROLLOUT_EGRESS_PLANE,
 //     unified storage full, fresh XDG root per run, port 0);
-//   - the driver appends BATCH messages per turn and resends with the
-//     x-bili-pf watermark channel (count + tail ids).
+//   - the driver appends BATCH messages per turn and resends the whole
+//     conversation; the server-side fold keeps per-turn cost O(live window)
+//     — NOT O(ledger rows) — as the session grows.
 // THREE full runs; steady = the last half of the turns; verdict on the median
-// of the three p50s (and maxes) vs the baseline.
+// of the three p50s (and maxes) vs the baseline. The baseline is RECALIBRATED
+// for the anchored protocol (the pre-#9633 baseline measured the retired
+// full-parse path; see the PR for #9675).
 //
 // Gate: ACP_TEST_EG_BENCH=1 (its own CI lane, ci-e2e-egbench.yml — master
 // push + manual dispatch; not part of the per-PR core legs).
@@ -41,7 +50,6 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
@@ -72,7 +80,14 @@ const filler = (i: number) => ({
     content: `step-${i} ${PAD}`,
 });
 
-const REF_RE = />(m\d{5,6})<\x2facp>/g;
+// Matches the "mNNNNN</acp>" ref tail the kernel stamps onto forwarded messages
+// (#9514 record-time refs); the fold fake counts these to detect ref growth.
+// Deliberately loose — it keys off the ref tail, not the surrounding <acp> tag,
+// so it is immune to how the tag renders around the ref.
+const REF_RE = /(m\d{5,6})<\x2facp>/g;
+// The server stamps each booked reply with its anchor (openai wire:
+// reasoning_content) — the driver echoes it back by appending the reply.
+const ANCHOR_RE = /<bili-anchor rid="(\d+)"><\/bili-anchor>/;
 const pad5 = (n: number) => `m${String(n).padStart(5, "0")}`;
 
 // Ideal-model fold fake: the exact emulation from perf/fake-ideal.mjs.
@@ -149,37 +164,32 @@ async function startFoldFake(): Promise<{ base: string; close: () => Promise<voi
     };
 }
 
-type Msg = { role: string; content: string };
+type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
+type Msg = {
+    role: string;
+    content: string | null;
+    reasoning_content?: string;
+    tool_calls?: ToolCall[];
+    tool_call_id?: string;
+};
 
 async function oneRun(proxyBase: string, sessionName: string): Promise<{ p50: number; max: number; steady: number[]; folds: number }> {
     const msgs: Msg[] = [];
-    const ids: string[] = [];
-    for (let i = 0; i < SEED; i++) { msgs.push(filler(i)); ids.push(randomUUID()); }
-    let pfSeq: number | null = null;
+    for (let i = 0; i < SEED; i++) msgs.push(filler(i) as Msg);
     let folds = 0;
     const steady: number[] = [];
     const steadyFrom = TURNS - Math.floor(TURNS * STEADY_FRAC);
     for (let t = 1; t <= TURNS; t++) {
         for (let i = 0; i < BATCH; i++) {
-            msgs.push(filler(SEED + (t - 1) * BATCH + i));
-            ids.push(randomUUID());
+            msgs.push(filler(SEED + (t - 1) * BATCH + i) as Msg);
         }
         const body: Record<string, unknown> = { model: MODEL, stream: false, messages: msgs };
-        if (pfSeq === null) body.biliMsgIds = ids; // full re-anchor carries host msgids
         const h: Record<string, string> = {
             "content-type": "application/json",
             authorization: "Bearer bench",
             "x-bili-plugin": "egbench",
             "x-bili-plugin-conversation": sessionName,
         };
-        if (pfSeq !== null) {
-            h["x-bili-pf-count"] = String(pfSeq);
-            const width = msgs.length - pfSeq + 1;
-            if (width >= 1 && width <= 2048) {
-                const v = ids.slice(pfSeq - 1).map(encodeURIComponent).join(",");
-                if (v.length <= 8 * 1024) h["x-bili-pf-tail-ids"] = v;
-            }
-        }
         const t0 = performance.now();
         const res = await fetch(`${proxyBase}/v1/chat/completions`, {
             method: "POST", headers: h, body: JSON.stringify(body),
@@ -187,27 +197,59 @@ async function oneRun(proxyBase: string, sessionName: string): Promise<{ p50: nu
         const t1 = performance.now();
         const text = await res.text();
         assert.equal(res.status, 200, `turn ${t} failed: ${res.status} ${text.slice(0, 200)}`);
-        if (process.env.EGBENCH_DEBUG && (t <= 3 || t % 50 === 0)) {
-            console.log(`[egbench:dbg] t${t} ${Math.round(t1 - t0)}ms pfSeq=${res.headers.get("x-bili-pf-seq")} T=${msgs.length} folds=${folds}`);
-        }
-        // plugin host emulation: model issued compress -> the host folds locally
-        // and the NEXT request carries the folded view (dead span -> one summary
-        // block) — same as perf/replay-fold.mjs.
-        let j: { choices?: { message?: { tool_calls?: { function?: { name?: string } }[] } }[] } = {};
+        // plugin host emulation: append the model reply verbatim — the server
+        // stamped its <bili-anchor> on reasoning_content, and echoing the reply
+        // is what turns the NEXT resend into an anchored incremental (#9633:
+        // an anchor-less resend against a non-empty ledger is refused).
+        let j: { choices?: { message?: { content?: string | null; reasoning_content?: string | null; tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[] } }[] } = {};
         try { j = JSON.parse(text); } catch { /* keep {} */ }
-        const tcs = j.choices?.[0]?.message?.tool_calls;
-        if (Array.isArray(tcs) && tcs.some((c) => c.function?.name === "compress") && msgs.length > KEEP) {
+        const reply = j.choices?.[0]?.message;
+        const rc = reply?.reasoning_content ?? undefined;
+        msgs.push({
+            role: "assistant",
+            content: reply?.content ?? null,
+            reasoning_content: rc,
+            tool_calls: Array.isArray(reply?.tool_calls)
+                ? reply!.tool_calls!.map((tc) => ({ id: tc.id ?? `call_${t}`, type: "function" as const, function: { name: tc.function?.name ?? "", arguments: tc.function?.arguments ?? "{}" } }))
+                : undefined,
+        });
+        const tcs = reply?.tool_calls;
+        const isCompress = Array.isArray(tcs) && tcs.some((c) => c.function?.name === "compress");
+        if (process.env.EGBENCH_DEBUG && (t <= 3 || t % 50 === 0)) {
+            console.log(`[egbench:dbg] t${t} ${Math.round(t1 - t0)}ms T=${msgs.length} folds=${folds} anchor=${rc ? (ANCHOR_RE.exec(rc)?.[1] ?? "-") : "-"}`);
+        }
+        if (isCompress && msgs.length > KEEP) {
+            // Model issued compress -> the host EXECUTES the fold through the
+            // plugin tool channel (same channel the real hosts use), so the
+            // dead span's ledger rows are retired server-side and the live
+            // window stays bounded; the tool result carries the server receipt.
+            for (const tc of reply!.tool_calls!) {
+                if (tc.function?.name !== "compress") continue;
+                const args = JSON.parse(tc.function.arguments ?? "{}") as { content: { startRef: string; endRef: string; summary: string }[] };
+                const pr = await fetch(`${proxyBase}/__bili/plugin/tool`, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", "x-bili-plugin": "egbench", "x-bili-plugin-conversation": sessionName },
+                    body: JSON.stringify({ conversationId: sessionName, tool: "compress", args }),
+                });
+                const receipt = await pr.text();
+                assert.equal(pr.status, 200, `turn ${t} plugin compress failed: ${pr.status} ${receipt.slice(0, 200)}`);
+                // A 200 envelope is not by itself proof the fold BOOKED server-side
+                // (#1875) — the receipt is. The tool result the host feeds back must
+                // carry the receipt STRING (the kernel's reconcile matches the
+                // "[Compressed " prefix), not the JSON envelope around it.
+                const foldBody = JSON.parse(receipt) as { result?: string };
+                assert(typeof foldBody.result === "string" && foldBody.result.startsWith("[Compressed "),
+                    `turn ${t} fold did not book (receipt shape): ${receipt.slice(0, 200)}`);
+                msgs.push({ role: "tool", content: foldBody.result!, tool_call_id: tc.id ?? `call_${t}` });
+            }
+            // ...and folds client-side: dead span -> one summary block + the
+            // last KEEP messages — same as perf/replay-fold.mjs.
             const keepMsgs = msgs.slice(msgs.length - KEEP);
-            const keepIds = ids.slice(ids.length - KEEP);
             const dead = msgs.length - KEEP;
-            msgs.length = 0; ids.length = 0;
+            msgs.length = 0;
             msgs.push({ role: "user", content: `[compressed summary] ${dead} messages condensed: key decisions and file state preserved verbatim.` });
-            ids.push(randomUUID());
-            msgs.push(...keepMsgs); ids.push(...keepIds);
-            pfSeq = null; // wire shrank vs stamped T -> clear mode, next send re-anchors
+            msgs.push(...keepMsgs);
             folds += 1;
-        } else if (res.headers.get("x-bili-pf-seq") !== null) {
-            pfSeq = Number(res.headers.get("x-bili-pf-seq"));
         }
         if (t - 1 >= steadyFrom) steady.push(t1 - t0);
     }
@@ -220,7 +262,6 @@ test("egress plane bench: growing pinned session stays within 20% of baseline (#
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) delete process.env[key];
     process.env.BILI_STORAGE_UNIFIED = "full";
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
-    process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK = "1";
     setRegistryForTest({});
 
     const p50s: number[] = [];

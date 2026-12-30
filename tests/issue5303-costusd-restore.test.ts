@@ -5,9 +5,9 @@ import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 process.env.NODE_ENV = "test";
-// Pin the envelope → buildSession() legacy reload path — the exact cold-load
+// Pin the envelope → buildSession() JSON reload path — the exact cold-load
 // route where the dropped field lived (#5303).
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "shadow";
 
 import { createInitialState } from "acp-kernel";
 import { SessionStore } from "../src/persist.ts";
@@ -28,7 +28,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -36,7 +36,7 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 

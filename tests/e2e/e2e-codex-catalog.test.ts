@@ -61,7 +61,7 @@ test(
             const { defaultConfig } = await import("acp-kernel");
             const { SessionStore, _setStoreForTest } = await import("../../src/persist.js");
             const { _setForTest } = await import("../../src/registry.js");
-            _setStoreForTest(new SessionStore({ enabled: false }));
+            _setStoreForTest(new SessionStore({ enabled: true }));
             _setForTest({});
             proxy = await startServer({
                 port: 0,

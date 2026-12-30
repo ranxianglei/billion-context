@@ -1,10 +1,10 @@
 import type { CoreMessage } from "acp-kernel";
-import { coreToAnthropic, healAnthropicSystemPositions, insertBeforeTrailingSystemRun, type AnthropicRequestBody } from "acp-kernel/wire";
+import { buildSystem, coreToAnthropic, type AnthropicRequestBody } from "acp-kernel/wire";
 import { dedupeAdjacentOutputConfig } from "../dedupe-adjacent-output-config.js";
-import { appendSystemText, declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
+import { declaredInclusiveFromUsage, lastIterationContext } from "../util.js";
 import { stampAnthropicSystemCacheControl } from "./cache-control.js";
 import { buildVisibilityMarker } from "./core.js";
-import { composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
+import { composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilterGated } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData, replaceSseEventData } from "../sse-util.js";
@@ -131,7 +131,7 @@ function buildTextDeltaEvent(index: number, text: string): Buffer {
     );
 }
 
-export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], notes?: string[], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean): CompressLoopAdapter {
+export function createAnthropicAdapter(requestBody: Record<string, unknown>, originalSystem?: AnthropicRequestBody["system"], errorShape: "protocol" | "completion" = "protocol", cacheMarks?: Map<string, { type: "ephemeral" }>, clientCacheControls?: Map<string, unknown>, absorbArmed?: boolean, flowSystem: string = ""): CompressLoopAdapter {
     const model = (requestBody.model as string) ?? undefined;
     let messageId: string | undefined;
     let stopSequence: string | null = null;
@@ -262,7 +262,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
     };
 
     return {
-        buildRequest(coreMessages, systemPrompt, body) {
+        buildRequest(coreMessages, body) {
             // #1637: round-2 rebuilds apply the SAME cumulative cache_control
             // marks through the SAME kernel applier as the steady path
             // (coreToAnthropic) — a marker present on the trigger turn must be
@@ -275,16 +275,16 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             // can leave adjacent effort directives in — collapse like the
             // steady egress or the rebuild 400s where the main request passed.
             const messages = dedupeAdjacentOutputConfig(coreToAnthropic(coreMessages, cacheMarks ?? clientCacheControls));
-            // #1876: same append-not-merge rebuild as the steady path's
-            // injectSystem — both must emit byte-identical system (F2 seam).
-            const system = originalSystem !== undefined ? appendSystemText(systemPrompt, originalSystem) : systemPrompt;
+            // #9229/#9376: flow-table authority — round-2 renders the SAME
+            // system head the steady wire renders (the table's row when the
+            // table served the turn, else the turn's assembled head), shaped
+            // like the client's original system via the same buildSystem the
+            // steady toWire uses, so main and fold round emit byte-identical
+            // system elements (#6922 F2 seam). No dynamic fallback: "" (the
+            // table's truth: no system) shapes to no system.
+            const system = buildSystem(flowSystem, originalSystem);
             const stamped = cacheMarks ? stampAnthropicSystemCacheControl(system) : system;
-            // #5432: notes go BEFORE a trailing client system run; the #4570
-            // backstop heals whatever still arrives illegal (fold orphans).
-            const withNotes = notes && notes.length > 0
-                ? healAnthropicSystemPositions(insertBeforeTrailingSystemRun(messages, notes.map((text) => ({ role: "user" as const, content: text }))))
-                : messages;
-            return { ...body, system: stamped, messages: withNotes };
+            return { ...body, system: stamped, messages };
         },
 
         async *parseStream(upstream, round, opts) {
@@ -326,7 +326,7 @@ export function createAnthropicAdapter(requestBody: Record<string, unknown>, ori
             const requestText = JSON.stringify(requestBody);
             const makeFilter = () => composeStreamFilters(
                 composeStreamFilters(
-                    createTagEchoFilter((snippet, duringDrain) => {
+                    createTagEchoFilterGated((snippet, duringDrain) => {
                         const what = duringDrain === true ? "held head dropped during drain" : "stripped model-emitted render tag";
                         loggerLog("warn", `[tag-echo] ${what}: ${snippet.slice(0, 80).replace(/\n/g, " ")}`);
                     }, (snippet) => {

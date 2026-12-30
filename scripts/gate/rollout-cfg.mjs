@@ -17,6 +17,11 @@
 // forces egressPlane=true. The egress plane has NO per-protocol cohort
 // surface (one switch for all lanes, ruling 7439), so every on-value turns
 // the whole plane on.
+//
+// (The GATE_ENVELOPE / pluginEnvelope x_bili_env lane was retired with the
+// envelope wire protocol — #8994. The plugin now rides the [anchor+delta]
+// incremental path under the egress plane alone; there is no separate
+// envelope feature flag to force.)
 // GATE_SNAPSHOT_RENDER: snapshotRender plus the msgid-plane rollouts that
 // ship with this candidate (pluginMsgIdIncremental, identityChannelHarvest).
 export function gateRolloutCfg() {

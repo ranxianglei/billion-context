@@ -6,9 +6,9 @@
 // Keeping the protocol logic here means the two modes cannot drift apart.
 //
 // No acp-kernel, no compression logic — the proxy is the single compression
-// authority. (The envelope SDK — envelope-attach.ts — is the one wire-format
-// touchpoint: it detects the wire to stamp `x_bili_env` id lists; it carries
-// no compression logic and this file adds none.) Structural types only (no
+// authority. (The incremental client SDK — envelope-attach.ts — is the one
+// wire-format touchpoint: it truncates the conversation client-side to
+// [anchor + delta]; it carries no compression logic and this file adds none.) Structural types only (no
 // @opencode/plugin import) so this file stays loadable under both host
 // generations via the object exports above it (V2 validates `{ id, setup }`;
 // V1 >= 1.18.29 calls `.server()`).
@@ -61,16 +61,14 @@ import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./f
 import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
 import { egressPlaneGateOn } from "../knobs.js";
-import { featureEnabled } from "../rollout.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
 import { replaceRequestPayload } from "./native-intercept.js";
 
-// Server-side SIDE-request agents whose dispatches must NOT carry the turn envelope.
-// The server's side lane (resolveSideLane, x-bili-plugin-agent) strips x_bili_env from
-// these requests and re-serializes the stripped minimal body; a body left without any
-// vendor conversation is rejected upstream and the turn ack is then dropped (the anchor
-// silently vanishes from every later forward). opencode's session-title dispatch runs as
-// agent "title" — skipping it here mirrors dsh-native's side-dispatch skip.
+// Server-side SIDE-request agents whose dispatches must NOT carry the incremental turn
+// treatment: the server's side lane (resolveSideLane, x-bili-plugin-agent) forwards these
+// dispatches verbatim, and they are not session turns the egress ledger tracks. opencode's
+// session-title dispatch runs as agent "title" — skipping it here mirrors dsh-native's
+// side-dispatch skip.
 const TITLE_SIDE_AGENTS = new Set(["title"]);
 
 // OpenCode V2 TUI renders a synthetic message as a visible Notice row from its description with no
@@ -407,21 +405,18 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             reportDerived(sid);
         };
 
-        // #8187 follow-up (owner 2026-12-05): the Envelope (x_bili_env) — the
-        // wire-level id protocol for egress-plane sessions, wired into BOTH
-        // host modes through this shared factory (launcher + native). Per
-        // instance state: the SDK's ack machine (create/append shaping), plus
-        // once-per-(session,reason) log dedup sets (cap 64, same discipline
-        // as the pi/dsh lanes).
-        // #8753 ⑤: no client-side persistence. opencode 2.x runs a FRESH CLI
-        // process per turn (`opencode run -s ses_*`), so the in-memory ack
-        // boundary dies with it — but the server now stores the base
-        // (sessions.egress_base_rid), and a client with no ack sends its whole
-        // branch as cmd "base", which the server resolves in that same request
-        // (append of the remainder past the recorded prefix). The 2026-12-15
-        // create fence that once made on-disk persistence mandatory is lifted by
-        // the handshake: a post-restart turn resumes with an append, never a
-        // fenced create.
+        // #8187 follow-up (owner 2026-12-05): the incremental turn client
+        // (#8994 — the x_bili_env envelope is retired) — the wire-level id
+        // protocol for egress-plane sessions, wired into BOTH host modes
+        // through this shared factory (launcher + native). #8994 makes it
+        // idless: no ack machine, no client-side persistence. opencode 2.x runs
+        // a FRESH CLI process per turn (`opencode run -s ses_*`), and the
+        // client re-derives its anchor from the conversation it already holds
+        // (the last element carrying the server's dir="res" reply tag) — a
+        // fresh process has no anchor yet and ships its whole conversation,
+        // which the server full-parses. No on-disk boundary state is needed.
+        // Plus once-per-(session,reason) log dedup sets (cap 64, same
+        // discipline as the pi/dsh lanes).
         const envelopeAttach = createEnvelopeAttach();
         const envelopeBailLogged = new Set<string>();
         const envelopeFaultLogged = new Set<string>();
@@ -466,16 +461,13 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
          *  lane owns (marker header) is never re-stamped; the ws handshake's
          *  bodyless synthetic request degrades at the empty-text check. */
         const maybeAttachEnvelope = async (e: V2HttpRequestEvent): Promise<void> => {
-            if (!egressPlaneGateOn() || !featureEnabled("pluginEnvelope")) return;
+            if (!egressPlaneGateOn()) return;
             const sid = typeof e.sessionID === "string" ? e.sessionID : "";
             if (sid.length === 0) return;
             // opencode's session-title dispatch is a SIDE request on the server (x-bili-plugin-agent:
-            // "title" → resolveSideLane "agent=title" → the side lane strips x_bili_env from the
-            // forwarded body). Attaching the envelope here is useless AND destructive: the server's
-            // side-body rewrite re-serializes the stripped minimal body, the upstream rejects the
-            // now-conversation-less dispatch, and noteEnvelopeResponse then forgets the turn ack —
-            // the anchor silently vanishes from every later forward of this session. Skip, the same
-            // way dsh-native skips side dispatches.
+            // "title" → resolveSideLane "agent=title"), and the side lane forwards it verbatim — it
+            // is not a session turn the egress ledger tracks, so the incremental treatment does not
+            // apply. Skip, the same way dsh-native skips side dispatches.
             const agentId = typeof e.agent === "string" ? e.agent.trim() : "";
             if (agentId.length > 0 && TITLE_SIDE_AGENTS.has(agentId)) return;
             // The structural type cannot know the runtime shape; opencode
@@ -523,7 +515,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             replaceRequestPayload(e, JSON.stringify(env));
             if (!envelopeStampedSids.has(sid)) {
                 envelopeStampedSids.add(sid);
-                logHostEvent("info", "[native-client]", `[bili-opencode] envelope: switched to x_bili_env (minimal body) — the server pins from the envelope; legacy x-bili-msg-ids header stays inert`);
+                logHostEvent("info", "[native-client]", `[bili-opencode] incremental: forwarding [anchor+delta] (minimal body) — the server anchors from the ledger; legacy x-bili-msg-ids header stays inert`);
             }
         };
 
@@ -739,7 +731,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
 
         const STATIC_TOOL_NAMES = new Set(V2_BILI_TOOLS.map((t) => t.name));
 
-        // #2443: the static list covers only the always-on core. The manifest is the host's authoritative declaration of the CONDITIONAL surface (acp_retrieve while CCR is armed, acp_rule while rules are on); without consulting it a CCR placeholder points at a tool the model can never call. The base is discovered lazily (native bootstrap / per-request routing), so register the delta on first routed request — single-flight, degrading inertly (tools stay unregistered) when the manifest is unreachable.
+        // #2443: the static list covers only the always-on core. The manifest is the host's authoritative declaration of the CONDITIONAL surface (acp_rule while rules are on); without consulting it a conditional tool the model needs may stay unregistered. The base is discovered lazily (native bootstrap / per-request routing), so register the delta on first routed request — single-flight, degrading inertly (tools stay unregistered) when the manifest is unreachable.
         const ensureConditionalTools = (): void => {
             if (state.toolDeltaReady || state.toolDelta !== undefined || pluginDisabled()) return;
             const base = state.proxyBase;
@@ -764,7 +756,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                         // #2443: latch readiness only when the registration
                         // actually settles. A rejected transform previously
                         // left toolDeltaReady=true with the conditional tools
-                        // (acp_retrieve / acp_rule) silently absent until host
+                        // (acp_rule) silently absent until host
                         // restart — no retry, no log (PR #2581 review). Now:
                         // surface the rejection and re-arm the retry cadence
                         // (the outer .finally clears toolDelta, so the next
@@ -785,7 +777,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                     state.toolDeltaRetryAt = undefined;
                 })
                 .catch((err) => {
-                    console.error(`bili: opencode conditional-tool manifest fetch failed (${err instanceof Error ? err.message : String(err)}) — acp_retrieve/acp_rule stay unregistered; will retry on the next routed request (#2656)`);
+                    console.error(`bili: opencode conditional-tool manifest fetch failed (${err instanceof Error ? err.message : String(err)}) — acp_rule stays unregistered; will retry on the next routed request (#2656)`);
                     state.toolDeltaRetryAt = Date.now() + TOOL_DELTA_RETRY_MS;
                 })
                 .finally(() => {

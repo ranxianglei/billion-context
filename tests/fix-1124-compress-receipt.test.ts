@@ -24,7 +24,7 @@ function makeCtx(): Ctx {
         session: {
             id: "fix-1124-receipt",
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -32,7 +32,7 @@ function makeCtx(): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -48,7 +48,7 @@ function seedTurn(ctx: Ctx, turns: Array<[string, string]>): void {
 const LONG_SUMMARY = "summary of a tiny conversation used by the zero-floor control case";
 
 test("#1124: sub-floor conversation gets a conclusive verdict, not retry advice", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello"], ["assistant", "hi there"]]);
     const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: LONG_SUMMARY }] }), ctx).text;
@@ -58,7 +58,7 @@ test("#1124: sub-floor conversation gets a conclusive verdict, not retry advice"
 });
 
 test("#1124: verdict only when NO range can succeed; a viable larger range keeps generic advice", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello"], ["assistant", "hi"], ["user", "x".repeat(6000)]]);
     const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: LONG_SUMMARY }] }), ctx).text;
@@ -68,7 +68,7 @@ test("#1124: verdict only when NO range can succeed; a viable larger range keeps
 });
 
 test("#1124: minCompressRange 0 keeps legacy behavior (tiny compress is not size-rejected)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     ctx.config.compress.minCompressRange = 0;
     seedTurn(ctx, [["user", "hello"], ["assistant", "hi there"]]);

@@ -79,7 +79,7 @@ for (const protocol of ["openai", "google", "anthropic"] as const) {
             upstream.listen(0, "127.0.0.1");
             await once(upstream, "listening");
             const upstreamPort = (upstream.address() as import("node:net").AddressInfo).port;
-            _setStoreForTest(new SessionStore({ enabled: false }));
+            _setStoreForTest(new SessionStore({ enabled: true }));
             setRegistryForTest({});
             const proxy = await startServer({
                 port: 0, host: "127.0.0.1", upstream: "http://127.0.0.1",

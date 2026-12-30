@@ -51,7 +51,7 @@ async function startHarness(routes: ProxyOptions["routes"] | undefined): Promise
     const upstreamPort = (upstream.address() as { port: number }).port;
 
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy: Server = await startServer({
         port: 0,

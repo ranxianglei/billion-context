@@ -12,7 +12,7 @@
  *  - issue 2 (idless-row exemption starved the stamper): the record-layer
  *    stamper keys on the op's rid — an idless row's empty msgid is irrelevant.
  *  - issue 3 (stamped rid vs recorded rid off-by-one): the tag is minted from
- *    the SAME diffEgressView that issued the row's rid — a message's
+ *    the SAME buildFoldOps that issued the row's rid — a message's
  *    lookahead ledgerSeq can never leak into the tag.
  *
  * The system row (sentinel rid 0, raw text bytes, not addressable — the
@@ -27,21 +27,13 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurn,
-    recordEgressGenerationOrphan,
-    stampEgressOpCitations,
-    assertEgressCitationInvariant,
-    EgressInvariantFaultError,
-    LEADING_ACP_TAG_RE,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, stampEgressOpCitations, assertEgressCitationInvariant, EgressInvariantFaultError, isEgressRecordingFault, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
 import { EGRESS_SYSTEM_MSGID, type EgressOp } from "../src/storage/egress-state.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
-import { recordEgressReply } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -76,7 +68,7 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean } = {},
 ): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -85,7 +77,7 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 /** Flow rows for a session, in op order (with bytes). */
 const flowRows = (st: EgressOpLogStore, sid: string) =>
@@ -188,11 +180,23 @@ test("#8856-3: the tag's rid comes from the RECORD diff, never a message's looka
     }
 });
 
-test("#8856-4: separator-shaped rows are tagged like any row", () => {
+test("#8856-4 → #9121: separator-shaped rows never reach the ledger — the record seam refuses them loudly", () => {
     const st = openStore();
     const sid = "s-8856-sep";
-    turn(st, sid, [M("u1", "q"), M("acp_turn_sep_1", "───", "user"), M("a1", "a", "assistant")]);
-    for (const r of stateRows(st, sid).filter((x) => x.rid > 0)) assertRowTagged(r, "sep");
+    // #9121 (owner ruling 2026-12-22): turn separators are OUTBOUND-ONLY
+    // ordering markers (src/turn-separator.ts). Booking one into the flow
+    // re-minted the same positional id (acp_turn_sep_1) under a fresh rid
+    // every turn — the rid-inflation / #9029-collision / ts-drift class.
+    // This test's OLD premise ("separator rows tag like any row") encoded
+    // that bug; the record seam now refuses separator rows before any write
+    // (rule 0 — loud fault, nothing booked). The tagging generality it used
+    // to pin stays covered by #8856-3/-6 (drift ledgerSeq, empty text).
+    assert.throws(
+        () => turn(st, sid, [M("u1", "q"), M("acp_turn_sep_1", "───", "user"), M("a1", "a", "assistant")]),
+        (err: unknown) => err instanceof EgressInvariantFaultError && /turn separator row acp_turn_sep_1 reached the flow writer/.test(String(err)),
+        "the guard names the offending row and the contract it broke",
+    );
+    assert.deepEqual(flowRows(st, sid), [], "the refused turn wrote NOTHING — not even the system row");
 });
 
 test("#8856-5: the system row (sentinel rid 0) is exempt — raw bytes, no tag, no fault", () => {
@@ -360,54 +364,6 @@ test("#8856-14: a tool-call row is EXEMPT — its text IS the wire arguments; a 
 });
 
 // ── owner-assertion PROPAGATION (review P1-1): the fault must reach the wire ──
-
-test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethrow) and is error-logged — never swallowed as a warn", () => {
-    const st = openStore();
-    const sid = "s-8856-rethrow";
-    turn(st, sid, [M("r1", "question")]);
-    // Spy store: every method inherited from the real store, but the append
-    // throws the owner's fault — standing in for a stamped-rows assertion trip
-    // inside recordEgressTurn (the last line before the wire).
-    const spy = Object.create(st) as EgressOpLogStore;
-    spy.egressAppendTurn = () => {
-        throw new EgressInvariantFaultError("simulated: a flow row's bytes carry no acp tag");
-    };
-    const lines: Array<[string, string]> = [];
-    const log = (level: string, msg: string) => { lines.push([level, msg]); };
-    const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
-    assert.throws(
-        () => recordEgressReply(sid, reply, log, spy),
-        EgressInvariantFaultError,
-        "the fault must reach the caller: recordEgressReply is the reply path's last line, and a swallowed assertion is exactly what the owner forbade (issue #8856: 任何一个不成立直接报错)",
-    );
-    assert.ok(
-        lines.some(([level, msg]) => level === "error" && msg.includes("citation-tag assertion")),
-        `an error line names the fault before it flies (observability must not regress): ${JSON.stringify(lines)}`,
-    );
-    assert.ok(
-        !lines.some(([level]) => level === "warn"),
-        `no degraded warn on the fault path: ${JSON.stringify(lines)}`,
-    );
-});
-
-test("#8856-16: a NON-assertion append failure still degrades to warn + false (best-effort contract kept; only the owner's assertion is hard)", () => {
-    const st = openStore();
-    const sid = "s-8856-degrade";
-    turn(st, sid, [M("r1", "question")]);
-    const spy = Object.create(st) as EgressOpLogStore;
-    spy.egressAppendTurn = () => {
-        throw new Error("simulated: concurrent write");
-    };
-    const lines: Array<[string, string]> = [];
-    const log = (level: string, msg: string) => { lines.push([level, msg]); };
-    const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
-    const ok = recordEgressReply(sid, reply, log, spy);
-    assert.equal(ok, false, "best-effort: a non-assertion failure returns false, the response is never blocked by bookkeeping");
-    assert.ok(
-        lines.some(([level, msg]) => level === "warn" && msg.includes("reply record skipped")),
-        `a warn line explains the skip: ${JSON.stringify(lines)}`,
-    );
-});
 
 test("#8856-17: capture-path (reply.save()) invariant fault is error-logged and rethrown — never a silent skip (review A P1-1)", () => {
     const st = openStore();

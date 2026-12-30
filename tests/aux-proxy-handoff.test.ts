@@ -43,7 +43,7 @@ async function healthOf(patch: Partial<ProxyOptions>): Promise<HealthWire> {
     const prevData = process.env.XDG_DATA_HOME;
     process.env.XDG_STATE_HOME = tmpRoot;
     process.env.XDG_DATA_HOME = path.join(tmpRoot, "data");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

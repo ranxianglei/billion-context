@@ -33,6 +33,7 @@ import { SqliteBackend } from "../src/storage/backend.ts";
 import { renderSessionJsonlFromTables } from "../src/export.ts";
 import { rebuildCoreForExport } from "../src/storage/egress-serve.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
 
 function openStore(dir: string): InstanceType<typeof SessionStore> {
@@ -104,11 +105,11 @@ test("#8453: an egress-only session exports its conversation from the op log (no
             title: "eg export", hostTitle: null, namespace: "proxy", origin: null,
             createdAt: 1_000_000, updatedAt: 1_000_000, metaJson: "{}", metadataJson: "{}",
         });
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: st, sessionId: sid, prev: undefined,
             conversation: [coreMsg("u0", "user", "hello"), coreMsg("a0", "assistant", "hi")],
             systemText: "sys", nowMs: 1_000_000,
-        });
+        }));
 
         // `bili export` opens its OWN backend from index.db (export.ts
         // openBackend("sqlite", index)) — mirror that: close the live store's
@@ -124,7 +125,7 @@ test("#8453: an egress-only session exports its conversation from the op log (no
         const egress = await backend.getEgressExportMessages?.(sid);
         assert.ok(egress && egress.length === 2, "getEgressExportMessages returns both conversation messages");
 
-        const lines = parseLines(await renderSessionJsonlFromTables(backend, sid, false));
+        const lines = parseLines(await renderSessionJsonlFromTables(backend, sid));
         assert.equal(lines[0]!.type, "session");
         assert.equal(lines[0]!.sessionId, sid);
         const msgs = lines.filter((l) => l.type === "message");

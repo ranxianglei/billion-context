@@ -25,7 +25,7 @@ function makeSession(id: string): Session {
     return {
         id,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0 , retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0 },
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -33,7 +33,7 @@ function makeSession(id: string): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 
@@ -128,7 +128,6 @@ test("#660: responses loop — provider usage forwarded verbatim (internal ledge
         { model: "m", input: [] },
         { url: "https://upstream.test/v1/responses", headers: { authorization: "Bearer t" } },
         createResponsesAdapter(),
-        "",
     )) {
         chunks.push(chunk);
     }
@@ -354,7 +353,7 @@ test("#408: persist — flat v1 negative lastInputTokens clamps to 0 on load", a
 });
 
 test("#408/#660: prepareOpenai — post-fold provider usage reaches the host verbatim", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstreamBodies: string[] = [];
     const relay = http.createServer((req, res) => {
@@ -464,7 +463,7 @@ mitm: { enabled: false, domains: [] },
 });
 
 test("#590: pi plugin mode reports folded usage verbatim", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const upstreamBodies: string[] = [];
@@ -591,7 +590,7 @@ mitm: { enabled: false, domains: [] },
 test("#623: omp plugin mode reports folded usage verbatim", async () => {
     // Mirrors the #590 pi e2e, binding the session as omp; reusing the proven
     // pi fixture guarantees a real fold (not a vacuous pass).
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const upstreamBodies: string[] = [];
@@ -783,7 +782,7 @@ async function withZCodeHarness(fn: (h: { proxy: http.Server; upstream: http.Ser
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({
@@ -929,7 +928,7 @@ async function withCodexHarness(fn: (h: { proxy: http.Server; upstream: http.Ser
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({
@@ -1166,7 +1165,6 @@ async function drainAnthropicLoop(body: string, id: string): Promise<ReturnType<
         { model: "m", input: [] },
         { url: "https://upstream.test/v1/messages", headers: {} },
         createAnthropicAdapter({ model: "m" }),
-        "",
     )) {
         void chunk;
     }

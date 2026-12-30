@@ -24,23 +24,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import {
-    egressAppendTurn,
-    egressFlowWalkBack,
-    egressMaterializeState,
-    egressStateAt,
-    egressStateRead,
-    egressStateView,
-    type EgressOp,
-} from "../src/storage/egress-state.ts";
-import { EGRESS_SYSTEM_MSGID, buildEgressViewRows, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { egressAppendTurn, egressStateRead, egressStateView, type EgressOp } from "../src/storage/egress-state.ts";
+import { EGRESS_SYSTEM_MSGID, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-record-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
 
 interface Harness {
     db: ReturnType<typeof openSqliteDatabase>["db"];
@@ -55,14 +49,7 @@ function open(): Harness {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(b.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -126,7 +113,7 @@ test("round-trip: a multi-part turn stores N rows under one element msgid and re
     try {
         const S = "sess-rt";
         const cores = [M("m1", "part-a"), M("m1#p1", "part-b"), M("m1#p2", "part-c")];
-        const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: cores, systemText: undefined, nowMs: 1000 });
+        const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: cores, systemText: undefined, nowMs: 1000 }));
         // The op-log column msgid is the ELEMENT id for all three parts
         // (shared), while the RECORDED bytes keep each core's #pN id.
         assert.deepEqual(view.map((r) => r.msgid), ["m1", "m1", "m1"], "stored msgid is the shared element id");
@@ -147,14 +134,14 @@ test("recording: turn1 = full +I batch; turn2 tail append = exactly one +I", () 
     try {
         const S = "sess-r1";
         const t1 = [M("a", TAG(1) + "one"), M("b", TAG(2) + "two", "assistant")];
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: t1, systemText: "SYS", nowMs: 1000 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: t1, systemText: "SYS", nowMs: 1000 }));
         assert.equal(view.length, 3);
         let rows = H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(S) as { c: number };
         assert.equal(rows.c, 3, "flow has one +I row per view row");
         assert.equal(view.every((r) => typeof r.rid === "number" && r.rid >= 0), true, "every row carries its rid (the sole number; the system row is sentinel 0)");
 
         const t2 = [t1[0], t1[1], M("c", TAG(3) + "three")];
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: t2, systemText: "SYS", nowMs: 2000 });
+        view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: t2, systemText: "SYS", nowMs: 2000 }));
         // 2026-11-29 re-cut: the system row is sentinel rid 0; turn1's rows
         // are system=0, a=1, b=2 — the new tail row is 3.
         const added = H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > 3").get(S) as { c: number };
@@ -172,7 +159,7 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
     try {
         const S = "sess-r2";
         const store = H.store;
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2"), M("c", TAG(3) + "3"), M("d", TAG(4) + "4"), M("e", TAG(5) + "5")], systemText: "SYS", nowMs: 1000 });
+        let view = recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2"), M("c", TAG(3) + "3"), M("d", TAG(4) + "4"), M("e", TAG(5) + "5")], systemText: "SYS", nowMs: 1000 }));
         // fold: b..d replaced by one summary row
         const folded = [M("a", TAG(1) + "1"), M("acp_summary_9", "…", "assistant"), M("e", TAG(5) + "5")];
         // read the op list through the store: the -D physically deletes the
@@ -186,7 +173,7 @@ test("recording: fold shape = -D range + +I summary, state rows physically delet
                 return store.egressAppendTurn(sid, ops, baseSeq, nowMs);
             },
         };
-        view = recordEgressTurn({ store: spy, sessionId: S, prev: view, conversation: folded, systemText: "SYS", nowMs: 2000, fold: true });
+        view = recordEgressTurn(planEgressTurn({ store: spy, sessionId: S, prev: view, conversation: folded, systemText: "SYS", nowMs: 2000, fold: true }));
         const ops = batches[0];
         assert.ok(ops !== undefined && ops.length > 0, "the fold was recorded");
         const types = ops.map((o) => o.type);
@@ -211,11 +198,11 @@ test("recording: content edit of one row produces U (ruling 2026-12-18: a diff-p
     try {
         const S = "sess-r3";
         const store = H.store;
-        const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 1000 });
+        const view = recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 1000 }));
         // turn 2 edits row b's bytes. b carries TAG(2) so it binds to itself by rid;
         // the bytes differ, so the diff emits a U — and under ruling ① that U is
         // WRITTEN to the flow table (the 2026-12-16 unconditional drop is gone).
-        recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2-edited", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 2000 });
+        recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2-edited", "assistant"), M("c", TAG(3) + "3")], systemText: "SYS", nowMs: 2000 }));
         const uRows = H.db.prepare("SELECT rid, bytes FROM egress_flow WHERE session_id = ? AND row_type = 'U'").all(S) as { rid: number | null; bytes: string | null }[];
         assert.equal(uRows.length, 1, "the edit produced exactly one U row (ruling ①: a diff-produced U is written, not dropped)");
         assert.equal(uRows[0]!.rid, 2, "the U carries the edited row's rid (b = second message = rid 2)");
@@ -230,12 +217,12 @@ test("record-only: wire id re-minted onto a different (role,type) → fresh I un
     try {
         const S = "sess-remint-ro";
         const store = H.store;
-        const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a1", "the tool result", "tool")], systemText: "SYS", nowMs: 1000 });
+        const view = recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a1", "the tool result", "tool")], systemText: "SYS", nowMs: 1000 }));
         // rid-only: an untagged row carries no rid identity, so a re-minted copy does
         // not bind to the old row — it enters as a fresh I. #8908 retired the
         // normal-path D: the old row is LEFT in the append-only flow (no D) and the
         // new copy enters as I. (The armed twin still 400s via the restored U check.)
-        recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a1", "a brand-new assistant message", "assistant")], systemText: "SYS", nowMs: 2000 });
+        recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a1", "a brand-new assistant message", "assistant")], systemText: "SYS", nowMs: 2000 }));
         const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
         assert.equal(uCount, 0, "no U row — the re-mint enters fresh instead of updating");
         const dCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { c: number }).c;
@@ -259,8 +246,8 @@ test("record-only: identity-less (\"\") rows carry no rid identity → a resend 
         // plane — the empty marker is the production idless identity.)
         const textA = { id: "", role: "assistant", contentType: "text", text: "aaa" };
         const textB = { id: "", role: "assistant", contentType: "text", text: "bbb" };
-        const view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB], systemText: "SYS", nowMs: 1000 });
-        recordEgressTurn({ store, sessionId: S, prev: view, conversation: [textA, textB], systemText: "SYS", nowMs: 2000 });
+        const view = recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: undefined, conversation: [textA, textB], systemText: "SYS", nowMs: 1000 }));
+        recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: view, conversation: [textA, textB], systemText: "SYS", nowMs: 2000 }));
         const uCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'U'").get(S) as { c: number }).c;
         assert.equal(uCount, 0, "no U — idless rows enter fresh, they do not update");
         const dCount = (H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND row_type = 'D'").get(S) as { c: number }).c;
@@ -274,11 +261,11 @@ test("recording: nudge-shaped churn is EXCLUDED (ephemeral rows never recorded)"
     try {
         const S = "sess-r4";
         const store = H.store;
-        let view = recordEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant")], systemText: "SYS", nowMs: 1000 });
+        let view = recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: undefined, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant")], systemText: "SYS", nowMs: 1000 }));
         // the prepare layer passes processedMessages (kernel view) — the
         // nudge is appended AFTER this seam by design, so it is structurally
         // absent; pin that the recorder's contract is the kernel view shape:
-        view = recordEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant")], systemText: "SYS", nowMs: 2000 });
+        view = recordEgressTurn(planEgressTurn({ store, sessionId: S, prev: view, conversation: [M("a", TAG(1) + "1"), M("b", TAG(2) + "2", "assistant")], systemText: "SYS", nowMs: 2000 }));
         const added = H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ? AND op_seq > 3").get(S) as { c: number };
         assert.equal(added.c, 0, "identical view → zero ops");
     } finally {
@@ -291,30 +278,27 @@ test("recording: rids are dense, one-shot, and never re-issued — kernel citati
     try {
         const S = "sess-rcite";
         // turn 1: three messages → the system row takes sentinel rid 0 and
-        // the messages the fresh rids (1,2,3). A refs ledger may still be
-        // passed by callers (the argument survives as a no-op marker), but it
-        // has NO effect: rows are allocated densely, never onto citations.
+        // the messages the fresh rids (1,2,3). (The dead `refMap` argument is
+        // gone with #9609 — it never had any effect: rows are allocated
+        // densely, never onto citations.)
         const t1 = [M("a", TAG(1) + "one"), M("p1", TAG(2) + "two", "assistant"), M("p2", TAG(3) + "three")];
-        let view = recordEgressTurn({
+        let view = recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S, prev: undefined, conversation: t1, systemText: "SYS", nowMs: 1000,
-            refMap: { byRaw: { a: "m00002", p1: "BLOCKED", p2: "BLOCKED" } },
-        });
+        }));
         assert.deepEqual(view.map((r) => r.rid), [0, 1, 2, 3], "system sentinel 0 + three messages = rids 1..3, dense, no citations");
         // turn 2: a fresh reply is appended — it takes the next rid (5),
         // regardless of what the kernel ledger calls it
         const t2 = [M("a", TAG(1) + "one"), M("p1", TAG(2) + "two", "assistant"), M("p2", TAG(3) + "three"), M("r", TAG(4) + "four", "assistant")];
-        view = recordEgressTurn({
+        view = recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S, prev: view, conversation: t2, systemText: "SYS", nowMs: 2000,
-            refMap: { byRaw: { a: "m00002", p1: "BLOCKED", p2: "BLOCKED", r: "m00003" } },
-        });
+        }));
         const byMsg = new Map(view.map((r) => [r.msgid, r.rid]));
         assert.equal(byMsg.get("r"), 4, "the fresh row takes the next fresh rid — no citation, no re-homing");
         assert.equal(byMsg.get("a"), 1, "existing rows keep their rids");
         // turn 3: no view change → zero ops, no rid churn
-        view = recordEgressTurn({
+        view = recordEgressTurn(planEgressTurn({
             store: H.store, sessionId: S, prev: view, conversation: t2.map((m) => m), systemText: "SYS", nowMs: 3000,
-            refMap: { byRaw: { a: "m00005", p1: "m00006", p2: "m00007", r: "m00008" } },
-        });
+        }));
         const byMsg3 = new Map(view.map((r) => [r.msgid, r.rid]));
         assert.equal(byMsg3.get("a"), 1, "a changed citation never moves a row's rid");
         assert.equal((H.db.prepare("SELECT COUNT(*) AS c FROM egress_flow WHERE session_id = ?").get(S) as { c: number }).c, 5, "turn 1's 4 +I rows + turn 2's one +I; turn 3 wrote nothing");

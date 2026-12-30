@@ -10,7 +10,7 @@ import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { ensureUserTail, TRAILING_ASSISTANT_NUDGE } from "../src/server/prepare-anthropic.ts";
+import { ensureUserTail, TRAILING_ASSISTANT_NUDGE } from "../src/server/lane-converters.ts";
 
 // #5604 (second mechanism): a preflight overflow fold can take the trailing
 // tool pair (here a `Read` listed in neverPreserveRecentTools, the same shape
@@ -75,7 +75,7 @@ test("#5604 e2e: preflight fold of the trailing Read pair never sends an outboun
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

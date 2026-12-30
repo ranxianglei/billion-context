@@ -48,9 +48,8 @@ function streamOf(chunks: string[]): ReadableStream<Uint8Array> {
 function makeSession(id: string): Session {
     return {
         id, meta: {}, metadata: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, contextTokens: 0, lastInputTokens: 0, compressCreditTokens: 0,
-            retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
-        state: createInitialState(), createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false, pendingRetrievals: [],
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, contextTokens: 0, lastInputTokens: 0, compressCreditTokens: 0 },
+        state: createInitialState(), createdAt: Date.now(), lastSeen: Date.now(), blockContents: new Map(), inFlight: 0, persisted: false,
     } as unknown as Session;
 }
 
@@ -58,7 +57,7 @@ function sinkRes(): import("node:http").ServerResponse {
     return { write: () => true, end() {}, once() {}, destroyed: false, writableEnded: false } as unknown as import("node:http").ServerResponse;
 }
 
-beforeEach(() => _setStoreForTest(new SessionStore({ enabled: false })));
+beforeEach(() => _setStoreForTest(new SessionStore({ enabled: true })));
 
 test("plugin lane: an advisor reply sets the context to the last executor call, and bills the sum", async () => {
     const s = makeSession("advisor-plugin");
@@ -79,7 +78,7 @@ test("plugin lane: a one-call reply is unchanged", async () => {
 test("proxy loop: an advisor reply sets the context to the last executor call", async () => {
     const body = { model: "claude", messages: [], stream: true, max_tokens: 10 };
     const ctx = { core: createCore(), config: { modelContextLimit: 400000 } as Config, messages: [] as CoreMessage[], session: makeSession("advisor-loop"), log: () => {} };
-    for await (const _ of runCompressLoop(streamOf([start, delta(ADVISOR_USAGE), stop]), ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body), buildCompressSystemPrompt())) { /* drain */ }
+    for await (const _ of runCompressLoop(streamOf([start, delta(ADVISOR_USAGE), stop]), ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body))) { /* drain */ }
     assert.equal(ctx.session.stats.lastInputTokens, LAST_CALL_CONTEXT);
     assert.equal(ctx.session.stats.inputTokens, BILLED);
 });

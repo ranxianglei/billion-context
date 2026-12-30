@@ -139,7 +139,7 @@ function startMockChatRelay(state: RelayState): http.Server {
 type Item = { type: "message"; role: string; content: Array<{ type: string; text: string }> };
 
 test("grow-and-compress keeps upstream context bounded while client history grows", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressCalls: 0, lastDemandBytes: Infinity, sinceDemand: 99, failedCompressions: 0 };
     const relay = startMockChatRelay(state);

@@ -11,7 +11,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetForTest as resetRegistryForTest } from "../src/registry.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "SUMMARY: keep the task goal, exact acceptance criteria and next step; the repeated filler output is disposable.";
 

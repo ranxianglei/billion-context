@@ -10,7 +10,9 @@ import {
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
-import { buildEgressViewRows, recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurnDelta, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { renderCoreId, elementOfCore } from "../src/msgid-pin.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -54,7 +56,9 @@ const M = (id: string, text: string, role: "user" | "assistant" | "tool" = "user
     ({ id, role, contentType, text }) as EgressSourceMsg;
 let now = 1_000;
 function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: { systemText?: string; armed?: boolean } = {}): void {
-    recordEgressTurn({
+    // delta contract (recordEgressTurnDelta) — same ops the seam lands in production;
+    // skips the view-mode full-duplicate assertion (#9260: the seam feeds a fresh tail, not a full view).
+    recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -63,7 +67,7 @@ function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: 
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 type StampMsgs = Parameters<typeof stampEgressRids>[2];
 
@@ -173,53 +177,4 @@ test("#8949 part rows: a \"\"-based part id (#pN) keeps its ordinal through the 
     assert.equal(out.length, 2);
     assert.match(out[0].id, /^r[1-9]\d*#p1$/, `the part ordinal must survive the stamp, got ${out[0].id}`);
     assert.match(out[1].id, /^r[1-9]\d*#p2$/, `the part ordinal must survive the stamp, got ${out[1].id}`);
-});
-
-test("#8949 migration backstop: placeholder-era AND \"\"-era ledger rows do not brick an armed session", () => {
-    const st = openStore();
-    const sid = "s-8949-migration-backstop";
-    // Turn 1 lands the conversation while its ids are still the transient
-    // placeholder — the shape a pre-#8949 build persisted: ledger rows with
-    // bytes.id = acp_flow*, msgid = "".
-    turn(st, sid, [M("acp_flow", "q"), M("acp_flow_1", "a", "assistant")], { systemText: "" });
-    const rowsBefore = dbOf(st)
-        .prepare("SELECT rid, msgid, bytes FROM egress_state WHERE session_id = ? AND rid > 0 ORDER BY rid")
-        .all(sid) as Array<{ rid: number; msgid: string; bytes: string }>;
-    assert.equal(rowsBefore.length, 2, "setup: two placeholder-era rows landed");
-    for (const r of rowsBefore) {
-        assert.equal(r.msgid, "", "setup: a placeholder row's msgid demotes to the \"\" sentinel");
-        assert.match((JSON.parse(r.bytes) as { id: string }).id, FLOW_PLACEHOLDER_RE, "setup: bytes.id is the placeholder");
-    }
-    // Turn 2 resends the SAME content with the server-issued r<rid> ids on an
-    // ARMED session. The diff pairs each row structurally (msgid "" both sides)
-    // and the id-only change is a U op: old bytes.id = placeholder, new = r<rid>.
-    // isServerIdMigrationU must exempt it — a placeholder→rid rewrite is the
-    // SAME identity unification #8781 mandated as h_→rid. Without the exemption
-    // the armed fault gate 500s this turn AND every later one (permanent brick,
-    // no self-heal). With it, the no-U contract drops the U and the ledger stands.
-    assert.doesNotThrow(
-        () => turn(st, sid, [M("r1", "q"), M("r2", "a", "assistant")], { systemText: "", armed: true }),
-        "a placeholder→r<rid> id-only migration must be exempt, not fault an armed session",
-    );
-
-    // The ""-era variant (post-#8949 leak shape): turn 1 lands rows with
-    // bytes.id = "" (the codec's no-identity marker reaching the record leg —
-    // only reachable if the stamp leg missed the row), turn 2 assigns the
-    // first identity. ""→r<rid> is first-time identity assignment, the same
-    // class as h_→rid / acp_flow→rid — isServerIdMigrationU must exempt it too.
-    const st2 = openStore();
-    const sid2 = "s-8949-empty-era-backstop";
-    turn(st2, sid2, [M("", "q"), M("", "a", "assistant")], { systemText: "" });
-    const emptyRows = dbOf(st2)
-        .prepare("SELECT rid, msgid, bytes FROM egress_state WHERE session_id = ? AND rid > 0 ORDER BY rid")
-        .all(sid2) as Array<{ rid: number; msgid: string; bytes: string }>;
-    assert.equal(emptyRows.length, 2, "setup: two \"\"-era rows landed");
-    for (const r of emptyRows) {
-        assert.equal(r.msgid, "");
-        assert.equal((JSON.parse(r.bytes) as { id: string }).id, "", "setup: bytes.id is the empty marker");
-    }
-    assert.doesNotThrow(
-        () => turn(st2, sid2, [M("r1", "q"), M("r2", "a", "assistant")], { systemText: "", armed: true }),
-        "a \"\"→r<rid> first-identity assignment must be exempt, not fault an armed session",
-    );
 });

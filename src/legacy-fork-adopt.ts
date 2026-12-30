@@ -162,8 +162,6 @@ function applyAdoptedLegacyLane(
     target.lastMessagesFolded = source.lastMessagesFolded;
     target.pluginSnapshot = source.pluginSnapshot;
     target.decompositionLog = source.decompositionLog;
-    target.contentStore = source.contentStore;
-    if (source.contentStore) target.contentStoreDirty = true;
 
     // Keep requests monotonic against the raw key (bumping by 1 if nextBlockId would otherwise trail) so staleDiskPayload accepts the adopted save.
     target.stats = { ...source.stats };
@@ -190,10 +188,8 @@ function applyAdoptedLegacyLane(
     target.lastSeen = Date.now();
     target.persistedSavedAt = undefined;
     target.restored = false;
-    target.ccrReconcilePending = true;
     target.transient = undefined;
     target.lastCompress = undefined;
-    target.pendingRetrievals = [];
 }
 
 /** Core cold-load check for orphaned pre-#7525 legacy fork lanes (#8206).

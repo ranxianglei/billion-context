@@ -36,7 +36,6 @@ import {
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
-import { evaluateRefold } from "./refold.js";
 import { segmentGroups } from "./segment.js";
 import {
   projectUnit,
@@ -112,7 +111,7 @@ export function computeProtectedRefs(
     )
       continue;
     const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref || ref === "BLOCKED") continue;
+    if (!ref) continue;
     visible.push({ ref, tokens: countMessageTokens(msg, countTokens) });
   }
 
@@ -149,7 +148,7 @@ export function computeProtectedRefs(
     const anchor = lastUserAnchor(messages, covered, config);
     if (anchor) {
       const ref = state.messageRefs.byRaw[anchor.id];
-      if (ref && ref !== "BLOCKED") result.add(ref);
+      if (ref) result.add(ref);
     }
   }
 
@@ -163,7 +162,7 @@ export function computeProtectedRefs(
     const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
     for (const id of anchors) {
       const ref = state.messageRefs.byRaw[id];
-      if (ref && ref !== "BLOCKED") result.add(ref);
+      if (ref) result.add(ref);
     }
   }
 
@@ -179,7 +178,7 @@ export function computeProtectedRefs(
     const msgByRef = new Map<string, CoreMessage>();
     for (const m of messages) {
       const ref = m.id ? state.messageRefs.byRaw[m.id] : undefined;
-      if (ref && ref !== "BLOCKED") msgByRef.set(ref, m);
+      if (ref) msgByRef.set(ref, m);
     }
     const callRefByToolCallId = new Map<string, string>();
     const resultRefByToolCallId = new Map<string, string>();
@@ -187,7 +186,7 @@ export function computeProtectedRefs(
       if (!m.id || typeof m.toolCallId !== "string") continue;
       if (isSyntheticOrPruned(m, covered)) continue;
       const ref = state.messageRefs.byRaw[m.id];
-      if (!ref || ref === "BLOCKED") continue;
+      if (!ref) continue;
       if (m.contentType === "tool-call") callRefByToolCallId.set(m.toolCallId, ref);
       else if (m.contentType === "tool-result") resultRefByToolCallId.set(m.toolCallId, ref);
     }
@@ -374,7 +373,7 @@ export function buildCompressibleRanges(
   for (const msg of messages) {
     msgIndex++;
     const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref || ref === "BLOCKED") {
+    if (!ref) {
       // No ref = no slot in the ref map: mergeRangesToThreshold sees an index
       // hole here even though no skip flag fires. Record it as a hard gap so
       // bridging never spans an unrefed message (its foldability is untested).
@@ -856,25 +855,20 @@ export function screenRecommendedUnits(
       );
       return false;
     }
-    // #3371: the apply lane's livelock guard (compress.ts, pi#199) throws on
-    // a message-ref range that owns nothing new and only consumes active
-    // block(s) — UNLESS the shared refold verdict (evaluateRefold) classifies
-    // it a genuine in-place refold (#398: every in-span block restored-inline
-    // with a fully restored ancestor chain). Screen that exact shape through
-    // the SAME evaluateRefold (refold.ts — extracted from compress.ts for
-    // this) so an advertised unit can never be a guaranteed apply-time
-    // throw; real refolds stay advertised. Block-boundary units (bN..bM,
-    // promote/merge) take apply's explicit block route and are exempt, same
-    // as the apply-side guard.
+    // #3371: the apply lane's livelock guard (compress.ts, pi#199) returns a
+    // no-op receipt for a message-ref range that owns nothing new and only
+    // consumes active block(s) — a guaranteed fold-nothing. Screen that exact
+    // shape out so an advertised unit can never be a guaranteed apply-time
+    // no-op. Block-boundary units (bN..bM, promote/merge) take apply's
+    // explicit block route and are exempt, same as the apply-side guard.
     if (
       projection.filteredIds.length === 0 &&
       projection.consumedBlockIds.length > 0 &&
-      !projection.isBlockBoundary &&
-      evaluateRefold(state, unit).kind !== "refold"
+      !projection.isBlockBoundary
     ) {
       warnScreenDrop(
         warn,
-        `dropped unit ${unit.startRef}..${unit.endRef}: consumes only active block(s), not a refold`,
+        `dropped unit ${unit.startRef}..${unit.endRef}: consumes only active block(s)`,
       );
       return false;
     }

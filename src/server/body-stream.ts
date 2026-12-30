@@ -8,7 +8,7 @@
 //      DECOMPRESSED bytes in an OFF-HEAP Buffer (node Buffer = external memory,
 //      never the V8 heap, never a temp file — the resident-bytes trade the
 //      operator accepted over SSD wear for zstd-class bodies),
-//   2. runs byte-level mirrors of the legacy scanners (span scan, res-tag scan,
+//   2. runs byte-level mirrors of the legacy scanners (span scan, anchor scan,
 //      image probe, artifact-seed) IN THE SAME PASS over the decompressed stream —
 //      each an exact mirror proved by fuzz tests in tests/body-stream.test.ts,
 //   3. at EOF runs the rid-anchored probe (probeFromScan) over the scanned view:
@@ -27,23 +27,26 @@ import { createHash } from "node:crypto";
 import { createGunzip, createBrotliDecompress } from "node:zlib";
 import { promises, Transform, Writable } from "node:stream";
 import type { IncomingMessage, OutgoingHttpHeaders } from "node:http";
-import { refToIndex } from "acp-kernel";
+import {
+    ANCHOR_ATTR_RE,
+    ANCHOR_CLOSE,
+    ANCHOR_CLOSE_LEN,
+    ANCHOR_OPEN,
+    ANCHOR_OPEN_LEN,
+    type AnchorTag,
+} from "./egress-anchor.js";
 import {
     probeFromScan,
     DiscardedBodyError,
-    RES_DIR_ATTR_RE,
-    INCR_MIN_BODY_BYTES,
     incrArrayKey,
     type IncrBodySource,
     type IncrGate,
     type IncrProbeHit,
     type IncrProbeResult,
     type ProbeScanView,
-    type ResTag,
 } from "./egress-incremental.js";
 import type { WireProtocol } from "../util.js";
 import { BILI_PLUGIN_BYPASS_HEADER, BILI_PASSTHROUGH_HEADER } from "../util.js";
-import { clientConversationHeader } from "../session-id.js";
 import { isAuxiliarySidecarByHeaders } from "./side-request.js";
 import { BodyTooLargeError, isCountTokensRequest, headerValue } from "../server.js";
 import { BILI_HOP_HEADER } from "./context-window.js";
@@ -422,46 +425,38 @@ class ByteKMP {
 }
 
 // ---------------------------------------------------------------------------
-// StreamTagScanner — feed-time mirror of egress-incremental.ts scanResTags.
+// StreamTagScanner - feed-time scanner for the wire anchor (#9054 follow-up).
 //
-// scanResTags records a tag when `<acp` (a) sits at idx>0, (b) is immediately
-// preceded by an UNESCAPED `"` (the value-start quote — isUnescapedQuote counts
-// the backslash run before it), (c) the attrs up to the first `>` match
-// RES_DIR_ATTR_RE, and (d) a `</acp>` within 32 bytes supplies a valid rid.
+// The res-tag scan this class used to mirror is RETIRED (rule 0, no fallback):
+// the wire anchor is the ONE cut marker. Every <bili-anchor occurrence is a
+// candidate offset; the anchor rides at the END of a text value, after the
+// reply's content, so it never starts a JSON string - NO value-start condition
+// (unlike the old res-tag scan, which needed unescaped-quote tracking).
 //
-// The feed pass reproduces (a)+(b) exactly: a KMP for `<acp` plus a running
-// backslash-run / last-quote tracker (quoteUnescaped = backslashRun%2===0 at the
-// quote). Conditions (c)+(d) need the bytes AFTER the candidate, which arrive in
-// later chunks — so the feed only records value-start candidate offsets, and
-// resolveTags() re-reads each candidate's window from the off-heap decompressed
-// Buffer at EOF and runs the EXACT legacy attrs/ref logic on it. Real ACP tags
-// are <200 bytes; the 8 KiB resolve window covers every non-adversarial tag. A
-// window-limited candidate that cannot be fully resolved makes the resolver FAIL
-// CLOSED (null => probe view nulled => legacy path) rather than silently skipping
-// it (Reviewer B #1: a skipped res tag could let a stale/ambiguous anchor arm).
+// Conditions on the candidate's attrs/rid need the bytes AFTER it, which arrive
+// in later chunks - so the feed only records candidate offsets, and
+// resolveLastAnchor() re-reads the LAST candidate's window from the off-heap
+// decompressed Buffer at EOF. Real anchors are <200 bytes; the 8 KiB resolve
+// window covers every non-adversarial one. A window-limited candidate that
+// cannot be fully resolved makes the resolver FAIL CLOSED (null => probe view
+// nulled => legacy path) rather than silently skipping it.
 // ---------------------------------------------------------------------------
 
 export class StreamTagScanner {
-    private readonly kmp = new ByteKMP("<acp");
-    private bsRun = 0;
-    private quotePos = -1;
-    private quoteUnescaped = false;
-    readonly candidates: number[] = [];
+    // #9054 follow-up: the wire anchor is the ONE cut marker - res-tag scanning
+    // is RETIRED (rule 0, no fallback). Every <bili-anchor occurrence is a
+    // candidate. The anchor rides at the END of a text value, after the reply's
+    // content, so it never starts a JSON string - NO value-start condition.
+    // Resolution happens once at EOF on the LAST candidate only
+    // (resolveLastAnchor): the probe's anchor choice is the body's last anchor,
+    // and the discard controller's slide keys off the same candidate stream.
+    private readonly anchorKmp = new ByteKMP(ANCHOR_OPEN);
+    readonly anchorCandidates: number[] = [];
 
     feed(chunk: Buffer, baseAbs: number): void {
         for (let i = 0; i < chunk.length; i++) {
-            const b = chunk[i];
             const pos = baseAbs + i;
-            if (b === 92) {
-                this.bsRun++;
-            } else {
-                if (b === 34) { this.quoteUnescaped = this.bsRun % 2 === 0; this.quotePos = pos; }
-                this.bsRun = 0;
-            }
-            if (this.kmp.step(b)) {
-                const idx = pos - 3; // offset of the '<' in '<acp'
-                if (idx > 0 && this.quotePos === idx - 1 && this.quoteUnescaped) this.candidates.push(idx);
-            }
+            if (this.anchorKmp.step(chunk[i])) this.anchorCandidates.push(pos - (ANCHOR_OPEN_LEN - 1));
         }
     }
 }
@@ -469,59 +464,50 @@ export class StreamTagScanner {
 const TAG_RESOLVE_WINDOW = 8192;
 
 /**
- * Resolve recorded value-start candidates against the off-heap decompressed
- * Buffer using the EXACT scanResTags attrs/ref logic. `readWindow(off, len)`
- * returns up to len bytes at absolute offset off.
- *
- * Exact for every tag whose `>` and `</acp>` fall inside the window. FAILS
- * CLOSED (Reviewer B #1): a candidate whose attrs/ref cannot be fully read
- * within a WINDOW-LIMITED window (the body continues past it) makes this return
- * null — we cannot prove the candidate is not a res tag, so the caller nulls the
- * probe view and the legacy path handles the body. That closes the fail-open gap
- * where a later res tag beyond the window was silently skipped, letting an
- * earlier (possibly stale or ambiguity-duplicate) tag arm where legacy rejects.
- * A candidate that is definitively not a res tag — fully-readable attrs without
- * dir="res", a ref longer than 32 bytes, an invalid rid, or a window that already
- * covered the whole remainder — is skipped exactly as legacy skips it.
+ * #9036: resolve the LAST anchor candidate — the probe's anchor choice. Same
+ * fail-closed contract (a candidate whose bytes cannot be
+ * fully read within a window-limited window returns null => the caller nulls
+ * the probe view => the legacy full parse handles the body), with one
+ * deliberate difference: only the LAST candidate is ever inspected. The probe
+ * forks at the body's LAST anchor; every earlier anchor is older and can never
+ * be chosen.
+ * The last anchor is minted at reply end (save()), i.e. at the END of the last
+ * server-reply element - exactly the range the discard controller's slide
+ * keeps - so it is always inside the retained window. A null read there means
+ * bytes the invariant says are retained are gone; fail closed rather than guess.
  */
-export function resolveResTags(
+export function resolveLastAnchor(
     candidates: readonly number[],
     decBytes: number,
-    readWindow: (off: number, len: number) => Buffer,
-): ResTag[] | null {
-    const tags: ResTag[] = [];
-    for (const idx of candidates) {
-        const remaining = decBytes - idx;
-        const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
-        if (len <= 0) continue; // candidate at/past EOF (the scanner never records these)
-        const windowLimited = remaining > TAG_RESOLVE_WINDOW; // body continues past the window
-        const win = readWindow(idx, len);
-        if (win.length < len) return null; // short read => can't prove completeness => fail closed
-        const close = win.indexOf(0x3e, 0); // '>'
-        if (close < 0) {
-            // No '>' in the window. If the window covered the whole remainder there
-            // is genuinely no '>' after this candidate (legacy's unbounded scan skips
-            // it too) => deterministically not a tag. If window-limited, the attrs may
-            // extend past the window => can't prove non-res => fail closed.
-            if (!windowLimited) continue;
-            return null;
-        }
-        const attrs = win.subarray(0, close).toString("utf8");
-        if (!RES_DIR_ATTR_RE.test(attrs)) continue; // fully readable, not a res tag (legacy sees the same)
-        const refEnd = win.indexOf(TAG_CLOSE_BYTES, close);
-        if (refEnd < 0) {
-            // dir="res" but no '</acp>' in the window. Same window-limited logic: a
-            // whole-remainder read means legacy skips it too; a window-limited read may
-            // hide a ref just past the window edge (legacy would resolve it) => fail closed.
-            if (!windowLimited) continue;
-            return null;
-        }
-        if (refEnd - close - 1 > 32) continue; // ref readable but too long => legacy skips it too
-        const rid = refToIndex(win.subarray(close + 1, refEnd).toString("utf8"));
-        if (rid === null || rid < 1) continue; // invalid rid => legacy skips it too
-        tags.push({ rid, pos: idx });
+    readWindow: (off: number, len: number) => Buffer | null,
+): AnchorTag[] | null {
+    if (candidates.length === 0) return [];
+    const idx = candidates[candidates.length - 1];
+    const remaining = decBytes - idx;
+    const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
+    if (len <= 0) return null; // candidate at/past EOF — fail closed (the scanner never records these)
+    const windowLimited = remaining > TAG_RESOLVE_WINDOW;
+    const win = readWindow(idx, len);
+    if (win === null || win.length < len) return null; // discarded / short read => can't prove completeness
+    const gt = win.indexOf(0x3e, 0); // '>'
+    if (gt < 0) {
+        // No '>' in the window. Whole-remainder read => definitively not the
+        // rendered anchor form; window-limited => the attrs may extend past it.
+        if (windowLimited) return null;
+        return [];
     }
-    return tags;
+    if (gt - ANCHOR_OPEN_LEN > 64) return []; // rendered attrs are ~24 bytes — foreign fragment
+    const m = ANCHOR_ATTR_RE.exec(win.subarray(ANCHOR_OPEN_LEN, gt).toString("utf8"));
+    if (m === null) return []; // fully readable, not the rendered anchor form
+    const closeAt = gt + 1;
+    if (closeAt + ANCHOR_CLOSE_LEN > win.length) {
+        if (windowLimited) return null;
+        return []; // whole-remainder read: the close tag is genuinely absent
+    }
+    if (win.subarray(closeAt, closeAt + ANCHOR_CLOSE_LEN).toString("utf8") !== ANCHOR_CLOSE) return [];
+    const rid = Number(m[1]);
+    if (rid < 1 || !Number.isSafeInteger(rid)) return [];
+    return [{ rid, pos: idx }];
 }
 
 // ---------------------------------------------------------------------------
@@ -715,9 +701,7 @@ class BufferBodySource implements IncrBodySource {
     }
 }
 
-const TAG_CLOSE_BYTES = Buffer.from("</acp>", "utf8");
-
-// Verdict codes for a tag candidate (parallel arrays with tagScanner.candidates).
+// Verdict codes for an anchor candidate (parallel arrays with tagScanner.anchorCandidates).
 const V_PENDING = 0;
 const V_TAG = 1;
 const V_SKIP = 2;
@@ -729,23 +713,27 @@ const V_BLOCKED = 3;
  * The probe only ever reads: (a) every top-level field value (synth + pck),
  * (b) the openai leading system/developer run (bodySystemText), and (c) the tail
  * window — the anchor element and everything after it. Everything older is dead
- * weight: as res tags emit, a slide advances to the START of the element containing
+ * weight: as anchors emit, a slide advances to the START of the element containing
  * the tag (resolved once that element closes — the probe reads the anchor element
  * and prepare reads tail elements from their starts) and the unpinned chunks below
  * it are dropped (chunk granularity — a crossing chunk stays, so over-retention is
  * at most one chunk).
  *
- * Activation is gated: identity confirmed (conversation header or a completed
- * prompt_cache_key), the decoded size floor (the probe rejects anything smaller —
- * the decoded byte count is authoritative, a lying content-length cannot force
- * activation), no image latch, no x_bili_env field. Until it activates NOTHING is
- * dropped, so every not-armed body keeps today's full-retention behavior.
+ * Activation is gated on ONE thing: an anchor emitted on a server-reply
+ * element (the slide's role gate) — #9633 retired the identity and decoded-size
+ * floors: a body with no server-reply anchor never slides (nothing dropped, full
+ * retention), and a body with one is guaranteed to arm or fail the probe loudly
+ * (the scanners are proven mirrors of the EOF parse), so discarded bytes are
+ * never needed by a full parse. The image latch still stops activation AND
+ * sliding entirely. Until it activates NOTHING is dropped, so every not-armed
+ * body keeps today's full-retention behavior.
  *
- * Tag resolution mirrors resolveResTags EXACTLY (same windows, same verdicts),
- * but per candidate and incrementally: a candidate is decided the moment its
- * window is conclusive, and a window-limited ambiguity (body continued past the
- * 8192-byte window without the tag completing) fails closed to V_BLOCKED, exactly
- * as the EOF-only resolver returns null.
+ * Anchor resolution mirrors resolveLastAnchor's accept/reject decisions EXACTLY
+ * (same windows, same verdicts), but per candidate and incrementally: a
+ * candidate is decided the moment its window is conclusive, and a window-limited
+ * ambiguity (body continued past the 8192-byte window without the anchor
+ * completing) fails closed to V_BLOCKED, exactly as the EOF-only resolver
+ * returns null.
  */
 class DiscardController {
     private chunks: Buffer[] = [];
@@ -753,21 +741,14 @@ class DiscardController {
     private pinned: boolean[] = [];
     private discardedBytes = 0;
     private lastTarget = 0;
-    private decBytes = 0;
 
     private activated = false;
     private stopped = false;   // image latched: never activate, stop sliding
-    private blocked = false;
-    private identityKnown: boolean;
-    private pckKnown = false;
-    private envSeen = false;
 
     private readonly candPos: number[] = [];
     private readonly verdicts: number[] = [];
-    private readonly candRids: number[] = [];
-    private emitted: ResTag[] = [];
     private emitIdx = 0;
-    private lastTagPos = -1;
+    private lastAnchorPos = -1;
 
     private readonly seenFields = new Set<string>();
     private roleChecked = 0;
@@ -776,24 +757,20 @@ class DiscardController {
 
     private readonly arrayKey: string;
     private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
-    private readonly pckCountsAsIdentity: boolean; // google does NOT promote pck (B3#F1)
     private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
 
-    constructor(protocol: WireProtocol, identityHeaderKnown: boolean) {
+    constructor(protocol: WireProtocol) {
         this.arrayKey = incrArrayKey(protocol);
-        this.pinLeading = protocol === "openai";
-        // MAJOR-2: mirror probeFromScan's identity rule exactly — google refuses
-        // prompt_cache_key-alone bodies (B3#F1 cross-conversation collision
-        // guard), so a google body must NEVER activate on pck alone: discarding
-        // bytes for a body the probe categorically will not arm would turn a
-        // master-200 legacy parse into a 4xx.
-        this.pckCountsAsIdentity = protocol !== "google";
+        // responses: the `input[].type === "additional_tools"` preamble items sit
+        // at the head (before the conversation's first message) and carry the
+        // wire's tool declaration channel (#5527) — the egress lane decision
+        // reads them out of the probe, so they must survive the discard.
+        this.pinLeading = protocol === "openai" || protocol === "responses";
         // Reviewer A B1 class 4 / fix (c): only slide onto elements the probe
-        // would accept as an anchor — a res tag quoted inside a user element
+        // would accept as an anchor - an anchor quoted inside a user element
         // (pasted transcripts, side-request context) must never trigger a
         // discard the probe will reject.
         this.serverReplyRole = protocol === "google" ? "model" : "assistant";
-        this.identityKnown = identityHeaderKnown;
     }
 
     get residentBytes(): number {
@@ -851,7 +828,6 @@ class DiscardController {
         this.chunks.push(chunk);
         this.starts.push(absStart);
         this.pinned.push(false);
-        this.decBytes = decBytes;
         this.lastMs = scanner.messageSpans;
 
         // Image latch: before activation => never activate; after => stop sliding
@@ -860,35 +836,20 @@ class DiscardController {
         if (imageProbe.hit) this.stopped = true;
 
         // Completed top-level fields: pin the ones the probe reads (every field
-        // but the conversation array — its bytes live in the element/run region),
-        // and track the identity (pck) / envelope (x_bili_env) signals.
+        // but the conversation array — its bytes live in the element/run region).
         for (const [key, span] of scanner.fieldSpans) {
             if (this.seenFields.has(key)) continue;
             this.seenFields.add(key);
-            // Reviewer A B1 fix (b): an envelope field halts ALL further discard
-            // (activation AND slides). Envelope bodies are rejected by the probe
-            // (fieldSpans.has(x_bili_env)); the x-bili-plugin stream gate keeps
-            // conforming envelope traffic out of this controller, so this only
-            // bounds non-conforming hybrids — limit the damage, fail soft.
-            if (key === "x_bili_env") { this.envSeen = true; this.stopped = true; }
             if (key === this.arrayKey) continue;
             this.pinSpan(span.start, span.end);
-            if (key === "prompt_cache_key") {
-                try {
-                    const raw = this.readRetained(span.start, span.end - span.start);
-                    const v: unknown = raw === null ? undefined : JSON.parse(raw.toString("utf8"));
-                    if (typeof v === "string" && v.trim().length > 0) this.pckKnown = true;
-                } catch { /* undecodable pck: identity stays unconfirmed (the probe rejects it too) */ }
-            }
         }
 
-        // Tag candidates: resolve every conclusively-decidable one (parallel to
-        // tagScanner.candidates — append-only, so indices are stable).
-        const cands = tagScanner.candidates;
+        // Anchor candidates: resolve every conclusively-decidable one (parallel
+        // to tagScanner.anchorCandidates - append-only, so indices are stable).
+        const cands = tagScanner.anchorCandidates;
         while (this.candPos.length < cands.length) {
             this.candPos.push(cands[this.candPos.length]);
             this.verdicts.push(V_PENDING);
-            this.candRids.push(-1);
         }
         for (let i = this.emitIdx; i < cands.length; i++) {
             if (this.verdicts[i] !== V_PENDING) continue;
@@ -897,111 +858,87 @@ class DiscardController {
             const len = Math.min(TAG_RESOLVE_WINDOW, remaining);
             if (len <= 0) continue;
             const win = this.readRetained(pos, len);
-            if (win === null || win.length < len) { this.verdicts[i] = V_BLOCKED; this.blocked = true; break; }
-            const { v, rid } = this.verdictFor(win, remaining, false);
+            if (win === null || win.length < len) { this.verdicts[i] = V_BLOCKED; break; }
+            const v = this.verdictForAnchor(win, remaining);
             this.verdicts[i] = v;
-            if (v === V_TAG) this.candRids[i] = rid;
-            if (v === V_BLOCKED) { this.blocked = true; break; }
+            if (v === V_BLOCKED) break;
         }
 
-        // Emit in candidate order (the probe's anchor = LAST emitted tag; order
-        // must match the legacy pos order).
-        this.emitTags();
-        // Deferred slide: the tag's element may still be open, and both the probe
-        // (anchor role check) and prepare (parseTailElements) read bytes from the
-        // element's START — so the slide target is the element containing the
-        // last emitted tag, resolved only once that element has closed. This
-        // guarantees every byte at or above the target (anchor + tail + any
-        // image marker) stays resident.
-        if (this.lastTagPos >= 0 && !this.stopped) {
-            const sp = this.findElementContaining(this.lastTagPos, scanner);
+        // Emit in candidate order (the slide keys off the LAST resolved anchor;
+        // order must match the legacy pos order).
+        this.emitAnchors();
+        // Deferred slide: the anchor's element may still be open, and both the
+        // probe (anchor role check) and prepare (parseTailElements) read bytes
+        // from the element's START - so the slide target is the element
+        // containing the last resolved anchor, resolved only once that element
+        // has closed. This guarantees every byte at or above the target (anchor
+        // + tail + any image marker) stays resident.
+        if (this.lastAnchorPos >= 0 && !this.stopped) {
+            const sp = this.findElementContaining(this.lastAnchorPos, scanner);
             if (sp !== null) {
-                this.lastTagPos = -1;
+                this.lastAnchorPos = -1;
                 // Reviewer A B1 fix (c): role-gate the slide. The probe anchors on
-                // the LAST res tag and requires that element to be a server reply
-                // (anchorElementIsServerReply). Sliding onto a user element that
-                // merely QUOTES a tag (pasted transcripts, side-request context)
-                // would discard bytes for a body the probe rejects — so only
-                // slide onto elements the probe would accept as an anchor. A
+                // the LAST wire anchor and requires that element to be a server
+                // reply (anchorElementIsServerReply). Sliding onto a user element
+                // that merely QUOTES an anchor (pasted transcripts, side-request
+                // context) would discard bytes for a body the probe rejects - so
+                // only slide onto elements the probe would accept as an anchor. A
                 // skipped slide degrades to full retention (safe: the legacy path
-                // still parses); a later server-reply tag slides normally.
+                // still parses); a later server-reply anchor slides normally.
                 if (this.elementIsServerReply(sp)) {
                     this.maybeActivate();
                     if (this.activated) this.slide(sp.start, scanner);
                 }
             }
-            // Still open: elements close in order — retry on a later chunk.
+            // Still open: elements close in order - retry on a later chunk.
         }
     }
 
-    /** EOF pass: pending candidates get their whole-remainder verdict. Returns
-     *  null when any candidate failed closed (armBlocked => the view is nulled,
-     *  exactly as the EOF-only resolver returning null). */
-    finalizeTags(): ResTag[] | null {
-        if (this.blocked) return null;
-        for (let i = this.emitIdx; i < this.candPos.length; i++) {
-            if (this.verdicts[i] !== V_PENDING) continue;
-            const pos = this.candPos[i];
-            const remaining = this.decBytes - pos;
-            if (remaining <= 0) { this.verdicts[i] = V_SKIP; continue; }
-            const win = this.readRetained(pos, remaining);
-            if (win === null) { this.verdicts[i] = V_BLOCKED; this.blocked = true; break; }
-            const { v, rid } = this.verdictFor(win, remaining, true);
-            this.verdicts[i] = v;
-            if (v === V_TAG) this.candRids[i] = rid;
-            if (v === V_BLOCKED) { this.blocked = true; break; }
-        }
-        this.emitTags();
-        return this.blocked ? null : this.emitted;
-    }
-
-    private emitTags(): void {
+    private emitAnchors(): void {
         while (this.emitIdx < this.candPos.length) {
             const v = this.verdicts[this.emitIdx];
-            if (v === V_PENDING) break; // an unresolved earlier candidate blocks later emissions (slides stay blocked while any candidate is unresolved — safe degradation to full retention)
-            if (v === V_BLOCKED) { this.blocked = true; break; }
-            if (v === V_TAG) {
-                this.emitted.push({ rid: this.candRids[this.emitIdx], pos: this.candPos[this.emitIdx] });
-                this.lastTagPos = this.candPos[this.emitIdx];
-            }
+            if (v === V_PENDING) break; // an unresolved earlier candidate blocks later emissions (slides stay blocked while any candidate is unresolved - safe degradation to full retention)
+            if (v === V_BLOCKED) break;
+            if (v === V_TAG) this.lastAnchorPos = this.candPos[this.emitIdx];
             this.emitIdx++;
         }
     }
 
-    /** The resolveResTags verdict for a candidate window, computed incrementally.
-     *  "final" = EOF (the window is the whole remainder — windowLimited is false).
-     *  Mid-stream with remaining <= TAG_RESOLVE_WINDOW the candidate stays PENDING
-     *  (bytes may still arrive); above it, a window-limited ambiguity fails closed
-     *  (the EOF resolver returns null in exactly this case). */
-    private verdictFor(win: Buffer, remaining: number, final: boolean): { v: number; rid: number } {
-        const close = win.indexOf(0x3e, 0); // '>'
-        if (close < 0) {
-            if (remaining > TAG_RESOLVE_WINDOW) return { v: V_BLOCKED, rid: -1 };
-            return { v: final ? V_SKIP : V_PENDING, rid: -1 };
+    /** The resolveLastAnchor verdict for an anchor candidate window, computed
+     *  incrementally. Mid-stream with remaining <= TAG_RESOLVE_WINDOW the
+     *  candidate stays PENDING (bytes may still arrive); above it, a
+     *  window-limited ambiguity fails closed (the EOF resolver returns null in
+     *  exactly this case). Mirrors resolveLastAnchor's accept/reject decisions.
+     *  Only ever called mid-stream - EOF resolution is resolveLastAnchor's job. */
+    private verdictForAnchor(win: Buffer, remaining: number): number {
+        const gt = win.indexOf(0x3e, 0); // '>'
+        if (gt < 0) {
+            if (remaining > TAG_RESOLVE_WINDOW) return V_BLOCKED;
+            return V_PENDING;
         }
-        const attrs = win.subarray(0, close).toString("utf8");
-        if (!RES_DIR_ATTR_RE.test(attrs)) return { v: V_SKIP, rid: -1 };
-        const refEnd = win.indexOf(TAG_CLOSE_BYTES, close);
-        if (refEnd < 0) {
-            if (remaining > TAG_RESOLVE_WINDOW) return { v: V_BLOCKED, rid: -1 };
-            return { v: final ? V_SKIP : V_PENDING, rid: -1 };
+        if (gt - ANCHOR_OPEN_LEN > 64) return V_SKIP; // rendered attrs are ~24 bytes - foreign fragment
+        const m = ANCHOR_ATTR_RE.exec(win.subarray(ANCHOR_OPEN_LEN, gt).toString("utf8"));
+        if (m === null) return V_SKIP; // fully readable, not the rendered anchor form
+        const closeAt = gt + 1;
+        if (closeAt + ANCHOR_CLOSE_LEN > win.length) {
+            if (remaining > TAG_RESOLVE_WINDOW) return V_BLOCKED;
+            return V_PENDING;
         }
-        if (refEnd - close - 1 > 32) return { v: V_SKIP, rid: -1 };
-        const rid = refToIndex(win.subarray(close + 1, refEnd).toString("utf8"));
-        if (rid === null || rid < 1) return { v: V_SKIP, rid: -1 };
-        return { v: V_TAG, rid };
+        if (win.subarray(closeAt, closeAt + ANCHOR_CLOSE_LEN).toString("utf8") !== ANCHOR_CLOSE) return V_SKIP;
+        const rid = Number(m[1]);
+        if (rid < 1 || !Number.isSafeInteger(rid)) return V_SKIP;
+        return V_TAG;
     }
 
     private maybeActivate(): void {
-        if (this.activated || this.stopped || this.envSeen) return;
-        // Identity: conversation header (known pre-read) or a completed
-        // prompt_cache_key — EXCEPT google, which does not promote pck to
-        // identity (B3#F1; probeFromScan refuses pck-alone google bodies), so
-        // pck never activates there (MAJOR-2). Size floor: the decoded byte
-        // count is authoritative — a body the probe would reject for size never
-        // activates (no 4xx where legacy would parse).
-        const identity = this.identityKnown || (this.pckCountsAsIdentity && this.pckKnown);
-        if (!identity || this.decBytes < INCR_MIN_BODY_BYTES) return;
+        if (this.activated || this.stopped) return;
+        // #9633: the identity floor and the decoded-size floor are retired —
+        // activation is gated solely by the CALLER's slide (an anchor emitted
+        // on a server-reply element, role-gated above). A slide implies the
+        // scanner saw a real conversation array with a server-reply element,
+        // which the EOF parse's mirror guarantee extends to view !== null:
+        // the probe either arms or fails loudly, so discarded bytes are never
+        // needed by a full parse. The image latch (stopped) still blocks here.
         this.activated = true;
     }
 
@@ -1013,9 +950,11 @@ class DiscardController {
     }
 
     /** openai: bodySystemText parses the LEADING system/developer run — pin it
-     *  before any element bytes can be dropped. Runs once per slide until the
-     *  run ends (first non-system element, or an unparseable one — the probe
-     *  rejects those bodies anyway, exactly as legacy does). */
+     *  before any element bytes can be dropped. responses: the leading
+     *  `additional_tools` declaration items ride the same run (#5527 × #9633 —
+     *  the egress lane decision reads them off the probe). Runs once per slide
+     *  until the run ends (first element of neither kind, or an unparseable one
+     *  — the probe rejects those bodies anyway, exactly as legacy does). */
     private pinLeadingRun(scanner: StreamSpanScanner): void {
         if (!this.pinLeading || this.runEnded) return;
         const ms = scanner.messageSpans;
@@ -1024,9 +963,11 @@ class DiscardController {
             const raw = this.readRetained(span.start, span.end - span.start);
             if (raw === null) { this.pinSpan(span.start, span.end); this.runEnded = true; return; }
             let role: unknown;
+            let itemType: unknown;
             try {
                 const el: unknown = JSON.parse(raw.toString("utf8"));
                 role = el !== null && typeof el === "object" && "role" in el ? (el as Record<string, unknown>).role : undefined;
+                itemType = el !== null && typeof el === "object" ? (el as Record<string, unknown>)["type"] : undefined;
             } catch {
                 // MAJOR-4: PIN the unparseable element before ending the run.
                 // Without the pin a later slide would discard it, and
@@ -1038,7 +979,7 @@ class DiscardController {
                 this.runEnded = true;
                 return;
             }
-            if (role === "system" || role === "developer") {
+            if (role === "system" || role === "developer" || itemType === "additional_tools") {
                 this.pinSpan(span.start, span.end);
                 this.roleChecked++;
             } else {
@@ -1060,8 +1001,9 @@ class DiscardController {
     }
 
     /** Mirror of anchorElementIsServerReply (egress-incremental.ts): the probe
-     *  anchors on the LAST res tag and requires its element to be a server
-     *  reply. An unparseable/unreadable element is treated as NOT a server
+     *  anchors on the LAST wire anchor and requires its element to be a server
+     *  reply or a tool-result carrier (#9076: the compress receipt anchor rides
+     *  a tool result). An unparseable/unreadable element is treated as NOT a server
      *  reply (the probe would reject it too) — the slide is skipped, bytes stay
      *  resident (safe degradation to full retention). */
     private elementIsServerReply(sp: { start: number; end: number }): boolean {
@@ -1069,7 +1011,26 @@ class DiscardController {
         if (raw === null) return false;
         try {
             const el: unknown = JSON.parse(raw.toString("utf8"));
-            return el !== null && typeof el === "object" && (el as Record<string, unknown>).role === this.serverReplyRole;
+            if (el === null || typeof el !== "object") return false;
+            const o = el as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
+            // Mirror anchorElementIsServerReply's accept set exactly (egress-incremental.ts).
+            if (o.role === this.serverReplyRole) return true;
+            if (o.role === "tool") return true;
+            if (Array.isArray(o.content)) {
+                return o.content.some((block: unknown) =>
+                    block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+                );
+            }
+            if (Array.isArray(o.parts)) {
+                return o.parts.some((p: unknown) =>
+                    p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+                );
+            }
+            if (o.type === "function_call_output" || o.type === "custom_tool_call_output") return true;
+            // #9470: responses reasoning item carries the #9036 wire anchor
+            // (no role). Mirror anchorElementIsServerReply's accept set exactly.
+            if (o.type === "reasoning") return true;
+            return false;
         } catch {
             return false;
         }
@@ -1238,9 +1199,9 @@ export function evaluateStreamCandidate(info: StreamCandidateInfo): boolean {
     // Every content-encoding streams now (issue #8966 direction 1): streamable
     // codings (identity/gzip/x-gzip/br) decompress+scan in one pass; non-streamable
     // ones (deflate/zstd/multi-coding) decompress whole into an off-heap Buffer.
-    // Size gate: only bodies that could reach the incremental probe's 1 MiB floor
-    // (or an unknown/chunked size, which we cannot rule out) are worth streaming.
-    if (info.contentLength !== undefined && info.contentLength < INCR_MIN_BODY_BYTES) return false;
+    // #9633: the size gate is retired — every streamable body reaches the probe
+    // (the probe no longer rejects bodies for size; slide gating keeps small
+    // unanchored bodies at full retention).
     return true;
 }
 
@@ -1266,7 +1227,7 @@ export interface StreamedBody {
      *  discarded; the tail window + pinned metadata otherwise (#8991). */
     readonly residentBytes: number;
     readonly body: IncrBodySource;
-    /** The finished byte-level scan (view/tags/image probe/top-level fields),
+    /** The finished byte-level scan (view/anchor/image probe/top-level fields),
      *  computed inside streamReadBody so the inbound stream is traversed once. */
     readonly scan: StreamScanResult;
     materialize(): Promise<Buffer>;
@@ -1301,11 +1262,11 @@ export async function streamReadBody(
 
     // Rolling prefix retention (#8991) for the streamable codings: while the body
     // streams, bytes the probe can never read again (everything below the last
-    // emitted res tag's element, minus the pinned metadata) are dropped as slides
+    // emitted anchor's element, minus the pinned metadata) are dropped as slides
     // advance. Non-streamable codings (deflate/zstd/multi-coding) hand over ONE
     // Buffer at the end — nothing to slide — and keep whole-body retention.
     const ctl = streamable
-        ? new DiscardController(protocol, (clientConversationHeader(req.headers) ?? "").trim().length > 0)
+        ? new DiscardController(protocol)
         : null;
 
     // Feed one decompressed chunk to the scanners + wire hash + artifact latch.
@@ -1407,20 +1368,20 @@ export async function streamReadBody(
     scanner.finish();
     const topLevelFields = scanner.topLevelFields();
     let view = selectProbeView(scanner);
-    let tags: ResTag[] = [];
+    // #9036: the probe's anchor — the LAST anchor candidate, resolved over the
+    // retained window (ctl path) or the whole decompressed body (non-ctl).
+    // null => fail closed => do not arm (the legacy full parse handles it).
+    let anchors: AnchorTag[] = [];
     if (view !== null) {
-        const resolved = ctl !== null
-            ? ctl.finalizeTags()
-            : resolveResTags(tagScanner.candidates, decSize, (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)));
-        if (resolved === null) {
-            // Reviewer B #1: a tag candidate could not be resolved within the window
-            // => we cannot prove the anchor matches legacy => do not arm (null the
-            // view; the caller materializes + runs the legacy parse). topLevelFields
-            // stays available (the model supplier reads it regardless of the view).
-            view = null;
-        } else {
-            tags = resolved;
-        }
+        const resolvedAnchors = resolveLastAnchor(
+            tagScanner.anchorCandidates,
+            decSize,
+            ctl !== null
+                ? (o, len) => ctl.readRetained(o, len)
+                : (o, len) => finalBuf.subarray(o, Math.min(o + len, finalBuf.length)),
+        );
+        if (resolvedAnchors === null) view = null;
+        else anchors = resolvedAnchors;
     }
     let body: IncrBodySource;
     let residentBytes: number;
@@ -1435,7 +1396,7 @@ export async function streamReadBody(
         body = bbs;
         residentBytes = decSize;
     }
-    const scan: StreamScanResult = { view, tags, imageProbeHit: imageProbe.hit, topLevelFields };
+    const scan: StreamScanResult = { view, anchors, imageProbeHit: imageProbe.hit, topLevelFields };
     const wireHash = sha.digest("hex");
     const artifactSeed = artifact.hit;
     // Nothing to release: the decompressed bytes live in an off-heap Buffer
@@ -1467,7 +1428,8 @@ export interface StreamScanResult {
      *  valid top-level object — the probe then cannot arm and the caller runs the
      *  legacy parse). */
     readonly view: ProbeScanView | null;
-    readonly tags: ResTag[];
+    /** #9036: the resolved LAST anchor (0 or 1 entries) — see resolveLastAnchor. */
+    readonly anchors: AnchorTag[];
     readonly imageProbeHit: boolean;
     /** Top-level field spans when the object was structurally walked (model
      *  supplier reach), else null. */
@@ -1499,7 +1461,7 @@ export function probeStreamedBody(
         gate,
         gateOn: egressPlaneGateOn(),
         view: scan.view,
-        tags: scan.tags,
+        anchors: scan.anchors,
         body: streamed.body,
         imageProbeHit: scan.imageProbeHit,
     });

@@ -27,9 +27,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { diffEgressView, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
-import { recordEgressTurn, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
-import { stampEgressRids, stampEgressSeqs } from "../src/server/egress-lane-io.ts";
+import { buildFoldOps, egressReplay, EGRESS_SYSTEM_MSGID, EgressStateCorruptError, type EgressViewRow } from "../src/storage/egress-state.ts";
+import { recordEgressTurn, recordEgressTurnDelta, recordEgressGenerationOrphan, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { stampEgressRids, stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -67,7 +68,9 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean } = {},
 ): void {
-    recordEgressTurn({
+    // delta contract (recordEgressTurnDelta) — the production seam records a fresh tail via the
+    // delta API; view-mode full-duplicate assertion does not apply (#9260).
+    recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -76,7 +79,7 @@ function turn(
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 /** Flow rows for a session, in op order (now including the direction column). */
 const flowRows = (st: EgressOpLogStore, sid: string) =>
@@ -120,7 +123,7 @@ const strOf = (o: object, k: string): string | undefined => (o as Record<string,
  *  a reorder and diverge the replay permanently (silent, no fault). */
 const view = (rows: EgressViewRow[]) =>
     rows.map((r) => ({ rid: r.rid ?? null, msgid: r.msgid, bytes: r.bytes, direction: r.direction ?? null }));
-function assertReplay(prev: EgressViewRow[], ops: ReturnType<typeof diffEgressView>, next: EgressViewRow[]): void {
+function assertReplay(prev: EgressViewRow[], ops: ReturnType<typeof buildFoldOps>, next: EgressViewRow[]): void {
     const replayed = egressReplay(prev, ops, "s");
     assert.deepEqual(view(replayed), view(next), `replay must reproduce next exactly; ops=${JSON.stringify(ops)}`);
 }
@@ -138,7 +141,7 @@ test("rid-first: a tagged row IS the live row with that rid — bytes drift is a
         row("u1", undefined, textBytes("u1", "q"), "req", 3),               // unchanged, declares rid 3
         row("a1", undefined, textBytes("a1", "EDITED answer"), "req", 4),   // drifted, declares rid 4
     ];
-    const ops = diffEgressView(prev, next, 0);
+    const ops = buildFoldOps(prev, next, 0);
     // One U on the declared rid — no D, no I: the row kept its identity.
     assert.equal(ops.length, 1, `expected a single U, got ${JSON.stringify(ops)}`);
     assert.equal(ops[0]!.type, "U");
@@ -155,7 +158,7 @@ test("rid-first: a full resend of unchanged tagged rows produces ZERO ops (the c
         row("u1", undefined, textBytes("u1", "q"), "req", 1),
         row("a1", undefined, textBytes("a1", "a"), "req", 2),
     ];
-    assert.deepEqual(diffEgressView(prev, next, 0), []);
+    assert.deepEqual(buildFoldOps(prev, next, 0), []);
 });
 
 // REMOVED (rid-only ruling 2026-12-18, #8877): the structural-key fallthrough
@@ -186,7 +189,7 @@ test("rid-only: reordering rid-declared rows is a no-op — each row is found by
         row("b1", undefined, textBytes("b1", "B"), "req", 2),
         row("a1", undefined, textBytes("a1", "A"), "req", 1),
     ];
-    assert.deepEqual(diffEgressView(prev, next, 0), []);
+    assert.deepEqual(buildFoldOps(prev, next, 0), []);
 });
 
 // REMOVED (rid-only ruling 2026-12-18, #8877): the PASS-2 positional fallback
@@ -211,7 +214,7 @@ test("create (no rid declared): a reanchor retires every conversation row and re
         row("x1", undefined, textBytes("x1", "fresh"), "req"),  // untagged: no identity claim
         row("x2", undefined, textBytes("x2", "fresh2"), "req"),
     ];
-    const ops = diffEgressView(prev, next, 0, { reanchor: true });
+    const ops = buildFoldOps(prev, next, 0, { reanchor: true });
     // Force-retire: the whole old conversation goes as ONE D-run …
     const ds = ops.filter((o) => o.type === "D");
     assert.equal(ds.length, 1, `expected one D-run, got ${JSON.stringify(ops)}`);
@@ -240,7 +243,7 @@ test("create (rid declared): cited rows keep their identity; uncited rows retire
         row("a1", undefined, textBytes("a1", "a"), "req", 2),  // cites rid 2 — keeps identity, no op
         row("n1", undefined, textBytes("n1", "new"), "req"),   // new, untagged → I
     ];
-    const ops = diffEgressView(prev, next, 0, { reanchor: true });
+    const ops = buildFoldOps(prev, next, 0, { reanchor: true });
     // A declared rid switches force-retire OFF: the rid-first pass runs.
     assert.equal(ops.length, 2, `expected D(u1)+I(n1), got ${JSON.stringify(ops)}`);
     const d = ops.find((o) => o.type === "D");
@@ -261,7 +264,7 @@ test("a declared rid switches force-retire OFF — cited rows keep identity, an 
         row("u1", undefined, textBytes("u1", "q"), "req", 1),   // cites rid 1 — kept, no op
         row("a1", undefined, textBytes("a1", "a"), "res", 2),   // captured reply, rid 2 not in prev → I
     ];
-    const ops = diffEgressView(prev, next, 0, { reanchor: true });
+    const ops = buildFoldOps(prev, next, 0, { reanchor: true });
     assert.equal(ops.length, 1, `expected only the fresh I, got ${JSON.stringify(ops)}`);
     assert.equal(ops[0]!.type, "I");
     assert.equal(numOf(ops[0]!, "rid"), 2);
@@ -471,8 +474,9 @@ test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the 
     // fix, silently minted its own numbers (the flow/kernel divergence this
     // retires). Fail closed: the corruption surfaces HERE, at the leg that read
     // the view, not downstream as a phantom-numbering fault. (The compress
-    // face's stampEgressSeqs keeps its fail-open — there a sequence stamp is an
-    // optimization, not an authority.)
+    // face no longer reads the view at all — since #9052 it bakes the row's
+    // STRUCTURED rid at source (stampFlowNumbers), so there is nothing here
+    // to fail open.)
     const corruptView = () => {
         throw new EgressStateCorruptError("s-9029-failclosed", "pos jump 7 != 3");
     };
@@ -486,22 +490,78 @@ test("#9029 ingressEgressRows: a corrupt (unreadable) view fails closed — the 
     );
 });
 
-test("#9029 stampEgressSeqs: the compress face KEEPS its fail-open — a view that cannot be read returns the input untouched (the asymmetry is deliberate: there a sequence stamp is an optimization, not an authority)", () => {
-    // The authoritative rid leg (ingressEgressRows) fails closed on an
-    // unreadable view (the test above). stampEgressSeqs is a DIFFERENT
-    // contract: on the compress face the sequence stamp is an optimization,
-    // not an authority (the id path is), so it keeps its fail-open. This pins
-    // that asymmetry — a future "symmetrization" of stampEgressSeqs to
-    // fail-closed would break the compress face on unreadable views with zero
-    // test signal. (review #9030 MINOR-1)
-    const unreadableView = () => {
-        throw new Error("egress-state corrupt (session=s-9029-failopen): pos jump 7 != 3");
-    };
-    const mockStore = { egressStateView: unreadableView } as unknown as Parameters<typeof stampEgressSeqs>[0];
-    type StampMsgs = Parameters<typeof stampEgressSeqs>[2];
-    const msgs = [M("u1", "q")] as unknown as StampMsgs;
-    const out = stampEgressSeqs(mockStore, "s-9029-failopen", msgs);
-    assert.equal(out, msgs, "an unreadable view leaves the compress-face stamp untouched — same reference, fail-open preserved");
+test("#9052 stampFlowNumbers: the compress face bakes the row's STRUCTURED rid — no store, no view, no table, no id parsing; h_ and host rows are numbered exactly like every other row", () => {
+    // #9052 retired the msgid-keyed table AND the id-parse attempt that first
+    // replaced it: the rid is a STRUCTURED field on the flow row (row.rid),
+    // baked onto the core as ledgerSeq. The rid never comes from parsing an id
+    // string, so an h_ or host id row is numbered exactly as precisely as an
+    // r<rid> row — the record leg numbers EVERY row (#8908) and the number
+    // travels WITH the row. The fail-open vs fail-closed asymmetry with the
+    // authoritative rid leg (ingressEgressRows) is gone with the view read:
+    // there is no view here to fail on. (replaces the #9030 fail-open pin)
+    type Rebuilt = Parameters<typeof stampFlowNumbers>[0];
+    const rebuilt = [
+        M("r1", "q"),
+        M("h_0000000000000003", "a legacy content hash"),
+        M("u3", "a legacy host id"),
+        M("acp_summary_b7", "the carrier", "assistant"),
+    ] as unknown as Rebuilt;
+    const rows: EgressViewRow[] = [
+        { msgid: "", rid: 1, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "", rid: 2, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "u3", rid: 3, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "", rid: 4, tokens: 1, type: "acp_summary", bytes: "", direction: "req" },
+    ];
+    // #9514 review-B Finding 1: the carrier's ref is issued against its
+    // msgid handle at record time — byRaw holds the handle, so the stamp
+    // keeps it. The host row (u3) has no handle → re-keys like any other.
+    const byRaw = { acp_summary_b7: "m00004" };
+    const out = stampFlowNumbers(rebuilt, rows, byRaw, new Set<string>());
+    assert.equal(out[0]!.ledgerSeq, 1, "the r1 row bakes structured rid 1");
+    assert.equal(out[1]!.ledgerSeq, 2, "an h_ id row bakes its row's structured rid 2 — never parsed, never degraded");
+    assert.equal(out[2]!.ledgerSeq, 3, "a host id row bakes its row's structured rid 3");
+    assert.equal(out[2]!.id, "r3", "an unkeyed host id row re-keys to r<rid> — byRaw holds no handle for it (#9514 review-B Finding 1)");
+    assert.equal(out[1]!.id, "r2", "a non-carrier row re-keys to its kernel-space id r<rid>");
+    assert.equal(out[3]!.id, "acp_summary_b7", "the carrier keeps its kernel identity — its byRaw key is the msgid handle, not r<rid> (#9514)");
+    assert.equal(out[3]!.ledgerSeq, 4, "the carrier still carries its booked rid — it never re-enters fresh and drifts (#9004/#9010)");
+    // the reference contract: a row with no usable rid passes its element
+    // through untouched, and a no-op run returns the SAME array reference.
+    const noRidRows: EgressViewRow[] = [{ msgid: "", tokens: 1, type: "text", bytes: "", direction: "req" }];
+    const noRidMsgs = [M("r9", "x")] as unknown as Rebuilt;
+    const passthrough = stampFlowNumbers(noRidMsgs, noRidRows, {}, new Set<string>());
+    assert.equal(passthrough[0], noRidMsgs[0], "a row with no usable rid passes its element through untouched");
+    assert.equal(stampFlowNumbers(out, rows, byRaw, new Set<string>()), out, "a no-op re-bake returns the same array reference");
+});
+
+test("#9514 reviews B-1/A-F7: stampFlowNumbers keeps live AND tombstoned kernel identities; genuinely-unkeyed rows re-key to r<rid>", () => {
+    type Rebuilt = Parameters<typeof stampFlowNumbers>[0];
+    const rebuilt = [
+        M("host-abc", "a host-pinned row"),
+        M("acp_summary_b7", "the carrier"),
+        M("ghost-handle", "a compaction-tombstoned handle"),
+        M("stray-id", "a shape the kernel never keyed"),
+    ] as unknown as Rebuilt;
+    const rows: EgressViewRow[] = [
+        { msgid: "host-abc", rid: 3, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "", rid: 4, tokens: 1, type: "acp_summary", bytes: "", direction: "req" },
+        { msgid: "ghost-handle", rid: 5, tokens: 1, type: "text", bytes: "", direction: "req" },
+        { msgid: "stray-id", rid: 6, tokens: 1, type: "text", bytes: "", direction: "req" },
+    ];
+    // live: byRaw holds the host handle and the carrier handle. Tombstoned:
+    // compaction pruned the ghost's byRaw entry and its ref went to deadRefs
+    // (#9355 B1 — isCitedRow's deadRef arm still cites it, so the stamp must
+    // keep the handle: the child replays the bytes id). Stray: never keyed.
+    const byRaw = { "host-abc": "m00003", acp_summary_b7: "m00004" };
+    const deadRefs = new Set(["m00005"]);
+    const out = stampFlowNumbers(rebuilt, rows, byRaw, deadRefs);
+    assert.equal(out[0]!.id, "host-abc", "a byRaw-keyed host row keeps its identity — re-keying would split one row three ways and #9029 the forked child");
+    assert.equal(out[0]!.ledgerSeq, 3, "the kept host row still bakes its structured rid");
+    assert.equal(out[1]!.id, "acp_summary_b7", "the carrier keeps its handle identity (#9514)");
+    assert.equal(out[1]!.ledgerSeq, 4);
+    assert.equal(out[2]!.id, "ghost-handle", "a TOMBSTONED handle keeps its identity — the kernel keyed it once (the deadRef arm cites it); re-keying splits the seed from the bytes and hard-throws the child (#9514 review-A F7)");
+    assert.equal(out[2]!.ledgerSeq, 5);
+    assert.equal(out[3]!.id, "r6", "a genuinely-unkeyed shape re-keys like any other row");
+    assert.equal(out[3]!.ledgerSeq, 6);
 });
 
 test("chain guard: the server-driven reanchor round is exempt — a create carrying previous_response_id re-prepares (retire + re-record) instead of faulting chain_anchor_unresolved (review B Minor-1)", () => {
@@ -521,7 +581,7 @@ test("chain guard: the server-driven reanchor round is exempt — a create carry
     // a server-internal artifact (round 1 was never served; the guard's
     // recovery is unactionable on a create anyway — the fence rejects the
     // resend). The guard now exempts reanchor turns.
-    const view = recordEgressTurn({
+    const view = recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -532,7 +592,7 @@ test("chain guard: the server-driven reanchor round is exempt — a create carry
         armed: true,
         reanchor: true,
         chainDeclared: true,
-    });
+    }));
     // The system carrier survives by position (rid 0); the conversation rows
     // re-enter with FRESH rids (force-retire). No fault.
     assert.deepEqual(
@@ -563,7 +623,7 @@ test("chain guard still fires on a CLIENT-driven chain turn: an append declaring
     // is the live one and the 2026-12-10 ruling still stands for it.
     assert.throws(
         () =>
-            recordEgressTurn({
+            recordEgressTurn(planEgressTurn({
                 store: st,
                 sessionId: sid,
                 prev: st.egressStateView(sid),
@@ -574,7 +634,7 @@ test("chain guard still fires on a CLIENT-driven chain turn: an append declaring
                 armed: false,
                 reanchor: false,
                 chainDeclared: true,
-            }),
+            })),
         EgressChainAnchorError,
         "the chain declaration is unverifiable and the record would rewrite a ledger row",
     );

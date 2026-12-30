@@ -43,6 +43,10 @@ export function storeEffectiveRules(session: Session, config: Config): void {
 // (plugin tool API): last resolved block wins, base config otherwise — same
 // opt-in semantics as rulesEnabled.
 export function effectiveRulesEnabled(session: Session | undefined, fallback: Config): boolean {
+    // #9151: egress-on retires the rules field — force off at source so the
+    // plugin tool API and streaming-loop dispatch cannot populate state.rules
+    // (same cache-break rationale as effectiveAbsorbConfig).
+    if (session?.metadata["egressAuthority"] === true) return false;
     return effectiveRulesConfig(session, fallback)?.enabled === true;
 }
 

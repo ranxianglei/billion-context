@@ -104,7 +104,7 @@ function proxyOptions(routes: Record<string, object>): ProxyOptions {
 type Ctx = { url: string; headers: Record<string, string> };
 
 async function setup(): Promise<{ ctx: Ctx; calls: Call[]; close: () => void }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { server: upstream, calls } = makeUpstream();
     upstream.listen(0, "127.0.0.1");

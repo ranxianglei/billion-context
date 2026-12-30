@@ -34,6 +34,7 @@ import { assignRefs, createInitialState, emptyRefMap, type CoreMessage } from "a
 import type { BiliMessage } from "acp-kernel/wire";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 
 type Db = SqliteDatabase;
@@ -46,7 +47,7 @@ function makeSession(sessionId: string, messages: BiliMessage[]): object {
     const session = {
         id: sessionId,
         meta: { protocol: "anthropic" },
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {} as Record<string, unknown>,
         state,
         createdAt: Date.now(),
@@ -54,7 +55,7 @@ function makeSession(sessionId: string, messages: BiliMessage[]): object {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
     return session;
 }
@@ -66,7 +67,7 @@ function persistable(session: object, messages: BiliMessage[]): never {
         lastMessages: messages as never,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as never;
 }
 
@@ -89,7 +90,7 @@ test("load: the egress-on kstate rebuild IS the rid citation space (system row i
         // sentinel rid 0, the five messages rids 1..5 (the same numbers the
         // kernel's live counter already minted).
         const u = store.egressOpLogStore();
-        const rows = recordEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 });
+        const rows = recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(rows.length, 6, "system row + 5 messages");
         assert.deepEqual(rows.map((r) => r.rid), [0, 1, 2, 3, 4, 5], "system sentinel 0, messages dense 1..5");
         await store.writeNow(persistable(session, msgs));

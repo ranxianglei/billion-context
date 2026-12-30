@@ -1,13 +1,13 @@
-import { anthropicToCore, googleToCore, openaiToCore } from "acp-kernel/wire";
-import { BLOCKED_REF, STORED_PLACEHOLDER_MARKER, highestUsedIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
+import { anthropicToCore, googleToCore, openaiToCore, type BiliMessage } from "acp-kernel/wire";
+import { BLOCKED_REF, highestUsedIndex, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { stripRawStage } from "./marker/engine.js";
 import { normalizeResponsesMessageItems, sanitizeResponsesInputIds, dropWhitespaceResponsesMessages } from "./loop/adapter-responses.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { replaceBiliCompactionItems } from "./codex-compact.js";
 import { peekSession, markDirty, reserveRefsThrough, type Session } from "./session.js";
 import { getStore } from "./persist.js";
-import { adoptContentStore, cloneStoreForRefs, contentStoreOf } from "./store.js";
-import type { WireProtocol } from "./util.js";
+import { egressPlaneGateOn } from "./knobs.js";
+import { type WireProtocol } from "./util.js";
 
 /**
  * Fork block-adoption (#629): when an anonymous client's history diverges in
@@ -35,20 +35,12 @@ import type { WireProtocol } from "./util.js";
  *
  * Seeding is the disk-restore recipe (persist.ts buildSession → mergeState)
  * applied to a filtered subset: blocks + blockContents + the messageRefs
- * entries of the adopted ids (+ their tokenSnapshot), plus the CCR content-
- * store entries behind those refs (#1341): a ref-filtered independent clone,
- * because adopted block summaries cite their covered refs as retrievable and
- * the fork must be able to honor that (an empty store turns every cited ref
- * into a miss — or, until the kernel's placeholder-as-original fix lands,
- * into a fake hit once the child folds). The clone also covers refs cited by
- * placeholder-shaped incoming messages, whose originals are absent from the
- * view and nothing else can restore. The kernel's assignRefs cursor is
+ * entries of the adopted ids (+ their tokenSnapshot). The kernel's assignRefs cursor is
  * highestUsedIndex(map)+1, so seeded refs push fresh assignments ABOVE the
  * parent's ref space — within the new session a ref number still denotes
  * exactly one message, ever (the kernel's id-never-reused contract).
  * Deliberately NOT inherited: nudge state, the parent's own stats counters,
- * absorbed records, rules, terminalStreak (store byte counters are recomputed
- * from the child's own store via adoptContentStore).
+ * absorbed records, rules, terminalStreak.
  *
  * Copy-on-fork, not shared: the parent is deep-copied and untouched, so the
  * two branches never mutate each other's blocks. Adoption runs once, on the
@@ -111,6 +103,19 @@ interface ForkAdoptionPlan {
 export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): CoreMessage[] | null {
     if (!SUPPORTED.has(protocol)) return null;
     const clone = structuredClone(parsed) as Record<string, unknown>;
+    // #9438: the egress incremental-resend probe (#8966) synthesizes a deferred
+    // body whose message array is null when it arms on a rid-anchored replay —
+    // the lane then decodes the delta tail from the ledger, not the body (the
+    // B#1 note in handle.ts excludes countTokens from the probe for exactly this
+    // reason). Adoption is ALSO a deferred-body consumer: under eg WHOLESALE
+    // inheritance it does not read the incoming messages at all (it inherits the
+    // parent's whole rid space), and off-plane an empty list inherits nothing.
+    // So a null/absent message array means "no messages to match" → [] (NOT null,
+    // which would mean "protocol unsupported" and skip adoption), instead of
+    // letting the wire converter dereference null (openai.ts body.messages.entries).
+    const msgField = protocol === "responses" ? "input" : protocol === "google" ? "contents" : "messages";
+    if (clone[msgField] === null || clone[msgField] === undefined) return [];
+    let msgs: BiliMessage[];
     if (protocol === "responses") {
         if (Array.isArray(clone.input)) {
             const { items, replaced, dropped } = replaceBiliCompactionItems(clone.input);
@@ -120,34 +125,92 @@ export function incomingCoreMessages(protocol: WireProtocol, parsed: unknown): C
         sanitizeResponsesInputIds(clone.input);
         dropWhitespaceResponsesMessages(clone.input);
         stripRawStage(clone, "responses");
-        return responsesToCoreWithToolImages(clone as Parameters<typeof responsesToCoreWithToolImages>[0]).msgs;
-    }
-    if (protocol === "google") {
+        msgs = responsesToCoreWithToolImages(clone as Parameters<typeof responsesToCoreWithToolImages>[0]).msgs;
+    } else if (protocol === "google") {
         stripRawStage(clone, "google");
-        return googleToCore(clone as Parameters<typeof googleToCore>[0]).msgs;
+        msgs = googleToCore(clone as Parameters<typeof googleToCore>[0]).msgs;
+    } else {
+        stripRawStage(clone, protocol);
+        msgs = protocol === "openai"
+            ? openaiToCore(clone as Parameters<typeof openaiToCore>[0]).msgs
+            : anthropicToCore(clone as Parameters<typeof anthropicToCore>[0]).msgs;
     }
-    stripRawStage(clone, protocol);
-    if (protocol === "openai") {
-        return openaiToCore(clone as Parameters<typeof openaiToCore>[0]).msgs;
-    }
-    return anthropicToCore(clone as Parameters<typeof anthropicToCore>[0]).msgs;
+    return msgs;
 }
 
-/** Refs cited by placeholder-shaped incoming messages (#1341). Such a
- *  message's own bytes differ from the original's, so its raw id maps to no
- *  parent ref — the citation embedded in the placeholder is the only link
- *  back to the stored original, and arrival-time storing skips placeholder
- *  text by design, so nothing else can restore it. */
-function citedPlaceholderRefs(msgs: CoreMessage[]): string[] {
-    const refs: string[] = [];
-    for (const m of msgs) {
-        const text = m.text ?? "";
-        const at = text.indexOf(STORED_PLACEHOLDER_MARKER);
-        if (at < 0) continue;
-        const mm = /#(m\d{4,})/.exec(text.slice(at));
-        if (mm) refs.push(mm[1]);
+/** #9438: which of the parent's messageRefs.byRaw keys the child inherits.
+ *
+ *  Egress plane ON: byRaw is keyed by the server row-id (r<rid>) — the message
+ *  NUMBER. Under eg the rid IS the identity (KDD #25) and there is no content
+ *  hash to match on: the kernel forbids h_ ids on-plane (refs.ts #8797) and the
+ *  h_ migration backdoor is retired (#9077). So adoption inherits the parent's
+ *  WHOLE number space wholesale — a resumed/forked child is the parent's
+ *  continuation, and applyForkAdoption's reserveRefsThrough then numbers the
+ *  child's new messages above the parent's frontier. The matching ledger-level
+ *  copy (the "copy the eg tables" step the plugin fork endpoint takes) lives in
+ *  copyEgressLedgerForAdoption, called by the adoption entry points.
+ *
+ *  Egress plane OFF: byRaw is keyed by the content hash (h_), so the incoming
+ *  request's converted messages match it directly by content identity (#1486 /
+ *  #3351). This runs outside the kernel, so the kernel's h_-on-the-plane
+ *  tripwire (refs.ts #8797) is untouched. */
+function adoptionIncomingIds(parent: Session, incomingMsgs: CoreMessage[], allowWholesale = true): Set<string> {
+    if (allowWholesale && parent.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
+        // #9438: egress plane — the parent's refs ARE message numbers (r<rid>);
+        // inherit the whole space wholesale. No content matching: under eg the
+        // rid is the identity, and re-deriving a content hash here would
+        // resurrect the identity model the egress plane deliberately retired.
+        return new Set(Object.keys(parent.state.messageRefs.byRaw));
     }
-    return refs;
+    const hashToRaw = new Map<string, string[]>();
+    // Plane OFF: byRaw is already keyed by the content hash — identity map.
+    for (const raw of Object.keys(parent.state.messageRefs.byRaw)) {
+        if (raw.startsWith("h_")) {
+            const arr = hashToRaw.get(raw) ?? [];
+            arr.push(raw);
+            hashToRaw.set(raw, arr);
+        }
+    }
+    const ids = new Set<string>();
+    for (const m of incomingMsgs) {
+        // Direct: the converter's own content hash (plane OFF keys byRaw by h_).
+        const raws = hashToRaw.get(String(m.id));
+        if (raws !== undefined) for (const raw of raws) ids.add(raw);
+    }
+    return ids;
+}
+
+/** #9438: copy the parent's egress ledger (flow + state tables) to the child so
+ *  the child inherits the parent's rid space (message numbers) at the LEDGER
+ *  level — the same "copy the eg tables" step the plugin fork endpoint takes
+ *  (publishForkSession → createForkAsync → egressForkAtOpSeq). forkOpSeq=null is
+ *  fork-to-now: the child gets the parent's ENTIRE ledger and its next rid
+ *  continues where the parent stopped. This is the ledger-side counterpart to
+ *  adoptionIncomingIds's wholesale in-memory inheritance. LOAD-BEARING, not
+ *  best-effort: it runs BEFORE the in-memory adoption, so any failure — no
+ *  op-log backend, or the copy itself throwing — propagates and aborts the whole
+ *  adoption. The child then stays fully fresh (no refs, no ledger) instead of
+ *  ending up half-adopted with in-memory refs but an empty ledger, whose rid
+ *  space would desync and collide on the next turn. Rule 0: no fallback, no
+ *  silent degradation. Idempotent: a child that already has ledger rows of its
+ *  own is left untouched (re-copying would DELETE and clobber them), so a
+ *  retried adoption pass never double-copies. */
+function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (level: string, msg: string) => void): void {
+    if (parent.metadata?.["egressAuthority"] !== true || !egressPlaneGateOn()) return;
+    const ledger = getStore()?.egressOpLogStore();
+    if (!ledger) {
+        throw new Error(`[fork-adoption] ${child.id}: egress plane on but no op-log backend open — refusing to adopt ${parent.id}'s refs in-memory-only; the child ledger would stay empty and its rid space would desync from the inherited refs (#9438/#9355, rule 0: no fallback)`);
+    }
+    // Idempotency guard: only copy when the child has no ledger rows of its own
+    // yet. Re-copying DELETEs the child's tables first, which would clobber any
+    // rows the child already wrote — a second (retried) adoption pass must not
+    // do that.
+    if (ledger.egressStateMaxSeq(child.id) > 0) {
+        log("info", `[fork-adoption] ${child.id}: child already has egress ledger rows — not re-copying (idempotent)`);
+        return;
+    }
+    const copied = ledger.egressForkAtOpSeqSession(parent.id, child.id, null);
+    log("info", `[fork-adoption] ${copied ? "copied" : "no rows to copy for"} parent ${parent.id} egress ledger → ${child.id} (fork-to-now)`);
 }
 
 /** Decide which of the parent's blocks survive into the fork. Pure: reads
@@ -414,7 +477,8 @@ export async function maybeAdoptForkBlocks(args: {
         log("info", `[fork-adoption] fork parent ${parentId} not found (evicted and not persisted); starting fresh (#629)`);
         return;
     }
-    const plan = planForkAdoption(parent, new Set(incomingMsgs.map((m) => m.id)));
+    copyEgressLedgerForAdoption(parent, session, log);
+    const plan = planForkAdoption(parent, adoptionIncomingIds(parent, incomingMsgs));
     // Link once the parent is confirmed loadable (a dangling link to a
     // vanished id would only churn the read-time walk for nothing).
     const linked = session.metadata.derivedFromSessionId === undefined;
@@ -439,16 +503,6 @@ export async function maybeAdoptForkBlocks(args: {
     session.metadata.derivedBlocksAdopted = true;
     persistForkLineageNow(session, log);
     log("info", `[fork-adoption] session ${session.id} adopted ${plan.adoptedActive} block(s) (~${plan.adoptedTokens} tokens, refs up to ${plan.maxRef || "n/a"}) from parent ${parentId} across fork (#629)`);
-    // #1341: carry the originals behind the refs the fork now advertises as
-    // retrievable — covered messages of the adopted blocks ∪ refs cited by
-    // placeholder-shaped incoming messages (their originals left the view).
-    const wanted = new Set([...Object.keys(plan.refs.byRef), ...citedPlaceholderRefs(incomingMsgs)]);
-    const storeSlice = cloneStoreForRefs(contentStoreOf(parent), wanted);
-    if (storeSlice) {
-        adoptContentStore(session, storeSlice);
-        const n = Object.keys(storeSlice.byRef).length;
-        log("info", `[fork-adoption] session ${session.id} adopted ${n} CCR content-store entr${n === 1 ? "y" : "ies"} for the covered/cited refs from parent ${parentId} (#1341)`);
-    }
 }
 
 /** Outcome of an inheritance attempt (#3351): lets the caller tell "blocks
@@ -481,6 +535,14 @@ export function maybeAdoptResume(args: {
      *  its own so a future reader of the log cannot mistake a byte-exact-MISS
      *  adoption for a clean resume. */
     via?: string;
+    /** #1333: derived links (maybeAdoptDerivedFork — the late plugin-register
+     *  path) pass false. A derived child is a read-time REFERENCE to its parent,
+     *  not a continuation, so it must not inherit the parent's egress rid space:
+     *  no ledger copy, no wholesale refs/blocks (off-plane id-intersection
+     *  adoption #2807 still runs). Defaults true — every verified fork/resume
+     *  path (strong byte-exact, weak closest-chain #5608, transcript forkedFrom)
+     *  inherits wholesale. */
+    inherit?: boolean;
     /** #5608-B: caller attests the uncovered incoming ids may be OLD content
      *  (re-rendered tails after drift, declared-but-unmatched forks), not a
      *  proven continuation. When set and coverage is incomplete, the child's
@@ -500,7 +562,15 @@ export function maybeAdoptResume(args: {
         log("info", `[resume-inheritance] ${session.id}: ${rel} but ${protocol} has no adoption support in v1; lineage recorded, refs/blocks not inherited (#1486)`);
         return { adoptedActive: 0, seededRefs: 0 };
     }
-    const ids = new Set(incomingMsgs.map((m) => m.id));
+    // #1333: a derived link (inherit:false) is a read-time reference to its
+    // parent, not a continuation — skip the egress rid-space inheritance entirely
+    // (ledger copy + wholesale refs/blocks). Off-plane id-intersection below still
+    // runs (#2807). Every verified fork/resume path inherits (inherit defaults true).
+    const inherit = args.inherit !== false;
+    if (inherit) {
+        copyEgressLedgerForAdoption(parent, session, log);
+    }
+    const ids = adoptionIncomingIds(parent, incomingMsgs, inherit);
     const plan = planForkAdoption(parent, ids, { seedAllRefs: true, includeBlocks: blocksEnabled });
     const seededRefs = Object.keys(plan.refs.byRaw).length;
     if (seededRefs === 0 && plan.adoptedActive === 0) {
@@ -535,13 +605,6 @@ export function maybeAdoptResume(args: {
         "info",
         `[resume-inheritance] ${session.id} ${rel}: inherited ${seededRefs} ref(s) up to ${plan.maxRef || "n/a"}${plan.adoptedActive > 0 ? `, ${plan.adoptedActive} block(s) (~${plan.adoptedTokens} tokens)` : ""}; stale citations now resolve to their original messages (#1486)`,
     );
-    const wanted = new Set([...Object.keys(plan.refs.byRef), ...citedPlaceholderRefs(incomingMsgs)]);
-    const storeSlice = cloneStoreForRefs(contentStoreOf(parent), wanted);
-    if (storeSlice) {
-        adoptContentStore(session, storeSlice);
-        const n = Object.keys(storeSlice.byRef).length;
-        log("info", `[resume-inheritance] ${session.id} adopted ${n} CCR content-store entr${n === 1 ? "y" : "ies"} for the inherited/cited refs from parent ${parent.id} (#1341/#1486)`);
-    }
     return { adoptedActive: plan.adoptedActive, seededRefs };
 }
 
@@ -575,7 +638,8 @@ export function maybeAdoptDerivedFork(args: {
     if (!enabled || session.metadata.derivedBlocksAdopted === true) return;
     try {
         const outcome = maybeAdoptResume({ session, parent, sharedDepth: 0, protocol, parsed, upstreamOrigin, blocksEnabled: true, // #5608-B: a declared-but-byte-mismatched fork may re-render old lines
-        armBoundaryNull: true, log });
+        armBoundaryNull: true, inherit: false, // #1333: derived link is a read-time reference, not a continuation — no egress rid-space inheritance
+        log });
         if (outcome.adoptedActive > 0) {
             session.metadata.derivedBlocksAdopted = true;
         } else {
@@ -669,11 +733,6 @@ export async function reconcileDerivedLineage(
                 continue;
             }
             applyForkAdoption(s, plan, parent);
-            const wanted = new Set(Object.keys(plan.refs.byRef));
-            const storeSlice = cloneStoreForRefs(contentStoreOf(parent), wanted);
-            if (storeSlice) {
-                adoptContentStore(s, storeSlice);
-            }
             s.metadata.derivedFrom ??= parent.id;
             s.metadata.derivedFromSessionId = parent.id;
             s.metadata.derivedBlocksAdopted = true;

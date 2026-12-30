@@ -23,7 +23,7 @@ interface Captured { level: string; msg: string }
 async function startBare(opts: Partial<ProxyOptions>, captured: Captured[]): Promise<{ proxy: http.Server; dir: string }> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-banner-"));
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const base: ProxyOptions = {
         port: 0,

@@ -160,7 +160,7 @@ test("#3713: the k̂ denominator counts masked mid-history sys/dev items (respon
         for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = root;
         _resetSessionsForTest();
         setRegistryForTest({});
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
 
         const h = await startHarness();
         const conv = "conv-3713-delta";
@@ -217,7 +217,7 @@ test("#3713: k̂ stays near the true billing ratio as mid-history sys/dev accumu
         for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = root;
         _resetSessionsForTest();
         setRegistryForTest({});
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
 
         // Provider bills exactly chars/4 of the wire payload it receives —
         // the true ratio is 1.0. Pre-fix the denominator misses the growing

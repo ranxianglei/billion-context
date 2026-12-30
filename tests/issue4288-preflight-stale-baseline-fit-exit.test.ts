@@ -97,7 +97,7 @@ test("e2e #4288: model switch to a smaller window whose payload FITS → preflig
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -190,7 +190,7 @@ test("unit #4288 band: payload above the fold target but below the window + 429 
     const { getSession } = await import("../src/session.ts");
     const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
     const registry = await import("../src/registry.ts");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     registry._resetForTest();
 
     let summaryCalls = 0;
@@ -248,7 +248,7 @@ test("unit #4288 image lane: reserve must not carve the exit twice — fitting p
     const { getSession } = await import("../src/session.ts");
     const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
     const registry = await import("../src/registry.ts");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     registry._resetForTest();
 
     let summaryCalls = 0;

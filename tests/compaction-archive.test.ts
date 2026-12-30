@@ -12,10 +12,10 @@ function makeSession(): Session {
     return {
         id: `test-${Math.random().toString(36).slice(2)}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
         metadata: {},
         state: createInitialState(),
-        pendingRetrievals: [],
+
         createdAt: Date.now(),
         lastSeen: Date.now(),
         blockContents: new Map(),
@@ -200,7 +200,7 @@ test("zombie reap (#2695): decompress on a reaped block names the reap reason, n
     // so core.decompress() misses — the preCompactionArchive entry the reap
     // writes must surface as an honest failure. "[Block bN not found]" would
     // tell the model a ref it legitimately cited never existed.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const session = makeSession();
     const ids = ["c1", "c2", "c3", "c4", "c5"];
     session.state.blocks.push({ active: true, blockId: "bReap", effectiveMessageIds: ids, createdAt: 1, compressedTokens: 4000, summary: "reapable summary".repeat(40) } as never);

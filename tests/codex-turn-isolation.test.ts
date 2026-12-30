@@ -66,7 +66,7 @@ const subMeta = (over: Record<string, unknown> = {}) =>
     JSON.stringify({ request_kind: "turn", thread_source: "subagent", thread_id: SUB_THREAD, turn_id: "turn-2", window_id: "win-1", ...over });
 
 test("codex turn-metadata partition (#316 / PR-A): subagent and root threads get isolated sessions", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const upstream = startMockResponsesUpstream();

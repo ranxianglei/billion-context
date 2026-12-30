@@ -1,11 +1,11 @@
-// Single-pass structural scan of chat-completions request bodies for the
-// #5403 watermark fastpath. Locates the raw-text spans of every element of
-// the top-level "messages" array (plus optional sibling field values)
-// WITHOUT decoding any string payload: the walker tracks bracket nesting
-// and JSON string state only. On a fastpath hit the caller slices ONLY the
-// spans it needs (head elements, tail elements [k..), scalar values) from
-// the same buffer and parses those tiny fragments — the untouched middle of
-// a multi-hundred-MiB resent body is never decoded at all.
+// Single-pass structural scan of chat-completions request bodies. Locates
+// the raw-text spans of every element of the top-level "messages" array
+// (plus optional sibling field values) WITHOUT decoding any string payload:
+// the walker tracks bracket nesting and JSON string state only. The caller
+// (the egress-incremental probe, #8966) slices ONLY the spans it needs from
+// the same buffer — the untouched middle of a multi-hundred-MiB resent body
+// is never decoded at all. (The #5403 watermark fastpath that originally
+// drove this scanner was retired in #9435.)
 //
 // Contract (fail-soft, never guess):
 //  - Returns null whenever the body is malformed, truncated, outside the
@@ -18,34 +18,6 @@
 //  - Allocates only the result arrays (one span object per element).
 
 export interface RawSpan { readonly start: number; readonly end: number }
-
-/** Rebuild the top-level request object from the span scan WITHOUT decoding
- *  the "messages" array (the multi-hundred-MiB part of a plugin-lane resend).
- *  Every other top-level field is parsed from its own tiny span. Returns null
- *  when the body is outside the scannable shape or any field span fails to
- *  parse — the caller keeps the legacy full JSON.parse (fail-soft, never
- *  guess — same contract as the scan itself). `counts.total`, when given,
- *  receives the wire element count on success (the caller's inbound message
- *  count, otherwise unknown until the array is decoded). */
-export function synthesizeTopLevel(bodyText: string, counts?: { total: number }, arrayKey: string = "messages"): Record<string, unknown> | null {
-    const scan = scanMessagesSpans(bodyText, "all", arrayKey);
-    if (!scan) return null;
-    if (counts) counts.total = scan.total;
-    const out: Record<string, unknown> = {};
-    for (const [key, span] of scan.fieldSpans) {
-        if (key === arrayKey) continue;
-        try {
-            out[key] = JSON.parse(bodyText.slice(span.start, span.end));
-        } catch {
-            return null;
-        }
-    }
-    // Marker for the deliberately-unparsed conversation array. No legal
-    // chat-completions body carries a non-array "messages", so downstream
-    // Array.isArray checks degrade exactly like a parse failure.
-    out[arrayKey] = null;
-    return out;
-}
 
 export interface FastpathScanResult {
     /** Element count T of the top-level "messages" array. */

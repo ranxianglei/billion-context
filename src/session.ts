@@ -1,4 +1,4 @@
-import { createInitialState, defaultConfig, highestUsedIndex, indexToRef, summaryBlockIdOf, type CompressionState, type Config, type CoreMessage, type MessageContentStore, type NudgeDecision } from "acp-kernel";
+import { BLOCKED_REF, assignRefs, createInitialState, defaultConfig, highestUsedIndex, indexToRef, summaryBlockIdOf, type CompressionState, type Config, type CoreMessage, type NudgeDecision } from "acp-kernel";
 import type { EgressViewRow } from "./storage/egress-state.js";
 import { createHash } from "node:crypto";
 import { log as loggerLog } from "./logger.js";
@@ -217,73 +217,6 @@ export function lazyMetadata(
     return proxy;
 }
 
-/** #4788 phase 2: proxies for CCR content stores currently folded away. */
-const droppedContentStoreProxies = new WeakSet<object>();
-
-/** True when the record is a lazy content-store proxy currently folded away. */
-export function isDroppedContentStore(value: unknown): boolean {
-    return typeof value === "object" && value !== null && droppedContentStoreProxies.has(value);
-}
-
-/** #4788 phase 2 (owner decision 2026-10-31, discussion #3916-E): a session's
- *  MessageContentStore that folded away after its save landed and re-materializes
- *  on first touch — the exact shape contentStoreOf restores on a cold load.
- *  Transparent Proxy over the plain-store shape ({version, byHash, byRef}): no
- *  call-site changes; saveContentStore / ingest ccr_json+ccr_entries / fork /
- *  publicSnapshotStoredRefs all walk it like any store and pay ONE narrow read
- *  per burst. An unrecoverable drop throws on access instead of ever letting a
- *  save write an EMPTY record where a non-empty one was proven durable (#2674
- *  payload-first discipline, applied to discharge). */
-export function lazyContentStore(
-    sessionId: string,
-    loader: (id: string) => MessageContentStore | null,
-): MessageContentStore {
-    const target: Record<string, unknown> = {};
-    let dropped = true;
-    const ensure = (): void => {
-        if (!dropped) return;
-        const record = loader(sessionId);
-        if (!record || typeof record !== "object" || !("byRef" in record) || Object.keys(record.byRef as Record<string, unknown>).length === 0) {
-            throw new Error(`[persist] resident content store for ${sessionId} could not be re-materialized from the store — refusing the thinned view`);
-        }
-        Object.assign(target, record);
-        dropped = false;
-        droppedContentStoreProxies.delete(proxy);
-    };
-    const proxy = new Proxy(target, {
-        get(t, prop, receiver) {
-            ensure();
-            return Reflect.get(t, prop, receiver);
-        },
-        has(t, prop) {
-            ensure();
-            return Reflect.has(t, prop);
-        },
-        ownKeys(t) {
-            ensure();
-            return Reflect.ownKeys(t);
-        },
-        getOwnPropertyDescriptor(t, prop) {
-            ensure();
-            return Reflect.getOwnPropertyDescriptor(t, prop);
-        },
-        set(t, prop, value, receiver) {
-            ensure();
-            return Reflect.set(t, prop, value, receiver);
-        },
-        deleteProperty(t, prop) {
-            ensure();
-            return Reflect.deleteProperty(t, prop);
-        },
-        defineProperty(t, prop, desc) {
-            ensure();
-            return Reflect.defineProperty(t, prop, desc);
-        },
-    });
-    droppedContentStoreProxies.add(proxy);
-    return proxy as unknown as MessageContentStore;
-}
-
 /** One successful compress, recorded for #189 observability: correlating a
  *  downstream transient upstream rejection (e.g. GLM 3007 captcha) with the
  *  context rewrite that preceded it. `shrinkRatio` (#1911) is the fraction of
@@ -308,20 +241,6 @@ export function lastCompressSuffix(info: LastCompressInfo | undefined): string {
     return ` [after compress: shrink ${Math.round(info.shrinkRatio * 100)}% foldPoint=${info.foldPoint} blocks=${info.blocks} ~${info.tokensCompressed}tok]`;
 }
 
-/** [#1343] Queued full-text retrieval. `injection` is the ephemeral carrier
- *  (never persisted); ref/tokens/chars/queuedAt back the durable
- *  undelivered-ledger + TTL + drop logging. Lifecycle: queued → attached →
- *  delivered | dropped (see store.ts). */
-export type PendingRetrieval = {
-    ref: string;
-    tokens: number;
-    chars: number;
-    queuedAt: number;
-    injection: CoreMessage;
-    /** CCR acp_retrieve riders carry the delivery ledger/TTL/counters; other ephemeral carriers (e.g. range restore #1207) only ride along and are removed at the delivery outcome. */
-    ccr?: boolean;
-};
-
 export type Session = {
     /** 派生缓存随会话释放，供驻留字节计量遍历；不进入持久化投影或 wire。 */
     transient?: {
@@ -335,16 +254,6 @@ export type Session = {
          *  bili's rebuild. */
         inBody?: InboundSlot;
         settledInBody?: InboundSlot;
-        /** #4805: the conversation's latest ADMITTED message id — the single
-         *  needle the settle-side membership probe tests each resent history
-         *  against. Updated only by member / first-turn / main-scale
-         *  requests, so a foreign payload can neither pass nor hijack it.
-         *  In-memory only; a restart replants it on the first turn. */
-        latestKnownMsgId?: string;
-        needlePayloadUpper?: number;
-        /** #4805: the in-flight request's probe verdict ({member, needle}),
-         *  recorded at prepare and consumed by settleUsageReport. */
-        requestMembership?: { member: boolean; needle: string | null };
         /** #5293: the user aborted (Esc'd) the model stream mid-turn. The
          *  interrupted turn's partial output never reports usage, so the next
          *  usage-grade reading jumps by exactly that unreported mass — counted
@@ -673,31 +582,9 @@ export type Session = {
          *  request, so persisting it would be stale by definition. */
         lastCalibrationPolicy?: { disabled?: boolean; max?: number };
         lastCalibrationPolicyOrigin?: string;
-        /** #1097 content store: total acp_retrieve calls issued this session. */
-        retrieveCalls: number;
-        /** #1097: acp_retrieve calls that resolved to stored content. */
-        retrieveHits: number;
-        /** #1097: acp_retrieve calls that missed (unknown/hallucinated ref). */
-        retrieveMisses: number;
-        /** #1343: acked retrieves whose full text was DROPPED undelivered
-         *  (post-drain upstream failure, disarm, TTL expiry, proxy restart). */
-        retrieveDropped?: number;
-        /** #1343: acked retrieves whose full text was confirmed delivered upstream. */
-        retrieveDelivered?: number;
-        /** #1097: cumulative bytes of unique originals held in the store. */
-        storedBytes: number;
-        /** #1097: cumulative wire bytes saved by placeholder substitution. */
-        storeBytesSaved: number;
-        /** #1179 CCR v2: range-level decompress restores served (ephemeral channel). */
-        rangeRestores: number;
         /** #1336: whole-block decompress restores served. Optional — absent in
          *  pre-#1336 records. */
         wholeBlockRestores?: number;
-        /** #1336: of those, how many had a cheaper precise path available at
-         *  restore time (the block carried covered refs AND CCR was armed, so
-         *  a range-restore / targeted retrieve would have sufficed). The
-         *  ratio is the retrieve-quality proxy for plan-aware retrieval. */
-        wholeBlockRestoresPreciseAvailable?: number;
     };
     /** Free-form escape hatch for future fields not yet promoted to typed
      *  members. Persisted as-is (must be JSON-serializable). Use sparingly —
@@ -764,20 +651,6 @@ export type Session = {
      *  the current revisionEpoch — forkSnapshot() is a pure function of the
      *  session content, so same epoch ⇒ same hash. */
     pluginRevisionCache?: { epoch: number; revision: string };
-    /** Kernel CCR envelope (#1097): originals of ID-referenced tool results,
-    *  owned and mutated only by kernel processTurn (ccr-store node) via
-    *  adoptContentStore. Lazily loaded from the session's content-store.json;
-    *  NOT part of session.state (separate file, separate lifecycle — reset on
-    *  full-state rebase). In-memory only here; buildRecord omits it. */
-    contentStore?: MessageContentStore;
-    /** In-memory only (NOT persisted): content-store.json is rewritten only
-     *  while this is set (adopt grew entries / reset cleared the store). */
-    contentStoreDirty?: boolean;
-    /** #1336 in-memory only (NOT persisted — buildRecord omits it): acp_retrieve
-     *  hit count per ref, used by plan-aware search steering to flag refs the
-     *  model keeps re-fetching. Bounded by trimRetrieveCounts; lost on restart
-     *  (advisory signal only). */
-    retrieveCountsByRef?: Map<string, number>;
     /** #6522 in-memory only (NOT persisted): the "Uncovered history remains"
      *  receipt note has already fired in the current nudge-injection cycle.
      *  The note fires once per cycle — repeating it after every successful
@@ -790,13 +663,6 @@ export type Session = {
      *  compress.postComPressTail is on; with the recommendation off the note
      *  never fires and the latch is inert. */
     uncoveredReceiptNoted?: boolean;
-    /** In-memory only (NOT persisted): request-only injections riding the
-     *  nudge channel. Since the GHSA jc6g v2 rework, acp_retrieve delivers its
-     *  full text in the tool result itself — this carrier now only serves
-     *  non-CCR riders (#1207 range restore, ccr:false). Legacy sessions from
-     *  before the rework may still carry ccr:true entries; the reconcile/
-     *  commit/drop machinery below handles them (they are never re-created). */
-    pendingRetrievals: PendingRetrieval[];
     /** #1995 in-memory only (NOT persisted — buildRecord omits it): ref → images
      *  index built per request from the INBOUND body (default media folding
      *  archives pixels off the wire, #2640), so decompress({ imageRef }) can
@@ -827,12 +693,6 @@ export type Session = {
      *  activity; fallback=latest skips restored sessions rather than guessing
      *  among a readdir-order tie. Cleared on the first real request touch. */
     restored?: boolean;
-    /** In-memory only (NOT persisted): one-shot set by persist's load (#1343).
-     *  getSession() clears `restored` on the first request touch, but
-     *  reconcileReloadedRetrievals runs LATER in that same request — so it
-     *  keys off this flag, which survives until the reconcile (or a full
-     *  reset) has actually run. */
-    ccrReconcilePending?: boolean;
     /** In-memory only (NOT persisted — buildRecord omits it): timestamp of the
      *  last full re-materialization from disk in THIS process (#5782), stamped
      *  by adoptOrCreate's memory-miss reload branch — the path that pays the
@@ -944,7 +804,24 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
         const live = liveFileOverlayConfig(fallback);
         const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
         const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-        return classifier && !live.messagePathOf ? withDurableProtection(live, classifier) : live;
+        // #9557: re-resolve UNCONDITIONALLY — key on the lane classifier, never
+        // on messagePathOf surviving the overlay. applyCompressSettings can
+        // REPLACE protectedLatestTools with a non-durable file policy
+        // (`s.protectedLatestTools ?? base...`) while the fallback's
+        // messagePathOf function survives; the old guard then skipped
+        // re-enrichment and returned the classifier WITHOUT the host default.
+        // The kernel matches each message's virtual path (messagePathOf)
+        // against protectedLatestTools: a baseline classified
+        // "durable/agents-md" matches no pattern in a file policy like
+        // ["Read"], so a durable baseline silently loses latest-protection and
+        // becomes foldable. (#9557 originally surfaced this as the BLOCKED ref
+        // migrating to a numeric ref; #9575 retired BLOCKED, so today the same
+        // degraded read drops protection without a visible migration.) The wire
+        // path never diverges this way: handle.ts enriches the file-resolved request
+        // config with withDurableProtection, so durable/* is the host floor ON
+        // TOP of any file policy, never replaceable by one (#2446 contract:
+        // every consumer sees the protection the wire used this turn).
+        return classifier ? withDurableProtection(live, classifier) : live;
     }
     const base = stored && typeof stored === "object" ? { ...fallback, ...(stored as Partial<Config>) } : fallback;
     // #2446 follow-up (CI regression): the per-lane durable classifier is a
@@ -954,10 +831,26 @@ export function effectiveConfig(session: Session | undefined, fallback: Config):
     // re-resolve the classifier AND the default `durable/*` policy from it at
     // read time; every consumer (plugin tool, nudge panel) then sees the same
     // protection the wire path used this turn.
+    // #9557: the re-resolution must be UNCONDITIONAL. The stamp is written
+    // BEFORE the wire path enriches (handle.ts stamps the clone-safe config,
+    // then adds `durable/*`), so its protectedLatestTools never carries the
+    // policy — and the merge above lets the stamp's data field win over the
+    // fallback. On a second application (the fold path: plugin.ts hands
+    // bookEgressCompressFold an already-enriched config) the old guard saw the
+    // fallback's surviving messagePathOf function, skipped re-enrichment, and
+    // returned the classifier WITHOUT the policy — the kernel then read zero
+    // protectedLatestTools and a durable baseline silently lost its fold-time
+    // protection. (Pre-#9575 the same degraded read migrated the BLOCKED stamp
+    // to a foldable numeric ref — the #9557 e2e signature in
+    // tests/issue9335-egress-midhistory-durable.test.ts; #9575 retired BLOCKED,
+    // so the degradation is now latent, but the reader contract is still broken.)
+    // withDurableProtection is idempotent: an existing durable pattern takes
+    // the classified branch (classifier re-stamp only), so re-applying to an
+    // already-enriched config changes nothing.
     const restored = restoreProtectedUserPatterns(base);
     const lane = typeof session?.metadata["pluginAgent"] === "string" ? session.metadata["pluginAgent"] : undefined;
     const classifier = lane ? durableMessageToolPaths[lane] : undefined;
-    return classifier && !restored.messagePathOf ? withDurableProtection(restored, classifier) : restored;
+    return classifier ? withDurableProtection(restored, classifier) : restored;
 }
 
 /** Rebuild the host isMessageProtected predicate from the clone-safe
@@ -1404,7 +1297,6 @@ export interface ResidentFieldBreakdown {
     lastMessages: number;
     pluginSnapshot: number;
     blockContents: number;
-    contentStore: number;
     state: number;
     metadata: number;
     other: number;
@@ -1416,11 +1308,10 @@ export function residentBreakdown(session: Session): ResidentFieldBreakdown {
     const lastMessages = session.lastMessages ? deepSizeOf(session.lastMessages) : 0;
     const pluginSnapshot = session.pluginSnapshot ? deepSizeOf(session.pluginSnapshot) : 0;
     const blockContents = deepSizeOf(session.blockContents);
-    const contentStore = session.contentStore ? deepSizeOf(session.contentStore) : 0;
     const state = deepSizeOf(session.state);
     const metadata = deepSizeOf(session.metadata);
-    const other = Math.max(0, total - lastMessages - pluginSnapshot - blockContents - contentStore - state - metadata);
-    return { lastMessages, pluginSnapshot, blockContents, contentStore, state, metadata, other, total };
+    const other = Math.max(0, total - lastMessages - pluginSnapshot - blockContents - state - metadata);
+    return { lastMessages, pluginSnapshot, blockContents, state, metadata, other, total };
 }
 
 /** Whole-pool memory report for the /__bili/memory diagnostics endpoint:
@@ -1434,14 +1325,13 @@ export interface MemoryReport {
 
 export function memoryReport(): MemoryReport {
     const rows: MemoryReport["sessions"] = [];
-    const sums: ResidentFieldBreakdown = { lastMessages: 0, pluginSnapshot: 0, blockContents: 0, contentStore: 0, state: 0, metadata: 0, other: 0, total: 0 };
+    const sums: ResidentFieldBreakdown = { lastMessages: 0, pluginSnapshot: 0, blockContents: 0, state: 0, metadata: 0, other: 0, total: 0 };
     for (const session of sessions.values()) {
         const fields = residentBreakdown(session);
         sums.lastMessages += fields.lastMessages;
         sums.pluginSnapshot += fields.pluginSnapshot;
         sums.blockContents += fields.blockContents;
         sums.metadata += fields.metadata;
-        sums.contentStore += fields.contentStore;
         sums.state += fields.state;
         sums.other += fields.other;
         sums.total += fields.total;
@@ -1539,7 +1429,7 @@ export async function initSessions(): Promise<void> {
 /** Zero-valued stats for a fresh session (#1991) — exported so test fixtures
  *  can build sessions without retyping every field. */
 export function zeroStats(): Session["stats"] {
-    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, retrieveDropped: 0, retrieveDelivered: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 };
+    return { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0 };
 }
 
 type SessionMeta = { protocol?: Session["meta"]["protocol"]; upstreamOrigin?: string; label?: string };
@@ -1647,7 +1537,6 @@ export function createSession(id: string, meta?: Session["meta"]): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
     };
 }
 
@@ -1655,13 +1544,13 @@ const publishingForks = new Set<string>();
 
 // #4942: async — the existence probe must reach the DB on network storage
 // backends, or a fork could silently clobber a DB-only child row.
-export async function publishForkSession(session: Session, parentId: string): Promise<void> {
+export async function publishForkSession(session: Session, parentId: string, forkOpSeq?: number | null, postClone?: (session: Session) => Promise<void> | void): Promise<void> {
     if (publishingForks.has(session.id)) throw new Error("child fork publication in progress");
     if (sessions.has(session.id) || (await getStore().loadAsync(session.id))) throw new Error("child session already exists");
     publishingForks.add(session.id);
     try {
         makeResidentRoom(sessionWeight(session));
-        await getStore().persistForkSession(parentId, session);
+        await getStore().persistForkSession(parentId, session, forkOpSeq, postClone);
         session.persisted = getStore().enabled;
         sessions.set(session.id, session);
     } finally {
@@ -1859,6 +1748,7 @@ export function markDirty(session: Session): void {
 
 /**
  * #9004: write the egress plane's booked carrier rid back onto the block.
+ * #9514: AND issue the carrier its ref AT RECORD TIME.
  *
  * The fold books the summary carrier (acp_summary) with a fresh rid; the
  * kernel re-renders that carrier every turn from the block's stored summary.
@@ -1867,18 +1757,31 @@ export function markDirty(session: Session): void {
  * so the record leg binds the carrier BY RID ALONE — the carrier's msgid-keyed
  * lookup (#9016's last one) is retired; the carrier is an ordinary flow row.
  *
+ * The kernel's ref invariant is universal: every message the ledger records
+ * gets ref m<rid> (refs.ts ledgerSeq channel). The fold turn's own kernel
+ * pass cannot number the carrier — prune renders it AFTER assignRefs — so
+ * before #9514 its ref only existed after a later full-pass ledgerView scan,
+ * and the fork/snapshot paths papered over the gap with a permanent null ref
+ * (a hole in the child's ref space, and a type-based special case at every
+ * consumer). Here the ref is issued the moment the row is recorded: the same
+ * kernel allocator, the same m<rid> numbering, keyed by the carrier's msgid
+ * handle (acp_summary_bN) exactly as stampFlowNumbers leaves it. No consumer
+ * needs a type special case any more: byRaw[msgid] IS the carrier's ref.
+ *
  * Called after every recordEgressTurn that can book a carrier: the fold that
  * creates the block, and the main turn that first records a legacy block's
  * carrier (pre-carrierRid blocks book fresh, then get backfilled here). The
  * view is the (projected or stamped) ledger view recordEgressTurn returns;
  * each acp_summary row carrying a rid names its block via summaryBlockIdOf
  * (msgid). Idempotent — a block whose carrierRid already equals the booked rid
- * is left untouched, so repeat turns are no-ops.
+ * and a carrier whose ref already equals m<rid> are left untouched, so repeat
+ * turns are no-ops.
  */
 export function syncCarrierRidsFromLedger(session: Session, view: readonly EgressViewRow[]): void {
     if (view.length === 0) return;
     const byId = new Map(session.state.blocks.map((b) => [b.blockId, b] as const));
     let changed = false;
+    const carrierRows: { msgid: string; rid: number }[] = [];
     for (const row of view) {
         if (row.type !== "acp_summary" || typeof row.rid !== "number" || row.rid < 1) continue;
         const blockId = summaryBlockIdOf(row.msgid);
@@ -1886,6 +1789,43 @@ export function syncCarrierRidsFromLedger(session: Session, view: readonly Egres
         const block = byId.get(blockId);
         if (block !== undefined && block.carrierRid !== row.rid) {
             block.carrierRid = row.rid;
+            changed = true;
+        }
+        carrierRows.push({ msgid: row.msgid, rid: row.rid });
+    }
+    // #9514: record-time ref issuance. The invariant is unconditional —
+    // byRaw[handle] === m<rid> for every live carrier row. A held binding
+    // that disagrees means the carrier was re-booked at a new rid (the #9004
+    // test's re-fold shape): retire the stale binding (tombstone the old ref
+    // so the deadRef machinery treats it as what it is — a BLOCKED binding
+    // never entered byRef, so there is nothing to tombstone there) and
+    // re-issue below.
+    const refs = session.state.messageRefs;
+    const pending: { msgid: string; rid: number }[] = [];
+    for (const c of carrierRows) {
+        const held = refs.byRaw[c.msgid];
+        if (held === undefined) {
+            pending.push(c);
+            continue;
+        }
+        if (held !== indexToRef(c.rid)) {
+            delete refs.byRaw[c.msgid];
+            if (held !== BLOCKED_REF) {
+                delete refs.byRef[held];
+                const dead = new Set(session.state.deadRefs ?? []);
+                dead.add(held);
+                session.state.deadRefs = [...dead].sort();
+            }
+            pending.push(c);
+        }
+    }
+    if (pending.length > 0) {
+        const refResult = assignRefs(
+            pending.map((c): CoreMessage => ({ id: c.msgid, role: "system", contentType: "text", text: "", ledgerSeq: c.rid })),
+            { existing: refs, nextIndex: highestUsedIndex(refs) + 1, egressPlaneOn: true },
+        );
+        if (refResult.newlyAssigned > 0) {
+            session.state.messageRefs = refResult.map;
             changed = true;
         }
     }
@@ -1900,20 +1840,6 @@ export function cacheBlockContent(session: Session, blockId: string, content: Bl
 export function resetSessionCompression(session: Session): void {
     session.state = createInitialState();
     session.blockContents.clear();
-    // The kernel contract ties the store to the state ('host resets the store
-    // with the state'): a full rebase restarts refs at m00001, so old entries
-    // would misattribute under reused numbers. contentStoreDirty + markDirty
-    // deletes the on-disk envelope on the next save.
-    session.contentStore = undefined;
-    session.contentStoreDirty = true;
-    // #1343: rebase wipes both the queued injections and their acks (context
-    // rebuilt), so clear the durable ledger too — otherwise a later
-    // reconcileReloadedRetrievals would misattribute this expected loss as a
-    // proxy-restart drop.
-    session.pendingRetrievals.length = 0;
-    delete session.metadata.ccrUndelivered;
-    delete session.metadata.ccrDropNotes;
-    session.ccrReconcilePending = false;
     session.stats.lastInputTokens = 0;
     // #857: a zeroed baseline carries no provenance — drop any stale flag.
     delete session.stats.lastInputTokensSource;
@@ -2317,7 +2243,7 @@ function evictOldest(opts?: { overrideGrace?: boolean }): boolean {
     const ok = getStore().flushSync(s);
     if (!ok) {
         // A prior save does not contain the latest mutations. Keep newer
-        // state resident whenever its flush fails, including CCR failures.
+        // state resident whenever its flush fails.
         return false;
     }
     sessions.delete(oldestId);

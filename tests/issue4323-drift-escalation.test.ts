@@ -248,7 +248,7 @@ function makeSession(id: string, requests: number, blocks: CompressionBlock[]): 
         lastMessages: [],
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as unknown as Session;
 }
 
@@ -376,7 +376,7 @@ test("#4323 C: frozenEnvelopeSessions rides the /__bili/status wire", async () =
         rmBestEffort(dir);
     } finally {
         delete process.env.BILI_STORAGE_UNIFIED;
-        _setStoreForTest(new SessionStore({ enabled: false, dir: tmpDir("wire-out") }));
+        _setStoreForTest(new SessionStore({ enabled: true, dir: tmpDir("wire-out") }));
     }
 });
 

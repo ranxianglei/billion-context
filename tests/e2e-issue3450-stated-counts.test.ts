@@ -136,7 +136,7 @@ test("e2e #3450 T1: stated counts arm at the MEASURED size, reserve the completi
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstreamPort, 1_000_000));
     await once(proxy, "listening");
@@ -216,7 +216,7 @@ test("e2e #3450 T2: with a small stated window the same counts rescue the turn I
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer(proxyBaseOptions(upstreamPort, 40_000));
     await once(proxy, "listening");

@@ -19,7 +19,7 @@ function close(server: http.Server): Promise<void> {
 }
 
 test("forward: strips hop-by-hop and Connection-named headers both ways (#80)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let capturedReqHeaders: IncomingHttpHeaders = {};

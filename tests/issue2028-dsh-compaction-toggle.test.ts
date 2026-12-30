@@ -185,7 +185,7 @@ async function get(port: number, reqPath: string): Promise<{ status: number; bod
 }
 
 test("#3666: web API no longer exposes or accepts the switch; the guard refuses unconditionally", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-2028-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });

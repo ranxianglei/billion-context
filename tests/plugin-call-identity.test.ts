@@ -13,6 +13,13 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-call-identity-"));
 for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"]) process.env[key] = path.join(home, key);
 process.env.BILI_CONFIG_FILE = path.join(home, "config.json");
 process.env.BILI_SESSIONS_DIR = path.join(home, "sessions");
+// #9442: plugin-lane call-identity mechanics, NOT the egress plane. eg-on mints
+// refs only from the egress store's rid stamp; this hermetic suite disables the
+// store, so with the plane ON the #8991 identity gate 500s the first turn
+// (egress_store_missing) and prescribes "set BILI_ROLLOUT_EGRESS_PLANE=0". Pin the
+// plane OFF (seq-ledger-pr3.test.ts pattern) — the #9442 report notes this suite is
+// eg-off green.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 after(() => rmrf(home));
 const { defaultConfig } = await import("acp-kernel");
 const { startServer } = await import("../src/server.ts");
@@ -36,7 +43,7 @@ async function harness() {
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     _resetPluginStateForTest();

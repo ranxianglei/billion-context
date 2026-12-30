@@ -4,13 +4,15 @@ import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMess
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
-import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, appendEgressTurnBatch, mintEgressResTag } from "../storage/egress-record.js";
-import type { EgressViewRow } from "../storage/egress-state.js";
+import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag, markEgressRecordingFault } from "../storage/egress-record.js";
+import { EgressConcurrentWriteError, EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
+import { THREADS_REANCHOR_KEY } from "./threads-lane.js";
+import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import { egressPlaneGateOn } from "../knobs.js";
+import { renderAnchorTag } from "./egress-anchor.js";
+import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
 
 export const HANDOFF_REPLY_MAX_BYTES = 1_500_000;
 
@@ -32,18 +34,26 @@ export type HandoffReply = ReturnType<typeof createHandoffReply>;
  * content types. Callers skip nulls: an under-count can only shift a cluster
  * SUFFIX for an identical repeated identity, never mint a wrong bare id.
  */
-function baseIdOfCore(m: BiliMessage): string | null {
+export function baseIdOfCore(m: BiliMessage): string | null {
     const text = m.text ?? "";
+    // #9271: on the egress plane the codec mints NO id — rows are born "" and
+    // the record leg issues the server-issued r<rid> (KDD #28). baseIdOfCore
+    // was the one place still deriving the off-plane content-hash identity on
+    // the plane: the h_ it handed to ClusterCounter leaked into the reply
+    // bytes and faulted the record leg's identity guard. Passing egressPlaneOn
+    // keeps it in the plane's identity space ("" births through ClusterCounter
+    // unchanged, #8949); off-plane the bytes are identical to before.
+    const plane = { egressPlaneOn: egressPlaneGateOn() };
     switch (m.contentType) {
         case "text":
             if (m.imagePart) return null;
-            return deriveCanonicalMessageId(m.originalRole ?? m.role, "text", text);
+            return deriveCanonicalMessageId(m.originalRole ?? m.role, "text", text, plane);
         case "reasoning":
-            return deriveCanonicalMessageId("assistant", "reasoning", text);
+            return deriveCanonicalMessageId("assistant", "reasoning", text, plane);
         case "tool-call":
-            return deriveCanonicalMessageId("assistant", "tool-call", canonicalToolArgs(text), { toolName: m.toolName });
+            return deriveCanonicalMessageId("assistant", "tool-call", canonicalToolArgs(text), { ...plane, toolName: m.toolName });
         case "tool-result":
-            return deriveCanonicalMessageId("tool", "tool-result", text, { toolName: m.toolName });
+            return deriveCanonicalMessageId("tool", "tool-result", text, { ...plane, toolName: m.toolName });
         default:
             return null;
     }
@@ -104,6 +114,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     let earlyTag: string | null = null;
     let earlyKey: string | undefined;
     let earlyBound = false;
+    // #9036: the rid of the LAST res row save() booked for this reply (ANY
+    // content type — text, tool-call, reasoning). Surfaced via anchorTag(): the
+    // wire anchor the incremental probe forks at. The value-start res tag only
+    // covers TEXT rows, so a reply ending on a tool-call / reasoning part used
+    // to leave the probe's anchor stuck on the last text row (stale-anchor 500
+    // on every resend, #9036). null = nothing booked (plane off / interrupted /
+    // failed) => no anchor.
+    let lastBookedRid: number | null = null;
     // #8970 (deferred booking): this reply owns a pending req batch (the handle
     // travels prepare -> Prepared -> relay -> here). deferredMint: the
     // speculative res tag is on the wire (the row does NOT exist yet).
@@ -139,6 +157,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
     // Never throws: a recording fault must not break the response path; a
     // citation-tag assertion fault is logged loudly, not rethrown (this runs in a
     // finally / mid-stream, where throwing would mask the turn's real exit).
+    // EXCEPTION (#9130 ruling "不要留活口"): the full-table-load assertion
+    // (EgressFullTableLoadError) IS rethrown below — a hard fault, never degraded.
     const foldEarlyIntoRow = (): void => {
         // #8970: a deferred turn's speculative row does not exist (nothing is
         // booked until save()) -- there is nothing to fold into.
@@ -169,6 +189,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 }
             }
         } catch (err) {
+            // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+            if (err instanceof EgressFullTableLoadError) throw err;
             if (err instanceof EgressInvariantFaultError) {
                 loggerLog("error", `[egress] early fold FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
             } else {
@@ -309,6 +331,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
         // res wire stamps this onto the response so the client can read each
         // message's rid off the response instead of the flow table.
         citation(): string | null { return capturedCitationTag; },
+        // #9036: the wire anchor for this reply's LAST booked res row — the rid
+        // the incremental probe must fork at (ANY content type). null when
+        // nothing was booked (plane off / interrupted / failed / idempotent
+        // skip): no anchor, the probe returns null and the server full-parses
+        // (the res-tag fork fallback is retired -- rule 0, #9056).
+        anchorTag(): string | null {
+            return lastBookedRid === null ? null : renderAnchorTag(lastBookedRid);
+        },
         // #8970: terminal hook for stream pipes that never run the kernel loop
         // (raw proxy passthrough / JSONL strip / reasoning guard / zed NDJSON /
         // reset-after-success non-SSE / forged responses) — relay's outer
@@ -330,12 +360,26 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             const egressStore = getStore()?.egressOpLogStore?.();
             if (egressStore == null) { deferredSuppressed = true; return; }
             try {
-                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
+                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger, nudgeJson: pending.nudgeJson });
+                // #9214: the threads fold re-anchor landed — clear the flag.
+                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
             } catch (err) {
-                // CAS moved / corrupt batch: the turn's rows re-record via the
-                // next echo (the existing self-heal class). A speculative res
-                // wire tag minted earlier is left dangling — same class as a
-                // save() flush failure.
+                // #9021 (rule 0): a corrupt ledger point at finalize time is
+                // critical req-row history — propagate it (mirrors the save()
+                // flush above), not suppress into a silent loss.
+                if (err instanceof EgressStateCorruptError) throw err;
+                // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode failure=failure):
+                // in eg mode a failed deferred flush is a real req-row loss — surface
+                // it loudly (relay.ts:398 catches + logs at error level). Non-eg keeps
+                // the legacy suppress-and-re-record-on-next-echo behavior (out of scope).
+                // EXCEPTION (#9061 re-review MINOR-4, both reviewers): a stale deferred
+                // turn (EgressConcurrentWriteError = the CAS guard refused a concurrent-
+                // turn race) is the SAME benign signal save() suppresses — booking nothing
+                // is the designed outcome and the dangling wire tag self-heals via the
+                // next turn's echo. Exempt it here too so finalizeStream and save() treat
+                // a benign CAS race identically (suppress-and-warn), not loudly.
+                if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) throw err;
                 deferredSuppressed = true;
                 loggerLog("warn", `[egress] deferred finalize flush failed (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
             }
@@ -386,6 +430,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 }
                 return null;
             } catch (err) {
+                // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                if (err instanceof EgressFullTableLoadError) throw err;
                 if (err instanceof EgressInvariantFaultError) {
                     loggerLog("error", `[egress] early mint FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
                     throw err;
@@ -446,7 +492,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             foldEarlyIntoRow();
         },
         save() {
-            if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            // #9320: an empty reply must not skip a deferred turn's pending req-batch
+            // flush — the request was sent and must be recorded even when the model
+            // returned no output. Res-row booking is a no-op on empty messages.
+            if (discarded || (!messages.size && !deferred) || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
             // #8936 (review fix): skip ONLY a no-change re-save (see `dirty`
             // above). A re-save after further deltas must still run — it
             // refreshes metadata.handoffResponse/handoffReply and folds or
@@ -460,8 +509,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             // r<rid>; next turn's reconcileEchoedOrphans binds the echoed rows BY
             // RID (#8953 — no content guessing), so the response never faults on
             // the identity guard and never duplicates a row. No-op when the egress
-            // plane is off (no egress store); a recording failure never breaks the
-            // reply path.
+            // plane is off (no egress store). In eg mode (rule 0 — 兜底移除, owner
+            // ruling "failure is failure") a recording failure DOES break the reply
+            // path: save()'s outer catch marks + rethrows it loudly (batch-3) instead
+            // of the old warn-and-continue; non-eg keeps best-effort warn-and-continue.
             // 2026-12-16 (#8751): this capture-time pass now runs for EVERY mode —
             // host (plugin/envelope) AND idless (proxy/MCP/no-msgid). The reply is
             // minted into the flow with the server-issued "" msgid and an issued
@@ -506,12 +557,24 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     nowMs: pending.nowMs,
                                     prev: pending.prev,
                                     ledger: pending.ledger,
+                                    nudgeJson: pending.nudgeJson,
                                 });
+                                // #9214: the threads fold re-anchor landed — clear the flag.
+                                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                                if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
                             } catch (flushErr) {
-                                if (flushErr instanceof EgressInvariantFaultError) throw flushErr;
+                                // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode
+                                // failure=failure): a failed deferred REQ flush is a real
+                                // req-row loss. Restore the #8970 suppression flag FIRST (a res row
+                                // never books without its req batch) so the res-recording fallback
+                                // below can't book a dangling res, THEN throw so the failure is loud.
+                                // NOTE: save()'s outer catch warn-and-continues on non-EIF throws
+                                // ONLY in non-eg mode; in eg mode (rule 0, batch-3) it marks +
+                                // rethrows the flush failure loudly (the reply-capture policy —
+                                // owner ruling). EIF propagates in both modes.
+                                // (this block is already eg-gated by egressPlaneGateOn()).
                                 deferredSuppressed = true;
-                                view = [];
-                                loggerLog("warn", `[egress] deferred req flush failed (session=${session.id}): ${flushErr instanceof Error ? flushErr.message : String(flushErr)} -- res not booked alone`);
+                                throw flushErr;
                             }
                         } else if (deferred && !deferredSettled) {
                             // The pending was evicted (8+ in-flight turns) or
@@ -538,6 +601,17 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                             const earlyAt = deferredFirst && earlyRid !== null && earlyKey !== undefined && messages.has(earlyKey) ? allKeys.indexOf(earlyKey) : -1;
                             const orderedKeys = earlyAt >= 0 ? [earlyKey as string, ...allKeys.slice(0, earlyAt), ...allKeys.slice(earlyAt + 1)] : allKeys;
                             let beforeRid = earlyRid ?? undefined;
+                            // #9036 (review round-2): rids confirmed live THIS
+                            // save. recordedParts survives across saves, so a row
+                            // that vanished between saves (U-path update failed ->
+                            // warn + continue) leaves a STALE entry behind; the
+                            // rescan below must not name it, or the next turn's
+                            // probe 500s on "anchor rid X is not a res row in the
+                            // egress ledger". Tracking the live rids keeps the
+                            // anchor on rows that exist WITHOUT changing the
+                            // pre-existing "vanished parts are not re-booked"
+                            // behavior (that quirk predates #9036, out of scope).
+                            const liveRids = new Set<number>();
                             for (const [oi, key] of orderedKeys.entries()) {
                                 if (earlyAt >= 0) beforeRid = oi === 0 || earlyRid === null ? undefined : (oi <= earlyAt ? earlyRid : undefined);
                                 else if (key === earlyKey) beforeRid = undefined;
@@ -573,6 +647,7 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     if (updated) {
                                         if (existingRid === earlyRid) earlyBound = true;
                                         recorded = { rid: existingRid, tag: existingTag };
+                                        liveRids.add(existingRid);
                                     } else {
                                         loggerLog("warn", `[egress] capture row ${existingRid} vanished before save() for session ${session.id}`);
                                         continue;
@@ -598,9 +673,55 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                 // parts (it backs save()'s return + fallback gate).
                                 if (recorded !== null) {
                                     recordedParts.set(key, { ...recorded, message: entry.message });
+                                    liveRids.add(recorded.rid);
                                     if (m.contentType === "text") {
                                         if (firstTextRid === null) { firstTextRid = recorded.rid; firstTextTag = recorded.tag; }
                                     } else if (captureRid === null) captureRid = recorded.rid;
+                                }
+                            }
+                            // #9036 (review B-1): the anchor names the ledger's LAST
+                            // res row by POSITION, not by booking order. orderedKeys
+                            // puts the early (cited) row first, and pre-parts re-insert
+                            // BEFORE it (beforeRid=earlyRid mints them a HIGHER rid at
+                            // a LOWER pos) — so for a [reasoning, text] reply the loop
+                            // books text first and reasoning last, while the ledger's
+                            // pos order ends on the early text row. Naming the last
+                            // BOOKED row would 500 the next turn's probe forever (stale
+                            // anchor). Rescan the recorded parts in wire (insertion =
+                            // streaming = ledger-pos) order and take the last hit: that
+                            // is the ledger's final res row, whatever the booking order
+                            // was. The U-path re-books the same rids, so a re-save
+                            // converges to the same value. The liveRids guard skips
+                            // a row that vanished between saves (a stale recordedParts
+                            // entry -- see above), so the anchor never names a dead rid.
+                            for (const wireKey of allKeys) {
+                                const rec = recordedParts.get(wireKey);
+                                if (rec !== undefined && liveRids.has(rec.rid)) lastBookedRid = rec.rid;
+                            }
+                            // #9076: persist the last anchor this reply issued, so the
+                            // incremental-resend anchor check compares the client anchor
+                            // against "the last anchor the server actually issued" instead
+                            // of "the ledger's last res row" — an interrupted turn's
+                            // early-minted res row (mintEarly) advances the latter WITHOUT
+                            // reaching save() (no anchor), deadlocking the next probe with
+                            // a permanent stale-anchor 500. Written ONLY here (save()), so
+                            // interrupted turns never advance it.
+                            //
+                            // #9076 review: the anchor is emitted from lastBookedRid
+                            // (anchorTag). If THIS write fails while the client holds an
+                            // OLDER anchor, emitting the new anchor would leave the client
+                            // ahead of ext — recreating the exact stale-anchor wedge this
+                            // PR fixes. So a write failure suppresses THIS turn's anchor
+                            // (lastBookedRid=null → anchorTag()=null): the client keeps the
+                            // previous anchor, which still matches ext. Degraded fork point
+                            // (the client re-sends more), never a wedge. Loud log, never a
+                            // silent best-effort on consistency-critical state (rule 0).
+                            if (lastBookedRid !== null) {
+                                try {
+                                    getStore().setSessionExt(session.id, EGRESS_LAST_ANCHOR_KEY, lastBookedRid);
+                                } catch (extErr) {
+                                    lastBookedRid = null;
+                                    loggerLog("error", `[egress] anchor persistence FAILED (session=${session.id}): ${extErr instanceof Error ? extErr.message : String(extErr)} — anchor suppressed this turn, client keeps its previous anchor (no stale-anchor wedge)`);
                                 }
                             }
                         }
@@ -608,8 +729,13 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 }
                 dirty = false;
             } catch (err) {
-                // egress recording is best-effort (shadow lane, zero impact):
-                // a store or write failure must never break the reply path.
+                // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+                if (err instanceof EgressFullTableLoadError) throw err;
+                // egress recording is best-effort in non-eg mode (shadow lane,
+                // zero impact): a store or write failure must never break the
+                // reply path. In eg mode that is REVERSED — a recording failure is
+                // a hard fault (owner ruling "failure is failure", #9061 batch-3),
+                // see the eg-mode block below.
                 // #8856 (review P1): EXCEPT the owner's citation-tag assertion —
                 // a contract violation is a loud fault, never a silent skip
                 // (same rule as recordEgressReply / recordEgressTurnSafely).
@@ -622,6 +748,27 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // (review A P1-1: observability must not regress on a loud fault).
                 if (err instanceof EgressInvariantFaultError) {
                     loggerLog("error", `[egress] reply capture FAILED the citation-tag assertion (session=${session.id}): ${err.message}`);
+                    throw err;
+                }
+                // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
+                // failure", #9061 batch-3): in eg mode a reply-recording failure is
+                // a hard fault — mark + rethrow so the top-level funnel answers 5xx
+                // (JSON path) or the streaming pipe surfaces it (streaming path),
+                // instead of degrading to a warn and letting the turn "succeed" with
+                // a missing reply row. Marked so downstream landing sites attribute
+                // it to egress recording, never to an upstream/transport error.
+                // Non-eg keeps the best-effort warn below (shadow lane, out of scope).
+                //
+                // EXCEPTION — EgressConcurrentWriteError is NOT a recording failure:
+                // it is the #8970 deferred-booking CAS guard refusing a stale turn
+                // (a concurrent writer won the flush). The loser books nothing by
+                // design and its dangling wire tag self-heals via the client's echo
+                // re-record (egress-deferred-booking-8970.test.ts:204). Throwing it
+                // would fail an already-answered turn and break that contract, so it
+                // falls through to the suppress-and-warn path in BOTH modes.
+                if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) {
+                    markEgressRecordingFault(err);
+                    loggerLog("error", `[egress] reply capture FAILED (session=${session.id}) — surfacing, NOT degrading: ${err instanceof Error ? err.message : String(err)}`);
                     throw err;
                 }
                 // #8920 (review MEDIUM-1): non-invariant failures (transient DB
@@ -707,67 +854,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // bounded by the HANDOFF_REPLY_MAX_BYTES cap) — accepted to
                 // close the idle-persistence gap without touching the view.
                 if (rows.length > 0) session.metadata["handoffReply"] = { request, rows };
-            }
-            // 2026-12-10 (server-issued identity): record the reply into the
-            // egress op log so it carries a server-issued rid and survives a
-            // restart. The metadata stash above is stripped for egress sessions,
-            // so without this the reply would be lost on restart (the #6947
-            // idle-persistence gap, egress flavour). Kernel ids are derived
-            // EXACTLY as the stash does (ClusterCounter pre-seeded from the
-            // conversation) and the same case the stash skips is skipped here.
-            // Best-effort — never breaks the response.
-            //
-            // m7 (review): a folded re-render snapshot is a PRUNED view, so
-            // seeding the cluster counter from it under-counts occurrences and
-            // mints reply ids that won't join the re-send (churn). The egress
-            // ledger is the full, unpruned history — seed from it when the
-            // snapshot is folded so the reply is STILL recorded (fold state must
-            // not block reply persistence; a restart in this window used to lose
-            // it, and chain-continuation clients never re-send to self-heal).
-            // When the ledger is unavailable the snapshot fallback degrades to
-            // the pre-m7 best effort — recordEgressReply self-guards on the same
-            // ledger, so a wrong-seed recording is rejected before it lands.
-            //
-            // #8751 (review MAJOR-1): the capture pass above already records the
-            // reply for EVERY mode, so this return-time path is now only a
-            // FALLBACK for when the capture pass did not record (egress plane off
-            // / no store / empty view → captureRid === null). Running it anyway
-            // double-records: on a folded re-render the ledger seed below already
-            // contains the capture orphan, so the reply is counted twice and
-            // mints a `_1` duplicate id that slips past recordEgressReply's
-            // idempotency guard (it compares bytes.id, and `base_1` !== `base`),
-            // appending a second identical reply row. Gate on captureRid === null.
-            // #8970: a deferred turn whose flush failed (or whose pending was
-            // lost) must NOT fall through to recordEgressReply -- a res row
-            // never books without its req batch.
-            if (Array.isArray(snapshot) && captureRid === null && recordedParts.size === 0 && !deferredSuppressed) {
-                try {
-                    let ledgerCore: BiliMessage[] | null = null;
-                    if (session.lastMessagesFolded === true) {
-                        const st = getStore()?.egressOpLogStore();
-                        const view = st?.egressStateView(session.id) ?? [];
-                        if (view.length > 0) ledgerCore = rebuildCoreFromLog(view);
-                    }
-                    const egressClusters = new ClusterCounter();
-                    const seed: readonly BiliMessage[] = ledgerCore ?? snapshot;
-                    for (const m of seed) {
-                        const b = baseIdOfCore(m);
-                        if (b !== null) egressClusters.next(b);
-                    }
-                    const derived: BiliMessage[] = [];
-                    for (const entry of messages.values()) {
-                        const m = restampForJoin(protocol, entry.message);
-                        const b = baseIdOfCore(m);
-                        if (b === null) continue; // image-part core — skip (same rule as the stash)
-                        derived.push({ ...m, id: egressClusters.next(b) });
-                    }
-                    if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
-                } catch (err) {
-                    /* best-effort: reply recording must never break the response */
-                    // #8856 (review P1-1/P2-2): EXCEPT the owner's citation-tag
-                    // assertion — same rethrow rule as the capture path above.
-                    if (err instanceof EgressInvariantFaultError) throw err;
-                }
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);

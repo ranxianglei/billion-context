@@ -4,6 +4,7 @@ import test from "node:test";
 import { createInitialState } from "acp-kernel";
 import { buildStatusPanel } from "acp-kernel/panel";
 import { storageStatusLabel } from "../src/persist.ts";
+import { resolveStorageMode } from "../src/knobs.ts";
 
 function withEnv(env: Record<string, string | undefined>, fn: () => void): void {
     const saved = new Map<string, string | undefined>();
@@ -24,8 +25,8 @@ function withEnv(env: Record<string, string | undefined>, fn: () => void): void 
 
 /** Pins the config-file tier OFF (missing file → empty config) so the label
  *  matrix below tests the ENV tier alone — otherwise a developer machine
- *  with `storage.unified` in its billion-context.json leaks "full" into the
- *  legacy expectation and the suite goes red for no code reason. */
+ *  with `storage.unified` in its billion-context.json leaks into the env-tier
+ *  expectation and the suite goes red for no code reason. */
 const HERMETIC_CONFIG = `/tmp/bili-mode-label-hermetic-${process.pid}.json`;
 
 function withHermeticConfig(fn: () => void): void {
@@ -68,12 +69,20 @@ test("storage mode label: env matrix matches the store's effective resolution", 
             assert.equal(storageStatusLabel(), "storage: full (unified-first reads, dual-write)", `BILI_STORAGE_UNIFIED=${v}`);
         });
     }
-    // encryption is a hard opt-out: the label must show the downgrade, never
-    // claim the mode the sidecar refused to open in
+    // Encryption is RETIRED (#9272): the store constructor refuses a key
+    // outright, so the label is a pure mode read and never reflects encryption.
     withEnv({ BILI_STORAGE_UNIFIED: "full", BILI_ENCRYPTION_KEY: "00".repeat(32) }, () => {
-        assert.equal(storageStatusLabel(), "storage: full requested — blocked by BILI_ENCRYPTION_KEY, running legacy-only");
+        assert.equal(storageStatusLabel(), "storage: full (unified-first reads, dual-write)");
     });
     });
+});
+
+test("resolveStorageMode refuses retired + garbage spellings (#9272)", () => {
+    for (const v of ["legacy", "0", "false", "garbage", "nonsense"]) {
+        withEnv({ BILI_STORAGE_UNIFIED: v, BILI_ENCRYPTION_KEY: undefined }, () => {
+            assert.throws(() => resolveStorageMode(process.env), /#9272/, "BILI_STORAGE_UNIFIED=" + v);
+        });
+    }
 });
 
 test("status panel: storage line renders under the version line", () => {

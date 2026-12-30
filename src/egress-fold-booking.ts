@@ -1,0 +1,312 @@
+/**
+ * #9501: the egress fold-booking chokepoint — the ONE place a compress fold is
+ * retired out of the egress op-log, shared by EVERY compress path.
+ *
+ * Why this module exists (the #9501 bug): a fold commits session.state
+ * (applyCompression / applyRanges), but the egress op-log only retires rows via
+ * an explicit D-run (recordEgressFoldDelta). The per-turn record seam never
+ * emits D (#9232: "fresh rows → I, bound-and-changed rows → U, unchanged → no
+ * op, never D"). So a fold that is never booked leaves its folded rids LIVE in
+ * the flow forever — the ledger diverges from the outbound view and the session
+ * only ever grows. This booking used to live inline in the plugin HTTP handler
+ * (src/plugin.ts), which only the native-agent lanes (pi/opencode) reach; the
+ * wire/loop lanes (codex/claude) commit the fold through applyRanges and never
+ * booked it, so their folded rids leaked (#9501). Moving the booking into
+ * applyRanges' success path (the single chokepoint every compress path funnels
+ * through) closes that gap; the plugin handler now delegates here too.
+ *
+ * Also hosts egressOpLogSource (the rid-keyed flow-replay fold source),
+ * moved here so the booking and the plugin handler share one implementation
+ * with no import cycle.
+ */
+import { type FoldDeltaResult, type CoreMessage, type CompressionState, highestUsedIndex } from "acp-kernel";
+import { getStore } from "./persist.js";
+import { rebuildCoreFromLog } from "./storage/egress-serve.js";
+import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
+import { EgressFullTableLoadError } from "./storage/egress-state.js";
+import { isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
+import type { CompressResultRecord } from "./compress-result.js";
+import {
+    egressBlockLedgerFor,
+    egressTruncationRids,
+    foldReasoningReclaimRids,
+    stampFlowNumbers,
+} from "./server/egress-lane-io.js";
+import { THREADS_REANCHOR_KEY } from "./server/threads-lane.js";
+import { RESPONSES_REANCHOR_KEY } from "./server/responses-delta-lane.js";
+import {
+    syncCarrierRidsFromLedger,
+    type Session,
+} from "./session.js";
+import { log as loggerLog } from "./logger.js";
+
+/** #7658 wiring 2: the egress op-log snapshot source. An egress-on
+ *  session's unified leg is frozen, so once the in-memory raw snapshot is
+ *  gone (dropOverCap under BILI_PUBLIC_SNAPSHOT_CAP_BYTES, or a cold
+ *  process whose reconstruction only sees the frozen-at-arm-point rows)
+ *  the flow is the ONLY place that still holds the full history — and it
+ *  is the content authority by ruling 7439-5, same source the lane serves
+ *  from. Last resort after the raw snapshot and the raw-tail
+ *  reconstruction, so sessions where those still work keep today's
+ *  behavior. */
+export function egressOpLogSource(session: Session): CoreMessage[] | null {
+    if (session.metadata.egressAuthority !== true) return null;
+    const st = getStore().egressOpLogStore();
+    if (!st) return null;
+    // The view read is a FLOW REPLAY — it throws EgressStateCorruptError on a
+    // damaged log (the same hard-fail the lanes hit every request). This
+    // helper runs in the fork route OUTSIDE its structured-error try, so a
+    // damaged parent must degrade to "no source" (a clean 409
+    // SNAPSHOT_UNAVAILABLE from forkSnapshot) rather than an unhandled 500.
+    // The child's own recovery walk decides the copied log's health.
+    let view;
+    try {
+        view = st.egressStateView(session.id);
+    } catch (err) {
+        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
+        if (err instanceof EgressFullTableLoadError) throw err;
+        loggerLog("warn", `[plugin] egress op-log fork source unreadable for ${session.id} — fork falls through to the next source: ${String(err)}`);
+        return null;
+    }
+    // #8841: the fork source must be the kernel's DENSE conversation, aligned to
+    // the kernel's live ref map — not a direction-filtered subset. The kernel
+    // numbers EVERY conversation message by r<rid> (messageRefs: m0000N <-> rN),
+    // INCLUDING assistant replies the client echoed back (each occupies its own
+    // ref). The flow stores request rows with those stamped r<rid> ids, but
+    // capture rows (server replies recorded at generation time, #8452/#8751)
+    // store a content-hash id (h_...) instead, and an UN-echoed capture was never
+    // presented to the kernel so it has no r<rid> ref at all.
+    //
+    // The previous attempt dropped every 'res' row to dodge the byRaw 409 -- but
+    // an echoed assistant reply IS a kernel conversation message, so dropping it
+    // punched a hole in the ref sequence (m00001, m00003, m00005 ...) and every
+    // compress range spanning the hole died on "refs no longer back any visible
+    // message". Align instead of exclude: keep a flow row iff the kernel knows its
+    // r<rid> id, and re-key the row's id to that r<rid>. Un-echoed captures (no
+    // r<rid> ref) drop out; echoed replies stay as the dense conversation messages
+    // they are, so the ref sequence has no gaps.
+    const byRaw = session.state.messageRefs.byRaw;
+    // #8887/#9514: a rendered summary carrier (flow type "acp_summary", id
+    // acp_summary_bN) is a first-class member of a folded conversation. Its
+    // byRaw key is the msgid handle, NOT r<rid> (stampFlowNumbers deliberately
+    // keeps the carrier's kernel identity), and #9514 issues its ref AT RECORD
+    // TIME (syncCarrierRidsFromLedger) — so the handle lookup below completes
+    // the "kernel knows this row" predicate with no type special case. Keep
+    // the arm, else a folded parent loses its summary on the fork identity
+    // path (the carrier row would be filtered out and the fold invisible).
+    // #9121: legacy ledgers may carry acp_turn_sep_* rows (booked before the
+    // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
+    // at the source so every consumer (fold/fork/compress) replays a clean
+    // conversation and the fold's full diff force-retires the stale rows.
+    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || byRaw[r.msgid] !== undefined) && !isResponsesTurnSeparatorId(r.msgid));
+    if (conversation.length === 0) return null;
+    const rebuilt = rebuildCoreFromLog(conversation);
+    if (!rebuilt) return null;
+    // #9052: bake the flow's STRUCTURED rid (row.rid) onto the rebuilt
+    // conversation at source — the record leg binds rows BY RID and the
+    // fold's attestation reads message.ledgerSeq. See stampFlowNumbers.
+    return stampFlowNumbers(rebuilt, conversation, byRaw, new Set(session.state.deadRefs ?? []));
+}
+
+/**
+ * #9501: book a committed compress fold into the egress op-log — retire the
+ * folded rids (D-run), land the fresh summary carrier (I), sync the block
+ * ledger, and re-mint the client's incremental anchor on the receipt.
+ *
+ * MUST be called from the compress path's success point (applyRanges' final
+ * return) for an egress-authority session whose fold created >= 1 block. The
+ * per-turn record seam never emits D (#9232), so without this the fold's rids
+ * stay live in the flow forever (ledger/view divergence — #9501).
+ *
+ * Gating is the CALLER's job (egressAuthority && outcome applied|partial &&
+ * blocksCreated > 0); this function re-checks only the store/source availability
+ * and returns the receipt unchanged when the fold has nothing to book against
+ * (no unified store, or an empty flow — the synthetic/test shape). A booking
+ * failure is NOT caught here: it propagates so the caller surfaces a 500
+ * (rule 0 — never swallowed into a warn). #9725: the caller's pre-booking
+ * commit is gated off for exactly the calls that reach this function, so a
+ * booking fault leaves session.state PRE-fold — the two planes never diverge;
+ * the loud 500 lets the model retry from a consistent state.
+ */
+export function bookEgressCompressFold(args: {
+    session: Session;
+    /** #9635: the ledger view (the egress fold source) the fold was computed
+     *  against. applyCompression's declaration (args.fold) was computed over
+     *  THIS view, so every declared id resolves to a ledger row. The booking
+     *  no longer re-derives the fold source itself. */
+    foldSrc: CoreMessage[] | null;
+    /** #9635: the fold declaration produced by applyCompression (input.fold).
+     *  The booking consumes it directly instead of re-running the fold
+     *  pipeline (computeFoldDelta) — the fold's product IS this delta (#9621).
+     *  Optional only for the #9501 no-flow path, where foldSrc is null and the
+     *  booking returns before the declaration is read. */
+    fold?: FoldDeltaResult;
+    /** The compress receipt text; returned AS-IS — an ordinary tool result.
+     *  (#9570/#9623: no anchor tag is appended here anymore.) */
+    receiptText: string;
+    /** #9570: the fold's machine-readable outcome record — stamped on the
+     *  blocks this fold births (EgressBlockSnapshot.compressResult), so
+     *  success/failure is a payload read, never a receipt-text match. Absent
+     *  on callers that don't track the outcome (the record leg); blocks born
+     *  without it simply carry no record. */
+    compressResult?: CompressResultRecord;
+    /** #9725: the post-fold in-memory state the caller committed (or would have
+     *  committed) before calling. The no-flow skip path below commits it — the
+     *  fold lives in memory, warned UNBOOKED — exactly as the old caller-side
+     *  pre-commit did. A booking FAULT commits nothing: the caller's commit is
+     *  gated off, so session.state stays PRE-fold and the two planes agree.
+     *  Absent on direct drivers that manage their own commit. */
+    unbookedState?: CompressionState;
+}): string {
+    const { session } = args;
+    let receiptText = args.receiptText;
+    const foldStore = getStore()?.egressOpLogStore();
+    const foldSrc = args.foldSrc;
+    if (!foldStore || !foldSrc || foldSrc.length === 0) {
+        // #9501 review nit: a fold that created blocks but found no flow to book
+        // against is abnormal for an egress-authority session (the authority
+        // stamp implies a flow). The fold is committed HERE (below) but left
+        // UNBOOKED, so make the skip visible instead of silent (rule 0); the
+        // receipt returns unchanged.
+        // #9725: this skip is the ONE path that commits without booking — the
+        // caller's pre-booking commit is gated off for every call that reaches
+        // this function, so commit the caller's post-fold state here (the
+        // historical "fold lives in memory" behavior, preserved). The warn
+        // stays loud.
+        if (args.unbookedState) session.state = args.unbookedState;
+        loggerLog("warn", `[${session.id}] [egress-fold] compress fold created blocks but the egress flow is empty/unavailable — fold committed but NOT booked into the op-log (#9501). The block plane carries NO verdict for this fold; session_ext["compress:last-result"] still records the attempt — reconcile the two planes if they disagree (#9570)`);
+        return receiptText;
+    }
+    // #9635: the fold declaration is CONSUMED, not recomputed. applyCompression
+    // ran the fold pipeline over foldSrc — the ledger view this booking is
+    // reconciled against, handed to it as the `fold` input — and produced this
+    // delta. No egressOpLogSource re-derivation and no computeFoldDelta re-run
+    // happen here anymore: the fold's product IS this delta (#9621). foldSrc is
+    // stampFlowNumbers-stamped (every row carries a ledgerSeq, legacy rows are
+    // dropped at source), so the #9029/#8797 tripwires pass by construction;
+    // the egress plane (#9235) and the reasoning-blank reclaim (#9176) are
+    // declared on the fold config applyCompression ran with.
+    // #9635: a valid fold source always carries a declaration — applyCompression
+    // declares whenever it is given a fold view, and this booking runs only
+    // when the fold created blocks. Fail loudly on a missing declaration;
+    // never silently skip (rule 0).
+    const foldDelta = args.fold;
+    if (!foldDelta) {
+        throw new Error(`[${session.id}] [egress-fold] #9635 contract violation: a valid foldSrc arrived with no fold declaration — applyCompression must declare whenever a fold input is given`);
+    }
+    // #9689 goal ⑥ (record-before-commit): the state commit + turn-sep scrub
+    // moved to AFTER recordEgressFoldDelta below — a booking failure must leave
+    // session.state PRE-fold so the two planes never diverge (the #9682
+    // amplifier). The record's post-fold inputs are read from foldDelta.state.
+    const systemText = foldStore.egressStateView(session.id).find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes;
+    // #9362: complete the fold's reasoning-reclaim declaration —
+    // every reasoning rid the delta carries, not just the ones the
+    // kernel's blank node zeroed (the fold re-render also changes
+    // other reasoning rows' bytes; see foldReasoningReclaimRids).
+    const reasoningReclaimRids = foldReasoningReclaimRids(foldDelta.reasoningBlankRefs);
+    // #9556: the acp_summary carrier row is the summary's ONLY landing
+    // point for a pruned client — one that folds but never echoes the
+    // compress tool-call pair back. #9373 dropped it on the plugin channel
+    // on the theory that the summary always rides the echoed pair, but a
+    // pruned client echoes no pair, so dropping the carrier lost the summary
+    // entirely: the block lost its visibility signal, died, and the summary
+    // never reached the wire. Book the carrier unconditionally. The
+    // double-visibility concern (echoed pair AND carrier) is a RENDER-time
+    // problem, not a booking-time one: when the client DOES echo the pair
+    // with a real receipt, reconcile binds the block's compressCallId and
+    // prune's #4311 exemption suppresses the kernel anchor; the booked
+    // carrier row itself is dropped by rebuildMessages as an
+    // already-rendered copy. The D-run, U ops, and the block ledger were
+    // booked either way (#8887).
+    const foldInserted = foldDelta.inserted;
+    // #9555: the rid frontier the store knows is STALE mid-turn — this
+    // turn's fresh rows were stamped by ingressEgressRows (ledgerSeq +
+    // r<rid> id, the kernel's byRaw already carries their m<rid> refs)
+    // but are only RECORDED at res-done, and a fold turn's deferred req
+    // batch is CAS-dropped anyway (#9501 note above). A carrier booked
+    // off the bare store frontier re-issues a number the ingress leg
+    // already minted this turn → the kernel ref allocator trips
+    // (#9029). The kernel's ref map is the record of every rid the
+    // ingress leg has issued so far (on-plane, every byRaw value IS a
+    // ledgerSeq stamp — client-id-keyed rows included), so its highest
+    // index is the true minted frontier; the carrier lands above it.
+    // Conservative by construction (rids are never reused — a skipped
+    // number costs nothing).
+    const inflightRidFloor = highestUsedIndex(foldDelta.state.messageRefs);
+    // #9232: the booking lands the delta through the gated
+    // append — the armed U-gate runs UNCHANGED; the view-level
+    // full-duplicate assertion has no view to inspect and is
+    // NOT skipped anywhere. No try/catch here: a booking failure
+    // propagates and surfaces as a 500 (rule 0).
+    const foldView = recordEgressFoldDelta({
+        store: foldStore,
+        sessionId: session.id,
+        foldSrc,
+        deletedIds: foldDelta.deletedIds,
+        inserted: foldInserted,
+        systemText,
+        nowMs: Date.now(),
+        blockLedger: egressBlockLedgerFor(session, args.compressResult, foldDelta.state),
+        // #8921: a clipped row's U is server-side rendering,
+        // exempt by provenance (the latch's rids), never by
+        // bytes.
+        truncatedRids: egressTruncationRids(foldDelta.state),
+        // #9176 + #9362: the kernel's reasoning-blank node
+        // declared which reasoning rows it blanked at fold time,
+        // PLUS every reasoning rid the delta carries. The armed
+        // U-gate exempts exactly those rows' U (fold reclaim
+        // provenance), so a reclaimed reasoning's bytes change
+        // doesn't trip the freeze.
+        reasoningBlankRids: reasoningReclaimRids,
+        // #9555: rids the ingress leg minted THIS turn but the store
+        // has not recorded yet — the carrier must land above them.
+        inflightRidFloor,
+        // #9689 phase A: persist the post-fold (reset) nudge alongside the fold.
+        // Read from foldDelta.state — the commit happens after this record.
+        nudgeJson: JSON.stringify(foldDelta.state.nudge),
+    });
+    // #9689 goal ⑥ (record-before-commit): the ledger write above SUCCEEDED —
+    // only now commit the in-memory state. Had recordEgressFoldDelta thrown,
+    // session.state would still be PRE-fold, so "state folded / ledger not
+    // folded" divergence (the #9682 amplifier) is impossible. The commit is a
+    // plain assignment that cannot fail, so "booked => committed" holds.
+    // #9725: this is now the SOLE committer for egress folds — the caller's
+    // pre-booking commit (applyRanges) is gated off (willBookEgressFold), so
+    // the invariant holds end-to-end: fault => neither plane moved, booked =>
+    // both planes folded.
+    session.state = foldDelta.state;
+    // #9635/#2627 belt-and-suspenders: the declaration's state snapshot is
+    // taken AFTER the #2627 turn-sep scrub — the finalize hook scrubs inside
+    // applyCompression, before computeFoldDelta — so foldDelta.state is already
+    // clean. This re-scrub is a deliberate no-op guard: it keeps the committed-
+    // state invariant "no outbound-only turn-separator ids in coverage"
+    // self-enforcing here instead of trusting the call ordering, against a
+    // future refactor that moves the scrub back to post-clone.
+    scrubTurnSeparatorIds(session.state.blocks);
+    // #9004: persist the booked carrier rid onto the block so the
+    // kernel stamps it as ledgerSeq on every re-render — the record
+    // leg then binds the carrier by rid, retiring its msgid lookup.
+    syncCarrierRidsFromLedger(session, foldView);
+    // #9214/#9382/#9270: a fold re-anchors the threads + responses delta
+    // lanes — stamp the re-anchor flag so the next continue turn
+    // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
+    // stale upstream thread/chain. Guarded: a failed stamp on an instance
+    // with no unified sidecar must never die on the fold. Loud log, never
+    // silent (rule 0).
+    try {
+        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+        getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, true);
+    } catch (reanchorErr) {
+        loggerLog("error", `[${session.id}] [egress-fold] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
+    }
+    // #9570/#9623: the compress fold no longer mints an anchor on the receipt.
+    // The receipt returns as an ORDINARY tool result and flows in conversation
+    // order; tool calls do not need an anchor to work. (#9076 anchored the
+    // receipt because the then-fold retired the row the client's incremental
+    // anchor pointed at; #9583 retired that need. Anchoring the receipt made
+    // IT the incremental fork element, so the cut dropped the receipt from the
+    // tail, and it was never booked (so not in the seed either), and the model
+    // never saw its own tool result and re-sent the compress call (#9570). The
+    // per-turn anchor is still minted by save() on the last booked reply.)
+    return receiptText;
+}

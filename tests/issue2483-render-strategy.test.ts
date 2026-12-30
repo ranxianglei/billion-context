@@ -11,6 +11,15 @@ import { loadRoutes, type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 
+// This suite pins the RENDER STRATEGY wire bytes, not egress identity. The
+// egress plane (DEFAULT-ON since the 2026-12-09 ruling) derives message identity
+// from the ledger (#8949): with the store disabled here (SessionStore
+// {enabled:false}) anonymous rows carry no refs, so nothing gets tagged — by
+// design, not drift. The plane-ON side is pinned by c6-egress-seq-authority /
+// c7-switch-matrix / tests/egress-identity-required.test.ts and the cache
+// experiment e2e. Pin the legacy lane so this probe keeps testing what it says.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 // #2483: the effective render strategy had two consistency holes:
 //   (a) the processTurn diag line hardcoded renderTags=text-only even when
 //       renderNone was active (misleading log);
@@ -82,7 +91,7 @@ function upstreamServer(onBody: (path: string, body: unknown) => void): Promise<
 interface Harness { port: number; stop: () => Promise<void>; cleanup: () => void }
 
 async function startProxy(upstream: http.Server, injectTool: boolean): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-2483-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     const biliConfig = path.join(root, "billion-context.json");

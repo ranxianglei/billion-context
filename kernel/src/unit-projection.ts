@@ -22,9 +22,13 @@ import {
 import type { LatestProtected } from "./protected.js";
 import {
   buildIntegrityPre,
-  computeIntegrityWithdrawals,
+  buildIntegrityScope,
+  computeIntegrityWithdrawalsScoped,
 } from "./turn-integrity.js";
-import type { IntegrityPre } from "./turn-integrity.js";
+import type {
+  IntegrityPre,
+  IntegrityScope,
+} from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
 import { defaultCountTokens } from "./tokenize.js";
@@ -124,6 +128,7 @@ export interface UnitProjection {
   withdrawnIds: Set<string>;
   splitTurnCount: number;
   splitPairCount: number;
+  splitRunCount: number;
   targetTier: CompressionTier;
   outputTier: CompressionTier;
   isBlockBoundary: boolean;
@@ -139,6 +144,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   let withdrawnIds = new Set<string>();
   let splitTurnCount = 0;
   let splitPairCount = 0;
+  let splitRunCount = 0;
 
   // #5337 option A: optional per-pass derivations (see buildProjectionShared).
   // Every use site below falls back to the legacy inline computation when the
@@ -455,7 +461,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // read the quote as the user's LATEST message (ti_an incident 2026-11-17).
     // Label the quote's origin so it cannot pass for a fresh instruction.
     const anchorNote =
-      anchorRef && anchorRef !== "BLOCKED"
+      anchorRef
         ? ` Last-user anchor (historical quote, NOT a new user message): ${anchorRef} "${(anchorMsg!.text ?? "").replace(/\s+/g, " ").slice(0, 40)}".`
         : "";
     warnings.push(
@@ -523,21 +529,33 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
     // kept-visible and cannot strand its turn's reasoning (#564 reverse-split
     // residue, billion-context#5531). Merges already model post-fold coverage
     // through foldedRef ∪ survivingCoverage and stay untouched.
-    const initial = computeIntegrityWithdrawals(
+    const initial = integrityWithdrawals(
       input.messages,
       foldedRef,
-      shared?.integrityPre,
+      shared,
       isMerge ? undefined : input.preExistingCoverage,
     );
     splitTurnCount = initial.splitTurnCount;
     splitPairCount = initial.splitPairCount;
+    splitRunCount = initial.splitRunCount;
     if (initial.withdrawn.size > 0) {
       const splitDesc = [
         splitTurnCount > 0 ? `${splitTurnCount} turn(s)` : null,
         splitPairCount > 0 ? `${splitPairCount} tool call/result pair(s)` : null,
+        splitRunCount > 0 ? `${splitRunCount} assistant run boundary(ies)` : null,
       ]
         .filter((part): part is string => part !== null)
         .join(" and ");
+      // Cause-aware description: cite only the integrity rules this fold
+      // actually threatens (a turn/pair split vs. an assistant-run merge), so
+      // the fatal and warning never name a cause that did not trigger.
+      const turnOrPair = splitTurnCount > 0 || splitPairCount > 0;
+      const causeText = [
+        turnOrPair ? "a visible tool-call must keep its reasoning run and its results" : null,
+        splitRunCount > 0 ? "two assistant turns may never merge into one run" : null,
+      ]
+        .filter((c): c is string => c !== null)
+        .join(", and ");
       if (!isMerge) {
         withdrawnIds = initial.withdrawn;
         for (const id of initial.withdrawn) effectiveMessageIds.delete(id);
@@ -549,13 +567,13 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
               kind: "split",
               degradable: true,
               error: new Error(
-                `Range would split ${splitDesc} at the protected-zone boundary: a visible tool-call must keep its reasoning run and its results (strict providers reject a rebuilt request that lost either). Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone.`,
+                `Range would split ${splitDesc}: ${causeText} (strict providers reject a rebuilt request that breaks these). ${turnOrPair ? "Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone." : "Fold a range that keeps the two assistant turns apart instead."}`,
               ),
             },
           });
         }
         warnings.push(
-          `Withdrawn ${beforeWithdraw - filteredIds.length} message(s) from compression range to keep ${splitDesc} intact (visible tool-call would lose its reasoning run or its results).`,
+          `Withdrawn ${beforeWithdraw - filteredIds.length} message(s) from compression range to keep ${splitDesc} intact (${causeText}).`,
         );
       } else {
         const unfoldable = new Set<string>(
@@ -580,10 +598,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
           const recheck = new Set(effectiveMessageIds);
           for (const id of unfolded) recheck.delete(id);
           for (const id of survivingCoverage) recheck.add(id);
-          current = computeIntegrityWithdrawals(
+          current = integrityWithdrawals(
             input.messages,
             recheck,
-            shared?.integrityPre,
+            shared,
+            undefined,
           ).withdrawn;
         }
         if (stuck || current.size > 0) {
@@ -633,7 +652,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
             const isNeverFoldable5919 = (id: string): boolean => {
               const ref = refOf5919(id);
               const msg = msgById(id);
-              if (ref === "BLOCKED" || !msg) return true;
+              if (!msg) return true;
               if (input.protectedMessageIds?.has(ref)) return true;
               if (
                 filterProtectedToolMessages(
@@ -646,56 +665,20 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
                 return true;
               return hasUnrecoverableMediaPayload(msg);
             };
-            // #6709: `isNeverFoldable5919` lumps two very different cases under
-            // ref === "BLOCKED". One is CONTENT-FREE — the body was removed by
-            // native compression, so there is no live wire content to protect
-            // and the message can never age into foldability. Letting THAT one
-            // doom the merge turns the #5919 no-op into a permanent deadlock:
-            // every merge covering its turn re-hits the same skip and the
-            // session stays stuck at its context ceiling (billion-context#6709,
-            // session-ad47cd30, 6,115 BLOCKED). Such a partner carries nothing
-            // the turn-integrity gate is protecting, so it may flow to rung 2
-            // (folded into the merged block, closing the turn) exactly like a
-            // foldable partner.
-            // The OTHER case is LIVE — a protected tool / unrecoverable media
-            // whose FULL body sits in the wire (assignRefs pins those to ref
-            // "BLOCKED" too). That partner MUST still doom the merge: folding
-            // it in drops protected content from the wire, and leaving it split
-            // emits an orphaned tool_call / tool_result the provider rejects.
-            // So only a BLOCKED ref that is NOT live-protected/media is
-            // content-free; everything else never-foldable keeps dooming.
-            // COUPLING INVARIANT (do not relax one side independently of the
-            // other): the un-doom decision below delegates to
-            // filterProtectedToolMessages with the identical `shared` context
-            // the fresh-fold path uses (unit-projection.ts:250). A partner is
-            // therefore un-doomed ONLY if the fold path itself would fold it —
-            // it can never be un-doomed into a live-body drop or an orphaned
-            // tool_call/tool_result. Pinned by tests/issue5919-shredded-merge.
-            // test.ts ("6709-lockstep"). (Review B risk #1 / review A risk r1.)
-            const isContentFreeBlocked5919 = (id: string): boolean => {
-              const ref = refOf5919(id);
-              if (ref !== "BLOCKED") return false;
-              if (input.protectedMessageIds?.has(ref)) return false;
-              if (
-                filterProtectedToolMessages(
-                  [id],
-                  input.messages,
-                  input.config,
-                  shared,
-                ).length === 0
-              )
-                return false;
-              const msg = msgById(id);
-              if (msg !== undefined && hasUnrecoverableMediaPayload(msg))
-                return false;
-              return true;
-            };
+            // #9575: the #6709 content-free-vs-live split used to hang off
+            // ref === "BLOCKED" (content-free = body removed by native
+            // compression, may flow to rung 2; live-protected = must doom the
+            // merge). With BLOCKED retired a content-free message carries a
+            // real ref, and isNeverFoldable5919 — which delegates to
+            // filterProtectedToolMessages, the fold path's own judge — already
+            // classifies it: foldable partners are not doomed, live-protected
+            // / unrecoverable-media partners are. The COUPLING INVARIANT
+            // (un-doom only when the fold path itself would fold it) holds by
+            // construction. Pinned by issue5919-shredded-merge ("6709-lockstep").
             const visibleStranded = [...current].filter(
               (id) => !survivingCoverage.has(id) && !consumedCoverage.has(id),
             );
-            const doomedStranded = visibleStranded.filter(
-              (id) => isNeverFoldable5919(id) && !isContentFreeBlocked5919(id),
-            );
+            const doomedStranded = visibleStranded.filter(isNeverFoldable5919);
             if (doomedStranded.length > 0) {
               const foldablePartners = visibleStranded.filter(
                 (id) => !isNeverFoldable5919(id),
@@ -744,10 +727,11 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
               let clean = false;
               let check = new Set(checkBase);
               for (let guard = 0; guard < 8; guard++) {
-                const w = computeIntegrityWithdrawals(
+                const w = integrityWithdrawals(
                   input.messages,
                   check,
-                  shared?.integrityPre,
+                  shared,
+                  undefined,
                 ).withdrawn;
                 if (w.size === 0) {
                   clean = true;
@@ -880,6 +864,7 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
       withdrawnIds,
       splitTurnCount,
       splitPairCount,
+      splitRunCount,
       targetTier,
       outputTier,
       isBlockBoundary,
@@ -931,9 +916,16 @@ export interface ProjectionShared {
   turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
+  /** #9398: visibility pointers for the scoped integrity gate, cached by
+   *  invisibleIds identity (undefined = no coverage set). One build per
+   *  (messages, coverage) pair serves every candidate unit of the pass.
+   *  The cache keys on Set identity, so a coverage Set must not be mutated
+   *  in place after its first use - see the mutation contract on
+   *  buildIntegrityScope. */
+  integrityScopes: Map<ReadonlySet<string> | undefined, IntegrityScope>;
   /** Index spans [start..end] of every active block's effectiveMessageIds
    *  over `messages`, sorted by start — the clampAdjustmentAtCoverage
-   *  refold-vs-drag discriminator. Rebuilding per unit is the #5337
+   *  re-fold-vs-drag discriminator. Rebuilding per unit is the #5337
    *  quadratic class; one build serves the whole pass. Immutable. */
   blockSpans: BlockIndexSpan[];
 }
@@ -978,6 +970,10 @@ export function buildProjectionShared(
     toolPairExtremes: buildToolPairExtremes(messages),
     anchorMessage: lastUserAnchor(messages, covered, config),
     integrityPre: buildIntegrityPre(messages),
+    integrityScopes: new Map<
+      ReadonlySet<string> | undefined,
+      IntegrityScope
+    >(),
     blockSpans: buildBlockIndexSpans(state, byId),
     // #8432: one classification per projection pass. Screen, report AND
     // apply all build it here from the same real covered set + production
@@ -988,6 +984,42 @@ export function buildProjectionShared(
         ? classifyTurnMessages(messages, covered, config, countTokens).steers
         : undefined,
   };
+}
+
+/** #9398: the integrity gate with the shared scope cache — the same
+ *  judgment as computeIntegrityWithdrawals (pinned by the differential
+ *  fuzz in tests/issue9398-scoped-integrity-fuzz.test.ts), but the
+ *  visibility pointers are built once per (messages, invisibleIds) pair
+ *  and the per-unit work is bounded by the unit's own span instead of the
+ *  whole history. `shared` undefined (single-unit callers) costs exactly
+ *  what the unshared path cost before. */
+function integrityWithdrawals(
+  messages: CoreMessage[],
+  foldedIds: ReadonlySet<string>,
+  shared: ProjectionShared | undefined,
+  invisibleIds: ReadonlySet<string> | undefined,
+) {
+  if (shared === undefined) {
+    return computeIntegrityWithdrawalsScoped(
+      messages,
+      foldedIds,
+      undefined,
+      invisibleIds,
+      undefined,
+    );
+  }
+  let scope = shared.integrityScopes.get(invisibleIds);
+  if (scope === undefined) {
+    scope = buildIntegrityScope(messages, invisibleIds);
+    shared.integrityScopes.set(invisibleIds, scope);
+  }
+  return computeIntegrityWithdrawalsScoped(
+    messages,
+    foldedIds,
+    shared.integrityPre,
+    invisibleIds,
+    scope,
+  );
 }
 
 /** Contiguous index span [start..end] one active block covers over the
@@ -1118,7 +1150,7 @@ function applyPairBoundaryAdjustments(
  * tool_call_id), so folding the visible part while the covered partner stays
  * covered is the allowed reverse-split shape. The requested span itself is
  * NEVER clamped — only the adjustment's widening — so hand-built ranges that
- * deliberately target covered spans (refold candidates) keep resolving.
+ * deliberately target covered spans (re-fold candidates) keep resolving.
  *
  * #1592 refines the cut into a discriminator on the active block's span
  * (blockSpans): a widened boundary that runs into a block the REQUESTED span
@@ -1183,7 +1215,7 @@ function clampAdjustmentAtCoverage(
   //  - requested span overlaps the block → CONTAIN: push the widened
   //    boundary to the block's far edge (or keep the deeper widening the
   //    adjustment already produced) so the old block is wholly re-folded and
-  //    its summary replaced — the merge/refold semantics.
+  //    its summary replaced — the merge/re-fold semantics.
   //  - requested span disjoint from the block → KEEP-OUT: pull the widened
   //    boundary back before the block's near edge — the mega-turn killer
   //    (nested/consumed machinery resolves the drag to fold-nothing).
@@ -1192,7 +1224,7 @@ function clampAdjustmentAtCoverage(
   // Pull the widened TAIL back to just before the first covered member of a
   // disjoint block, contain a re-folded one, and the widened HEAD likewise.
   // Only the WIDENED portion is clamped — covered ids inside the requested
-  // span stay (refold/consumed semantics).
+  // span stay (re-fold/consumed semantics).
   let clamped = false;
   for (let i = resolved.endIndex + 1; i <= endIdx; ) {
     if (!isCovered(i)) {

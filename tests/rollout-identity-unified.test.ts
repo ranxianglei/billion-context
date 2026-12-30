@@ -7,7 +7,7 @@ import path from "node:path";
 // #5753: the rollout install id rides the unified storage (kv_store,
 // namespace "rollout", key "install-id"); the legacy file remains ONLY as
 // cross-process bootstrap for brand-new installs and as sole carrier on
-// legacy-only instances. Hermetic like the notice suite.
+// instances without a unified store. Hermetic like the notice suite.
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bili-rollout-"));
 process.env.BILI_STORAGE_UNIFIED = "full";

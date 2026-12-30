@@ -164,11 +164,6 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
     }
     const applied = applyRanges({ ...parsed, ranges: successful }, ctx);
-    // Client call arguments carry only an optional hint, never the generated summary.
-    // In-place refolds retain their old call id in the kernel; keep their anchor too.
-    for (const block of ctx.session.state.blocks) {
-        if (before.get(block.blockId)?.restoredInline && !block.restoredInline) block.compressCallId = newExternalCallId();
-    }
     if (successful.length < parsed.ranges.length && (applied.blocksCreated ?? 0) > 0) return {
         ...applied, outcome: "partial", text: `${applied.text}\n[External summary: ${parsed.ranges.length - successful.length} selected range(s) were not compressed.]`,
     };

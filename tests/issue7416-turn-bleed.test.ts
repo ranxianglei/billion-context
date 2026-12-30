@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 /**
  * #7416: hallucinated turn bleed in the Google adapter.
  *
@@ -83,7 +89,7 @@ async function collectStream(adapter: CompressLoopAdapter, stream: ReadableStrea
 }
 
 const adapter = (): CompressLoopAdapter =>
-    createGoogleAdapter({}, undefined, undefined, "gemini-3-pro-preview");
+    createGoogleAdapter({}, undefined, "gemini-3-pro-preview");
 
 const textOf = (events: ParsedStreamEvent[]): string =>
     events.filter((e) => e.kind === "text").map((e) => (e as { delta: string }).delta).join("");

@@ -11,6 +11,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions } from "../src/session.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 // #3787: the agnes/cch relay rejects over-window sends with a NUMBERLESS
 // overflow body whose marker strings ("context_limit" type, Chinese message)
@@ -67,7 +68,7 @@ function bigConversation(): Array<{ role: string; content: string }> {
     return msgs;
 }
 
-test("e2e #3787: the agnes/cch numberless context_limit 400 is recognized and the oversized turn is rescued in-request (#987/#1195)", async () => {
+test("e2e #3787: the agnes/cch numberless context_limit 400 is recognized — eg-ON declines it verbatim, eg-OFF rescues the oversized turn in-request (#987/#1195)", async () => {
     let streamingCall = 0;
     let summaryCalls = 0;
     const bodies: string[] = [];
@@ -103,7 +104,7 @@ test("e2e #3787: the agnes/cch numberless context_limit 400 is recognized and th
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // Declared window far above the payload's true size: preflight skips the
     // first turn entirely (nothing over 100K), the gateway 400s the RAW body
@@ -147,11 +148,38 @@ test("e2e #3787: the agnes/cch numberless context_limit 400 is recognized and th
         const body = JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: true, messages: bigConversation() });
         const headers = { "content-type": "application/json", "x-acp-session": "t3787-sess" };
 
+        const egOn = egressPlaneGateOn();
+        const r1 = await fetch(url, { method: "POST", headers, body });
+        if (egOn) {
+            // #9568 ruling: eg mode does NOT rescue an over-window turn. The
+            // numberless agnes 400 is still RECOGNIZED (the arm fires at the
+            // payload's own estimate) but the rescue declines — the 400 passes
+            // through verbatim and only the raw forward hit the wire.
+            assert.equal(r1.status, 400, "eg mode declines the numberless over-window turn — the 400 passes through");
+            const r1decline = await r1.text();
+            assert.equal(r1decline, AGNES_OVERFLOW_BODY, "the upstream 400 body is byte-identical");
+            assert.equal(summaryCalls, 0, "no fold/summary call — the rescue declined");
+            assert.equal(bodies.length, 1, "only the raw oversized forward — no summary, no retry");
+            const s = listSessions().find((x) => x.id === "t3787-sess");
+            assert.ok(s, "session exists");
+            assert.equal(s!.metadata.confirmedContextLimits, undefined, "#987: nothing learned");
+            assert.equal(s!.stats.lastInputTokens, 18686, "numberless arm = the payload's own estimate");
+            assert.equal(s!.stats.overflowArmTokens, 18686, "the one-shot arm fired at the payload estimate");
+            assert.equal(s!.stats.lastInputTokensSource, "overflow-arm", "the arm is the ceiling evidence (#857)");
+            // r2: the payload fits the declared 100k — forwarded raw, 200.
+            const r2 = await fetch(url, { method: "POST", headers, body });
+            assert.equal(r2.status, 200, "r2's payload fits the declared window — forwarded raw, 200");
+            await r2.text();
+            assert.equal(summaryCalls, 0, "r2 still never folds");
+            const s2 = listSessions().find((x) => x.id === "t3787-sess");
+            assert.equal(s2?.stats.overflowArmTokens, undefined, "#1129: r2's usage report retired the one-shot arm");
+            return;
+        }
+        // ---- eg-OFF: the #3787 in-request rescue (unchanged) ----
         // r1: the agnes-shaped 400 must NOT reach the client — #1195: the arm
         // fires (no stated number → min(declared window, payload size)),
         // prepare+preflight re-run under the armed window, the folded body is
         // re-sent within the same request, and the retry's 200 answers.
-        const r1 = await fetch(url, { method: "POST", headers, body });
         assert.equal(r1.status, 200, "#3787: the numberless context_limit 400 is recognized and refolded in-request");
         assert.equal(r1.headers.get("content-type"), "text/event-stream", "the retry's SSE is what the client sees");
         await r1.text();

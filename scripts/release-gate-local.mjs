@@ -812,6 +812,14 @@ async function main() {
       log("\n-- Lane B: SKIPPED (relay unavailable)");
     }
 
+    // ================= Lane E: retired (#8994) =============================
+    // The plugin envelope lane (discussions/7978) tested the x_bili_env wire
+    // protocol, which #8994 retired: the plugin now rides the [anchor+delta]
+    // incremental path under the egress plane alone (no x_bili_env body, no
+    // pluginEnvelope feature). The [anchor+delta] protocol is covered by the
+    // unit tests (egress-incremental, issue8994-incremental-client) and the
+    // native lanes' egress-plane legs, so this scripted-client lane is gone.
+
     // ================= Lane U: update-lane probe ============================
     if (G.withUpdate && !G.skip.includes("u")) {
       if (!verdaccioOk) {

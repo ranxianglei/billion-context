@@ -45,7 +45,7 @@ function close(server: http.Server): Promise<void> {
 async function runOnce(upstreamStatus: number, upstreamBody: string): Promise<{ captured: Captured[]; status: number }> {
     const captured: Captured[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer((req, res) => {
         let data = "";

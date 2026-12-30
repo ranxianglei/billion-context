@@ -5,12 +5,14 @@ interface TapCounts {
 }
 
 type PhaseFailureVerdict =
+    | { kind: "test-timeout"; names: string[]; count: number }
     | { kind: "swallowed"; files: string[] }
     | { kind: "cancelled-drain"; counts: TapCounts }
     | { kind: "cleanup-lock"; locks: number }
     | { kind: "timing-window"; timing: number }
     | { kind: "concrete"; counts: TapCounts | null };
 
+export function extractTimeoutFailures(output: string): string[];
 export function extractSwallowedFiles(output: string, baseToFile: Map<string, string>): string[];
 export function extractTapCounts(output: string): TapCounts | null;
 export function countNotOkEntries(output: string): { lock: number; timing: number; other: number };
@@ -25,3 +27,8 @@ export function describeDrainPass(
     cancelledTests: string[],
     eventName: string,
 ): string;
+export function allIsolatedRunsDeterministic(
+    results:
+        | Array<{ code: number | null; signal: string | null; watchdog: { stalled: boolean } } | null>
+        | undefined,
+): boolean;

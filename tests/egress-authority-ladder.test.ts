@@ -5,10 +5,11 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
-import { egressAppendTurn, egressFlowWalkBack, egressMaterializeState, egressStateAt, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
+import { egressAppendTurn, egressStateRead, egressStateView } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, recoverEgressBase, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { EgressAuthorityRejectError } from "../src/storage/egress-record.ts";
-import { egressAuthorityProbe, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
+import { egressAuthorityProbe, egressIncrementalPassEligible, egressSwapConsume, recordEgressTurnSafely, resolveEgressAuthority, type EgressAuthorityOutcome } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 
@@ -27,14 +28,7 @@ function open() {
     const store: EgressOpLogStore = {
         egressAppendTurn: (sid, ops, baseSeq, nowMs) => egressAppendTurn(db, sid, ops, nowMs, { baseSeq }),
         egressStateView: (sid) => egressStateRead(db, sid),
-        egressStateViewAt: (sid, seq) => egressStateAt(db, sid, seq),
         egressStateMaxSeq: (sid) => (db.prepare(`SELECT COALESCE(MAX(op_seq), 0) AS mx FROM egress_flow WHERE session_id = ?`).get(sid) as { mx: number }).mx,
-        egressStateTruncateAfter: (sid, seq) => {
-            const b = db.prepare(`DELETE FROM egress_flow WHERE session_id = ? AND op_seq > ?`).run(sid, seq);
-            egressMaterializeState(db, sid, egressStateAt(db, sid, seq), Date.now());
-            return Number(b.changes);
-        },
-        egressFlowWalkBack: (sid) => egressFlowWalkBack(db, sid),
     };
     return { db, store, dir };
 }
@@ -42,8 +36,8 @@ function open() {
 test("recoverEgressBase: healthy flow returns the current point (no degrade, no truncation)", () => {
     const H = open();
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 }));
+        view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 }));
         const got = recoverEgressBase(H.store, S);
         assert.ok(got !== null, "a healthy flow always recovers");
         assert.equal(got.degraded, false);
@@ -56,29 +50,25 @@ test("recoverEgressBase: healthy flow returns the current point (no degrade, no 
     }
 });
 
-test("recoverEgressBase: an unreplayable tail walks back to the newest healthy point and truncates past it", () => {
+test("recoverEgressBase: an unreplayable tail hard-fails to null (walk-back recovery removed, pending redesign)", () => {
     const H = open();
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
-        // damage the newest point so the serving read notices AND the
-        // full-history replay fails: the newest flow row (op_seq 3 = m2's
-        // I op — op_seq is the dense op page; the message number is the rid
-        // column) gets a payload that does not parse, and a stray
-        // state row without an I twin forces the read onto the rebuild path
+        const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 }));
+        recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 }));
+        // damage the newest point so the serving read notices the corruption:
+        // the newest flow row (op_seq 3 = m2's I op) gets a payload that does
+        // not parse, and a stray state row without an I twin forces the read
+        // onto the rebuild path. The full-table-read machinery (walk back to the
+        // newest healthy point, truncate past it, re-materialize the state) was
+        // removed in d245355bf pending a redesign; recoverEgressBase now
+        // hard-fails to null so the caller latches and never serves client bytes
+        // over a log it cannot replay.
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND op_seq = 3`).run('{"x":1}', S);
         H.db.prepare(`INSERT INTO egress_state (session_id, rid, msgid, pos, tokens, type, direction, role, ts, sys_in, bytes, created_at) VALUES (?, 99, 'ghost', 99, 0, 'text', 'req', 'user', 0, 0, 'x', 9)`).run(S);
         const got = recoverEgressBase(H.store, S);
-        assert.ok(got !== null);
-        assert.equal(got.degraded, true);
-        assert.equal(got.seq, 2, "newest healthy point = before the corrupt row");
-        assert.equal(got.truncated, 1, "the corrupt row was removed from the flow; the state is re-materialized from the surviving prefix");
-        assert.equal(H.store.egressStateMaxSeq(S), 2, "flow max collapsed to the healthy point");
-        const stateIds = (H.db.prepare(`SELECT msgid FROM egress_state WHERE session_id = ? ORDER BY pos`).all(S) as { msgid: string }[]).map((r) => r.msgid);
-        assert.deepEqual(stateIds, ["egress-system", "m1"], "the state is re-materialized clean — the ghost is gone");
-        // healthy replay still works and records can continue after recovery
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: got.view, conversation: [M("m1", TAG(1) + "alpha"), M("m3", TAG(2) + "gamma")], systemText: "sys", nowMs: 3 });
-        assert.equal(view.length, 3, "system + m1 + m3 after recovery");
+        assert.equal(got, null, "an unreplayable tail returns null — the caller hard-fails and latches; walk-back recovery was removed pending a redesign (d245355bf)");
+        // nothing is truncated — the corrupt rows stay for the operator
+        assert.equal(H.store.egressStateMaxSeq(S), 3, "nothing truncated — the corrupt rows remain for the operator");
     } finally {
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
@@ -91,8 +81,8 @@ test("recoverEgressBase: no healthy point at all returns null (hard fail, ruling
         // a ROW-LESS session is the one legitimate empty-flow case (turn-1 bootstrap)
         const fresh = recoverEgressBase(H.store, "sess-empty");
         assert.ok(fresh !== null && fresh.view.length === 0 && fresh.seq === 0 && fresh.degraded === false, "row-less session recovers to the clean bootstrap point");
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 });
-        view = recordEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", TAG(1) + "alpha")], systemText: "sys", nowMs: 1 }));
+        view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: view, conversation: [M("m1", TAG(1) + "alpha"), M("m2", TAG(2) + "beta")], systemText: "sys", nowMs: 2 }));
         // structurally corrupt EVERY flow row AND drop the whole state: the
         // serving read hits the twin check (flow has rows, state is empty),
         // the rebuild replay meets the damaged first row, and the single
@@ -302,11 +292,18 @@ test("egress-lane-io: authority seam records first, then serves the written view
     }
 });
 
-test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3617 both directions)", () => {
+// The legacy fallback (serve client bytes, re-attempt next turn) is NON-eg only.
+// rule 0 / owner ruling "eg mode: failure is failure" ("a3 不要回退，eg 模式不能
+// 回退到其他模式") reversed this for eg mode — the eg-side hard-fail is pinned in
+// the next test. The gate is read per-call (knobs.ts egressPlaneGateOn), so each
+// test pins BILI_ROLLOUT_EGRESS_PLANE explicitly and restores it.
+test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (NON-eg path, #3617 both directions)", () => {
+    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0"; // the legacy degrade lives OUTSIDE eg mode
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 }));
         const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
         void view;
         // reordered client rows → probe fails → legacy: no swap, no record
@@ -320,6 +317,41 @@ test("egress-lane-io: probe failure degrades to legacy — flow NOT advanced (#3
         const ok = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")], log: quiet, armed: true });
         assert.ok(ok.swappedCore !== null, "a conforming next turn swaps again");
     } finally {
+        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// rule 0 / A3: in EG mode the same probe failure is a LOUD fault — the turn
+// fails, the flow is NOT advanced, and we never serve legacy client bytes. No
+// egressFlowUnreadable latch (a probe failure is per-turn; the flow is healthy),
+// so a conforming re-attempt still swaps. Deleting the eg-gate throw in
+// resolveEgressAuthority's probe-fail branch fails this test (it would degrade
+// instead of throwing).
+test("egress-lane-io: probe failure in EG mode is a LOUD fault — no legacy fallback (rule 0 / A3)", () => {
+    const savedGate = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1"; // eg mode: failure is failure
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "sys", nowMs: 1 }));
+        const rowsBefore = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
+        void view;
+        // reordered client rows → probe fails → eg mode REFUSES the legacy fallback
+        assert.throws(
+            () => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m2", "beta"), M("m1", "alpha")], log: quiet, armed: true }),
+            EgressAuthorityRejectError,
+            "eg mode never degrades to legacy bytes on a probe failure",
+        );
+        const rowsAfter = H.db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(S) as { n: number };
+        assert.equal(rowsAfter.n, rowsBefore.n, "the flow did NOT advance on the failed turn");
+        assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a probe failure is per-turn — NO operator-reset latch (the flow itself is healthy)");
+        // ...and a conforming re-attempt still swaps (the failure was per-turn, not a latch)
+        const ok = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma")], log: quiet, armed: true });
+        assert.ok(ok.swappedCore !== null, "a conforming next turn still swaps — no latch was set");
+    } finally {
+        if (savedGate === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE; else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedGate;
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
@@ -329,7 +361,7 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
     const H = open();
     const session = { metadata: {} } as unknown as Session;
     try {
-        let view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 });
+        let view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: [M("m1", "alpha")], systemText: "sys", nowMs: 1 }));
         void view;
         H.db.prepare(`UPDATE egress_flow SET payload = ? WHERE session_id = ? AND row_type != 'D'`).run('{"x":1}', S);
         H.db.prepare(`DELETE FROM egress_state WHERE session_id = ?`).run(S);
@@ -343,4 +375,155 @@ test("egress-lane-io: no healthy point → hard fail + egressFlowUnreadable latc
         H.db.close();
         fs.rmSync(H.dir, { recursive: true, force: true });
     }
+});
+
+// #9160: the swap reports the fresh-tail boundary. The incremental kernel pass
+// (processTurnIncremental) feeds the kernel ONLY the tail and judges the seed
+// prefix from the ledger view — the boundary is the first index the swap could
+// not pair with a ledger row. A contiguous suffix reports that index; a pure
+// echo (nothing fresh) reports -1, keeping the full pass. #9607: an interleaved
+// insert no longer reports -1 — it throws EgressAuthorityRejectError (pinned in
+// its own test below).
+test("egress-lane-io: the swap reports a contiguous fresh-tail boundary (#9160)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // turn 1 (bootstrap): the bootstrap branch carries no boundary.
+        const c1 = [M("m1", "alpha"), M("m2", "beta")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        assert.equal(a1.tailFrom, undefined, "the bootstrap branch carries no boundary");
+        recordOutcome(H.store, S, a1);
+        // turn 2: echo both rows and append a fresh tail — a contiguous suffix.
+        const c2 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "the echo plus a fresh tail swaps");
+        assert.equal(a2.tailFrom, 2, "the boundary is the first unpaired index");
+        recordOutcome(H.store, S, a2);
+        // turn 3: a pure echo — nothing fresh, the full pass stays.
+        const c3 = [M("m1", "alpha"), M("m2", "beta"), M("m3", "gamma"), M("m4", "delta")];
+        const a3 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c3, log: quiet, armed: true });
+        assert.ok(a3.swappedCore !== null);
+        assert.equal(a3.tailFrom, -1, "a pure echo has no fresh tail");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// #9607: the misaligned resend is a LOUD reject, never a silent full pass.
+// The old behavior (report -1, stay full) re-rendered the whole history and
+// wrote it back into the ledger — the duplicate-write storm the frozen
+// dupwrite gate had to catch. Now: the turn fails, the ledger is untouched,
+// and no latch is set (a later conforming turn still swaps).
+test("egress-lane-io: an interleaved insert is a loud reject, not a silent full pass (#9607)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // turn 1 (bootstrap): a user row and a tool row — two structural groups.
+        const c1 = [M("u1", "alpha"), toolMsg("", "toolA")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        recordOutcome(H.store, S, a1);
+        const seqAfterBootstrap = H.store.egressStateMaxSeq(S);
+        assert.ok(seqAfterBootstrap > 0, "the bootstrap actually wrote ledger rows — otherwise the not-advanced assertion below is vacuous");
+        // turn 2: echo u1, INSERT a fresh user row BEFORE the echoed tool row —
+        // u2 is a row the ledger has never seen (no structural group → fresh),
+        // but the tool row still pairs with the ledger after it: the resend
+        // does not line up.
+        const c2 = [M("u1", "alpha"), M("u2", "beta"), toolMsg("", "toolA")];
+        assert.throws(
+            () => resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true }),
+            (err: unknown) => err instanceof EgressAuthorityRejectError,
+            "an interleaved resend is a loud reject (#9607) — not a silent -1 / full pass",
+        );
+        // #9607: the refused turn leaves the ledger untouched — no re-rendered
+        // history is written back, so the duplicate-write path never runs.
+        assert.equal(H.store.egressStateMaxSeq(S), seqAfterBootstrap, "the flow was NOT advanced by a refused turn");
+        // No latch: the flow itself is healthy — a conforming resend still swaps.
+        const a3 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: [M("u1", "alpha"), toolMsg("", "toolA"), M("u2", "beta")], log: quiet, armed: true });
+        assert.ok(a3.swappedCore !== null, "a later conforming turn still swaps (no latch)");
+        assert.equal(a3.tailFrom, 2, "the appended row is a contiguous suffix once the resend lines up");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// #9607 boundary, pinned: extra copies of a structurally identical ledger row
+// BEYOND the count the ledger holds are booked as fresh rows, not rejected.
+// The occurrence model counts per key; a legitimate append of a second idless
+// tool row shares the key and content-equality guessing is forbidden (#9533),
+// so only a paired row reappearing while its group still has an occurrence
+// left (the misalignment above) is a reject.
+test("egress-lane-io: extra copies of a paired row beyond the ledger count stay fresh — no throw (permissive occurrence model)", () => {
+    const H = open();
+    const session = { metadata: {} } as unknown as Session;
+    try {
+        // bootstrap: one user row + one idless tool row (the ledger holds ONE toolA).
+        const c1 = [M("u1", "alpha"), toolMsg("", "toolA")];
+        const a1 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c1, log: quiet, armed: true });
+        assert.equal(a1.bootstrapping, true);
+        recordOutcome(H.store, S, a1);
+        // resend carries THREE toolA rows with a fresh row mid-view: the 2nd and
+        // 3rd find the toolA group exhausted (occ >= group.length) → booked
+        // fresh, never a reject. u2 (no group) is the fresh tail start.
+        const c2 = [M("u1", "alpha"), toolMsg("", "toolA"), M("u2", "beta"), toolMsg("", "toolA"), toolMsg("", "toolA")];
+        const a2 = resolveEgressAuthority({ session, st: H.store, sessionId: S, core: c2, log: quiet, armed: true });
+        assert.ok(a2.swappedCore !== null, "the resend still swaps");
+        assert.equal(a2.tailFrom, 2, "the fresh tail starts at the first row the ledger has never seen");
+    } finally {
+        H.db.close();
+        fs.rmSync(H.dir, { recursive: true, force: true });
+    }
+});
+
+// #9160: the incremental-pass gate. Every conjunct is load-bearing — the
+// positive direction proves an armed+swapped+contiguous turn is eligible, the
+// negative directions prove each single conjunct flipping it off keeps the full
+// pass. egTailFrom=0 (whole view fresh) stays eligible and degenerates to a
+// full input. NOTE (#9605): the snapshotRenderTailStart conjunct no longer has
+// a live trigger under the egress plane — the D-lane render stands down there
+// (snapshot-render.ts maybeSnapshotView), so the marker is never set on an
+// egress turn. The conjunct is retained as a DEFENSIVE PIN (a future renderer
+// re-introducing a synthetic anchor still falls back to full), and the gate
+// function itself still honors all four.
+test("egress-lane-io: the incremental-pass gate — every conjunct load-bearing, both directions (#9160)", () => {
+    const base = { egressArmed: true, egressSwapApplied: true, egTailFrom: 2, snapshotRenderTailStart: undefined };
+    // positive: armed + swapped + contiguous boundary + no D-lane render.
+    assert.equal(egressIncrementalPassEligible(base), true, "the happy path is eligible");
+    // negative — each conjunct alone flips it off:
+    assert.equal(egressIncrementalPassEligible({ ...base, egressArmed: false }), false, "unarmed stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, egressSwapApplied: false }), false, "no swap stays full");
+    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: -1 }), false, "a pure echo stays full (#9607: an interleaved resend throws at the swap, never reaches the gate)");
+    assert.equal(egressIncrementalPassEligible({ ...base, snapshotRenderTailStart: 3 }), false, "D-lane render stays full");
+    // degenerate boundary: the whole view is fresh (tailFrom 0) — eligible.
+    assert.equal(egressIncrementalPassEligible({ ...base, egTailFrom: 0 }), true, "a whole-view-fresh tail is eligible");
+});
+
+// #9160 follow-up: the shared swap-consumption + splice helpers that all four
+// lanes now route through. The swap has three outcomes (no swap / incremental
+// core / full byte-swap); the splice reattaches the untouched ledger seed.
+test("egressSwapConsume: all three branches (#9160)", () => {
+    const seed = M("u1", "seed-1");
+    const tail = M("u2", "tail-2");
+    // (a) no swapped core (null) → not consumed, tail boundary -1.
+    const noSwap = egressSwapConsume({ swappedCore: null, tailFrom: 1, incrActive: false, incrSeedCount: 1, msgs: [seed, tail] });
+    assert.equal(noSwap.consumed, false);
+    assert.equal(noSwap.egTailFrom, -1);
+    assert.equal(noSwap.msgs.length, 2, "msgs echoed unchanged when there is no swap");
+    // (b) incremental core active → msgs kept as-is, boundary = seedCount.
+    const incr = egressSwapConsume({ swappedCore: [seed, tail], tailFrom: undefined, incrActive: true, incrSeedCount: 1, msgs: [seed, tail] });
+    assert.equal(incr.consumed, true);
+    assert.equal(incr.egTailFrom, 1, "the seed prefix length is the tail boundary");
+    assert.equal(incr.msgs.length, 2, "the core is already authoritative — no byte replacement");
+    // (c) full byte-swap → msgs replaced by swappedCore, boundary = tailFrom.
+    const swapped = egressSwapConsume({ swappedCore: [tail], tailFrom: 1, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
+    assert.equal(swapped.consumed, true);
+    assert.equal(swapped.egTailFrom, 1);
+    assert.equal(swapped.msgs.length, 1, "the core replaces the bytes on a full swap");
+    assert.equal(swapped.msgs[0].id, "u2", "swappedCore is the consumed core");
+    // tailFrom undefined on a byte-swap degrades to -1 (full pass).
+    const noBoundary = egressSwapConsume({ swappedCore: [tail], tailFrom: undefined, incrActive: false, incrSeedCount: -1, msgs: [seed, tail] });
+    assert.equal(noBoundary.egTailFrom, -1);
 });

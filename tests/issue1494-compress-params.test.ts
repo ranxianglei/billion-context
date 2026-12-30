@@ -25,7 +25,7 @@ function makeCtx(): Ctx {
         session: {
             id: `i1494-${Math.random().toString(36).slice(2)}`,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -33,7 +33,7 @@ function makeCtx(): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -107,7 +107,7 @@ test("#1494 B: canonical inputs pass through normalization unchanged", () => {
 });
 
 test("#1494 A: a parse-dropped entry is surfaced in the SUCCESS receipt and logged", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]], 2);
     const out = applyRanges(parseCompressInput({ content: [
@@ -123,7 +123,7 @@ test("#1494 A: a parse-dropped entry is surfaced in the SUCCESS receipt and logg
 });
 
 test("#1494 A: a parse-dropped entry is surfaced in the FAILED receipt too (0-blocks apply failure)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]], 2);
     // Force the apply-time gate: one entry survives parsing but its range is
@@ -141,7 +141,7 @@ test("#1494 A: a parse-dropped entry is surfaced in the FAILED receipt too (0-bl
 });
 
 test("#1494 A+B: single-object content folds end-to-end through applyRanges", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const out = applyRanges(parseCompressInput({ content: { startId: "m00001", endId: "m00002", summary: "solo fold via normalized content" } }), ctx).text;
@@ -169,7 +169,7 @@ test("#3780: double-escaped line-form string (literal backslash-n separator) is 
 });
 
 test("#3780: double-escaped line-form string folds end-to-end through applyRanges", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const out = applyRanges(parseCompressInput({ content: "m00001–m00002 example topic\\nfolded summary body" }), ctx).text;

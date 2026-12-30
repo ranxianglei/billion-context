@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import assert from "node:assert/strict";
 import http from "node:http";
 import https from "node:https";
@@ -155,7 +161,7 @@ async function fixture(terminalOutput: "full" | "empty" | "omitted" | "partial" 
     // #4204: the 429-hold table is process-global (keyed by origin+credential); clear it per fixture so a prior test's hold cannot answer this fixture's first turn locally when the OS reuses the same ephemeral port (#4945 CI flake).
     _resetUpstreamThrottleForTest();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-responses-ws-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const rows: Array<{ request: Item; full: Item[]; headers: http.IncomingHttpHeaders }> = [];
     const snapshots = new Map<string, Item[]>();

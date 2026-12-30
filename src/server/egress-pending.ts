@@ -44,6 +44,11 @@ type EgressPendingBatch = {
     prev: EgressViewRow[];
     /** The block ledger input when the turn carries one (fold write path). */
     ledger: EgressBlockLedgerInput | undefined;
+    /** #9689 phase A: the turn's post-turn nudge JSON (session.state.nudge),
+     *  carried through the deferred batch so the res-done flush persists it
+     *  (egress_flow.nudge + session_ext kstate:nudge) exactly like the direct
+     *  path. Optional: absent = this turn does not persist nudge. */
+    nudgeJson?: string;
 };
 
 export type EgressPendingTurn = EgressPendingBatch & {
@@ -59,6 +64,14 @@ export type EgressPendingTurn = EgressPendingBatch & {
      *  frontier plus one — this rid. */
     resRid: number | null;
     createdAtMs: number;
+    /** #9214: when set, the res-done commit clears the threads fold re-anchor
+     *  flag (THREADS_REANCHOR_KEY) after the batch is appended — a failed
+     *  forward leaves the flag set so the retry re-CREATEs the thread. */
+    threadsReanchorClear?: boolean;
+    /** #9382: when set, the res-done commit clears the responses delta-lane
+     *  fold re-anchor flag (RESPONSES_REANCHOR_KEY) after the batch is appended
+     *  — a failed forward leaves the flag set so the retry re-CREATEs. */
+    responsesReanchorClear?: boolean;
 };
 
 /** Eviction cap per session: a registered-but-never-settled pending (mid-

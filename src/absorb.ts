@@ -15,7 +15,6 @@ import {
 import { PROXY_TOOL_NAMES, READ_ORIGINAL_IMAGE_TOOL_NAME, RULE_TOOL_NAME } from "./compress-tool.js";
 import { effectiveBlockOpsConfig } from "./acp-block-ops.js";
 import { effectiveRulesEnabled } from "./rules-feature.js";
-import { ccrEnabled, retrieveToolName } from "./store.js";
 import { log as loggerLog } from "./logger.js";
 import type { Session } from "./session.js";
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
@@ -37,6 +36,14 @@ export function absorbToolName(config: Config): string {
 // context and falls back to the base kernel Config — prepare* therefore stores
 // the last resolved absorb block per session for that path to read.
 export function effectiveAbsorbConfig(session: Session | undefined, fallback: Config): AbsorbConfig | undefined {
+    // #9151: egress-on retires the absorbed field (the block tables are pure
+    // history), so force the feature off at its single source predicate — the
+    // plugin tool API, the streaming-loop dispatch, and every stream-* arming
+    // path read through here. Without this a hallucinated acp_absorb would
+    // populate state.absorbed, which the retirement drops on cold load and the
+    // unconditional view-hide then resurrects mid-history (the exact cache-break
+    // class this retirement exists to eliminate).
+    if (session?.metadata["egressAuthority"] === true) return undefined;
     const meta = session?.metadata[EFFECTIVE_ABSORB_KEY];
     if (meta && typeof meta === "object" && typeof (meta as AbsorbConfig).enabled === "boolean") {
         return meta as AbsorbConfig;
@@ -59,7 +66,6 @@ export function isProxyToolFor(name: string, session: Session | undefined, confi
     // #5765: opt-in block ops (config.blockOps.enabled) — same adjudication
     // pattern as absorb above.
     if (effectiveBlockOpsConfig(session, config)?.enabled === true && BLOCK_OP_TOOL_NAMES.has(name)) return true;
-    if (ccrEnabled(session) && name === retrieveToolName(session)) return true;
     return effectiveRulesEnabled(session, config) && name === RULE_TOOL_NAME;
 }
 

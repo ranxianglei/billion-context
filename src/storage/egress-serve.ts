@@ -2,15 +2,15 @@
  * Egress serve-from-log — segment 4b of the op-log outbound view (proposal
  * discussions/7398, revised self-contained-bytes design discussions/7439
  * ruling 1, #6785 perf work). Rebuilds the outbound core-message portion
- * from the replayed log and runs it through the SAME legacy chain the
- * pipeline uses, so the output is byte-identical by construction: the
+ * from the replayed log — lane-neutral; each lane then applies its own
+ * core→wire chain, so the output is byte-identical by construction: the
  * recorded bytes ARE the final core JSON (segment 3's recording guarantees
  * it), no content table anywhere.
  *
  * rebuildCoreFromLog is LANE-NEUTRAL (owner ruling 7439-4): it returns the
  * core BiliMessage[] and each lane feeds its own conversion chain
- * (prepare-openai uses the openai wrapper below; anthropic/responses/google
- * join in the same way). prepare-openai (rollout `egressPlane`, default
+ * (prepare-openai's serveOpenaiOutbound runs the openai chain;
+ * anthropic/responses/google apply theirs). prepare-openai (rollout `egressPlane`, default
  * 0) SERVES these elements as the outbound conversation when the rebuild
  * succeeds, and falls back to the legacy path — with the 4a shadow
  * byte-comparison still running on fallback turns — when it cannot (degrade,
@@ -25,16 +25,8 @@
  *     (caller stays on the legacy path — degrade, never guess).
  */
 
-import { isRenderedSummaryMessage } from "acp-kernel";
-import { coreToOpenai, type BiliMessage } from "acp-kernel/wire";
-import { hardenOpenaiAssistantContent, systemToUser } from "../util.js";
-import type { EgressViewRow } from "./egress-state.js";
-
-interface EgressRebuildResult {
-    /** The rebuilt outbound elements for the conversation rows (system
-     *  block excluded — sysParts are built live and stay live). */
-    elements: ReturnType<typeof coreToOpenai>;
-}
+import { type BiliMessage } from "acp-kernel/wire";
+import { type EgressViewRow } from "./egress-state.js";
 
 const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const;
 
@@ -60,6 +52,22 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
         msgs.push(m as BiliMessage);
     }
     return msgs;
+}
+
+/** #9229 flow-authority READ: the flow table's system row IS the outbound
+ *  system prompt — the table is the authority (owner ruling: "flow 表是啥
+ *  渲染啥"). Matched on the #9013 sentinel — the system row IS rid 0 (the
+ *  U-gate exemptions key on the same sentinel, and op validation only lets
+ *  the system row carry rid 0). The row's bytes ARE the system text
+ *  (EgressViewRow.bytes);
+ *  rebuildCoreFromLog skips system rows because the CORE rebuild is
+ *  message-only, and this is the companion read the wire lanes use for the
+ *  system head. Returns the booked text, or undefined when the view carries
+ *  no system row (empty system / title-gen / record gate off) — the caller
+ *  then renders its legacy assembly. */
+export function readFlowSystem(view: readonly EgressViewRow[]): string | undefined {
+    const row = view.find((r) => r.rid === 0);
+    return row === undefined ? undefined : row.bytes;
 }
 
 /** One materialized core message for a historian reader (export/handoff):
@@ -93,14 +101,3 @@ export function rebuildCoreForExport(view: readonly EgressViewRow[]): EgressExpo
     });
 }
 
-/** Rebuild the outbound core-message portion from a replayed log view.
- * Returns null when ANY row cannot be rebuilt byte-exactly (see
- * rebuildCoreFromLog). */
-export function rebuildOutboundFromLog(view: readonly EgressViewRow[]): EgressRebuildResult | null {
-    const msgs = rebuildCoreFromLog(view);
-    if (msgs === null) return null;
-    // Same chain, same predicates as prepare-openai :572 — identity is the
-    // claim, so the chain must be identical, not equivalent.
-    const elements = hardenOpenaiAssistantContent(coreToOpenai(systemToUser(msgs, (m: BiliMessage) => isRenderedSummaryMessage(m))));
-    return { elements };
-}

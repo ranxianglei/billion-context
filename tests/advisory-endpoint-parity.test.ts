@@ -61,7 +61,7 @@ test("#2152: /__bili/overview carries the same advisory field as /__bili/status 
     const prevSessionsDir = process.env.BILI_SESSIONS_DIR;
     const sessionsDir = mkdtempSync(path.join(tmpdir(), "bili-advisory-parity-"));
     process.env.BILI_SESSIONS_DIR = sessionsDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstreamPort = await freePort(); // never contacted — management endpoints only
     const opts: ProxyOptions = {

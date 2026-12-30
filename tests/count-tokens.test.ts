@@ -12,7 +12,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { stampEgressRids } from "../src/server/egress-lane-io.ts";
 
 // #8843: CI runs every test file under tests/preload-storage-baseline.mjs, which
-// pins BILI_STORAGE_UNIFIED to "legacy" — there egressOpLogStore() is null, so
+// pins a storage baseline — with no egress plane armed there, egressOpLogStore() is null, so
 // stampEgressRids no-ops and the codec's h_ ids reach the ARMED kernel
 // (prepareCountTokens arms egressPlaneOn), tripping the refs.ts:125 tripwire →
 // passthrough → no prune. This suite tests prepareCountTokens' prune behavior
@@ -36,10 +36,10 @@ function makeSession(): Session {
     return {
         id: `ct-${Math.random().toString(36).slice(2)}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
         metadata: {},
         state: createInitialState(),
-        pendingRetrievals: [],
+
         createdAt: Date.now(),
         lastSeen: Date.now(),
         blockContents: new Map(),
@@ -224,4 +224,30 @@ test("isCountTokensRequest honors ACP_COUNT_TOKENS_PASSTHROUGH=1 escape hatch", 
         else process.env.ACP_COUNT_TOKENS_PASSTHROUGH = prev;
     }
     assert.ok(isCountTokensRequest("POST", "/v1/messages/count_tokens", true), "restored env re-enables compression");
+});
+
+// #9434 MINOR-1: the main lane refuses loudly when the egress gate is ON but no
+// op-log store is available (lane-run.ts EgressStoreMissingError). count_tokens is
+// a READ-ONLY preview, but it must not answer with a number computed over a broken
+// identity model for the same session — it refuses the same way instead of silently
+// forwarding a wrong count. Pin the guard so a future refactor cannot drop it.
+test("prepareCountTokens refuses loudly when the gate is ON and there is no op-log store (#9434)", () => {
+    const savedStore = getStore();
+    const noStore = new SessionStore({ enabled: true });
+    // Instance shadow reproduces "gate ON + no op-log store" regardless of the
+    // ambient storage baseline (the same trick egress-store-missing-9434.test.ts uses).
+    (noStore as unknown as { egressOpLogStore: () => null }).egressOpLogStore = () => null;
+    _setStoreForTest(noStore);
+    try {
+        const session = makeSession();
+        const core = createCore();
+        const body: AnthropicRequestBody = { model: "claude-test", messages: [{ role: "user", content: "hello there" }] };
+        assert.throws(
+            () => prepareCountTokens(body, core, defaultConfig(200000), () => {}, session),
+            (err: unknown) => err instanceof Error && err.name === "EgressStoreMissingError",
+            "count_tokens must throw EgressStoreMissingError, not forward a preview computed over a broken identity model",
+        );
+    } finally {
+        _setStoreForTest(savedStore);
+    }
 });

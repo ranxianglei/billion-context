@@ -50,7 +50,7 @@ function chatJson(content: string): string {
 }
 
 test("e2e #4159: client mid-history system message rides the openai wire verbatim (no re-voice, no drop)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const captured: string[] = [];

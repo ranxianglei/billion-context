@@ -71,7 +71,7 @@ test("#3522: a native request keeps wire injection and leaves the MCP registrati
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     queuePluginRegister("conv-mcp-3522", "mcp", false);

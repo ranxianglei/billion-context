@@ -27,9 +27,9 @@ import {
     persistDismissedKey,
     unifiedReceiptsActive,
 } from "./notice-store.js";
-import { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID } from "./notice-store.js";
+import { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID } from "./notice-store.js";
 
-export { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID, WM_FASTPATH_INTRO_ID };
+export { IOT_INCOMPAT_NOTICE_ID, PCK_NOTICE_ID, SQLITE_DEFAULT_NOTICE_ID };
 
 const DISMISS_FILE = "upgrade-notices.json";
 
@@ -38,8 +38,8 @@ function stateDirFor(env: NodeJS.ProcessEnv): string {
     return v && v.length > 0 ? path.join(path.resolve(v), "billion-context") : stateDir();
 }
 
-/** Legacy-file read: the pre-hydration fallback AND the carrier for
- *  legacy-only instances. */
+/** Legacy-file read: the pre-hydration fallback AND the carrier for instances
+ *  without a unified store. */
 function fileDismissedKeys(env: NodeJS.ProcessEnv): ReadonlySet<string> {
     try {
         const raw = fs.readFileSync(path.join(stateDirFor(env), DISMISS_FILE), "utf8");

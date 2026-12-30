@@ -23,7 +23,7 @@ import { listSessions, getSession } from "../src/session.ts";
 import { handlePluginManifest } from "../src/plugin.ts";
 import { effectiveAbsorbConfig, storeEffectiveAbsorb, isProxyToolFor } from "../src/absorb.ts";
 import { applyCompressSettings } from "../src/compress-settings.ts";
-import { effectiveAbsorbBlock } from "../src/server/prepare-responses.ts";
+import { effectiveAbsorbBlock } from "../src/server/lane-config.ts";
 
 const MODEL = "test-model";
 
@@ -170,7 +170,7 @@ async function startRig(baseCompress: Record<string, unknown>, routeCompress?: R
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as AddressInfo).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const url = `http://127.0.0.1:${upstreamPort}`;
     const routes = routeCompress ? { [url]: { compress: routeCompress } } : { [url]: {} };

@@ -1,5 +1,7 @@
 # Envelope / incremental-turn test plan
 
+> **⚠️ PARTLY RETIRED (#8994).** The `x_bili_env` envelope half of this plan (the create/append/base commands, the minimal-body swap, the client ack state machine, and the envelope-specific test files it references) is retired: the plugin channel now sends an ordinary [anchor+delta] body. The incremental-turn half (rid de-dup, tailKey, deferred booking, the [anchor+delta] truncation) remains. Test files referenced below that no longer exist (envelope-unit / envelope-forwarded-body / envelope-ack-gating / envelope-e2e) were removed with the wire. Read `tests/issue8994-incremental-client.test.ts` for the current client contract.
+
 > **Status: working test plan (2026-12-15).** Covers the egress-plane envelope
 > protocol end to end: all four wire lanes, both envelope commands (`create` /
 > `append`), every attach path (envelope / legacy stamp / plain proxy), every
@@ -24,7 +26,7 @@
 | **Anchor** | `anchorRid` (server rid, **preferred**, #8716) · `anchorId` (legacy msgid, `""` allowed, rides only for the stage-0 pin handoff) | `src/server/envelope.ts` (`resolveAnchorIndexByRid`) |
 | **Ack** | `x-bili-ack: <base_rid>` — `base_rid` = rid of the last non-system ledger element **in view order** (NOT the max rid); #8753 ④ removed the `count` field (a server view observation the client never consumed); the client cuts its tail at its **own** branch length (#8718) | `src/server/envelope.ts` (`buildAck`) |
 | **Attach path** | envelope (`x_bili_env`) · legacy stamp (`x-bili-msg-ids`) · plain proxy (no id channel) | per-host seams, spec §4 / §6 |
-| **Record gate** | `rollout.features.{pluginEnvelope, egressPlane, pluginMsgIdIncremental, pluginFullResendWatermark}` | `~/system/billion-context` profile config |
+| **Record gate** | `rollout.features.{pluginEnvelope, egressPlane, pluginMsgIdIncremental}` | `~/system/billion-context` profile config |
 | **Recovery** | NONE inside the protocol since 2026-12-15: `create` is the first-message bootstrap only and is fenced on a live ledger; the `disabled`-set legacy escape was retired 2026-12-04. A session that loses its acked boundary (or takes a terminal 400) is spent — a new sid is the only way forward | spec §3 |
 
 **The two client seams** (spec §1) are the only host-specific code: (1) branch

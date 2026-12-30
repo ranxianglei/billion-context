@@ -66,6 +66,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { gateRolloutCfg } from "./rollout-cfg.mjs";
 import { logFirstMatch, logHas, logLastMatch, logMatches, logSize, logUnknownTools, readJsonl } from "./bounded-read.mjs";
+import { claudeLaneIdentity } from "./claude-identity.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -112,7 +113,7 @@ function snapbaseOn() {
   return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
 }
 const MODEL_MAIN = MODEL_IDS[0];
-const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
+const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude,compress-health")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
@@ -132,6 +133,8 @@ if (AGENTS.includes("dsh-google"))
   console.log("[dsh-google] NOTE bili does NOT translate google->chat on egress — the recorder sees the google wire (:streamGenerateContent + contents/parts) exactly as dsh sent it. The lane is env-blocked unless the upstream exposes a /v1beta/models/<id>:generateContent door; the observed egress shape is recorded as the round-trip evidence (#3475 acceptance 2).");
 if (AGENTS.includes("dsh-proxy"))
   console.log("[dsh-proxy] NOTE proxy-mode contrast lane (#3475): same dsh host WITHOUT the billion-context bundle, driving the /bili/ prefix door (proxy mode, acp_summary carrier) — contrasts the native plugin lane in one script.");
+if (AGENTS.includes("compress-health"))
+  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration. This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary.");
 const TMO = Number(process.env.GATE_TURN_TIMEOUT_MS || 300_000);
 const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
@@ -218,7 +221,11 @@ function systemPromptBytes(dbPath, sessionId) {
 }
 
 function systemUCount(dbPath, sessionId) {
-  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND msgid = 'egress-system'", [sessionId]);
+  // #9013: a U row carries no msgid (identity is the rid); the system row is
+  // sentinel rid 0. The old msgid='egress-system' key could never match a U,
+  // so this always returned 0 and the restart-cycle "no system U rows" check
+  // passed vacuously. Key on rid=0, matching the R7 sysSentinel fix.
+  const rows = dbAll(dbPath, "SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ? AND row_type = 'U' AND rid = 0", [sessionId]);
   return rows.length > 0 ? Number(rows[0].n) : 0;
 }
 
@@ -981,14 +988,15 @@ async function runLane(agent, recipe) {
     record(agent, "prefix lane tools via proxy+manifest", allTools.length > 0, `${allTools.length} tool names on wire`);
   }
 
-  // ---- egress_debug evidence (database check) ----
+  // ---- egress_debug evidence (database check, owner ruling 2026-12-05) ----
   // The egress plane writes ONE row per forwarded request; the ids JSON
-  // records the wire channels observed and inc_headers (client→bili as
-  // received) must carry the plugin identity header on native lanes. The
-  // x_bili_env envelope protocol was retired (#9019) — the server no longer
-  // parses it — so the expected native-lane evidence is the recorded rows
-  // plus the x-bili-plugin-conversation identity header; a prefix lane (plain
-  // relay, no host-side plugin) needs only the rows.
+  // records the wire channels observed, and inc_headers (client to bili as
+  // received) must carry the plugin identity headers on native lanes. The
+  // x_bili_env envelope wire protocol was retired (#8994): the plugin now
+  // rides the anchor+delta incremental path under the egress plane alone,
+  // so ids no longer carries body.x_bili_env and there is no envelope lane
+  // to assert — the remaining native-lane expectation is simply that
+  // forwarded requests carry the plugin identity header.
   {
     const feats = (gateRolloutCfg().rollout || {}).features || {};
     const egressOn = feats.egressPlane === true;
@@ -1064,8 +1072,8 @@ async function runLane(agent, recipe) {
   // Only when the plane was armed (GATE_SNAPBASE): the old gate stays
   // byte-identical. Runs AFTER killInstances so the WAL is settled (a hot
   // WAL right after a kill reads torn rows). Verdict = scripts/gate/
-  // egress-db-assert.mjs: >= marathonMinFolds folds booked, block coords
-  // join real flow rids (#8098), each D batch stays inside its fold target,
+  // egress-db-assert.mjs: >= marathonMinFolds folds booked, coveredRanges
+  // join real flow rids (#8098/#9120), each D batch stays inside its fold target,
   // summaries survive, zero U including system rows, no h_ ids, state ==
   // flow replay (#8152 brick class).
   if (recipe.marathon && snapbaseOn()) {
@@ -1077,6 +1085,29 @@ async function runLane(agent, recipe) {
       const a = spawnSync("node", [path.join(HERE, "egress-db-assert.mjs"), dbFile, "--min-folds", String(marathonMinFolds), "--json", path.join(ctx.laneDir, "egress-assert.json")], { encoding: "utf8", timeout: 60_000 });
       const lines = (a.stdout || "").trim().split("\n").filter(Boolean);
       record(agent, `egress DB rows row-for-row (>=${marathonMinFolds} folds)`, a.status === 0, lines.slice(-2).join(" | ").slice(0, 200));
+    }
+  }
+  // ---- generic eg-mode DB calibration (any eg-on lane, not just fold marathons) ----
+  // User-enumerated eg-on invariants (eg<->state join, post-compression summary,
+  // nudge sanity, rid/op_seq density, U audit, misc reconciliation) run against ANY
+  // recorded egress session. Complements egress-db-assert.mjs (marathon rigor) and
+  // review-db-assert.mjs (review R1..R8). SKIPs (exit 2) when the plane was never
+  // recorded for this lane. Runs after the marathon verdict, before proxy teardown.
+  if (snapbaseOn()) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const egDbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+    if (fs.existsSync(egDbFile)) {
+      const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), egDbFile, "--json", ...(recipe.marathon ? ["--fold-workload"] : [])], { encoding: "utf8", timeout: 60_000 });
+      if (egA.status !== 2) {
+        let egSummary = "unparseable verdict";
+        try {
+          const j = JSON.parse(egA.stdout);
+          const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+          const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+          egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+        } catch {}
+        record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
+      }
     }
   }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
@@ -1095,8 +1126,8 @@ async function runLane(agent, recipe) {
 //   - every `checkpointEvery` (5) new messages: strict deduped msgid
 //     reconciliation via scripts/gate/review-db-assert.mjs (R1).
 // The final verdict re-runs review-db-assert.mjs (R1..R8) after both kernels'
-// WALs settle. Turn failures do NOT abort the loop — the divergence they
-// create IS the measurement.
+// WALs settle, on bili's own egress_debug capture. Turn failures do NOT abort
+// the loop — the divergence they create IS the measurement.
 // ---------------------------------------------------------------------------
 async function runReviewLane(agent, recipe) {
   // Audit F7 (2026-12-16): with the plane OFF every record-only verdict is
@@ -1341,6 +1372,23 @@ async function runReviewLane(agent, recipe) {
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
     }
   }
+  // ---- generic eg-mode DB calibration (user-enumerated eg-on invariants) ----
+  // Same generic eg<->state reconciliation as runLane: join, post-compression
+  // summary, nudge sanity, rid/op_seq density, U audit, misc. Complements the
+  // review R1..R8 verdict above. SKIPs (exit 2) when the plane never recorded.
+  if (snapbaseOn() && biliDb && fs.existsSync(biliDb)) {
+    const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), biliDb, "--json"], { encoding: "utf8", timeout: 60_000 });
+    if (egA.status !== 2) {
+      let egSummary = "unparseable verdict";
+      try {
+        const j = JSON.parse(egA.stdout);
+        const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+        const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+        egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+      } catch {}
+      record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
+    }
+  }
 }
 
 async function startManualProxy(ctx, args) {
@@ -1549,7 +1597,7 @@ const REVIEW_TASK_PR8728 = {
     `You are reviewing pull request #8728 on billion-context (commit 483415fa1, "fix(egress): make the authority probe occurrence-aware — duplicate server-issued ids ('') must not read as a reorder"). The full PR diff (with commit message) is at review/pr-8728.diff relative to your current directory — read it first. If that file is absent, review the current implementation in the repository at ${REPO} instead. Do all of this now, using your tools: (1) read the diff and its commit message; (2) read the surrounding implementation src/server/egress-lane-io.ts (the egressAuthorityProbe function) and the tests in tests/egress-authority-ladder.test.ts from the repository at ${REPO}; (3) trace the occurrence-aware matching by hand: base rows [id:'', id:'', id:'x'] with client rows [id:'', id:'', id:'x', id:''] — which base index does each client row match and what does the probe return? cite line numbers; (4) produce a structured review: Summary / Correctness / Edge cases / Test gaps / Verdict (LGTM | comment | request-changes) with file:line citations.`,
     `Follow-up 1: verify the fix against a THIRD duplicate. The base has three rows with id '' and the client echoes four rows with id ''. Walk the matching code line by line: which rows count as occurrences of '', which client row is "fresh content", and what does the probe return overall? Cite exact lines of src/server/egress-lane-io.ts.`,
     `Follow-up 2: the commit message says divergence sampling now samples against the FIRST occurrence of each id. Find that part of the diff, explain what sampling observed for duplicate ids BEFORE the fix versus AFTER, and identify any case where a later occurrence could be sampled instead of the first. Cite lines.`,
-    `Follow-up 3: consider the interaction with the rid-anchor envelope protocol (the client anchors its incremental envelope on server-dispatched rids). Could a re-anchored client that replays rows interact badly with occurrence-aware matching — for example a replayed '' row consuming an occurrence the server already acknowledged? Walk the relevant code paths in src/server/egress-lane-io.ts and the envelope handling, and state whether you see a real risk or a safe interaction.`,
+    `Follow-up 3: consider the interaction with the [anchor+delta] incremental protocol (the client anchors its incremental body on server-dispatched rids). Could a re-anchored client that replays rows interact badly with occurrence-aware matching — for example a replayed '' row consuming an occurrence the server already acknowledged? Walk the relevant code paths in src/server/egress-lane-io.ts and the incremental handling, and state whether you see a real risk or a safe interaction.`,
     `Follow-up 4: draft the tests you would ADD to tests/egress-authority-ladder.test.ts for the gaps you found above. Write real test code in the existing style (not pseudocode), covering at least: in-order echo of three duplicate '' rows, a fourth '' row beyond the base occurrence count, and a true reorder that must still be caught.`,
     `Final turn: produce the complete PR review as a single structured comment — Summary / Correctness / Edge cases / Test gaps / Verdict (LGTM | comment | request-changes) — with concrete file:line citations gathered across this session. This closes the review.`,
   ],
@@ -1690,6 +1738,27 @@ function codexRolloutScan(codexHome) {
     if (m) sid = m[1];
   }
   return sid ? { sid, file } : null;
+}
+
+function codexLastAgentAnswer(codexHome) {
+  // The egress plane appends the delta-lane anchor (<bili-anchor rid="N">) as a
+  // separate assistant message, so codex's --output-last-message (and
+  // task_complete.last_agent_message) is the anchor, NOT the model's answer.
+  // Recover the answer from the session transcript: the last agent_message
+  // whose text is not a bili anchor.
+  const file = newestJsonl(path.join(codexHome, "sessions"), (n) => n.startsWith("rollout-"));
+  if (!file) return null;
+  let last = null;
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o && o.type === "event_msg" && o.payload && o.payload.type === "agent_message" && typeof o.payload.message === "string") {
+        if (!/^<bili-anchor\b/.test(o.payload.message.trim())) last = o.payload.message;
+      }
+    }
+  } catch {}
+  return last;
 }
 
 function claudeTranscriptScan(cfgDir) {
@@ -1853,7 +1922,13 @@ export const RECIPES = {
       if (tag !== "t1") args.push("resume", "--last");
       args.push(prompt);
       const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
-      const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      // The egress plane's anchor rides as a separate assistant message, so
+      // --output-last-message is the anchor, not the answer. Prefer the
+      // transcript's last non-anchor agent message; fall back to the CLI's
+      // last-message file when the transcript yields nothing.
+      const answer = codexLastAgentAnswer(path.join(ctx.laneDir, "codex-home"));
+      const lastMessage = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      const final = answer !== null && answer.trim().length > 0 ? answer : lastMessage;
       return { ok: r.status === 0 && final.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final };
     },
   },
@@ -1993,10 +2068,9 @@ export const RECIPES = {
   // shape (egressPlane ON, never armed — src/server/egress-lane-io.ts:162):
   // the host carries its own session identity (x-opencode-session-id,
   // src/session-id.ts:82-92), the plane records every row idless (msgid ''),
-  // and the host-facing verdicts measure the proxy invariants
-  // R1 = identity discipline (no host msgid leaks),
-  // R5 = citation-space core id, R6 = idless reply rows (review-db-assert.mjs
-  // --proxy).
+  // and the host-facing verdicts measure the proxy invariants —
+  // R1 = identity discipline (no host msgid leaks), R5 = citation-space core
+  // id, R6 = idless reply rows (review-db-assert.mjs --proxy).
   opencode2proxyreview: {
     type: "prefix", pluginAgent: "opencode",
     hostEphemeral: true,
@@ -2030,6 +2104,15 @@ export const RECIPES = {
       const port = await freePort();
       const cfgDir = path.join(ctx.laneDir, "claude-cfg");
       fs.mkdirSync(cfgDir, { recursive: true });
+      // #9353: one identity per lane run — the wire header carries it, the
+      // first turn's --session-id names the transcript with it (see
+      // claudeLaneIdentity for why both are needed). The mint flag makes the
+      // driver's bounded t1 retry RESUME the session instead of re-minting:
+      // 2.0.76 rejects a duplicate --session-id ("Session ID ... is already
+      // in use", exit 1 — verified against the pinned build), which would
+      // silently kill the retry path.
+      ctx.claudeIdentity = claudeLaneIdentity();
+      ctx.claudeSessionMinted = false;
       // plugin install bakes ANTHROPIC_BASE_URL (zone port); we override with
       // our own managed block pointing at THIS lane's manual proxy.
       fs.writeFileSync(path.join(cfgDir, "settings.json"), JSON.stringify({
@@ -2038,6 +2121,11 @@ export const RECIPES = {
           ANTHROPIC_API_KEY: "gate-local",
           ANTHROPIC_AUTH_TOKEN: "gate-local",
           DISABLE_AUTO_COMPACT: "1",
+          // #9353: the conversation identity on EVERY request (2.0.76 predates
+          // the native x-claude-code-session-id header; the egress plane is
+          // DEFAULT-ON and rejects identity-less requests — #309 identity
+          // gate — so without this the whole lane 400s before the first fold).
+          ANTHROPIC_CUSTOM_HEADERS: ctx.claudeIdentity.customHeaders,
         },
       }, null, 2));
       ctx.env = { ...ctx.baseEnv, CLAUDE_CONFIG_DIR: cfgDir, BILI_CLAUDE_NATIVE_PORT: String(port) };
@@ -2052,7 +2140,18 @@ export const RECIPES = {
     },
     async turn(ctx, prompt, sid, tag) {
       const args = ["-p"];
-      if (tag !== "t1") args.push("--continue");
+      // #9353: the FIRST t1 attempt mints the session identity (transcript
+      // <uuid>.jsonl + the same UUID on the wire); every later turn — and the
+      // driver's bounded t1 retry, which re-calls with the same tag once the
+      // transcript exists — resumes it. settings.json keeps the same UUID
+      // header on the wire, so egress_flow rows and the transcript scan stay
+      // keyed alike either way.
+      if (tag === "t1" && !ctx.claudeSessionMinted) {
+        ctx.claudeSessionMinted = true;
+        args.push("--session-id", ctx.claudeIdentity.sessionId);
+      } else {
+        args.push("--continue");
+      }
       args.push(prompt);
       const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
@@ -2170,7 +2269,11 @@ RECIPES.claudereview = {
     const first = !ctx.rvTurns;
     ctx.rvTurns = (ctx.rvTurns || 0) + 1;
     const args = ["-p"];
-    if (!first) args.push("--continue");
+    // #9353: rv1 runs fresh under the lane's --session-id identity (same
+    // UUID the wire header carries — see claudeLaneIdentity); later turns
+    // --continue.
+    if (first) args.push("--session-id", ctx.claudeIdentity.sessionId);
+    else args.push("--continue");
     args.push(prompt);
     const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
     // Rescan-until-found, same as codexreview (sid.v may come from the lane's
@@ -2184,6 +2287,32 @@ RECIPES.claudereview = {
 };
 
 // ---------------------------------------------------------------------------
+// compress-health — a dedicated long-context compression canary. It reuses the
+// reliable opencode v1 host (the chat wire folds reliably on this upstream; the
+// opencode2 responses wire is env-blocked here, #3461) but runs a LONGER
+// marathon (default 48 chunks vs 36; GATE_COMPRESS_CHUNKS to tune) so the
+// session is driven well past the window and the egress plane must keep booking
+// folds under sustained pressure. Verdicts are the shared ones — egress-db-assert
+// .mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode
+// calibration — so this is the focused "does compression actually work on a long
+// context" signal for ANY host (a dsh-specific recurrence stays the dsh lane's
+// job). Chunk budget: GATE_COMPRESS_CHUNKS wins, else the gate-wide
+// GATE_MARATHON_CHUNKS, else 48. Tuning below 12 flips marathonFast (fold floor
+// drops 5->1 and the per-cycle fold assertion is skipped), weakening the canary.
+const _chRaw = process.env.GATE_COMPRESS_CHUNKS;
+const _chN = (_chRaw === undefined || _chRaw === "")
+  ? (process.env.GATE_MARATHON_CHUNKS ? Number(process.env.GATE_MARATHON_CHUNKS) : 48)
+  : Number(_chRaw);
+if (AGENTS.includes("compress-health") && _chRaw !== undefined && _chRaw !== ""
+    && (!Number.isInteger(_chN) || _chN < 1)) {
+  console.error("[compress-health] GATE_COMPRESS_CHUNKS must be a positive integer, got " + JSON.stringify(_chRaw) + " - refusing to run a canary whose compression verdicts (phase 4 + egress-db-assert + eg-mode --fold-workload) would all be skipped");
+  process.exit(2);
+}
+RECIPES["compress-health"] = {
+  ...RECIPES.opencode,
+  marathon: _chN,
+};
+
 async function main() {
   if (process.env.GATE_SKIP && process.env.GATE_SKIP.split(",").map((s) => s.trim()).includes("p")) {
     console.log("plugin-lanes: skipped (GATE_SKIP=p)");

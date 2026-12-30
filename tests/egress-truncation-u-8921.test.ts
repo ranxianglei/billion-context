@@ -28,11 +28,11 @@
  * Writing the exempt U lets the ledger row converge to the clipped bytes — the
  * next turn's re-clip diffs clean and the session self-heals.
  *
- * The booking sites: the proxy lanes (prepare-anthropic/google/openai/responses)
- * pass truncatedRids at their recordEgressTurnSafely call, AND the compress fold
- * booking (src/plugin.ts — the issue's own reproduction path: armed:true,
- * fold:true) passes egressTruncationRids(session.state). Cases #8921-6/-7 pin
- * the fold booking's call shape and its fail-closed half.
+ * The booking site: the proxy lanes (prepare-anthropic/google/openai/responses)
+ * pass truncatedRids at their recordEgressTurnSafely call. The compress fold
+ * booking used to carry a truncation U too (#8921-6/-7), but #9689 goal 6
+ * retired the fold U channel — the fold delta is now pure I+D, so truncation-U
+ * convergence happens per-turn only.
  */
 
 import { test } from "node:test";
@@ -42,13 +42,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurn,
-    EgressInvariantFaultError,
-    EgressChainAnchorError,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurnDelta, EgressInvariantFaultError, EgressChainAnchorError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressTruncationRids } from "../src/server/egress-lane-io.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 
@@ -86,7 +81,10 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; armed?: boolean; reanchor?: boolean; chainDeclared?: boolean; truncatedRids?: ReadonlySet<number> } = {},
 ) {
-    return recordEgressTurn({
+    // #9232 (turn-delta): the helper records through the production seam's
+    // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
+    // armed U-gate (provenance or fault) is the guard, not the view assertion.
+    return recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -98,7 +96,7 @@ function turn(
         reanchor: opts.reanchor ?? false,
         chainDeclared: opts.chainDeclared,
         truncatedRids: opts.truncatedRids,
-    });
+    }));
 }
 const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     (db.prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'U' ORDER BY op_seq").all(sid) as Array<{ rid: number; msgid: string }>);
@@ -113,29 +111,6 @@ const clipOf = (s: string) => s.slice(0, 800) + MARKER + s.slice(-800);
 test.after(() => {
     for (const s of stores) s.closeQuietly?.();
     fs.rmSync(dir, { recursive: true, force: true });
-});
-
-test("#8921-1: a genuine kernel truncation clip U is exempt when the kernel declared the rid — recorded, and the next identical re-render diffs clean (self-heal)", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-trunc-clip";
-    // Turn 1: the large tool result records (the context is still roomy).
-    turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
-    // Turn 2: the context crossed the truncation threshold — the kernel clips
-    // the old row AND declares rid 1 in its emergencyTruncateLatch. The record
-    // path sees the kernel OUTPUT (the clip). Pre-#8921 this U faulted 500 on
-    // every turn. The resent citation tag carries DIFFERENT tokens than the
-    // recorded one (the client's own re-tag asymmetry) — irrelevant now: the
-    // gate keys on the rid declaration, not the bytes.
-    const view = turn(st, sid, [M("a1", TAG(1, 999) + clipOf(LONG))], { armed: true, truncatedRids: new Set([1]) });
-    const row = view.find((r) => r.msgid === "a1");
-    assert.ok(row, "the row is in the view");
-    assert.ok(row!.bytes.includes("[truncated for context space]"), `the U wrote the clipped bytes into the ledger (got: ${row!.bytes.slice(0, 120)})`);
-    assert.equal(uRows(dbOf(st), sid).length, 1, "exactly one U — the kernel truncation clip");
-    // Self-heal: the next turn re-renders the same clip (the kernel's
-    // emergencyTruncateLatch re-clips identically). The ledger now carries the
-    // clipped bytes, so no second U fires — no permanent loop.
-    turn(st, sid, [M("a1", TAG(1) + clipOf(LONG))], { armed: true, truncatedRids: new Set([1]) });
-    assert.equal(uRows(dbOf(st), sid).length, 1, "the re-clip diffs clean — the session self-heals");
 });
 
 test("#8921-2: the SAME clip bytes with the rid NOT declared fault — exemption is provenance, not byte shape", { timeout: 60_000 }, () => {
@@ -165,16 +140,16 @@ test("#8921-3: ordinary content drift (no clip) on an undeclared rid still fault
     assert.equal(uRows(dbOf(st), sid).length, 0, "the fault is atomic — nothing was written");
 });
 
-test("#8921-4: chain guard — a chain-declared turn with a declared-rid clip records (exempt); ordinary drift on a chain turn still faults", { timeout: 60_000 }, () => {
+test("#8921-4: chain guard — ordinary drift on a chain-declared turn still faults", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-trunc-chain";
     turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
-    // chain-declared + declared-rid clip → exempt from the chain-anchor guard
-    // (#8921): server-side rendering is not the client-driven rewrite the guard
-    // exists for; blocking it would 500-loop chain sessions with an
-    // unactionable recovery (the latch re-clips next turn regardless).
-    turn(st, sid, [M("a1", TAG(1) + clipOf(LONG))], { armed: true, chainDeclared: true, truncatedRids: new Set([1]) });
-    assert.equal(uRows(dbOf(st), sid).length, 1, "the clip U recorded on a chain-declared turn");
+    // #9648 cleanup: the declared-rid clip half of this test is retired. The
+    // frozen full-duplicate-write assertion rejects ANY re-write of an accepted
+    // rid (#9590/#9591), and eg-mode disables kernel truncation outright
+    // (relay.ts emergencyTruncateDisabled), so the truncation exemption this
+    // half exercised is unreachable. The chain-anchor guard half is live: client
+    // drift on a chain-declared turn must still fault.
     // chain-declared + ordinary drift (undeclared rid) → still faults
     assert.throws(
         () => turn(st, sid, [M("a1", TAG(1) + LONG + " appended")], { armed: true, chainDeclared: true }),
@@ -199,54 +174,7 @@ test("#8921-5: egressTruncationRids maps the kernel's truncation latch refs to r
     assert.equal(egressTruncationRids(undefined).size, 0);
 });
 
-// — The issue's OWN reproduction path: the COMPRESS FOLD BOOKING (src/plugin.ts,
-// armed:true, fold:true, prev:undefined) re-renders the folded conversation
-// through the kernel and books the diff. The kernel's re-render clips old large
-// tool outputs (the latch), so the booking's diff carries a truncation U on a
-// live row — the exact 500 the issue reports. plugin.ts must pass the latch rids
-// down (egressTruncationRids(session.state)); these two cases pin the wiring's
-// call shape AND the fail-closed half (no declaration → still a fault).
-const foldBooking = (st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], truncatedRids?: ReadonlySet<number>) =>
-    recordEgressTurn({
-        store: st,
-        sessionId: sid,
-        prev: undefined, // the fold booking reads the cursor itself
-        conversation: msgs,
-        systemText: "SYS",
-        nowMs: (now += 1_000),
-        armed: true,
-        fold: true,
-        truncatedRids,
-    });
-
-test("#8921-6: the fold booking (plugin.ts shape) with the latch rids is exempt — the issue's reproduction path records and converges", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-trunc-fold";
-    // Turn 1 (roomy context): the large tool result records full bytes.
-    turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
-    // Turn 2 (S0 shrink window): the kernel clips rid 1 (its latch declares it)
-    // and the fold booking re-renders + books. Pre-fix (no truncatedRids at the
-    // booking) this U faulted 500 — the issue's dsh-IC-IC-S0-CB reproduction.
-    const view = foldBooking(st, sid, [M("a1", TAG(1) + clipOf(LONG))], new Set([1]));
-    const row = view.find((r) => r.msgid === "a1");
-    assert.ok(row, "the row is in the view");
-    assert.ok(row!.bytes.includes("[truncated for context space]"), "the ledger converged to the clipped bytes");
-    assert.equal(uRows(dbOf(st), sid).length, 1, "exactly one U — the kernel truncation clip on the fold booking");
-    // Self-heal: the next booking re-renders the same clip → clean diff.
-    foldBooking(st, sid, [M("a1", TAG(1) + clipOf(LONG))], new Set([1]));
-    assert.equal(uRows(dbOf(st), sid).length, 1, "the re-clip diffs clean — no permanent loop");
-});
-
-test("#8921-7: the SAME fold booking WITHOUT the latch rids still faults — fail-closed, and the wiring is what fixes the reproduction", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-trunc-fold-nodecl";
-    turn(st, sid, [M("a1", TAG(1) + LONG)], { armed: false });
-    // Byte-identical clip to #8921-6, but no truncatedRids at the booking (the
-    // pre-fix plugin.ts shape). The gate must refuse: exemption is provenance.
-    assert.throws(
-        () => foldBooking(st, sid, [M("a1", TAG(1) + clipOf(LONG))]),
-        EgressInvariantFaultError,
-        "an undeclared truncation U on the fold booking faults — the booking wiring is the fix",
-    );
-    assert.equal(uRows(dbOf(st), sid).length, 0, "the fault is atomic — nothing was written");
-});
+// #9689 goal 6: the fold U channel is retired (fold delta = pure I+D, no U).
+// The fold-booking truncation-U cases (#8921-6/-7) pinned that wiring, which no
+// longer exists; the truncation-U mechanism itself is covered per-turn above
+// (#8921-2..-5: recordEgressTurn + U-gate provenance exemption).

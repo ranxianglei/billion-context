@@ -1,7 +1,8 @@
 // #8994 — retire x_bili_env: the plugin channel aligns with the proxy idless
 // mode. The client truncates the conversation FULL→INCREMENTAL itself —
-// [anchor + delta], where the anchor is the last element carrying the server's
-// dir="res" reply tag — and sends an ORDINARY body. The server rides the same
+// [anchor + delta], where the anchor is the last element carrying a wire
+// anchor (#9041; the res-tag fallback is retired, #9036/rule 0) — and sends an
+// ORDINARY body. The server rides the same
 // incremental arm the proxy uses (rid de-dup + tailKey + deferred booking).
 //
 // This file pins the CLIENT half: the truncation contract of attach().
@@ -35,9 +36,11 @@ function armEgress(dir: string): void {
 // source the angle brackets are hex-escaped per AGENTS.md (\x3c / \x3e).
 const resTag = (rid: string) => `\x3cacp dir="res" tokens="2" type="text"\x3e${rid}\x3c/acp\x3e`;
 
+const anchor = (rid: number) => `\x3cbili-anchor rid="${rid}"\x3e\x3c/bili-anchor\x3e`;
+
 const SYS = { role: "system", content: "you are t" };
 const U1 = { role: "user", content: "hi" };
-const A1_TAGGED = { role: "assistant", content: `${resTag("m00002")}hello` };
+const A1_TAGGED = { role: "assistant", content: `${resTag("m00002")}hello ${anchor(2)}` };
 const U2 = { role: "user", content: "follow-up" };
 
 function body(messages: unknown[]): Record<string, unknown> {

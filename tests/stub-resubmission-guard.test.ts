@@ -37,7 +37,7 @@ function makeCtx(): Ctx {
         session: {
             id: `stub-${Math.random().toString(36).slice(2)}`,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -45,7 +45,7 @@ function makeCtx(): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -116,7 +116,7 @@ function nextRequestView(ctx: Ctx, callId: string, startRef: string, endRef: str
 }
 
 test("#2749 canonical integrity pin: full summary survives save → history reduction → next request → full decompress byte-identical", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "A historical exchange covering setup steps."],
@@ -149,7 +149,7 @@ test("#2749 canonical integrity pin: full summary survives save → history redu
 });
 
 test("#2749 rejects a byte-identical stub re-submission; state unchanged, refusal names the range", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],
@@ -177,8 +177,8 @@ test("#2749 rejects a byte-identical stub re-submission; state unchanged, refusa
     assert.ok(!logLine.includes(STUB_200), "log line carries refs only, never the fragment");
 });
 
-test("#2749 self-refold under the block's own stub is blocked (silent-shrink worst variant)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+test("#2749 resubmitting the block's own stub over its span is blocked (silent-shrink worst variant)", () => {
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "setup steps discussed early"], ["assistant", "a".repeat(4000)],
@@ -187,16 +187,16 @@ test("#2749 self-refold under the block's own stub is blocked (silent-shrink wor
     const ok = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", topic: "T", summary: LONG_SUMMARY }] }, "call-b1"), ctx).text;
     assert.ok(ok.startsWith("[Compressed m00001–m00002 → 1 block(s)"), ok.split("\n")[0]);
     ctx.messages = nextRequestView(ctx, "call-b1", "m00001", "m00002").map((m) => ({ ...m }));
-    // Re-fold the SAME span submitting the block's own stub as the new summary.
+    // Re-submit the SAME span with the block's own stub as the new summary.
     const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: STUB_200 }] }), ctx).text;
     assert.ok(out.startsWith("[Compression FAILED"), out.split("\n")[0]);
     assert.ok(out.includes("display stub"), out);
-    assert.equal(storedSummary(ctx.session.state, "b1"), LONG_SUMMARY, "canonical summary NOT shrunk by the rejected re-fold");
+    assert.equal(storedSummary(ctx.session.state, "b1"), LONG_SUMMARY, "canonical summary NOT shrunk by the rejected resubmit");
     assert.equal(ctx.session.state.blocks.length, 1);
 });
 
 test("#2749 legitimate summaries still pass: short, ellipsis-prose, and ±1-char drift", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(4000)],
@@ -232,7 +232,7 @@ test("#2749 legitimate summaries still pass: short, ellipsis-prose, and ±1-char
 });
 
 test("#2749 host harvest tracks kernel-emitted stubs (format-drift tripwire)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],

@@ -60,7 +60,7 @@ function makeCtx(): Ctx {
     const session: Session = {
         id: "issue1502-test",
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -68,7 +68,7 @@ function makeCtx(): Ctx {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
     session.state.messageRefs = refMap;
     return {
@@ -162,7 +162,6 @@ test("#1502 loop: unparseable-but-salvageable compress args execute instead of d
             { model: "gpt", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "gpt" }),
-            buildCompressSystemPrompt(),
         )) chunks.push(chunk);
         const output = Buffer.concat(chunks).toString("utf8");
         assert.match(output, /Compressed m00001/, "salvaged range compressed end-to-end");
@@ -199,7 +198,6 @@ test("#1502 loop: garbage args log head+tail and yield the corruption marker, no
             { model: "gpt", stream: true },
             { url: "http://mock", headers: {} },
             createOpenaiAdapter({ model: "gpt" }),
-            buildCompressSystemPrompt(),
         )) chunks.push(chunk);
         const output = Buffer.concat(chunks).toString("utf8");
         assert.match(ctx.logs.join("\n"), /arguments not parseable JSON \(len=\d+, head=.*tail=/s, "diag log carries head+tail");

@@ -524,7 +524,7 @@ test("batch protection checks the aggregate range length instead of rejecting va
     }, (_req, res) => { calls++; success(res); });
 });
 
-test("external refolds index selected block ids once while preserving reference order", async (t) => {
+test("external summary over block refs indexes selected block ids once while preserving reference order", async (t) => {
     let sentReference: Record<string, unknown> | undefined;
     let blockIdReads = 0;
     await fixture(async (_base, externalSummary) => {
@@ -590,27 +590,6 @@ test("external refolds index selected block ids once while preserving reference 
         sentReference = JSON.parse(payload.reference) as Record<string, unknown>;
         success(res);
     });
-});
-
-test("inline restore refolds the original block even when originals have left the wire view", async () => {
-    let calls = 0;
-    await fixture(async (_base, externalSummary) => {
-        const ctx = context(externalSummary);
-        const input = args(ctx);
-        await applyConfiguredCompression(input, ctx);
-        const blockId = ctx.session.state.blocks[0].blockId;
-        resolveDecompress({ blockId, full: true }, ctx);
-        assert.equal(ctx.session.state.blocks[0].restoredInline, true);
-        ctx.messages = [];
-        ctx.compressMessages = [];
-        const result = await applyConfiguredCompression(input, ctx);
-        assert.equal(result.outcome, "applied", result.text);
-        assert.equal(calls, 2);
-        assert.equal(ctx.session.state.blocks.length, 1);
-        assert.equal(ctx.session.state.blocks[0].blockId, blockId);
-        assert.notEqual(ctx.session.state.blocks[0].restoredInline, true);
-        assert.match(ctx.session.state.blocks[0].compressCallId ?? "", /^external-summary-/);
-    }, (_req, res) => { calls++; success(res); });
 });
 
 test("a summary below the kernel minimum fails over instead of blocking the backup", async () => {

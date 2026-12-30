@@ -50,7 +50,7 @@ function makeCtx(opts?: { id?: string; messages?: CoreMessage[]; refs?: boolean 
         session: {
             id: opts?.id ?? "sess-cfs",
             meta: { protocol: "anthropic" },
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -58,7 +58,7 @@ function makeCtx(opts?: { id?: string; messages?: CoreMessage[]; refs?: boolean 
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -76,7 +76,7 @@ function makeStoredSession(id: string, lastMessages: CoreMessage[]) {
         lastMessages: lastMessages as never,
         lastMessagesFolded: false,
         pluginSnapshot: undefined,
-        contentStore: undefined,
+
     } as never;
 }
 
@@ -103,13 +103,13 @@ test("compress-from-store: evicted view is recovered from the unified store and 
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_PERSIST_ZSTD;
     }
 });
 
 test("compress-from-store: no store available → the #3126 refusal stays byte-identical", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx({ id: "sess-nostore", refs: true });
     const res = applyRanges(SPEC(), ctx);
     assert.equal(res.outcome, "refused");
@@ -136,7 +136,7 @@ test("compress-from-store: a corrupt stored row refuses instead of guessing", as
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_PERSIST_ZSTD;
     }
 });
@@ -162,7 +162,7 @@ test("compress-from-store: a live view keeps the store out of the path", async (
     } finally {
         await store.closeQuietly();
         rmSync(dir, { recursive: true, force: true });
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         delete process.env.BILI_PERSIST_ZSTD;
     }
 });

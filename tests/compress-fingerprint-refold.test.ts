@@ -1,9 +1,7 @@
-// #1294: compress receipt carries a per-block summary fingerprint (P1) and an
-// inline decompress ends with the frozen re-fold hint carrying the kernel K1
-// refs (P2). Deterministic unit coverage only — the in-place refold e2e
-// (compress → inline decompress → refold updates the SAME block id) requires
-// the acp-kernel refold-in-place branch (#398) and is exercised manually on
-// top of an overlaid kernel build.
+// #1294: the compress receipt carries a per-block summary fingerprint (P1).
+// Deterministic unit coverage only. (#9726: the P2 re-fold hint died with the
+// refold-in-place mechanism — inline decompress now ends with the plain
+// restored content; the toFile receipt shape is pinned below.)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CompressionState, CoreMessage } from "acp-kernel";
@@ -25,7 +23,7 @@ function makeCtx(): Ctx {
         session: {
             id: `fpr-${Math.random().toString(36).slice(2)}`,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, compressCreditTokens: 0, contextTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -33,7 +31,7 @@ function makeCtx(): Ctx {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: (m: string) => { logs.push(m); },
         logs,
@@ -71,22 +69,8 @@ function storedSummary(state: CompressionState, blockId: string): string {
     return block.summary;
 }
 
-/** m-ref span of a block from its recorded coverage (null when unresolvable). */
-function spanOf(state: CompressionState, blockId: string): [string, string] | null {
-    const block = state.blocks.find((b) => b.blockId === blockId);
-    if (!block) return null;
-    const nums: number[] = [];
-    for (const raw of block.effectiveMessageIds) {
-        const m = /^m(\d+)$/.exec(state.messageRefs.byRaw[raw] ?? "");
-        if (m) nums.push(Number(m[1]));
-    }
-    if (nums.length === 0) return null;
-    const pad = (x: number) => `m${String(x).padStart(5, "0")}`;
-    return [pad(Math.min(...nums)), pad(Math.max(...nums))];
-}
-
 test("#1294 P1: long two-section summary yields an exact fingerprint line", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "A historical exchange covering setup steps."],
@@ -124,7 +108,7 @@ test("#1294 P1: long two-section summary yields an exact fingerprint line", () =
 });
 
 test("#1294 P1: short summary — unlabeled excerpt line", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const out = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "tiny fold" }] }), ctx).text;
@@ -132,7 +116,7 @@ test("#1294 P1: short summary — unlabeled excerpt line", () => {
 });
 
 test("#1294 P1: mixed CJK/Latin summary keeps its flattened excerpts without labels", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "配置说明与 discussion"], ["assistant", "z".repeat(500)]]);
     const summary = "第一段中文摘要：记录了构建流程。\n第二段 mixed Latin and 中文 continuation padding to cross the thirty character head boundary clearly.";
@@ -144,7 +128,7 @@ test("#1294 P1: mixed CJK/Latin summary keeps its flattened excerpts without lab
 });
 
 test("#1294 P1: one fingerprint line per created block in a multi-range call", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],
@@ -162,7 +146,7 @@ test("#1294 P1: one fingerprint line per created block in a multi-range call", (
 });
 
 test("#1294 P1: a failed re-compress emits no fingerprint lines and keeps its receipt shape", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const ok = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "one" }] }), ctx).text;
@@ -175,37 +159,8 @@ test("#1294 P1: a failed re-compress emits no fingerprint lines and keeps its re
     assert.doesNotMatch(again, /full summary /);
 });
 
-test("#1294 P2: inline decompress ends with the frozen re-fold hint and exact K1 refs", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    const ctx = makeCtx();
-    seedTurn(ctx, [["user", "setup steps discussed early"], ["assistant", "a".repeat(400)]]);
-    const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Early history covered the initial setup conversation between user and assistant." }] }), ctx).text;
-    assert.ok(applied.includes("tokens saved"), applied);
-    const [lo, hi] = spanOf(ctx.session.state, "b1")!;
-    const out = resolveDecompress({ blockId: "b1" }, ctx).text;
-    assert.match(out, /^\[Block b1 content/, out.slice(0, 60));
-    assert.ok(out.endsWith(`\n\nRe-fold: call compress("${lo}–${hi}", <fresh summary>) → updates block b1 in place (same id, new summary).`), out);
-});
-
-test("#1294 P2: spans that are not derivable degrade to the generic hint (no refs)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
-    const ctx = makeCtx();
-    seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
-    const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Short stored summary for the degraded-hint path." }] }), ctx).text;
-    assert.ok(applied.includes("tokens saved"), applied);
-    // Strip the kernel's recorded span (multi-segment / older-generation
-    // blocks carry no start/end refs) so resolveBlockSpan falls through to the
-    // byRaw lookup — which we also wipe — forcing the undecidable-span path.
-    for (const b of ctx.session.state.blocks) {
-        if (b.blockId === "b1") { delete b.startRef; delete b.endRef; }
-    }
-    ctx.session.state.messageRefs.byRaw = {};
-    const out = resolveDecompress({ blockId: "b1" }, ctx).text;
-    assert.ok(out.endsWith("\n\nRe-fold: call compress over the restored messages with a fresh summary → updates block b1 in place (same id, new summary)."), out);
-});
-
 test("#1294 P2: large bodies spill to a temp file and carry NO re-fold hint", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "big payload"], ["assistant", "q".repeat(12000)]]);
     const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Large assistant output folded away; see the block for the full body when needed again." }] }), ctx).text;
@@ -216,7 +171,7 @@ test("#1294 P2: large bodies spill to a temp file and carry NO re-fold hint", ()
 });
 
 test("#1718: receipt keeps the full fingerprint, the LOG line carries length only", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "A historical exchange covering setup steps."],
@@ -235,7 +190,7 @@ test("#1718: receipt keeps the full fingerprint, the LOG line carries length onl
 });
 
 test("#1718: first msg ids logged per-process salted — raw ids absent, joins stable within a run", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const turns: Array<[string, string]> = [
         ["user", "A historical exchange covering setup steps."],
         ["assistant", "x".repeat(3000)],
@@ -276,7 +231,7 @@ function hasUnpairedSurrogate(s: string): boolean {
 test("#1615: surrogate-pair summary — the head window cut stays pair-clean (label-free format)", () => {
     // 30-unit head clamp would leave an UNPAIRED low half at the cut point —
     // must land on 29 with the pair intact.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const s = "x".repeat(29) + "\u{1F4E5}" + "y".repeat(5);
@@ -286,7 +241,7 @@ test("#1615: surrogate-pair summary — the head window cut stays pair-clean (la
 
 test("#1615: surrogate-pair summary — the tail window cut stays pair-clean (label-free format)", () => {
     // 100-unit tail clamp would split the pair that straddles the boundary.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const s = "\u{1F4E5}" + "x".repeat(99);
@@ -295,7 +250,7 @@ test("#1615: surrogate-pair summary — the tail window cut stays pair-clean (la
 });
 
 test("#1615: surrogate pairs fully inside a window stay intact (label-free format)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     const s = "a".repeat(27) + "\u{1F4E5}" + "b".repeat(60) + "\u{1F4E5}" + "c".repeat(30);
@@ -305,7 +260,7 @@ test("#1615: surrogate pairs fully inside a window stay intact (label-free forma
 });
 
 test("#1615: lone surrogates in the input summary get scrubbed from both excerpts (label-free format)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
     // A model can emit unpaired halves via JSON \uXXXX escapes; they survive
@@ -320,7 +275,7 @@ test("#1615: lone surrogates in the input summary get scrubbed from both excerpt
 const STEERING_2544 = "Every summary is stored in full — to retrieve a specific detail from a new block, call search_context({ query }) first; decompress only if that doesn't answer it.";
 
 test("#2544: receipt states summaries are stored in full and steers to search_context before decompress", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early part"], ["assistant", "a".repeat(1000)],

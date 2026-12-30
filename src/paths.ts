@@ -138,7 +138,7 @@ export function dataDir(): string {
 
 /** Sessions dir: one JSON file per session. Resolution order: BILI_SESSIONS_DIR
  *  env (override tier, #2030 precedence) > the `sessions.dir` config-file key
- *  (relocates index.db + session JSON + CCR stores off a capacity-constrained
+ *  (relocates index.db + session JSON off a capacity-constrained
  *  drive — e.g. a Windows C: — without touching the shell environment) > the
  *  XDG data dir default. The file tier is resolved here (not in config.ts /
  *  knobs.ts) because paths.ts is the leaf every consumer already imports and

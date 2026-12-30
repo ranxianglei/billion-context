@@ -3,8 +3,7 @@
  *
  * The unified-store degradation paths (engine ladder exhausted, self-download
  * blocked/corrupt-platform, corrupt index.db guard #2771, 3-strike sidecar
- * disable) are all fail-open by contract (#2825): the proxy keeps running on
- * legacy JSON. That is correct — but until now the condition was only visible
+ * disable) are all fail-open by contract (#2825): the proxy keeps running without the unified store (JSON-only degraded). That is correct — but until now the condition was only visible
  * as one-time log lines. This module records the runtime facts from their
  * single production seams and derives one structured status that feeds BOTH
  * web surfaces (the #2152 parity discipline: /__bili/status and
@@ -14,13 +13,13 @@
  *   - cli.ts:        recordEngineBootstrap(ensureSqliteEngine outcome)
  *   - shadow.ts:     recordSidecarOpenFailure / recordSidecarInstance
  *                    (inside UnifiedShadow.maybeOpen)
- *   - persist.ts:    recordRequestedMode(mode, encryptionBlocked) — the
+ *   - persist.ts:    recordRequestedMode(mode, persistDisabled) — the
  *                    SessionStore constructor is the single mode-resolution
  *                    seam, so it also owns the requested-mode record.
  *
- * The BILI_ENCRYPTION_KEY opt-out is INTENTIONAL legacy-only (index.db would
- * hold cleartext payloads); it is reported as intentionalOptOut and must NOT
- * raise the degraded warning.
+ * Disabled persistence (BILI_PERSIST=0 / enabled:false) is an INTENTIONAL
+ * opt-out; it is reported as intentionalOptOut and must NOT raise the
+ * degraded warning.
  */
 
 import type { BootstrapOutcome, CooldownMarker } from "./engine-bootstrap.js";
@@ -41,8 +40,7 @@ function isNoEngineError(errStr: string): boolean {
 interface RuntimeState {
     /** Recorded by the SessionStore constructor; null only before first store build. */
     requested: StorageMode | null;
-    encryptionBlocked: boolean;
-    /** #3135 ②/#3818: persistence disabled (BILI_PERSIST=0 / enabled:false) — intentional legacy-only, never warns. */
+    /** #3135 ②/#3818: persistence disabled (BILI_PERSIST=0 / enabled:false) — intentional opt-out, never warns. */
     persistDisabled: boolean;
     sidecar: UnifiedShadow | null;
     sidecarOpenError: string | null;
@@ -68,7 +66,7 @@ interface RuntimeState {
 }
 
 function freshState(): RuntimeState {
-    return { requested: null, encryptionBlocked: false, persistDisabled: false, sidecar: null, sidecarOpenError: null, bootstrap: null, integrity: null, secondProcess: null, splitBrain: null, splitBrainAcks: new Map(), backup: null };
+    return { requested: null, persistDisabled: false, sidecar: null, sidecarOpenError: null, bootstrap: null, integrity: null, secondProcess: null, splitBrain: null, splitBrainAcks: new Map(), backup: null };
 }
 
 let state: RuntimeState = freshState();
@@ -87,9 +85,8 @@ export function recordSidecarInstance(shadow: UnifiedShadow): void {
     state.sidecarOpenError = null;
 }
 
-export function recordRequestedMode(mode: StorageMode, encryptionBlocked: boolean, persistDisabled = false): void {
+export function recordRequestedMode(mode: StorageMode, persistDisabled = false): void {
     state.requested = mode;
-    state.encryptionBlocked = encryptionBlocked;
     state.persistDisabled = persistDisabled;
 }
 
@@ -275,7 +272,7 @@ interface StorageRuntimeStatus {
     effective: "legacy" | "shadow" | "full";
     /** Requested a unified mode but the sidecar is not carrying data. */
     degraded: boolean;
-    /** BILI_ENCRYPTION_KEY opt-out or disabled persistence — intentional legacy-only, never warns. */
+    /** Disabled persistence — intentional opt-out, never warns. */
     intentionalOptOut: boolean;
     /** Human-readable degrade cause (set iff degraded). */
     reason: string | null;
@@ -307,16 +304,16 @@ function getStorageRuntimeStatus(): StorageRuntimeStatus {
     // Fallback before the first SessionStore build: full knob resolution
     // (a running server always has a store, so this path is defensive).
     const requested = state.requested ?? resolveStorageMode(process.env, fileStorageUnified());
-    // #3135 ②/#3818: both "the user turned this off on purpose" flavors —
-    // encryption opt-out and disabled persistence — are intentional and must
-    // never surface as a degrade.
-    const intentionalOptOut = state.encryptionBlocked || state.persistDisabled;
+    // #3135 ②/#3818: "the user turned persistence off on purpose" is
+    // intentional and must never surface as a degrade.
+    const intentionalOptOut = state.persistDisabled;
     const sidecar = state.sidecar;
     // healthy sidecar ⇒ its mode === requested (maybeOpen opens only under
     // shadow/full); anything else means SQLite carries no data right now.
-    const effective: "legacy" | "shadow" | "full" =
-        requested !== "legacy" && !intentionalOptOut && sidecar ? requested : "legacy";
-    const degraded = requested !== "legacy" && !intentionalOptOut && sidecar === null;
+    // ("legacy" here is the posture label for "no live sidecar", not a mode —
+    // the legacy mode itself is retired, #9272.)
+    const effective: "legacy" | "shadow" | "full" = !intentionalOptOut && sidecar ? requested : "legacy";
+    const degraded = !intentionalOptOut && sidecar === null;
     const cd = cooldownState();
     // #3923/#3959: the second-process warning must never freeze — a foreign
     // pid that has since exited is cleared here, at the status read.
@@ -456,7 +453,7 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
     const lines: string[] = [
         "--- storage ---",
         `requested mode: ${st.requested}`,
-        `effective mode: ${st.effective}${st.intentionalOptOut ? " (BILI_ENCRYPTION_KEY opt-out — intentional)" : ""}`,
+        `effective mode: ${st.effective}${st.intentionalOptOut ? " (persistence disabled — intentional)" : ""}`,
         ...(st.degraded && st.reason ? [`degrade reason: ${st.reason}`] : []),
         `engine: ${st.engine ? `${st.engine.name}/${st.engine.source}${state.sidecarOpenError !== null && !isNoEngineError(state.sidecarOpenError) ? " (resolved, but index.db open failed — see degrade reason)" : ""}` : "none"}`,
         `engine bootstrap: ${st.bootstrap ?? "not run"}`,
@@ -472,7 +469,6 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
         `storage.sqliteAutoDownload (config file): ${fileAutoDownload ?? "(unset)"}`,
         `BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES: ${env.BILI_STORAGE_WAL_JOURNAL_SIZE_LIMIT_BYTES ?? "(unset)"}`,
         `storage.walJournalSizeLimitBytes (config file): ${fileWalLimit ?? "(unset)"}`,
-        `BILI_ENCRYPTION_KEY set: ${env.BILI_ENCRYPTION_KEY !== undefined && env.BILI_ENCRYPTION_KEY !== "" ? "yes" : "no"}`,
         `sessions on disk: ${ctx.sessions}`,
         // #5408: name the frozen sessions in the diagnostics blob — before
         // this the only trace of an hours-long freeze was old drift lines.

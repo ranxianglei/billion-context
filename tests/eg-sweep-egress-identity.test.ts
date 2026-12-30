@@ -65,13 +65,13 @@ function tablesOf(db: Db): string[] {
 }
 
 const EG_CORE_TABLES = ["egress_block_flow", "egress_block_state", "egress_flow", "egress_state", "egress_usage", "kv_store", "session_ext", "sessions"];
-const LEGACY_TABLES = ["blocks", "checkpoints", "ccr_entries", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
+const LEGACY_TABLES = ["blocks", "checkpoints", "conversations", "content", "dead_refs", "l1_world", "message_media", "messages", "orphan_blocks", "refs", "state_fields"];
 
 // ---------------------------------------------------------------------------
-// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 20)
+// A1: the table creation gate (fresh eg db = 8 tables; convergence back to 19)
 // ---------------------------------------------------------------------------
 
-test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 12 back in", () => {
+test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a legacy open converges the 11 back in", () => {
     // The egress plane is DEFAULT-ON since the 2026-12-09 owner ruling, and
     // the gate-ON DDL adds the egress_debug table — pin the gate OFF here so
     // this test keeps testing the table gate itself, not the new default.
@@ -83,11 +83,11 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
         migrateSchema(db, { legacyTables: false });
         assert.deepEqual(tablesOf(db), EG_CORE_TABLES, `fresh eg db tables (got ${tablesOf(db).join(", ")})`);
         // Convergence: the same file reopened with the gate ON (egressPlane
-        // flipped off) must get the 12 legacy tables back in one probe pass.
+        // flipped off) must get the 11 legacy tables back in one probe pass.
         migrateSchema(db); // default: legacyTables = true
         const all = tablesOf(db);
         for (const t of [...EG_CORE_TABLES, ...LEGACY_TABLES]) assert.ok(all.includes(t), `converged db carries ${t}`);
-        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 20 tables after convergence (got ${all.length})`);
+        assert.equal(all.length, EG_CORE_TABLES.length + LEGACY_TABLES.length, `exactly 19 tables after convergence (got ${all.length})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -95,16 +95,16 @@ test("A1: fresh egress-mode database creates exactly the 8 core+egress tables; a
     }
 });
 
-test("A1b: a fresh LEGACY database is unchanged (all 20 tables, as before this change)", () => {
+test("A1b: a fresh LEGACY database is unchanged (all 19 tables, as before this change)", () => {
     // Gate pinned OFF (see A1): the default-ON egress plane adds egress_debug
-    // to a fresh migrate; this test pins the pre-change 20-table shape.
+    // to a fresh migrate; this test pins the pre-change 19-table shape.
     const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const dir = mkdtempSync(join(testRoot, "a1b-"));
     const { db } = openSqliteDatabase(join(dir, "index.db"));
     try {
         migrateSchema(db);
-        assert.equal(tablesOf(db).length, 20, `legacy fresh db keeps all 20 tables (got ${tablesOf(db).join(", ")})`);
+        assert.equal(tablesOf(db).length, 19, `legacy fresh db keeps all 19 tables (got ${tablesOf(db).join(", ")})`);
     } finally {
         db.close();
         rmBestEffort(dir);
@@ -167,7 +167,7 @@ test("A2: the identity row lands on the FIRST call with egressAuthority already 
         // payload columns stay at their DDL defaults for an egress-on row
         // (the '{}' defaults for stats/kstate/tail; NULL for the rest) —
         // never written
-        const defaults: Record<string, unknown> = { stats_json: "{}", kstate_json: "{}", tail_json: "{}", ccr_json: null, orphans_json: null, last_ingested_seq: null };
+        const defaults: Record<string, unknown> = { stats_json: "{}", kstate_json: "{}", tail_json: "{}", orphans_json: null, last_ingested_seq: null };
         for (const col of Object.keys(defaults)) {
             assert.equal(rows[0][col], defaults[col], `payload column ${col} stays at its DDL default`);
         }
@@ -391,6 +391,12 @@ test("A6 (dual gate): eg mode keeps prefix-affinity memory-only (no kv row, no f
 
 const SAVED_PLANE = process.env.BILI_ROLLOUT_EGRESS_PLANE;
 
+// #9732: anchored-incremental resend. The proxy stamps its response reply with
+// `dir="res"`; echo that stamped reply back as the fork point and send only the
+// append-only delta, so the gate sees an anchored / anchor-lost hit instead of a
+// bootstrap against a non-empty ledger (#9633 retired the full-history path).
+const stampedReply = new Map<string, { content: string; sentLen: number }>();
+
 async function harness(plane: string, { debug = false, log = false, status = 200 } = {}): Promise<{ dir: string; store: SessionStore; base: string; origin: string; close: () => Promise<void> }> {
     const dir = mkdtempSync(join(testRoot, "b-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -398,6 +404,7 @@ async function harness(plane: string, { debug = false, log = false, status = 200
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
+    stampedReply.clear();
     setLogCapture(null);
     const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
@@ -442,12 +449,22 @@ const m = (role: "user" | "assistant", i: number) => ({ role, content: `message-
 const HISTORY = [m("user", 1), m("assistant", 2), m("user", 3), m("assistant", 4), m("user", 5)];
 
 async function turn(base: string, convId: string, messages: unknown[], expectedStatus = 200): Promise<void> {
+    const echo = stampedReply.get(convId);
+    assert.ok(!echo || messages.length >= echo.sentLen, `turn(${convId}): the branch shrank to ${messages.length} but the tracked reply was booked at ${echo?.sentLen} — post [anchor+delta] directly after a fold (#8994)`);
+    const sendMessages: unknown[] = echo && messages.length >= echo.sentLen
+        ? [{ role: "assistant", content: echo.content }, ...messages.slice(echo.sentLen)]
+        : messages;
     const res = await fetch(base, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": convId },
-        body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages, biliMsgIds: messages.map((_, i) => `${convId}-id-${i}`) }),
+        body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages: sendMessages, biliMsgIds: sendMessages.map((_, i) => `${convId}-id-${i}`) }),
     });
-    assert.equal(res.status, expectedStatus, `turn ${convId}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+    const text = await res.text();
+    assert.equal(res.status, expectedStatus, `turn ${convId}: ${res.status} ${text.slice(0, 300)}`);
+    try {
+        const reply = (JSON.parse(text) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content;
+        if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(convId, { content: reply, sentLen: messages.length });
+    } catch { /* error / non-JSON body — nothing to track */ }
 }
 
 /** The egress record lands at the debounced SAVE — wait for two quiet flushes
@@ -534,10 +551,11 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
                 }
             }
             // session_ext: pf:state (the K1 exemption) + usage:stats (the
-            // bounded usage-stats materialization) — both small
+            // bounded usage-stats materialization) + bili:state (#9413 proxy-state
+            // snapshot) + egress:lastAnchorRid (#9076 issued anchor) — all bounded
             const ext = db.prepare("SELECT key, value_json FROM session_ext WHERE session_id = 'p1'").all() as { key: string; value_json: string }[];
             for (const row of ext) {
-                assert.ok(["pf:state", "usage:stats"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
+                assert.ok(["pf:state", "usage:stats", "bili:state", "egress:lastAnchorRid", "kstate:nudge"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
                 assert.ok(row.value_json.length <= 2048, `session_ext ${row.key} = ${row.value_json.length} chars must stay bounded`);
             }
             // the sessions row survived the turns (per-turn upsert, one row)

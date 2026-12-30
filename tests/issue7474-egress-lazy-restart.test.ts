@@ -45,6 +45,13 @@ function history(n: number): unknown[] {
     return out;
 }
 
+// #9675/#9633: the full-history path is retired. An egress-on session resends as
+// an anchored incremental: echo the last server-STAMPED reply (carrying its
+// dir="res" anchor) as the fork point, then only the append-only delta tail.
+// history is append-only, so echo + delta reproduces the canonical prefix the
+// flow serves byte-identically (the echoed reply is the fork, not re-booked).
+const stampedReply = new Map<string, { content: string; sentLen: number }>();
+
 async function turn(base: string, n: number): Promise<unknown[]> {
     // #8452: an egress-on session must declare host msgids or the universal gate
     // 400s the flow write. The ids are deterministic per message POSITION and
@@ -52,14 +59,20 @@ async function turn(base: string, n: number): Promise<unknown[]> {
     // position i is the same message every turn, and the flow matches rows by
     // msgid to serve the canonical prefix byte-identically after a flow-only boot.
     const messages = history(n);
+    const echo = stampedReply.get(SID);
+    assert.ok(!echo || messages.length >= echo.sentLen, `turn ${n}: branch shrank to ${messages.length} below the tracked reply at ${echo?.sentLen} — post [anchor+delta] directly after a fold (#8994)`);
+    const sendMessages = echo ? [{ role: "assistant", content: echo.content }, ...messages.slice(echo.sentLen)] : messages;
     const res = await fetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": SID, "x-bili-plugin": "dsh" },
-        body: JSON.stringify({ model: MODEL, stream: false, messages, biliMsgIds: messages.map((_, i) => `${SID}-id-${i}`) }),
+        body: JSON.stringify({ model: MODEL, stream: false, messages: sendMessages, biliMsgIds: sendMessages.map((_, i) => `${SID}-id-${i}`) }),
     });
     const body = await res.text();
     assert.equal(res.status, 200, `turn ${n} failed: ${res.status} ${body.slice(0, 200)}`);
-    return (JSON.parse(body) as { messages?: unknown[] }).messages ?? [];
+    const parsed = JSON.parse(body) as { choices?: { message?: { content?: string } }[]; messages?: unknown[] };
+    const reply = parsed.choices?.[0]?.message?.content;
+    if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(SID, { content: reply, sentLen: messages.length });
+    return parsed.messages ?? [];
 }
 
 /** Every *.json envelope under the sessions dir, keyed by name — size map. */
@@ -143,7 +156,7 @@ test("egress-on lazy projection: envelope frozen, restart serves the canonical p
         await turn(base1, 5);
         await new Promise((r) => setTimeout(r, 250));
 
-        assert.ok(logs.some((l) => l.includes("egress-serve: served") && l.includes(SID)),
+        assert.ok(logs.some((l) => l.includes("served from the op-log") && l.includes(SID)),
             "the session must actually be served from the op-log");
         // Frozen envelope: the steady saves after the latch must NOT rewrite
         // it (a growing kernel state would grow the file on every save).
@@ -172,7 +185,7 @@ test("egress-on lazy projection: envelope frozen, restart serves the canonical p
         await new Promise((r) => setTimeout(r, 250));
         void t4;
 
-        assert.ok(logs.filter((l) => l.includes("egress-serve: served") && l.includes(SID)).length >= 2,
+        assert.ok(logs.filter((l) => l.includes("served from the op-log") && l.includes(SID)).length >= 2,
             "the restarted process must serve from the op-log too");
         const pre = JSON.parse(seenBodies[2]) as { messages: { role?: string; content?: string }[] };
         const post = JSON.parse(seenBodies[3]) as { messages: { role?: string; content?: string }[] };

@@ -312,7 +312,7 @@ async function runConversation(url: string, headers: Record<string, string>, sta
 }
 
 test("e2e google: session-identified Gemini stream compresses and keeps the upstream payload bounded", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, firstBodyBytes: null, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
     const upstream = startMockGemini(state);
@@ -352,7 +352,7 @@ test("e2e google: session-identified Gemini stream compresses and keeps the upst
 });
 
 test("e2e google: an anonymous Gemini client (no headers, omp's shape) attaches by prefix affinity and still compresses", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, firstBodyBytes: null, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
     const upstream = startMockGemini(state);
@@ -382,7 +382,7 @@ test("e2e google: an anonymous Gemini client (no headers, omp's shape) attaches 
 const PLUGIN_TURNS = 8;
 
 test("e2e google: plugin mode (omp) keeps the agent's tool call, credits usage and ends the stream cleanly", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressCalls: 0, failedCompressions: 0, lastDemandBytes: Infinity, sinceDemand: 99, firstBodyBytes: null, toolsInjected: 0, systemForwarded: 0, foldedReqs: 0, shapeViolations: [] };
     const upstream = startMockGemini(state, 2 * 1024);
@@ -440,7 +440,7 @@ test("e2e google: plugin mode (omp) keeps the agent's tool call, credits usage a
 
 
 test("e2e google: a non-streaming generateContent turn stays JSON, passes the reply through and rebuilds the request", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const calls: { body: string }[] = [];
     const upstream = http.createServer((req, res) => {

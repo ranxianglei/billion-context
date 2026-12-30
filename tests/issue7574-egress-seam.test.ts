@@ -10,7 +10,8 @@
 //     a pin) is served normally when the log is unreadable — before, it was
 //     failed with 500 on three of the four wires;
 //   - a turn that lost the race against another request on the same session
-//     is served, not recorded, not failed;
+//     throws loudly (rule 0, 2026-12-22: the warn-and-skip "served, not
+//     recorded, not failed" contract is retired);
 //   - one arming rule for all four lanes.
 
 import { test } from "node:test";
@@ -102,14 +103,12 @@ test("an authority session with an unreadable log fails at once, is remembered, 
     );
     assert.equal(session.metadata["egressFlowUnreadable"], true, "the session is latched");
     assert.equal(session.metadata["egressAuthority"], undefined, "a session that never reached a healthy point is not marked as the authority");
-    const walksAfterFailure = st.walks;
-    assert.ok(walksAfterFailure > 0, "the first failure looked for a healthy point (single full-history pass, 7773)");
     const readsAfterFailure = st.reads;
+    assert.ok(readsAfterFailure > 0, "the first failure attempted to read the log before latching");
 
     // 2. the next request fails again WITHOUT touching the log
     assert.throws(() => resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log, armed: true }), EgressAuthorityRejectError);
-    assert.equal(st.reads, readsAfterFailure, "no read");
-    assert.equal(st.walks, walksAfterFailure, "no walk-back");
+    assert.equal(st.reads, readsAfterFailure, "no read — the latch short-circuits before the log");
 
     // 3. the operator resets the log: the latch clears and the session bootstraps again
     st.unreadable = false;
@@ -138,7 +137,7 @@ test("a session that is not on the log keeps working when the log is unreadable"
     assert.ok(lines.some((l) => l.includes("turn not recorded")), `the skip is logged (log: ${lines.slice(-3).join(" | ")})`);
 });
 
-test("a healthy log + a session that is not on it: the turn is recorded, the outbound is the lane's own", () => {
+test("a healthy log + a session that is not on it: the turn is NOT recorded (#9704), the outbound is the lane's own", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
@@ -147,26 +146,32 @@ test("a healthy log + a session that is not on it: the turn is recorded, the out
     const out = resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: false });
     assert.equal(session.metadata["egressFlowUnreadable"], undefined, "a latch without a log is stale");
     assert.equal(out.swappedCore, null, "no swap — the client's bytes stay the lane's input");
-    assert.deepEqual(out.recordCore, CORE, "but the turn is recorded");
-    recordOutcome(st, "s", out, quiet);
-    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
+    // #9704: record-only turns are retired — an unarmed turn (internal
+    // fallback lane) is served but never recorded.
+    assert.equal(out.recordCore, null, "unarmed — nothing is recorded (#9704)");
+    assert.equal(recordOutcome(st, "s", out, quiet), null, "the record step is skipped entirely");
+    assert.deepEqual(st.rows, [], "the ledger stays empty");
 });
 
-test("another request on the same session recorded first: this turn is served, not recorded, not failed", () => {
+test("another request on the same session recorded first: this turn throws loudly instead of being silently skipped (rule 0, 2026-12-22)", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
     recordOutcome(st, "s", resolveEgressAuthority({ session, st, sessionId: "s", core: CORE, log: quiet, armed: true }), quiet);
-    const lines: string[] = [];
-    const log = (_lvl: string, m: string) => { lines.push(m); };
     // turn 2 started from turn 1's view, but another request wrote in between
     st.race = true;
     const next = [...CORE, M("d", "4")];
-    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log, armed: true });
+    const out = resolveEgressAuthority({ session, st, sessionId: "s", core: next, log: quiet, armed: true });
     assert.deepEqual(out.swappedCore?.map((m) => m.id), ["a", "b", "c", "d"], "the three known rows come from the log, the new one from the client");
     assert.equal(out.swappedCore?.[3], next[3], "the new message is the client's object, untouched");
-    recordOutcome(st, "s", out, log);
-    assert.ok(lines.some((l) => l.includes("recorded first")), `the race is named in the log (log: ${lines.slice(-3).join(" | ")})`);
+    // rule 0 (2026-12-22): losing the record race is now a LOUD failure —
+    // recordEgressTurnSafely rethrows EgressConcurrentWriteError instead of
+    // warn-and-skip (return null). The old "served, not recorded, not failed"
+    // contract is retired.
+    assert.throws(
+        () => recordOutcome(st, "s", out, quiet),
+        (err: unknown) => err instanceof EgressConcurrentWriteError,
+    );
     assert.equal(st.rows.length, 4, "nothing was written on top of the other request's turn");
 });
 
@@ -201,17 +206,22 @@ test("the side-request budget test for lanes without a title flag", () => {
     assert.equal(egressTinyBudget("not an object"), false);
 });
 
-// #8349 review (Finding A): the three lanes that record through this seam
-// (anthropic / google / responses) must forward the envelope `create`
-// reanchor exemption exactly like the openai lane's two direct
-// recordEgressTurn calls (`reanchor: envDebug?.cmd === "create"`). Without
-// it, an armed session whose create view structurally diverges from the
-// ledger hits EgressInvariantFaultError → 500 WITHOUT x-bili-env-fault →
-// the client keeps its ack → the next create replays the same diff → a
-// permanent 500 loop on the protocol's own recovery path. (The 2026-12-15
-// create fence removes that mid-session recovery; the seam stays as defense
-// in depth for first-message creates and concurrent-create races.)
-test("the record ladder forwards reanchor: an armed create turn retires diverging rows instead of bricking the session", () => {
+// OWNER RULING (#9667 item ②, 2026-12-29): bricking the session IS the
+// correct behavior under the current design. The frozen full-duplicate-write
+// assertion (#9590, egress-record.ts — FROZEN bytes, no bypass, runs on EVERY
+// armed record) rejects any armed record whose next view restates a surviving
+// rid, and a rid-tagged diverging create always does: the fold preserves
+// cited-row identity, so the create's view re-states the ledger's rids. The
+// expectation pinned here before the ruling — a diverging create is a no-op
+// upsert (no reanchor) and the reanchor passthrough retires the diverging
+// row — is the #8908-era contract that #9590 reversed. This test now pins
+// MUST-BRICK: a diverging create faults loudly (EgressInvariantFaultError,
+// write-free — the gate throws before any append), with or without the
+// reanchor flag. The #8349 "permanent 500 loop on the protocol's own
+// recovery path" concern is the accepted consequence of this ruling (the
+// 2026-12-15 create fence already removes mid-session recovery; the seam
+// stays as defense in depth).
+test("an armed diverging create bricks via the frozen full-duplicate gate — owner ruling #9667②: must-brick, reanchor passthrough retired", () => {
     const st = new MemStore();
     const session = { metadata: {} } as Session;
     const quiet = () => undefined;
@@ -220,20 +230,27 @@ test("the record ladder forwards reanchor: an armed create turn retires divergin
     recordOutcome(st, "s", out1, quiet);
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"]);
     // turn 2: the client re-anchors (create) with a structurally diverged
-    // view — "b" is gone with no fold carrier, no suffix run, no flank.
-    // #8908 (D-gate retired, normal path = per-row rid upsert): a diverging
-    // create WITHOUT the reanchor exemption no longer faults — the upsert path
-    // emits no D, so the diverging row simply persists and nothing is recorded.
-    // (The pre-#8908 armed D gate used to fire here; that gate is gone by
-    // design — "client-trimmed/diverged history is no longer actively
-    // intercepted".) The reanchor passthrough is still what makes a create
-    // converge.
+    // view — "b" is gone with no fold carrier, no suffix run, no flank. The
+    // fold preserves cited-row identity, so the record leg's next view
+    // restates surviving rids and the frozen gate faults. BOTH record shapes
+    // must brick: plain AND reanchor (the gate runs on every armed record;
+    // the reanchor flag feeds the U-gate's D-leg rule, not the dup-write
+    // assertion).
+    const expectFullDupBrick = (fn, label) => {
+        let caught;
+        try { fn(); } catch (err) { caught = err; }
+        assert.ok(caught instanceof EgressInvariantFaultError,
+            label + " — expected EgressInvariantFaultError (owner ruling #9667②: must-brick), got: " + String(caught));
+        assert.match(String((caught instanceof Error ? caught.message : "")), /full-duplicate write to existing ledger row rid/,
+            label + " — the brick must be the frozen full-duplicate-write gate");
+    };
     const diverged = resolveEgressAuthority({ session, st, sessionId: "s", core: [M("a", "1"), M("c", "3")], log: quiet, armed: true });
-    recordOutcome(st, "s", diverged, quiet, { armed: true });
+    expectFullDupBrick(() => recordOutcome(st, "s", diverged, quiet, { armed: true }),
+        "a diverging create without reanchor");
+    expectFullDupBrick(() => recordOutcome(st, "s", diverged, quiet, { armed: true, reanchor: true }),
+        "a diverging create WITH reanchor");
+    // The brick is write-free: the gate throws BEFORE egressAppendTurn runs,
+    // so the frozen rows persist untouched.
     assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "b", "c"],
-        "without the reanchor exemption a diverging create is a no-op upsert — no D, no fault, the diverging row persists");
-    // With the passthrough: the create turn converges — the diverging row
-    // retires by diff, the flow advances, the session serves the new view.
-    recordOutcome(st, "s", diverged, quiet, { armed: true, reanchor: true });
-    assert.deepEqual(st.rows.map((r) => r.msgid), ["egress-system", "a", "c"], "the diverging row retired (create = the client's fresh truth)");
+        "the brick happened before any write — the ledger keeps the diverging row");
 });

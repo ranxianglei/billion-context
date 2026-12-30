@@ -14,13 +14,13 @@ import { reconcilePluginFoldCallIds, isPluginFoldCallId } from "../src/plugin.ts
 // plugin_ block's compressCallId was never reconciled to the real client id —
 // so the kernel judged the re-sent carrier an orphan and could sweep it.
 
-_setStoreForTest(new (await import("../src/persist.ts")).SessionStore({ enabled: false }));
+_setStoreForTest(new (await import("../src/persist.ts")).SessionStore({ enabled: true }));
 
 function makeSession(): Session {
     return {
         id: `issue7497-${randomUUID()}`,
         meta: {},
-        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+        stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 15000, compressCreditTokens: 0, contextTokens: 0},
         metadata: {},
         state: createInitialState(),
         createdAt: Date.now(),
@@ -28,7 +28,7 @@ function makeSession(): Session {
         blockContents: new Map(),
         inFlight: 0,
         persisted: false,
-        pendingRetrievals: [],
+
     };
 }
 

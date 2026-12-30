@@ -15,7 +15,7 @@ import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { incomingCoreMessages } from "../src/fork-adoption.ts";
-import { anthropicBodyToCore, chatBodyToCore, createForkAdopter, forkIdentityHashOf, openaiBodyToCore, resetForkCapabilityCacheForTest, responsesBodyToCore, tryForkAdoption, type ForkAdoptInput } from "../src/agent/fork-adopt.ts";
+import { anthropicBodyToCore, chatBodyToCore, createForkAdopter, forkIdentityHashOf, openaiBodyToCore, probeForkCapability, resetForkCapabilityCacheForTest, responsesBodyToCore, tryForkAdoption, type ForkAdoptInput } from "../src/agent/fork-adopt.ts";
 import { FORK_SEED_MIN_REPLAYED_MESSAGES, createBiliPlugin, replayedMessageCount } from "../src/agent/pi.ts";
 import { closeServers } from "./server-close-guard.ts";
 
@@ -131,6 +131,10 @@ test("replayedMessageCount counts only conversation entries and fails soft (#246
 // ---------------------------------------------------------------------------
 // createForkAdopter coordinator: gate/skip matrix, once-per-child, single
 // flight — with a recording fake fetch.
+// #9355: the mock proxy speaks fork protocol v3 — probeForkCapability only
+// accepts capabilities.fork.protocolVersion === 3, and the snapshot must carry
+// orderedRids parallel to orderedMessages or tryForkAdoption degrades with
+// "snapshot carries no egress ledger rids".
 // ---------------------------------------------------------------------------
 
 type Recorded = { method: string; url: string; body?: unknown };
@@ -149,8 +153,8 @@ function fakeFetchRouting(routes: Array<{ match: (call: Recorded) => boolean; re
     return { fetchImpl, calls };
 }
 
-const manifestRoute = { match: (c: Recorded) => c.url.endsWith("/__bili/plugin/manifest"), respond: () => Response.json({ capabilities: { fork: { protocolVersion: 1 } } }) };
-const snapshotRoute = { match: (c: Recorded) => c.url.includes("/__bili/plugin/snapshot"), respond: () => Response.json({ ok: true, protocolVersion: 1, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: "x1" }] }) };
+const manifestRoute = { match: (c: Recorded) => c.url.endsWith("/__bili/plugin/manifest"), respond: () => Response.json({ capabilities: { fork: { protocolVersion: 3 } } }) };
+const snapshotRoute = { match: (c: Recorded) => c.url.includes("/__bili/plugin/snapshot"), respond: () => Response.json({ ok: true, protocolVersion: 3, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: "x1" }], orderedRids: [1] }) };
 const forkRoute = { match: (c: Recorded) => c.url.endsWith("/__bili/plugin/fork"), respond: () => new Response(JSON.stringify({ ok: true }), { status: 201 }) };
 
 const adoptInput = (over: Partial<ForkAdoptInput> = {}): ForkAdoptInput => ({ base: "http://px", parent: "p1", child: "c1", body: { messages: [{ role: "user", content: "hi" }] }, ...over });
@@ -224,24 +228,91 @@ test("createForkAdopter lets responses children reach the protocol — no termin
     assert.ok(!lines.some((l) => l.includes("wire requests are not supported")), "no unsupported-wire skip for responses");
 });
 
-test("createForkAdopter never throws — an exploding network soft-degrades and closes the window", async () => {
+test("createForkAdopter never throws — an exploding network degrades within the attempt budget and closes (#9730)", async () => {
     resetForkCapabilityCacheForTest();
     const boom = (async () => { throw new Error("network exploded"); }) as unknown as typeof fetch;
     const lines: string[] = [];
     const adopter = createForkAdopter((l) => lines.push(l), { fetchImpl: boom });
-    // manifestForkCapable swallows the explosion (false = not capable), so the
-    // child degrades on the capability line and maybeAdopt never rejects.
+    // #9730: an exploding probe is transient, not "incapable" — the child
+    // degrades with the REAL reason and the window stays open until the cap;
+    // maybeAdopt never rejects throughout.
     await adopter.maybeAdopt(adoptInput());
-    assert.ok(lines.some((l) => l.includes("does not advertise the fork capability")), "the failure is logged, not thrown");
-    const callsBefore = lines.length;
+    assert.ok(lines.some((l) => l.includes("manifest probe failed") && l.includes("network exploded")), "the real probe failure is logged, not thrown");
+    assert.ok(!lines.some((l) => l.includes("does not advertise the fork capability")), "a probe failure is never mislabeled as an incapable proxy");
     await adopter.maybeAdopt(adoptInput());
-    assert.equal(lines.length, callsBefore, "the child is done after the first terminal outcome");
+    await adopter.maybeAdopt(adoptInput());
+    const beforeCap = lines.length;
+    await adopter.maybeAdopt(adoptInput());
+    assert.equal(lines.length, beforeCap, "the window closes at the attempt cap");
+});
+
+test("createForkAdopter re-probes after transient probe failures and adopts once the proxy answers (#9730)", async () => {
+    resetForkCapabilityCacheForTest();
+    const core = openaiBodyToCore(adoptInput().body as Record<string, unknown>)!;
+    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 3, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }], orderedRids: [1] }) };
+    let manifestCalls = 0;
+    const { fetchImpl, calls } = fakeFetchRouting([
+        {
+            match: manifestRoute.match,
+            respond: () => {
+                manifestCalls += 1;
+                if (manifestCalls < 3) throw new Error("probe blip");
+                return Response.json({ capabilities: { fork: { protocolVersion: 3 } } });
+            },
+        },
+        matchSnapshot,
+        forkRoute,
+    ]);
+    const lines: string[] = [];
+    const adopter = createForkAdopter((l) => lines.push(l), { fetchImpl });
+    await adopter.maybeAdopt(adoptInput());
+    await adopter.maybeAdopt(adoptInput());
+    assert.equal(manifestCalls, 2, "the failed probes are retried on the next request, not cached as incapable");
+    assert.ok(lines.every((l) => l.includes("manifest probe failed")), "both blips degrade with the probe reason");
+    await adopter.maybeAdopt(adoptInput());
+    assert.equal(calls.filter((c) => c.url.endsWith("/__bili/plugin/fork")).length, 1, "the third request adopts once the proxy answers v3");
+    assert.ok(lines.some((l) => l.includes("adopted parent")), "the adoption is logged");
+    await adopter.maybeAdopt(adoptInput());
+    assert.equal(calls.filter((c) => c.url.endsWith("/__bili/plugin/fork")).length, 1, "done after adoption — no further network");
+});
+
+test("probeForkCapability separates incapable answers from failed probes (#9730)", async () => {
+    resetForkCapabilityCacheForTest();
+    const ok3 = (async () => Response.json({ capabilities: { fork: { protocolVersion: 3 } } })) as unknown as typeof fetch;
+    assert.equal((await probeForkCapability("http://a", ok3)).state, "capable");
+    // old fork version → incapable, cached (second call does not re-fetch)
+    let hits = 0;
+    const v2 = (async () => { hits += 1; return Response.json({ capabilities: { fork: { protocolVersion: 2 } } }); }) as unknown as typeof fetch;
+    assert.equal((await probeForkCapability("http://b", v2)).state, "incapable");
+    assert.equal((await probeForkCapability("http://b", v2)).state, "incapable");
+    assert.equal(hits, 1, "the incapable verdict is cached");
+    // 404 (old proxy, no manifest endpoint) → incapable, not cached (as before #9730)
+    hits = 0;
+    const nf = (async () => { hits += 1; return new Response("{}", { status: 404 }); }) as unknown as typeof fetch;
+    assert.equal((await probeForkCapability("http://c", nf)).state, "incapable");
+    assert.equal((await probeForkCapability("http://c", nf)).state, "incapable");
+    assert.equal(hits, 2, "a 404 verdict is re-probed per child, matching the pre-#9730 caching");
+    // non-404 HTTP errors say nothing about the capability → transient
+    const s503 = (async () => new Response("{}", { status: 503 })) as unknown as typeof fetch;
+    const r503 = await probeForkCapability("http://d", s503);
+    assert.equal(r503.state, "probe-failed");
+    assert.ok(r503.reason?.includes("503"), "the HTTP status is in the reason");
+    // network explosion → transient, with the error message
+    const boom2 = (async () => { throw new Error("network exploded"); }) as unknown as typeof fetch;
+    const rBoom = await probeForkCapability("http://e", boom2);
+    assert.equal(rBoom.state, "probe-failed");
+    assert.ok(rBoom.reason?.includes("network exploded"));
+    // unmappable body on a 200 → transient
+    const bad = (async () => new Response("<html>not json", { status: 200 })) as unknown as typeof fetch;
+    const rBad = await probeForkCapability("http://f", bad);
+    assert.equal(rBad.state, "probe-failed");
+    assert.ok(rBad.reason?.includes("unmappable"));
 });
 
 test("createForkAdopter retries transient failures until the cap, then closes (#2403 review)", async () => {
     resetForkCapabilityCacheForTest();
     const core = openaiBodyToCore(adoptInput().body as Record<string, unknown>)!;
-    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 1, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }] }) };
+    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 3, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }], orderedRids: [1] }) };
     const { fetchImpl, calls } = fakeFetchRouting([
         manifestRoute,
         matchSnapshot,
@@ -259,7 +330,7 @@ test("createForkAdopter retries transient failures until the cap, then closes (#
 test("createForkAdopter skips side-shaped bodies without consuming the attempt budget (#2399 gate ④)", async () => {
     resetForkCapabilityCacheForTest();
     const core = openaiBodyToCore(adoptInput().body as Record<string, unknown>)!;
-    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 1, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }] }) };
+    const matchSnapshot = { match: snapshotRoute.match, respond: () => Response.json({ ok: true, protocolVersion: 3, status: "exact", parentRevision: hash("rev1"), orderHash: hash("full"), orderedMessages: [{ rawId: "a", ref: "m00001", identityHash: forkIdentityHashOf(core[0]!) }], orderedRids: [1] }) };
     const { fetchImpl, calls } = fakeFetchRouting([manifestRoute, matchSnapshot, forkRoute]);
     const adopter = createForkAdopter(() => undefined, { fetchImpl });
     const side = adoptInput({ body: { messages: [{ role: "user", content: "title please" }], max_tokens: 64 } });
@@ -289,7 +360,7 @@ test("createForkAdopter single-flights concurrent adoptions for the same child",
 });
 
 // ---------------------------------------------------------------------------
-// Real-proxy harness (mirrors tests/dsh-fork-adopt.test.ts): a stamped
+// Real-proxy harness (mirrors tests/fork-pure-functions.test.ts): a stamped
 // OpenAI-wire parent, then extension-driven adoption from the pi/omp plugin
 // wiring, then the child replay must be accepted.
 // ---------------------------------------------------------------------------
@@ -300,7 +371,7 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: dir + "/sessions", enabled: false, debounceMs: 60000 });
+    const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 60000 });
     _setStoreForTest(store);
     _setForTest({});
     const upstream = http.createServer((req, res) => {
@@ -323,7 +394,7 @@ async function harness() {
     return { dir, store, upstreamUrl, origin: `http://127.0.0.1:${paddr.port}`, close: async () => { store.cancelAll(); await closeServers([proxy, upstream], "fork-adopt harness"); } };
 }
 
-async function seedParent(h: Awaited<ReturnType<typeof harness>>, conversationId: string) {
+async function seedParent(h: Awaited<ReturnType<typeof harness>>, conversationId: string): Promise<{ replyContent: string; anchorRid: string | null }> {
     const seed = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conversationId },
@@ -334,7 +405,18 @@ async function seedParent(h: Awaited<ReturnType<typeof harness>>, conversationId
             { role: "user", content: "tail original" },
         ] }),
     });
-    assert.equal(seed.status, 200, await seed.text());
+    const seedText = await seed.text();
+    assert.equal(seed.status, 200, seedText);
+    // #9675: the server stamps every booked reply with its <bili-anchor> (openai
+    // wire: reasoning_content). A real host keeps the reply (anchor and all) in
+    // the conversation — the forked child inherits it and echoes the anchor on
+    // its first stamped request. Return it so the child-side replays can do the
+    // same (#9633 refuses anchor-less resends against a non-empty ledger).
+    const j = JSON.parse(seedText) as { choices?: { message?: { content?: string; reasoning_content?: string } }[] };
+    const replyContent = j.choices?.[0]?.message?.content ?? "";
+    const rc = j.choices?.[0]?.message?.reasoning_content ?? "";
+    const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(rc);
+    return { replyContent, anchorRid: m ? m[1] : null };
 }
 
 type RecordedTool = { name: string; parameters: unknown; execute: (id: string, params: Record<string, unknown>, signal: undefined, onUpdate: undefined, ctx: Record<string, unknown>) => Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> };
@@ -371,7 +453,8 @@ test("full chain: omp lane adopts behind its own identity register (#2399 stage 
     resetForkCapabilityCacheForTest();
     const h = await harness();
     try {
-        await seedParent(h, "parent-sid");
+        const seed = await seedParent(h, "parent-sid");
+        assert.ok(seed.anchorRid !== null, "the parent's booked reply must carry its egress anchor (#9633)");
         const pi = makeFakePi();
         createBiliPlugin("omp")(pi as never);
         const handler = pi.events.get("before_provider_request");
@@ -382,6 +465,12 @@ test("full chain: omp lane adopts behind its own identity register (#2399 stage 
             { role: "user", content: "first original ".repeat(250) },
             { role: "assistant", content: "second original ".repeat(250) },
             { role: "user", content: "tail original" },
+            // #9675: a forked child inherits the parent's conversation INCLUDING
+            // the parent's last stamped reply — a real host keeps it (anchor and
+            // all), and echoing the anchor on the child's first stamped request
+            // is what makes the resend an anchored incremental instead of a
+            // bootstrap re-book against the inherited (non-empty) ledger.
+            { role: "assistant", content: seed.replyContent, reasoning_content: `<bili-anchor rid="${seed.anchorRid}"></bili-anchor>` },
             { role: "user", content: "new fork tail" },
         ] };
         // registerTools (identity register for omp, WITH the parent) runs inside
@@ -395,7 +484,6 @@ test("full chain: omp lane adopts behind its own identity register (#2399 stage 
         assert.equal(childSnapshot.status, 200, childSnapshotText);
         const childBody = JSON.parse(childSnapshotText) as { orderedMessages: unknown[] };
         assert.equal(childBody.orderedMessages.length, 3, "child inherited the parent prefix");
-
         const replay = await fetch(`${h.origin}/bili/${h.upstreamUrl}/v1/chat/completions`, {
             method: "POST",
             headers: { "content-type": "application/json", "x-bili-plugin": "omp", "x-bili-plugin-conversation": "child-sid" },

@@ -37,65 +37,6 @@ export class FoundationRejectError extends Error {
     }
 }
 
-/** R3 breaker: a per-process fault window (10 minutes) with a strike cap
- *  (3). On the third strike within the window the sid gets a PERSISTENT
- *  latch (the caller persists it) and every subsequent R3 fault for that
- *  sid rejects immediately without re-counting. Mirrors the
- *  incremental-lane breaker discipline (the R3 reference). */
-export class R3FaultTracker {
-    private readonly faults = new Map<string, { count: number; firstAt: number }>();
-    private readonly latched = new Set<string>();
-    constructor(
-        private readonly windowMs: number = 10 * 60 * 1000,
-        // readonly-public: the pre-latch strike log (stage0.ts) cites the
-        // cap in its message.
-        public readonly strikeCap: number = 3,
-    ) {}
-
-    /** Record an R3 fault. Returns the persistent-latch verdict. */
-    recordFault(sid: string, now: number = Date.now()): { latched: boolean } {
-        if (this.latched.has(sid)) return { latched: true };
-        let entry = this.faults.get(sid);
-        if (!entry || now - entry.firstAt > this.windowMs) {
-            entry = { count: 0, firstAt: now };
-            this.faults.set(sid, entry);
-        }
-        entry.count += 1;
-        if (entry.count >= this.strikeCap) {
-            this.latched.add(sid);
-            return { latched: true };
-        }
-        return { latched: false };
-    }
-
-    /** Strikes recorded in the CURRENT window (a cleared or expired window
-     *  reads 0) — the pre-latch 400s log their progress toward the latch so
-     *  an operator sees a miscounting host BEFORE the sid latches for good. */
-    strikes(sid: string, now: number = Date.now()): number {
-        const entry = this.faults.get(sid);
-        if (!entry || now - entry.firstAt > this.windowMs) return 0;
-        return entry.count;
-    }
-
-    isLatched(sid: string): boolean {
-        return this.latched.has(sid);
-    }
-
-    /** Operator escape hatch (paired with the persisted-latch clear at the
-     *  `/__bili/snapshot/r3-unlatch` admin route — that route calls this for
-     *  every sid the latched row can resolve to, since the in-memory latch
-     *  alone would survive a same-process "clear" that misses its key). */
-    clearLatched(sid: string): void {
-        this.latched.delete(sid);
-        this.faults.delete(sid);
-    }
-}
-
-/** The process-wide R3 fault tracker (one per process; the lane consults it
- *  before every stage-0 run and records on every fault). Exported so tests
- *  can inspect/reset it. */
-export const r3FaultTracker = new R3FaultTracker();
-
 /** The stage-0 input: the raw identity channel for one turn.
  *  @param db            the storage db (snap.ts DbLike surface).
  *  @param sessRaw       the raw host session id (P9: never truncated).
@@ -279,27 +220,4 @@ export function stage0Decide(input: Stage0Input): Stage0Result {
     }
 
     return { decision, explainedGone };
-}
-
-/** The R3 identity check for a cohort host that DECLARED the dual-channel:
- *  the per-element msgid list must cover EVERY element of the body. A short
- *  (or empty, when the body is non-empty) collection is the identity gate
- *  fault → the caller throws FoundationRejectError (400, zero side effects)
- *  and records the fault on the tracker.
- *
- *  @param declared    the host profile declares per-element msgids (cohort).
- *  @param elementCount  the body element count (the msgs to be parsed).
- *  @param msgids      the collected per-element msgids (null/undefined =
- *                     the host sent none).
- *  @returns true when the turn may proceed (non-cohort, or full collection).
- */
-export function checkR3Identity(
-    declared: boolean,
-    elementCount: number,
-    msgids: string[] | null | undefined,
-): boolean {
-    if (!declared) return true; // non-cohort: sticky order>hash degrade
-    if (elementCount === 0) return true;
-    if (!msgids || msgids.length !== elementCount) return false;
-    return true;
 }

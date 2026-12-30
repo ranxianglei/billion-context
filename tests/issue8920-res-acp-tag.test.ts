@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 /**
  * #8920 — the res response carries the record-time acp tag back to the client.
  *
@@ -26,14 +32,9 @@ import { createCore, createInitialState } from "acp-kernel";
 import type { Config, CoreMessage } from "acp-kernel";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurn,
-    recordEgressGenerationOrphan,
-    recordEgressGenerationOrphanEx,
-    LEADING_ACP_TAG_RE,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressGenerationOrphan, recordEgressGenerationOrphanEx, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
 import type { Session } from "../src/session.ts";
@@ -68,7 +69,7 @@ const orphan = (id: string, text: string, role: "assistant" = "assistant") =>
 const H = (n: number) => `h_${n.toString(16).padStart(16, "0")}`;
 let now = 1_000;
 function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: { systemText?: string; armed?: boolean } = {}): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -77,7 +78,7 @@ function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[], opts: 
         systemText: opts.systemText ?? "SYS",
         nowMs: (now += 1_000),
         armed: opts.armed ?? false,
-    });
+    }));
 }
 const flowRows = (st: EgressOpLogStore, sid: string) =>
     dbOf(st)
@@ -242,9 +243,15 @@ test("#8936: retrying a failed revision of a saved JSON reply does not allocate 
     });
 
     reply.append("text", "text", " after");
-    assert.equal(reply.save(), rid);
+    // 2026-12-22 ruling (rule 0 — "eg mode: failure is failure"): in eg mode a
+    // reply-recording failure is a hard fault — save() rethrows it instead of the
+    // legacy warn-and-continue. The failed revision must STILL not allocate a
+    // second RID (the invariant this test guards).
+    assert.throws(() => reply.save(), /SIMULATED db fault on update append/, "eg mode: the faulted revision rethrows instead of swallowing");
     assert.equal(faulted, true);
-    assert.equal(st.egressStateMaxRid?.(session.id), maxRid);
+    assert.equal(st.egressStateMaxRid?.(session.id), maxRid, "the failed revision allocated no second RID");
+    // Retrying the revision after the transient fault clears completes the fold:
+    // same rid, full text, still no second RID.
     assert.equal(reply.save(), rid);
     assert.equal(reply.citation(), tag);
     const row = st.egressStateView(session.id).find((candidate) => candidate.rid === rid);
@@ -436,8 +443,9 @@ test("#8920-14: interleaved request mid-stream — foldEarly STILL folds the ear
 // response-time fallback fired and RETIRED the early row the wire tag points at —
 // a dangling tag plus the full reply under an unannounced rid. Fix: earlyBound is
 // set only on success, the safety net moved OUT of the try, and non-invariant
-// faults are logged. Here the fold's U-append throws; save() must still return the
-// early rid, the early row must survive, and a later foldEarly() must repair it.
+// faults are logged. Here the fold's U-append throws; under the 2026-12-22 eg
+// ruling ("failure is failure") save() RETHROWS the fault, but the early row must
+// still survive and a later foldEarly() must repair it to full text.
 test("#8920-15: transient db fault during save()'s fold — early row survives under the live wire tag, foldEarly retries to full text", () => {
     const st = openStore();
     const sid = "s-8920-db-fault";
@@ -472,18 +480,26 @@ test("#8920-15: transient db fault during save()'s fold — early row survives u
     try { capRid = reply.save(); } catch (err) { saveThrew = err; }
     if (hadOwn) rec.egressAppendTurn = origAppend;
     else delete rec.egressAppendTurn;
-    // save() swallows the non-invariant fault (best-effort shadow lane) and the
-    // fold's U-append was actually reached.
-    assert.equal(saveThrew, null, "save swallows the transient db fault");
+    // 2026-12-22 ruling (rule 0 — "eg mode: failure is failure"): in eg mode the
+    // transient fold fault is a hard fault — save() RETHROWS it instead of the
+    // legacy warn-and-continue. The MEDIUM-1 invariants still hold: the early row
+    // survives (the response-time fallback that would retire it never runs, because
+    // save() threw before reaching it), and — because earlyBound was NOT set (the
+    // update failed before the success branch) — a later manual foldEarly(), called
+    // after the fault is cleared, repairs the row to full text.
+    assert.ok(saveThrew instanceof Error && /SIMULATED db fault on update append/.test(saveThrew.message), `eg mode: save() rethrew the transient fold fault, got: ${String(saveThrew)}`);
     assert.equal(faulted, true, "the fold's U-append was reached and faulted");
-    // The safety net (now OUTSIDE the try) keeps captureRid = the early rid, so the
-    // response-time fallback never fires and the early row is NOT retired.
-    assert.equal(capRid, earlyRid, "save returns the early rid even after the fold faulted (safety net survives the throw)");
+    // save() threw before returning, so no rid came back from this call.
+    assert.equal(capRid, null, "save() threw before returning a rid (eg hard-fault)");
+    // The early row survives the fold fault (not retired) — the wire tag stays valid.
     const rowAfterSave = st.egressStateView(sid).find((r) => r.rid === earlyRid);
     assert.ok(rowAfterSave !== undefined, "the early row survives the fold fault (not retired) — wire tag stays valid");
-    assert.equal(reply.citation(), tag, "citation() still returns the early tag (ties the wire tag to the row)");
-    // earlyBound was NOT set (the update failed), so the finally's foldEarly() can
-    // retry: with the fault cleared, the fold now completes the row to full text.
+    // earlyBound was NOT set (the U-append threw before the success branch), and
+    // save()'s eg-mode rethrow skipped the response-time safety net (hence
+    // capRid === null above; the early row survives). save() has no finally-fold of
+    // its own — that belongs to runCompressLoop, which this direct save() call never
+    // enters — so the repair is the MANUAL foldEarly() below, called after the fault
+    // is cleared. It completes the row to full text and re-captures the citation tag.
     reply.foldEarly();
     const view = st.egressStateView(sid);
     const row = view.find((r) => r.rid === earlyRid);
@@ -493,6 +509,8 @@ test("#8920-15: transient db fault during save()'s fold — early row survives u
     const rowTag = LEADING_ACP_TAG_RE.exec(rowText)?.[0] ?? null;
     assert.ok(rowTag !== null, "the row carries a leading tag");
     assert.equal(tagRid(rowTag!), earlyRid, "the row's tag rid equals the early rid (wire tag stays valid)");
+    // foldEarly() re-captured the citation tag (ties the wire tag back to the row).
+    assert.equal(reply.citation(), tag, "foldEarly re-captured the early tag (ties the wire tag to the row)");
 });
 
 // --- JSON wire: the tag is spliced onto the head of the protocol's text content ---
@@ -556,7 +574,7 @@ function makeCtx(id: string, reply: MockReply | undefined): {
         session: {
             id,
             meta: {},
-            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0, retrieveCalls: 0, retrieveHits: 0, retrieveMisses: 0, storedBytes: 0, storeBytesSaved: 0, rangeRestores: 0 },
+            stats: { requests: 0, tokensSaved: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cacheSamples: 0, lastInputTokens: 0, contextTokens: 0, compressCreditTokens: 0},
             metadata: {},
             state: createInitialState(),
             createdAt: Date.now(),
@@ -564,7 +582,7 @@ function makeCtx(id: string, reply: MockReply | undefined): {
             blockContents: new Map(),
             inFlight: 0,
             persisted: false,
-            pendingRetrievals: [],
+
         },
         log: () => {},
         reply,
@@ -585,14 +603,14 @@ function openaiSse(text: string): ReadableStream<Uint8Array> {
 
 async function drainStream(ctx: ReturnType<typeof makeCtx>, text: string): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(openaiSse(text), ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(openaiSse(text), ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
 }
 
 test("#8920-5: streaming — the record-time tag is flushed ahead of the first text chunk", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream", reply), "Hello");
     // The tag rides as a JSON string value, so its quotes are escaped in the frame.
     const tagFrame = JSON.stringify(CITATION);
@@ -604,7 +622,7 @@ test("#8920-5: streaming — the record-time tag is flushed ahead of the first t
 });
 
 test("#8920-6: streaming — no tag is prepended when citation() is null (wire unchanged)", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null, mintEarly: () => null, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => null, mintEarly: () => null, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainStream(makeCtx("s-8920-stream-null", reply), "Hello");
     assert.ok(!out.includes(JSON.stringify(CITATION)), "no record-time tag when citation() is null");
     assert.ok(out.includes(JSON.stringify("Hello")), "the text content still streams");
@@ -622,7 +640,7 @@ test("#8920-7: streaming — a tag the model echoes from history is stripped; ex
     // A tag with a DIFFERENT rid than CITATION (m00006 vs m00007) so a surviving echo
     // is unambiguously detectable.
     const echoTag = '\x3cacp dir="req" tokens="41" type="text"\x3em00006\x3c/acp\x3e';
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     // The model emits the echoed tag (from history) followed by real content.
     const out = await drainStream(makeCtx("s-8920-stream-echo", reply), echoTag + "World");
     const tagFrame = JSON.stringify(CITATION);
@@ -674,7 +692,7 @@ function responsesSse(text: string): ReadableStream<Uint8Array> {
 
 async function drainWith(ctx: ReturnType<typeof makeCtx>, stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4], body: Record<string, unknown>): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, body, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -694,7 +712,7 @@ function parseSseFrames(wire: string): Array<Record<string, unknown>> {
 }
 
 test("#8920-8: anthropic streaming — the tag is spliced into the first text block; it renders at the head, not as a trailing block", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-anthropic", reply), anthropicSse("Hello"), createAnthropicAdapter({ model: "claude" }), { model: "claude", messages: [], stream: true, max_tokens: 10 });
     const blocks = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -711,7 +729,7 @@ test("#8920-8: anthropic streaming — the tag is spliced into the first text bl
 });
 
 test("#8920-9: responses streaming — the tag is spliced into the first output_text item; it renders at the head, not as a trailing item", async () => {
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const out = await drainWith(makeCtx("s-8920-responses", reply), responsesSse("Hello"), createResponsesAdapter(), { model: "gpt", messages: [], stream: true });
     const items = new Map<number, string>();
     for (const obj of parseSseFrames(out)) {
@@ -745,9 +763,9 @@ test("#8920-11: streaming — the first text frame reaches the consumer BEFORE t
     const enc = new TextEncoder();
     let ctrl!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>({ start(c) { ctrl = c; } });
-    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {} } as unknown as MockReply;
+    const reply = { append: () => {}, tool: () => {}, replace: () => {}, discard: () => {}, save: () => 1, citation: () => CITATION, mintEarly: () => CITATION, foldEarly: () => {}, anchorTag: () => null } as unknown as MockReply;
     const ctx = makeCtx("s-8920-realtime", reply);
-    const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())[Symbol.asyncIterator]();
+    const it = runCompressLoop(stream, ctx, { model: "gpt", messages: [], stream: true }, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))[Symbol.asyncIterator]();
     const chunkFrame = (delta: Record<string, unknown>, finish: string | null, usage?: Record<string, unknown>) =>
         enc.encode(`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "gpt", choices: [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) })}\n\n`);
     // A race that never leaves a pending timer behind (clearTimeout on settle).

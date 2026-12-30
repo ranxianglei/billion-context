@@ -52,7 +52,7 @@ function runAdapterCase(id: string | undefined): { rebuilt: Record<string, unkno
         const body = { model: "gpt-x", input: [{ type: "message", role: "user", content: "turn" }], ...(id !== undefined ? { previous_response_id: id } : {}) } as unknown as ResponsesRequestBody;
         const projection = responsesToCore(body);
         const adapter = createResponsesAdapter(false, projection);
-        const rebuilt = adapter.buildRequest(projection.msgs, buildCompressSystemPrompt(), body) as Record<string, unknown>;
+        const rebuilt = adapter.buildRequest(projection.msgs, body) as Record<string, unknown>;
         return { rebuilt, warns: captured.filter((m) => m.includes("#1954")) };
     } finally {
         setLogCapture(null);
@@ -189,7 +189,7 @@ async function driveDeltaContinuation(url: string, bodies: string[], keepEnv: st
 }
 
 test("#1954 HTTP path: delta continuation strips the id, does NOT rebuild history, and warns", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const captured: string[] = [];
@@ -210,7 +210,7 @@ test("#1954 HTTP path: delta continuation strips the id, does NOT rebuild histor
 });
 
 test("#1954 HTTP path: ACP_KEEP_RESPONSE_ID=1 keeps the id forwarded and stays silent", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const captured: string[] = [];

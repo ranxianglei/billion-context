@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { indexToRef, matchSession as matchSessionKernel, parseStoredPlaceholder, refForRaw, renderHandoff as renderHandoffKernel, renderMessage, type CompressionBlock, type MessageContentStore, type CoreMessage } from "acp-kernel";
+import { indexToRef, matchSession as matchSessionKernel, refForRaw, renderHandoff as renderHandoffKernel, renderMessage, type CompressionBlock, type CoreMessage } from "acp-kernel";
 import { blockContentSnapshot, type Session } from "./session.js";
 import { SessionStore } from "./persist.js";
 import { SqliteBackend, backendSelectionNotice, listBackendNames, openBackend, resolveBackendName, resolveMysqlDsn, selectedBackendRaw, type StorageBackend } from "./storage/backend.js";
@@ -275,25 +275,15 @@ function safeJson(raw: string | null | undefined): unknown {
     }
 }
 
-function ccrOriginals(store: MessageContentStore | null): Map<string, string> {
-    const originals = new Map<string, string>();
-    if (store) for (const [ref, entry] of Object.entries(store.byRef)) {
-        const payload = typeof entry?.hash === "string" ? store.byHash[entry.hash] : undefined;
-        if (typeof payload === "string") originals.set(ref, payload);
-    }
-    return originals;
-}
-
 /** JSONL dump rendered from the unified tables (#2671 Phase 2c). One JSON
- * record per line: a session header, then messages ordered by seq (CCR
- * placeholders dereferenced to their stored originals when `full`; retired
+ * record per line: a session header, then messages ordered by seq (retired
  * rows included carrying `retiredAt`, live rows omit it — #4390/#4664), then
  * blocks ordered by ord, then dead refs. Deterministic for a given store
  * state; a generated artifact, never a source of truth. */
 // #3931: consumes the StorageBackend contract (not UnifiedStore) — the
 // jsonl renderer is the step-1 seam proof: it runs unchanged against the
 // mysql backend once that lands.
-export async function renderSessionJsonlFromTables(backend: StorageBackend, sessionId: string, full: boolean, extraCcr?: ReadonlyMap<string, string>): Promise<string> {
+export async function renderSessionJsonlFromTables(backend: StorageBackend, sessionId: string): Promise<string> {
     const row = await backend.getSessionRow(sessionId);
     if (!row) throw new Error(`session ${sessionId} is not in the unified index`);
     const lines: string[] = [];
@@ -316,10 +306,6 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
             tail: safeJson(row.tailJson),
         }),
     );
-    // CCR entries contain reference metadata; originals live in byHash.
-    // The on-disk store fills gaps in the indexed mirror.
-    const ccr = ccrOriginals(full ? await backend.getCcr(sessionId) : null);
-    if (extraCcr) for (const [k, v] of extraCcr) if (!ccr.has(k)) ccr.set(k, v);
     // #4664: historian read — include retired (tombstoned) rows so a rewound
     // session exports its full history; live rows omit `retiredAt`.
     const legacyRows = await backend.getMessages(sessionId, { includeRetired: true });
@@ -331,11 +317,6 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
             } catch {
                 message = { raw: m.content };
             }
-            if (full && message !== null && typeof message === "object" && "text" in message && typeof message.text === "string") {
-                const ph = parseStoredPlaceholder(message.text);
-                const payload = ph ? ccr.get(ph.ref) : undefined;
-                if (payload !== undefined) message = { ...message, text: payload, dereferencedFrom: ph!.ref };
-            }
             lines.push(JSON.stringify({ type: "message", seq: m.seq, rawId: m.msgId, ref: m.ref, refNum: m.refNum ?? undefined, role: m.role, kind: m.kind ?? undefined, ...(m.retiredAt != null ? { retiredAt: m.retiredAt } : {}), message }));
         }
     } else {
@@ -345,7 +326,7 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
         // header-only stub. Materialize the core messages from the op log (the
         // same rebuild the wire lanes serve) so the export carries the history.
         // Egress bytes are the final core JSON with no content table, so there
-        // is no CCR to dereference and no ref/kind/retiredAt to project.
+        // is no ref/kind/retiredAt to project.
         const egress = await backend.getEgressExportMessages?.(sessionId);
         if (egress) {
             for (const e of egress) {
@@ -356,8 +337,8 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
     for (const b of await backend.getBlocks(sessionId)) {
         // #5765: lifecycle flags ride the verbatim payload blob (the table
         // projection predates them); parse failure degrades to absent fields.
-        let payload: { retired?: boolean; rewrittenAt?: number } | undefined;
-        try { payload = JSON.parse(b.payloadJson) as { retired?: boolean; rewrittenAt?: number }; } catch { /* legacy row */ }
+        let payload: { retired?: boolean; rewrittenAt?: number; coveredRanges?: Array<{ start: number; end: number }> } | undefined;
+        try { payload = JSON.parse(b.payloadJson) as { retired?: boolean; rewrittenAt?: number; coveredRanges?: Array<{ start: number; end: number }> }; } catch { /* legacy row */ }
         lines.push(
             JSON.stringify({
                 type: "block",
@@ -366,6 +347,10 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
                 tier: b.tier,
                 startSeq: b.startSeq,
                 endSeq: b.endSeq,
+                // #9120: the kernel's multi-interval coverage proof rides the
+                // payload — the startSeq/endSeq columns are the min/max
+                // envelope (holes collapse); the ranges keep them exact.
+                ...(payload?.coveredRanges ? { coveredRanges: payload.coveredRanges } : {}),
                 startRef: b.startRef,
                 endRef: b.endRef,
                 active: b.active,
@@ -384,8 +369,8 @@ export async function renderSessionJsonlFromTables(backend: StorageBackend, sess
 }
 
 /** JSONL fallback when no unified index exists: the legacy record's tail
- * snapshot + block summaries + CCR store. The header says so. */
-export function renderSessionJsonlFromSession(s: Session, full: boolean, contentStore?: MessageContentStore | null): string {
+ * snapshot + block summaries. The header says so. */
+export function renderSessionJsonlFromSession(s: Session): string {
     const lines: string[] = [];
     lines.push(
         JSON.stringify({
@@ -401,21 +386,8 @@ export function renderSessionJsonlFromSession(s: Session, full: boolean, content
             stats: { requests: s.stats.requests, contextTokens: s.stats.contextTokens },
         }),
     );
-    const store = contentStore ?? s.contentStore;
-    const entryFor = (ref: string): string | undefined => {
-        const entry = store?.byRef[ref];
-        if (!entry) return undefined;
-        return store.byHash[entry.hash];
-    };
     for (const [i, m] of (s.lastMessages ?? []).entries()) {
-        const message = m as unknown as Record<string, unknown>;
-        let out = message;
-        if (full && typeof message.text === "string") {
-            const ph = parseStoredPlaceholder(message.text);
-            const payload = ph ? entryFor(ph.ref) : undefined;
-            if (payload !== undefined) out = { ...message, text: payload, dereferencedFrom: ph!.ref };
-        }
-        lines.push(JSON.stringify({ type: "message", seq: i, rawId: m.id, role: m.role, message: out }));
+        lines.push(JSON.stringify({ type: "message", seq: i, rawId: m.id, role: m.role, message: m }));
     }
     for (const [i, b] of s.state.blocks.entries()) {
         const orig = blockContentSnapshot(s.blockContents, b)?.full.text.length;
@@ -442,7 +414,7 @@ export function renderSessionJsonlFromSession(s: Session, full: boolean, content
     return `${lines.join("\n")}\n`;
 }
 
-async function renderSelectedSessionJsonl(store: SessionStore, session: Session, full: boolean): Promise<string> {
+async function renderSelectedSessionJsonl(store: SessionStore, session: Session): Promise<string> {
     // Backend-aware open (#3388 step 2): storage.backend="mysql" + a DSN
     // exports straight from MySQL; everything else (and every fallback)
     // stays on the local sqlite index. A mysql failure degrades to the
@@ -456,7 +428,7 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
                 try {
                     await backend.init?.();
                     if (await backend.getSessionRow(session.id)) {
-                        return await renderSessionJsonlFromTables(backend, session.id, full);
+                        return await renderSessionJsonlFromTables(backend, session.id);
                     }
                 } finally {
                     await backend.close();
@@ -468,8 +440,7 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
         }
     }
     const index = path.join(store.dir, "index.db");
-    const encrypted = process.env.BILI_ENCRYPTION_KEY !== undefined && process.env.BILI_ENCRYPTION_KEY !== "";
-    if (existsSync(index) && !encrypted) {
+    if (existsSync(index)) {
         // #3931: the selection is enforced at open time, mirroring the lane-boot
         // split — a registered-but-unshipped choice (mysql, step 2) fails here
         // with its documented backend error before any file access, so a deliberate
@@ -493,9 +464,6 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
         }
         // Guarded open: a corrupt/foreign index.db must degrade to the
         // legacy-tail renderer, not fail the export (#2690 review notes).
-        // Encryption gates the read for the same reason the ingest side
-        // does — index.db holds cleartext payloads, so an encrypted lane
-        // must never read from it.
         try {
             // #3931 step 2: openBackend is async (network backends
             // open a pool + DDL init); the sqlite path resolves
@@ -503,9 +471,7 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
             const backend = await openBackend("sqlite", index);
             try {
                 if (await backend.getSessionRow(session.id)) {
-                    const disk = store.loadContentStore(session);
-                    const extra = disk ? ccrOriginals(disk) : undefined;
-                    return await renderSessionJsonlFromTables(backend, session.id, full, extra);
+                    return await renderSessionJsonlFromTables(backend, session.id);
                 }
             } finally {
                 await backend.close();
@@ -514,7 +480,7 @@ async function renderSelectedSessionJsonl(store: SessionStore, session: Session,
             process.stderr.write(`[export] unified index unreadable (${String(err)}) — falling back to the legacy-tail renderer\n`);
         }
     }
-    return renderSessionJsonlFromSession(session, full, store.loadContentStore(session));
+    return renderSessionJsonlFromSession(session);
 }
 
 export async function exportSession(selector: string | undefined, opts: ExportOptions = {}): Promise<string> {
@@ -540,7 +506,7 @@ export async function exportSession(selector: string | undefined, opts: ExportOp
         throw new Error(`selector "${selector}" matches ${matches.length} sessions (${ids}); use the full session id`);
     }
     const content = opts.jsonl
-        ? await renderSelectedSessionJsonl(store, matches[0]!, opts.full ?? false)
+        ? await renderSelectedSessionJsonl(store, matches[0]!)
         : renderHandoff(matches[0]!, opts.full ?? false);
     if (opts.output) {
         mkdirSync(path.dirname(path.resolve(opts.output)), { recursive: true });

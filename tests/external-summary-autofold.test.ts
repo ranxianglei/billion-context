@@ -116,7 +116,7 @@ function trackClose(server: http.Server): void {
 }
 
 beforeEach(() => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 });
 afterEach(async () => {

@@ -57,7 +57,7 @@ async function startRig(models?: Record<string, { context?: number }>): Promise<
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({ [`openai/${MODEL}`]: { limit: { context: REGISTRY } } });
     const proxy = await startServer({
         port: 0,

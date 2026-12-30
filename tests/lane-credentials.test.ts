@@ -120,7 +120,7 @@ function listen(server: nodeHttp.Server): Promise<void> {
 }
 
 test("forward: lane apiKeyEnv replaces the client's Bearer on the wire (#2336)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let seenAuth = "";
     let seenXKey = "";
