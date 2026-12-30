@@ -234,10 +234,15 @@ export function bookEgressCompressFold(args: {
     // client's only summary path. Accepted tradeoff
     // (#9740): when a pruned PLUGIN client echoes nothing, the summary
     // lands on the wire only while the proxy's capture of the compress
-    // response is still in the flow (issue7478's negative lane: the
-    // captured call is the sole carrier); once that row is retired (a
-    // later fold's D-run / hide-consumed), the summary is lost on the
-    // wire — the block ledger still retains it for decompress.
+    // response is still in the served view (issue7478's negative lane:
+    // the captured call is the sole carrier). An un-echoed capture has
+    // no ledger ref (it was never presented to the kernel), so it is
+    // not part of any fold's input and a fold's D-run cannot retire it
+    // (#9570: retirement only from declared deletedIds) — an ECHOED
+    // capture is what a later fold's D-run retires (hide-consumed
+    // #8312). Once the capture leaves the served view the summary is
+    // lost on the wire — the block ledger still retains it for
+    // decompress.
     // Invariant (review B-3, hardening note): on this channel `inserted`
     // carries carriers ONLY — the fold pipeline's sole non-carrier insertion
     // source is remint's h_ content-hash renumbering
