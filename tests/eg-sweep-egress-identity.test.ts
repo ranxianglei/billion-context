@@ -391,6 +391,12 @@ test("A6 (dual gate): eg mode keeps prefix-affinity memory-only (no kv row, no f
 
 const SAVED_PLANE = process.env.BILI_ROLLOUT_EGRESS_PLANE;
 
+// #9732: anchored-incremental resend. The proxy stamps its response reply with
+// `dir="res"`; echo that stamped reply back as the fork point and send only the
+// append-only delta, so the gate sees an anchored / anchor-lost hit instead of a
+// bootstrap against a non-empty ledger (#9633 retired the full-history path).
+const stampedReply = new Map<string, { content: string; sentLen: number }>();
+
 async function harness(plane: string, { debug = false, log = false, status = 200 } = {}): Promise<{ dir: string; store: SessionStore; base: string; origin: string; close: () => Promise<void> }> {
     const dir = mkdtempSync(join(testRoot, "b-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
@@ -398,6 +404,7 @@ async function harness(plane: string, { debug = false, log = false, status = 200
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
+    stampedReply.clear();
     setLogCapture(null);
     const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
@@ -442,12 +449,22 @@ const m = (role: "user" | "assistant", i: number) => ({ role, content: `message-
 const HISTORY = [m("user", 1), m("assistant", 2), m("user", 3), m("assistant", 4), m("user", 5)];
 
 async function turn(base: string, convId: string, messages: unknown[], expectedStatus = 200): Promise<void> {
+    const echo = stampedReply.get(convId);
+    assert.ok(!echo || messages.length >= echo.sentLen, `turn(${convId}): the branch shrank to ${messages.length} but the tracked reply was booked at ${echo?.sentLen} — post [anchor+delta] directly after a fold (#8994)`);
+    const sendMessages: unknown[] = echo && messages.length >= echo.sentLen
+        ? [{ role: "assistant", content: echo.content }, ...messages.slice(echo.sentLen)]
+        : messages;
     const res = await fetch(base, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": convId },
-        body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages, biliMsgIds: messages.map((_, i) => `${convId}-id-${i}`) }),
+        body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages: sendMessages, biliMsgIds: sendMessages.map((_, i) => `${convId}-id-${i}`) }),
     });
-    assert.equal(res.status, expectedStatus, `turn ${convId}: ${res.status} ${(await res.text()).slice(0, 300)}`);
+    const text = await res.text();
+    assert.equal(res.status, expectedStatus, `turn ${convId}: ${res.status} ${text.slice(0, 300)}`);
+    try {
+        const reply = (JSON.parse(text) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content;
+        if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(convId, { content: reply, sentLen: messages.length });
+    } catch { /* error / non-JSON body — nothing to track */ }
 }
 
 /** The egress record lands at the debounced SAVE — wait for two quiet flushes
@@ -538,7 +555,7 @@ test("B1: fresh eg-mode database after a real pinned lane — the 8 core+egress 
             // snapshot) + egress:lastAnchorRid (#9076 issued anchor) — all bounded
             const ext = db.prepare("SELECT key, value_json FROM session_ext WHERE session_id = 'p1'").all() as { key: string; value_json: string }[];
             for (const row of ext) {
-                assert.ok(["pf:state", "usage:stats", "bili:state", "egress:lastAnchorRid"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
+                assert.ok(["pf:state", "usage:stats", "bili:state", "egress:lastAnchorRid", "kstate:nudge"].includes(row.key), `unexpected session_ext key ${row.key} for the egress-on session`);
                 assert.ok(row.value_json.length <= 2048, `session_ext ${row.key} = ${row.value_json.length} chars must stay bounded`);
             }
             // the sessions row survived the turns (per-turn upsert, one row)
