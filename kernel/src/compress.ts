@@ -40,6 +40,7 @@ import {
   type WarnSink,
 } from "./recommend.js";
 import { MessageRangeStrategy } from "./recommend-strategy.js";
+import { TurnStrategy } from "./turn-strategy.js";
 import {
   runPipeline,
   type PipelineContext,
@@ -2118,6 +2119,7 @@ const hideCompressCallsNode: PipelineNode = {
 // funnel that used to live inline in this node, moved verbatim). Swapping
 // recommendation algorithms = swapping this instance.
 const messageRangeStrategy = new MessageRangeStrategy();
+const turnStrategy = new TurnStrategy();
 
 const createRecommendNode = (warn: WarnSink): PipelineNode => ({
   name: "recommend",
@@ -2151,7 +2153,14 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // verbatim (build/screen array split + the two protected-set computations
     // preserved). Swapping recommendation algorithms = swapping the strategy
     // instance; nothing downstream of this node changes.
-    const proposal = messageRangeStrategy.propose({
+    // #9753: strategy selection — "turn" opts into turn-aligned folding
+    // (TurnStrategy); unset / anything else runs the traditional
+    // MessageRangeStrategy (byte-identical to before).
+    const strategy =
+      ctx.config.recommendStrategy === "turn"
+        ? turnStrategy
+        : messageRangeStrategy;
+    const proposal = strategy.propose({
       view: { messages: buildArray, blocks: io.state.blocks ?? [] },
       state: io.state,
       config: ctx.config,

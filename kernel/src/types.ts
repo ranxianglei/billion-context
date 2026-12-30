@@ -675,6 +675,14 @@ export interface Config {
    *  must not pin un-reclaimable context). Unset = byte-identical to the
    *  pre-#8432 behavior. See turn-anchors.ts. */
   turnAligned?: boolean;
+  /** #9753: which recommendation strategy the compress node runs behind the
+   *  RecommendStrategy interface. "message-range" (default, unset) = the
+   *  traditional array-adjacency funnel (MessageRangeStrategy). "turn" =
+   *  turn-aligned folding (TurnStrategy): each recommended span starts at a
+   *  turn anchor, so the #3953 truncate-vs-carve decision CARVES every turn
+   *  anchor (keeping the N user messages visible) and folds the turn content
+   *  into one summary — "N anchors + 1 summary". Experimental; opt-in. */
+  recommendStrategy?: "message-range" | "turn";
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
    *  `modelContextLimit` may carry the output-headroom-reserved judging
