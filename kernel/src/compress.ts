@@ -35,13 +35,11 @@ import {
 } from "./media-refs.js";
 import {
   computeProtectedRefs,
-  buildCompressibleRanges,
-  mergeRangesToThreshold,
-  screenRecommendedUnits,
   warnScreenDrop,
   createConsoleWarnSink,
   type WarnSink,
 } from "./recommend.js";
+import { MessageRangeStrategy } from "./recommend-strategy.js";
 import {
   runPipeline,
   type PipelineContext,
@@ -2115,6 +2113,12 @@ const hideCompressCallsNode: PipelineNode = {
   },
 };
 
+// #9753: the recommendation funnel runs behind the RecommendStrategy
+// abstraction. MessageRangeStrategy is the traditional implementation (the
+// funnel that used to live inline in this node, moved verbatim). Swapping
+// recommendation algorithms = swapping this instance.
+const messageRangeStrategy = new MessageRangeStrategy();
+
 const createRecommendNode = (warn: WarnSink): PipelineNode => ({
   name: "recommend",
   run(io, ctx) {
@@ -2135,46 +2139,29 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // relationship that never strands a ref). An incremental caller that does set
     // applyView builds on it too — the #3236-consistent behavior, not a new path.
     const buildArray = io.effects.applyView ?? scan;
-    const protectedRefs = computeProtectedRefs(
-      buildArray,
-      io.state,
-      ctx.config,
-      ctx.countTokens,
-    );
     // #3236: screening must judge on the exact array class applyCompression
     // runs on — the host's applyView when provided, else the pre-prune
     // original (#2663 integritySource), else the view itself.
     const screenArray =
       io.effects.applyView ?? io.effects.originalMessages ?? scan;
-    const contextRanges = buildCompressibleRanges(
-      buildArray,
-      io.state,
-      ctx.config,
-      protectedRefs,
-      ctx.countTokens,
-      screenArray,
-    );
-    const nothingToCompress = contextRanges.compressible.length === 0;
-    // #3236: re-screen each merged unit through the SAME judgment
-    // applySingleRange executes (unit-projection.ts). A unit that would be
-    // rejected wholesale (zone-only span, turn/pair split, nothing new to
-    // fold) is demoted to a gap instead of advertised — global screening
-    // alone passed turns whose partners sit in another advertised unit, so
-    // every submission of such a range threw (permanent advertise/reject
-    // loop in production).
-    const mergedUnits = mergeRangesToThreshold(
-      contextRanges.compressible,
-      ctx.config.compress.minCompressRange,
-    );
-    const recommendedRanges = screenRecommendedUnits(
-      mergedUnits,
-      screenArray,
-      io.state,
-      ctx.config,
-      computeProtectedRefs(screenArray, io.state, ctx.config, ctx.countTokens),
+    // #9753: the funnel runs behind the RecommendStrategy abstraction.
+    // MessageRangeStrategy is the traditional implementation — the exact
+    // computeProtectedRefs → buildCompressibleRanges → mergeRangesToThreshold
+    // → screenRecommendedUnits sequence that used to live here, moved
+    // verbatim (build/screen array split + the two protected-set computations
+    // preserved). Swapping recommendation algorithms = swapping the strategy
+    // instance; nothing downstream of this node changes.
+    const proposal = messageRangeStrategy.propose({
+      view: { messages: buildArray, blocks: io.state.blocks ?? [] },
+      state: io.state,
+      config: ctx.config,
+      countTokens: ctx.countTokens,
+      screenSource: screenArray,
       warn,
-      ctx.countTokens,
-    );
+    });
+    const { contextRanges, mergedUnits } = proposal;
+    const recommendedRanges = proposal.ranges;
+    const nothingToCompress = contextRanges.compressible.length === 0;
     // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
     // the "nothing compressible" level — segments exist and hold messages, but
     // every island dies at the merge gate or the screen, and the host only
