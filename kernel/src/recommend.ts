@@ -34,7 +34,6 @@ import {
   lastUserAnchor,
 } from "./protected.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
-import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
 import { segmentGroups } from "./segment.js";
 import {
@@ -309,15 +308,9 @@ export function buildCompressibleRanges(
 
   const covered = coveredMessageIds(state);
 
-  // #8432 turn-aligned: mid-turn appends ("steers") are carved from fold
-  // ranges like protected exchanges — span-safe, stay visible, never a fold
-  // boundary. Turn ANCHORS are not handled here: they are zone members via
-  // computeProtectedRefs Rule 4 and hit the protectedZoneRefs hard-gap
-  // branch below.
-  const turnSteers =
-    config.turnAligned === true
-      ? classifyTurnMessages(messages, covered, config, countTokens).steers
-      : undefined;
+  // #9753 (owner directive 2026-12-31): turnSteers computation REMOVED — the
+  // steer carve is gone; mid-turn user appends fold like ordinary messages.
+  // Turn alignment lives in the recommendation layer (TurnStrategy), not here.
 
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
@@ -443,22 +436,10 @@ export function buildCompressibleRanges(
       continue;
     }
 
-    // #8432: mid-turn append (steer) — span-safe carve class: listed under
-    // protected (the nudge names it explicitly), the range may span it, and
-    // the apply-side carve keeps it visible. hardGapSinceCompressible stays
-    // untouched — same class as the protected-exchange branch above.
-    if (turnSteers?.has(msg.id)) {
-      protectedMsgs.push({
-        ref,
-        gapBefore: skipSinceProtected,
-        tokens: countMessageTokens(msg, countTokens),
-        tools: ["user (mid-turn append)"],
-        index: msgIndex,
-      });
-      skipSinceProtected = false;
-      skipSinceCompressible = true;
-      continue;
-    }
+    // #9753 (owner directive 2026-12-31): steer carve REMOVED. Mid-turn user
+    // appends are no longer a protected span-safe class — they fall through to
+    // the compressible branch below and fold like ordinary messages. Turn
+    // protection now lives only in the recommendation layer (TurnStrategy).
 
     // #3192/#3205: break the group at a dead-ref hole between this message and
     // the previous compressible one (a dropped message leaves no array slot, so

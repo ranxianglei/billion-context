@@ -1357,23 +1357,10 @@ function filterProtectedToolMessages(
     }
   }
 
-  // #8432 turn-aligned: mid-turn appends ("steers") carve exactly like
-  // protected exchanges — span-safe, stay visible, never folded. Turn
-  // ANCHORS are NOT carved here: they are soft-zone members and the range-
-  // level #3953 truncation (protectedMessageIds) keeps them out of ranges
-  // before this gate runs. All projection passes (screen, report, apply)
-  // classify from the SAME real covered set via buildProjectionShared
-  // (#8434 Finding B — an empty covered set can disagree across a fold);
-  // the inline empty-covered fallback below is a defensive last resort for
-  // callers that bypass shared entirely.
-  if (config.turnAligned === true) {
-    const steers =
-      shared?.turnSteers ??
-      classifyTurnMessages(messages, new Set<string>(), config).steers;
-    for (const id of directMessageIds) {
-      if (steers.has(id)) removedIds.add(id);
-    }
-  }
+  // #9753 (owner directive 2026-12-31): steer carve REMOVED. Mid-turn user
+  // appends ("steers") are no longer protected — they fold like ordinary
+  // messages. Turn protection lives only in the recommendation layer
+  // (TurnStrategy); the projection layer does not special-case steers.
 
   return directMessageIds.filter((id) => !removedIds.has(id));
 }
