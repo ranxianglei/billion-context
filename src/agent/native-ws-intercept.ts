@@ -49,7 +49,7 @@
 // matching the fetch lane's give-up semantics. Explicit `sse` remains the
 // documented escape hatch either way.
 
-import { ACTIVE_STATE, ACTIVE_STATE_SEQ, bindLiveStateSlot, noteRoutedOrigin, readyOrigin, withTimeout, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
+import { ACTIVE_STATE, ACTIVE_STATE_SEQ, bindLiveStateSlot, noteRoutedOrigin, readyOrigin, recordConversationDispatch, withTimeout, type ConversationDispatchKind, type GateVerdict, type NativeInterceptState } from "./native-intercept.js";
 import { logHostEvent } from "./host-log.js";
 
 // @types/node exposes Event/EventTarget globally but keeps the web-platform
@@ -160,7 +160,32 @@ export function rewriteCodexResponsesWsUrl(target: string, origin: string): stri
     return `${proxyWs}/bili/${target}`;
 }
 
-function prepareWsFrames(socket: WsInstanceLike, target: string, state: NativeInterceptState, identity: Record<string, string> | undefined, origin: NativeInterceptState["wsOrigin"], generation: unknown): WsInstanceLike {
+function wsConversationId(init: RequestInit | undefined, stamps?: Record<string, string>): string | undefined {
+    const name = "x-bili-plugin-conversation";
+    try {
+        return (stamps?.[name] ?? new Headers(init?.headers).get(name))?.trim() || undefined;
+    } catch {
+        // Leave validation of nonstandard upgrade headers to the host constructor.
+        return undefined;
+    }
+}
+
+function isResponseCreate(data: string): boolean {
+    try { return JSON.parse(data)?.type === "response.create"; } catch { return false; }
+}
+
+function trackProxiedSocket(socket: WsInstanceLike, sid: string | undefined): WsInstanceLike {
+    if (sid === undefined) return socket;
+    const send = socket.send.bind(socket);
+    socket.send = (data: unknown): void => {
+        if (socket.readyState !== 1) return send(data);
+        send(data);
+        if (typeof data === "string" && isResponseCreate(data)) recordConversationDispatch(sid, "proxied");
+    };
+    return socket;
+}
+
+function prepareWsFrames(socket: WsInstanceLike, target: string, state: NativeInterceptState, identity: Record<string, string> | undefined, origin: NativeInterceptState["wsOrigin"], generation: unknown, sid: string | undefined): WsInstanceLike {
     const assertCurrent = (): void => {
         if ((globalThis as GlobalRecord)[ACTIVE_STATE] !== state || (globalThis as GlobalRecord)[ACTIVE_STATE_SEQ] !== generation || (state.wsOrigin ?? state.origin) !== origin) {
             throw new Error("bili-native(ws): plugin state/origin changed; reconnect before sending");
@@ -171,16 +196,12 @@ function prepareWsFrames(socket: WsInstanceLike, target: string, state: NativeIn
     let failed = false;
     socket.send = (data: unknown): void => {
         if (socket.readyState !== 1) return send(data);
-        let frame: unknown;
-        if (typeof data === "string") {
-            try { frame = JSON.parse(data); } catch { /* Preserve malformed/control frames. */ }
-        }
-        const isCreate = frame !== null && typeof frame === "object" && (frame as { type?: unknown }).type === "response.create";
+        const isCreate = typeof data === "string" && isResponseCreate(data);
         // Register each continuation in the SENDER's ALS scope, not the upgrade's.
         pending = pending.then(async () => {
             if (failed || socket.readyState !== 1) return;
             assertCurrent();
-            if (!isCreate || typeof data !== "string") return send(data);
+            if (!isCreate) return send(data);
             if (state.toolsReady !== undefined) await withTimeout(state.toolsReady, state.readyTimeoutMs ?? 15_000);
             assertCurrent();
             const init: RequestInit = { body: data, headers: identity === undefined ? undefined : { ...identity } };
@@ -197,6 +218,7 @@ function prepareWsFrames(socket: WsInstanceLike, target: string, state: NativeIn
                 throw new Error("bili-native(ws): request identity/model changed; reconnect before sending");
             }
             send(init.body ?? data);
+            recordConversationDispatch(sid, "proxied");
         }).catch((error: unknown) => {
             if (failed) return;
             failed = true;
@@ -585,14 +607,17 @@ export function installNativeWebSocketIntercept(initialState: NativeInterceptSta
                 // against them; a "ws://" origin would never equal one of them (#2111).
                 noteRoutedOrigin(state, rewritten.replace(/^ws/i, "http"));
                 state.onDispatch?.(rewritten, "rewrite");
-                return new RoutedWebSocket(rewritten, ...rest);
+                const sid = wsConversationId(initLike);
+                const socket = new RoutedWebSocket(rewritten, ...rest);
+                recordConversationDispatch(sid, "proxied");
+                return trackProxiedSocket(socket, sid);
             }
             // Origin settling OR hooks armed → defer the real connection (bounded
             // by readyOrigin's timeout, same hold the fetch lane applies). A
             // pending wsOrigin (inline bridge booting) rides the same shell:
             // settle undefined → DIRECT degrade below.
             let identity: Record<string, string> | undefined;
-            let routed = false;
+            let dispatch: ConversationDispatchKind | undefined;
             return new DeferredWebSocket(
                 urlStr,
                 rest,
@@ -635,6 +660,7 @@ export function installNativeWebSocketIntercept(initialState: NativeInterceptSta
                             logHostEvent("error", "[native-client]", `bili-native(ws): proxy bootstrap did not settle — Codex Responses WebSocket goes DIRECT (uncompressed): ${urlStr}`);
                         }
                         state.onDispatch?.(target, "direct");
+                        dispatch = "bypassed";
                         return undefined;
                     }
                     if (hooksArmed && state.beforeSend !== undefined) {
@@ -650,15 +676,19 @@ export function installNativeWebSocketIntercept(initialState: NativeInterceptSta
                     state.onDispatch?.(rewritten, "rewrite");
                     const stamps = hooksArmed ? state.headersFor?.(target) : undefined;
                     identity = stamps === undefined ? undefined : Object.fromEntries(new Headers(stamps));
-                    routed = true;
+                    dispatch = "proxied";
                     // Keep #5839's constructor/subprotocol handling unchanged.
                     const mergedRest = hooksArmed ? restWithInit(rest, mergeWsInitHeaders(rest[0], stamps)) : rest;
                     return mergedRest === rest ? { url: rewritten } : { url: rewritten, rest: mergedRest };
                 },
                 (finalUrl, args) => {
                     assertCurrent();
+                    const sid = wsConversationId(wsInitLike(args[0]), identity);
                     const socket = constructLive(finalUrl, args);
-                    return hooksArmed && routed ? prepareWsFrames(socket, target, state, identity, origin, generation) : socket;
+                    if (dispatch === undefined) return socket;
+                    recordConversationDispatch(sid, dispatch);
+                    if (dispatch === "bypassed") return socket;
+                    return hooksArmed ? prepareWsFrames(socket, target, state, identity, origin, generation, sid) : trackProxiedSocket(socket, sid);
                 },
             );
         }

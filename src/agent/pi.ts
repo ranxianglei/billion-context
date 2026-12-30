@@ -16,7 +16,7 @@ import { onNudgeInjected, type NudgeDebugEvent } from "../nudge-debug.js";
 import { createEnvelopeAttach, zipWireEntries, type EnvelopeEntry } from "./envelope-attach.js";
 import { awaitNativeProxyOrigin } from "./native-bootstrap.js";
 import { disposeSubagentSelfReg, selfRegisterForSession, type SubagentSelfRegState } from "./pi-subagent-registry.js";
-import { isModelApiUrl, nativeInterceptInstalled } from "./native-intercept.js";
+import { isModelApiUrl, lastConversationDispatch, nativeInterceptInstalled, type ConversationDispatchKind } from "./native-intercept.js";
 import { wirePiSubagents, piCommandsEnabled } from "./pi-subagents.js";
 import { wireToolGuardrails } from "./tool-guardrails.js";
 import { clearIncrementalProbe, createPrepareDirectSend, noteHostMsgIdHint, INCREMENTAL_TURN_MARKER_HEADER, incrementalEnvelopeConversationId, incrementalWireHash, noteIncrementalRejection, noteIncrementalAck, planIncrementalTurn, probeIncrementalTurns, pullIncrementalReceipt, sweepStale, wireMessagesLookAnthropic, type HostMsgIdHintEntry, type IncrementalWireMessage } from "./incremental-client.js";
@@ -43,7 +43,7 @@ export type Ctx = {
     // find(provider, modelId) — there is no getModel (verified against pi
     // v0.99.1 packages/coding-agent/src/core/model-registry.ts).
     modelRegistry?: {
-        find?: (provider: string, modelId: string) => { baseUrl?: unknown } | undefined;
+        find?: (provider: string, modelId: string) => { baseUrl?: unknown; api?: unknown } | undefined;
         // #2336 agent-registry fallback: the fuller surface (verified against
         // pi v0.99.1 model-registry.d.ts) — all optional, older hosts lack them.
         getAll?: () => Array<{ id: string; provider: string; api?: unknown; contextWindow?: unknown; maxTokens?: unknown }>;
@@ -138,17 +138,49 @@ function agentName(override: string | undefined): string {
 // (#1382/#1392) still decide ownership — this only fixes WHICH proxy is asked.
 const VIRTUAL_MODEL_API = "pi-virtual";
 
-function latestPhysicalResponse(branchEntries: unknown): { provider: string; modelId: string } | undefined {
+const UNPROXIED_PI_APIS: ReadonlySet<string> = new Set(["google-interactions", "bedrock-converse-stream", "pi-messages"]);
+
+function isUnproxiedModelRoute(api: unknown, baseUrl: unknown, provider: unknown): boolean {
+    // #1392: opaque schemes need explicit opt-in even for custom APIs.
+    if (typeof baseUrl === "string" && baseUrl.length > 0 && !/^https?:\/\//i.test(baseUrl)
+        && !(typeof provider === "string" && nonHttpProvidersFromEnv().has(provider))) return true;
+    return typeof api === "string" && UNPROXIED_PI_APIS.has(api);
+}
+
+const INTERACTIONS_STEP_TYPES = new Set([
+    "user_input", "model_output", "thought", "function_result", "code_execution_call", "code_execution_result",
+    "url_context_call", "url_context_result", "google_search_call", "google_search_result", "google_maps_call", "google_maps_result",
+]);
+const INTERACTIONS_CONTENT_TYPES = new Set(["text", "image", "audio", "video", "document"]);
+
+// A virtual selection hides the wire API. Interactions Step[] also looks like
+// Responses input[] to detectWireFormat, so distinguish it before any stamping.
+function isUnproxiedProviderPayload(payload: unknown): boolean {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return false;
+    const p = payload as Record<string, unknown>;
+    if (typeof p.modelId === "string" && p.model === undefined && Array.isArray(p.messages)) return true;
+    if (typeof p.context === "object" && p.context !== null && p.messages === undefined && p.input === undefined && p.contents === undefined) return true;
+    if (!Array.isArray(p.input) || p.instructions !== undefined || p.contents !== undefined) return false;
+    if (typeof p.previous_interaction_id === "string" || p.system_instruction !== undefined
+        || (typeof p.generation_config === "object" && p.generation_config !== null)
+        || p.agent_config !== undefined || p.webhook_config !== undefined) return true;
+    return p.input.some((step: unknown) => {
+        if (step === null || typeof step !== "object" || !("type" in step) || typeof step.type !== "string") return false;
+        return INTERACTIONS_STEP_TYPES.has(step.type) || (!("role" in step) && INTERACTIONS_CONTENT_TYPES.has(step.type));
+    });
+}
+
+function latestPhysicalResponse(branchEntries: unknown, { includeErrors = false } = {}): { provider: string; modelId: string; api?: string } | undefined {
     if (!Array.isArray(branchEntries)) return undefined;
     for (let i = branchEntries.length - 1; i >= 0; i--) {
-        const entry = branchEntries[i] as { type?: unknown; message?: { role?: unknown; stopReason?: unknown; provider?: unknown; model?: unknown } } | null | undefined;
+        const entry = branchEntries[i] as { type?: unknown; message?: { role?: unknown; stopReason?: unknown; provider?: unknown; model?: unknown; api?: unknown } } | null | undefined;
         const msg = entry?.message;
-        // Mirrors pi's own findLatestResponse: skip failed/aborted routing attempts.
-        if (entry?.type !== "message" || msg?.role !== "assistant") continue;
-        if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+        if (entry?.type !== "message" || msg?.role !== "assistant" || msg.api === VIRTUAL_MODEL_API) continue;
+        // An overflow error identifies the route needing compaction, but cannot establish the proxy base.
+        if (msg.stopReason === "aborted" || (!includeErrors && msg.stopReason === "error")) continue;
         const provider = typeof msg.provider === "string" ? msg.provider : "";
         const modelId = typeof msg.model === "string" ? msg.model : "";
-        if (provider.length > 0 && modelId.length > 0) return { provider, modelId };
+        if (provider.length > 0 && modelId.length > 0) return { provider, modelId, api: typeof msg.api === "string" && msg.api.length > 0 ? msg.api : undefined };
     }
     return undefined;
 }
@@ -1337,13 +1369,10 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // proxy never carried the conversation. Cancelling there killed ALL
         // compaction — the bridge disables Claude Code's own auto-compact and
         // takes over Pi's in its own session_before_compact handler, which
-        // never runs once an earlier handler returned cancel. Accepted
-        // evidence, in order: (1) local — we stamped
-        // x-bili-plugin-conversation for this session id AND the build reached
-        // toolsReady (proof a request actually routed through the proxy, #9078
-        // review), or omp's identity register succeeded; (2) remote — the proxy
-        // confirms it carries the
-        // conversation id (/__bili/plugin/status ok). A non-http(s) baseUrl
+        // never runs once an earlier handler returned cancel. A router can
+        // bypass the proxy after a proxied failover, so the active route and
+        // latest dispatch veto stale local (toolsReady + stamp or omp identity)
+        // and remote (/__bili/plugin/status) evidence. A non-http(s) baseUrl
         // vetoes by default (opt-in via BILI_NON_HTTP_PROVIDERS below only
         // widens the candidate set; carriage evidence still decides). Hosts
         // exposing no stable session id keep the
@@ -1357,18 +1386,26 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         const ownsCompaction = async (ctx: Ctx | undefined, branchEntries?: unknown): Promise<boolean> => {
             const proxyBase = proxyBaseForCtx(ctx, branchEntries);
             if (proxyBase === undefined) return false;
-            const baseUrl = ctx?.model?.baseUrl;
-            if (typeof baseUrl === "string" && baseUrl.length > 0 && !/^https?:\/\//i.test(baseUrl)) {
-                // #1392: an opaque-scheme baseUrl (e.g. pi-claude-bridge's "claude-bridge")
-                // vetoes compaction ownership UNLESS its provider is explicitly opted in via
-                // BILI_NON_HTTP_PROVIDERS. Opt-in only widens the candidate set — the carriage
-                // evidence below (carriedSids / status probe) still decides, so unrouted traffic
-                // never cancels and #1382 cannot recur for a newly-opted-in provider class.
-                const provider = ctx?.model?.provider;
-                if (!(typeof provider === "string" && provider.length > 0 && nonHttpProvidersFromEnv().has(provider))) return false;
-            }
+            if (ctx?.model?.api === VIRTUAL_MODEL_API) {
+                try {
+                    const last = latestPhysicalResponse(Array.isArray(branchEntries) ? branchEntries : ctx.sessionManager?.getBranch?.(), { includeErrors: true });
+                    if (last) {
+                        const reg = ctx.modelRegistry?.find?.(last.provider, last.modelId);
+                        const physApi = last.api ?? (typeof reg?.api === "string" && reg.api.length > 0 ? reg.api : undefined);
+                        const physBase = typeof reg?.baseUrl === "string" && reg.baseUrl.length > 0 ? reg.baseUrl : parseProviderRewrites(process.env)?.[last.provider];
+                        if (isUnproxiedModelRoute(physApi, physBase, last.provider)) return false;
+                    }
+                } catch (err) {
+                    logHostEvent("error", "[native-client]", `bili-plugin(${agent}): physical route lookup failed (${err instanceof Error ? err.message : String(err)}) — leaving native compaction enabled`);
+                    return false;
+                }
+            } else if (isUnproxiedModelRoute(ctx?.model?.api, ctx?.model?.baseUrl, ctx?.model?.provider)) return false;
             const sid = ctx === undefined ? undefined : sessionIdOf(ctx);
             if (sid === undefined || sid.length === 0) return true;
+            if (agent === "pi") {
+                const dispatch: ConversationDispatchKind | undefined = lastConversationDispatch(sid);
+                if (dispatch === "bypassed") return false;
+            }
             if (agent === "pi" ? state.carriedSids?.has(sid) === true : state.identityAt === sid) return true;
             try {
                 return (await fetchStatus(proxyBase, sid)) !== undefined;
@@ -1395,7 +1432,8 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 });
                 pi.on("session_before_compact", async (event, ctx) => {
                     if (!autoPending) return undefined;
-                    if (!(await ownsCompaction(ctx))) return undefined;
+                    const ev = event as unknown as { branchEntries?: unknown };
+                    if (!(await ownsCompaction(ctx, ev?.branchEntries))) return undefined;
                     autoPending = false;
                     return { cancel: true };
                 });
@@ -1747,6 +1785,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 // the window must not depend on the proxy being up.
                 const liveWindow = ctx.model?.contextWindow;
                 piDeclaredWindow = typeof liveWindow === "number" && Number.isFinite(liveWindow) && liveWindow > 0 ? Math.floor(liveWindow) : undefined;
+                if (ctx.model?.api !== VIRTUAL_MODEL_API && isUnproxiedModelRoute(ctx.model?.api, ctx.model?.baseUrl, ctx.model?.provider)) return;
                 // #1243: on the native lane the proxy origin lands via an async
                 // bootstrap that writes BILLION_CONTEXT_PROXY only after the spawn;
                 // a one-shot (-p) fires this event exactly once, inside that
@@ -1822,17 +1861,9 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 }
                 if (state.toolsReady === true) {
                     headers["x-bili-plugin"] = agent;
-                    // #9078 (review): compaction-ownership evidence (carriedSids)
-                    // requires toolsReady — reaching it means the manifest was
-                    // fetched FROM the proxy, i.e. a request actually routed
-                    // through it. A registration-failed pi session never
-                    // accumulated this evidence, so ownsCompaction falls through
-                    // to the status probe (proxy down → probe fails → native
-                    // compaction proceeds — the safe side, #395). Without this
-                    // gate the F1 identity-only stamp would let a registration-
-                    // failed session cancel native compaction on a proxy-down
-                    // direct-send, where the proxy never carried the conversation
-                    // and nobody would compact (session overflow).
+                    // #9078: only a successful manifest fetch qualifies the stamp
+                    // as local evidence. The model request can still bypass the
+                    // proxy, so ownsCompaction checks its dispatch first.
                     if (sid !== undefined && sid.length > 0) {
                         state.carriedSids ??= new Set();
                         state.carriedSids.add(sid);
@@ -2021,9 +2052,11 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             await forkAdopter.maybeAdopt({ base: proxyBase, parent, child: sid, body: payload, msgIds: forkMsgIds });
         }
         pi.on("before_provider_request", async (event, ctx) => {
+            if (isUnproxiedProviderPayload((event as { payload?: unknown } | undefined)?.payload)
+                || (ctx.model?.api !== VIRTUAL_MODEL_API && isUnproxiedModelRoute(ctx.model?.api, ctx.model?.baseUrl, ctx.model?.provider))) return undefined;
             // #5403/#5418 unified watermark channel: capture THIS request's
             // host msgids per family for the ONE chokepoint emitter. Runs on
-            // EVERY model request — including the OpenAI-family turns the
+            // eligible model requests, including the OpenAI-family turns the
             // incremental divert shape-gates away (#3433). A failed resolution
             // CLEARS the previous list; a stale anchor is worse than no field.
             {

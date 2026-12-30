@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createLiveOriginResolver, installNativeFetchIntercept, isModelApiUrl, liveStateSlotEffect, MAX_SILENT_DIRECT_BODY_BYTES, noteRoutedOrigin, observeRoutedOrigin, setDeclaredModelEndpoints, _resetForTest, _setRespawnCooldownForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
+import { createLiveOriginResolver, installNativeFetchIntercept, isModelApiUrl, lastConversationDispatch, liveStateSlotEffect, MAX_SILENT_DIRECT_BODY_BYTES, noteRoutedOrigin, observeRoutedOrigin, recordConversationDispatch, setDeclaredModelEndpoints, _resetConversationDispatchForTest, _resetForTest, _setRespawnCooldownForTest, type ConversationDispatchKind, type NativeInterceptState } from "../src/agent/native-intercept.ts";
 import { parseModelEndpointPatterns } from "../src/model-endpoints.ts";
 import { makeRecordingFetch, runHotReplace, type RecordedCall } from "./helpers/hot-replace.ts";
 import * as pfChannel from "../src/agent/pf-channel.ts";
@@ -2412,4 +2412,554 @@ test("#4566: dsh-compaction divert drops the stale hop like the other loopback s
     });
     assert.deepEqual(sink.map((c) => c.url), ["http://127.0.0.1:41007/bili/https://api.deepseek.com/v1/chat/completions"]);
     assert.ok(!("proxy" in (sink[0].init ?? {})), "stale hop must not ride the diverted dispatch");
+});
+
+interface FullDispatchCall {
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    bodyText?: string;
+}
+
+async function withFullRecordingPatch<T>(
+    state: NativeInterceptState,
+    fn: (fetch: typeof globalThis.fetch) => Promise<T>,
+): Promise<{ sink: FullDispatchCall[]; result: T }> {
+    const saved = globalThis.fetch;
+    _resetForTest();
+    const sink: FullDispatchCall[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+        const src = init?.headers !== undefined ? init.headers : input instanceof Request ? input.headers : undefined;
+        const headers: Record<string, string> = {};
+        if (src !== undefined) {
+            for (const [k, v] of new Headers(src).entries()) headers[k.toLowerCase()] = v;
+        }
+        let bodyText: string | undefined;
+        if (typeof init?.body === "string") {
+            bodyText = init.body;
+        } else if (input instanceof Request && input.body !== null) {
+            bodyText = await input.clone().text();
+        }
+        sink.push({ url, method: method.toUpperCase(), headers, bodyText });
+        return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    try {
+        assert.equal(installNativeFetchIntercept(state), true);
+        const result = await fn(globalThis.fetch);
+        return { sink, result };
+    } finally {
+        globalThis.fetch = saved;
+        _resetForTest();
+    }
+}
+
+test("conversation dispatch tracking: unrouted POST with conversation header fires hook, marks bypassed, and strips x-bili-plugin* across all header shapes without mutating caller inputs", async () => {
+    const interactionsUrl = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
+    const modelUrl = "https://api.anthropic.com/v1/messages";
+    const sid = "conv-dispatch-strip";
+    const unrouted: string[] = [];
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:41201",
+        ready: Promise.resolve("http://127.0.0.1:41201"),
+        onUnroutedModelUrl: (u) => { unrouted.push(u); },
+    };
+
+    const assertNoBiliPluginHeaders = (headers: Record<string, string>, label: string): void => {
+        for (const key of Object.keys(headers)) {
+            assert.equal(key.toLowerCase().startsWith("x-bili-plugin"), false, `${label}: unexpected leaked header "${key}"`);
+        }
+    };
+
+    const { sink } = await withFullRecordingPatch(state, async (fetch) => {
+        // Seed proxied state first so each shape proves it overwrites "proxied" → "bypassed".
+        await fetch(modelUrl, { method: "POST", headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid }, body: "{}" });
+        const initial: ConversationDispatchKind | undefined = lastConversationDispatch(sid);
+        assert.equal(initial, "proxied");
+
+        // 1. Plain object headers (mixed-case x-bili-plugin* + non-bili headers).
+        const plainHeaders: Record<string, string> = {
+            "X-Bili-Plugin": "pi",
+            "X-Bili-Plugin-Conversation": sid,
+            "x-bili-plugin-context-window": "1000000",
+            "x-bili-plugin-purpose": "conversation",
+            "Authorization": "Bearer tok-plain",
+            "Content-Type": "application/json",
+            "User-Agent": "pi-plain/1.0",
+        };
+        const plainInit: RequestInit = { method: "POST", headers: plainHeaders, body: '{"input":[]}' };
+        await fetch(interactionsUrl, plainInit);
+        assert.equal(lastConversationDispatch(sid), "bypassed", "plain object unrouted POST flips proxied → bypassed");
+        assert.equal(plainHeaders["X-Bili-Plugin"], "pi", "caller plain headers object not mutated");
+        assert.equal(plainHeaders["X-Bili-Plugin-Conversation"], sid, "caller conversation header preserved");
+        assert.equal(plainInit.headers, plainHeaders, "caller init.headers reference not mutated");
+
+        // 2. Headers instance.
+        await fetch(modelUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "proxied");
+        const headersInst = new Headers({
+            "X-Bili-Plugin": "pi",
+            "X-Bili-Plugin-Conversation": sid,
+            "x-bili-plugin-model": "gemini-3",
+            "Authorization": "Bearer tok-headers",
+            "Content-Type": "application/json",
+            "User-Agent": "pi-headers/1.0",
+        });
+        await fetch(interactionsUrl, { method: "POST", headers: headersInst, body: '{"input":[]}' });
+        assert.equal(lastConversationDispatch(sid), "bypassed", "Headers instance unrouted POST flips proxied → bypassed");
+        assert.equal(headersInst.get("x-bili-plugin"), "pi", "caller Headers instance not mutated");
+        assert.equal(headersInst.get("x-bili-plugin-conversation"), sid);
+
+        // 3. Tuple array headers.
+        await fetch(modelUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "proxied");
+        const tupleHeaders: [string, string][] = [
+            ["X-Bili-Plugin", "pi"],
+            ["X-Bili-Plugin-Conversation", sid],
+            ["x-bili-plugin-max-output", "8192"],
+            ["Authorization", "Bearer tok-tuple"],
+            ["Content-Type", "application/json"],
+            ["User-Agent", "pi-tuple/1.0"],
+        ];
+        await fetch(interactionsUrl, { method: "POST", headers: tupleHeaders, body: '{"input":[]}' });
+        assert.equal(lastConversationDispatch(sid), "bypassed", "tuple array unrouted POST flips proxied → bypassed");
+        assert.equal(tupleHeaders.length, 6, "caller tuple array not mutated");
+        assert.deepEqual(tupleHeaders[1], ["X-Bili-Plugin-Conversation", sid]);
+
+        // 4. Request input with body.
+        await fetch(modelUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "proxied");
+        const reqBody = '{"input":[{"type":"user_input","text":"hi"}]}';
+        const req = new Request(interactionsUrl, {
+            method: "POST",
+            headers: {
+                "X-Bili-Plugin": "pi",
+                "X-Bili-Plugin-Conversation": sid,
+                "x-bili-plugin-purpose": "conversation",
+                "Authorization": "Bearer tok-req",
+                "Content-Type": "application/json",
+                "User-Agent": "pi-req/1.0",
+            },
+            body: reqBody,
+        });
+        await fetch(req);
+        assert.equal(lastConversationDispatch(sid), "bypassed", "Request with body flips proxied → bypassed");
+        assert.equal(req.headers.get("x-bili-plugin"), "pi", "caller Request headers not mutated");
+        assert.equal(req.headers.get("x-bili-plugin-conversation"), sid);
+
+        // 5. Request input with null body.
+        await fetch(modelUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "proxied");
+        const emptyReq = new Request(interactionsUrl, {
+            method: "POST",
+            headers: {
+                "X-Bili-Plugin": "pi",
+                "X-Bili-Plugin-Conversation": sid,
+                "Authorization": "Bearer tok-empty",
+                "User-Agent": "pi-empty/1.0",
+            },
+        });
+        await fetch(emptyReq);
+        assert.equal(lastConversationDispatch(sid), "bypassed", "Request with null body flips proxied → bypassed");
+        assert.equal(emptyReq.headers.get("x-bili-plugin-conversation"), sid, "caller null-body Request not mutated");
+    });
+
+    assert.equal(unrouted.length, 5, "onUnroutedModelUrl fired once per unrouted POST");
+    assert.ok(unrouted.every((u) => u === interactionsUrl));
+
+    const forwarded = sink.filter((c) => c.url === interactionsUrl);
+    assert.equal(forwarded.length, 5, "all five unrouted POSTs forwarded directly");
+
+    assertNoBiliPluginHeaders(forwarded[0].headers, "plain object");
+    assert.equal(forwarded[0].headers["authorization"], "Bearer tok-plain");
+    assert.equal(forwarded[0].headers["content-type"], "application/json");
+    assert.equal(forwarded[0].headers["user-agent"], "pi-plain/1.0");
+
+    assertNoBiliPluginHeaders(forwarded[1].headers, "Headers");
+    assert.equal(forwarded[1].headers["authorization"], "Bearer tok-headers");
+    assert.equal(forwarded[1].headers["content-type"], "application/json");
+    assert.equal(forwarded[1].headers["user-agent"], "pi-headers/1.0");
+
+    assertNoBiliPluginHeaders(forwarded[2].headers, "tuple array");
+    assert.equal(forwarded[2].headers["authorization"], "Bearer tok-tuple");
+    assert.equal(forwarded[2].headers["content-type"], "application/json");
+    assert.equal(forwarded[2].headers["user-agent"], "pi-tuple/1.0");
+
+    assertNoBiliPluginHeaders(forwarded[3].headers, "Request with body");
+    assert.equal(forwarded[3].headers["authorization"], "Bearer tok-req");
+    assert.equal(forwarded[3].headers["content-type"], "application/json");
+    assert.equal(forwarded[3].headers["user-agent"], "pi-req/1.0");
+    assert.equal(forwarded[3].bodyText, '{"input":[{"type":"user_input","text":"hi"}]}', "Request body survives header stripping");
+
+    assertNoBiliPluginHeaders(forwarded[4].headers, "Request with null body");
+    assert.equal(forwarded[4].headers["authorization"], "Bearer tok-empty");
+    assert.equal(forwarded[4].headers["user-agent"], "pi-empty/1.0");
+    assert.equal(forwarded[4].bodyText, undefined);
+});
+
+test("conversation dispatch tracking: proxied recovery across rewrite, /bili/ routed, and proxy self-URL + directSendOrRefuse fallback & negative guards (#3617)", async () => {
+    const origin = "http://127.0.0.1:41202";
+    const interactionsUrl = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
+    const sid = "conv-dispatch-transitions";
+    const unrouted: string[] = [];
+    const state: NativeInterceptState = {
+        origin,
+        ready: Promise.resolve(origin),
+        onUnroutedModelUrl: (u) => { unrouted.push(u); },
+    };
+
+    const { sink } = await withFullRecordingPatch(state, async (fetch) => {
+        // Flip bypassed → proxied via rewritten model URL.
+        await fetch(interactionsUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "bypassed");
+        await fetch("https://api.openai.com/v1/chat/completions", { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "proxied", "rewritten model URL flips bypassed → proxied");
+
+        // Flip bypassed → proxied via already-routed /bili/ URL.
+        await fetch(interactionsUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "bypassed");
+        await fetch(`${origin}/bili/https://api.anthropic.com/v1/messages`, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "proxied", "already-routed /bili/ URL flips bypassed → proxied");
+
+        // Flip bypassed → proxied via proxy self-URL.
+        await fetch(interactionsUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "bypassed");
+        await fetch(`${origin}/v1/messages`, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "proxied", "proxy self-URL flips bypassed → proxied");
+
+        // Negative #1: bili control URLs (/__bili/*, /__acp/*) must NOT flip to bypassed or strip headers.
+        await fetch(`${origin}/__bili/plugin/tool`, {
+            method: "POST",
+            headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid, "content-type": "application/json" },
+            body: "{}",
+        });
+        await fetch(`${origin}/__acp/status`, {
+            method: "POST",
+            headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid },
+            body: "{}",
+        });
+        assert.equal(lastConversationDispatch(sid), "proxied", "control URLs must not flip proxied → bypassed");
+
+        // Negative #2: GET and HEAD to unrouted URLs must NOT flip to bypassed or strip headers.
+        await fetch("https://generativelanguage.googleapis.com/v1beta/interactions/inter-123", {
+            method: "GET",
+            headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid },
+        });
+        await fetch(interactionsUrl, {
+            method: "HEAD",
+            headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid },
+        });
+        assert.equal(lastConversationDispatch(sid), "proxied", "GET/HEAD must not flip proxied → bypassed");
+
+        // Negative #3: unrouted POST with x-bili-plugin* and absent/blank x-bili-plugin-conversation
+        // strips x-bili-plugin* headers (Fix 6) while NOT recording a dispatch entry.
+        await fetch(interactionsUrl, {
+            method: "POST",
+            headers: { "x-bili-plugin": "pi", "x-bili-plugin-model": "gemini-2.5-pro", "authorization": "Bearer no-sid", "content-type": "application/json" },
+            body: "{}",
+        });
+        await fetch(interactionsUrl, {
+            method: "POST",
+            headers: { "x-bili-plugin-conversation": "   ", "x-bili-plugin": "pi", "authorization": "Bearer blank-sid" },
+            body: "{}",
+        });
+        // Negative #4 (#3617): unrouted POST with NO x-bili-plugin* headers passes through untouched.
+        await fetch(interactionsUrl, {
+            method: "POST",
+            headers: { "authorization": "Bearer plain-no-bili", "content-type": "application/json", "x-custom": "keep" },
+            body: '{"plain":true}',
+        });
+        assert.equal(lastConversationDispatch(sid), "proxied", "unrouted POST without conversation header leaves existing sid untouched");
+        assert.equal(lastConversationDispatch(""), undefined, "blank conversation header is not recorded");
+        assert.equal(lastConversationDispatch("   "), undefined, "whitespace-only conversation header is not recorded");
+
+        // _resetConversationDispatchForTest clears dispatch state while keeping the intercept active.
+        _resetConversationDispatchForTest();
+        assert.equal(lastConversationDispatch(sid), undefined, "_resetConversationDispatchForTest clears state");
+        await fetch(interactionsUrl, { method: "POST", headers: { "x-bili-plugin-conversation": sid }, body: "{}" });
+        assert.equal(lastConversationDispatch(sid), "bypassed", "intercept stays active after _resetConversationDispatchForTest");
+    });
+
+    // After withFullRecordingPatch's finally block runs _resetForTest(), state must be empty.
+    assert.equal(lastConversationDispatch(sid), undefined, "_resetForTest clears conversation dispatch state");
+    assert.equal(unrouted.length, 7, "3 sid POSTs + 2 no-sid/blank-sid POSTs + 1 plain POST + 1 post-reset POST (control URLs and GET/HEAD excluded)");
+
+    const controlCall = sink.find((c) => c.url === `${origin}/__bili/plugin/tool`);
+    assert.equal(controlCall?.headers["x-bili-plugin"], "pi", "control URL headers left untouched");
+    assert.equal(controlCall?.headers["x-bili-plugin-conversation"], sid);
+
+    const getCall = sink.find((c) => c.url.endsWith("/interactions/inter-123"));
+    assert.equal(getCall?.headers["x-bili-plugin"], "pi", "GET headers left untouched");
+    assert.equal(getCall?.headers["x-bili-plugin-conversation"], sid);
+
+    const noSidCall = sink.find((c) => c.url === interactionsUrl && c.headers["authorization"] === "Bearer no-sid");
+    assert.ok(noSidCall, "no-sid unrouted POST forwarded");
+    assert.equal(noSidCall.headers["x-bili-plugin"], undefined, "unrouted POST without x-bili-plugin-conversation still strips x-bili-plugin");
+    assert.equal(noSidCall.headers["x-bili-plugin-model"], undefined, "unrouted POST without x-bili-plugin-conversation strips all x-bili-plugin* headers");
+    assert.equal(noSidCall.headers["content-type"], "application/json");
+    const blankSidCall = sink.find((c) => c.url === interactionsUrl && c.headers["authorization"] === "Bearer blank-sid");
+    assert.ok(blankSidCall, "blank-sid unrouted POST forwarded");
+    assert.equal(blankSidCall.headers["x-bili-plugin"], undefined, "whitespace-only conversation header still strips x-bili-plugin");
+    assert.equal(blankSidCall.headers["x-bili-plugin-conversation"], undefined, "whitespace-only conversation header itself is stripped");
+    const plainCall = sink.find((c) => c.url === interactionsUrl && c.headers["authorization"] === "Bearer plain-no-bili");
+    assert.ok(plainCall, "plain unrouted POST without x-bili-plugin* forwarded");
+    assert.equal(plainCall.headers["content-type"], "application/json");
+    assert.equal(plainCall.headers["x-custom"], "keep");
+    assert.equal(plainCall.bodyText, '{"plain":true}');
+});
+
+test("conversation dispatch tracking: directSendOrRefuse marks bypassed on degradation, sendProxied throws do not mark proxied, and nativeDshCompaction stays excluded", async () => {
+    const sid = "conv-dispatch-fallback";
+    const saved = globalThis.fetch;
+    _resetForTest();
+    let mode: "ok" | "typeerror" | "abort" = "ok";
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        calls.push(url);
+        if (mode === "typeerror" && url.includes("/bili/")) throw new TypeError("fetch failed");
+        if (mode === "abort") throw new Error("request aborted");
+        return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    try {
+        // 1. Proxied request degrades to direct fallback when proxy dies and respawn returns undefined.
+        let nativeDshCompact = false;
+        const state: NativeInterceptState = {
+            origin: "http://127.0.0.1:41203",
+            ready: Promise.resolve("http://127.0.0.1:41203"),
+            respawn: async () => undefined,
+            isNativeDshCompaction: () => nativeDshCompact,
+        };
+        assert.equal(installNativeFetchIntercept(state), true);
+
+        await globalThis.fetch("https://api.anthropic.com/v1/messages", {
+            method: "POST",
+            headers: { "x-bili-plugin-conversation": sid },
+            body: "{}",
+        });
+        assert.equal(lastConversationDispatch(sid), "proxied");
+
+        // Native DSH auxiliary compaction direct send must NOT poison main conversation dispatch state.
+        nativeDshCompact = true;
+        await globalThis.fetch("https://api.anthropic.com/v1/messages", {
+            method: "POST",
+            headers: { "x-bili-plugin-conversation": sid },
+            body: "{}",
+        });
+        nativeDshCompact = false;
+        assert.equal(lastConversationDispatch(sid), "proxied", "nativeDshCompaction direct send does not flip proxied → bypassed");
+
+        // Proxy dies mid-session + respawn fails → directSendOrRefuse flips proxied → bypassed.
+        mode = "typeerror";
+        const fallbackRes = await globalThis.fetch("https://api.anthropic.com/v1/messages", {
+            method: "POST",
+            headers: { "x-bili-plugin-conversation": sid },
+            body: "{}",
+        });
+        assert.equal(fallbackRes.status, 200);
+        assert.equal(lastConversationDispatch(sid), "bypassed", "degraded direct fallback flips proxied → bypassed");
+        assert.equal(calls[calls.length - 1], "https://api.anthropic.com/v1/messages");
+
+        // Failed proxied send (non-TypeError throw) must NOT prematurely record "proxied".
+        state.origin = "http://127.0.0.1:41204";
+        state.ready = Promise.resolve("http://127.0.0.1:41204");
+        mode = "abort";
+        await assert.rejects(
+            globalThis.fetch("https://api.anthropic.com/v1/messages", {
+                method: "POST",
+                headers: { "x-bili-plugin-conversation": sid },
+                body: "{}",
+            }),
+            /request aborted/,
+        );
+        assert.equal(lastConversationDispatch(sid), "bypassed", "failed sendProxied does not overwrite bypassed with proxied");
+
+        // Bootstrap-failed direct fallback (no origin from start) also marks bypassed.
+        const sidBoot = "conv-dispatch-boot-fail";
+        state.origin = undefined;
+        state.ready = Promise.resolve(undefined);
+        state.respawn = undefined;
+        mode = "ok";
+        await globalThis.fetch("https://api.openai.com/v1/chat/completions", {
+            method: "POST",
+            headers: { "x-bili-plugin-conversation": sidBoot },
+            body: "{}",
+        });
+        assert.equal(lastConversationDispatch(sidBoot), "bypassed", "bootstrap-failed direct fallback records bypassed");
+    } finally {
+        globalThis.fetch = saved;
+        _resetForTest();
+    }
+});
+
+test("recordConversationDispatch LRU: refreshing active S0 prevents eviction across >256 sids while oldest untouched S1 is evicted (#3617)", async () => {
+    _resetConversationDispatchForTest();
+    try {
+        // Boundary & negative baseline: exactly 256 entries evicts nothing; the 257th without refresh evicts S0.
+        for (let i = 0; i < 256; i++) recordConversationDispatch(`S${i}`, "proxied");
+        assert.equal(lastConversationDispatch("S0"), "proxied", "256th entry does not evict S0");
+        assert.equal(lastConversationDispatch("S255"), "proxied");
+        recordConversationDispatch("S256", "proxied");
+        assert.equal(lastConversationDispatch("S0"), undefined, "257th entry evicts oldest unrefreshed S0");
+        assert.equal(lastConversationDispatch("S1"), "proxied");
+        assert.equal(lastConversationDispatch("S256"), "proxied");
+
+        // Positive LRU refresh (same-value and updated-value refresh): S0 stays alive when refreshed before S256 lands.
+        _resetConversationDispatchForTest();
+        recordConversationDispatch("S0", "bypassed");
+        recordConversationDispatch("S1", "proxied");
+        // Refresh S0 so S1 becomes the oldest untouched entry, then fill S2..S256 (total 257 unique sids).
+        recordConversationDispatch("S0", "bypassed");
+        for (let i = 2; i <= 256; i++) recordConversationDispatch(`S${i}`, "proxied");
+        assert.equal(lastConversationDispatch("S0"), "bypassed", "refreshed S0 survives eviction across >256 sids");
+        assert.equal(lastConversationDispatch("S1"), undefined, "oldest untouched S1 is evicted instead of refreshed S0");
+        assert.equal(lastConversationDispatch("S2"), "proxied");
+        assert.equal(lastConversationDispatch("S256"), "proxied");
+
+        // Also verify refreshing S0 right before the 257th insert (after S1..S255) moves it to MRU.
+        _resetConversationDispatchForTest();
+        recordConversationDispatch("S0", "bypassed");
+        for (let i = 1; i <= 255; i++) recordConversationDispatch(`S${i}`, "proxied");
+        recordConversationDispatch("S0", "proxied");
+        recordConversationDispatch("S256", "proxied");
+        assert.equal(lastConversationDispatch("S0"), "proxied", "S0 refreshed at 256 survives S256");
+        assert.equal(lastConversationDispatch("S1"), undefined, "S1 evicted when S0 refreshed right before overflow");
+    } finally {
+        _resetConversationDispatchForTest();
+    }
+});
+
+test("sendProxied captures conversation id before awaiting send even if caller mutates headers in flight", async () => {
+    const saved = globalThis.fetch;
+    _resetForTest();
+    const sid = "conv-captured-before-await";
+    const mutatedSid = "conv-mutated-in-flight";
+    const headers: Record<string, string> = { "x-bili-plugin-conversation": sid };
+    let mutatedInFlight = false;
+    globalThis.fetch = (async () => {
+        headers["x-bili-plugin-conversation"] = mutatedSid;
+        mutatedInFlight = true;
+        return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    try {
+        const state: NativeInterceptState = {
+            origin: "http://127.0.0.1:41205",
+            ready: Promise.resolve("http://127.0.0.1:41205"),
+        };
+        assert.equal(installNativeFetchIntercept(state), true);
+        await globalThis.fetch("https://api.openai.com/v1/chat/completions", { method: "POST", headers, body: "{}" });
+        assert.equal(mutatedInFlight, true, "precondition: mutation ran inside in-flight send");
+        assert.equal(lastConversationDispatch(sid), "proxied", "sid captured before await send");
+        assert.equal(lastConversationDispatch(mutatedSid), undefined, "in-flight mutation does not misattribute dispatch");
+    } finally {
+        globalThis.fetch = saved;
+        _resetForTest();
+    }
+});
+
+test("withoutBiliPluginHeaders on Request: preserves redirect/referrer/referrerPolicy/signal/authorization, handles disturbed Request without throwing, and leaves headerless unrouted POST untouched (#3617)", async () => {
+    const interactionsUrl = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
+    const saved = globalThis.fetch;
+    _resetForTest();
+    const calls: Array<{ input: string | URL | Request; init: RequestInit | undefined }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        calls.push({ input, init });
+        return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    try {
+        const state: NativeInterceptState = {
+            origin: "http://127.0.0.1:41206",
+            ready: Promise.resolve("http://127.0.0.1:41206"),
+        };
+        assert.equal(installNativeFetchIntercept(state), true);
+
+        // 1. Request carrying x-bili-plugin* (even without conversation header) rebuilds preserving metadata + signal.
+        const ac = new AbortController();
+        const metaReq = new Request(interactionsUrl, {
+            method: "POST",
+            redirect: "manual",
+            referrer: "https://app.example/page",
+            referrerPolicy: "no-referrer",
+            signal: ac.signal,
+            headers: {
+                "X-Bili-Plugin": "pi",
+                "x-bili-plugin-model": "gemini-2.5-pro",
+                "Authorization": "Bearer tok-meta",
+                "Content-Type": "application/json",
+            },
+            body: '{"meta":1}',
+        });
+        await globalThis.fetch(metaReq);
+        assert.equal(calls.length, 1);
+        const rebuilt = calls[0]!.input;
+        assert.ok(rebuilt instanceof Request, "forwarded as Request");
+        assert.notEqual(rebuilt, metaReq, "rebuilt Request rather than mutating caller Request");
+        assert.equal(rebuilt.headers.get("x-bili-plugin"), null, "X-Bili-Plugin stripped");
+        assert.equal(rebuilt.headers.get("x-bili-plugin-model"), null, "x-bili-plugin-* stripped");
+        assert.equal(rebuilt.headers.get("authorization"), "Bearer tok-meta", "authorization preserved");
+        assert.equal(rebuilt.headers.get("content-type"), "application/json", "content-type preserved");
+        assert.equal(rebuilt.method, "POST");
+        assert.equal(rebuilt.redirect, "manual", "redirect: manual preserved");
+        assert.equal(rebuilt.referrer, "https://app.example/page", "referrer preserved");
+        assert.equal(rebuilt.referrerPolicy, "no-referrer", "referrerPolicy preserved");
+        assert.equal(await rebuilt.text(), '{"meta":1}', "body bytes preserved");
+        assert.equal(rebuilt.signal.aborted, false);
+        ac.abort();
+        assert.equal(rebuilt.signal.aborted, true, "abort signal propagates to rebuilt Request");
+        assert.equal(metaReq.headers.get("x-bili-plugin"), "pi", "caller Request headers untouched");
+
+        // 2. Request with init.headers override strips x-bili-plugin* from init.headers.
+        const overrideReq = new Request(interactionsUrl, { method: "POST", headers: { "X-Bili-Plugin": "pi" }, body: '{"o":1}' });
+        await globalThis.fetch(overrideReq, {
+            headers: { "X-Bili-Plugin": "pi", "Authorization": "Bearer tok-override" },
+        });
+        assert.equal(calls.length, 2);
+        const overrideHeaders = new Headers(calls[1]!.init?.headers);
+        assert.equal(overrideHeaders.get("x-bili-plugin"), null);
+        assert.equal(overrideHeaders.get("authorization"), "Bearer tok-override");
+
+        // 3. Already-disturbed Request: withoutBiliPluginHeaders catches clone failure and forwards original without throwing.
+        const sidDisturbed = "conv-disturbed-req";
+        const disturbedReq = new Request(interactionsUrl, {
+            method: "POST",
+            headers: {
+                "X-Bili-Plugin": "pi",
+                "X-Bili-Plugin-Conversation": sidDisturbed,
+                "Authorization": "Bearer tok-disturbed",
+            },
+            body: '{"consumed":true}',
+        });
+        assert.equal(await disturbedReq.text(), '{"consumed":true}');
+        assert.equal(disturbedReq.bodyUsed, true, "precondition: Request body is already disturbed");
+        const disturbedRes = await globalThis.fetch(disturbedReq);
+        assert.equal(disturbedRes.status, 200);
+        assert.equal(calls.length, 3);
+        assert.equal(calls[2]!.input, disturbedReq, "disturbed Request falls back to original Request without throwing");
+        assert.equal(lastConversationDispatch(sidDisturbed), "bypassed", "dispatch still recorded as bypassed for disturbed Request");
+
+        // 4. Negative (#3617): unrouted POST with NO x-bili-plugin* headers passes through completely untouched (same references).
+        const cleanReq = new Request(interactionsUrl, {
+            method: "POST",
+            redirect: "manual",
+            headers: { "Authorization": "Bearer tok-clean" },
+            body: '{"clean":true}',
+        });
+        await globalThis.fetch(cleanReq);
+        assert.equal(calls.length, 4);
+        assert.equal(calls[3]!.input, cleanReq, "headerless Request passed through verbatim without rebuilding");
+        assert.equal(calls[3]!.init, undefined);
+
+        const cleanInit: RequestInit = { method: "POST", headers: { "Authorization": "Bearer tok-clean-init" }, body: "{}" };
+        await globalThis.fetch(interactionsUrl, cleanInit);
+        assert.equal(calls.length, 5);
+        assert.equal(calls[4]!.input, interactionsUrl);
+        assert.equal(calls[4]!.init, cleanInit, "headerless init passed through verbatim without cloning");
+    } finally {
+        globalThis.fetch = saved;
+        _resetForTest();
+    }
 });

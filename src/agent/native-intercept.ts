@@ -220,6 +220,31 @@ export interface NativeInterceptState {
 // Symbol would let a second copy re-install on top of the first).
 const INTERCEPT_FLAG = Symbol.for("billion-context.native-fetch-intercept");
 
+export type ConversationDispatchKind = "proxied" | "bypassed";
+
+// The installed fetch chain can outlive a hot-reimport of the Pi hooks (#3394).
+const DISPATCHES = Symbol.for("billion-context.native-conversation-dispatches");
+const dispatchHost = globalThis as { [DISPATCHES]?: Map<string, ConversationDispatchKind> };
+const conversationDispatches = dispatchHost[DISPATCHES] ??= new Map<string, ConversationDispatchKind>();
+
+export function recordConversationDispatch(sid: string | undefined, kind: ConversationDispatchKind): void {
+    if (sid === undefined) return;
+    conversationDispatches.delete(sid);
+    conversationDispatches.set(sid, kind);
+    if (conversationDispatches.size > 256) {
+        const oldest = conversationDispatches.keys().next();
+        if (!oldest.done) conversationDispatches.delete(oldest.value);
+    }
+}
+
+export function lastConversationDispatch(sid: string): ConversationDispatchKind | undefined {
+    return conversationDispatches.get(sid);
+}
+
+export function _resetConversationDispatchForTest(): void {
+    conversationDispatches.clear();
+}
+
 // #3394: which intercept state routes RIGHT NOW, read by the fetch chain AND
 // the Codex Responses WS chain (#3558) at call time. INTERCEPT_FLAG /
 // WS_INTERCEPT_FLAG only mark "a chain exists"; this ONE slot carries the live
@@ -453,6 +478,33 @@ function withHeaders(input: string | URL | Request, init: RequestInit | undefine
         return { input, init: { ...init, headers: { ...(init.headers as Record<string, string>), ...extra } } };
     }
     return { input, init };
+}
+
+function pluginConversationHeaderOf(input: string | URL | Request, init?: RequestInit): string | undefined {
+    return outgoingHeadersOf(input, init)?.["x-bili-plugin-conversation"]?.trim() || undefined;
+}
+
+function hasBiliPluginHeaders(input: string | URL | Request, init?: RequestInit): boolean {
+    return Object.keys(outgoingHeadersOf(input, init) ?? {}).some(key => key.startsWith("x-bili-plugin"));
+}
+
+function withoutBiliPluginHeaders(input: string | URL | Request, init?: RequestInit): { input: string | URL | Request; init: RequestInit | undefined } {
+    const keep = (key: string) => !key.toLowerCase().startsWith("x-bili-plugin");
+    if (init?.headers === undefined) {
+        if (!(input instanceof Request)) return { input, init };
+        const headers = new Headers([...input.headers].filter(([key]) => keep(key)));
+        try {
+            // Supplying an init resets both referrer fields unless explicitly carried over.
+            const rebuilt = new Request(input, { headers, duplex: "half", referrer: input.referrer, referrerPolicy: input.referrerPolicy });
+            return { input: rebuilt, init };
+        } catch {
+            return { input, init };
+        }
+    }
+    const headers = init.headers instanceof Headers ? new Headers([...init.headers].filter(([key]) => keep(key)))
+        : Array.isArray(init.headers) ? init.headers.filter(([key]) => keep(key))
+        : Object.fromEntries(Object.entries(init.headers).filter(([key]) => keep(key)));
+    return { input, init: { ...init, headers } };
 }
 
 /** #3329: the outgoing headers of a dispatch exactly as fetch resolves them —
@@ -1670,6 +1722,12 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             }
             return chainSend(input, init);
         };
+        const sendProxied = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+            const sid = pluginConversationHeaderOf(input, init);
+            const resp = await send(input, init);
+            recordConversationDispatch(sid, "proxied");
+            return resp;
+        };
         const url = fetchUrlOf(input);
         // #3394: resolve the ACTIVE state per request instead of capturing the
         // first installer's — a hot-reimport swapped in a fresh instance whose
@@ -1979,20 +2037,15 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             }
             // #4566: clean the stale hops only when a real send follows — the
             // refusal paths above never dial out, so no hold is armed for them.
-            // Both sends are awaited inside the try, so the NO_PROXY hold
+            // Await the send inside the try, so the NO_PROXY hold
             // outlives the in-flight request; finally releases it on settle or
             // failure alike.
             const hop = sanitizeFallbackHop(dispatchUrl, init);
             try {
-                if (prep.outcome === "as-is") {
-                    state.onDispatch?.(dispatchUrl, "direct");
-                    const resp = await send(defaultInput, hop.init);
-                    if (degradeLog !== undefined) noteDispatchMode("direct", `bili-native: ${degradeLog}: ${dispatchUrl}`);
-                    return resp;
-                }
-                const restored = withRestoredBody(defaultInput, hop.init, prep.body);
+                const direct = prep.outcome === "as-is" ? { input: defaultInput, init: hop.init } : withRestoredBody(defaultInput, hop.init, prep.body);
                 state.onDispatch?.(dispatchUrl, "direct");
-                const resp = await send(restored.input, restored.init);
+                if (!nativeDshCompaction) recordConversationDispatch(pluginConversationHeaderOf(defaultInput, hop.init), "bypassed");
+                const resp = await send(direct.input, direct.init);
                 if (degradeLog !== undefined) noteDispatchMode("direct", `bili-native: ${degradeLog}: ${dispatchUrl}`);
                 return resp;
             } finally {
@@ -2083,7 +2136,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             const stamped = withHeaders(target === url ? input : makeTarget(target), hoplessForLoopback(target, init), allExtra);
             try {
                 state.onDispatch?.(target, target === url ? "self" : "retry");
-                const resp = await send(stamped.input, stamped.init);
+                const resp = await sendProxied(stamped.input, stamped.init);
                 try {
                     // #5403/#5418 central learn point: this request's measured
                     // total T rides back in x-bili-pf-seq; store per-conversation.
@@ -2127,7 +2180,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     const retried = `${again}${u.pathname}${u.search}`;
                     const restamped = withHeaders(makeTarget(retried), hoplessForLoopback(retried, init), allExtra);
                     state.onDispatch?.(retried, "retry");
-                    const resp = await send(restamped.input, restamped.init);
+                    const resp = await sendProxied(restamped.input, restamped.init);
                     try {
                         state.onResponse?.(url, resp, outgoingHeadersOf(restamped.input, restamped.init));
                     } catch {
@@ -2151,7 +2204,15 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             // #1657: only POST can carry model traffic — npm registries,
             // catalog JSONs, git refs and the rest of the host's tooling are
             // GET and would otherwise fire the hook once per boot per endpoint.
-            if (!isBiliControlUrl(url) && fetchMethodOf(input, init) === "POST") state.onUnroutedModelUrl?.(url);
+            if (!isBiliControlUrl(url) && fetchMethodOf(input, init) === "POST") {
+                state.onUnroutedModelUrl?.(url);
+                const sid = pluginConversationHeaderOf(input, init);
+                if (sid !== undefined) recordConversationDispatch(sid, "bypassed");
+                if (sid !== undefined || hasBiliPluginHeaders(input, init)) {
+                    const stripped = withoutBiliPluginHeaders(input, init);
+                    return send(stripped.input, stripped.init);
+                }
+            }
             return send(input, init);
         }
         // #1884/#2090 plan A + owner binary-contract ruling ("要么一定压缩，
@@ -2316,7 +2377,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
             const selfOutgoing = outgoingHeadersOf(input, init) ?? {};
             const selfPfExtra = pfChannel.pfRequestHeaders({ ...selfOutgoing, ...(selfRouted ?? {}) });
             const selfStamp = withHeaders(input, hoplessForLoopback(url, init), { ...(selfRouted ?? {}), ...selfPfExtra });
-            const resp = await send(selfStamp.input, selfStamp.init);
+            const resp = await sendProxied(selfStamp.input, selfStamp.init);
             pfChannel.pfLearnStamp(outgoingHeadersOf(selfStamp.input, selfStamp.init) ?? {}, resp.status, resp.headers);
             noteDispatchMode("proxy");
             return resp;
@@ -2341,7 +2402,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
         captureStampedWindow(branchExtra); // #5996: remember this lane's resolved window
         try {
             const stamped = withHeaders(first, hoplessForLoopback(rewritten, init), branchExtra);
-            const resp = await send(stamped.input, stamped.init);
+            const resp = await sendProxied(stamped.input, stamped.init);
             try {
                 pfChannel.pfLearnStamp(outgoingHeadersOf(stamped.input, stamped.init) ?? {}, resp.status, resp.headers);
                 state.onResponse?.(url, resp, outgoingHeadersOf(stamped.input, stamped.init));
@@ -2365,7 +2426,7 @@ export function installNativeFetchIntercept(initialState: NativeInterceptState):
                     const retried = makeTarget(retriedUrl);
                     state.onDispatch?.(retriedUrl, "retry");
                     const stamped = withHeaders(retried, hoplessForLoopback(retriedUrl, init), branchExtra);
-                    const resp = await send(stamped.input, stamped.init);
+                    const resp = await sendProxied(stamped.input, stamped.init);
                     try {
                         pfChannel.pfLearnStamp(outgoingHeadersOf(stamped.input, stamped.init) ?? {}, resp.status, resp.headers);
                         state.onResponse?.(url, resp, outgoingHeadersOf(stamped.input, stamped.init));
@@ -2425,6 +2486,7 @@ export function _resetForTest(opts: { anchor?: typeof globalThis.fetch } = {}): 
     delete g[ACTIVE_STATE];
     delete g[ACTIVE_STATE_SEQ];
     signedDirectSeen.clear();
+    _resetConversationDispatchForTest();
     declaredPatterns = [];
     lastMissingStateLogSeq = Symbol("unset");
     lastKnownContextWindow = undefined;
