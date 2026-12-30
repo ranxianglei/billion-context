@@ -78,6 +78,11 @@ async function harness(logs: string[]) {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
+    // #9675: turn()'s stamped-reply echo cache is module-level and keyed by
+    // conversation id; several tests reuse "pb1"/"cb1". Without this, a prior
+    // test's tracked reply leaks into the next test's seedParent turn 1 (it
+    // would send the stale echo instead of the bootstrap head).
+    stampedReply.clear();
     setLogCapture(logs.length === 0 ? (_lvl, m) => logs.push(m) : null);
     const store = new SessionStore({ dir: dir + "/sessions", enabled: true, debounceMs: 15 });
     _setStoreForTest(store);
@@ -139,15 +144,49 @@ async function settle(store: SessionStore, sid: string): Promise<void> {
 /** One conversation turn over the wire. `messages` is the WHOLE branch the host
  *  currently holds; the server-side egress plane records it (the retired
  *  x_bili_env envelope's base/append handshake is gone — #9011). `ids` is
- *  accepted for call-site compatibility but is not shipped on the wire. */
-async function turn(base: string, convId: string, messages: Array<Record<string, unknown>>, _ids?: string[]): Promise<void> {
+ *  accepted for call-site compatibility but is not shipped on the wire.
+ *  #9675: the full-history path is retired (#9633) — a resend against a
+ *  non-empty ledger must carry a fork point. The production shape the #8994
+ *  test pins: the client re-sends the conversation starting at the server's
+ *  last STAMPED reply (its content carries the record-time res tag), so the
+ *  probe forks on that genuine reply and books only the delta tail. turn()
+ *  tracks that stamped reply per conversation and prepends it automatically;
+ *  `messages` stays the whole branch the host holds, and everything past the
+ *  previously-sent prefix is the delta. */
+const stampedReply = new Map<string, { content: string; sentLen: number }>();
+
+async function turn(base: string, convId: string, messages: Array<Record<string, unknown>>, _ids?: string[]): Promise<string> {
+    const echo = stampedReply.get(convId);
+    // #9675: turn()'s echo contract assumes an APPEND-ONLY branch — the caller's
+    // `messages` must extend the prefix the tracked reply was booked against, so
+    // `slice(sentLen)` yields the new tail. A compress fold that REWRITES the view
+    // (cells replaced by a summary) breaks that: slice() would silently drop the
+    // whole tail and send an echo-only body. Fail loud here instead; after a fold,
+    // post the production [anchor+delta] shape directly (see the #8994 test).
+    assert.ok(!echo || messages.length >= echo.sentLen,
+        `turn(${convId}): the branch shrank to ${messages.length} messages but the tracked reply was booked at ${echo?.sentLen} — post the [anchor+delta] shape directly after a fold (#8994), do not rewrite the branch through turn()`);
+    const sendMessages = echo
+        ? [{ role: "assistant", content: echo.content }, ...messages.slice(echo.sentLen)]
+        : messages;
     const res = await fetch(base, {
         method: "POST",
         headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": convId },
-        body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages }),
+        body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages: sendMessages }),
     });
     const text = await res.text();
     assert.equal(res.status, 200, `turn ${convId}: ${res.status} ${text.slice(0, 300)}`);
+    const reply = (JSON.parse(text) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content;
+    if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(convId, { content: reply, sentLen: messages.length });
+    return typeof reply === "string" ? reply : "";
+}
+
+/** #9675: the stamped reply a conversation last saw — for the forked-child
+ *  and post-fold turns that must seed their FIRST request with an echo (the
+ *  child inherits the parent's stamped reply like a real host does). */
+function stampedReplyOf(convId: string): string {
+    const echo = stampedReply.get(convId);
+    assert.ok(echo !== undefined, `no stamped reply tracked for ${convId}`);
+    return echo!.content;
 }
 
 async function snapshot(origin: string, convId: string): Promise<Snap> {
@@ -161,12 +200,16 @@ async function postFork(origin: string, body: Record<string, unknown>): Promise<
     return { status: res.status, body: (await res.json().catch(() => ({}))) as Record<string, unknown> };
 }
 
-async function seedParent(base: string, convId: string): Promise<void> {
-    // Two sequential turns → 5 cells. By the end of turn 1 the plane has armed
-    // the session (egressAuthority latched) and the flow holds the bootstrap I
-    // rows; turn 2 appends the next I batch.
-    await turn(base, convId, HISTORY.slice(0, 3));
-    await turn(base, convId, HISTORY.slice(0, 5));
+async function seedParent(base: string, convId: string): Promise<{ reply1: string; reply2: string }> {
+    // Two sequential turns. By the end of turn 1 the plane has armed the
+    // session (egressAuthority latched) and the flow holds the bootstrap I
+    // rows; turn 2 echoes turn 1's stamped reply (the fork point, #8994) and
+    // appends the next I batch. #9675: the echoed reply is a canonical cell
+    // (#8841 — the kernel knows its r<rid>), so the seeded parent holds SIX
+    // cells [u1,a2,u3,reply1,a4,u5], not the five HISTORY messages.
+    const reply1 = await turn(base, convId, HISTORY.slice(0, 3));
+    const reply2 = await turn(base, convId, HISTORY.slice(0, 5));
+    return { reply1, reply2 };
 }
 
 type FullSnap = Snap & { messages: Array<{ rawId: string; ref: string | null; role: string; text: string | null; toolName: string | null; toolCallId: string | null; contentType: string | null }> };
@@ -274,13 +317,20 @@ test("#7658 T2: mid-history fork — child inherits the fork-point prefix, serve
     const logs: string[] = [];
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "p2");
+        const seed = await seedParent(h.base, "p2");
         await settle(h.store, "p2");
         const snap = await snapshot(h.origin, "p2");
-        assert.equal(snap.orderedMessages.length, 5);
+        assert.equal(snap.orderedMessages.length, 6);
+        // #9675: the fork point must be a REPLY boundary. Under the anchored
+        // incremental protocol (#9633) a child's first request has to be anchorable
+        // (anchors ride on server-reply elements) or carry a genuine-reply element
+        // to fork on — a fork point on a user row (rid 3 = u3) leaves the inherited
+        // prefix with neither, and the probe refuses it (bootstrap vs non-empty).
+        // reply1 (rid 4) is the last reply boundary before the branch; the parent's
+        // post-reply tail (a4, u5, reply2) is still cut and never enters the child.
         const { status, body } = await postFork(h.origin, {
             parentConversationId: "p2", childConversationId: "c2", idempotencyKey: "fork:c2",
-            forkPoint: forkPointFor(snap, 3),
+            forkPoint: forkPointFor(snap, 4),
         });
         assert.equal(status, 201, JSON.stringify(body));
         // #7658 wiring 1: the egressAuthority latch rides the fork
@@ -296,24 +346,31 @@ test("#7658 T2: mid-history fork — child inherits the fork-point prefix, serve
         // plus its new message, and the served view is exactly that: the parent
         // tail never enters the child, so it can never mis-pair with the child's
         // divergent first turn (the data-loss shape a whole-table copy caused).
-        const childMsgs = [...HISTORY.slice(0, 3), m("user", 6)];
-        await turn(h.base, "c2", childMsgs);
+        // #9675: the host's child conversation = the inherited prefix cells
+        // (u1, a2, u3, reply1) plus the new message. The stamped reply cell is a
+        // genuine-reply element, so the probe's anchor-lost path forks on it and
+        // serves the tail (the F3 fallback cuts at the reply's own stamp when the
+        // fresh child has no issued anchor yet).
+        const childMsgs = [...HISTORY.slice(0, 3), { role: "assistant", content: seed.reply1 }, m("user", 6)];
+        const childReply1 = await turn(h.base, "c2", childMsgs);
         await settle(h.store, "c2");
         const childTexts = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts, [
-            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content,
-        ], "the child serves the fork-point prefix plus its new message");
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), bareText(seed.reply1), m("user", 6).content,
+        ], "the child serves the fork-point prefix (through reply1) plus its new message (the turn-1 reply is a cell only once echoed, #8841)");
 
         // Parent isolation: the child's turns must not touch the parent.
         const parentTexts = (await snapshotFull(h.origin, "p2")).messages.map((msg) => bareText(msg.text));
-        assert.deepEqual(parentTexts, HISTORY.map((msg) => msg.content), "the parent's conversation is untouched by the child's turns");
+        assert.deepEqual(parentTexts, [
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), bareText(seed.reply1), ...HISTORY.slice(3).map((msg) => msg.content),
+        ], "the parent's conversation is untouched by the child's turns");
 
         // Second turn: the child is served from its own flow and grows by one cell.
         await turn(h.base, "c2", [...childMsgs, m("assistant", 7)]);
         const childTexts2 = (await snapshotFull(h.origin, "c2")).messages.map((msg) => bareText(msg.text));
         assert.deepEqual(childTexts2, [
-            ...HISTORY.slice(0, 3).map((msg) => msg.content), m("user", 6).content, m("assistant", 7).content,
-        ], "the child's second turn adds one cell");
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), bareText(seed.reply1), m("user", 6).content, bareText(childReply1), m("assistant", 7).content,
+        ], "the child's second turn adds one cell (the echoed turn-1 reply is a cell, #8841)");
     } finally {
         await h.close(h.store);
     }
@@ -332,10 +389,10 @@ test("#7658 T3: cold parent — restart, snapshot via reconstruction, fork still
         const store2 = new SessionStore({ dir: h.dir + "/sessions", enabled: true, debounceMs: 15 });
         _setStoreForTest(store2);
         const snap = await snapshot(h.origin, "p3");
-        assert.equal(snap.orderedMessages.length, 5, "cold parent snapshot serves the full 5-cell history (envelope/raw-tail reconstruction)");
+        assert.equal(snap.orderedMessages.length, 6, "cold parent snapshot serves the full 6-cell history (envelope/raw-tail reconstruction)");
         const { status, body } = await postFork(h.origin, {
             parentConversationId: "p3", childConversationId: "c3", idempotencyKey: "fork:c3",
-            forkPoint: forkPointFor(snap, 5),
+            forkPoint: forkPointFor(snap, 6),
         });
         assert.equal(status, 201, JSON.stringify(body));
         assert.deepEqual(store2.egressOpLogStore()!.egressStateView("c3"), parentView, "cold fork still copies the flow verbatim");
@@ -358,7 +415,7 @@ test("#7658 T4: capped egress-on parent — snapshot and fork serve from the op 
         // The client snapshotted BEFORE the cap hit — that is the only
         // snapshot it can hold, and it is well-formed.
         const snap = await snapshot(h.origin, "p4");
-        assert.equal(snap.orderedMessages.length, 5);
+        assert.equal(snap.orderedMessages.length, 6);
 
         // Simulate the cap: raw history over BILI_PUBLIC_SNAPSHOT_CAP_BYTES →
         // dropOverCap clears pluginSnapshot and latches publicSnapshotCapped.
@@ -373,7 +430,7 @@ test("#7658 T4: capped egress-on parent — snapshot and fork serve from the op 
         // back to it (forkSnapshot's egressOpLogSource) instead of 409ing.
         assert.equal(snapAfter.status, 200, `capped egress-on parent snapshot must serve from the op log (got ${snapAfter.status})`);
         const snapAfterBody = (await snapAfter.json()) as { ok?: boolean; parentRevision?: string; orderHash?: string; orderedMessages?: { rawId: string; ref: number | null; identityHash: string }[]; orderedRids?: number[]; timestamps?: Record<string, number> };
-        assert.equal(snapAfterBody.orderedMessages?.length, 5);
+        assert.equal(snapAfterBody.orderedMessages?.length, 6);
 
         // #8841 behaviour: the egress op log is the single canonical fork
         // source for an egress-on session, so capping the in-memory
@@ -415,7 +472,7 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
     const T5_SUMMARY = "T5 folded summary: the child compressed its inherited prefix. " + "y".repeat(64);
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "p5");
+        const { reply1: p5reply1 } = await seedParent(h.base, "p5");
         await settle(h.store, "p5");
         const ustore = h.store.egressOpLogStore()!;
         const parentView = ustore.egressStateView("p5");
@@ -428,11 +485,20 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
         });
         assert.equal(status, 201, JSON.stringify(body));
 
-        // The child compresses its OWN inherited middle cells (message-2/3/4)
-        // through the real tool channel — the fold books at compress time.
+        // #9675: capture the child's PRE-fold ledger and derive reply1's bare text
+        // (the row bytes are a JSON envelope with the acp stamp escaped inside, so
+        // match the bare text — the #8994 precedent's "answer-2" check). The
+        // precondition below makes the post-fold retirement check a real retirement,
+        // not a representation-mismatch false negative.
+        const p5ReplyText = p5reply1.slice(p5reply1.indexOf("</acp>") + "</acp>".length);
+        const childPreFold = ustore.egressStateView("c5");
+
+        // The child compresses its OWN inherited middle cells (a2/u3/reply1/a4 —
+        // cells 2..5; the echoed reply is a cell, #8841) through the real tool
+        // channel — the fold books at compress time.
         const snapC5 = await snapshotFull(h.origin, "c5");
         const startRef = snapC5.orderedMessages[1]!.ref!;
-        const endRef = snapC5.orderedMessages[3]!.ref!;
+        const endRef = snapC5.orderedMessages[4]!.ref!;
         await compressTool(h.origin, "c5", startRef, endRef, T5_SUMMARY, "call-c5-b1");
         await settle(h.store, "c5");
 
@@ -448,6 +514,12 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
         for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) {
             assert(!liveBytes.some((b) => b.includes(gone.content)), `covered cell must be retired from the child flow: ${gone.content.slice(0, 24)}`);
         }
+
+        // #9675: reply1 (the echoed reply cell, #8841) is retired by the child's
+        // compress-time fold too — assert it, with the pre-fold precondition so the
+        // check is a real retirement, not a representation-mismatch false negative.
+        assert(childPreFold.some((r) => (r.bytes ?? "").includes(p5ReplyText)), "precondition: reply1 is a live booked cell in the child PRE-fold");
+        assert(!liveBytes.some((b) => b.includes(p5ReplyText)), "the echoed reply cell (reply1) is retired by the child's compress-time fold too (#8841)");
 
         // 7773/#8887: the flow is a raw append-only dump — the fold's D ops are
         // in it, and the eg block ledger booked the fold at the same time.
@@ -595,10 +667,13 @@ test("#7658 T6: real client adoption — tryForkAdoption (the #2399 client half)
 
         // The child's first model call: the prefix cells are the CANONICAL
         // (stamped) bytes — flow is the content authority, so that is exactly
-        // what the host holds after an adopted fork — plus the fresh tail.
+        // what the host holds after an adopted fork — plus the parent's last
+        // STAMPED reply (the model output the host received but never echoed;
+        // #9675: it is the fork point the child's first request rides) and the
+        // fresh tail.
         const before = ustore.egressStateMaxSeq("c6");
         const inheritedMax = Math.max(...ustore.egressStateView("c6").map((r) => r.rid ?? 0));
-        const childMsgs = [...snap.messages.map((row) => ({ role: row.role, content: row.text ?? "" })), m("user", 6)];
+        const childMsgs = [...snap.messages.map((row) => ({ role: row.role, content: row.text ?? "" })), { role: "assistant", content: stampedReplyOf("p6") }, m("user", 6)];
         await turn(h.base, "c6", childMsgs, [...snap.orderedMessages.map((o) => o.rawId), "c6-new-0"]);
         await settle(h.store, "c6");
         const v2 = ustore.egressStateView("c6");
@@ -688,8 +763,21 @@ test("#7658 T9: the egress BLOCK LEDGER is written on the egress record path (th
         // path (the kernel deactivates b1 afterwards — its covered cells left
         // the host history without a live carrier; kernel consumer logic,
         // unrelated to egress; the block row stays in state.blocks).
-        const msgs = [HISTORY[0]!, { role: "assistant" as const, content: T9_SUMMARY }, HISTORY[4]!, m("user", 6)];
-        await turn(h.base, "p9", msgs, ["p9-id-0", "p9-fold-0", "p9-id-4", "p9-new-0"]);
+        // The fold REWROTE the view (the covered cells left the host history
+        // behind a summary block), so turn()'s append-only echo contract does not
+        // apply here. Post the production [anchor+delta] shape directly — the
+        // exact pin the #8994 test holds: echo the conversation's last stamped
+        // reply, send the new tail. The probe forks on that genuine reply and
+        // rebuilds the folded seed from the live ledger; the booked request is
+        // what carries the in-memory block set through the egress record path and
+        // lands b1 in the dual-clock tables below.
+        const postFoldRes = await fetch(h.base, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "p9" },
+            body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: false, messages: [{ role: "assistant", content: stampedReplyOf("p9") }, m("user", 6)] }),
+        });
+        const postFoldText = await postFoldRes.text();
+        assert.equal(postFoldRes.status, 200, `T9 post-fold turn: ${postFoldRes.status} ${postFoldText.slice(0, 300)}`);
         await settle(h.store, "p9");
         assert.equal(peekSession("p9")!.state.blocks.length, blocksAtFold.length, "the kernel block row survives its deactivation");
         // THE LEDGER IS WRITTEN: one I row in the flow, one state replica.
@@ -788,17 +876,26 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
     const SUMMARY = "T12 summary: folded the middle cells at compress time. " + "y".repeat(64);
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "p12");
+        const { reply1: p12reply1 } = await seedParent(h.base, "p12");
         await settle(h.store, "p12");
         const ustore = h.store.egressOpLogStore()!;
         assert.equal(peekSession("p12")!.metadata.egressAuthority, true, "egress plane armed (precondition)");
         const flowBefore = ustore.egressStateView("p12");
         assert.ok(flowBefore.length >= 5, `seeded flow holds the cells (got ${flowBefore.length})`);
+        // The ledger row's bytes are a JSON envelope with the acp stamp escaped
+        // inside, so the reply is matched by its bare text (the same way the #8994
+        // test below checks "answer-2"), not the full stamped wire string.
+        const p12ReplyText = p12reply1.slice(p12reply1.indexOf("</acp>") + "</acp>".length);
+        // Precondition: reply1's text is a live booked cell PRE-fold, so the
+        // post-fold retirement check below is a real retirement — not a
+        // representation-mismatch false negative.
+        assert(flowBefore.some((r) => (r.bytes ?? "").includes(p12ReplyText)), "precondition: reply1 is a live booked cell before the fold");
 
-        // Fold cells 2..4 (message-2/3/4) through the REAL client tool channel.
+        // Fold cells 2..5 (a2/u3/reply1/a4 — the echoed reply is a cell,
+        // #8841) through the REAL client tool channel.
         const snap0 = await snapshotFull(h.origin, "p12");
         const r2 = snap0.orderedMessages[1]!.ref!;
-        const r4 = snap0.orderedMessages[3]!.ref!;
+        const r4 = snap0.orderedMessages[4]!.ref!;
         await compressTool(h.origin, "p12", r2, r4, SUMMARY, "call-p12-b1");
         await settle(h.store, "p12");
 
@@ -825,6 +922,9 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         for (const gone of [HISTORY[1]!, HISTORY[2]!, HISTORY[3]!]) {
             assert(!liveBytes.some((b) => b.includes(gone.content)), `covered cell retired by the compress-time fold: ${gone.content.slice(0, 24)}`);
         }
+        // #9675: the fold range (cells 2..5) includes the echoed reply cell
+        // (reply1, #8841) — assert it retired too, not just the HISTORY fillers.
+        assert(!liveBytes.some((b) => b.includes(p12ReplyText)), "the folded reply cell (reply1) is retired by the compress-time fold too (#8841)");
         assert(liveBytes.some((b) => b.includes(HISTORY[0]!.content)), "head cell survives the fold");
         assert(liveBytes.some((b) => b.includes(HISTORY[4]!.content)), "tail cell survives the fold");
 
@@ -908,13 +1008,13 @@ test("#9355 B1: fork a pre-fold rid on a COMPACTED parent — child must get the
     const logs: string[] = [];
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "pb1");
+        const seed = await seedParent(h.base, "pb1");
         await settle(h.store, "pb1");
 
         const snapBefore = await snapshotFull(h.origin, "pb1");
-        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells");
+        assert.equal(snapBefore.orderedMessages.length, 6, "seeded parent holds 6 cells (#9675: the echoed reply is a cell)");
         // Fold the head (rid 1-2) through the real tool channel — this is the
-        // compaction that prunes the parent's byRaw to live ids (r3..r5 + summary).
+        // compaction that prunes the parent's byRaw to live ids (r3..r6 + summary).
         const foldStart = snapBefore.orderedMessages[0]!.ref!;
         const foldEnd = snapBefore.orderedMessages[1]!.ref!;
         await compressTool(h.origin, "pb1", foldStart, foldEnd, "B1 folded the head cells. " + "b".repeat(64), "call-pb1-fold");
@@ -932,8 +1032,8 @@ test("#9355 B1: fork a pre-fold rid on a COMPACTED parent — child must get the
         // Fork at rid 4 — a tail message whose PREFIX (rid 1-4) spans the fold.
         // The resolver finds rid 4's birth I-op; the at-W view is the pre-fold
         // conversation [m1..m4]. The child must inherit ALL of it.
-        const forkRid = snapBefore.orderedRids![3]!; // rid 4
-        const anchorRawId = snapBefore.orderedMessages![3]!.rawId;
+        const forkRid = snapBefore.orderedRids![4]!; // a4 — the tail message whose prefix spans the fold
+        const anchorRawId = snapBefore.orderedMessages![4]!.rawId;
         const forkTime = snapBefore.timestamps?.[anchorRawId];
         const { status, body } = await postFork(h.origin, {
             parentConversationId: "pb1", childConversationId: "cb1", idempotencyKey: "fork:cb1",
@@ -942,11 +1042,12 @@ test("#9355 B1: fork a pre-fold rid on a COMPACTED parent — child must get the
         assert.equal(status, 201, JSON.stringify(body));
 
         // The child's served conversation must be the FULL pre-fold prefix
-        // [m1..m4], not a silent truncation to the still-live tail [m3, m4].
+        // [u1,a2,u3,reply1,a4], not a silent truncation to the still-live tail.
         const childSnap = await snapshotFull(h.origin, "cb1");
         const childTexts = childSnap.messages.map((msg) => bareText(msg.text));
-        assert.deepEqual(childTexts, HISTORY.slice(0, 4).map((msg) => msg.content),
-            "child must serve the full pre-fold prefix [m1..m4]; a truncated prefix is the B1 silent-data-loss bug");
+        assert.deepEqual(childTexts, [
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), bareText(seed.reply1), HISTORY[3]!.content,
+        ], "child must serve the full pre-fold prefix; a truncated prefix is the B1 silent-data-loss bug");
     } finally {
         await h.close(h.store);
     }
@@ -965,11 +1066,11 @@ test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must s
     const logs: string[] = [];
     const h = await harness(logs);
     try {
-        await seedParent(h.base, "pb1");
+        const seed = await seedParent(h.base, "pb1");
         await settle(h.store, "pb1");
 
         const snapBefore = await snapshotFull(h.origin, "pb1");
-        assert.equal(snapBefore.orderedMessages.length, 5, "seeded parent holds 5 cells");
+        assert.equal(snapBefore.orderedMessages.length, 6, "seeded parent holds 6 cells (#9675: the echoed reply is a cell)");
 
         // Hand-build the post-native-compaction state for the head row.
         const parent = peekSession("pb1")!;
@@ -984,8 +1085,8 @@ test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must s
 
         // Fork at the same point as the compress-tool B1 test - the prefix spans
         // the pruned head row. The child must still serve the FULL prefix.
-        const forkRid = snapBefore.orderedRids![3]!;
-        const anchorRawId = snapBefore.orderedMessages![3]!.rawId;
+        const forkRid = snapBefore.orderedRids![4]!;
+        const anchorRawId = snapBefore.orderedMessages![4]!.rawId;
         const forkTime = snapBefore.timestamps?.[anchorRawId];
         const { status, body } = await postFork(h.origin, {
             parentConversationId: "pb1", childConversationId: "cb1", idempotencyKey: "fork:cb1",
@@ -995,8 +1096,9 @@ test("#9355 B1 (deadRefs): a compaction-pruned ref tombstoned in deadRefs must s
 
         const childSnap = await snapshotFull(h.origin, "cb1");
         const childTexts = childSnap.messages.map((msg) => bareText(msg.text));
-        assert.deepEqual(childTexts, HISTORY.slice(0, 4).map((msg) => msg.content),
-            "child must serve the full prefix [m1..m4] even though the head ref lives only in deadRefs");
+        assert.deepEqual(childTexts, [
+            ...HISTORY.slice(0, 3).map((msg) => msg.content), bareText(seed.reply1), HISTORY[3]!.content,
+        ], "child must serve the full prefix even though the head ref lives only in deadRefs");
     } finally {
         await h.close(h.store);
     }
@@ -1098,7 +1200,7 @@ test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time
     const h = await harness(logs);
     try {
         // Seed a parent with two turns at different times
-        await turn(h.base, "parent", HISTORY.slice(0, 3));
+        const reply1 = await turn(h.base, "parent", HISTORY.slice(0, 3));
         await settle(h.store, "parent");
 
         // Wait a bit to ensure time advances
@@ -1119,11 +1221,13 @@ test("#9355 time-anchor: fork with only time (no rid) resolves to op_seq <= time
         assert.equal(status, 201, JSON.stringify(body));
         assert.ok(body.forkOpSeq, "forkOpSeq should be set");
         
-        // Verify the child got only the first turn (3 messages) at midTime, not all 5
+        // Verify the child got only the first turn (3 messages + the reply
+        // booked before midTime) at midTime, not all 5 (#9675: the reply is a
+        // cell once the next turn echoes it — and the time cut includes it).
         const childSnap = await snapshotFull(h.origin, "child-time");
         assert.deepEqual(
             childSnap.messages.map(m => bareText(m.text)),
-            HISTORY.slice(0, 3).map(m => m.content),
+            [...HISTORY.slice(0, 3).map(m => m.content), bareText(reply1)],
             "child must serve only the prefix at midTime (first turn), not the full history"
         );
     } finally {
