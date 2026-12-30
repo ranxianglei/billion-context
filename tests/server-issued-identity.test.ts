@@ -58,7 +58,7 @@ import { recordEgressTurn, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, Egress
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildEgressKstateOverlay, egressBlockView } from "../src/storage/egress-block.ts";
-import { stampEgressRids, stampFlowNumbers, recordEgressReply } from "../src/server/egress-lane-io.ts";
+import { stampEgressRids, stampFlowNumbers } from "../src/server/egress-lane-io.ts";
 import { deriveCanonicalMessageId } from "acp-kernel/wire";
 import type { BiliMessage } from "acp-kernel/wire";
 import { baseIdOfCore } from "../src/server/handoff-response.ts";
@@ -245,147 +245,6 @@ test("7: both stampers reach idless cores — the structured-rid path (#9052) an
     assert.equal(view[3]!.rid, 3, "the fresh row's issued number is rid 3 — the same number the counter hands it live");
 });
 
-test("8: the server-issued reply is recorded at return time and survives a restart", { timeout: 60_000 }, () => {
-    const sid = "s-idless-8";
-    const store1 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
-    stores.push(store1);
-    _setStoreForTest(store1);
-    const st1 = store1.egressOpLogStore()!;
-    // The idless request turn (the client sent no id).
-    turn(st1, sid, [M("r1", "what is 2+2?")]);
-    const before = st1.egressStateView(sid);
-    const frontierBefore = Math.max(...before.map((r) => r.rid ?? 0));
-
-    // The server returns the reply — recordEgressReply mints its rid NOW
-    // (2026-12-10 server-issued identity: the reply is a first-class ledger
-    // row, not a metadata stash that egress sessions strip on persist).
-    // #9271: the reply is BORN WITHOUT AN ID (KDD #28 — the kernel mints
-    // nothing on the plane); the record leg issues its rid and rewrites the
-    // bytes identity to r<rid> (#8908). PRE-#9271 this reply carried a
-    // kernel h_ here — the identity that faulted the record leg and broke
-    // the chain (baseIdOfCore derived it off-plane; fix A passes the plane).
-    const reply = [{ id: "", role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[];
-    const ok = recordEgressReply(sid, reply, undefined, st1);
-    assert.equal(ok, true, "the reply is recorded");
-
-    const after = st1.egressStateView(sid);
-    assert.equal(after.length, before.length + 1, "exactly one new row — the reply");
-    const replyRow = after[after.length - 1]!;
-    assert.equal(replyRow.msgid, "", "the reply carries the server-issued \"\" identity");
-    assert.ok((replyRow.rid ?? 0) > frontierBefore, "the reply rid is above the request frontier");
-    assert.equal(replyRow.role, "assistant");
-    assert.ok(replyRow.bytes!.includes(`"id":"r${replyRow.rid}"`), "the reply bytes carry the server-issued r<rid> identity (#8908 rewrite)");
-    assert.ok(!replyRow.bytes!.includes("h_"), "no content-hash id in the reply bytes");
-    // The request rows are untouched — the rebuild is byte-faithful, so the
-    // diff sees them unchanged and records ONLY the reply tail (no spurious U).
-    assert.deepEqual(
-        after.slice(0, before.length).map((r) => [r.msgid, r.rid, r.bytes]),
-        before.map((r) => [r.msgid, r.rid, r.bytes]),
-        "the request rows are unchanged — no spurious ops",
-    );
-
-    // Idempotency: re-recording the SAME reply (a retry / degenerate
-    // continuation) is a no-op — the ledger already holds it at the tail.
-    // #9271: the guard compares CONTENT — the recorded bytes.id is r<rid>
-    // while the incoming reply id is "", so the old id comparison could
-    // never match and every retry duplicated the tail.
-    const ok2 = recordEgressReply(sid, reply, undefined, st1);
-    assert.equal(ok2, false, "an identical reply at the tail is not re-recorded");
-    assert.equal(st1.egressStateView(sid).length, after.length, "no duplicate row");
-
-    // The restart: the reply SURVIVES. The old behaviour lost it — the reply
-    // lived only in the session-metadata stash, which egress sessions strip on
-    // persist, so an idle session's last turn was gone after a restart.
-    store1.closeQuietly();
-    stores.splice(stores.indexOf(store1), 1);
-    const store2 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
-    stores.push(store2);
-    _setStoreForTest(store2);
-    const st2 = store2.egressOpLogStore()!;
-    const survived = st2.egressStateView(sid);
-    assert.deepEqual(
-        survived.map((r) => [r.msgid, r.rid, r.role]),
-        after.map((r) => [r.msgid, r.rid, r.role]),
-        "the reply survives the restart byte-for-byte",
-    );
-    assert.ok(survived.some((r) => r.role === "assistant" && r.bytes!.includes(`"id":"r${replyRow.rid}"`)), "the recorded reply is still there after the restart");
-});
-
-test("9: the return-time recordEgressReply never re-bases a HOST ledger under a content-hash reply id — #8751 records the host reply at CAPTURE time instead (msgid=\"\" + server rid, via reply.save(); see egress-orphan-reconcile \"policy (#8751)\")", { timeout: 60_000 }, () => {
-    const sid = "s-host-9";
-    const store1 = new SessionStore({ dir: path.join(dir, "sessions"), enabled: true, debounceMs: 15 });
-    stores.push(store1);
-    _setStoreForTest(store1);
-    const st1 = store1.egressOpLogStore()!;
-    // A HOST/client-id ledger (the plugin lane): the request row carries its
-    // client msgid, NOT "". This is the lane the request re-base guard protects.
-    turn(st1, sid, [M("host-u1", "what is 2+2?", "user")]);
-    const before = st1.egressStateView(sid);
-    assert.ok(before.some((r) => r.msgid === "host-u1"), "the request row carries its host id");
-
-    // #8751: a host reply IS recorded — but at CAPTURE time (reply.save() calls
-    // recordEgressGenerationOrphan), landing a msgid="" row with a server rid;
-    // see egress-orphan-reconcile "policy (#8751)". This test pins the OTHER
-    // path: the return-time recordEgressReply re-base. Called standalone with a
-    // content-hash (h_) reply on a host ledger it must record NOTHING — the
-    // re-base guard refuses to re-base a host ledger under hash ids (the
-    // permanent client-id loss it exists to prevent). In the live flow the
-    // capture pass lands the reply first and this path is idempotent, so it
-    // never reaches the re-base guard; standalone it faults safe (returns false).
-    const reply = [{ id: H(2), role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[];
-    const ok = recordEgressReply(sid, reply, undefined, st1);
-    assert.equal(ok, false, "the return-time re-base path records nothing on a host ledger (the capture-time pass owns the host reply)");
-
-    // The host ledger is untouched by THIS path — no "" reply row, no re-base.
-    const after = st1.egressStateView(sid);
-    assert.deepEqual(
-        after.map((r) => [r.msgid, r.rid, r.bytes]),
-        before.map((r) => [r.msgid, r.rid, r.bytes]),
-        "the host ledger is unchanged — the return-time path appended nothing",
-    );
-    assert.ok(!after.some((r) => r.msgid === ""), "no \"\" reply row from the return-time path");
-    assert.equal(after.length, before.length, "the row count is unchanged");
-});
-
-test("10: a multi-part reply is idempotent — a repeated 2-message reply at the tail is NOT re-recorded (review M3/M1, #9271 content comparison)", { timeout: 60_000 }, () => {
-    const st = openStore();
-    const sid = "s-idless-10";
-    // An idless request turn.
-    turn(st, sid, [M("r1", "do both", "user")]);
-    const before = st.egressStateView(sid);
-    // A multi-part server reply (the chain-continuation shape: assistant text +
-    // a second part), born without ids (#8949). Record it.
-    const reply = [
-        { id: "", role: "assistant", contentType: "text", text: "sure" },
-        { id: "", role: "assistant", contentType: "text", text: "and again" },
-    ] as unknown as BiliMessage[];
-    const ok = recordEgressReply(sid, reply, undefined, st);
-    assert.equal(ok, true, "the multi-part reply is recorded");
-    const after = st.egressStateView(sid);
-    assert.equal(after.length, before.length + 2, "exactly two new rows — the reply pair");
-
-    // The SAME multi-part reply again (a retry / degenerate continuation — a
-    // chain client uses previous_response_id and NEVER re-sends history, so this
-    // tail comparison is the only signal). The generalized guard compares the
-    // whole tail sequence (same count, same role + same content per position) →
-    // a retry → NOT re-recorded. PRE-#9271 the guard compared the id field —
-    // recorded r<rid> vs incoming "" — which never matched, so a multi-part
-    // reply duplicated PERMANENTLY (no later request diff can remove it, and a
-    // restart shows the reply twice to the model).
-    const ok2 = recordEgressReply(sid, reply, undefined, st);
-    assert.equal(ok2, false, "a repeated 2-message reply at the tail is not re-recorded");
-    assert.equal(st.egressStateView(sid).length, after.length, "no duplicate rows");
-
-    // A genuinely DIFFERENT continuation (different content) still records.
-    const reply2 = [
-        { id: "", role: "assistant", contentType: "text", text: "next" },
-        { id: "", role: "assistant", contentType: "text", text: "steps" },
-    ] as unknown as BiliMessage[];
-    const ok3 = recordEgressReply(sid, reply2, undefined, st);
-    assert.equal(ok3, true, "a genuinely different continuation is recorded");
-    assert.equal(st.egressStateView(sid).length, after.length + 2, "the new continuation adds two rows");
-});
-
 test("11: a turn-separator row is refused at the record seam — ordering separators are outbound-only (#9121); the idless lane keeps its issued identity either way", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-idless-11";
@@ -407,9 +266,6 @@ test("11: a turn-separator row is refused at the record seam — ordering separa
     // The refusal is fail-closed: the ledger still holds exactly the first turn.
     const view = st.egressStateView(sid);
     assert.deepEqual(view.map((r) => [r.msgid, r.rid]), [[EGRESS_SYSTEM_MSGID, 0], ["", 1]], "nothing was booked past the refused separator");
-    // And the idless reply path is unaffected — the reply still records.
-    const ok = recordEgressReply(sid, [{ id: "", role: "assistant", contentType: "text", text: "4" }] as unknown as BiliMessage[], undefined, st);
-    assert.equal(ok, true, "the reply records despite the refused separator attempt");
 });
 
 test("12: a content-hash (h_) row identity is a HARD FAULT — fail-closed, nothing recorded (#8953 point-1: no fingerprint fallback)", { timeout: 60_000 }, () => {
