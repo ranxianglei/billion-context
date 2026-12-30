@@ -42,6 +42,7 @@ import { _resetPluginStateForTest, resolveConversation } from "../src/plugin.ts"
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 process.env.NODE_ENV = "test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-issue6884-"));
@@ -176,12 +177,19 @@ test("a declared pi conversation keys the raw id across system drift (one sessio
     try {
         const base = [{ role: "user", content: "hello" }, { role: "assistant", content: "hi" }];
         // turn 1: pre-#6884 install shape (undeclared).
-        await h.piSend("pi5", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: "MAIN OPERATING SYSTEM" }, ...base] });
+        const t1 = await h.piSend("pi5", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: "MAIN OPERATING SYSTEM" }, ...base] });
+        assert.equal(t1.status, 200);
+        // #9732: the full-history path is retired — turn 2 keeps the proxy's
+        // own turn-1 reply (stamps and all) as the fork point and appends the
+        // delta after it. The drifted system text still rides the body ahead
+        // of the fork, which is what the raw-key assertions below watch.
+        const reply1 = clientReplyFromProxy("openai", JSON.stringify(t1.body), false);
+        assert.ok(reply1 !== null, "turn-1 reply must carry a model message to fork on");
         // turn 2: upgraded plugin declares the sentinel, and its system text
         // drifted (pi version bump / AGENTS.md edit) with history-disjoint
         // content. pi is not in any persona-split registry, so the raw id IS
         // the identity: one session, no fork, blocks never orphan.
-        const r = await h.piSend("pi5", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: "MAIN OPERATING SYSTEM (v2 instructions)" }, { role: "user", content: "completely different fresh context" }, { role: "user", content: "keep going" }] }, "conversation");
+        const r = await h.piSend("pi5", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: "MAIN OPERATING SYSTEM (v2 instructions)" }, reply1, { role: "user", content: "completely different fresh context" }, { role: "user", content: "keep going" }] }, "conversation");
         assert.equal(r.status, 200);
         assert.equal(resolveConversation("pi5").session?.stats.requests ?? 0, 2, "both turns live on the raw session");
         assert.deepEqual(await h.subSessions("pi5"), [], "no |sub: lane off declared pi traffic");
