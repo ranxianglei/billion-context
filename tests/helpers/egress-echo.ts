@@ -25,7 +25,7 @@ export type EchoWire = "openai" | "anthropic" | "responses" | "google";
 type Json = Record<string, unknown>;
 
 /** Every `data:` payload of an SSE body, JSON-parsed (non-JSON lines skipped). */
-export function sseJson(text: string): Json[] {
+function sseJson(text: string): Json[] {
     const out: Json[] = [];
     for (const block of text.split(/\r?\n\r?\n/)) {
         for (const line of block.split(/\r?\n/)) {
@@ -137,10 +137,4 @@ export function clientReplyFromProxy(wire: EchoWire, body: string, stream: boole
         if (candidates !== undefined) all.push(...parts(candidates[0]));
     }
     return all.length > 0 ? all : null;
-}
-
-/** True when the element carries the proxy's stamps (plane ON); false when plain. */
-export function isStampedReply(element: unknown): boolean {
-    const text = JSON.stringify(element);
-    return text.includes('dir="res"') || text.includes("bili-anchor");
 }
