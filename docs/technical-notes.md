@@ -209,7 +209,12 @@ history, and preflight blocks have no tool call at all — so the kernel's
 system message at index 0, so `systemToUser` (`src/util.ts`) re-voices it as a
 `user` message, leaving it at its anchor position. This keeps the head system
 message (the prefix-cache anchor) byte-stable across compress turns, so a new
-block does not invalidate the whole-conversation prefix.
+block does not invalidate the whole-conversation prefix. The same split governs
+the `egress_flow` ledger: a plugin-mode fold books NO `acp_summary` carrier row
+— the compress call pair the client re-sents is the summary's record there, and
+booking a carrier as well would record the same summary twice (#9740, owner
+ruling 2026-12-30) — while proxy-mode folds keep booking the carrier row,
+because there the call is ephemeral or absent.
 
 **Why `user`, not `system` or a forged tool call.** A mid-stream `system`
 message is what SGLang rejects (#377). A forged `compress` tool call would be

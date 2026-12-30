@@ -235,6 +235,16 @@ export function bookEgressCompressFold(args: {
     // captured call is the sole carrier); once that row is retired (a
     // later fold's D-run / hide-consumed), the summary is lost on the
     // wire — the block ledger still retains it for decompress.
+    // Invariant (review B-3, hardening note): on this channel `inserted`
+    // carries carriers ONLY — the fold pipeline's sole non-carrier insertion
+    // source is remint's h_ content-hash renumbering
+    // (kernel/src/instance-reid.ts), and egressOpLogSource never admits h_
+    // ids — so the filter drops whole chains and cannot leave a survivor
+    // pointing at a filtered id. Should a future change admit non-carrier
+    // insertions here, their afterId must be rewired through the filtered
+    // carriers first; until then a dangling afterId stays a loud
+    // EgressIdentityFaultError rather than being silently spliced — a broken
+    // invariant should surface, not be absorbed.
     const foldInserted = args.skipCarrierBooking === true
         ? foldDelta.inserted.filter((ins) => !isFoldCarrierId(ins.message.id))
         : foldDelta.inserted;

@@ -236,6 +236,9 @@ test("#9740 behavior: the plugin-channel booking lands NO carrier row — D-run 
     const a = pluginSetup("s-9740-plugin");
     const beforeContent = a.st.egressStateView(a.sid).filter((r) => r.type !== "system").length;
     assert.equal(beforeContent, 10, "ten content rows recorded before the fold");
+    // Non-vacuity (review B-4): the fold under test must actually produce a
+    // carrier — otherwise "no carrier row booked" would prove nothing.
+    assert.ok(a.fold!.inserted.some((i) => i.message.id.startsWith("acp_summary_")), "the fold under test must produce a carrier for the filter to be meaningful");
     const receiptA = bookEgressCompressFold({
         session: a.session,
         foldSrc: a.foldSrc,
