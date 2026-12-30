@@ -407,6 +407,11 @@ export type CompressSettings = {
      *  log cannot pin un-reclaimable context. Unset = byte-identical legacy
      *  behavior. See issue #8432. */
     turnAligned?: boolean;
+    /** #9753 turn-aligned RECOMMENDATION strategy (kernel `recommendStrategy`,
+     *  opt-in, default "message-range"). "turn" selects the TurnStrategy:
+     *  turn-aligned fold ranges (consecutive turns grouped by pressure) + the
+     *  TURN-MODE COMPRESSION nudge preamble. Implies turnAligned. #9753. */
+    recommendStrategy?: "message-range" | "turn";
     /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
      *  ranges are skipped. English/code averages ~4 chars per token, CJK
      *  ~1-2 chars per token, so the same number is ~4× more permissive for
@@ -2654,7 +2659,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
     "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
-    "preserveRecentMessages", "preserveRecentTokens", "turnAligned",
+    "preserveRecentMessages", "preserveRecentTokens", "turnAligned", "recommendStrategy",
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
@@ -3547,6 +3552,12 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("turnAligned" in obj) {
         if (typeof obj.turnAligned !== "boolean") ok = false;
         else out.turnAligned = obj.turnAligned;
+    }
+    // #9753: turn-aligned recommendation strategy — "message-range" (default)
+    // or "turn". Unknown value = config error, not a silent drop.
+    if ("recommendStrategy" in obj) {
+        if (obj.recommendStrategy !== "message-range" && obj.recommendStrategy !== "turn") ok = false;
+        else out.recommendStrategy = obj.recommendStrategy;
     }
     // #3211: an explicit 0 is meaningful (legacy any-pending), so validate
     // >= 0 instead of takeNumber's plain finite check.

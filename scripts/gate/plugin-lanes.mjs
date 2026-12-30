@@ -314,6 +314,15 @@ const NUDGE_WIRE_RE = /efficiency nudge to compress early|Context limit reached 
 // (the anchor-protection promise at the wire, not just in kernel unit tests).
 // The probe is the fixed prefix of t1Prompt; t2/t3/t4 prompts never contain it.
 const TURN_ALIGNED = String(process.env.GATE_TURN_ALIGNED || "") === "1";
+// #9753 turn-STRATEGY folding (GATE_TURN_STRATEGY=1): the NEW TurnStrategy
+// (compress.recommendStrategy:"turn") groups consecutive turns into one fold
+// range and renders the TURN-MODE COMPRESSION preamble into the nudge. It
+// implies turnAligned (TurnStrategy needs anchors). Analogous to GATE_TURN_ALIGNED
+// (#8432), which turns on anchor protection with the traditional message-range
+// strategy. Injected via writeWindow's bili.json compress block, which every
+// lane (native plugin lanes included) reads for compress config.
+const TURN_STRATEGY = String(process.env.GATE_TURN_STRATEGY || "") === "1";
+const TURN_MODE_WIRE_RE = /TURN-MODE COMPRESSION/;
 const TURN_NOTE_WIRE_RE = /Turn-aligned mode is ON/;
 const TURN_ANCHOR_WIRE_PROBE = "Read corpus.md in your cwd fully";
 // Recall must be a REAL answer: the full deterministic codeword on a TITLE line.
@@ -423,7 +432,7 @@ async function setupLane(agent, recipe) {
           ),
         },
       },
-      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
+      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED || TURN_STRATEGY ? { turnAligned: true } : {}), ...(TURN_STRATEGY ? { recommendStrategy: "turn" } : {}) },
       ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
@@ -1060,6 +1069,16 @@ async function runLane(agent, recipe) {
     const anchorSeen = tail.some((r) => JSON.stringify(r.body || {}).includes(TURN_ANCHOR_WIRE_PROBE));
     record(agent, "turn anchor verbatim on post-fold wire", anchorSeen,
       anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — anchor protection not visible at the wire`);
+  }
+
+  // #9753 turn-STRATEGY (GATE_TURN_STRATEGY=1): the TURN-MODE COMPRESSION preamble
+  // must ride the wire nudge — the kernel renders it into the nudge when
+  // turn-aligned folding is on (renderNudgeText, gated on decision.turnAligned).
+  // Vacuous with no wire nudge; the hard nudge-delivery assertion above owns that.
+  if (TURN_STRATEGY) {
+    const preambleOnWire = reqs.some((r) => TURN_MODE_WIRE_RE.test(JSON.stringify(r.body || {})));
+    record(agent, "turn-mode preamble rides the wire nudge", !wireNudge || preambleOnWire,
+      wireNudge ? (preambleOnWire ? "wire:nudge+preamble" : "wire:nudge-seen-but-preamble-MISSING (#9753 TURN-MODE COMPRESSION not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
   }
 
   const noise = logUnknownTools(biliLog, 3);

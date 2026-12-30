@@ -87,6 +87,7 @@ export function mergeCompress(
         preserveRecentMessages: pick("preserveRecentMessages"),
         preserveRecentTokens: pick("preserveRecentTokens"),
         turnAligned: pick("turnAligned"),
+        recommendStrategy: pick("recommendStrategy"),
         minCompressRangeChars: rangeOf(model) ?? rangeOf(provider) ?? rangeOf(global),
         maxSummaryLength: pick("maxSummaryLength"),
         minSummaryLength: pick("minSummaryLength"),
@@ -401,6 +402,7 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // #8432: turn-aligned folding — top-level kernel Config field (opt-in,
         // off unless explicitly set; an explicit false at a deeper level disables).
         turnAligned: s.turnAligned ?? base.turnAligned,
+        recommendStrategy: s.recommendStrategy ?? base.recommendStrategy,
         compress: {
             ...base.compress,
             minCompressRange: s.minCompressRangeChars ?? s.minCompressRange ?? base.compress.minCompressRange,
