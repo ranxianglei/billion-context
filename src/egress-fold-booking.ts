@@ -165,9 +165,9 @@ export function bookEgressCompressFold(args: {
     if (!foldStore || !foldSrc || foldSrc.length === 0) {
         // #9501 review nit: a fold that created blocks but found no flow to book
         // against is abnormal for an egress-authority session (the authority
-        // stamp implies a flow). The fold stays committed but UNBOOKED, so make
-        // the skip visible instead of silent (rule 0); the receipt returns
-        // unchanged.
+        // stamp implies a flow). The fold is committed HERE (below) but left
+        // UNBOOKED, so make the skip visible instead of silent (rule 0); the
+        // receipt returns unchanged.
         // #9725: this skip is the ONE path that commits without booking — the
         // caller's pre-booking commit is gated off for every call that reaches
         // this function, so commit the caller's post-fold state here (the
