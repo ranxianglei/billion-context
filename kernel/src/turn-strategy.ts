@@ -7,9 +7,14 @@
  *
  *   - A turn starts at a turn ANCHOR (classifyTurnMessages: the user message
  *     whose nearest visible predecessor is assistant/system/reasoning or none).
- *   - Consecutive SMALL turns are grouped into one fold range (accumulated to
- *     the pressure target config.compress.minCompressRange; <=0 => one range).
- *   - Each fold range STARTS at its turn's anchor and spans the turn content.
+ *   - Turns are chunked by a PRESSURE value (RecommendInput.pressureTarget,
+ *     passed by the caller / nudge; falls back to config.compress.minCompressRange):
+ *     consecutive SMALL turns accumulate into one block; a turn LARGER than the
+ *     pressure is split into multiple blocks. "Group several turns" and "split one
+ *     big turn" are the SAME accumulation path — no special-casing. target <= 0 =>
+ *     all turns into one range. The tail is always emitted.
+ *   - Each fold range STARTS at its first message: an anchor start makes #3953
+ *     CARVE the anchor (the user message stays visible); a content start folds.
  *
  * Why the range starts at the anchor (the decisive mechanism):
  *   At apply, #3953 (unit-projection.ts:414) truncates a fold at the first
@@ -81,45 +86,84 @@ export class TurnStrategy implements RecommendStrategy {
       .sort((a, b) => a - b);
     if (anchorIdx.length === 0) return emptyProposal();
 
-    // Group consecutive turns into fold ranges. A group's range STARTS at the
-    // group's first anchor — that is what makes #3953 CARVE every anchor in the
-    // group (keeping the N user messages visible) instead of truncating at the
-    // first interior one (see the file header). Small consecutive turns
-    // accumulate into one range; a range is emitted once its accumulated chars
-    // reach the pressure target (config.compress.minCompressRange) or at the
-    // last turn. target <= 0 => group ALL consecutive turns into one range (the
-    // "N turns -> 1 summary" shape). The final partial group is always emitted.
-    //
-    // v1 groups explicitly here instead of via mergeRangesToThreshold, which
-    // DROPS still-sub-threshold trailing segments; nudge-pressure-driven sizing
-    // is future tuning.
-    const target = config.compress.minCompressRange;
-    const turnRanges: CompressibleRange[] = [];
-    let groupStart = anchorIdx[0]!;
-    let groupChars = 0;
+    // Compute the turns from the anchors: turn k spans [anchorIdx[k],
+    // anchorIdx[k+1]-1] (the last turn runs to the end of the array).
+    const turns: { start: number; end: number; chars: number }[] = [];
     for (let k = 0; k < anchorIdx.length; k++) {
-      const turnStart = anchorIdx[k]!;
-      const turnEnd =
+      const start = anchorIdx[k]!;
+      const end =
         k + 1 < anchorIdx.length ? anchorIdx[k + 1]! - 1 : messages.length - 1;
-      for (let i = turnStart; i <= turnEnd; i++) {
-        groupChars += messages[i]?.text?.length ?? 0;
-      }
-      const isLast = k === anchorIdx.length - 1;
-      const reachedTarget = target > 0 && groupChars >= target;
-      if (reachedTarget || isLast) {
-        const range = buildSpanRange(
-          messages,
-          groupStart,
-          turnEnd,
-          state,
-          countTokens,
-        );
-        if (range) turnRanges.push(range);
-        if (!isLast) {
-          groupStart = anchorIdx[k + 1]!;
-          groupChars = 0;
+      let chars = 0;
+      for (let i = start; i <= end; i++) chars += messages[i]?.text?.length ?? 0;
+      turns.push({ start, end, chars });
+    }
+    if (turns.length === 0) return emptyProposal();
+
+    // Pressure-driven chunking — ONE code path, no special-casing. `target` is
+    // the pressure value the caller (nudge / host) passes in (falls back to
+    // config.compress.minCompressRange): the target size per block. Consecutive
+    // SMALL turns accumulate into one block; a turn LARGER than the pressure is
+    // split into multiple blocks. "Group several turns" and "split one big turn"
+    // are the same accumulation (user: the two are 融洽的, 没有矛盾和边界).
+    // Each group's range STARTS at its first message: when that message is a
+    // turn anchor, #3953 CARVES the anchor (the user message stays visible)
+    // instead of truncating at it (see the file header); a content-start range
+    // folds. target <= 0 => the degenerate "all turns into one range" shape.
+    // The tail is always emitted (不够推荐的末尾就是一组).
+    const target = input.pressureTarget ?? config.compress.minCompressRange;
+    const turnRanges: CompressibleRange[] = [];
+    if (target <= 0) {
+      const r = buildSpanRange(
+        messages,
+        turns[0]!.start,
+        turns[turns.length - 1]!.end,
+        state,
+        countTokens,
+      );
+      if (r) turnRanges.push(r);
+    } else {
+      let pendingStart: number | null = null;
+      let pendingEnd = -1;
+      let pendingChars = 0;
+      const flush = (): void => {
+        if (pendingStart !== null) {
+          const r = buildSpanRange(
+            messages,
+            pendingStart,
+            pendingEnd,
+            state,
+            countTokens,
+          );
+          if (r) turnRanges.push(r);
+        }
+        pendingStart = null;
+        pendingEnd = -1;
+        pendingChars = 0;
+      };
+      for (const t of turns) {
+        if (t.chars > target) {
+          // Oversized turn: emit the accumulated small turns first, then split
+          // this turn into ~target-sized pieces (the first piece keeps the
+          // anchor; the rest are pure content).
+          flush();
+          for (const r of splitTurnRange(
+            messages,
+            t.start,
+            t.end,
+            target,
+            state,
+            countTokens,
+          )) {
+            turnRanges.push(r);
+          }
+        } else {
+          if (pendingStart === null) pendingStart = t.start;
+          pendingEnd = t.end;
+          pendingChars += t.chars;
+          if (pendingChars >= target) flush();
         }
       }
+      flush();
     }
     if (turnRanges.length === 0) return emptyProposal();
     const contextRanges: ContextRanges = {
@@ -204,4 +248,39 @@ function buildSpanRange(
     textPct: 100 - toolPct,
     userMsgs,
   };
+}
+
+/**
+ * Split one oversized turn [start..end] into ~target-sized sub-ranges. The
+ * first sub-range starts at `start` (the turn's anchor, so #3953 carves it and
+ * the user message stays visible); subsequent sub-ranges are pure content. Cuts
+ * at a message boundary once the accumulated chars reach the target (a single
+ * message larger than the target cannot be split further — it makes its piece
+ * oversized, which is the best available). The leftover tail is always emitted.
+ */
+function splitTurnRange(
+  messages: readonly CoreMessage[],
+  start: number,
+  end: number,
+  target: number,
+  state: CompressionState,
+  countTokens: CountTokensFn,
+): CompressibleRange[] {
+  const ranges: CompressibleRange[] = [];
+  let subStart = start;
+  let subChars = 0;
+  for (let i = start; i <= end; i++) {
+    subChars += messages[i]?.text?.length ?? 0;
+    if (subChars >= target) {
+      const r = buildSpanRange(messages, subStart, i, state, countTokens);
+      if (r) ranges.push(r);
+      subStart = i + 1;
+      subChars = 0;
+    }
+  }
+  if (subStart <= end) {
+    const r = buildSpanRange(messages, subStart, end, state, countTokens);
+    if (r) ranges.push(r);
+  }
+  return ranges;
 }

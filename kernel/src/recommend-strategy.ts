@@ -79,6 +79,15 @@ export interface RecommendInput {
   screenSource?: CoreMessage[];
   /** #7791 budgeted warn sink. Omitted = screenRecommendedUnits' console leg. */
   warn?: WarnSink;
+  /**
+   * #9753: the pressure value the caller (nudge / host) passes in — the target
+   * size per recommended block. TurnStrategy chunks turn-aligned content up to
+   * this size; a turn LARGER than it is split into multiple blocks through the
+   * same accumulation path (group-several-turns and split-one-big-turn are one
+   * code path). Optional — strategies fall back to a config value when unset.
+   * MessageRangeStrategy ignores it.
+   */
+  pressureTarget?: number;
 }
 
 export interface RecommendProposal {
