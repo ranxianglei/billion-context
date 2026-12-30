@@ -126,17 +126,20 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
  * (rule 0 — the fold is already committed in session.state, so the error must
  * be loud, never swallowed into a warn).
  *
- * #9706 (the window rule 0 does NOT close): this function commits
- * (`session.state = foldDelta.state`) BEFORE the ledger write below — and the
- * applyRanges caller commits even earlier (src/stream.ts, every session) — so
- * a booking fault leaves "folded in memory / unfolded in the ledger": the 500
- * is loud, and a restart rebuilds state from the ledger (the fold is lost,
+ * #9706 (the window rule 0 does NOT close): the applyRanges caller commits
+ * the post-fold state (`ctx.session.state = res.state`, src/stream.ts, every
+ * session) BEFORE calling this function — so when the ledger write below
+ * throws, the session is already "folded in memory": the 500 surfaces the
+ * fault, and a restart rebuilds state from the ledger (the fold is lost,
  * the context back to unfolded). Narrow (faults are rare: CAS races,
- * invariant throws), self-healing, no permanent corruption. The loud throw
- * makes the fault VISIBLE, not divergence-free. Reordering the commit alone
- * would not close the window while the caller commits first; deferring the
- * caller's commit interacts with the #2748 prefix-cache re-pay and every
- * reader of the committed state — it needs its own design.
+ * invariant throws), self-healing, no permanent corruption — the loud throw
+ * makes the fault VISIBLE, not divergence-free. The record-before-commit
+ * ordering below (#9689 goal ⑥) keeps THIS function internally consistent
+ * (a record fault means its own commit never runs), but it cannot undo the
+ * caller's earlier commit — that outer commit is the window's remaining
+ * cause. Deferring it end-to-end interacts with the #2748 prefix-cache
+ * re-pay and every reader of the committed state between commit and
+ * booking — it needs its own design.
  */
 export function bookEgressCompressFold(args: {
     session: Session;
@@ -264,9 +267,13 @@ export function bookEgressCompressFold(args: {
     });
     // #9689 goal ⑥ (record-before-commit): the ledger write above SUCCEEDED —
     // only now commit the in-memory state. Had recordEgressFoldDelta thrown,
-    // session.state would still be PRE-fold, so "state folded / ledger not
-    // folded" divergence (the #9682 amplifier) is impossible. The commit is a
-    // plain assignment that cannot fail, so "booked => committed" holds.
+    // THIS function's commit would not run, and the commit is a plain
+    // assignment that cannot fail — so "booked => committed" holds and the
+    // function never commits a fold the ledger rejected. It does NOT make
+    // divergence impossible end-to-end: the applyRanges caller commits the
+    // post-fold state before calling this function (see #9706), so a record
+    // fault still leaves the session folded with an unfolded ledger until a
+    // restart rebuilds it — narrow, self-healing.
     session.state = foldDelta.state;
     // #9635/#2627 belt-and-suspenders: the declaration's state snapshot is
     // taken AFTER the #2627 turn-sep scrub — the finalize hook scrubs inside

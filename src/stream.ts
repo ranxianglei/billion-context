@@ -1742,8 +1742,10 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // from the ledger (the fold is lost; self-healing). Deliberate: this
         // assignment is the act that rewrites the context prefix and re-pays
         // the prefix cache (#2748), and the downstream machinery below reads
-        // or writes the committed state. Full rationale at the booking site's
-        // rule-0 note.
+        // or writes the committed state. Since #9701 the booking function
+        // itself records before its own commit — but that internal ordering
+        // cannot undo THIS commit, which is now the window's only remaining
+        // cause. Full rationale at the booking site's rule-0 note.
         // #2627 turn-sep coverage scrub now runs inside finalizeFoldState ABOVE
         // the commit, so the committed state — and the subagent mirroring below —
         // already sees clean coverage. (Moved by #9635 so the fold booking, which
@@ -2175,13 +2177,18 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // context is back to unfolded. Narrow (booking faults are rare: CAS
         // races, invariant throws), loud, self-healing — no permanent
         // corruption. Closing the window (deferring the commit until the
-        // booking succeeds) is not a simple move: subagent mirroring,
-        // postCompressTail, and the booking's own record inputs (block
-        // ledger, truncation rids, rid floor) read the committed state;
+        // booking succeeds) is not a simple move: everything between this
+        // commit and the booking call consumes the committed state —
         // block-content caching writes the session's blockContents against
         // the fold view (res.state — the committed object only once the
-        // assignment lands); and the commit IS the act that re-pays the
-        // prefix cache (#2748) — it needs its own design.
+        // assignment lands), subagent mirroring and postCompressTail read
+        // it, and the commit IS the act that re-pays the prefix cache
+        // (#2748). The booking's own record inputs already read the
+        // declaration snapshot (foldDelta.state) and the function commits
+        // it only after the ledger write succeeds (#9689 goal ⑥) — the
+        // function side is record-before-commit; the machinery in between
+        // is not. Deferring changes every one of their inputs — it needs
+        // its own design.
         //
         // #9501 review (handoff-response.ts CAS interaction — accepted tradeoff):
         // booking here advances the op-log seq MID-TURN, so the turn's deferred
