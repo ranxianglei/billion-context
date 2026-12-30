@@ -166,6 +166,7 @@ RUN+=(-e MODEL1_BASE_URL="$M1_URL" -e MODEL1_MODEL="$M1_MODEL" -e MODEL1_API_KEY
   -e GATE_TURN_ALIGNED="${GATE_TURN_ALIGNED:-}" \
   -e GATE_TURN_STRATEGY="${GATE_TURN_STRATEGY:-}" \
   -e GATE_ENVELOPE_DEBUG="${GATE_ENVELOPE_DEBUG:-}" \
+  -e VDC_PORT="${VDC_PORT:-4874}" \
   -v bili-gate-npm-cache:/root/.npm \
   -v "$OUT_DIR:/work" \
   -e GATE_REV="$REV" -e GATE_SKIP="$SKIP" -e GATE_KEEP="$KEEP" \
