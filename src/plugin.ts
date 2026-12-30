@@ -3048,6 +3048,12 @@ export async function handlePluginTool(
                     // its pre-record hash-id rows stay unattested).
                     return src;
                 })(),
+                // #9740: plugin-channel fold — the native compress call+result
+                // pair rides the client's resent history and carries the
+                // summary (prune #4311); booking an acp_summary carrier row as
+                // well would record the same summary twice in the flow. Owner
+                // ruling 2026-12-30: only proxy-mode folds book carriers.
+                skipCarrierBooking: true,
                 session,
                 log: (m) => deps.log("info", `[${session.id}] [plugin] ${m}`),
             }, callId, undefined, deps.signal);

@@ -240,6 +240,12 @@ export interface LoopCtx {
     messages: CoreMessage[];
     /** View handed to applyCompression (see RewriteCtx.compressMessages). */
     compressMessages?: CoreMessage[];
+    /** #9740: plugin-channel fold marker — see RewriteCtx.skipCarrierBooking.
+     *  Set by the plugin tool handler (handlePluginTool); the compress path
+     *  then filters the fold's acp_summary carrier rows out of the egress
+     *  booking (the compress pair in the client's history carries the
+     *  summary). */
+    skipCarrierBooking?: boolean;
     session: Session;
     reply?: HandoffReply;
     log: (msg: string) => void;
