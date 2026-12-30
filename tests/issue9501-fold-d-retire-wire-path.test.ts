@@ -39,6 +39,7 @@ import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap 
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { EgressConcurrentWriteError } from "../src/storage/egress-state.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { applyRanges } from "../src/stream.ts";
@@ -190,12 +191,14 @@ test("#9501 rule 0: a fold-booking fault propagates loudly (the relay/plugin sur
 
         // Fail the fold's single-write path (appendEgressTurnBatch ->
         // egressAppendFold) — the seam a CAS rejection / a rejected block batch
-        // faults at. applyRanges commits the fold to session.state BEFORE
-        // booking, so a swallowed fault would leave a committed fold with no
-        // D-run (the #9501 divergence) AND report "refused" to the model AND arm
-        // the compress breaker on a server-side fault. The fix marks the fault
-        // and rethrows, so applyRanges must THROW — never return a refused
-        // receipt for an already-committed fold (rule 0).
+        // faults at. The fix marks the fault and rethrows, so applyRanges must
+        // THROW — never return a refused receipt (rule 0). #9725: the fold is
+        // no longer committed to session.state before booking (the pre-booking
+        // commit is gated off for egress folds), so the loud fault must ALSO
+        // leave session.state PRE-fold — memory and ledger agreeing on "not
+        // folded" — asserted below.
+        // #9725: snapshot the PRE-fold state — the fault path must not move it.
+        const preFoldState = structuredClone(session.state);
         const u = store.egressOpLogStore()!;
         type FoldStore = { egressAppendFold: unknown };
         const origAppendFold = (u as unknown as FoldStore).egressAppendFold;
@@ -207,6 +210,65 @@ test("#9501 rule 0: a fold-booking fault propagates loudly (the relay/plugin sur
                 () => applyRanges(parsed, ctx as never, { loopTracking: false }),
                 /simulated egress fold-booking fault/,
                 "a booking fault must propagate (applyRanges throws) — not be swallowed into an in-band refused receipt (rule 0)",
+            );
+            // #9725: the loud throw must NOT have folded memory — session.state
+            // stays PRE-fold, so a retry starts from a state consistent with
+            // the (unbooked) ledger: no two-plane divergence.
+            assert.deepStrictEqual(
+                session.state,
+                preFoldState,
+                "#9725: a booking fault must leave session.state PRE-fold (memory folded / ledger not is the divergence this fix retires)",
+            );
+        } finally {
+            (u as unknown as FoldStore).egressAppendFold = origAppendFold;
+        }
+    } finally {
+        await store.closeQuietly();
+    }
+});
+
+test("#9725: a CAS rejection during booking (the benign deferred-booking signal) ALSO leaves session.state PRE-fold — the fault window is error-class-agnostic", async () => {
+    const sid = "sess-9725-cas-fault";
+    const { store, kernel, config, session, foldSrc } = await setupRidFlow(sid);
+    try {
+        const parsed = parseCompressInput({
+            content: [
+                { startRef: "m00001", endRef: "m00005", summary: "S1 " + "S".repeat(100) },
+                { startRef: "m00006", endRef: "m00010", summary: "S2 " + "S".repeat(100) },
+                { startRef: "m00011", endRef: "m00015", summary: "S3 " + "S".repeat(100) },
+            ],
+        }, "call-9725-cas", { quiet: true });
+        const ctx = {
+            core: kernel,
+            config,
+            messages: foldSrc as never,
+            compressMessages: foldSrc as never,
+            session: session as never,
+            log: () => {},
+        };
+        // #9725: snapshot the PRE-fold state — the fault path must not move it.
+        const preFoldState = structuredClone(session.state);
+        const u = store.egressOpLogStore()!;
+        type FoldStore = { egressAppendFold: unknown };
+        const origAppendFold = (u as unknown as FoldStore).egressAppendFold;
+        // The CAS seam: recordEgressFoldDelta rethrows it VERBATIM (egress-record.ts
+        // deliberately does not mark it — "the benign deferred-booking signal, not
+        // a recording fault"). Same fault window as the generic test above,
+        // different error class: the #9725 assertion is identical — memory stays
+        // PRE-fold, both planes agree the fold did not happen.
+        (u as unknown as FoldStore).egressAppendFold = function () {
+            throw new EgressConcurrentWriteError(sid, 7, 9);
+        };
+        try {
+            assert.throws(
+                () => applyRanges(parsed, ctx as never, { loopTracking: false }),
+                /egress op log moved during the turn/,
+                "a CAS rejection must propagate (applyRanges throws) — not be swallowed into an in-band refused receipt (rule 0)",
+            );
+            assert.deepStrictEqual(
+                session.state,
+                preFoldState,
+                "#9725: a CAS fault must leave session.state PRE-fold (memory folded / ledger not is the divergence this fix retires)",
             );
         } finally {
             (u as unknown as FoldStore).egressAppendFold = origAppendFold;
