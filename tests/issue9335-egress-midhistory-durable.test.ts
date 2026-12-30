@@ -54,6 +54,13 @@ process.env.BILI_PERSIST_ZSTD = "0";
 const MODEL = "gpt-test";
 const MAIN_SYSTEM = "You are DeepSeek Harness, the main coding agent.";
 
+// #9675/#9633: the full-history path is retired. A warm resend carries the last
+// server-STAMPED reply as the fork point (echo) instead of re-bootstrapping the
+// whole conversation. Keyed per conversation; the warm replay below has NO new
+// tail, so the echo is the fork and the delta is empty — the durable baseline
+// stays in the canonical prefix the flow serves.
+const stampedReply = new Map<string, { content: string; sentLen: number }>();
+
 // #2447 workspace-instructions baseline (the durable AGENTS.md hard constraint).
 const RULE_MARKER = "$HOME/.agents/rules/web-access-rules/web-access-rules.md";
 const INSTR_MSG = `\x3csystem-reminder\x3e
@@ -219,8 +226,15 @@ test("#9335-1: recorded baseline bytes carry the recorder citation tag; the base
         const conv = "i9335-timing";
         const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/chat/completions`;
         const headers: Record<string, string> = { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv };
-        const post = (messages: Array<{ role: string; content: string }>) =>
-            fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, ...messages] }), signal: AbortSignal.timeout(60_000) });
+        const post = (messages: Array<{ role: string; content: string }>) => {
+            const full = [{ role: "system", content: MAIN_SYSTEM }, ...messages];
+            const echo = stampedReply.get(conv);
+            const sendMessages = echo && full.length >= echo.sentLen ? [full[0], { role: "assistant", content: echo.content }, ...full.slice(echo.sentLen)] : full;
+            return fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: sendMessages }), signal: AbortSignal.timeout(60_000) }).then(async (resp) => {
+                try { const t = await resp.clone().text(); const reply = (JSON.parse(t) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content; if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(conv, { content: reply, sentLen: full.length }); } catch { /* capture is best-effort */ }
+                return resp;
+            });
+        };
 
         // Turn 1: cold start with the baseline mid-history.
         const r1 = await post(fullHistory());
@@ -269,8 +283,15 @@ test("#9335-2: the first fold covering the mid-history baseline no longer retire
         const conv = "i9335-fold1";
         const url = `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/chat/completions`;
         const headers: Record<string, string> = { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": conv };
-        const post = (messages: Array<{ role: string; content: string }>) =>
-            fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: [{ role: "system", content: MAIN_SYSTEM }, ...messages] }), signal: AbortSignal.timeout(60_000) });
+        const post = (messages: Array<{ role: string; content: string }>) => {
+            const full = [{ role: "system", content: MAIN_SYSTEM }, ...messages];
+            const echo = stampedReply.get(conv);
+            const sendMessages = echo && full.length >= echo.sentLen ? [full[0], { role: "assistant", content: echo.content }, ...full.slice(echo.sentLen)] : full;
+            return fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 64_000, messages: sendMessages }), signal: AbortSignal.timeout(60_000) }).then(async (resp) => {
+                try { const t = await resp.clone().text(); const reply = (JSON.parse(t) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content; if (typeof reply === "string" && reply.includes('dir="res"')) stampedReply.set(conv, { content: reply, sentLen: full.length }); } catch { /* capture is best-effort */ }
+                return resp;
+            });
+        };
 
         const r1 = await post(fullHistory());
         assert.equal(r1.status, 200, `cold-start turn -> ${r1.status}`);
