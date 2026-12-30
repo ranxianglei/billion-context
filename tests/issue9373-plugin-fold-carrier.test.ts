@@ -253,7 +253,7 @@ test("#9740 behavior: the plugin-channel booking lands NO carrier row — D-run 
     // survive. Retirement keeps landing on the ledger rows themselves — with
     // no carrier in the flow, a later fold retires the compress CALL rows,
     // never a carrier.
-    assert.deepEqual([...a.fold.deletedIds].sort(), ["r2", "r3", "r4", "r5"], "the fold retired r2..r5 (r1 = first user pin, #2733)");
+    assert.deepEqual([...a.fold!.deletedIds].sort(), ["r2", "r3", "r4", "r5"], "the fold retired r2..r5 (r1 = first user pin, #2733)");
     assert.equal(viewA.filter((r) => r.type !== "system").length, 6, "the D-run retired the folded rows — the pin and the tail survive");
     // The fold is committed: the block exists in state, and NO carrier ref was
     // minted (syncCarrierRidsFromLedger no-ops without a carrier row — legal:
@@ -272,5 +272,5 @@ test("#9740 behavior: the plugin-channel booking lands NO carrier row — D-run 
     const viewB = b.st.egressStateView(b.sid);
     const carrierB = viewB.find((r) => r.msgid === "acp_summary_b1");
     assert.ok(carrierB, "the default path still books the carrier (#9556: the pruned client's only summary landing point)");
-    assert.equal(b.session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(carrierB!.rid), "the carrier ref is bound at record time (#9004/#9514)");
+    assert.equal(b.session.state.messageRefs.byRaw["acp_summary_b1"], indexToRef(carrierB!.rid!), "the carrier ref is bound at record time (#9004/#9514)");
 });

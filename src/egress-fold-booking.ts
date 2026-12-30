@@ -222,16 +222,19 @@ export function bookEgressCompressFold(args: {
     // and prune's #4311 exemption suppresses the kernel anchor, so the
     // summary rides the call arguments and a booked carrier row is a second
     // record of the same summary. #9740 (owner ruling 2026-12-30): the
-    // plugin channel — where the native compress call+result pair always
+    // plugin channel — where the native compress call+result pair normally
     // rides the client's resent history — books no carriers. The D-run,
     // block ledger, and state commit are booked either way (#8887), and a
     // later fold retires the compress call rows themselves (t2's D-run /
     // hide-consumed #8312) — never a carrier. Proxy-mode folds keep the
     // unconditional booking: there the call is ephemeral or absent, and the
     // carrier is the pruned client's only summary path. Accepted tradeoff
-    // (#9740): a pruned PLUGIN client — echoes neither originals nor pair —
-    // loses the summary on the wire and the block deactivates; the echoed
-    // client is unaffected.
+    // (#9740): when a pruned PLUGIN client echoes nothing, the summary
+    // lands on the wire only while the proxy's capture of the compress
+    // response is still in the flow (issue7478's negative lane: the
+    // captured call is the sole carrier); once that row is retired (a
+    // later fold's D-run / hide-consumed), the summary is lost on the
+    // wire — the block ledger still retains it for decompress.
     const foldInserted = args.skipCarrierBooking === true
         ? foldDelta.inserted.filter((ins) => !isFoldCarrierId(ins.message.id))
         : foldDelta.inserted;

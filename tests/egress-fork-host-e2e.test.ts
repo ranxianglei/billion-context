@@ -921,9 +921,10 @@ test("#8887 T12: compress books the fold into the flow and block ledger AT COMPR
         // observed double-record: `79 | I | 77 | acp_summary_b1` beside the
         // call row). The #8887 invariant — the fold is booked AT COMPRESS
         // TIME, not deferred to a later turn — is carried by the covered-cell
-        // D-run and the eg block ledger below. Accepted trade-off (the #9556
-        // pruned-client scenario): a plugin client that never echoes the pair
-        // loses the wire summary; the block ledger still retains it.
+        // D-run and the eg block ledger below. Accepted trade-off: when a
+        // pruned plugin client echoes nothing, the summary rides the wire
+        // only while the proxy's captured compress call is still in the flow
+        // (issue7478's negative lane); the block ledger always retains it.
         assert(!flowAfter.some((r) => r.type === "acp_summary" || r.msgid.startsWith("acp_summary_")), "the plugin-mode fold books no carrier row (#9740: the compress pair carries the summary)");
 
         // The covered cells (message-2/3/4) are retired; head/tail survive.
