@@ -1011,8 +1011,9 @@ const DEGENERATE_FOLD_COVERAGE = 0.8;
  *  The gate now yields only when every requested range's message-ref boundaries
  *  are point-covered by some active block (block-ref boundaries carry no raw id
  *  and can never be tombstoned). That is also exactly the set of shapes the
- *  kernel could ever serve from state alone (#403/#2748 restoredInline refold,
- *  already-compressed warnings): with a truly empty view nothing else anchors,
+ *  kernel could ever serve from state alone (#9726 removed the restoredInline
+ *  refold shape; covered-span no-op receipts remain, already-compressed
+ *  warnings): with a truly empty view nothing else anchors,
  *  so every uncovered-boundary shape can only fail or corrupt.
  *  Null = no refusal, proceed. */
 export function noVisibleContextRefusal(
@@ -1100,10 +1101,10 @@ function formatMiB(bytes: number | undefined): string {
 // (kernel/src/hide-consumed.ts SUMMARY_STUB_CHARS=200 — applied on both the
 // live-range rewrite path and the orphan-compact path); the full-text
 // acp_summary anchor is stripped there in plugin mode (#1316). Asked to
-// summarize again — tier distillation, refold — a model can "recall" only that
+// summarize again — tier distillation, re-summarization — a model can "recall" only that
 // fragment and submit it as if it were the full summary. minSummaryLength (50)
 // accepts it and a large range then folds under the truncated record (worst
-// variant: re-folding the same block silently SHRINKS its canonical summary).
+// variant: re-submitting a covered span silently SHRINKS its canonical summary).
 // The stub set is harvested from the kernel's OWN outbound rewrite of the
 // current messages rather than mirrored from constants: whatever fragments the
 // model can actually see right now are exactly what gets rejected. Exact match
@@ -1229,10 +1230,11 @@ export function supersededRefRejection<T extends { startRef: string; endRef: str
 
 // #5683: out-of-bounds gate helpers. The recommendation set a compress call may
 // cover is judged by COVERAGE over message-ref indices: every index of a
-// submitted range must be either already folded into an active block (refolds
-// update an existing summary in place — those refs never sit in fresh
-// recommendation lists, so excluding them would break summary refinement) or
-// inside a currently-recommended interval.
+// submitted range must be either already folded into an active block (an
+// idempotent resubmit of covered refs reaches the kernel's own no-op receipt —
+// those refs never sit in fresh recommendation lists, so excluding them would
+// turn an idempotent resubmit into a false refusal) or inside a currently-
+// recommended interval.
 
 function mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
     if (intervals.length === 0) return [];
@@ -1268,7 +1270,7 @@ function recommendedIntervals(ctx: RewriteCtx): Array<[number, number]> {
     return mergeIntervals(out);
 }
 
-/** Ref-index runs covered by ACTIVE blocks — the refold carve-out set. */
+/** Ref-index runs covered by ACTIVE blocks — the covered-resubmit carve-out set. */
 function coveredRefRuns(state: CompressionState): Array<[number, number]> {
     const byRaw = state.messageRefs?.byRaw ?? {};
     const nums = new Set<number>();
@@ -1292,7 +1294,7 @@ function coveredRefRuns(state: CompressionState): Array<[number, number]> {
 }
 
 /** Submitted ranges whose LIVE portion escapes the recommendation set. Empty
- *  array = every span stays within bounds (or is a pure refold). Unresolvable
+ *  array = every span stays within bounds (or is fully covered). Unresolvable
  *  refs are skipped — the downstream gates own those receipts. */
 function outOfRecommendedRanges(ranges: ParsedRange[], ctx: RewriteCtx): string[] {
     const exempt = mergeIntervals([...recommendedIntervals(ctx), ...coveredRefRuns(ctx.session.state)]);
@@ -1545,7 +1547,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 (liveCompressionRanges(ctx)?.ranges.length ?? 0) === 0;
             const advice = recommendedEmpty
                 ? " No compressible ranges remain — the context is already at its minimum; continue the task without compressing. Compression happens again only when there is genuinely new content to fold."
-                : " Call acp_status for the current compressible ranges and stay within them: subdividing a listed span into smaller chunks is fine, and re-folding an already-compressed block to update its summary is fine.";
+                : " Call acp_status for the current compressible ranges and stay within them: subdividing a listed span into smaller chunks is fine.";
             return compressResult(`[Compression REFUSED: out-of-bounds compression is disabled on this route (compress.requireRecommendation) — span(s) ${listed} contain content bili does not currently recommend folding.${advice}]`, "refused", 0, "out-of-recommendation");
         }
     }
@@ -2058,8 +2060,9 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             logMsg += `\n${dropped}`;
         }
         // #1294 P1: append a fingerprint line per created/updated block —
-        // kernel refolds update an existing block's summary in place (same id),
-        // so "updated" means any pre-existing block whose summary changed.
+        // summary rewrites (the rewriteBlockSummary user action) update an
+        // existing block in place (same id), so "updated" means any
+        // pre-existing block whose summary changed.
         // #1702: opencode sub-agent session ids are captured mechanically at
         // this same fold commit into a metadata sidecar (structured field
         // extraction from the dispatch pairs — summary text never carries the

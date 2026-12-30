@@ -93,13 +93,6 @@ export interface CompressionBlock {
    *  distillation, consumed-by-parent) — those keep the legacy resurrection
    *  behavior. */
   expanded?: boolean;
-  /** Refold-in-place marker (#398): the block's content was restored into the
-   *  live context by an inline decompress, so its folded state is temporary.
-   *  compress() updates such a block IN PLACE (same id, replaced summary, flag
-   *  cleared) when a request spans its full content and every active ancestor
-   *  is likewise restored — instead of rejecting it as "already compressed".
-   *  Optional: old persisted states lack the field, which reads as false. */
-  restoredInline?: boolean;
   /** #5765 retire: the user marked this block retired — its summary is no
    *  longer injected into the resident view (prune skips its anchor) while its
    *  folded messages stay covered and decompress/search keep working. The
@@ -440,7 +433,7 @@ export interface CompressionProducerState
   viewLatches?: Record<string, ViewLatchEntry>;
   /** #3939 ⑤: digest of the transform-relevant config slices (absorb/
    *  message-filters). A config edit is a user action boundary — matching
-   *  ①'s fold/refold/user-action rule, the latch releases when the digest
+   *  ①'s fold/user-action rule, the latch releases when the digest
    *  changes so enabling a transform applies on the next turn (one rewrite
    *  riding the config change), never on a quiet turn. */
   viewLatchConfigDigest?: string;

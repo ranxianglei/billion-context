@@ -1306,7 +1306,6 @@
     "tests/reasoning-guard-body-release.test.ts": 1281,
     "tests/reasoning-guard.test.ts": 1247,
     "tests/redirect-passthrough.test.ts": 9689,
-    "tests/refold-wiring.test.ts": 1218,
     "tests/registry-output-limit.test.ts": 1003,
     "tests/registry-price-profile.test.ts": 1099,
     "tests/registry-unsupported-proxy.test.ts": 881,

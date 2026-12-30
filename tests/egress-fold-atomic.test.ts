@@ -290,18 +290,18 @@ test("#8312-7 (inverted per rule 0, 2026-12-22): an unreadable block plane (egre
     }
 });
 
-test("#8312-8: a refold that changes only its summary emits a block U through recordEgressTurn", () => {
+test("#8312-8: a rewritten summary that changes nothing else emits a block U through recordEgressTurn", () => {
     const H = open();
     try {
-        const S = "s-fold-refold-summary";
+        const S = "s-fold-rewrite-summary";
         turn(H, S, [M("a1", "alpha"), M("b1", "bravo")]);
         const conversation = [M("acp_summary_blk1", "old summary", "assistant"), M("c1", "charlie")];
         turn(H, S, conversation, { blockLedger: foldLedger("blk1", ["a1", "b1"], "old summary") });
         const before = blockFlowCount(H.db, S);
         assert.equal(before, 1, "the initial fold block is I");
 
-        // Same block id and coverage, new summary: the kernel refolds the
-        // existing block in place. The message view is unchanged, so only the
+        // Same block id and coverage, new summary: the block's summary was
+        // rewritten in place. The message view is unchanged, so only the
         // block ledger may advance.
         turn(H, S, conversation, { blockLedger: foldLedger("blk1", ["a1", "b1"], "new summary") });
 

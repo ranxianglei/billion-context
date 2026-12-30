@@ -2,8 +2,8 @@
 // block's coverage (auto-split, #7770). The block recorded the REQUESTED refs
 // as its ledger span, so with a message-ref range the stored span claimed
 // messages the kept block still owns: two active blocks with overlapping
-// ledger spans, and a refold of the real coverage was judged
-// "partially covered" (refold.ts containment).
+// ledger spans, and a re-fold of the real coverage was judged
+// "partially covered" (span containment).
 //
 // Pinned here: a trimmed fold records the covered frontier; the kept block's
 // refs are not inside the new block's span; an untouched fold keeps the

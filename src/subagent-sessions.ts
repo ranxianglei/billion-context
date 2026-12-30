@@ -83,12 +83,13 @@ export function captureSubagentSessionIds(messages: SubagentMessage[], covered: 
     return [...ids];
 }
 
-// Fold-commit hook. `changed` = new blocks plus refolds (summary replaced,
-// same id). For each, capture from this round's covered view and inherit child
-// entries (a T2 refold's covered originals may no longer ride the raw history,
-// but its child blocks' entries do). A changed block whose re-capture comes up
-// empty keeps its previous entry — the conservative direction is retention.
-// Entries for blocks that no longer exist in state are pruned.
+// Fold-commit hook. `changed` = new blocks plus blocks whose summary was
+// rewritten in place (same id). For each, capture from this round's covered
+// view and inherit child entries (a rewritten block's covered originals may no
+// longer ride the raw history, but its child blocks' entries do). A changed
+// block whose re-capture comes up empty keeps its previous entry — the
+// conservative direction is retention. Entries for blocks that no longer exist
+// in state are pruned.
 export function syncSubagentSessions(session: SubagentSession, changed: SubagentBlock[], messages: SubagentMessage[]): void {
     if (!subagentEnabled(session)) return;
     const bag = subagentSessionsOf(session);

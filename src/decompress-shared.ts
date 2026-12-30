@@ -1,7 +1,6 @@
 import {
     blockDocs,
     collectBlockContent,
-    markBlockRestoredInline,
     matchToolMessagePattern,
     parseBoundary,
     searchBlocks,
@@ -11,7 +10,6 @@ import {
     type CompressionState,
     type Config,
     type CoreMessage,
-    type InlineRestoreResult,
     type SearchDoc,
     type SearchResult,
 } from "acp-kernel";
@@ -20,7 +18,7 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
+import { blockContentSnapshot, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
@@ -147,10 +145,10 @@ function toFilePointer(args: Record<string, unknown>, ctx: ProxyToolCtx, header:
  *
  *  STATELESS RETRIEVAL: decompress is copy-paste — the block stays active, the
  *  forwarded view keeps folding, the cache is kept (repeat decompresses are
- *  free), and there is no expand/re-fold cycle. The one exception is the
- *  inline whole-block path, which additionally flags the block restoredInline
- *  so a later compress may refold it in place (#1294 P2 / kernel K2) — a
- *  sidecar flag only; ids and refs never move.
+ *  free), and there is no expand/re-fold cycle. The inline whole-block path
+ *  makes no state change at all (#9726 removed the restoredInline marker that
+ *  used to let a later compress refold the block in place); ids and refs
+ *  never move.
  *
  *  - If the block has cached originals (captured at compress time), use the
  *    cached `one` or `full` view per the flag. This is the cross-round-safe
@@ -252,27 +250,7 @@ export function resolveDecompress(
             return exportFailureReceipt(outPath, e, body);
         }
     }
-    // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
-    // whole-block restore hands the block's re-summarization material back to
-    // the model via this tool result, and the client keeps tool results in its
-    // re-sent history — flag restoredInline so a later compress refolds the
-    // block in place (kernel K2) instead of bouncing off "already
-    // compressed". The toFile path above returns BEFORE this point and stays
-    // byte-identical to pre-refold behavior (no flag, no hint — the material
-    // lives in a temp file, not the conversation). Range-arg requests are
-    // refused above; inactive blocks can never refold.
-    if (!block.active) return toolOk(`${header}\n${body}`);
-    // The kernel result is idempotent — a repeat restore recomputes the same
-    // span, so the hint stays byte-identical across repeats (old contract:
-    // repeat decompress returns identical content). Only the FIRST restore
-    // pays the state write + persist.
-    const marked = markBlockRestoredInline(ctx.session.state, blockId);
-    if (block.restoredInline !== true) {
-        ctx.session.state = marked.state;
-        markDirty(ctx.session);
-        ctx.log(`[acp-decompress-inline] ${blockId}: flagged restoredInline${marked.result?.restoredStartRef ? ` (${marked.result.restoredStartRef}–${marked.result.restoredEndRef})` : ""}`);
-    }
-    return toolOk(`${header}\n${body}\n\n${refoldHint(blockId, marked.result)}`);
+    return toolOk(`${header}\n${body}`);
 }
 
 // #1995: restore the original pixels of a stripped/folded image by ref. Delivery
@@ -310,17 +288,6 @@ function resolveImageRestore(args: Record<string, unknown>, ctx: ProxyToolCtx): 
     }
     ctx.log(`[acp-image-restore] ${raw}: located ${paths.length} image(s) at ${paths.join(", ")}${missing ? ` (${missing} missing)` : ""}`);
     return toolOk(`[Restored ${paths.length} image(s) for ${raw}:\n${paths.map((p) => `  ${p}`).join("\n")}\nOpen them with the read tool to view the pixels.${missing ? `\n(${missing} image(s) could not be located on disk.)` : ""}]`);
-}
-
-// #1294 P2: close the loop on an inline restore — kernel K2 updates the
-// inline-restored block IN PLACE when re-compressed (same id, replaced
-// summary) instead of rejecting "already compressed". Degrades to a generic
-// hint when the kernel could not derive exact refs (e.g. multi-segment span).
-function refoldHint(blockId: string, result: InlineRestoreResult | null): string {
-    if (result !== null && result.restoredStartRef && result.restoredEndRef) {
-        return `Re-fold: call compress("${result.restoredStartRef}–${result.restoredEndRef}", <fresh summary>) → updates block ${blockId} in place (same id, new summary).`;
-    }
-    return `Re-fold: call compress over the restored messages with a fresh summary → updates block ${blockId} in place (same id, new summary).`;
 }
 
 type CoveredRefs = { raws: Array<{ raw: string; num: number }>; text: string };
@@ -377,7 +344,7 @@ function coveredRefSpan(state: CompressionState, block: CompressionBlock): { tex
 // the plugin reported its parent at register and the server recorded the
 // link in metadata.derivedFromSessionId). Local miss → walk the parent chain
 // (depth cap 8, cycle-guarded), resident-or-disk. Ancestor state is never
-// mutated: no restoredInline flag, no cache write, no markDirty.
+// mutated: no cache write, no state write.
 const DERIVED_CHAIN_MAX_DEPTH = 8;
 
 export function derivedAncestorSessions(session: Session): Session[] {

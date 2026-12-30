@@ -475,7 +475,7 @@ test("diffBlockSet: I for new, U for changed, D for live→gone (snapshot reaped
     assert.equal(byBlock.get("b2")!.snapshot.tier, 2, "the D snapshot is the full final state of the block");
 });
 
-test("diffBlockSet: a refold that changes only its summary emits U", () => {
+test("diffBlockSet: a rewritten summary (same id and coverage) emits U", () => {
     const block = (summary: string, runId: string): CompressionBlock => ({
         blockId: "b1",
         runId,
@@ -497,17 +497,17 @@ test("diffBlockSet: a refold that changes only its summary emits U", () => {
         block: block("first summary", "run-1"),
     })]]);
     const next = new Map<string, EgressBlockSnapshot>([["b1", snap({
-        summaryText: "refolded summary",
+        summaryText: "rewritten summary",
         runId: "run-2",
         effectiveMessageIds: ["a", "b"],
-        block: block("refolded summary", "run-2"),
+        block: block("rewritten summary", "run-2"),
     })]]);
 
     const ops = diffBlockSet(prev, next);
     assert.equal(ops.length, 1);
     assert.equal(ops[0]!.type, "U");
     assert.equal(ops[0]!.blockId, "b1");
-    assert.equal(ops[0]!.snapshot.summaryText, "refolded summary");
+    assert.equal(ops[0]!.snapshot.summaryText, "rewritten summary");
 });
 
 test("corrupt: duplicate I throws", () => {

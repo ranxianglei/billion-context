@@ -56,12 +56,9 @@ test("#1691 whole-block toFile: a small restore (would be inline) writes to the 
         assert.match(out, /written to: /);
         assert.ok(out.includes(target), "ack references the caller path");
         assert.doesNotMatch(out, /Historical detail 0\./, "body NOT inlined into the ack");
-        assert.doesNotMatch(out, /Re-fold:/, "no refold hint on the file path");
         const disk = fs.readFileSync(target, "utf8");
         assert.match(disk, /Historical detail 0\./, "folded content present in the file");
         assert.doesNotMatch(disk, /Historical detail 9\./, "messages outside the folded span are not written");
-        const block = session.state.blocks.find((b) => b.blockId === blockId);
-        assert.notEqual(block?.restoredInline, true, "toFile path does not flag restoredInline");
     } finally {
         rmrf(scratch);
     }
