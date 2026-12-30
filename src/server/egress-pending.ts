@@ -44,6 +44,11 @@ type EgressPendingBatch = {
     prev: EgressViewRow[];
     /** The block ledger input when the turn carries one (fold write path). */
     ledger: EgressBlockLedgerInput | undefined;
+    /** #9689 phase A: the turn's post-turn nudge JSON (session.state.nudge),
+     *  carried through the deferred batch so the res-done flush persists it
+     *  (egress_flow.nudge + session_ext kstate:nudge) exactly like the direct
+     *  path. Optional: absent = this turn does not persist nudge. */
+    nudgeJson?: string;
 };
 
 export type EgressPendingTurn = EgressPendingBatch & {

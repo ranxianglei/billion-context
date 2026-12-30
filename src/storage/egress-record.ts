@@ -60,7 +60,7 @@ import { defaultCountTokens, thinkingTokenValue } from "../../kernel/src/tokeniz
 import { acpTag, classifyType } from "../../kernel/src/render-refs.js";
 import type { CoreMessage } from "../../kernel/src/types.js";
 import { isDeepStrictEqual } from "node:util";
-import { LEADING_ACP_TAG_RE, buildEgressViewRows, egressEchoContentEq, egressStripLeadingTagText, isTagOnlyU } from "./egress-view.js";
+import { LEADING_ACP_TAG_RE, buildEgressViewRows, egressEchoContentEq, egressStripLeadingTagText } from "./egress-view.js";
 
 /** #6785 ruling 7439-5: a pinned (server-authoritative) session whose op-log
  * has NO healthy point must FAIL the turn — never run on client bytes, never
@@ -259,7 +259,7 @@ function assertEgressOpsInvariants(
                 loggerLog("info", `[egress] #9176 reasoning-blank U exempted (fold reclaim provenance): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
             } else {
                 throw new EgressInvariantFaultError(
-                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), kernel truncation, id remint, tag-only, and reasoning reclaim`,
+                    `unauthorized update on ledger row rid ${op.rid} — accepted bytes are frozen; the only U are the system row (sentinel rid 0), kernel truncation, id remint, and reasoning reclaim`,
                 );
             }
         }
@@ -361,7 +361,7 @@ export interface EgressOpLogStore {
      *  Throws EgressConcurrentWriteError when the log moved past `baseSeq`
      *  (nothing written) and EgressStateCorruptError when the log or the
      *  batch does not replay. Returns the stamped view the tables now hold. */
-    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number): EgressViewRow[];
+    egressAppendTurn(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, nudgeJson?: string): EgressViewRow[];
     egressStateView(sessionId: string): EgressViewRow[];
     /** Highest op_seq in the flow (0 = no rows). */
     egressStateMaxSeq(sessionId: string): number;
@@ -399,7 +399,7 @@ export interface EgressOpLogStore {
       *  both commit or neither does). Optional: a shim without it keeps the
       *  two-transaction legacy path (flow append, then best-effort block
       *  ledger); the production UnifiedStore implements it. */
-    egressAppendFold?(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null): EgressViewRow[];
+    egressAppendFold?(sessionId: string, ops: EgressOp[], baseSeq: number, nowMs: number, block: EgressFoldBlockWrite | null, nudgeJson?: string): EgressViewRow[];
     /** KDD #25 (discussions/7735): the minimal identity row for an
      *  egress-on session — landed from the egress seam on every armed turn
      *  (idempotent upsert; self-heals a deleted row on the next turn).
@@ -779,6 +779,11 @@ export type EgressRecordArgs = {
     /** #8908 pt 3: compress-fold booking — exempts the defer flush (a fold's
      *  booking must not be rollbackable). */
     fold?: boolean;
+    /** #9689 phase A: the session's nudge (pressure-state NudgeState) serialized
+     *  to JSON, written to the egress_flow `nudge` column + the session_ext
+     *  "kstate:nudge" fast key on this turn's append. Undefined = no nudge this
+     *  turn (the record-at-generation seam and paths without a kernel state). */
+    nudgeJson?: string;
     /** #8970 (deferred req booking): when present (and the turn is not a
      *  fold), the append does NOT run — the batch is handed to the callback
      *  and the PROJECTED view returned instead. Full contract:
@@ -790,6 +795,7 @@ export type EgressRecordArgs = {
         prev: EgressViewRow[];
         ledger: EgressBlockLedgerInput | undefined;
         projected: EgressViewRow[];
+        nudgeJson: string | undefined;
     }) => void;
 };
 
@@ -915,7 +921,7 @@ function recordEgressTurnCore(args: EgressRecordArgs): EgressViewRow[] {
     // in-memory buffer with the process.
     if (args.deferTo !== undefined && args.fold !== true) {
         const projected = ops.length === 0 ? prev : egressReplay(prev, ops, sessionId);
-        args.deferTo({ ops, baseSeq, nowMs, prev, ledger: args.blockLedger, projected });
+        args.deferTo({ ops, baseSeq, nowMs, prev, ledger: args.blockLedger, projected, nudgeJson: args.nudgeJson });
         return projected;
     }
     // rule 0 / #9061 (re-review nit-3): the NON-deferred booking path. A recording
@@ -930,7 +936,7 @@ function recordEgressTurnCore(args: EgressRecordArgs): EgressViewRow[] {
     // invariant that the marker is only ever set inside eg-mode catches; non-eg
     // keeps its best-effort legacy behavior and the mark is not set.
     try {
-        return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger });
+        return appendEgressTurnBatch({ store, sessionId, ops, baseSeq, nowMs, prev, ledger: args.blockLedger, nudgeJson: args.nudgeJson });
     } catch (err) {
         if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
         throw err;
@@ -960,7 +966,6 @@ export function buildFoldDeltaOps(args: {
     foldSrc: readonly EgressSourceMsg[];
     deletedIds: readonly string[];
     inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
-    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
     ridHighWater: number;
 }): EgressOp[] {
     const deletedIdSet = new Set(args.deletedIds);
@@ -1038,24 +1043,11 @@ export function buildFoldDeltaOps(args: {
     }
     if (runStart !== null) ops.push({ type: "D", start: runStart, end: runEnd as number });
 
-    // U (output order) — emitted ONLY on a real bytes difference
-    // (diffEgressView's bytes-equal rule: identical survivors produce no
-    // op at all). This path is direction-safe BY CONSTRUCTION, not by tagging:
-    // updates resolve by row id (resolvePrevRow) and survivors emit no op, so
-    // diffEgressView's #8841 direction guard is never consulted here. (An
-    // earlier revision of this comment claimed "every write path stamps a
-    // canonical dir tag" — false for tool-call res rows, which are exactly
-    // the UNTAGGED res rows (#8856 arguments exemption); the conclusion held
-    // anyway because the delta path never looks at direction. #9276 review B.)
-    for (const upd of args.updated) {
-        const prevRow = resolvePrevRow(upd.id);
-        const row = buildEgressViewRows([upd.message] as EgressSourceMsg[], undefined)[0]!;
-        if (prevRow.bytes !== row.bytes) {
-            const u: UpdateOp = { type: "U", rid: prevRow.rid as number, bytes: row.bytes };
-            if (row.role !== undefined) u.role = row.role;
-            ops.push(u);
-        }
-    }
+    // #9689 goal ⑥: the fold U channel is RETIRED. Survivors are not
+    // re-compared and no U op is emitted — a fold produces only I (inserted)
+    // and D (deleted). Reasoning reclamation (the former U producer) is off
+    // for now and returns later as D+I. FoldDeltaResult carries no `updated`
+    // declaration anymore — the fold delta is pure I+D.
 
     // I (output order) — fresh rids dense above the frontier; the anchor is
     // the preceding OUTPUT row's rid (survivor → its ledger rid, earlier
@@ -1113,7 +1105,6 @@ export function recordEgressFoldDelta(args: {
     foldSrc: readonly EgressSourceMsg[];
     deletedIds: readonly string[];
     inserted: ReadonlyArray<{ afterId: string | null; message: EgressSourceMsg }>;
-    updated: ReadonlyArray<{ id: string; message: EgressSourceMsg }>;
     systemText: string | undefined;
     nowMs: number;
     blockLedger?: EgressBlockLedgerInput;
@@ -1138,6 +1129,10 @@ export function recordEgressFoldDelta(args: {
      *  no in-flight res mint is reachable at booking; a FUTURE mid-stream
      *  fold trigger must reconcile with egressPendingFrontier first. */
     inflightRidFloor?: number;
+    /** #9689 phase A: post-fold nudge JSON (the reset nudge applyFoldPressureReset
+     *  left in session.state). Booked alongside the fold so the compressed turn's
+     *  nudge persists too (was fold-constants-only, and nudge left those). */
+    nudgeJson?: string;
 }): EgressViewRow[] {
     // Cursor first, view second (recordEgressTurn's contract): a concurrent
     // writer landing between the reads makes the CAS guard refuse this batch
@@ -1151,14 +1146,16 @@ export function recordEgressFoldDelta(args: {
         foldSrc: args.foldSrc,
         deletedIds: args.deletedIds,
         inserted: args.inserted,
-        updated: args.updated,
         ridHighWater,
     });
-    // The gated chain (recordEgressTurn's armed shape): tag-only-U filter →
-    // citation stamp+invariant → armed per-op U-gate. The view-level
-    // full-duplicate assertion is deliberately absent — there is no view
-    // product to inspect (see the doc above).
-    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    // The gated chain (recordEgressTurn's armed shape): citation
+    // stamp+invariant → armed per-op U-gate. The view-level full-duplicate
+    // assertion is deliberately absent — there is no view product to inspect
+    // (see the doc above).
+    // #9689 goal ⑥: the tag-only-U filter (isTagOnlyU, #8856) is removed with
+    // the fold U channel — buildFoldDeltaOps emits only I+D, so no U op reaches
+    // this point. isTagOnlyU is gone entirely; record-only sessions (the sole
+    // remaining tag-only-U producer) are being retired (#9704).
     stampEgressOpCitations(args.sessionId, ops);
     assertEgressCitationInvariant(args.sessionId, ops);
     assertEgressOpsInvariants(args.sessionId, prev, [], ops, false, args.blockLedger, args.truncatedRids, args.reasoningBlankRids);
@@ -1190,7 +1187,7 @@ export function recordEgressFoldDelta(args: {
         }
     }
     try {
-        return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger });
+        return appendEgressTurnBatch({ store: args.store, sessionId: args.sessionId, ops, baseSeq, nowMs: args.nowMs, prev, ledger: args.blockLedger, nudgeJson: args.nudgeJson });
     } catch (err) {
         if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) markEgressRecordingFault(err);
         throw err;
@@ -1215,6 +1212,9 @@ export function appendEgressTurnBatch(args: {
     /** The view the ops were diffed against (replay base). */
     prev: EgressViewRow[];
     ledger: EgressBlockLedgerInput | undefined;
+    /** #9689 phase A: the nudge JSON to stamp on this turn's flow rows + fast
+     *  key. Undefined = no nudge. */
+    nudgeJson: string | undefined;
 }): EgressViewRow[] {
     const { store, sessionId, ops, nowMs, prev } = args;
     // discussions/8312 (the table-as-input-domain flip): with a block ledger
@@ -1235,7 +1235,7 @@ export function appendEgressTurnBatch(args: {
         if (ops.length === 0) {
             stamped = prev;
         } else {
-            stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+            stamped = store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson);
         }
         if (ledger) ledgerEgressBlocks(store, sessionId, ledger, nowMs);
         return stamped;
@@ -1251,13 +1251,13 @@ export function appendEgressTurnBatch(args: {
         // "block ledger unreadable → message-only, self-heals next turn" degrade
         // is GONE; computeFoldBlockPlan now propagates a read/diff failure loudly.)
         if (ops.length === 0) return prev;
-        return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs);
+        return store.egressAppendTurn(sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, args.nudgeJson);
     }
     // 2026-12-22 (rule 0 — 兜底移除): NO message-plane-only degrade on a corrupt
     // block batch. appendFold is the single write path — a rejected block batch
     // (duplicate I / U·D on a missing target) is a bug; rethrow loudly instead of
     // silently retrying the message batch alone and "self-healing" next turn.
-    return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan);
+    return appendFold.call(store, sessionId, ops, args.baseSeq ?? store.egressStateMaxSeq(sessionId), nowMs, foldPlan, args.nudgeJson);
 }
 
 /** Record-at-generation seam: persist a server-generated assistant response

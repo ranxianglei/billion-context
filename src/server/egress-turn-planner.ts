@@ -7,7 +7,7 @@
  * stays a pure record+detect function.
  */
 
-import { buildEgressViewRows, egressEchoContentEq, isTagOnlyU } from "../storage/egress-view.js";
+import { buildEgressViewRows, egressEchoContentEq } from "../storage/egress-view.js";
 import { EgressInvariantFaultError, isIdRemintU, isKernelTruncationU, isReasoningBlankU, isServerIdMigrationU, type EgressOpLogStore, type EgressRecordArgs, type EgressSourceMsg } from "../storage/egress-record.js";
 import { buildCreateReanchorOps, buildFoldOps, buildReconcileOps, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressChainAnchorError, EgressIdentityFaultError, upsertEgressRows, type EgressOp, type EgressViewRow } from "../storage/egress-state.js";
 import { isResponsesTurnSeparatorId } from "../turn-separator.js";
@@ -254,6 +254,12 @@ export type EgressTurnPlanArgs = {
      *  PROVENANCE (the kernel blanked it), never by inspecting the bytes.
      *  Fail-closed: a rid the kernel never declared stays a fault. */
     reasoningBlankRids?: ReadonlySet<number>;
+    /** #9689 phase A: the turn's post-turn nudge state, serialized by the
+     *  caller (session.state.nudge). Threaded to the record leg so EVERY turn
+     *  persists nudge into egress_flow.nudge + the session_ext kstate:nudge
+     *  fast-path key (was fold-only → a plain turn's nudge delta was lost on
+     *  restart). Optional: absent = this turn does not persist nudge. */
+    nudgeJson?: string;
     /** #8970 (deferred req booking — the issue's final rule: book the req
      *  only at res done): when present (and the turn is not a compress fold),
      *  the append does NOT run at prepare time. The fully-computed batch
@@ -273,6 +279,7 @@ export type EgressTurnPlanArgs = {
         prev: EgressViewRow[];
         ledger: EgressBlockLedgerInput | undefined;
         projected: EgressViewRow[];
+        nudgeJson: string | undefined;
     }) => void;
 };
 
@@ -452,7 +459,7 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isTagOnlyU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids)))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids)))
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,
@@ -464,16 +471,12 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
     // throws EgressInvariantFaultError: accepted bytes are frozen); record-only
     // lanes record it. The system row (rid 0) is the designed cache-anchor
     // refresh and is never an error.
-    // #8856 echo shape: a U whose bytes are CONTENT-equal to the ledger row —
-    // only the tag layer differs (the client echoes the clean wire; the ledger
-    // row carries its record-time citation tag) — is the EXPECTED echo shape,
-    // not drift. Writing it is a pure no-op (stampEgressOpCitations below
-    // re-mints the same tag), so it is dropped here to keep the batch clean and
-    // to keep it from tripping the armed U-check. Real content drift is NOT
-    // dropped: it reaches the armed gate (throw) or record-only (written), per
-    // ruling ①. A pure h_→r<rid> id migration is also not content-equal, so it
-    // survives to the armed gate, where isIdRemintU exempts it (#9013).
-    ops.splice(0, ops.length, ...ops.filter((op) => !isTagOnlyU(op, prev)));
+    // #9689 goal ⑥: the isTagOnlyU (#8856 echo-shape) drop is REMOVED together
+    // with the fold U channel. The armed fold path now produces only I+D (no U),
+    // and record-only sessions — the sole remaining producer of tag-only U — are
+    // being retired (separate issue). Real content drift still reaches the armed
+    // gate (throw) or record-only (written); a pure h_→r<rid> id migration is
+    // exempted at the gate by isIdRemintU (#9013).
 
     // #9609: hand-off to the record leg — a NEW field on EgressTurnPlanArgs
     // must be threaded through this return AND declared on EgressRecordArgs,
@@ -498,5 +501,6 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
         reasoningBlankRids: args.reasoningBlankRids,
         fold: args.fold,
         deferTo: args.deferTo,
+        nudgeJson: args.nudgeJson,
     };
 }

@@ -60,7 +60,7 @@ import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
-import { withoutTurnSeparators, isFoldCarrierId } from "../turn-separator.js";
+import { isFoldCarrierId } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
 import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
@@ -68,7 +68,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, indexToRef, type CompressionCore, type CompressionState, type Config, type CoreMessage, type FoldDeltaUpdate, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, indexToRef, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -310,10 +310,14 @@ export function egressTinyBudget(parsed: unknown): boolean {
  *  recordCore null when unarmed), and #8964 already armed the proxy-mode
  *  sessions this comment describes — the per-turn record leg now records
  *  armed turns only; the fold-booking leg keeps its own egressAuthority
- *  latch gate (a latched session's current turn may still be unarmed). */
-export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord): EgressBlockLedgerInput | undefined {
+ *  latch gate (a latched session's current turn may still be unarmed).
+ *
+ *  stateOverride: the fold booking passes foldDelta.state so the block ledger
+ *  reflects the POST-fold blocks BEFORE session.state is committed (record-
+ *  before-commit, #9689 goal ⑥). Other callers omit it and read session.state. */
+export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord, stateOverride?: CompressionState): EgressBlockLedgerInput | undefined {
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
-        ? { state: session.state, blockContents: session.blockContents, compressResultStamp }
+        ? { state: stateOverride ?? session.state, blockContents: session.blockContents, compressResultStamp }
         : undefined;
 }
 
@@ -790,18 +794,8 @@ export function reasoningBlankRidsFromRefs(refs: readonly string[] | undefined):
  */
 export function foldReasoningReclaimRids(
     reasoningBlankRefs: readonly string[] | undefined,
-    updated: readonly FoldDeltaUpdate[],
 ): Set<number> {
-    const rids = new Set(reasoningBlankRidsFromRefs(reasoningBlankRefs));
-    for (const u of updated) {
-        if (u.message.contentType !== "reasoning") continue;
-        const rid =
-            typeof u.message.ledgerSeq === "number"
-                ? u.message.ledgerSeq
-                : Number(/^r([1-9]\d*)$/.exec(u.id)?.[1]);
-        if (Number.isInteger(rid)) rids.add(rid);
-    }
-    return rids;
+    return new Set(reasoningBlankRidsFromRefs(reasoningBlankRefs));
 }
 
 /** #8312 (the table-as-input-domain flip): the RECORD half of the seam in
@@ -877,6 +871,9 @@ export function recordEgressTurnSafely(
           * append is DEFERRED (the batch is buffered as the turn's pending;
           * save() flushes it at res-done). */
         deferTo?: Parameters<typeof recordEgressTurn>[0]["deferTo"];
+        /** #9689 phase A: post-turn nudge JSON, forwarded to planEgressTurn →
+         *  the record leg → egress_flow.nudge + session_ext kstate:nudge. */
+        nudgeJson?: string;
     },
 ): EgressViewRow[] {
     try {
@@ -902,6 +899,7 @@ export function recordEgressTurnSafely(
             incrementalResend: args.incrementalResend,
             reconcileAnchorRid: args.reconcileAnchorRid,
             deferTo: args.deferTo,
+            nudgeJson: args.nudgeJson,
         }));
     } catch (err) {
         // #8098: the hard-assertion faults must NOT be swallowed. An identity
@@ -1232,175 +1230,3 @@ export function ingressEgressRows(
 // (the flow-table bytes carry a tag; the tag's rid IS the row's rid) are
 // checked there before any write.
 
-/**
- * 2026-12-10 (server-issued identity): record the assistant REPLY into the
- * egress op log the moment it is captured, so the reply carries a
- * server-issued rid and survives a restart. This closes the "server reply is
- * not persisted" gap: the reply used to live only in the session-metadata
- * stash (which egress sessions strip on persist) and reached the ledger only
- * when a LATER request re-sent it — an idle session's last turn was lost.
- *
- * The reply is appended to the recorded request conversation. The diff
- * matches every existing row (rid preserved, bytes untouched) and mints fresh
- * rids for the reply rows only. Idless reply rows carry msgid "" — the
- * deterministic kernel id lives in the recorded bytes, and an identical re-send
- * matches by occurrence + bytes (no hash identity match).
- *
- * Best-effort by contract: a recording failure NEVER breaks the response path
- * (the reply still goes out to the client). Returns true when rows were
- * appended. No-op (false) when the plane is off, the store is unavailable, the
- * session has no recorded request yet, or the conversation cannot be rebuilt
- * byte-exactly (degrade, never guess).
- */
-export function recordEgressReply(
-    sessionId: string,
-    replyMessages: readonly BiliMessage[],
-    log?: LaneLog,
-    store?: EgressOpLogStore | null,
-): boolean {
-    if (!egressPlaneGateOn() || replyMessages.length === 0) return false;
-    const st = store ?? getStore()?.egressOpLogStore();
-    if (!st) return false;
-    try {
-        const view = st.egressStateView(sessionId);
-        // No recorded request yet → nothing to append to. (Non-egress sessions
-        // also land here: their view is empty, so the metadata stash stays the
-        // persistence path for them.)
-        if (view.length === 0) return false;
-        // Reply persistence in the op log is for IDLESS sessions (proxy/MCP/
-        // no-msgid), which have no other durable record — without it the last
-        // reply is lost on restart and the model's view goes stale. Host
-        // (pluginMode) sessions are deliberately NOT recorded here: the host
-        // re-sends its whole conversation on restart (replies included), and a
-        // msgid "" reply row would collide with the idless sentinel — fork
-        // copies the op log verbatim and tail-drops by msgid, and fold
-        // coordinates index rows positionally, so extra "" rows break both
-        // (every turn's reply would shift lengths and re-light dropped tails).
-        // A ledger holding any host-id row IS a host session; skip it. The
-        // server-issued carriers (acp_summary_ fold carrier, acp_turn_sep_
-        // ordering separator) are NOT host ids — a record-only / idless lane
-        // that has had an ordering repair mint a separator must still record its
-        // reply (run4 proxy rv4-rv6: the separator flipped ledgerIsHost and the
-        // assistant reply was never appended).
-        // #8514 defense: sticky — a session that EVER held a real msgid is a
-        // host session even if a fold retired those rows from the view (the
-        // view-based check alone would wrongly record a "" reply onto such a
-        // session and collide with the idless sentinel — the exact corruption
-        // this skip exists to prevent).
-        const ledgerIsHost = view.some((r) => r.msgid !== EGRESS_SYSTEM_MSGID && r.msgid !== "" && !r.msgid.startsWith("acp_summary_") && !r.msgid.startsWith("acp_turn_sep_"))
-            || (st.egressHasHostMsgid?.(sessionId) ?? false);
-        if (ledgerIsHost) return false;
-        // Idempotency / degenerate-continuation guard (review M3/M1): a reply
-        // SEQUENCE identical to the ledger's current tail (same count, same role
-        // + same CONTENT at every position) is a re-continuation or a retry —
-        // the ledger already holds it, and recording it again would duplicate
-        // the rows (an empty-input continuation whose mock/upstream reply
-        // matches the previous one). This generalizes the original single-message
-        // guard: a multi-part reply (assistant text + tool_calls) from a
-        // chain-continuation client (previous_response_id, never re-sends
-        // history) would otherwise accumulate duplicates PERMANENTLY — no later
-        // request diff can remove them (the client never re-sends the history),
-        // and a restart/cold load shows the reply twice to the model. Real
-        // continuations differ in content → record.
-        // #9271: the comparison is CONTENT, never the id field. The recorded
-        // row's bytes.id is the server-issued r<rid> (the record leg rewrites
-        // it, #8908), while the incoming reply carries the kernel's own id
-        // ("" on the plane since #8949) — the two id spaces never agree, so
-        // the old `tailId !== msg.id` comparison was dead the moment a reply
-        // was recorded and every retry duplicated the tail.
-        // egressEchoContentEq strips the server-managed id class (h_ /
-        // r<rid> / acp_flow / ""), the citation tag layer and the volatile
-        // sidecars, then compares the content JSON. The probe drops exactly
-        // the fields buildEgressViewRows drops from a recorded row, so both
-        // sides reduce to the same content shape.
-        {
-            const n = replyMessages.length;
-            if (view.length >= n) {
-                let allMatch = true;
-                for (let i = 0; i < n; i++) {
-                    const tail = view[view.length - n + i]!;
-                    const msg = replyMessages[i]!;
-                    if (tail.msgid === EGRESS_SYSTEM_MSGID || msg.role !== tail.role) { allMatch = false; break; }
-                    const probe: Record<string, unknown> = { ...(msg as unknown as Record<string, unknown>) };
-                    for (const k of ["id", "ledgerSeq", "orphan", "direction", "cacheControl", "wireIndex"]) delete probe[k];
-                    if (!egressEchoContentEq(tail.bytes ?? "", JSON.stringify(probe))) { allMatch = false; break; }
-                }
-                if (allMatch) return false;
-            }
-        }
-        // Rebuild the recorded request conversation from the log, then append
-        // the reply. The rebuild is byte-faithful (the row bytes ARE the core
-        // JSON), so the diff sees the request rows unchanged and records only
-        // the reply tail.
-        const requestCore = rebuildCoreFromLog(view);
-        if (requestCore === null) return false;
-        // #9121: legacy ledgers may still carry acp_turn_sep_* rows booked
-        // before the record seam started stripping them. The flow writer now
-        // refuses separator rows outright (EgressInvariantFaultError), so heal
-        // the rebuilt view at read time; new sessions have none — no-op.
-        const requestHistory = withoutTurnSeparators(requestCore);
-        const baseSeq = st.egressStateMaxSeq(sessionId);
-        const systemText = view.find((r) => r.msgid === EGRESS_SYSTEM_MSGID)?.bytes ?? "";
-        const before = view.length;
-        const recorded = recordEgressTurn(planEgressTurn({
-            store: st,
-            sessionId,
-            prev: view,
-            baseSeq,
-            // #8774: the reply rows are SERVER-GENERATED — they enter the view
-            // with the explicit 'res' direction, the same direction the
-            // record-at-generation capture path gives them, so both recorders
-            // agree on a row's source direction without any diff inference.
-            conversation: [...requestHistory, ...replyMessages.map((m) => ({ ...m, direction: "res" as const }))],
-            systemText,
-            nowMs: Date.now(),
-            // Record-only (unarmed): the reply is server-generated and trusted,
-            // and an append never trips the armed U/D/I invariants. Since
-            // #8751 this runs for EVERY mode (host included) — the record-at-generation
-            // orphan reconcile in recordEgressTurn matches the reply against the
-            // orphan rows already landed (bytes.id carry the canonical base), and
-            // #8804's demote keeps any self-hashed h_ off the log, so a captured
-            // reply never faults a host ledger; the idempotency guard above usually
-            // short-circuits this call anyway (the orphan pass recorded first).
-        }));
-        return recorded.length > before;
-    } catch (err) {
-        // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
-        if (err instanceof EgressFullTableLoadError) throw err;
-        // #8856 (review P1): the owner's citation-tag assertion is a hard fault —
-        // never degrade it to a warn line on the response path. Same rule as
-        // recordEgressTurnSafely's rethrow ladder: the row must not land untagged.
-        // Log it first, then rethrow — the throw silences every downstream warn,
-        // and a silent invariant fault is the one thing we must not ship (review
-        // P1-1: observability must not regress when the fault is loud).
-        if (err instanceof EgressInvariantFaultError) {
-            log?.("error", `[egress] reply record FAILED the citation-tag assertion (session=${sessionId}): ${err.message}`);
-            throw err;
-        }
-        // 2026-12-22 (rule 0 — 兜底移除, owner ruling "eg mode: failure is
-        // failure", #9061 batch-3 review MAJOR-1): in eg mode a reply-record
-        // failure is a hard fault — mark + rethrow so the caller's eg block
-        // (handoff-response.ts, the "reply record fallback FAILED" catch) surfaces
-        // it loudly, instead of the best-effort swallow below letting the turn
-        // "succeed" with a missing reply row. The caller logs the surfacing
-        // decision, so this throws without a duplicate log line. EXCEPTION:
-        // EgressConcurrentWriteError is the #8970 benign CAS guard (a concurrent
-        // writer won the flush; nothing was written; the dangling wire tag
-        // self-heals via the client's echo re-record) — it falls through to the
-        // best-effort path in BOTH modes, consistent with handoff-response.ts:706.
-        // Non-eg keeps the best-effort ladder below (shadow lane, out of scope).
-        if (egressPlaneGateOn() && !(err instanceof EgressConcurrentWriteError)) {
-            markEgressRecordingFault(err);
-            throw err;
-        }
-        // #9021 (rule 0) + #8920 (non-eg best-effort): a corrupt ledger point on
-        // the reply shadow lane is observable but best-effort — the reply path
-        // never breaks the response. (In eg mode the gate above rethrows first.)
-        if (err instanceof EgressStateCorruptError) {
-            log?.("error", `[egress] reply record: corrupt ledger point (session=${sessionId}) — reply row dropped (best-effort, #8920): ${err.message}`);
-            return false;
-        }
-        log?.("warn", `[egress] reply record skipped (session=${sessionId}): ${err instanceof Error ? err.message : String(err)}`);
-        return false;
-    }
-}

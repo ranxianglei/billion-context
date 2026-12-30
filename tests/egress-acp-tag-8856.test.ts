@@ -34,7 +34,6 @@ import { EGRESS_SYSTEM_MSGID, type EgressOp } from "../src/storage/egress-state.
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { createSession } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
-import { recordEgressReply } from "../src/server/egress-lane-io.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -365,64 +364,6 @@ test("#8856-14: a tool-call row is EXEMPT — its text IS the wire arguments; a 
 });
 
 // ── owner-assertion PROPAGATION (review P1-1): the fault must reach the wire ──
-
-test("#8856-15: an invariant fault from the reply-record path PROPAGATES (rethrow) and is error-logged — never swallowed as a warn", () => {
-    const st = openStore();
-    const sid = "s-8856-rethrow";
-    turn(st, sid, [M("r1", "question")]);
-    // Spy store: every method inherited from the real store, but the append
-    // throws the owner's fault — standing in for a stamped-rows assertion trip
-    // inside recordEgressTurn (the last line before the wire).
-    const spy = Object.create(st) as EgressOpLogStore;
-    spy.egressAppendTurn = () => {
-        throw new EgressInvariantFaultError("simulated: a flow row's bytes carry no acp tag");
-    };
-    const lines: Array<[string, string]> = [];
-    const log = (level: string, msg: string) => { lines.push([level, msg]); };
-    const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
-    assert.throws(
-        () => recordEgressReply(sid, reply, log, spy),
-        EgressInvariantFaultError,
-        "the fault must reach the caller: recordEgressReply is the reply path's last line, and a swallowed assertion is exactly what the owner forbade (issue #8856: 任何一个不成立直接报错)",
-    );
-    assert.ok(
-        lines.some(([level, msg]) => level === "error" && msg.includes("citation-tag assertion")),
-        `an error line names the fault before it flies (observability must not regress): ${JSON.stringify(lines)}`,
-    );
-    assert.ok(
-        !lines.some(([level]) => level === "warn"),
-        `no degraded warn on the fault path: ${JSON.stringify(lines)}`,
-    );
-});
-
-test("#8856-16: a NON-assertion append failure in eg mode is MARKED and RETHROWN — the old best-effort warn+false is now non-eg only (rule 0 — 兜底移除, owner ruling 'eg mode: failure is failure', #9061 batch-3)", () => {
-    const st = openStore();
-    const sid = "s-8856-degrade";
-    turn(st, sid, [M("r1", "question")]);
-    const spy = Object.create(st) as EgressOpLogStore;
-    spy.egressAppendTurn = () => {
-        // a GENERIC (non-assertion, non-CAS) append failure — e.g. disk busy /
-        // transient I/O. NOT an EgressInvariantFaultError (the owner's hard
-        // assertion, #8856-15) and NOT an EgressConcurrentWriteError (the #8970
-        // benign CAS guard, exempted in both modes).
-        throw new Error("simulated: transient append failure");
-    };
-    const lines: Array<[string, string]> = [];
-    const log = (level: string, msg: string) => { lines.push([level, msg]); };
-    const reply = [{ id: "r2", role: "assistant", contentType: "text", text: "the answer" }] as unknown as BiliMessage[];
-    let threw: unknown;
-    try {
-        recordEgressReply(sid, reply, log, spy);
-    } catch (e) {
-        threw = e;
-    }
-    assert.ok(threw !== undefined, "eg mode: a non-assertion append failure must rethrow (failure=failure) — the turn must not 'succeed' with a silently missing reply row; the old best-effort warn+false contract is non-eg only now");
-    assert.ok(isEgressRecordingFault(threw), "the rethrown fault is MARKED so every landing site attributes it to egress recording, never to upstream/transport");
-    assert.ok(
-        !lines.some(([level]) => level === "warn"),
-        "no degraded warn on the eg fault path — recordEgressReply throws for the caller (handoff-response.ts) to log the surfacing: " + JSON.stringify(lines),
-    );
-});
 
 test("#8856-17: capture-path (reply.save()) invariant fault is error-logged and rethrown — never a silent skip (review A P1-1)", () => {
     const st = openStore();

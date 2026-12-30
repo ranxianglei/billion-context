@@ -289,9 +289,49 @@ export interface RulesConfig {
   maxRuleChars?: number;
 }
 
-export interface CompressionState {
+/**
+ * BARRIER — the CONSUMER side of compression state. Exactly the data the
+ * compression mechanism reads or writes; nothing else may cross into the pure
+ * core. Owner: the compression core (via compressPure). The producer side lives
+ * in CompressionProducerState; CompressionState is the union of both, and
+ * enterCompression/exitCompression (compress.ts) are the only sanctioned way
+ * across the barrier.
+ */
+export interface CompressionCoreView
+{
   blocks: CompressionBlock[];
   messageRefs: MessageRefMap;
+  /** Padded refs (mNNNNN) of HIDDEN orphan compress call/result messages — the
+   *  orphans beyond the keep-last-N window that hide-consumed removed from the
+   *  visible view this turn. Written every processTurn by the hide-compress-calls
+   *  node so boundary resolution can snap a range endpoint that lands on such a
+   *  hidden-but-intact artifact to its adjacent visible message instead of
+   *  dead-ending the whole range (#396). A drifted/dangling ref (#387) is NOT in
+   *  this set and keeps the clear "cannot be anchored" error. Optional for
+   *  pre-feature persisted states. */
+  hiddenOrphanRefs?: string[];
+  /** Padded refs (mNNNNN) proven UNREACHABLE (#2362): known in messageRefs but
+   *  backing no visible or folded message — the client rewrote or dropped those
+   *  messages (an edit reissues a new ref; a host-native compaction or bulk
+   *  history rewrite drops them outright), so no range citing them can ever
+   *  compress. Marked by applyCompression when a requested endpoint dangles;
+   *  a tombstone lifts automatically once the ref's message reappears in an
+   *  inbound view (processTurn / applyCompression). The refs themselves are
+   *  NEVER removed from messageRefs (Kernel Contract: ids are never re-issued).
+   *  Optional: pre-feature persisted states lack it. */
+  deadRefs?: string[];
+  nextBlockId: number;
+  nextRunId: number;
+}
+
+/**
+ * The PRODUCER side of compression state — everything compression never reads
+ * or writes: pressure accounting (nudge/stats), render latches, rules, ledger
+ * alignment, timestamps, turn-pass continuity. Lives OUTSIDE the barrier and may
+ * evolve freely; the compression core is blind to it by construction.
+ */
+export interface CompressionProducerState
+{
   /** First-render token count per message ref (mNNNNN). Written once when a
    *  message is first rendered, then read forever — stable across density
    *  recalibration so rendered <acp tokens> tags do not churn and bust the
@@ -315,15 +355,6 @@ export interface CompressionState {
    *  issued id is never re-issued with different content. Optional: defaults
    *  to 1 when absent on older persisted states. */
   nextRuleId?: number;
-  /** Padded refs (mNNNNN) of HIDDEN orphan compress call/result messages — the
-   *  orphans beyond the keep-last-N window that hide-consumed removed from the
-   *  visible view this turn. Written every processTurn by the hide-compress-calls
-   *  node so boundary resolution can snap a range endpoint that lands on such a
-   *  hidden-but-intact artifact to its adjacent visible message instead of
-   *  dead-ending the whole range (#396). A drifted/dangling ref (#387) is NOT in
-   *  this set and keeps the clear "cannot be anchored" error. Optional for
-   *  pre-feature persisted states. */
-  hiddenOrphanRefs?: string[];
   /** Persistent, MONOTONIC set of orphan compress-call ids permanently swept
    *  (#3769). An orphan (a failed compress call/result with no matching block)
    *  is only removed from the visible view when a REAL fold gives a cache-safe
@@ -413,16 +444,6 @@ export interface CompressionState {
    *  changes so enabling a transform applies on the next turn (one rewrite
    *  riding the config change), never on a quiet turn. */
   viewLatchConfigDigest?: string;
-  /** Padded refs (mNNNNN) proven UNREACHABLE (#2362): known in messageRefs but
-   *  backing no visible or folded message — the client rewrote or dropped those
-   *  messages (an edit reissues a new ref; a host-native compaction or bulk
-   *  history rewrite drops them outright), so no range citing them can ever
-   *  compress. Marked by applyCompression when a requested endpoint dangles;
-   *  a tombstone lifts automatically once the ref's message reappears in an
-   *  inbound view (processTurn / applyCompression). The refs themselves are
-   *  NEVER removed from messageRefs (Kernel Contract: ids are never re-issued).
-   *  Optional: pre-feature persisted states lack it. */
-  deadRefs?: string[];
   /** #4313: first-sight wall-clock stamps per RAW message id (epoch ms).
    *  Written by the stamp-timestamps pipeline node on the turn each id is
    *  first seen (Date.now() once per id; hydrated/carrying ids record their
@@ -442,9 +463,15 @@ export interface CompressionState {
    * 0.0.95 semantics (renumber nothing), self-heals once written. Written
    * every processTurn. */
   lastPassIds?: string[];
-  nextBlockId: number;
-  nextRunId: number;
 }
+
+/**
+ * Full session compression state = consumer view (inside the barrier) +
+ * producer state (outside it). The split is structural, not behavioral: the
+ * runtime shape is identical to the pre-split interface. Compression consumes
+ * only CompressionCoreView; see compressPure / enterCompression / exitCompression.
+ */
+export interface CompressionState extends CompressionCoreView, CompressionProducerState {}
 
 export interface TierConfig {
   enabled: boolean;

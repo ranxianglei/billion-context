@@ -14,10 +14,11 @@ import {
 import type { ResolvedRange } from "./boundaries.js";
 import { truncateLargeToolOutputs } from "./truncate-tools.js";
 import { scrubLoneSurrogates } from "./truncate.js";
-import { hideConsumedCompressCalls, refNum } from "./hide-consumed.js";
+import { hideConsumedCompressCalls } from "./hide-consumed.js";
+import { applyFoldPressureReset } from "./fold-pressure.js";
 import { appendAbsorbPrompts, hideAbsorbedMessages } from "./absorb.js";
 import { preTransformSnapshotNode, viewLatchNode } from "./view-latch.js";
-import type { CoverageRange, EmergencyTruncateLatchEntry } from "./types.js";
+import type { CoverageRange, EmergencyTruncateLatchEntry, MessageRefMap } from "./types.js";
 import { applyMessageFilters, listMessageFilters } from "./filter/index.js";
 import { activeBlockSpans } from "./block-map.js";
 import { createRenderRefsNode } from "./render-refs.js";
@@ -53,6 +54,7 @@ import {
 import type {
   ApplyCompressionResult,
   CompressionBlock,
+  CompressionCoreView,
   CompressionState,
   CompressionTier,
   Config,
@@ -60,6 +62,7 @@ import type {
   CoreMessage,
   NudgeConfig,
   NudgeDecision,
+  NudgeState,
   ProcessTurnResult,
   Recommendation,
   StatusReport,
@@ -93,6 +96,8 @@ export interface CompressionCore {
   /** #9160: incremental entry — see ProcessTurnIncrementalInput. */
   processTurnIncremental(input: ProcessTurnIncrementalInput): ProcessTurnResult;
   applyCompression(input: ApplyCompressionInput): ApplyCompressionResult;
+  /** #9689 Phase 4: the compress ACTION as a node pipeline (compress -> cleanup -> foldDelta). applyCompression delegates here. */
+  compressTurn(input: ApplyCompressionInput): ApplyCompressionResult;
   /** #9232: the fold booking's product — delta declarations, not a view. */
   computeFoldDelta(input: FoldDeltaInput): FoldDeltaResult;
   defaultNodes(): PipelineNode[];
@@ -169,13 +174,6 @@ export interface FoldDeltaInsertion {
   afterId: string | null;
   message: CoreMessage;
 }
-export interface FoldDeltaUpdate {
-  /** A message that SURVIVED the fold, by input id. Bytes may or may not
-   *  have changed — the host emits U only on a real bytes difference
-   *  (diffEgressView's bytes-equal rule). */
-  id: string;
-  message: CoreMessage;
-}
 export interface FoldDeltaInput {
   messages: CoreMessage[];
   state: CompressionState;
@@ -199,8 +197,6 @@ export interface FoldDeltaResult {
   deletedIds: string[];
   /** New output rows (summary carriers, absorb prompts), in output order. */
   inserted: FoldDeltaInsertion[];
-  /** Surviving output rows, in output order. */
-  updated: FoldDeltaUpdate[];
   reasoningBlankRefs?: string[];
 }
 
@@ -236,7 +232,7 @@ export interface ApplyCompressionInput {
   config: Config;
   protectedMessageIds?: Set<string>;
   /** #9635: fold-declaration driver. When set, applyCompression computes the
-   *  fold delta (deletedIds/inserted/updated/reasoningBlankRefs) over `view`
+   *  fold delta (deletedIds/inserted/reasoningBlankRefs) over `view`
    *  with `config` and exposes it on the result's `fold` field — the host's
    *  fold booking consumes the declaration instead of re-running the fold
    *  pipeline itself. `view` MUST be the ledger view the booking books against
@@ -270,14 +266,11 @@ type RangeResolution =
  *  clears the latch, so normal sessions hold a handful at most. Oldest drop. */
 const MAX_TRUNCATE_LATCH = 64;
 
-/** #5698: a tier-1 fold answering the fire that offered `pending` tokens must
- *  reclaim at least this fraction of the offered mass for the T1 channel to
- *  count as draining. Partial compliance below it (production #5671: nudges
- *  offering ~450K answered by 3-6K folds) sets the harvest-stall flag so tier
- *  arbitration can route to mass-qualified distillation instead of starving
- *  it behind a never-draining T1. Measured against the fire's pendingT1, so
- *  eager lanes (fold the whole offer) never trip it. */
-export const STALL_HARVEST_RATIO = 0.5;
+// #9689 Phase 3: STALL_HARVEST_RATIO (the #5698 harvest-stall threshold) moved
+// to ./fold-pressure.js — its only consumer — and is re-exported here so the
+// existing import (tests/issue5698-t1-harvest-stall.test.ts pulls it from
+// ../src/compress.js) keeps resolving.
+export { STALL_HARVEST_RATIO } from "./fold-pressure.js";
 
 function rangeError(
   spec: { startRef: string; endRef: string },
@@ -428,6 +421,963 @@ function applyRefolds(input: {
   });
 }
 
+// ============================================================================
+// #9689 Phase 1 — applyCompression decomposed into named stages. The
+// orchestrator (applyCompression) coordinates these stages and owns the
+// control flow (early returns, atomic-batch rollback). Each stage is a
+// faithful extraction of the corresponding inline block: zero behavior change,
+// but each is independently readable/testable, and Phase 2's stateless
+// compression entry reuses them with explicit inputs.
+// ============================================================================
+
+/** One requested compress range (startRef/endRef/summary/topic/...). */
+type RangeSpec = ApplyCompressionInput["ranges"][number];
+
+/** parseRanges stage 1/4 — classify every requested range ONCE with a single
+ *  resolveBoundaries pass. "ok" ranges proceed to buildBlocks; "consumed"
+ *  means the refs existed but their messages are hidden under an existing
+ *  block; "unknown" means a ref never existed in this session; "invalid" means
+ *  a ref failed to parse. The classification feeds overlap skipSpecs, the
+ *  minCompressRange gate, refold decisions, and the per-range loop — previously
+ *  each re-resolved and silently swallowed failures, so consumed/unknown
+ *  ranges produced misleading "too small" errors. */
+function classifyRanges(
+  ranges: RangeSpec[],
+  messages: CoreMessage[],
+  state: CompressionState,
+): {
+  classifications: Map<RangeSpec, RangeResolution>;
+  classificationErrors: string[];
+  consumedRanges: RangeSpec[];
+} {
+  const classifications = new Map<RangeSpec, RangeResolution>();
+  const classificationErrors: string[] = [];
+  const consumedRanges: RangeSpec[] = [];
+  for (const spec of ranges) {
+    try {
+      const resolved = resolveBoundaries({
+        startRef: spec.startRef,
+        endRef: spec.endRef,
+        messages,
+        state,
+      });
+      classifications.set(spec, { status: "ok", resolved });
+    } catch (error) {
+      if (error instanceof BoundaryNotFoundError) {
+        classifications.set(
+          spec,
+          error.kind === "unknown"
+            ? { status: "unknown", error }
+            : { status: "consumed", error },
+        );
+        if (error.kind === "consumed") {
+          consumedRanges.push(spec);
+        } else {
+          classificationErrors.push(rangeError(spec, error.message));
+        }
+      } else {
+        classifications.set(spec, {
+          status: "invalid",
+          error: error instanceof Error ? error : new Error(String(error)),
+        });
+        classificationErrors.push(
+          rangeError(
+            spec,
+            error instanceof Error ? error.message : String(error),
+          ),
+        );
+      }
+    }
+  }
+  return { classifications, classificationErrors, consumedRanges };
+}
+
+/** parseRanges stage 2/4 — #2362 dead-ref tombstones. A requested endpoint
+ *  whose ref is known to this session but backs no visible or folded message
+ *  is unreachable — the client rewrote or dropped that message. Record it so
+ *  every later receipt and acp_status says DEAD instead of inviting another
+ *  doomed retry (the self-amplifying failure loop). Tombstone-with-clear: refs
+ *  are never removed from byRef (Kernel Contract), and a tombstone lifts once
+ *  its message reappears in the view. Mutates state.deadRefs in place (the
+ *  orchestrator passes a fresh clone). */
+function computeDeadRefTombstones(
+  state: CompressionState,
+  messages: CoreMessage[],
+  classifications: Map<RangeSpec, RangeResolution>,
+  ranges: RangeSpec[],
+): Map<RangeSpec, string[]> {
+  const visibleIdsForDead = new Set(messages.map((m) => m.id));
+  let deadRefs: string[] = (state.deadRefs ?? []).filter((ref) => {
+    const rawId = state.messageRefs.byRef[ref];
+    return !(rawId !== undefined && visibleIdsForDead.has(rawId));
+  });
+  const danglingBySpec = new Map<RangeSpec, string[]>();
+  for (const spec of ranges) {
+    const resolution = classifications.get(spec);
+    if (resolution === undefined || resolution.status !== "consumed") continue;
+    const dangling = danglingMessageRefs(state, messages, spec);
+    if (dangling.length === 0) continue;
+    danglingBySpec.set(spec, dangling);
+    for (const ref of dangling) {
+      if (!deadRefs.includes(ref)) deadRefs.push(ref);
+    }
+  }
+  if (deadRefs.length > 0) {
+    state.deadRefs = [...new Set(deadRefs)].sort(
+      (a, b) => Number(a.replace(/^m/, "")) - Number(b.replace(/^m/, "")),
+    );
+  } else {
+    state.deadRefs = undefined;
+  }
+  return danglingBySpec;
+}
+
+/** parseRanges stage 3/4 — refold-in-place decisions (#398/#400). Classify
+ *  ranges against the restored-inline rule BEFORE the size gate so a pure
+ *  refold never trips minCompressRange (it re-summarizes an already-folded
+ *  block, no fresh messages involved). Also returns the ok/unknown counts the
+ *  gate needs. #400: full-log hosts (Pi) keep inline-restored originals in the
+ *  view, so the same request RESOLVES (status ok, every id already covered)
+ *  instead of classifying as consumed — a resolving range whose whole span is
+ *  covered is a refold candidate too, otherwise the gate rejects the batch
+ *  before the per-range loop can reach the refold path. */
+function decideRefolds(
+  ranges: RangeSpec[],
+  classifications: Map<RangeSpec, RangeResolution>,
+  preExistingCoverage: Set<string>,
+  state: CompressionState,
+): {
+  refoldDecisions: Map<RangeSpec, RefoldDecision>;
+  allRefold: boolean;
+  resolvableCount: number;
+  unknownCount: number;
+} {
+  let resolvableCount = 0;
+  let unknownCount = 0;
+  for (const resolution of classifications.values()) {
+    if (resolution.status === "ok") resolvableCount++;
+    else if (resolution.status === "unknown") unknownCount++;
+  }
+  const refoldDecisions = new Map<RangeSpec, RefoldDecision>();
+  const isRefoldCandidate = (resolution: RangeResolution): boolean =>
+    resolution.status === "consumed" ||
+    (resolution.status === "ok" &&
+      resolution.resolved.boundaryKind !== "block" &&
+      resolution.resolved.messageIds.every((id) =>
+        preExistingCoverage.has(id),
+      ));
+  for (const [spec, resolution] of classifications) {
+    if (isRefoldCandidate(resolution)) {
+      refoldDecisions.set(spec, evaluateRefold(state, spec));
+    }
+  }
+  const allRefold =
+    ranges.length > 0 &&
+    unknownCount === 0 &&
+    [...classifications.entries()].every(
+      ([spec, resolution]) =>
+        isRefoldCandidate(resolution) &&
+        refoldDecisions.get(spec)?.kind === "refold",
+    );
+  return { refoldDecisions, allRefold, resolvableCount, unknownCount };
+}
+
+/** parseRanges stage 4/4 — overlap detection uses resolved boundary indices,
+ *  not messageIds: a summary-only range (block refs over a pruned view) has
+ *  empty messageIds after synthetic-id filtering but still occupies its
+ *  [startIndex, endIndex] span. Overlapping ranges warn+skip (earliest wins)
+ *  rather than aborting the whole batch — see ISSUE-42 / dog/billion-context-pi#21. */
+function computeOverlapSkips(
+  classifications: Map<RangeSpec, RangeResolution>,
+): { skipSpecs: Set<RangeSpec>; warnings: string[] } {
+  const rangeSpans: { spec: RangeSpec; start: number; end: number }[] = [];
+  for (const [spec, resolution] of classifications) {
+    if (resolution.status !== "ok") continue;
+    rangeSpans.push({
+      spec,
+      start: resolution.resolved.startIndex,
+      end: resolution.resolved.endIndex,
+    });
+  }
+  const sortedRanges = [...rangeSpans].sort((a, b) => a.start - b.start);
+  const skipSpecs = new Set<RangeSpec>();
+  const warnings: string[] = [];
+  let acceptedMaxIndex = -1;
+  for (const entry of sortedRanges) {
+    if (entry.start <= acceptedMaxIndex) {
+      skipSpecs.add(entry.spec);
+      warnings.push(
+        `Skipped range (${entry.spec.startRef}..${entry.spec.endRef}) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint.`,
+      );
+      continue;
+    }
+    if (entry.end > acceptedMaxIndex) acceptedMaxIndex = entry.end;
+  }
+  return { skipSpecs, warnings };
+}
+
+/** gate — #9689 Phase 1 extraction of the minCompressRange pre-check. Returns
+ *  null when the gate does not fire (minCompressRange<=0, empty ranges,
+ *  all-refold, a block-boundary range, or enough content) and the orchestrator
+ *  proceeds to the summary-length pre-check. Otherwise returns the ready
+ *  rejection/no-op result. Three return shapes, matching the original exactly:
+ *  gateMessage===null returns the UNTOUCHED inputState (no range was counted,
+ *  e.g. unparseable refs); pure-resubmit and normal-reject return the cloned
+ *  state (which carries only the #2362 dead-ref tombstones as a side effect). */
+function evaluateCompressRangeGate(ctx: {
+  ranges: RangeSpec[];
+  messages: CoreMessage[];
+  classifications: Map<RangeSpec, RangeResolution>;
+  skipSpecs: Set<RangeSpec>;
+  consumedRanges: RangeSpec[];
+  refoldDecisions: Map<RangeSpec, RefoldDecision>;
+  danglingBySpec: Map<RangeSpec, string[]>;
+  state: CompressionState;
+  inputState: CompressionState;
+  config: Config;
+  allRefold: boolean;
+  resolvableCount: number;
+  unknownCount: number;
+  classificationErrors: string[];
+}): ApplyCompressionResult | null {
+  const {
+    ranges,
+    messages,
+    classifications,
+    skipSpecs,
+    consumedRanges,
+    refoldDecisions,
+    danglingBySpec,
+    state,
+    inputState,
+    config,
+    allRefold,
+    resolvableCount,
+    unknownCount,
+    classificationErrors,
+  } = ctx;
+  if (!(config.compress.minCompressRange > 0 && ranges.length > 0)) {
+    return null;
+  }
+  let totalRangeChars = 0;
+  let hasBlockBoundaryRange = false;
+  let countedRanges = 0;
+  for (const [spec, resolution] of classifications) {
+    if (resolution.status !== "ok" || skipSpecs.has(spec)) continue;
+    if (resolution.resolved.boundaryKind === "block") {
+      hasBlockBoundaryRange = true;
+      continue;
+    }
+    countedRanges++;
+    for (const id of resolution.resolved.messageIds) {
+      const msg = messages.find((m) => m.id === id);
+      totalRangeChars += msg?.text?.length ?? 0;
+    }
+  }
+  if (
+    allRefold ||
+    hasBlockBoundaryRange ||
+    totalRangeChars >= config.compress.minCompressRange
+  ) {
+    return null;
+  }
+  const diagnostics = refGateDiagnostics(state, ranges.length, unknownCount);
+  const firstConsumed = consumedRanges[0];
+  const covering = firstConsumed
+    ? coveringBlockIds(state, firstConsumed)
+    : [];
+  const coverDetail =
+    covering.length > 0
+      ? `its content is already summarized in active block(s) ${covering.join(", ")}${covering.length === 1 ? ` — use search_context or decompress ${covering[0]} if you need details from it` : ""}`
+      : `its refs no longer point to directly compressible content (stale block ref(s) distilled or consumed by higher-tier blocks)`;
+  // All consumed ranges contribute blockers (deduped), not just the first:
+  // a later blocked range must still be named when the batch is rejected.
+  const refoldReasons = [
+    ...new Set(
+      consumedRanges.flatMap((spec) => {
+        const decision = refoldDecisions.get(spec);
+        return decision?.kind === "blocked" ? decision.reasons : [];
+      }),
+    ),
+  ];
+  const refoldSuffix = (reasons: string[]) =>
+    reasons.length > 0
+      ? ` Refold blocked: ${reasons.join("; ")}. Restore the affected block(s) inline (decompress with inline:true), then recompressing the same range updates them in place`
+      : "";
+  const refoldDetail = refoldSuffix(refoldReasons);
+  // #402: under full-log hosts a covered span RESOLVES (status ok) instead of
+  // classifying as consumed, so its blockers never reach refoldReasons above —
+  // without them the bare "too small" hint below hides the real fix (restore
+  // the covering block inline).
+  const okBlockedReasons = [
+    ...new Set(
+      [...classifications.entries()].flatMap(([spec, resolution]) => {
+        if (skipSpecs.has(spec) || resolution.status !== "ok") return [];
+        const decision = refoldDecisions.get(spec);
+        return decision?.kind === "blocked" ? decision.reasons : [];
+      }),
+    ),
+  ];
+  const danglingRefs = consumedRanges.flatMap(
+    (spec) => danglingBySpec.get(spec) ?? [],
+  );
+  // #3302: name the failing endpoints — "unknown ranges in request=1/1" said
+  // nothing about WHICH side failed, so the model kept re-probing the same
+  // doomed endId against fresh startIds.
+  const unknownEndpoints = new Set<string>();
+  for (const [spec, resolution] of classifications) {
+    if (resolution.status !== "unknown") continue;
+    const endpoint = resolution.error.endpoint;
+    unknownEndpoints.add(
+      `${endpoint}Id=${endpoint === "start" ? spec.startRef : spec.endRef}`,
+    );
+  }
+  let gateMessage =
+    resolvableCount === 0 &&
+    consumedRanges.length === 0 &&
+    unknownCount > 0
+      ? `None of the ${ranges.length} requested range(s) resolved — every ref is unknown to this session${unknownEndpoints.size > 0 ? `, failing endpoints: ${[...unknownEndpoints].join(", ")}` : ""}. Refs are per-session snapshots, assigned once when a message is first rendered; no compress reassigns them. An unknown ref is usually a stale artifact from an earlier generation (switching model or upstream mid-conversation starts a fresh session whose refs restart at m00001, and a native-compaction rebase resets them the same way) or a typo — but a number at or below the highest allocated ref may also simply be an unallocated gap: the ref space is sparse. ${diagnostics} Do not probe for valid numbers. Run acp_status, then call the compress tool again using only the refs it reports.`
+      : consumedRanges.length > 0
+        ? danglingRefs.length > 0
+          ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}): refs ${danglingRefs.join(", ")} are known to this session but no longer back any visible or folded message — the client rewrote or dropped those messages (an edit reissues a new ref; host-native compaction or a bulk history rewrite drops them outright), and no active block covers them. These refs are now recorded as DEAD: no range that includes them can compress now or later, whatever the neighbors. Do not retry this range in any form — run acp_status and target only the live refs it reports. ${diagnostics}`
+          : `Requested range(s) already compressed (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — ${coverDetail}${refoldDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(config, state)}`
+        : countedRanges > 0
+          ? `Total compressible content too small (${totalRangeChars} chars across ${countedRanges} range(s), min ${config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
+          : null;
+  if (gateMessage === null) {
+    // No range was counted (every spec failed classification, e.g.
+    // unparseable refs). The per-range errors name the real cause; a
+    // "too small" verdict here would mislead the model into combining
+    // more messages instead of fixing its refs (#310).
+    return {
+      state: inputState,
+      result: {
+        blocksCreated: 0,
+        tokensCompressed: 0,
+        errors: [...classificationErrors],
+        warnings: [],
+      },
+    };
+  }
+  const reversalNotes: string[] = [];
+  for (const [spec, resolution] of classifications) {
+    if (resolution.status === "ok" && !skipSpecs.has(spec)) {
+      const note = resolution.resolved.reversedNote;
+      if (note) reversalNotes.push(note);
+    }
+  }
+  if (reversalNotes.length > 0) {
+    gateMessage += ` ${reversalNotes.join(" ")}`;
+  }
+  // #4521: a PURE resubmit (every requested range already consumed, no
+  // dangling/dead refs, nothing countable left) is the idempotent retry of an
+  // already-folded bill of work — historically refused with "Requested range(s)
+  // already compressed", which read as a failure and dragged another retry.
+  // Return it as the no-op success class instead: same informative text, zero
+  // errors, host renders a "[Compression no-op:" receipt that folds away
+  // (#4289 class). Mixed batches (some consumed + some live-but-too-small)
+  // keep the refusal — there is real work left to re-plan.
+  const pureResubmit =
+    countedRanges === 0 &&
+    consumedRanges.length > 0 &&
+    danglingRefs.length === 0 &&
+    unknownCount === 0;
+  if (pureResubmit) {
+    return {
+      state,
+      result: {
+        blocksCreated: 0,
+        tokensCompressed: 0,
+        errors: [],
+        warnings: [
+          `${gateMessage} Nothing failed and nothing needed redoing — do not resend these ranges.`,
+        ],
+        noop: true,
+      },
+    };
+  }
+  // Rejected batches still carry their side effect: the dead-ref tombstones
+  // marked above (#2362). The clone differs from inputState ONLY in that field
+  // before the gate, so returning it is safe.
+  return {
+    state,
+    result: {
+      blocksCreated: 0,
+      tokensCompressed: 0,
+      errors: [gateMessage, ...classificationErrors],
+      warnings: [],
+    },
+  };
+}
+
+/** validateSummaries — #3003/#5894 all-or-nothing summary-LENGTH pre-check.
+ *  Length-class failures are a pure function of (spec.summary,
+ *  spec.summaryMaxChars, cfg) — no state, no cross-range coverage — so they
+ *  can be screened BEFORE any block commits. Screening turns the common PARTIAL
+ *  outcome (one oversized summary rejects while sibling ranges land and open a
+ *  seam) into a clean 0-commit reject. #5894: the FLOOR judges the BATCH, not
+ *  each paragraph — a multi-candidate batch passes when its COMBINED summaries
+ *  reach minSummaryLength. EMPTY and MAX stay per-range in both shapes. Returns
+ *  the batch floor flag (for buildBlocks) plus the failure details; the
+ *  orchestrator builds the rejection result. */
+function validateSummaries(
+  ranges: RangeSpec[],
+  classifications: Map<RangeSpec, RangeResolution>,
+  refoldDecisions: Map<RangeSpec, RefoldDecision>,
+  skipSpecs: Set<RangeSpec>,
+  compressConfig: Config["compress"],
+): {
+  batchFloorByTotal: boolean;
+  lengthFailures: string[];
+  failureKinds: Set<SummaryLengthKind>;
+} {
+  const foldCandidates: RangeSpec[] = [];
+  for (const spec of ranges) {
+    if (skipSpecs.has(spec)) continue;
+    const resolution = classifications.get(spec);
+    if (resolution === undefined) continue;
+    const foldsFresh = resolution.status === "ok";
+    const foldsRefold =
+      resolution.status === "consumed" &&
+      refoldDecisions.get(spec)?.kind === "refold";
+    if (!foldsFresh && !foldsRefold) continue;
+    foldCandidates.push(spec);
+  }
+  const lengthFailures: string[] = [];
+  // #6730: track the DIRECTION of each length failure so the remediation text
+  // points the same way the validation failed (grow for too-short/empty,
+  // shrink for too-long) instead of one generic "shorten to fit its cap".
+  const failureKinds = new Set<SummaryLengthKind>();
+  const minLen = compressConfig.minSummaryLength;
+  if (foldCandidates.length === 1) {
+    const solo = foldCandidates[0]!;
+    try {
+      validateSummaryLength(solo, compressConfig);
+    } catch (error) {
+      if (isSummaryLengthError(error)) failureKinds.add(error.kind);
+      lengthFailures.push(
+        rangeError(
+          solo,
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+    }
+  } else {
+    for (const spec of foldCandidates) {
+      try {
+        validateSummaryLength(spec, compressConfig, { skipMin: true });
+      } catch (error) {
+        if (isSummaryLengthError(error)) failureKinds.add(error.kind);
+        lengthFailures.push(
+          rangeError(
+            spec,
+            error instanceof Error ? error.message : String(error),
+          ),
+        );
+      }
+    }
+    if (minLen > 0 && foldCandidates.length > 1) {
+      const total = foldCandidates.reduce(
+        (sum, spec) => sum + (spec.summary?.trim() ?? "").length,
+        0,
+      );
+      if (total < minLen) {
+        failureKinds.add("tooShort");
+        lengthFailures.push(
+          `Batch summary too short (${total} chars across ${foldCandidates.length} ranges, min ${minLen}). The combined summaries must capture the compressed content's key information.`,
+        );
+      }
+    }
+  }
+  const batchFloorByTotal = foldCandidates.length > 1;
+  return { batchFloorByTotal, lengthFailures, failureKinds };
+}
+
+/** buildBlocks — the per-range apply loop. Applies every range to ONE shared
+ *  state in order (first-come-first-served on shared seams), refreshing the
+ *  coverage snapshot each iteration so later siblings judge "already covered"
+ *  against earlier siblings that landed in the SAME batch. Any throw is
+ *  collected into applyErrors; the orchestrator rolls the WHOLE batch back
+ *  (atomic-batch semantics, #3003 double-seam prevention). Returns the
+ *  accumulators; mutates state (block creation / refolds). `runIdOf` is the
+ *  orchestrator's lazy run-id allocator (#2370 — never advance nextRunId on a
+ *  no-op failure); `countTokens` the core's token counter. */
+function buildBlocks(ctx: {
+  ranges: RangeSpec[];
+  messages: CoreMessage[];
+  state: CompressionState;
+  config: Config;
+  classifications: Map<RangeSpec, RangeResolution>;
+  skipSpecs: Set<RangeSpec>;
+  refoldDecisions: Map<RangeSpec, RefoldDecision>;
+  danglingBySpec: Map<RangeSpec, string[]>;
+  protectedMessageIds: Set<string>;
+  batchFloorByTotal: boolean;
+  countTokens: (text: string) => number;
+  runIdOf: () => string;
+  now: number;
+}): {
+  blocksCreated: number;
+  tokensCompressed: number;
+  errors: string[];
+  warnings: string[];
+  notes: string[];
+  applyErrors: string[];
+} {
+  const {
+    ranges,
+    messages,
+    state,
+    config,
+    classifications,
+    skipSpecs,
+    refoldDecisions,
+    danglingBySpec,
+    protectedMessageIds,
+    batchFloorByTotal,
+    countTokens,
+    runIdOf,
+    now,
+  } = ctx;
+  let blocksCreated = 0;
+  let tokensCompressed = 0;
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const notes: string[] = [];
+  const applyErrors: string[] = [];
+  let preExistingCoverage = collectCoverage(state);
+  for (const spec of ranges) {
+    // The batch applies every range to ONE shared state in order, so each
+    // projection must judge "already covered" against the siblings that landed
+    // EARLIER in this same batch, not only the pre-batch snapshot: without the
+    // refresh, two adjacent ranges whose spans share the seam tool pair both
+    // claimed it. First-come-first-served: the earlier range keeps the seam;
+    // the later one shrinks to its own new messages or becomes the #4521
+    // idempotent no-op. Cheap: active blocks × their id sets.
+    preExistingCoverage = collectCoverage(state);
+    if (skipSpecs.has(spec)) continue;
+    const resolution = classifications.get(spec);
+    if (resolution === undefined) continue;
+    if (resolution.status === "consumed") {
+      const decision = refoldDecisions.get(spec);
+      if (decision?.kind === "refold") {
+        try {
+          applyRefolds({
+            spec,
+            state,
+            runId: runIdOf(),
+            config,
+            blockIds: decision.blocks.map((block) => block.blockId),
+            minFloorCovered: batchFloorByTotal,
+          });
+          blocksCreated += decision.blocks.length;
+        } catch (error) {
+          applyErrors.push(
+            rangeError(
+              spec,
+              error instanceof Error ? error.message : String(error),
+            ),
+          );
+        }
+        continue;
+      }
+      const reasons = decision?.kind === "blocked" ? decision.reasons : [];
+      const dangling = danglingBySpec.get(spec);
+      warnings.push(
+        dangling && dangling.length > 0
+          ? `Skipped range (${spec.startRef}..${spec.endRef}) — its refs ${dangling.join(", ")} are DEAD (the client rewrote or dropped those messages); this range can never compress, do not retry it.`
+          : `Skipped range (${spec.startRef}..${spec.endRef}) — already compressed${reasons.length > 0 ? `: ${reasons.join("; ")}` : " (messages consumed by existing block(s))"}; nothing to compress.`,
+      );
+      continue;
+    }
+    if (resolution.status === "unknown" || resolution.status === "invalid") {
+      errors.push(rangeError(spec, resolution.error.message));
+      continue;
+    }
+    warnings.push(...resolution.resolved.snappedBoundaries);
+    const note = resolution.resolved.reversedNote;
+    if (note) notes.push(note);
+    // A clamped endpoint landed on a real message but the REQUESTED ref was
+    // never allocated in this session — it will be minted for an unrelated
+    // later message, so persisting it as the block's recorded span aliases
+    // that future message. Record the effective (anchored) ref instead;
+    // error attribution below keeps the original spec so the model sees its
+    // own range in any failure text.
+    const resolved = resolution.resolved;
+    const effectiveSpec =
+      resolved.effectiveStartRef !== undefined ||
+      resolved.effectiveEndRef !== undefined
+        ? {
+            ...spec,
+            startRef: resolved.effectiveStartRef ?? spec.startRef,
+            endRef: resolved.effectiveEndRef ?? spec.endRef,
+          }
+        : spec;
+    try {
+      const outcome = applySingleRange({
+        spec: effectiveSpec,
+        messages,
+        state,
+        runId: runIdOf(),
+        config,
+        protectedMessageIds,
+        countTokens,
+        preExistingCoverage,
+        minFloorCovered: batchFloorByTotal,
+        now,
+      });
+      blocksCreated += outcome.noop
+        ? 0
+        : outcome.refolded
+          ? outcome.refolded.length
+          : 1;
+      tokensCompressed += outcome.tokens;
+      warnings.push(...outcome.warnings);
+    } catch (error) {
+      applyErrors.push(
+        rangeError(
+          spec,
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+    }
+  }
+  return { blocksCreated, tokensCompressed, errors, warnings, notes, applyErrors };
+}
+
+// ---------------------------------------------------------------------------
+// #9689 Phase 2 — the PURE compression entry.
+//
+// applyCompression is the host-facing adapter: it owns the full CompressionState
+// (pressure domain + compression domain), the fold declaration, and the
+// side effects. compressPure is the pure core underneath it. It takes the
+// compression domain as explicit inputs — the ledger view, a block snapshot, the
+// ref map, the requested ranges, the config, and the deterministic id counters
+// — and returns the compression product: the new blocks, the validation outcome
+// (errors / warnings / notes), and the post-call counters.
+//
+// Purity contract (asserted by tests):
+//   - It never reads or writes the pressure domain (nudge / stats / latches /
+//     timestamps / terminalStreak / pendingOrphanSweep / renderDeferredRefs).
+//   - It never mutates its inputs (blocks / messageRefs / ranges are cloned or
+//     treated as read-only).
+//   - It is a pure function of its arguments: the same input yields the same
+//     output, including block/run ids (the counters are part of the input).
+//
+// What stays OUT (in the adapter, because they need the full state or are host
+// concerns): the fold I/D declaration (computeFoldDelta + the host finalize
+// hook), and the post-fold pressure-domain resets (delegated to
+// ./fold-pressure.js — applyFoldPressureReset — so the compression path writes
+// no pressure state inline; the per-turn pipeline nodes remain the pressure
+// domain's own producers and are out of scope here).
+// ---------------------------------------------------------------------------
+
+export interface CompressPureInput {
+  /** Ledger view — the exact messages compression runs against. */
+  messages: CoreMessage[];
+  /** Block snapshot — the current blocks. Cloned internally; never mutated. */
+  blocks: CompressionBlock[];
+  /** Ref map — coverage + protection domain. Read-only. */
+  messageRefs: MessageRefMap;
+  /** Hidden-orphan refs carried in (read-only boundary domain). Cloned; never mutated. */
+  hiddenOrphanRefs?: string[];
+  /** Compression history depth. READ-ONLY scalar — the gate diagnostic reads
+   *  only compressionCount; the whole producer stats object never crosses the
+   *  barrier. The adapter owns all stats writes. */
+  compressionCount: number;
+  /** Wall-clock millis for block createdAt. REQUIRED input —
+   *  compressPure never reads the clock, so the same input yields
+   *  byte-identical output (statelessness). */
+  now: number;
+  /** Requested ranges. Cloned + scrubbed internally; never mutated. */
+  ranges: RangeSpec[];
+  config: Config;
+  /** Dead-ref tombstones carried in. Cloned internally; never mutated. */
+  deadRefs?: string[];
+  /** Deterministic id counters — part of the input, so the same input yields
+   *  the same block/run ids. Default to createInitialState() when absent. */
+  nextBlockId?: number;
+  nextRunId?: number;
+  /** Caller-computed protection domain; derived from the snapshot when absent. */
+  protectedMessageIds?: Set<string>;
+  /** Token counter (injected for parity with the host ports). Pure: same text
+   *  -> same count. Defaults to defaultCountTokens. */
+  countTokens?: (text: string) => number;
+}
+
+interface CompressPureOutcomeBase {
+  /** Compression-domain blocks after the call. committed: new blocks appended;
+   *  every reject path: identical to the input snapshot. */
+  blocks: CompressionBlock[];
+  /** Dead-ref tombstones after the call. The gate "nothing resolved" branch
+   *  hands back the INPUT tombstones (it discards the working clone own); every
+   *  other path hands back the newly computed set. */
+  deadRefs?: string[];
+  nextBlockId: number;
+  nextRunId: number;
+  errors: string[];
+  warnings: string[];
+}
+
+/** Every requested range failed classification — nothing was even attempted. */
+export interface CompressPureAllFailed extends CompressPureOutcomeBase {
+  kind: "all-failed";
+}
+/** The minCompressRange / ref gate rejected the batch (nothing landed). */
+export interface CompressPureGateRejected extends CompressPureOutcomeBase {
+  kind: "gate-rejected";
+  /** true = pure resubmit of already-compressed ranges (a noop, not a failure). */
+  noop: boolean;
+}
+/** The summary-length pre-check rejected the batch (nothing landed). */
+export interface CompressPureSummaryRejected extends CompressPureOutcomeBase {
+  kind: "summary-rejected";
+}
+/** A range threw during application — atomic batch rollback (nothing landed). */
+export interface CompressPureApplyError extends CompressPureOutcomeBase {
+  kind: "apply-error";
+  /** warnings to keep on rollback = the overlap warnings, i.e. slice(0, base). */
+  warningsBase: number;
+}
+/** The pipeline ran to completion (>= 0 blocks committed). */
+export interface CompressPureCommitted extends CompressPureOutcomeBase {
+  kind: "committed";
+  blocksCreated: number;
+  tokensCompressed: number;
+  notes: string[];
+}
+
+export type CompressPureResult =
+  | CompressPureAllFailed
+  | CompressPureGateRejected
+  | CompressPureSummaryRejected
+  | CompressPureApplyError
+  | CompressPureCommitted;
+
+/**
+ * THE BARRIER (#9689) between the producer-side full session state and the pure
+ * compression consumer. `enterCompression` projects a CompressionState down to
+ * the CompressionCoreView the pure core is allowed to see; `exitCompression`
+ * writes the consumer's product back. These are the ONLY sanctioned way across
+ * the seam — everything producer-side (stats writes, nudge, latches, timestamps,
+ * rules, …) lives outside and compressPure is blind to it by construction.
+ */
+export function enterCompression(state: CompressionState): CompressionCoreView {
+  return {
+    blocks: state.blocks,
+    messageRefs: state.messageRefs,
+    deadRefs: state.deadRefs,
+    hiddenOrphanRefs: state.hiddenOrphanRefs,
+    nextBlockId: state.nextBlockId,
+    nextRunId: state.nextRunId,
+  };
+}
+
+/** The consumer's write-back surface: the fields the pure core owns and mutates.
+ *  messageRefs / hiddenOrphanRefs are READ-ONLY for the consumer, so they never
+ *  cross back — enterCompression hands them over, exitCompression ignores them. */
+export type CompressionCoreProduct = Pick<
+  CompressPureResult,
+  "blocks" | "deadRefs" | "nextBlockId" | "nextRunId"
+>;
+
+export function exitCompression(
+  state: CompressionState,
+  product: CompressionCoreProduct,
+): void {
+  state.blocks = product.blocks;
+  state.deadRefs = product.deadRefs;
+  state.nextBlockId = product.nextBlockId;
+  state.nextRunId = product.nextRunId;
+}
+
+export function compressPure(input: CompressPureInput): CompressPureResult {
+  const countTokens = input.countTokens ?? defaultCountTokens;
+
+  // Ephemeral compression-domain state. The pressure domain (nudge / stats /
+  // latches / timestamps) stays at createInitialState defaults and is never
+  // read or written below — that is the purity boundary.
+  const state: CompressionState = createInitialState();
+  state.blocks = input.blocks.map((block) => ({
+    ...block,
+    directMessageIds: [...block.directMessageIds],
+    effectiveMessageIds: [...block.effectiveMessageIds],
+    directBlockIds: [...block.directBlockIds],
+  }));
+  state.messageRefs = input.messageRefs;
+  const inputDeadRefs = input.deadRefs;
+  state.deadRefs = inputDeadRefs ? [...inputDeadRefs] : undefined;
+  state.hiddenOrphanRefs = input.hiddenOrphanRefs ? [...input.hiddenOrphanRefs] : undefined;
+  // The ephemeral stats carries ONLY the compressionCount the gate diagnostic
+  // reads. tokensCompressed/absorbedTokens are producer-domain and never read
+  // here; the adapter delegates to applyFoldPressureReset (./fold-pressure.js),
+  // the only writer outside the barrier.
+  state.stats = { tokensCompressed: 0, compressionCount: input.compressionCount };
+  if (input.nextBlockId !== undefined) state.nextBlockId = input.nextBlockId;
+  if (input.nextRunId !== undefined) state.nextRunId = input.nextRunId;
+
+  // Ranges are cloned + scrubbed internally so the caller objects are untouched
+  // (applyCompression scrubs its own copy at ingest; scrubbing an already-
+  // scrubbed string is a no-op, so the two passes compose).
+  const ranges: RangeSpec[] = input.ranges.map((spec) => ({
+    ...spec,
+    ...(spec.summary !== undefined
+      ? { summary: scrubLoneSurrogates(spec.summary) }
+      : {}),
+  }));
+
+  // Lazy run-id allocation (#2370): never advance nextRunId on a no-op failure.
+  let allocatedRunId: string | null = null;
+  const runIdOf = (): string => (allocatedRunId ??= allocateRunId(state));
+
+  const protectedMessageIds =
+    input.protectedMessageIds ??
+    computeProtectedRefs(input.messages, state, input.config, countTokens);
+  const preExistingCoverage = collectCoverage(state);
+
+  // parseRanges 1/4 — classify every requested range ONCE.
+  const { classifications, classificationErrors, consumedRanges } =
+    classifyRanges(ranges, input.messages, state);
+  // parseRanges 2/4 — #2362 dead-ref tombstones (mutates state.deadRefs).
+  const danglingBySpec = computeDeadRefTombstones(
+    state,
+    input.messages,
+    classifications,
+    ranges,
+  );
+  // parseRanges 3/4 — refold-in-place decisions (#398/#400) + counts.
+  const { refoldDecisions, allRefold, resolvableCount, unknownCount } =
+    decideRefolds(ranges, classifications, preExistingCoverage, state);
+  // parseRanges 4/4 — overlap detection (earliest wins, warn+skip).
+  const { skipSpecs, warnings: overlapWarnings } =
+    computeOverlapSkips(classifications);
+  const warnings = [...overlapWarnings];
+
+  // gate — minCompressRange pre-check. Returns null when it does not fire.
+  // gateInputState is a DISTINCT object so the gate "nothing resolved" branch
+  // (which returns inputState verbatim, discarding the tombstones) is
+  // identifiable from a plain reject (which returns the working clone). The
+  // gate never reads inputState — it only hands it back — so a shallow copy is
+  // enough, and compressPure discards whichever state object comes back.
+  const gateInputState: CompressionState = { ...state };
+  const gateResult = evaluateCompressRangeGate({
+    ranges,
+    messages: input.messages,
+    classifications,
+    skipSpecs,
+    consumedRanges,
+    refoldDecisions,
+    danglingBySpec,
+    state,
+    inputState: gateInputState,
+    config: input.config,
+    allRefold,
+    resolvableCount,
+    unknownCount,
+    classificationErrors,
+  });
+  if (gateResult !== null) {
+    const res = gateResult.result;
+    const base = {
+      blocks: state.blocks,
+      nextBlockId: state.nextBlockId,
+      nextRunId: state.nextRunId,
+      errors: res.errors,
+      warnings: res.warnings,
+    };
+    if (res.noop) {
+      // Pure resubmit — the working clone tombstones stand.
+      return { kind: "gate-rejected", noop: true, ...base, deadRefs: state.deadRefs };
+    }
+    if (gateResult.state === gateInputState) {
+      // "Nothing resolved" — hand back the INPUT tombstones (the gate discards
+      // the working clone own), matching applyCompression inputState return.
+      return { kind: "gate-rejected", noop: false, ...base, deadRefs: inputDeadRefs };
+    }
+    // Plain reject — the newly computed tombstones stand.
+    return { kind: "gate-rejected", noop: false, ...base, deadRefs: state.deadRefs };
+  }
+
+  // validateSummaries — #3003/#5894 all-or-nothing summary-LENGTH pre-check.
+  const summaryCheck = validateSummaries(
+    ranges,
+    classifications,
+    refoldDecisions,
+    skipSpecs,
+    input.config.compress,
+  );
+  const batchFloorByTotal = summaryCheck.batchFloorByTotal;
+  if (summaryCheck.lengthFailures.length > 0) {
+    return {
+      kind: "summary-rejected",
+      blocks: state.blocks,
+      deadRefs: state.deadRefs,
+      nextBlockId: state.nextBlockId,
+      nextRunId: state.nextRunId,
+      errors: [
+        "Batch rejected before folding any range — " + summaryCheck.lengthFailures.length + " of " + ranges.length + " requested range(s) failed summary-length validation: " + summaryCheck.lengthFailures.join(" | ") + ". Nothing was folded, so no prefix was rewritten. " + lengthRemediation(summaryCheck.failureKinds),
+        ...classificationErrors,
+      ],
+      warnings: [],
+    };
+  }
+
+  // #3939: pristine pre-loop snapshot — any apply-level throw rejects the WHOLE
+  // batch with zero commits instead of leaving earlier siblings landed.
+  const preLoopState = cloneState(state);
+  const warningsBase = warnings.length;
+
+  // buildBlocks — the per-range apply loop (atomic batch, shared state).
+  const applied = buildBlocks({
+    ranges,
+    messages: input.messages,
+    state,
+    config: input.config,
+    classifications,
+    skipSpecs,
+    refoldDecisions,
+    danglingBySpec,
+    protectedMessageIds,
+    batchFloorByTotal,
+    countTokens,
+    runIdOf,
+    now: input.now,
+  });
+  const errors = [...applied.errors];
+  const allWarnings = [...warnings, ...applied.warnings];
+
+  if (applied.applyErrors.length > 0) {
+    return {
+      kind: "apply-error",
+      // Roll back to the pre-loop snapshot: the input blocks + the tombstones
+      // recorded during classification, with the pre-build counters.
+      blocks: preLoopState.blocks,
+      deadRefs: preLoopState.deadRefs,
+      nextBlockId: preLoopState.nextBlockId,
+      nextRunId: preLoopState.nextRunId,
+      errors: [
+        "Batch rejected before folding any range — " + applied.applyErrors.length + " of " + ranges.length + " requested range(s) failed during application: " + applied.applyErrors.join(" | ") + ". Nothing was folded, so no prefix was rewritten. Fix or drop the offending range(s), then resend the whole batch.",
+        ...classificationErrors,
+      ],
+      warnings: allWarnings.slice(0, warningsBase),
+      warningsBase,
+    };
+  }
+
+  return {
+    kind: "committed",
+    blocks: state.blocks,
+    deadRefs: state.deadRefs,
+    nextBlockId: state.nextBlockId,
+    nextRunId: state.nextRunId,
+    errors,
+    warnings: allWarnings,
+    notes: [...applied.notes],
+    blocksCreated: applied.blocksCreated,
+    tokensCompressed: applied.tokensCompressed,
+  };
+}
+
 export function createCore(ports: Ports = {}): CompressionCore {
   const countTokens = ports.countTokens ?? defaultCountTokens;
   // #7791: one diagnostic sink per core. Hosts that embed the kernel inside an
@@ -446,700 +1396,194 @@ export function createCore(ports: Ports = {}): CompressionCore {
   function applyCompression(
     input: ApplyCompressionInput,
   ): ApplyCompressionResult {
-    const state: CompressionState = cloneState(input.state);
-    // #816 family: a model-authored summary can carry an unpaired surrogate
-    // half — e.g. the model copies a literal \uXXXX escape out of tool output
-    // into the tool-call argument, and JSON.parse of that argument yields a
-    // real lone code unit. Stored verbatim, it poisons every later request
-    // body that re-serializes the state (strict upstreams reject the whole
-    // body, non-retryable). Scrub at ingest so state never carries one. The
-    // wire layer (loop fetchUpstream / relay forward) scrubs again as the
-    // belt-and-braces for already-poisoned persisted state.
-    for (const spec of input.ranges) {
-      if (spec.summary) spec.summary = scrubLoneSurrogates(spec.summary);
+    // #9689 Phase 4: delegate to compressTurn (the node pipeline). Single
+    // implementation — applyCompression is the host-facing entry point; the
+    // compress ACTION is the compressNode -> cleanupNode -> foldDeltaNode chain.
+    return compressTurn(input);
+  }
+
+  // #9689 Phase 4: compressTurn — the compress ACTION as a node pipeline,
+  // mirroring processTurn's shape. Three independent nodes:
+  //   1. compressNode    — the pure compression (enter/compressPure/exit).
+  //   2. cleanupNode     — pressure-domain reset, reusing the fold-pressure module
+  //                        (applyFoldPressureReset). Downstream of compress, not inline.
+  //   3. foldDeltaNode   — fold I/D declaration (finalize + computeFoldDelta).
+  // The compress core (compressPure) stays pure; cleanup and delta are separate nodes
+  // so the compress action itself is just "input ranges -> output summary".
+  //
+  // compressTurn uses its OWN runner + node type (not the shared processTurn
+  // PipelineNode/PipelineContext in pipeline.ts) because the compress IO shape
+  // (state + messages + ranges + effects) differs from NodeIO (messages + state +
+  // effects). The node-chain pattern is the same; the plumbing is dedicated.
+
+  interface CompressTurnCtx {
+    readonly input: ApplyCompressionInput;
+    readonly preFoldBlockIds: Set<string>;
+  }
+
+  interface CompressNodeEffects extends Record<string, unknown> {
+    readonly rejected?: boolean;
+    readonly noop?: boolean;
+    readonly blocksCreated?: number;
+    readonly tokensCompressed?: number;
+    readonly errors?: string[];
+    readonly warnings?: string[];
+    readonly notes?: string[];
+    readonly foldDelta?: FoldDeltaResult;
+  }
+
+  interface CompressNodeIO {
+    readonly state: CompressionState;
+    readonly messages: CoreMessage[];
+    readonly ranges: ApplyCompressionInput["ranges"];
+    readonly effects: CompressNodeEffects;
+  }
+
+  interface CompressNode {
+    readonly name: string;
+    run(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO;
+    enabled?(io: CompressNodeIO, ctx: CompressTurnCtx): boolean;
+  }
+
+  function runCompressPipeline(
+    nodes: CompressNode[],
+    io: CompressNodeIO,
+    ctx: CompressTurnCtx,
+  ): CompressNodeIO {
+    let current = io;
+    for (const node of nodes) {
+      if (node.enabled && !node.enabled(current, ctx)) continue;
+      current = node.run(current, ctx);
     }
-    // Lazy run-id allocation (#2370): never advance nextRunId on a no-op
-    // failure — the host forkSnapshot fingerprint hashes full state, so a bump
-    // here would churn contextGeneration on every failed manual tool.
-    let allocatedRunId: string | null = null;
-    const runIdOf = (): string => (allocatedRunId ??= allocateRunId(state));
-    let blocksCreated = 0;
-    let tokensCompressed = 0;
-    const errors: string[] = [];
-    const warnings: string[] = [];
-    const notes: string[] = [];
+    return current;
+  }
 
-    // Default to the soft-protected zone (recent-N + last user message) when the
-    // caller doesn't pass an explicit set. This makes applyCompression safe by
-    // default; applySingleRange enforces it as a hard backstop.
-    const protectedMessageIds =
-      input.protectedMessageIds ??
-      computeProtectedRefs(
-        input.messages,
-        input.state,
-        input.config,
-        countTokens,
-      );
-
-    // This snapshot is refreshed at the top of the apply loop below (each
-    // sibling range claims against what earlier siblings in the SAME batch
-    // already cover — a frozen pre-batch snapshot let two adjacent ranges
-    // both claim the tool pair on their shared seam, breaking the
-    // no-overlapping-active-siblings invariant at the top of this file).
-    let preExistingCoverage = collectCoverage(state);
-
-    // Classify every requested range ONCE. The result feeds overlap
-    // skipSpecs, the minCompressRange pre-check, and the per-range loop —
-    // previously each re-resolved and silently swallowed failures, so
-    // consumed/unknown ranges produced misleading "too small" errors.
-    const classifications = new Map<
-      (typeof input.ranges)[number],
-      RangeResolution
-    >();
-    const classificationErrors: string[] = [];
-    const consumedRanges: typeof input.ranges = [];
-    for (const spec of input.ranges) {
-      try {
-        const resolved = resolveBoundaries({
-          startRef: spec.startRef,
-          endRef: spec.endRef,
-          messages: input.messages,
-          state,
-        });
-        classifications.set(spec, { status: "ok", resolved });
-      } catch (error) {
-        if (error instanceof BoundaryNotFoundError) {
-          classifications.set(
-            spec,
-            error.kind === "unknown"
-              ? { status: "unknown", error }
-              : { status: "consumed", error },
-          );
-          if (error.kind === "consumed") {
-            consumedRanges.push(spec);
-          } else {
-            classificationErrors.push(rangeError(spec, error.message));
-          }
-        } else {
-          classifications.set(spec, {
-            status: "invalid",
-            error: error instanceof Error ? error : new Error(String(error)),
-          });
-          classificationErrors.push(
-            rangeError(
-              spec,
-              error instanceof Error ? error.message : String(error),
-            ),
-          );
-        }
-      }
-    }
-
-    // #2362: dead-ref tracking. A requested endpoint whose ref is known to
-    // this session but backs no visible or folded message is unreachable —
-    // the client rewrote or dropped that message. Record it so every later
-    // receipt and acp_status says DEAD instead of inviting another doomed
-    // retry (the self-amplifying failure loop). Tombstone-with-clear: refs
-    // are never removed from byRef (Kernel Contract), and a tombstone lifts
-    // once its message reappears in the view.
-    const visibleIdsForDead = new Set(input.messages.map((m) => m.id));
-    let deadRefs: string[] = (state.deadRefs ?? []).filter((ref) => {
-      const rawId = state.messageRefs.byRef[ref];
-      return !(rawId !== undefined && visibleIdsForDead.has(rawId));
+  function compressNode(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO {
+    const { input } = ctx;
+    const state = io.state;
+    // BARRIER in (#9689): project the full state down to the pure consumer view.
+    const view = enterCompression(state);
+    const pure = compressPure({
+      messages: io.messages,
+      blocks: view.blocks,
+      messageRefs: view.messageRefs,
+      ranges: io.ranges,
+      config: input.config,
+      deadRefs: view.deadRefs,
+      hiddenOrphanRefs: view.hiddenOrphanRefs,
+      compressionCount: state.stats.compressionCount,
+      now: Date.now(),
+      nextBlockId: view.nextBlockId,
+      nextRunId: view.nextRunId,
+      protectedMessageIds:
+        input.protectedMessageIds ??
+        computeProtectedRefs(input.messages, input.state, input.config, countTokens),
+      countTokens,
     });
-    const danglingBySpec = new Map<(typeof input.ranges)[number], string[]>();
-    for (const spec of input.ranges) {
-      const resolution = classifications.get(spec);
-      if (resolution === undefined || resolution.status !== "consumed") continue;
-      const dangling = danglingMessageRefs(state, input.messages, spec);
-      if (dangling.length === 0) continue;
-      danglingBySpec.set(spec, dangling);
-      for (const ref of dangling) {
-        if (!deadRefs.includes(ref)) deadRefs.push(ref);
-      }
-    }
-    if (deadRefs.length > 0) {
-      state.deadRefs = [...new Set(deadRefs)].sort(
-        (a, b) => Number(a.replace(/^m/, "")) - Number(b.replace(/^m/, "")),
-      );
-    } else {
-      state.deadRefs = undefined;
-    }
+    // BARRIER out (#9689): write the consumer's product back into the working state.
+    exitCompression(state, pure);
 
-    let resolvableCount = 0;
-    let unknownCount = 0;
-    for (const resolution of classifications.values()) {
-      if (resolution.status === "ok") resolvableCount++;
-      else if (resolution.status === "unknown") unknownCount++;
-    }
-
-    // Refold-in-place (#398/#400): classify ranges against the restored-inline
-    // rule BEFORE the size gate so a pure refold never trips minCompressRange
-    // (it re-summarizes an already-folded block, no fresh messages involved).
-    // #400: full-log hosts (Pi) keep inline-restored originals in the view, so
-    // the same request RESOLVES (status ok, every id already covered) instead
-    // of classifying as consumed — a resolving range whose whole span is
-    // covered is a refold candidate too, otherwise the gate rejects the batch
-    // before the per-range loop can reach the refold path.
-    const refoldDecisions = new Map<
-      (typeof input.ranges)[number],
-      RefoldDecision
-    >();
-    const isRefoldCandidate = (resolution: RangeResolution): boolean =>
-      resolution.status === "consumed" ||
-      (resolution.status === "ok" &&
-        resolution.resolved.boundaryKind !== "block" &&
-        resolution.resolved.messageIds.every((id) =>
-          preExistingCoverage.has(id),
-        ));
-    for (const [spec, resolution] of classifications) {
-      if (isRefoldCandidate(resolution)) {
-        refoldDecisions.set(spec, evaluateRefold(state, spec));
-      }
-    }
-    const allRefold =
-      input.ranges.length > 0 &&
-      unknownCount === 0 &&
-      [...classifications.entries()].every(
-        ([spec, resolution]) =>
-          isRefoldCandidate(resolution) &&
-          refoldDecisions.get(spec)?.kind === "refold",
-      );
-
-    // Overlap detection uses resolved boundary indices, not messageIds: a
-    // summary-only range (block refs over a pruned view) has empty
-    // messageIds after synthetic-id filtering but still occupies its
-    // [startIndex, endIndex] span.
-    const rangeSpans: {
-      spec: (typeof input.ranges)[number];
-      start: number;
-      end: number;
-    }[] = [];
-    for (const [spec, resolution] of classifications) {
-      if (resolution.status !== "ok") continue;
-      rangeSpans.push({
-        spec,
-        start: resolution.resolved.startIndex,
-        end: resolution.resolved.endIndex,
-      });
-    }
-    const sortedRanges = [...rangeSpans].sort((a, b) => a.start - b.start);
-    // Overlapping ranges warn+skip (earliest wins) rather than aborting the
-    // whole batch — see ISSUE-42 / dog/billion-context-pi#21.
-    const skipSpecs = new Set<(typeof input.ranges)[number]>();
-    let acceptedMaxIndex = -1;
-    for (const entry of sortedRanges) {
-      if (entry.start <= acceptedMaxIndex) {
-        skipSpecs.add(entry.spec);
-        warnings.push(
-          `Skipped range (${entry.spec.startRef}..${entry.spec.endRef}) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint.`,
-        );
-        continue;
-      }
-      if (entry.end > acceptedMaxIndex) acceptedMaxIndex = entry.end;
-    }
-
-    if (input.config.compress.minCompressRange > 0 && input.ranges.length > 0) {
-      let totalRangeChars = 0;
-      let hasBlockBoundaryRange = false;
-      let countedRanges = 0;
-      for (const [spec, resolution] of classifications) {
-        if (resolution.status !== "ok" || skipSpecs.has(spec)) continue;
-        if (resolution.resolved.boundaryKind === "block") {
-          hasBlockBoundaryRange = true;
-          continue;
-        }
-        countedRanges++;
-        for (const id of resolution.resolved.messageIds) {
-          const msg = input.messages.find((m) => m.id === id);
-          totalRangeChars += msg?.text?.length ?? 0;
-        }
-      }
-      if (
-        !allRefold &&
-        !hasBlockBoundaryRange &&
-        totalRangeChars < input.config.compress.minCompressRange
-      ) {
-        const diagnostics = refGateDiagnostics(
-          state,
-          input.ranges.length,
-          unknownCount,
-        );
-        const firstConsumed = consumedRanges[0];
-        const covering = firstConsumed
-          ? coveringBlockIds(state, firstConsumed)
-          : [];
-        const coverDetail =
-          covering.length > 0
-            ? `its content is already summarized in active block(s) ${covering.join(", ")}${covering.length === 1 ? ` — use search_context or decompress ${covering[0]} if you need details from it` : ""}`
-            : `its refs no longer point to directly compressible content (stale block ref(s) distilled or consumed by higher-tier blocks)`;
-        // All consumed ranges contribute blockers (deduped), not just the first:
-        // a later blocked range must still be named when the batch is rejected.
-        const refoldReasons = [
-          ...new Set(
-            consumedRanges.flatMap((spec) => {
-              const decision = refoldDecisions.get(spec);
-              return decision?.kind === "blocked" ? decision.reasons : [];
-            }),
-          ),
-        ];
-        const refoldSuffix = (reasons: string[]) =>
-          reasons.length > 0
-            ? ` Refold blocked: ${reasons.join("; ")}. Restore the affected block(s) inline (decompress with inline:true), then recompressing the same range updates them in place`
-            : "";
-        const refoldDetail = refoldSuffix(refoldReasons);
-        // #402: under full-log hosts a covered span RESOLVES (status ok)
-        // instead of classifying as consumed, so its blockers never reach
-        // refoldReasons above — without them the bare "too small" hint below
-        // hides the real fix (restore the covering block inline).
-        const okBlockedReasons = [
-          ...new Set(
-            [...classifications.entries()].flatMap(([spec, resolution]) => {
-              if (skipSpecs.has(spec) || resolution.status !== "ok") return [];
-              const decision = refoldDecisions.get(spec);
-              return decision?.kind === "blocked" ? decision.reasons : [];
-            }),
-          ),
-        ];
-        const danglingRefs = consumedRanges.flatMap(
-          (spec) => danglingBySpec.get(spec) ?? [],
-        );
-        // #3302: name the failing endpoints — "unknown ranges in request=1/1"
-        // said nothing about WHICH side failed, so the model kept re-probing
-        // the same doomed endId against fresh startIds.
-        const unknownEndpoints = new Set<string>();
-        for (const [spec, resolution] of classifications) {
-          if (resolution.status !== "unknown") continue;
-          const endpoint = resolution.error.endpoint;
-          unknownEndpoints.add(
-            `${endpoint}Id=${endpoint === "start" ? spec.startRef : spec.endRef}`,
-          );
-        }
-        let gateMessage =
-          resolvableCount === 0 &&
-          consumedRanges.length === 0 &&
-          unknownCount > 0
-            ? `None of the ${input.ranges.length} requested range(s) resolved — every ref is unknown to this session${unknownEndpoints.size > 0 ? `, failing endpoints: ${[...unknownEndpoints].join(", ")}` : ""}. Refs are per-session snapshots, assigned once when a message is first rendered; no compress reassigns them. An unknown ref is usually a stale artifact from an earlier generation (switching model or upstream mid-conversation starts a fresh session whose refs restart at m00001, and a native-compaction rebase resets them the same way) or a typo — but a number at or below the highest allocated ref may also simply be an unallocated gap: the ref space is sparse. ${diagnostics} Do not probe for valid numbers. Run acp_status, then call the compress tool again using only the refs it reports.`
-            : consumedRanges.length > 0
-              ? danglingRefs.length > 0
-                ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}): refs ${danglingRefs.join(", ")} are known to this session but no longer back any visible or folded message — the client rewrote or dropped those messages (an edit reissues a new ref; host-native compaction or a bulk history rewrite drops them outright), and no active block covers them. These refs are now recorded as DEAD: no range that includes them can compress now or later, whatever the neighbors. Do not retry this range in any form — run acp_status and target only the live refs it reports. ${diagnostics}`
-                : `Requested range(s) already compressed (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — ${coverDetail}${refoldDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(input.config, state)}`
-              : countedRanges > 0
-                ? `Total compressible content too small (${totalRangeChars} chars across ${countedRanges} range(s), min ${input.config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
-                : null;
-        if (gateMessage === null) {
-          // No range was counted (every spec failed classification, e.g.
-          // unparseable refs). The per-range errors name the real cause; a
-          // "too small" verdict here would mislead the model into combining
-          // more messages instead of fixing its refs (#310).
-          return {
-            state: input.state,
-            result: {
-              blocksCreated: 0,
-              tokensCompressed: 0,
-              errors: [...classificationErrors],
-              warnings: [],
-            },
-          };
-        }
-        const reversalNotes: string[] = [];
-        for (const [spec, resolution] of classifications) {
-          if (resolution.status === "ok" && !skipSpecs.has(spec)) {
-            const note = resolution.resolved.reversedNote;
-            if (note) reversalNotes.push(note);
-          }
-        }
-        if (reversalNotes.length > 0) {
-          gateMessage += ` ${reversalNotes.join(" ")}`;
-        }
-
-        // #4521: a PURE resubmit (every requested range already consumed,
-        // no dangling/dead refs, nothing countable left) is the idempotent
-        // retry of an already-folded bill of work — historically refused with
-        // "Requested range(s) already compressed", which read as a failure and
-        // dragged another retry. Return it as the no-op success class instead:
-        // same informative text, zero errors, host renders a "[Compression
-        // no-op:" receipt that folds away (#4289 class). Mixed batches (some
-        // consumed + some live-but-too-small) keep the refusal — there is real
-        // work left to re-plan.
-        const pureResubmit =
-          countedRanges === 0 &&
-          consumedRanges.length > 0 &&
-          danglingRefs.length === 0 &&
-          unknownCount === 0;
-        if (pureResubmit) {
-          return {
-            state,
-            result: {
-              blocksCreated: 0,
-              tokensCompressed: 0,
-              errors: [],
-              warnings: [`${gateMessage} Nothing failed and nothing needed redoing — do not resend these ranges.`],
-              noop: true,
-            },
-          };
-        }
-
-        // Rejected batches still carry their side effect: the dead-ref
-        // tombstones marked above (#2362). The clone differs from input.state
-        // ONLY in that field before the gate, so returning it is safe.
-        return {
-          state,
-          result: {
-            blocksCreated: 0,
-            tokensCompressed: 0,
-            errors: [gateMessage, ...classificationErrors],
-            warnings: [],
-          },
-        };
-      }
-    }
-
-    // #3003: all-or-nothing summary-LENGTH pre-check. Length-class failures are
-    // pure functions of (spec.summary, spec.summaryMaxChars, cfg) — no state and
-    // no cross-range coverage — so they can be screened BEFORE any block commits.
-    // Screening them here turns the common PARTIAL outcome (one oversized summary
-    // rejects while sibling ranges land and open a seam) into a clean 0-commit
-    // reject: nothing lands, so the model's single retry pays ONE seam instead of
-    // two. Content-class failures (protected-zone / turn-integrity / no-new-
-    // messages) DO depend on state + cross-range coverage and stay per-range below.
-    // Scope is EXACTLY the fold-candidate set that mutates state in the loop —
-    // never every requested range, else a consumed range whose summary happens to
-    // be long would wrongly kill a batch whose real candidates all validate.
-    // #5894: the FLOOR judges the BATCH, not each paragraph. A multi-candidate
-    // batch passes when its COMBINED summaries reach minSummaryLength — one
-    // trivial span may honestly earn a few words without atomically killing its
-    // siblings (#3003's own advice was "drop the offending range(s)", which then
-    // failed ALONE against the same floor and spun). A single folding candidate
-    // keeps guarding its own summary; EMPTY and MAX stay per-range in both shapes.
-    let batchFloorByTotal = false;
-    {
-      const foldCandidates: ApplyCompressionInput["ranges"][number][] = [];
-      for (const spec of input.ranges) {
-        if (skipSpecs.has(spec)) continue;
-        const resolution = classifications.get(spec);
-        if (resolution === undefined) continue;
-        const foldsFresh = resolution.status === "ok";
-        const foldsRefold =
-          resolution.status === "consumed" &&
-          refoldDecisions.get(spec)?.kind === "refold";
-        if (!foldsFresh && !foldsRefold) continue;
-        foldCandidates.push(spec);
-      }
-      const lengthFailures: string[] = [];
-      // #6730: track the DIRECTION of each length failure so the remediation
-      // text below points the same way the validation failed (grow for
-      // too-short/empty, shrink for too-long) instead of one generic "shorten
-      // to fit its cap" that is backwards for the too-short case.
-      const failureKinds = new Set<SummaryLengthKind>();
-      const minLen = input.config.compress.minSummaryLength;
-      if (foldCandidates.length === 1) {
-        const solo = foldCandidates[0]!;
-        try {
-          validateSummaryLength(solo, input.config.compress);
-        } catch (error) {
-          if (isSummaryLengthError(error)) failureKinds.add(error.kind);
-          lengthFailures.push(
-            rangeError(
-              solo,
-              error instanceof Error ? error.message : String(error),
-            ),
-          );
-        }
-      } else {
-        for (const spec of foldCandidates) {
-          try {
-            validateSummaryLength(spec, input.config.compress, { skipMin: true });
-          } catch (error) {
-            if (isSummaryLengthError(error)) failureKinds.add(error.kind);
-            lengthFailures.push(
-              rangeError(
-                spec,
-                error instanceof Error ? error.message : String(error),
-              ),
-            );
-          }
-        }
-        if (minLen > 0 && foldCandidates.length > 1) {
-          const total = foldCandidates.reduce(
-            (sum, spec) => sum + (spec.summary?.trim() ?? "").length,
-            0,
-          );
-          if (total < minLen) {
-            failureKinds.add("tooShort");
-            lengthFailures.push(
-              `Batch summary too short (${total} chars across ${foldCandidates.length} ranges, min ${minLen}). The combined summaries must capture the compressed content's key information.`,
-            );
-          }
-        }
-      }
-      batchFloorByTotal = foldCandidates.length > 1;
-      if (lengthFailures.length > 0) {
-        // Rejected batches carry their dead-ref tombstone side effect (#2362):
-        // the clone differs from input.state only in deadRefs before this point,
-        // so returning it is safe (same contract as the minCompressRange gate).
-        return {
-          state,
-          result: {
-            blocksCreated: 0,
-            tokensCompressed: 0,
-            errors: [
-              `Batch rejected before folding any range — ${lengthFailures.length} of ${input.ranges.length} requested range(s) failed summary-length validation: ${lengthFailures.join(" | ")}. Nothing was folded, so no prefix was rewritten. ${lengthRemediation(failureKinds)}`,
-              ...classificationErrors,
-            ],
-            warnings: [],
-          },
-        };
-      }
-    }
-
-    // #3939 (PR-B item ④, extends #3670/#3003 to content class): the length
-    // pre-check above cannot screen content-class fatals (protected-zone /
-    // turn-integrity / livelock / empty-range) because they depend on state
-    // plus cross-range coverage — range N+1's eligibility may hinge on range N
-    // having landed. So apply the loop and keep a pristine pre-loop snapshot;
-    // any apply-level throw rejects the WHOLE batch with zero commits instead
-    // of leaving earlier siblings landed (the #3003 double-seam shape: a fold
-    // seam PLUS the retry seam on the model's next attempt). Classification-
-    // level outcomes (unknown / invalid / consumed-skip) never mutate state,
-    // so they stay per-range and do NOT poison the batch.
-    const preLoopState = cloneState(state);
-    const applyErrors: string[] = [];
-    const warningsBase = warnings.length;
-    // #3769: capture which blocks already exist so, after the loop, we can tell
-    // which were created by THIS fold and where it starts (for the orphan sweep).
-    const preFoldBlockIds = new Set(state.blocks.map((b) => b.blockId));
-
-
-    for (const spec of input.ranges) {
-      // The batch applies every range to ONE shared state in order, so each
-      // projection must judge "already covered" against the siblings that
-      // landed EARLIER in this same batch, not only the pre-batch snapshot:
-      // without the refresh, two adjacent ranges whose spans share the seam
-      // tool pair both claimed it (two active sibling blocks directly owning
-      // the same messages). First-come-first-served: the earlier range keeps
-      // the seam; the later one shrinks to its own new messages or becomes
-      // the #4521 idempotent no-op. Cheap: active blocks × their id sets.
-      preExistingCoverage = collectCoverage(state);
-      if (skipSpecs.has(spec)) continue;
-      const resolution = classifications.get(spec);
-      if (resolution === undefined) continue;
-      if (resolution.status === "consumed") {
-        const decision = refoldDecisions.get(spec);
-        if (decision?.kind === "refold") {
-          try {
-            applyRefolds({
-              spec,
-              state,
-              runId: runIdOf(),
-              config: input.config,
-              blockIds: decision.blocks.map((block) => block.blockId),
-              minFloorCovered: batchFloorByTotal,
-            });
-            blocksCreated += decision.blocks.length;
-          } catch (error) {
-            applyErrors.push(
-              rangeError(
-                spec,
-                error instanceof Error ? error.message : String(error),
-              ),
-            );
-          }
-          continue;
-        }
-        const reasons = decision?.kind === "blocked" ? decision.reasons : [];
-        const dangling = danglingBySpec.get(spec);
-        warnings.push(
-          dangling && dangling.length > 0
-            ? `Skipped range (${spec.startRef}..${spec.endRef}) — its refs ${dangling.join(", ")} are DEAD (the client rewrote or dropped those messages); this range can never compress, do not retry it.`
-            : `Skipped range (${spec.startRef}..${spec.endRef}) — already compressed${reasons.length > 0 ? `: ${reasons.join("; ")}` : " (messages consumed by existing block(s))"}; nothing to compress.`,
-        );
-        continue;
-      }
-      if (resolution.status === "unknown" || resolution.status === "invalid") {
-        errors.push(rangeError(spec, resolution.error.message));
-        continue;
-      }
-      warnings.push(...resolution.resolved.snappedBoundaries);
-      const note = resolution.resolved.reversedNote;
-      if (note) notes.push(note);
-      // A clamped endpoint landed on a real message but the REQUESTED ref was
-      // never allocated in this session — it will be minted for an unrelated
-      // later message, so persisting it as the block's recorded span aliases
-      // that future message. Record the effective (anchored) ref instead;
-      // error attribution below keeps the original spec so the model sees its
-      // own range in any failure text.
-      const resolved = resolution.resolved;
-      const effectiveSpec =
-        resolved.effectiveStartRef !== undefined ||
-        resolved.effectiveEndRef !== undefined
-          ? {
-              ...spec,
-              startRef: resolved.effectiveStartRef ?? spec.startRef,
-              endRef: resolved.effectiveEndRef ?? spec.endRef,
-            }
-          : spec;
-      try {
-        const outcome = applySingleRange({
-          spec: effectiveSpec,
-          messages: input.messages,
-          state,
-          runId: runIdOf(),
-          config: input.config,
-          protectedMessageIds,
-          countTokens,
-          preExistingCoverage,
-          minFloorCovered: batchFloorByTotal,
-        });
-        blocksCreated += outcome.noop
-          ? 0
-          : outcome.refolded
-            ? outcome.refolded.length
-            : 1;
-        tokensCompressed += outcome.tokens;
-        warnings.push(...outcome.warnings);
-      } catch (error) {
-        applyErrors.push(
-          rangeError(
-            spec,
-            error instanceof Error ? error.message : String(error),
-          ),
-        );
-      }
-    }
-
-    if (applyErrors.length > 0) {
-      // Same contract as the gate paths above: the returned state differs
-      // from input.state only in the #2362 dead-ref tombstones recorded during
-      // classification. Nothing else landed, so no prefix was rewritten.
+    if (
+      pure.kind === "all-failed" ||
+      pure.kind === "gate-rejected" ||
+      pure.kind === "summary-rejected" ||
+      pure.kind === "apply-error"
+    ) {
+      // Every reject path: nothing landed. The pure core already produced the
+      // final errors/warnings.
       return {
-        state: preLoopState,
-        result: {
+        ...io,
+        effects: {
+          rejected: true,
           blocksCreated: 0,
           tokensCompressed: 0,
-          errors: [
-            `Batch rejected before folding any range — ${applyErrors.length} of ${input.ranges.length} requested range(s) failed during application: ${applyErrors.join(" | ")}. Nothing was folded, so no prefix was rewritten. Fix or drop the offending range(s), then resend the whole batch.`,
-            ...classificationErrors,
-          ],
-          warnings: warnings.slice(0, warningsBase),
+          errors: pure.errors,
+          warnings: pure.warnings,
+          ...(pure.kind === "gate-rejected" && pure.noop ? { noop: true } : {}),
         },
       };
     }
-
-    state.stats.compressionCount += blocksCreated;
-    state.stats.tokensCompressed += tokensCompressed;
-
-    if (blocksCreated > 0) {
-      // #3769: record where THIS fold starts so the next processTurn sweeps
-      // orphan failures at/after it cache-neutrally, leaving orphans before it
-      // in the still-cached prefix. Kept as the running min across folds that
-      // commit before a sweep consumes it. The position comes from the covered
-      // message refs of each new block, NOT its startRef string: a block-boundary
-      // spec stores startRef="bN", whose digits are a BLOCK number, not a message
-      // position — parsing it would mark the sweep far too early and rewrite the
-      // still-cached prefix (#3769 again). refNum returns null for unmapped/blocked
-      // ids, so a fully-pruned coverage simply sets no marker (under-sweep is safe;
-      // over-sweep is not).
-      let foldStartRef: number | undefined;
-      for (const b of state.blocks) {
-        if (preFoldBlockIds.has(b.blockId)) continue;
-        for (const id of b.effectiveMessageIds) {
-          const num = refNum(state.messageRefs.byRaw[id]);
-          if (num !== null && (foldStartRef === undefined || num < foldStartRef)) {
-            foldStartRef = num;
-          }
-        }
-      }
-      if (foldStartRef !== undefined) {
-        state.pendingOrphanSweepMinRef =
-          state.pendingOrphanSweepMinRef === undefined
-            ? foldStartRef
-            : Math.min(state.pendingOrphanSweepMinRef, foldStartRef);
-      }
-      // Compress succeeded: clear the growth baseline so the next turn
-      // re-establishes it at the new (lower) token count. Without this the
-      // nudge re-fires in a feedback loop (the §5.7 baseline-reset bug).
-      state.nudge.lastPerMessageNudgeTokens = 0;
-      state.nudge.lastNudgeShownTokens = 0;
-      // Clearing the per-tier cadence too: after a successful compression
-      // (which may have consumed blocks of tier N to produce tier N+1), every
-      // tier should be eligible to re-evaluate from the new token count.
-      state.nudge.lastShownByTier = {};
-      // #5415: the #5293 abort-absorb debt bank drained with the backlog it
-      // tracked — a fresh cadence starts from a clean slate.
-      state.nudge.absorbedDebt = 0;
-      state.nudge.absorbCount = 0;
-      // #5698: T1 harvest-stall accounting (consume-once). The tier-1 fire
-      // banked its offered pending; this fold answers it. A distill (any new
-      // block above tier 1) proves the distillation channel delivers — clear
-      // the stall. A message-shaped fold harvesting < STALL_HARVEST_RATIO of
-      // the offered pending is partial compliance: the T1 channel is not
-      // draining while the block pile keeps growing (#5671 treadmill) — set
-      // the stall so arbitration can route to mass-qualified distillation.
-      const distilled = state.blocks
-        .filter((b) => !preFoldBlockIds.has(b.blockId))
-        .some((b) => (b.tier ?? 1) > 1);
-      const firePending = state.nudge.lastT1FirePending;
-      if (distilled) {
-        state.nudge.t1HarvestStall = false;
-        state.nudge.lastT1FirePending = undefined;
-      } else if (firePending !== undefined && firePending > 0) {
-        state.nudge.t1HarvestStall =
-          tokensCompressed < STALL_HARVEST_RATIO * firePending;
-        state.nudge.lastT1FirePending = undefined;
-      }
-      // A successful compression is by definition viable progress — restart
-      // the terminal-floor streak so the escape signal can only fire again
-      // after N fresh stuck events (#300).
-      state.terminalStreak = 0;
-      // #3939 ③/#3691: the fold reset the truncation landscape — clipped
-      // originals under the fold are gone from the view and the watermark
-      // re-evaluates from the new (lower) count, so the latch retires with it.
-      // Holding it would replay stale clips onto a view the fold rewrote.
-      state.emergencyTruncateLatch = undefined;
-      // #3939 ②/#3805: the fold rewrote history — the migration deferral
-      // rides it. Any surviving carrier may render its tag from here on; the
-      // rewrite is attributed to the fold, not to a quiet turn.
-      state.renderDeferredRefs = undefined;
-      // #3939 ⑤: the latch refresh rides the fold's own history rewrite —
-      // the next pass re-latches every visible message's transform output
-      // fresh (absorb hides apply, keep-last-only demotions land).
-      state.viewLatches = undefined;
-    }
-
-    // #9635: expose the fold declaration. Computed over the ledger view
-    // (input.fold.view) with the fold config, AFTER every state mutation of
-    // this call has landed — so the declaration describes the committed fold.
-    // computeFoldDelta deep-clones the state (syncBlocks), so the returned
-    // `state` (block-creating) is not mutated. tokenCount is unused by the
-    // fold pipeline's nodes (reconcile/syncBlocks/prune/preTransformSnapshot/
-    // reasoningBlank/hideCompressCalls/viewLatch) — 0 is exact; no host input
-    // needed. Only when a fold was actually committed (blocksCreated > 0).
-    let fold: FoldDeltaResult | undefined;
-    if (input.fold && blocksCreated > 0) {
-      // #9635 review (kernel agent, CRITICAL): run the host finalize hook on the
-      // built state BEFORE the declaration is computed, so host-side mutations
-      // the booking must keep (#2748 image footer, #2627 turn-sep scrub) are
-      // baked into BOTH the declared carriers and the declaration's state
-      // snapshot. The booking commits that snapshot; a mutation applied only
-      // after applyCompression returns would be reverted by it.
-      input.fold.finalize?.(state);
-      fold = computeFoldDelta({ messages: input.fold.view, state, config: input.fold.config, tokenCount: 0 });
-    }
-
+    // committed.
     return {
-      state,
+      ...io,
+      effects: {
+        blocksCreated: pure.blocksCreated,
+        tokensCompressed: pure.tokensCompressed,
+        errors: pure.errors,
+        warnings: pure.warnings,
+        ...(pure.notes.length > 0 ? { notes: pure.notes } : {}),
+        ...(pure.blocksCreated === 0 && pure.errors.length === 0 ? { noop: true } : {}),
+      },
+    };
+  }
+
+  function cleanupNode(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO {
+    const e = io.effects;
+    applyFoldPressureReset(
+      io.state,
+      e.blocksCreated ?? 0,
+      e.tokensCompressed ?? 0,
+      ctx.preFoldBlockIds,
+    );
+    return io;
+  }
+
+  function foldDeltaNode(io: CompressNodeIO, ctx: CompressTurnCtx): CompressNodeIO {
+    const fold = ctx.input.fold;
+    if (!fold || (io.effects.blocksCreated ?? 0) <= 0) return io;
+    fold.finalize?.(io.state);
+    const foldDelta = computeFoldDelta({
+      messages: fold.view,
+      state: io.state,
+      config: fold.config,
+      tokenCount: 0,
+    });
+    return { ...io, effects: { ...io.effects, foldDelta } };
+  }
+
+  function buildCompressNodes(): CompressNode[] {
+    return [
+      { name: "compress", run: compressNode },
+      {
+        name: "cleanup",
+        run: cleanupNode,
+        enabled: (io) => io.effects.rejected !== true,
+      },
+      {
+        name: "foldDelta",
+        run: foldDeltaNode,
+        enabled: (io, ctx) => io.effects.rejected !== true && !!ctx.input.fold && (io.effects.blocksCreated ?? 0) > 0,
+      },
+    ];
+  }
+
+  function compressTurn(input: ApplyCompressionInput): ApplyCompressionResult {
+    const state = cloneState(input.state);
+    const ranges = input.ranges.map((range) => ({
+      ...range,
+      ...(range.summary !== undefined
+        ? { summary: scrubLoneSurrogates(range.summary) }
+        : {}),
+    }));
+    const preFoldBlockIds = new Set(state.blocks.map((block) => block.blockId));
+
+    const final = runCompressPipeline(
+      buildCompressNodes(),
+      { state, messages: input.messages, ranges, effects: {} },
+      { input, preFoldBlockIds },
+    );
+
+    const e = final.effects;
+    const fold = e.foldDelta;
+    return {
+      state: final.state,
       result: {
-        blocksCreated,
-        tokensCompressed,
-        errors,
-        warnings,
-        ...(notes.length > 0 ? { notes } : {}),
-        // #4521: a batch where every range was a no-op/skip (covered,
-        // protected, refold-blocked skips) committed nothing and failed
-        // nothing — surface the no-op class so the host renders the
-        // success-shaped receipt instead of "FAILED: no blocks created".
-        ...(blocksCreated === 0 && errors.length === 0 ? { noop: true } : {}),
+        blocksCreated: e.blocksCreated ?? 0,
+        tokensCompressed: e.tokensCompressed ?? 0,
+        errors: e.errors ?? [],
+        warnings: e.warnings ?? [],
+        ...(e.notes ? { notes: e.notes } : {}),
+        ...(e.noop ? { noop: true } : {}),
       },
       ...(fold ? { fold } : {}),
     };
@@ -1369,12 +1813,18 @@ export function createCore(ports: Ports = {}): CompressionCore {
       initial,
       ctx,
     );
-    const reclaimed = runPipeline([reasoningBlankNode], folded, ctx);
+    // #9689 goal ⑥ (phase B): reasoning reclamation is OFF in the fold for
+    // now. It returns later as a clean D+I (retire + re-insert), never an
+    // in-place U. Skipping the blank node keeps the fold's declared product
+    // I+D-only — no reasoning U, no reasoningBlankRefs.
+    const reclaimed = folded;
     const closed = runPipeline([hideCompressCallsNode, viewLatchNode], reclaimed, ctx);
     const state = finalizePassState(closed.state, inboundIds);
-    // DECLARE the delta — the #9232 shape, byte-for-byte unchanged: D = the
-    // fold's retired rows, I = the carriers it inserted, survivors declared
-    // whole (the host's ledger comparison stays the gate that picks U's).
+    // DECLARE the delta — #9689 goal ⑥: the fold's product is I+D ONLY.
+    // D = the fold's retired rows, I = the carriers it inserted. Survivors are
+    // NOT declared (no `updated`): the fold never mutates a survivor's bytes,
+    // so there is nothing to compare and no U channel — the retired #9682
+    // sidecar-comparator family of bugs cannot occur by construction.
     const inputIdSet = new Set(input.messages.map((m) => m.id));
     const outputIdSet = new Set(closed.messages.map((m) => m.id));
     const deletedIds: string[] = [];
@@ -1382,12 +1832,9 @@ export function createCore(ports: Ports = {}): CompressionCore {
       if (!outputIdSet.has(id)) deletedIds.push(id);
     }
     const inserted: FoldDeltaInsertion[] = [];
-    const updated: FoldDeltaUpdate[] = [];
     let prevOutId: string | null = null;
     for (const m of closed.messages) {
-      if (inputIdSet.has(m.id)) {
-        updated.push({ id: m.id, message: m });
-      } else {
+      if (!inputIdSet.has(m.id)) {
         inserted.push({ afterId: prevOutId, message: m });
       }
       prevOutId = m.id;
@@ -1396,7 +1843,6 @@ export function createCore(ports: Ports = {}): CompressionCore {
       state,
       deletedIds,
       inserted,
-      updated,
       reasoningBlankRefs: reclaimed.effects.reasoningBlankRefs,
     };
   }
@@ -1444,6 +1890,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
     processTurn,
     processTurnIncremental,
     applyCompression,
+    compressTurn,
     computeFoldDelta,
     defaultNodes,
     decompress,
@@ -1895,7 +2342,7 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
 const nudgeNode: PipelineNode = {
   name: "nudge-inject",
   run(io, ctx) {
-    const nudge = decideNudge({
+    const { decision, nudge: decidedNudge } = decideNudge({
       tokenCount: ctx.tokenCount,
       tokenCountSource: ctx.tokenCountSource,
       config: ctx.config,
@@ -1905,7 +2352,7 @@ const nudgeNode: PipelineNode = {
       countTokens: ctx.countTokens,
     });
 
-    let stamped = { ...io.state.nudge };
+    let stamped: NudgeState = { ...decidedNudge };
 
     // #3674: every nudge reference is a LOW-WATER mark — it may only ride
     // DOWN with the observed token count, never up. Growth therefore always
@@ -1962,29 +2409,29 @@ const nudgeNode: PipelineNode = {
       }
     }
 
-    if (nudge.shouldInject) {
+    if (decision.shouldInject) {
       stamped.lastNudgeShownTokens = ctx.tokenCount;
       // Record the injected tier's own cadence baseline. Shared baseline
       // (lastNudgeShownTokens) suppresses lower-priority tiers within this
       // turn; the per-tier entry throttles re-firing of the SAME tier.
-      if (nudge.tier !== null) {
+      if (decision.tier !== null) {
         stamped.lastShownByTier = {
           ...stamped.lastShownByTier,
-          [nudge.tier]: ctx.tokenCount,
+          [decision.tier]: ctx.tokenCount,
         };
       }
       // #5698: bank the offered tier-1 mass as the compliance denominator —
       // the first applyCompression after this fire compares its harvest
       // against this number to detect a non-draining T1 channel.
-      if (nudge.tier === 1 && nudge.breakdown) {
-        stamped.lastT1FirePending = nudge.breakdown.pendingT1;
+      if (decision.tier === 1 && decision.breakdown) {
+        stamped.lastT1FirePending = decision.breakdown.pendingT1;
       }
     }
 
     return {
       ...io,
-      state: { ...io.state, nudge: stamped },
-      effects: { ...io.effects, nudge },
+      state: exitNudge(io.state, stamped),
+      effects: { ...io.effects, nudge: decision },
     };
   },
 };
@@ -2171,6 +2618,8 @@ interface SingleRangeInput {
    *  (multi-candidate batch met minSummaryLength in TOTAL) — waive the
    *  per-range min; EMPTY + MAX stay enforced. */
   minFloorCovered?: boolean;
+  /** Wall-clock millis for block createdAt (threaded from compressPure). */
+  now: number;
 }
 
 interface SingleRangeOutcome {
@@ -2450,7 +2899,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     effectiveMessageIds: [...effectiveMessageIds],
     directBlockIds: [...consumedBlockIds],
     compressedTokens,
-    createdAt: Date.now(),
+    createdAt: input.now,
     survivedCount: 0,
     generation: "young",
     active: true,
@@ -2618,6 +3067,33 @@ function validateSummaryLength(
   }
 }
 
+/**
+ * THE NUDGE BARRIER (#9689) — mirrors enterCompression/exitCompression for the
+ * nudge sub-object. `enterNudge` is the read endpoint (the pure decision layer
+ * sees ONLY this NudgeState view); `exitNudge` is the write endpoint (the
+ * execution layer stamps the view and writes it back as a fresh state). The
+ * decision layer (decideNudge) never mutates state — it computes the next
+ * NudgeState and returns it; the producer side lives in nudgeNode.
+ */
+export function enterNudge(state: CompressionState): NudgeState {
+  return state.nudge;
+}
+
+export function exitNudge(
+  state: CompressionState,
+  nudge: NudgeState,
+): CompressionState {
+  return { ...state, nudge };
+}
+
+/** decideNudge is pure: it returns the decision AND the next nudge view (it
+ *  never mutates the incoming state). The execution layer (nudgeNode) owns
+ *  stamping / injection and writes the result back via exitNudge. */
+export interface NudgeDecisionResult {
+  decision: NudgeDecision;
+  nudge: NudgeState;
+}
+
 interface NudgeInput {
   tokenCount: number;
   tokenCountSource?: "usage" | "estimate";
@@ -2701,8 +3177,13 @@ function pendingByTier(
   return out;
 }
 
-function decideNudge(input: NudgeInput): NudgeDecision {
+function decideNudge(input: NudgeInput): NudgeDecisionResult {
   const { config, state, tokenCount, recommendation, countTokens } = input;
+  // BARRIER in (#9689): the decision layer reads nudge state ONLY through the
+  // nudge view, and never mutates it — it computes the next NudgeState and
+  // returns it (NudgeDecisionResult). Stamping / injection live in nudgeNode,
+  // outside this pure core.
+  const nudge = enterNudge(state);
   const limit = config.modelContextLimit;
   // #8153: percentage bands judge against the UNRESERVED window when the host
   // supplies it — `modelContextLimit` may carry the output-headroom-reserved
@@ -2746,9 +3227,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // first round, so pressure is injected the moment it first arrives.
   const estimateHoldStreak =
     input.tokenCountSource === "estimate"
-      ? (state.nudge.estimateHoldStreak ?? 0) + 1
+      ? (nudge.estimateHoldStreak ?? 0) + 1
       : 0;
-  state.nudge.estimateHoldStreak = estimateHoldStreak > 0 ? estimateHoldStreak : undefined;
   const maxEstimateHoldRounds = Math.max(
     0,
     Math.floor(config.nudge.maxEstimateHoldRounds ?? 2),
@@ -2759,8 +3239,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     config.nudge.requireUsageSampleForPressure !== false &&
     estimateHoldStreak <= maxEstimateHoldRounds;
 
-  const baseline = state.nudge.lastPerMessageNudgeTokens;
-  const hadPendingNudge = state.nudge.lastNudgeShownTokens > 0;
+  const baseline = nudge.lastPerMessageNudgeTokens;
+  const hadPendingNudge = nudge.lastNudgeShownTokens > 0;
 
   const hasPendingNudge = hadPendingNudge;
   const effectiveThreshold = hasPendingNudge
@@ -2768,8 +3248,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     : nudgeGrowthTokens;
 
   const growthReference =
-    state.nudge.lastNudgeShownTokens > 0
-      ? state.nudge.lastNudgeShownTokens
+    nudge.lastNudgeShownTokens > 0
+      ? nudge.lastNudgeShownTokens
       : baseline > 0
         ? baseline
         : tokenCount;
@@ -2826,7 +3306,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // qualifies. Absent the flag (eager lanes, fresh states, tiers off)
   // everything decides byte-identically.
   const t1HarvestStall =
-    config.tiers.enabled && state.nudge.t1HarvestStall === true;
+    config.tiers.enabled && nudge.t1HarvestStall === true;
   let stallEscalated = false;
   // #8153: escalation band = [maxContextLimitPct − 0.05, maxContextLimitPct).
   // Below the pressure line the kernel is quiet (pending < growth threshold)
@@ -2854,7 +3334,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // usage band still waits, as before; and the tier branches below apply
   // unchanged.
   const firstSightMassReady =
-    state.nudge.lastNudgeShownTokens === 0 &&
+    nudge.lastNudgeShownTokens === 0 &&
     baseline === 0 &&
     usage >= config.nudge.minContextLimitPct &&
     Math.max(t1Eff, t2Pen, t3Pen) >= nudgeGrowthTokens;
@@ -2863,15 +3343,15 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // clients (85 absorbs in one 4.5h log) then never cross the floor and a
   // huge ready mass sits idle for hours ("growth 4450 < floor 33750, ready:
   // T1 302220"). The host banks the repeatedly-skipped MEASURED growth into
-  // state.nudge.absorbedDebt and counts the absorbs. Debt (and the drain
+  // nudge.absorbedDebt and counts the absorbs. Debt (and the drain
   // guard below) pay ONLY once absorbCount >= 2: a SINGLE abort stays
   // byte-identically quiet as #5293 pinned — its debt may be large (one
   // abort after a long quiet stretch banks the whole interval) but it must
   // not re-fire the cadence on the user's redirect. The SECOND absorb is
   // the proof the session is abort-heavy, not redirect-polite, so the bank
   // pays into the floor like live growth and the 209-era cadence recovers.
-  const absorbedDebt = state.nudge.absorbedDebt ?? 0;
-  const absorbCount = state.nudge.absorbCount ?? 0;
+  const absorbedDebt = nudge.absorbedDebt ?? 0;
+  const absorbCount = nudge.absorbCount ?? 0;
   const repeatAbsorbs = absorbCount >= 2;
   const payableDebt = repeatAbsorbs ? absorbedDebt : 0;
   // Backlog-drain guard (#5415; same philosophy as the #194 first-sight
@@ -2885,7 +3365,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   const backlogDrainReady =
     repeatAbsorbs &&
     absorbedDebt > 0 &&
-    state.nudge.lastNudgeShownTokens === 0 &&
+    nudge.lastNudgeShownTokens === 0 &&
     Math.max(t1Eff, t2Pen, t3Pen) >= 2 * tierThresholds[1] &&
     usage >= config.nudge.minContextLimitPct;
   const growthReady =
@@ -2953,7 +3433,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     // T1 effective 447K vs T2 112K, so dominance can never hold even though
     // ONE distill call reclaims 91.6% of the floor). Cadence still applies.
     if (t1HarvestStall && t3Pen >= tierThresholds[3] && t3Pen > t2Pen) {
-      const lastShown = state.nudge.lastShownByTier[3] ?? 0;
+      const lastShown = nudge.lastShownByTier[3] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -2967,7 +3447,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       t1HarvestStall &&
       t2Pen >= tierThresholds[2]
     ) {
-      const lastShown = state.nudge.lastShownByTier[2] ?? 0;
+      const lastShown = nudge.lastShownByTier[2] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -2984,7 +3464,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       config.tiers.enabled &&
       (t2CountReady || (t2Pen >= tierThresholds[2] && t2Pen > t1Eff))
     ) {
-      const lastShown = state.nudge.lastShownByTier[2] ?? 0;
+      const lastShown = nudge.lastShownByTier[2] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -2999,7 +3479,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       (t3CountReady ||
         (t3Pen >= tierThresholds[3] && t3Pen > t2Pen && t3Pen > t1Eff))
     ) {
-      const lastShown = state.nudge.lastShownByTier[3] ?? 0;
+      const lastShown = nudge.lastShownByTier[3] ?? 0;
       const cadenceMet =
         lastShown === 0 || tokenCount - lastShown >= growthFloor;
       if (cadenceMet) {
@@ -3082,8 +3562,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       .filter(
         (t) =>
           ((tiers[t]?.pending ?? 0) >= tierThresholds[t] || countReady(t)) &&
-          (state.nudge.lastShownByTier[t] ?? 0) > 0 &&
-          tokenCount - (state.nudge.lastShownByTier[t] ?? 0) < growthFloor,
+          (nudge.lastShownByTier[t] ?? 0) > 0 &&
+          tokenCount - (nudge.lastShownByTier[t] ?? 0) < growthFloor,
       )
       .map((t) => `T${t} (cadence)`);
     const blockedHint =
@@ -3131,7 +3611,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   );
 
 
-  return {
+  const decision: NudgeDecision = {
     shouldInject,
     reason,
     compressibleRanges: rec?.recommendedRanges ?? [],
@@ -3164,6 +3644,11 @@ function decideNudge(input: NudgeInput): NudgeDecision {
     // text only when the mode is on (absent = byte-identical text).
     turnAligned: config.turnAligned === true,
   };
+  const nextNudge: NudgeState = {
+    ...nudge,
+    estimateHoldStreak: estimateHoldStreak > 0 ? estimateHoldStreak : undefined,
+  };
+  return { decision, nudge: nextNudge };
 }
 
 function computeContextBreakdown(

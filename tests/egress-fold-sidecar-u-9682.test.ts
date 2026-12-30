@@ -1,25 +1,25 @@
 /**
- * #9682: a fold's carrier survivor must never book a U over its own booked
- * bytes.
+ * #9682 / #9689 goal ⑥: a fold's carrier survivor must never book a U over
+ * its own booked bytes.
  *
- * The booked carrier row carries the record-time citation tag AND the write
- * nonce (#9612 `_wn`); the kernel re-renders the SAME block's carrier clean
- * (prune.ts renderSummary — no tag, no nonce, fresh ledgerSeq). The
- * comparison seam (isTagOnlyU -> egressRecordBytesContentEq) must read that
- * as server-managed sidecar asymmetry and drop the U — otherwise every
- * re-fold with a surviving carrier faults `unauthorized update on ledger row
- * rid <carrier>` (the dsh gate's 17 throws on rid 563), the folded rows are
- * never retired (the delta dies before the append), and the context grows
- * unbounded — 1.5M tok / 38 overflows in the issue's run.
+ * Historical shape (#9682): the booked carrier row carried the record-time
+ * citation tag AND the write nonce (#9612 `_wn`); a kernel re-render of the
+ * SAME block's carrier came back clean (prune.ts renderSummary — no tag, no
+ * nonce, fresh ledgerSeq). The old comparison seam had to read that as
+ * server-managed sidecar asymmetry and drop the U, otherwise every re-fold
+ * with a surviving carrier faulted `unauthorized update on ledger row
+ * rid <carrier>` (the dsh gate's 17 throws on rid 563), the folded rows
+ * were never retired, and the context grew unbounded — 1.5M tok / 38
+ * overflows in the issue's run.
  *
- * Gate discipline (#3617), BOTH directions:
- *  - sidecar-only asymmetry (tag + _wn) drops the U — booking succeeds,
- *    zero ledger churn, folded rows retire;
- *  - GENUINE content drift on the booked carrier still faults loudly (the
- *    armed U-gate is NOT loosened), and an id change stays isIdRemintU's
- *    (#9013) business — never this comparator's.
+ * #9689 goal ⑥ retired the fold U channel entirely: a fold now produces
+ * only I (inserted) and D (deleted) — survivors are not re-compared and no
+ * U is emitted — so a carrier can never book a U over its own bytes in the
+ * first place. The isTagOnlyU / egressRecordBytesContentEq comparator is
+ * gone with it. The regression test below pins the new contract: re-folding
+ * with the booked carrier surviving books NO U, the delta lands, the
+ * folded rows retire, and the carrier's bytes are untouched.
  */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -27,9 +27,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { recordEgressTurn, recordEgressFoldDelta, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressFoldDelta, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { buildEgressViewRows, egressStripLeadingTagText, isTagOnlyU } from "../src/storage/egress-view.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
 import { syncCarrierRidsFromLedger } from "../src/session.ts";
@@ -142,7 +141,6 @@ function prepareIssueShape(sid: string) {
         foldSrc: foldSrc1,
         deletedIds: res1.fold.deletedIds,
         inserted: res1.fold.inserted,
-        updated: res1.fold.updated,
         systemText: SYSTEM,
         nowMs: 2_000,
     });
@@ -168,36 +166,14 @@ function prepareIssueShape(sid: string) {
     });
     assert.ok((res2.result.blocksCreated ?? 0) > 0, "fold 2 created a block");
     assert.ok(res2.fold, "fold 2 declaration exposed");
-    // The trigger, asserted: the booked carrier SURVIVES fold 2 as an
-    // `updated` survivor (the kernel re-rendered it clean + ledgerSeq).
+    // The scenario shape: the booked carrier SURVIVES fold 2 (it sits outside
+    // the folded range, so it is never deleted). #9689 goal ⑥ retired the fold
+    // U channel — survivors are no longer declared as `updated` — but the
+    // carrier still survives as a pass-through row (test 2 pins byte-identity).
     const carrierId = (JSON.parse(carrier1.bytes).id as string);
-    assert.ok(res2.fold.updated.some((u) => u.id === carrierId), "the booked carrier survives fold 2 as an updated row — the #9682 trigger");
+    assert.ok(!res2.fold.deletedIds.includes(carrierId), "the booked carrier survives fold 2 (not deleted) — the #9682 scenario shape");
     return { st, sid, SYSTEM, config, foldSrc2, res2, view1, carrier1, carrierId };
 }
-
-test("#9682: a kernel re-render of the booked carrier (clean text + ledgerSeq) is sidecar-only against its booked bytes (tag + _wn) — isTagOnlyU drops the U", () => {
-    const { st, sid, view1, carrier1 } = prepareIssueShape("s-9682-unit");
-    // The booked premise: write nonce + record-time tag, no ledgerSeq.
-    const booked = JSON.parse(carrier1.bytes);
-    assert.equal(typeof booked._wn, "number", "the booked carrier carries the write nonce (#9612)");
-    assert.ok(typeof booked.text === "string" && booked.text.startsWith("\x3cacp"), "the booked carrier carries the record-time tag (#8856)");
-    assert.ok(!("ledgerSeq" in booked), "ledgerSeq never rides into booked bytes (stripped at write time)");
-    // The kernel's re-render of the SAME block (prune.ts renderSummary shape):
-    // clean text, no tag, no nonce, ledgerSeq = the booked rid.
-    const cleanText = egressStripLeadingTagText(booked.text);
-    const rerender = buildEgressViewRows([{ id: booked.id, role: "system", contentType: "text", text: cleanText, ledgerSeq: carrier1.rid } as unknown as EgressSourceMsg], undefined)[0]!;
-    assert.ok(!("_wn" in JSON.parse(rerender.bytes)), "the re-render carries no write nonce");
-    const rerenderU: EgressOp = { type: "U", rid: carrier1.rid as number, bytes: rerender.bytes };
-    assert.ok(isTagOnlyU(rerenderU, view1), "#9682: sidecar-only asymmetry (tag + _wn) is not content drift — the U drops");
-    // NEGATIVE (#3617): genuine content drift still fails the comparator.
-    const drifted = JSON.parse(rerender.bytes);
-    drifted.text = cleanText + "\nTAMPERED";
-    assert.ok(!isTagOnlyU({ type: "U", rid: carrier1.rid as number, bytes: JSON.stringify(drifted) }, view1), "genuine content drift is NOT sidecar-only — it stays a fault candidate");
-    // NEGATIVE (#3617): an id change is isIdRemintU's (#9013) business, never this comparator's.
-    const remint = JSON.parse(rerender.bytes);
-    remint.id = "r" + ((carrier1.rid as number) + 1);
-    assert.ok(!isTagOnlyU({ type: "U", rid: carrier1.rid as number, bytes: JSON.stringify(remint) }, view1), "an id change never compares sidecar-only");
-});
 
 test("#9682 regression (the issue's exact shape): re-folding with the booked carrier surviving books NO U — the delta lands, the folded rows retire, the carrier's bytes are untouched", () => {
     const { st, sid, SYSTEM, foldSrc2, res2, view1, carrier1 } = prepareIssueShape("s-9682-e2e");
@@ -210,7 +186,6 @@ test("#9682 regression (the issue's exact shape): re-folding with the booked car
         foldSrc: foldSrc2,
         deletedIds: res2.fold!.deletedIds,
         inserted: res2.fold!.inserted,
-        updated: res2.fold!.updated,
         systemText: SYSTEM,
         nowMs: 3_000,
     });
@@ -238,24 +213,9 @@ test("#9682 regression (the issue's exact shape): re-folding with the booked car
     }
 });
 
-test("#9682 gate (#3617 both directions): genuine content drift on the booked carrier STILL faults loudly — the fix narrows the comparator, it does not loosen the armed U-gate", () => {
-    const { st, sid, SYSTEM, foldSrc2, res2, carrierId } = prepareIssueShape("s-9682-drift");
-    const tampered = res2.fold!.updated.map((u) =>
-        u.id === carrierId ? { ...u, message: { ...u.message, text: (u.message.text ?? "") + "\nTAMPERED" } } : u,
-    );
-    assert.throws(
-        () => recordEgressFoldDelta({
-            store: st,
-            sessionId: sid,
-            foldSrc: foldSrc2,
-            deletedIds: res2.fold!.deletedIds,
-            inserted: res2.fold!.inserted,
-            updated: tampered,
-            systemText: SYSTEM,
-            nowMs: 3_000,
-        }),
-        (err: unknown) => err instanceof EgressInvariantFaultError && /unauthorized update on ledger row rid/.test(err.message),
-        "genuine carrier drift must still fault with the frozen-bytes error",
-    );
-    assert.equal(uRows(st, sid).length, 0, "the faulted booking wrote nothing — atomic");
-});
+// The former "#9682 gate" test (genuine content drift on the booked carrier
+// faults loudly via the armed U-gate) is retired with #9689 goal ⑥: the fold
+// U channel is gone, so a fold can no longer book a U over a survivor — there
+// is no drift to fault. Genuine-drift-faults is now a per-turn U-gate concern,
+// covered by tests/egress-assertions-8098, egress-write-nonce,
+// egress-reasoning-blank-u and egress-truncation-u-8921.

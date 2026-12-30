@@ -8,7 +8,6 @@ export type {
   ApplyCompressionInput,
   FoldDeltaInput,
   FoldDeltaInsertion,
-  FoldDeltaUpdate,
   FoldDeltaResult,
 } from "./compress.js";
 export {

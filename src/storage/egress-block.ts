@@ -66,7 +66,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, KSTATE_NUDGE_KEY, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
@@ -80,8 +80,13 @@ import { parseCompressResultRecord, type CompressResultRecord } from "../compres
  *  kernel contract #4797 (refs.ts) requires to survive — clearing it re-arms
  *  restampRefsToLedger on every restart. */
 export const KSTATE_CONSTANTS_KEY = "kstate:constants";
+/** #9689 phase A: "nudge" moved OUT of the fold-only constants bundle — it now
+ *  persists EVERY turn via egress_flow.nudge + the session_ext kstate:nudge
+ *  fast-path key (KSTATE_NUDGE_KEY, defined in egress-state.ts to avoid the
+ *  egress-block ← egress-state import cycle). The cold rebuild reads nudge from
+ *  kstate:nudge, not from here. */
 export const KSTATE_SESSION_CONSTANTS = [
-    "nudge", "stats", "terminalStreak", "nextRuleId", "timestampsHighWaterRefSeq",
+    "stats", "terminalStreak", "nextRuleId", "timestampsHighWaterRefSeq",
     "refLedgerAligned",
 ] as const;
 
@@ -944,8 +949,8 @@ export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toS
             // fork-to-now: verbatim whole-table copy of all four tables (the child
             // inherits the parent's full ledger; no cut).
             db.prepare(
-                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at FROM egress_flow WHERE session_id = ?`,
+                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, nudge, created_at)
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, nudge, created_at FROM egress_flow WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
             db.prepare(
                 `INSERT INTO egress_block_flow (session_id, op_seq, flow_op_seq, row_type, block_id, payload, kstate_json, created_at)
@@ -959,6 +964,23 @@ export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toS
                 `INSERT INTO egress_block_state (session_id, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at)
                  SELECT ?, block_id, pos, op_seq, flow_op_seq, payload, kstate_json, created_at FROM egress_block_state WHERE session_id = ?`,
             ).run(toSessionId, fromSessionId);
+            // #9689 gap-fill: fork-to-now inherits the parent's live nudge in memory
+            // (plugin.ts #9355), but the four-table copy never carried the session_ext
+            // fast keys — a child that restarted BEFORE its first recorded turn would
+            // cold-load with the DEFAULT nudge, silently losing the parent's pressure
+            // state (the per-turn kstate:nudge write lives in egressAppendTurnBody,
+            // which the forkBirth ingest does not traverse). Copy the parent's
+            // kstate:nudge row here so it survives that window. fork-to-now ONLY: a
+            // POINT fork does not inherit the parent's nudge in memory either
+            // (plugin.ts guards the clone with forkToNow), so its child starts from the
+            // default and must not be handed the parent's row. Idempotent re-fork: drop
+            // any prior child row first, matching the four tables' replace semantics.
+            db.prepare("DELETE FROM session_ext WHERE session_id = ? AND key = ?").run(toSessionId, KSTATE_NUDGE_KEY);
+            db.prepare(
+                `INSERT INTO session_ext (session_id, key, value_json, updated_at)
+                 SELECT ?, key, value_json, ? FROM session_ext
+                 WHERE session_id = ? AND key = ?`,
+            ).run(toSessionId, Date.now(), fromSessionId, KSTATE_NUDGE_KEY);
         } else {
             // POINT fork at op_seq W. egress_flow: copy the prefix (op_seq <= W)
             // VERBATIM, preserving the parent's op_seq. The parent's op_seq is dense
@@ -969,8 +991,8 @@ export function egressForkAtOpSeq(db: SqliteDatabase, fromSessionId: string, toS
             // typed-column re-stamp (the membership path's LAG rebuild + gen-2 remap +
             // membership assertion are all unnecessary for a contiguous prefix cut).
             db.prepare(
-                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at)
-                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at
+                `INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, nudge, created_at)
+                 SELECT ?, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, nudge, created_at
                  FROM egress_flow WHERE session_id = ? AND op_seq <= ?`,
             ).run(toSessionId, fromSessionId, forkOpSeq);
             // egress_state: REGENERATE by replaying the copied flow (I/U/D). firstOpSeq=1

@@ -33,7 +33,6 @@ import {
     type UpdateOp,
     type DeleteOp,
 } from "../src/storage/egress-state.ts";
-import { isTagOnlyU } from "../src/storage/egress-view.ts";
 import { createSession, syncCarrierRidsFromLedger } from "../src/session.ts";
 import type { CompressionBlock } from "acp-kernel";
 
@@ -547,15 +546,14 @@ test("#9350: the bind-time position guard is GONE — a re-rendered row binds by
 
 // ── #9004: the carrier binds by its booked rid in the PRODUCTION stamped path ──
 // In production the fold's carrier I op is citation-stamped (stampEgressOpCitations,
-// #8856): the ledger row's bytes carry a leading `<acp …>m<rid></acp>` tag. The
-// kernel re-renders the carrier UNTAGGED every turn, so the record-leg upsert sees
-// a stamped-prev vs untagged-next byte difference and emits a U. That U is TAG-ONLY
-// (content-identical once the leading tag is stripped), so isTagOnlyU (#8856) drops
-// it before the write — the ledger row never churns. This test pins BOTH halves at
-// the upsert level: the carrier BINDS by its booked rid (it does not re-enter), and
-// the emitted U is tag-only (so #8856's filter retires it, no ledger churn).
+// #8856): the ledger row's bytes carry a leading `<acp …>m<rid></acp>` tag. A
+// stamped-prev vs untagged-next byte difference makes the record-leg upsert emit a
+// U. #9689 goal ⑥ removed the isTagOnlyU (#8856) drop that used to retire this
+// tag-only U before the write; the upsert-level rid-binding behavior this test
+// pins is unchanged — the carrier BINDS by its booked rid (it does not re-enter as
+// a fresh I), and the stamped→untagged diff emits exactly one U on the carrier's rid.
 
-test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→untagged diff is a TAG-ONLY U that isTagOnlyU (#8856) drops (#9004) — no ledger churn across turns", () => {
+test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→untagged diff emits exactly one U on the carrier's booked rid (#9004)", () => {
     const carrierBody = "[Compressed conversation section] kept";
     const carrierBytes = JSON.stringify({ id: "acp_summary_b1", role: "system", text: carrierBody });
     // The fold booked the carrier at rid 5 AND stampEgressOpCitations tagged its
@@ -587,12 +585,6 @@ test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→
     assert.equal(uOps.length, 1, `the stamped→untagged carrier diff emits exactly one U, got ${JSON.stringify(ops)}`);
     assert.equal(uOps[0].rid, 5, "the U is on the carrier's booked rid");
     assert.equal(uOps[0].bytes, carrierBytes, "the U carries the untagged re-render bytes");
-    // Drive the REAL production isTagOnlyU (#8856) — not a local re-implementation
-    // of the strip regex — so this test catches production stripper / content-equality
-    // drift, not just the single-tag case it hand-rolls (#9004 review). The stamped
-    // ledger row and the untagged re-render differ ONLY by the leading citation tag,
-    // so isTagOnlyU returns true and the U is dropped before the write — no churn.
-    assert.equal(isTagOnlyU(uOps[0], prev), true, "the REAL isTagOnlyU (#8856) classifies the stamped→untagged carrier U as tag-only and drops it before the write — no ledger churn");
 });
 
 // ── #9004 / review P1: a REJECTED carrier bind must NOT re-mint (accumulation) ──

@@ -550,6 +550,14 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     direction TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
+    -- #9689 phase A (nudge persistence): the session's nudge
+    -- (pressure-state NudgeState) JSON snapshot at the moment this op was
+    -- written. The nudge changes every turn, so it rides EVERY flow row — an
+    -- append-only history of the pressure ledger. Cold rebuild reads the fast
+    -- key session_ext "kstate:nudge"; this column is the authoritative
+    -- per-turn history and survives a fork verbatim. Nullable: rows written
+    -- without a nudge carry NULL.
+    nudge TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, op_seq)
 );
@@ -813,7 +821,7 @@ export function migrateSchema(db: {
     // (the birth-I op metadata — the snapshot drops nothing). A state table
     // without it is old shape — same never-shipped drop + recreate.
     const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || !egressCols.includes("payload") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
-        || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction")))
+        || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction") || !egressFlowCols.includes("nudge")))  // #9689 phase A: the nudge column (cb7e7507c) — a dev egress_flow predating it is old shape; same never-shipped one-step drop+recreate (the column has no ALTER path, and CREATE TABLE IF NOT EXISTS cannot add it to an existing table)
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).

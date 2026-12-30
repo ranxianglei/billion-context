@@ -268,7 +268,6 @@ test("#8098-11: end-to-end fold through the DB — the block plane rows carry re
         foldSrc: [M("r1", "hello"), M("r2", "reasoning…", "assistant"), M("r3#p1", "the answer", "assistant"), M("r4", "bye")],
         deletedIds: ["r1", "r2", "r3#p1"],
         inserted: [{ afterId: "r4", message: M("acp_summary_y2", "fold summary") }],
-        updated: [{ id: "r4", message: M("r4", "bye") }],
         systemText: "SYS",
         nowMs: (now += 1_000),
         blockLedger: fold("blk1", ["r1", "r2", "r3#p1"], { coveredRanges: [{ start: 1, end: 3 }] }),
