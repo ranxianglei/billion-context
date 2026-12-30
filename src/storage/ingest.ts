@@ -33,7 +33,7 @@ import { sha256Hex, type BlockRow, type IngestSessionInput, type MessageRow, typ
 import { isEmptyStateValue, splitKstate } from "./slim.js";
 import { serializeKstateConstants } from "./egress-block.js";
 import { log as loggerLog } from "../logger.js";
-import { splitMediaContent, identityOfStoredContent } from "./identity.js";
+import { splitMediaContent, identityOfStoredContent, planMessageContent } from "./identity.js";
 
 /**
  * Field order of the hydration merge output — DERIVED from mergeState itself
@@ -211,15 +211,14 @@ export interface HandoffReplyStashRow {
 export function planStoredMessageRow(m: CoreMessage): HandoffReplyStashRow {
     const raw = serializeForStore(m);
     ingestSerializations.count++;
-    const parsed = JSON.parse(raw) as { role?: unknown; contentType?: unknown };
-    const split = splitMediaContent(raw);
+    const { split, identity, role, contentType } = planMessageContent(raw);
     return {
         msgId: m.id,
         content: split.content,
         hash: split.hash,
-        identity: identityOfStoredContent(split.content),
-        role: typeof parsed.role === "string" ? parsed.role : "assistant",
-        kind: typeof parsed.contentType === "string" ? parsed.contentType : "message",
+        identity,
+        role: typeof role === "string" ? role : "assistant",
+        kind: typeof contentType === "string" ? contentType : "message",
         ...(split.media.length > 0 ? { media: split.media } : {}),
         ...(typeof m.ts === "number" ? { ts: m.ts } : {}),
     };
@@ -250,19 +249,16 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
     const intern = (m: CoreMessage): number => {
         const raw = serializeForStore(m);
         ingestSerializations.count++;
-        const parsed = JSON.parse(raw) as { role: string; contentType?: string };
-        const split = splitMediaContent(raw);
-        const entry = { msgId: m.id, content: split.content, hash: split.hash, role: parsed.role, kind: parsed.contentType ?? "message", media: split.media };
+        const { split, identity, role, contentType } = planMessageContent(raw);
         // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
         // (stored-bytes serialization minus id/wireIndex). content_hash stays
         // the byte-faithful CAS key; only the join moves to identity.
-        const identity = identityOfStoredContent(entry.content);
         const key = `${m.id}\u0000${identity}`;
         const existing = seqByIdentity.get(key);
         if (existing !== undefined) return existing;
         const seq = log.length;
         seqByIdentity.set(key, seq);
-        log.push({ seq, msgId: m.id, content: entry.content, hash: entry.hash, identity, role: entry.role, kind: entry.kind, ref: byRawRef[m.id] ?? null, ...(entry.media.length > 0 ? { media: entry.media } : {}), ...(typeof m.ts === "number" ? { ts: m.ts } : {}) });
+        log.push({ seq, msgId: m.id, content: split.content, hash: split.hash, identity, role, kind: contentType ?? "message", ref: byRawRef[m.id] ?? null, ...(split.media.length > 0 ? { media: split.media } : {}), ...(typeof m.ts === "number" ? { ts: m.ts } : {}) });
         return seq;
     };
     // #3301: import payload first — its rows must sit below the snapshot/tail
@@ -384,8 +380,7 @@ export function planIngestDelta(
         const m = tail[i];
         const raw = serializeForStore(m);
         ingestSerializations.count++;
-        const parsed = JSON.parse(raw) as { role: string; contentType?: string };
-        const split = splitMediaContent(raw);
+        const { split, identity, role, contentType } = planMessageContent(raw);
         // Placeholder seqs under the aligned assumption (no rows above the
         // watermark); ingestSession renumbers from max(seq)+1 inside the
         // transaction when a fold left rows above the trusted tip.
@@ -396,9 +391,9 @@ export function planIngestDelta(
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
-            role: parsed.role,
-            kind: parsed.contentType ?? "message",
+            identity,
+            role,
+            kind: contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
             ...(split.media.length > 0 ? { media: split.media } : {}),
             ...(typeof m.ts === "number" ? { ts: m.ts } : {}),
@@ -439,8 +434,7 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
         const m = tail[i];
         const raw = serializeForStore(m);
         ingestSerializations.count++;
-        const parsed = JSON.parse(raw) as { role: string; contentType?: string };
-        const split = splitMediaContent(raw);
+        const { split, identity, role, contentType } = planMessageContent(raw);
         // Placeholder seqs in WINDOW ORDER (1..n); the transaction resolves
         // each to its absolute seq (existing row's seq or max(seq)+k) and
         // remaps tailSeqs + block bounds through the same map.
@@ -449,9 +443,9 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
             msgId: m.id,
             content: split.content,
             hash: split.hash,
-            identity: identityOfStoredContent(split.content),
-            role: parsed.role,
-            kind: parsed.contentType ?? "message",
+            identity,
+            role,
+            kind: contentType ?? "message",
             ref: byRawRef[m.id] ?? null,
             ...(split.media.length > 0 ? { media: split.media } : {}),
             ...(typeof m.ts === "number" ? { ts: m.ts } : {}),

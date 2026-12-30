@@ -76,6 +76,8 @@ export function splitMediaContent(content: string): { content: string; hash: str
     return { content: split, hash: sha256Hex(split), media };
 }
 
+type PositionFields = { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown };
+
 /** Strip the position/identity metadata from a serialized CoreMessage.
  *  JSON.parse preserves key insertion order, so the stripped serialization
  *  is deterministic for the same object shape. ledgerSeq is stripped for
@@ -83,13 +85,7 @@ export function splitMediaContent(content: string): { content: string; hash: str
  *  late (#4316 PR2/3 stamps the in-memory canonical during the wrap-up),
  *  not logical content — keeping it would re-mint the row identity on
  *  every turn and re-append the whole view as fresh rows. */
-function identityInputOf(raw: string): string {
-    let parsed: { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown } | null;
-    try {
-        parsed = JSON.parse(raw) as { id?: unknown; wireIndex?: unknown; ledgerSeq?: unknown } | null;
-    } catch {
-        return raw;
-    }
+function identityInputOf(raw: string, parsed: PositionFields | null): string {
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return raw;
     if (parsed.id === undefined && parsed.wireIndex === undefined && parsed.ledgerSeq === undefined) return raw;
     delete parsed.id;
@@ -104,5 +100,22 @@ function identityInputOf(raw: string): string {
  *  the same message — the migration backfill and the direct-caller
  *  fallbacks in store.ts rely on that equivalence. */
 export function identityOfStoredContent(content: string): string {
-    return sha256Hex(identityInputOf(content));
+    let parsed: PositionFields | null;
+    try {
+        parsed = JSON.parse(content);
+    } catch {
+        return sha256Hex(content);
+    }
+    return sha256Hex(identityInputOf(content, parsed));
+}
+
+/** The parse belongs to this call. Stripping positional fields never mutates
+ *  the caller's message. A media rewrite needs the identity of the split bytes. */
+export function planMessageContent(raw: string) {
+    const parsed = JSON.parse(raw) as PositionFields & { role: string; contentType?: string };
+    const split = splitMediaContent(raw);
+    const identity = split.content === raw
+        ? sha256Hex(identityInputOf(raw, parsed))
+        : identityOfStoredContent(split.content);
+    return { role: parsed.role, contentType: parsed.contentType, split, identity };
 }
