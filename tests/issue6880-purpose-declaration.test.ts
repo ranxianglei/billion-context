@@ -255,7 +255,8 @@ test("v2: a system change on a declared conversation stays on the raw key (no dr
         const reply1 = clientReplyFromProxy("openai", JSON.stringify(t1.body), false);
         assert.ok(reply1 !== null, "turn-1 reply must carry a model message to fork on");
         // turn 2: the SAME conversation, new plugin, but its system text has
-        // drifted (dsh version bump) and the history is history-disjoint.
+        // drifted (dsh version bump); the body carries turn-1's stamped reply
+        // (reply1) ahead of the fresh user content.
         // Legacy ladder: all continuation evidence fails → |sub:<fp> fork
         // (the #5517/#5656 drift cluster). Declared: the raw id IS the
         // identity — one session, no fork, blocks never orphan.

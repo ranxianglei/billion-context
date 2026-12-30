@@ -186,8 +186,9 @@ test("a declared pi conversation keys the raw id across system drift (one sessio
         const reply1 = clientReplyFromProxy("openai", JSON.stringify(t1.body), false);
         assert.ok(reply1 !== null, "turn-1 reply must carry a model message to fork on");
         // turn 2: upgraded plugin declares the sentinel, and its system text
-        // drifted (pi version bump / AGENTS.md edit) with history-disjoint
-        // content. pi is not in any persona-split registry, so the raw id IS
+        // drifted (pi version bump / AGENTS.md edit); the body carries turn-1's
+        // stamped reply (reply1) ahead of the fresh user content. pi is not in
+        // any persona-split registry, so the raw id IS
         // the identity: one session, no fork, blocks never orphan.
         const r = await h.piSend("pi5", { model: "fake-a", max_completion_tokens: 8192, stream: false, messages: [{ role: "system", content: "MAIN OPERATING SYSTEM (v2 instructions)" }, reply1, { role: "user", content: "completely different fresh context" }, { role: "user", content: "keep going" }] }, "conversation");
         assert.equal(r.status, 200);
