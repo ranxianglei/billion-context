@@ -1753,16 +1753,19 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // D-run booked, the two-plane divergence #9725 retires (an egress
         // session's authoritative content is the op-log). Readers between here
         // and the booking take `res.state` explicitly (postCompressTail,
-        // highestMappedRef — the state this line used to commit);
+        // highestMappedRef, the subagent mirror's live-block set — the state
+        // this line used to commit);
         // prefixTokensBeforeRef / recordCacheFoldsFromBlocks read
         // messageRefs/tokenSnapshot, which the kernel pipeline carries through
         // untouched (fold-invariant by construction).
         const willBookEgressFold = ctx.session.metadata.egressAuthority === true && r.blocksCreated > 0;
         if (!willBookEgressFold) ctx.session.state = res.state;
         // #2627 turn-sep coverage scrub now runs inside finalizeFoldState ABOVE
-        // the commit, so the committed state — and the subagent mirroring below —
-        // already sees clean coverage. (Moved by #9635 so the fold booking, which
-        // commits the declaration's state snapshot, does not revert the scrub.)
+        // the commit, so the committed state already sees clean coverage. (Moved
+        // by #9635 so the fold booking, which commits the declaration's state
+        // snapshot, does not revert the scrub.) The subagent mirroring below
+        // sees the same post-fold blocks through res.state directly (its live
+        // set is passed explicitly — #9725), not through the commit.
         // Cache original content for newly-created blocks. Collect against the
         // SAME view the kernel folded against (ctx.compressMessages ??
         // ctx.messages — the fold input above): on an egress session
@@ -2094,7 +2097,13 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             const prev = beforeSummaries.get(b.blockId);
             return prev === undefined || prev !== b.summary;
         });
-        syncSubagentSessions(ctx.session, changedBlocks, ctx.compressMessages ?? ctx.messages);
+        // #9725: the live set is passed explicitly — on an egress session the
+        // in-memory commit is gated until the fold booking below, so
+        // session.state is still PRE-fold here. The mirror must judge
+        // liveness against the post-fold blocks the fold commits (what the
+        // pre-gating commit used to make session.state), or the fresh blocks'
+        // entries are pruned the moment they are written (#1702 ids lost).
+        syncSubagentSessions(ctx.session, changedBlocks, ctx.compressMessages ?? ctx.messages, res.state.blocks);
         // #4313 toggle (PR #5236; default-on follow-up): the [start – end]
         // coverage span rides the same flag as the wire tags — default ON; the
         // opt-out (file `compress.messageTimestamps: false` or env "0") keeps
@@ -2217,8 +2226,12 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                 // #9570 review (finding 3): built INSIDE the try so a
                 // record-construction fault is marked an egress recording fault
                 // (loud rethrow below) — never misattributed to the compress
-                // failure path (in-band refused receipt + breaker arming) when
-                // the fold is already committed.
+                // failure path (in-band refused receipt + breaker arming).
+                // #9725: at this point the fold is NOT yet committed (the
+                // booking commits it only after a successful record), so a
+                // loud throw here leaves both planes PRE-fold; a refused
+                // receipt would misattribute a server-side fault to the
+                // compress outcome and arm the breaker on it.
                 const foldRecord = buildCompressResultRecord({
                     code: foldOutcome,
                     blocksCreated: r.blocksCreated,
