@@ -127,7 +127,6 @@ test("google lane records the k̂ denominator and learns the calibration factor 
                 const chunk = JSON.parse(frame.slice(6)) as { candidates?: { content?: { parts?: Item[] } }[] };
                 for (const part of chunk.candidates?.[0]?.content?.parts ?? []) parts.push(part);
             }
-            if (t === 1) console.log("[GP] " + JSON.stringify(parts).slice(0, 600) + " || frames=" + raw.split("\n").filter((l) => l.startsWith("data: ")).length);
             hist.push({ role: "model", parts });
         }
 
