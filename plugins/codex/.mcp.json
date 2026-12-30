@@ -3,8 +3,9 @@
     "bili": {
       "command": "node",
       "args": [
-        "./mcp-server.mjs"
+        "${PLUGIN_ROOT}/mcp-server.mjs"
       ],
+      "cwd": "${PLUGIN_ROOT}",
       "env_vars": [
         "BILI_MCP_PROXY",
         "BILI_CONVERSATION_ID",

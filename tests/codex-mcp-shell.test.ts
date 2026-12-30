@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SHELL_SRC = path.join(REPO, "plugins", "codex", "mcp-server.mjs");
+const PLUGIN_ROOT = path.join(REPO, "plugins", "codex");
+const MCP_CONFIG = path.join(PLUGIN_ROOT, ".mcp.json");
 
 const roots: string[] = [];
 const live: Set<ChildProcessWithoutNullStreams> = new Set();
@@ -66,8 +68,8 @@ interface Proc {
   done: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 }
 
-function startShell(shellPath: string, cwd: string, env: Record<string, string | undefined>): Proc {
-  const child = spawn(process.execPath, [shellPath], { cwd, env: { ...process.env, ...env } as NodeJS.ProcessEnv });
+function startProcess(command: string, args: string[], cwd: string, env: Record<string, string | undefined>): Proc {
+  const child = spawn(command, args, { cwd, env: { ...process.env, ...env } as NodeJS.ProcessEnv });
   live.add(child);
   let so = "";
   let se = "";
@@ -82,12 +84,76 @@ function startShell(shellPath: string, cwd: string, env: Record<string, string |
   return { child, out: () => so, err: () => se, endStdin: () => child.stdin.end(), done };
 }
 
+function startShell(shellPath: string, cwd: string, env: Record<string, string | undefined>): Proc {
+  return startProcess(process.execPath, [shellPath], cwd, env);
+}
+
 async function withDeadline<T>(label: string, ms: number, p: Promise<T>): Promise<T> {
   return await Promise.race([
     p,
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timeout: ${label}`)), ms).unref()),
   ]);
 }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readBiliMcpConfig(): { command: string; args: string[]; cwd: string } {
+  const document: unknown = JSON.parse(fs.readFileSync(MCP_CONFIG, "utf8"));
+  const servers = isRecord(document) ? document.mcpServers : undefined;
+  const bili = isRecord(servers) ? servers.bili : undefined;
+  if (
+    !isRecord(bili) ||
+    typeof bili.command !== "string" ||
+    !Array.isArray(bili.args) ||
+    typeof bili.cwd !== "string"
+  ) {
+    throw new Error(
+      "plugins/codex/.mcp.json must define string command, string[] args, and string cwd for bili",
+    );
+  }
+  const args: string[] = [];
+  for (const arg of bili.args) {
+    if (typeof arg !== "string") throw new Error("plugins/codex/.mcp.json bili args must be strings");
+    args.push(arg);
+  }
+  return { command: bili.command, args, cwd: bili.cwd };
+}
+
+test("plugin config starts the MCP shell with plugin-root placeholders from a foreign workspace", async () => {
+  const config = readBiliMcpConfig();
+  assert.equal(config.cwd, "${PLUGIN_ROOT}");
+  assert.deepEqual(config.args, ["${PLUGIN_ROOT}/mcp-server.mjs"]);
+
+  const workspaceRoot = freshRoot();
+  const stub = path.join(workspaceRoot, "stub-entry.mjs");
+  fs.writeFileSync(stub, [
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.once("data", () => {',
+    '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { pluginRoot: "ok" } }) + "\\n");',
+    '});',
+    "",
+  ].join("\n"));
+
+  const expandPluginRoot = (value: string) => value.split("${PLUGIN_ROOT}").join(PLUGIN_ROOT);
+  const p = startProcess(
+    config.command,
+    config.args.map(expandPluginRoot),
+    expandPluginRoot(config.cwd),
+    { BILI_MCP_ENTRY: stub },
+  );
+  p.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+  await withDeadline(
+    "plugin-root relay",
+    10000,
+    waitFor("plugin-root relayed response", 10000, () => p.out().length > 0),
+  );
+  p.endStdin();
+  const r = await withDeadline("plugin-root clean exit", 10000, p.done);
+  assert.equal(r.code, 0, `expected clean exit, got ${r.code}\nstderr: ${p.err()}`);
+  assert.equal(p.out(), '{"jsonrpc":"2.0","id":1,"result":{"pluginRoot":"ok"}}\n');
+});
 
 test("no resolvable entry: exit 1, stderr lists every attempted path", async () => {
   const root = freshRoot();
