@@ -1600,7 +1600,7 @@ export function egressConversationAtOpSeq(
 // WITHOUT it, and a nonce-only asymmetry is server-managed metadata, never
 // content. (The #8856 comparator that stripped it by name is retired with the
 // fold U channel; the nonce stays as the write-side identity stamp.)
-export const EGRESS_WRITE_NONCE_KEY = "_wn";
+const EGRESS_WRITE_NONCE_KEY = "_wn";
 
 function stampEgressWriteNonce(ops: EgressOp[]): void {
     for (const op of ops) {
