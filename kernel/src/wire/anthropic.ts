@@ -1,4 +1,5 @@
 import type { BiliMessage } from "./bili-message.js";
+import { sameWireGroup } from "./wire-group.js";
 import {
   CANONICAL_IMAGE_TEXT,
   CANONICAL_REDACTED_THINKING_TEXT,
@@ -637,8 +638,11 @@ export function coreToAnthropic(
   cacheControls?: Map<string, unknown>,
 ): AnthropicWireMessage[] {
   const out: AnthropicWireMessage[] = [];
-  let current: { role: "user" | "assistant"; blocks: AnthropicBlock[] } | null =
-    null;
+  let current: {
+    role: "user" | "assistant";
+    blocks: AnthropicBlock[];
+    lastCore?: BiliMessage;
+  } | null = null;
   const flush = () => {
     if (current && current.blocks.length > 0) {
       out.push({ role: current.role, content: current.blocks });
@@ -663,7 +667,17 @@ export function coreToAnthropic(
     if (!current || current.role !== target) {
       flush();
       current = { role: target, blocks: [] };
+    } else if (
+      current.lastCore !== undefined &&
+      !sameWireGroup(current.lastCore, m)
+    ) {
+      // #9746: unindexed rid GAP — the ledger deleted rows between two
+      // same-role cores; they are different wire messages and must not
+      // share one emission's blocks.
+      flush();
+      current = { role: target, blocks: [] };
     }
+    current.lastCore = m;
     switch (m.contentType) {
       case "text": {
         if (m.rawAnthropicBlock) {
