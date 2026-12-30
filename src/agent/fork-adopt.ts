@@ -631,29 +631,55 @@ export function resetForkCapabilityCacheForTest(): void {
     forkCapabilityCache.clear();
 }
 
-/** Old proxies have no fork endpoints at all; probing manifest keeps adoption
- *  off their request path (and avoids harmless 404 noise). Cached per base —
- *  register.base changes when the extension re-registers with a new proxy. */
-export async function manifestForkCapable(base: string, fetchImpl?: typeof fetch): Promise<boolean> {
+/** Tri-state outcome of the manifest capability probe (#9730):
+ *  - "capable"      — the proxy advertises the forkPoint protocol (v3); adopt.
+ *  - "incapable"    — the proxy answered and it cannot fork: an old proxy with
+ *                     no manifest endpoint (404), or a pre-#9355 fork version.
+ *                     Terminal: skip the child cleanly, no fork 400/404 noise.
+ *  - "probe-failed" — the probe got no answer (network error, timeout, non-404
+ *                     HTTP error, unmappable body). Transient: the caller
+ *                     degrades within the attempt budget and a later request
+ *                     re-probes — one blip must not terminally abandon a child
+ *                     that could have inherited, and must not be logged as an
+ *                     incapable proxy. */
+type ForkCapabilityProbe = "capable" | "incapable" | "probe-failed";
+
+/** Probe the proxy manifest for the fork capability. Capable/incapable verdicts
+ *  are cached per base (register.base changes when the extension re-registers
+ *  with a new proxy); a probe-failed verdict is NOT cached, so the next request
+ *  re-probes instead of terminally abandoning a child that could inherit. */
+export async function probeForkCapability(base: string, fetchImpl?: typeof fetch): Promise<{ state: ForkCapabilityProbe; reason?: string }> {
     const cached = forkCapabilityCache.get(base);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return { state: cached ? "capable" : "incapable" };
     const doFetch = fetchImpl ?? fetch;
+    const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+    let res: Response;
     try {
-        const res = await doFetch(`${base}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
-        if (!res.ok) return false;
-        const manifest = await res.json() as { capabilities?: { fork?: { protocolVersion?: unknown } } };
-        // #9355: the fork endpoint anchors by forkPoint{rid,time} and rejects any
-        // payload without it regardless of version, so a proxy advertising v1/v2
-        // (pre-#9355) would 400 the payload this client sends. Only an explicit
-        // v3 - the forkPoint protocol - counts as fork-capable; older proxies are
-        // cleanly skipped instead of producing 400 noise.
-        const version = manifest.capabilities?.fork?.protocolVersion;
-        const capable = version === 3;
-        forkCapabilityCache.set(base, capable);
-        return capable;
-    } catch {
-        return false;
+        res = await doFetch(`${base}/__bili/plugin/manifest`, { signal: AbortSignal.timeout(5000) });
+    } catch (err) {
+        return { state: "probe-failed", reason: `manifest request error: ${errText(err)}` };
     }
+    // 404 = an old proxy without the manifest endpoint: it will never answer,
+    // so this is an incapable verdict (terminal), not a transient failure.
+    if (res.status === 404) return { state: "incapable" };
+    // Any other non-ok (5xx, 403, …) says nothing about the fork capability —
+    // the probe itself failed; a later request may get an answer.
+    if (!res.ok) return { state: "probe-failed", reason: `manifest http ${res.status}` };
+    let manifest: { capabilities?: { fork?: { protocolVersion?: unknown } } };
+    try {
+        manifest = await res.json() as { capabilities?: { fork?: { protocolVersion?: unknown } } };
+    } catch (err) {
+        return { state: "probe-failed", reason: `manifest body unmappable: ${errText(err)}` };
+    }
+    // #9355: the fork endpoint anchors by forkPoint{rid,time} and rejects any
+    // payload without it regardless of version, so a proxy advertising v1/v2
+    // (pre-#9355) would 400 the payload this client sends. Only an explicit
+    // v3 - the forkPoint protocol - counts as fork-capable; older proxies are
+    // cleanly skipped instead of producing 400 noise.
+    const version = manifest.capabilities?.fork?.protocolVersion;
+    const capable = version === 3;
+    forkCapabilityCache.set(base, capable);
+    return { state: capable ? "capable" : "incapable" };
 }
 
 export type ForkAdoptInput = {
@@ -679,7 +705,9 @@ export type ForkAdoptInput = {
  *    consuming an attempt; a deterministically unsupported wire
  *    (google — no client-side projection yet, #2469) terminates BEFORE any
  *    network request, including the manifest probe; a manifest-incapable
- *    proxy terminates after one probe;
+ *    proxy terminates after one probe, while a probe that got no answer
+ *    (network error, timeout, 5xx, unmappable body) degrades within the
+ *    attempt budget and a later request re-probes (#9730);
  *  - never throws: an adoption failure degrades to today's behavior (the
  *    session continues without inherited compression state). */
 /** Side-shaped request body: no tools AND a tiny output budget (host
@@ -711,7 +739,19 @@ export function createForkAdopter(log: (line: string) => void, opts?: { maxAttem
             done.add(input.child);
             return;
         }
-        if (!(await manifestForkCapable(input.base, opts?.fetchImpl))) {
+        const probe = await probeForkCapability(input.base, opts?.fetchImpl);
+        if (probe.state === "probe-failed") {
+            // #9730: the probe got no answer (network error, timeout, 5xx,
+            // unmappable body). That is transient like a snapshot/fork failure
+            // — degrade with the REAL reason and leave the window open so a
+            // later request re-probes within maxAttempts, instead of terminally
+            // abandoning the child on one blip (and mislabeling it "does not
+            // advertise the fork capability").
+            log(`fork adoption for ${input.child} degraded (manifest probe failed: ${probe.reason ?? "no answer"}) — the session continues without inherited compression state (#2399)`);
+            if ((attempts.get(input.child) ?? 0) >= maxAttempts) done.add(input.child);
+            return;
+        }
+        if (probe.state === "incapable") {
             log(`fork adoption for ${input.child} skipped — the proxy does not advertise the fork capability (#2399)`);
             done.add(input.child);
             return;
