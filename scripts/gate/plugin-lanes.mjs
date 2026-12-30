@@ -432,7 +432,10 @@ async function setupLane(agent, recipe) {
           ),
         },
       },
-      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED || TURN_STRATEGY ? { turnAligned: true } : {}), ...(TURN_STRATEGY ? { recommendStrategy: "turn" } : {}) },
+      // #9753: recipe.biliCompress lets ONE lane turn the strategy on without a
+      // global knob — opencode2turn carries {turnAligned,recommendStrategy:"turn"}
+      // while opencode2review (same run) stays the baseline.
+      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED || TURN_STRATEGY ? { turnAligned: true } : {}), ...(TURN_STRATEGY ? { recommendStrategy: "turn" } : {}), ...(recipe.biliCompress || {}) },
       ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
@@ -2330,6 +2333,17 @@ if (AGENTS.includes("compress-health") && _chRaw !== undefined && _chRaw !== ""
 RECIPES["compress-health"] = {
   ...RECIPES.opencode,
   marathon: _chN,
+};
+
+// #9753 opencode2turn: opencode2review with the turn strategy ON, per-lane
+// (biliCompress merges into writeWindow's bili.json — no global knob needed).
+// Same 6-turn PR #8728 review; folds with recommendStrategy:"turn" + turnAligned
+// so a run of GATE_AGENTS=opencode2review,opencode2turn is a baseline-vs-turn
+// comparison under identical conditions. Review lane -> runReviewLane (R1..R8);
+// the turn-mode preamble is verified by inspecting the lane's wire nudge.
+RECIPES["opencode2turn"] = {
+  ...RECIPES.opencode2review,
+  biliCompress: { turnAligned: true, recommendStrategy: "turn" },
 };
 
 async function main() {
