@@ -522,6 +522,7 @@ async function runLane(agent, recipe) {
   const marathonMinFolds = marathonFast ? 1 : MARATHON_MIN_FOLDS;
 
   try {
+    ctx.reviewTask = recipe.reviewTask;
     await recipe.setup(ctx);
     // One-time host warmup BEFORE timed turns: opencode v1 runs a one-time
     // sqlite storage migration on fresh XDG ("Performing one time database
@@ -1199,6 +1200,7 @@ async function runReviewLane(agent, recipe) {
   const sid = { v: null };
   const turns = task.turns;
   try {
+    ctx.reviewTask = recipe.reviewTask;
     await recipe.setup(ctx);
     if (!fs.existsSync(ocDb)) {
       const root = path.join(laneDir, "xdg/data");
@@ -1625,6 +1627,23 @@ const REVIEW_TASK_PR8728 = {
   ],
 };
 
+// #9701 review task: the compression-pipeline refactor PR (large diff, forces
+// real context growth so the nudge + turn-mode path actually fire). prCommit is
+// merged (ancestor of the candidate base), present in the read-only mirror.
+const REVIEW_TASK_PR9701 = {
+  checkpointEvery: 5,
+  prCommit: "e3c92100b96c3b3e5fba4bf626dc9fee9809abe1",
+  diffFile: "pr-9701.diff",
+  turns: [
+  "You are reviewing pull request #9701 on billion-context (commit e3c92100b96c3b3e5fba4bf626dc9fee9809abe1, a large refactor of the compression pipeline: pure-function conversion, layered nudge persistence, and a fix for forks losing nudge state). The full PR diff with its commit message is at review/pr-9701.diff relative to your current directory - read it first. If that file is absent, review the compression implementation in the repository instead. Do all of this now using your tools: (1) read the diff and its commit message; (2) read the surrounding implementation kernel/src/compress.ts, the new kernel/src/fold-pressure.ts, and kernel/src/types.ts from the repository; (3) analyze the pure-function refactor: which compression-pipeline logic became pure functions, what state is now threaded explicitly instead of mutated in place, and what fold-pressure.ts adds; (4) produce a structured review with sections Summary, Correctness, Edge cases, Test gaps, and Verdict (LGTM, comment, or request-changes) with file:line citations.",
+  "Follow-up 1: analyze the nudge layered persistence. How is nudge state now persisted per tier (for example lastNudgeShownTokens, lastShownByTier, lastT1FirePending), and where does the layered write happen? Trace the persistence path in kernel/src/compress.ts and identify any scenario where a tier stamp could be lost or written out of order. Cite exact lines.",
+  "Follow-up 2: this PR fixes forks losing nudge state (issue 9689). Find the fix in the diff, explain what the bug was (which nudge state a fork dropped), and how the refactor prevents it. Cite lines in kernel/src/compress.ts and any new tests under kernel/tests/issue9689-*.",
+  "Follow-up 3: trace the full recommend to nudge to apply path in the refactored code: how buildCompressibleRanges output feeds decideNudge, and how the nudge decision drives applyCompression. Identify any behavior changes the refactor introduces to this path, beyond pure refactoring. Cite lines in kernel/src/compress.ts.",
+  "Follow-up 4: draft the tests you would ADD for the gaps you found, in the existing style of kernel/tests/issue9689-compress-pure-stateless.test.ts and issue9689-nudge-barrier.test.ts. Write real test code (not pseudocode) covering at least: the pure-function invariants of the refactor, nudge-state survival across a fork, and turn-aligned folding with recommendStrategy set to turn.",
+  "Final turn: produce the complete PR review as a single structured comment with sections Summary, Correctness, Edge cases, Test gaps, and Verdict (LGTM, comment, or request-changes), with concrete file:line citations gathered across this session. This closes the review."
+],
+};
+
 // Dual-write the opencode2 config (XDG + cwd — some 2.x builds read
 // $XDG_CONFIG_HOME/opencode/opencode.json, the local dev build only honors
 // ./opencode.json in cwd). pluginShim: the native lane's plugin dir; proxy
@@ -1677,10 +1696,12 @@ function writeReviewFixture(ctx) {
   const fixDir = path.join(ctx.workDir, "review");
   fs.mkdirSync(fixDir, { recursive: true });
   ctx.reviewDiffWritten = false;
-  const sha = REVIEW_TASK_PR8728.prCommit;
+  const task = ctx.reviewTask || REVIEW_TASK_PR8728;
+  const sha = task.prCommit;
+  const diffName = task.diffFile || "pr-8728.diff";
   const g1 = sh("git", ["-c", "safe.directory=*", "--git-dir=/gate/src-repo", "show", sha]);
   if (g1.status === 0 && g1.stdout.includes("diff --git")) {
-    fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g1.stdout);
+    fs.writeFileSync(path.join(fixDir, diffName), g1.stdout);
     ctx.reviewDiffWritten = true;
   }
   if (!ctx.reviewDiffWritten) {
@@ -1690,7 +1711,7 @@ function writeReviewFixture(ctx) {
     // still falls through to the fetch below.
     const g2 = sh("git", ["-C", REPO, "show", sha]);
     if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-      fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
+      fs.writeFileSync(path.join(fixDir, diffName), g2.stdout);
       ctx.reviewDiffWritten = true;
     }
   }
@@ -1699,12 +1720,12 @@ function writeReviewFixture(ctx) {
     if (f.status === 0) {
       const g2 = sh("git", ["-C", REPO, "show", sha]);
       if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-        fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
+        fs.writeFileSync(path.join(fixDir, diffName), g2.stdout);
         ctx.reviewDiffWritten = true;
       }
     }
   }
-  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, "pr-8728.diff")).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
+  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, diffName)).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
 }
 
 // ---- codex/claude host-store adapters (codexreview / claudereview) ----------
@@ -2343,6 +2364,7 @@ RECIPES["compress-health"] = {
 // the turn-mode preamble is verified by inspecting the lane's wire nudge.
 RECIPES["opencode2turn"] = {
   ...RECIPES.opencode2review,
+  reviewTask: REVIEW_TASK_PR9701,
   biliCompress: { turnAligned: true, recommendStrategy: "turn" },
 };
 
