@@ -36,7 +36,6 @@ import {
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
-import { evaluateRefold } from "./refold.js";
 import { segmentGroups } from "./segment.js";
 import {
   projectUnit,
@@ -856,25 +855,20 @@ export function screenRecommendedUnits(
       );
       return false;
     }
-    // #3371: the apply lane's livelock guard (compress.ts, pi#199) throws on
-    // a message-ref range that owns nothing new and only consumes active
-    // block(s) — UNLESS the shared refold verdict (evaluateRefold) classifies
-    // it a genuine in-place refold (#398: every in-span block restored-inline
-    // with a fully restored ancestor chain). Screen that exact shape through
-    // the SAME evaluateRefold (refold.ts — extracted from compress.ts for
-    // this) so an advertised unit can never be a guaranteed apply-time
-    // throw; real refolds stay advertised. Block-boundary units (bN..bM,
-    // promote/merge) take apply's explicit block route and are exempt, same
-    // as the apply-side guard.
+    // #3371: the apply lane's livelock guard (compress.ts, pi#199) returns a
+    // no-op receipt for a message-ref range that owns nothing new and only
+    // consumes active block(s) — a guaranteed fold-nothing. Screen that exact
+    // shape out so an advertised unit can never be a guaranteed apply-time
+    // no-op. Block-boundary units (bN..bM, promote/merge) take apply's
+    // explicit block route and are exempt, same as the apply-side guard.
     if (
       projection.filteredIds.length === 0 &&
       projection.consumedBlockIds.length > 0 &&
-      !projection.isBlockBoundary &&
-      evaluateRefold(state, unit).kind !== "refold"
+      !projection.isBlockBoundary
     ) {
       warnScreenDrop(
         warn,
-        `dropped unit ${unit.startRef}..${unit.endRef}: consumes only active block(s), not a refold`,
+        `dropped unit ${unit.startRef}..${unit.endRef}: consumes only active block(s)`,
       );
       return false;
     }

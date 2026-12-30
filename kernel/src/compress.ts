@@ -32,9 +32,7 @@ import {
 import {
   appendMediaRefsSection,
   collectFoldMediaRefs,
-  parseMediaRefsSection,
 } from "./media-refs.js";
-import { evaluateRefold, type RefoldDecision } from "./refold.js";
 import {
   computeProtectedRefs,
   buildCompressibleRanges,
@@ -386,41 +384,6 @@ export function tierActionHint(config: Config, state: CompressionState): string 
 }
 
 
-/** In-place refold (#398): same block id/coverage/tier, new summary (+topic),
- * fresh runId, restoredInline flag cleared. Summary passes the same length
- * checks as a fresh compression. */
-function applyRefolds(input: {
-  spec: ApplyCompressionInput["ranges"][number];
-  state: CompressionState;
-  runId: string;
-  config: Config;
-  blockIds: string[];
-  /** #5894: the caller's batch-level FLOOR check already covered this summary
-   *  (multi-candidate batch met minSummaryLength in TOTAL) — waive the
-   *  per-range min here too; EMPTY + MAX stay enforced. */
-  minFloorCovered?: boolean;
-}): void {
-  validateSummaryLength(input.spec, input.config.compress, {
-    skipMin: input.minFloorCovered === true,
-  });
-  const targets = new Set(input.blockIds);
-  input.state.blocks = input.state.blocks.map((block) => {
-    if (!targets.has(block.blockId)) return block;
-    // #5620: refold rewrites the stored summary — carry this block's own
-    // MEDIA REFS section forward mechanically.
-    const carriedRefs = parseMediaRefsSection(block.summary).map(
-      scrubLoneSurrogates,
-    );
-    return {
-      ...block,
-      summary: appendMediaRefsSection(input.spec.summary, carriedRefs),
-      topic: input.spec.topic ?? block.topic,
-      runId: input.runId,
-      restoredInline: false,
-    };
-  });
-}
-
 // ============================================================================
 // #9689 Phase 1 — applyCompression decomposed into named stages. The
 // orchestrator (applyCompression) coordinates these stages and owns the
@@ -438,7 +401,7 @@ type RangeSpec = ApplyCompressionInput["ranges"][number];
  *  means the refs existed but their messages are hidden under an existing
  *  block; "unknown" means a ref never existed in this session; "invalid" means
  *  a ref failed to parse. The classification feeds overlap skipSpecs, the
- *  minCompressRange gate, refold decisions, and the per-range loop — previously
+ *  minCompressRange gate, and the per-range loop — previously
  *  each re-resolved and silently swallowed failures, so consumed/unknown
  *  ranges produced misleading "too small" errors. */
 function classifyRanges(
@@ -532,54 +495,19 @@ function computeDeadRefTombstones(
   return danglingBySpec;
 }
 
-/** parseRanges stage 3/4 — refold-in-place decisions (#398/#400). Classify
- *  ranges against the restored-inline rule BEFORE the size gate so a pure
- *  refold never trips minCompressRange (it re-summarizes an already-folded
- *  block, no fresh messages involved). Also returns the ok/unknown counts the
- *  gate needs. #400: full-log hosts (Pi) keep inline-restored originals in the
- *  view, so the same request RESOLVES (status ok, every id already covered)
- *  instead of classifying as consumed — a resolving range whose whole span is
- *  covered is a refold candidate too, otherwise the gate rejects the batch
- *  before the per-range loop can reach the refold path. */
-function decideRefolds(
-  ranges: RangeSpec[],
+/** parseRanges stage 3/4 — the ok/unknown classification counts the gate
+ *  needs (#9689 Phase 1 extraction; the refold-in-place decisions that
+ *  shared this stage, #398/#400, were removed with the mechanism — #9726). */
+function computeRangeCounts(
   classifications: Map<RangeSpec, RangeResolution>,
-  preExistingCoverage: Set<string>,
-  state: CompressionState,
-): {
-  refoldDecisions: Map<RangeSpec, RefoldDecision>;
-  allRefold: boolean;
-  resolvableCount: number;
-  unknownCount: number;
-} {
+): { resolvableCount: number; unknownCount: number } {
   let resolvableCount = 0;
   let unknownCount = 0;
   for (const resolution of classifications.values()) {
     if (resolution.status === "ok") resolvableCount++;
     else if (resolution.status === "unknown") unknownCount++;
   }
-  const refoldDecisions = new Map<RangeSpec, RefoldDecision>();
-  const isRefoldCandidate = (resolution: RangeResolution): boolean =>
-    resolution.status === "consumed" ||
-    (resolution.status === "ok" &&
-      resolution.resolved.boundaryKind !== "block" &&
-      resolution.resolved.messageIds.every((id) =>
-        preExistingCoverage.has(id),
-      ));
-  for (const [spec, resolution] of classifications) {
-    if (isRefoldCandidate(resolution)) {
-      refoldDecisions.set(spec, evaluateRefold(state, spec));
-    }
-  }
-  const allRefold =
-    ranges.length > 0 &&
-    unknownCount === 0 &&
-    [...classifications.entries()].every(
-      ([spec, resolution]) =>
-        isRefoldCandidate(resolution) &&
-        refoldDecisions.get(spec)?.kind === "refold",
-    );
-  return { refoldDecisions, allRefold, resolvableCount, unknownCount };
+  return { resolvableCount, unknownCount };
 }
 
 /** parseRanges stage 4/4 — overlap detection uses resolved boundary indices,
@@ -618,7 +546,7 @@ function computeOverlapSkips(
 
 /** gate — #9689 Phase 1 extraction of the minCompressRange pre-check. Returns
  *  null when the gate does not fire (minCompressRange<=0, empty ranges,
- *  all-refold, a block-boundary range, or enough content) and the orchestrator
+ *  a block-boundary range, or enough content) and the orchestrator
  *  proceeds to the summary-length pre-check. Otherwise returns the ready
  *  rejection/no-op result. Three return shapes, matching the original exactly:
  *  gateMessage===null returns the UNTOUCHED inputState (no range was counted,
@@ -630,12 +558,10 @@ function evaluateCompressRangeGate(ctx: {
   classifications: Map<RangeSpec, RangeResolution>;
   skipSpecs: Set<RangeSpec>;
   consumedRanges: RangeSpec[];
-  refoldDecisions: Map<RangeSpec, RefoldDecision>;
   danglingBySpec: Map<RangeSpec, string[]>;
   state: CompressionState;
   inputState: CompressionState;
   config: Config;
-  allRefold: boolean;
   resolvableCount: number;
   unknownCount: number;
   classificationErrors: string[];
@@ -646,12 +572,10 @@ function evaluateCompressRangeGate(ctx: {
     classifications,
     skipSpecs,
     consumedRanges,
-    refoldDecisions,
     danglingBySpec,
     state,
     inputState,
     config,
-    allRefold,
     resolvableCount,
     unknownCount,
     classificationErrors,
@@ -662,6 +586,15 @@ function evaluateCompressRangeGate(ctx: {
   let totalRangeChars = 0;
   let hasBlockBoundaryRange = false;
   let countedRanges = 0;
+  let firstCountedSpec: RangeSpec | undefined;
+  // #9726: on full-log hosts a covered span RESOLVES "ok" (nothing is hidden
+  // from the view), so a pure covered resubmit never lands in consumedRanges
+  // and used to fall through to the size arm — "combine more" advice naming
+  // no cover. When EVERY counted range is fully covered by active blocks it is
+  // the same idempotent retry as a consumed pure-resubmit: name the covering
+  // block(s) and return the same no-op receipt instead.
+  const coveredIds = collectCoverage(state);
+  let allCountedCovered = true;
   for (const [spec, resolution] of classifications) {
     if (resolution.status !== "ok" || skipSpecs.has(spec)) continue;
     if (resolution.resolved.boundaryKind === "block") {
@@ -669,13 +602,14 @@ function evaluateCompressRangeGate(ctx: {
       continue;
     }
     countedRanges++;
+    firstCountedSpec ??= spec;
     for (const id of resolution.resolved.messageIds) {
       const msg = messages.find((m) => m.id === id);
       totalRangeChars += msg?.text?.length ?? 0;
+      if (!coveredIds.has(id)) allCountedCovered = false;
     }
   }
   if (
-    allRefold ||
     hasBlockBoundaryRange ||
     totalRangeChars >= config.compress.minCompressRange
   ) {
@@ -683,41 +617,13 @@ function evaluateCompressRangeGate(ctx: {
   }
   const diagnostics = refGateDiagnostics(state, ranges.length, unknownCount);
   const firstConsumed = consumedRanges[0];
-  const covering = firstConsumed
-    ? coveringBlockIds(state, firstConsumed)
-    : [];
+  const anchorSpec =
+    firstConsumed ?? (allCountedCovered ? firstCountedSpec : undefined);
+  const covering = anchorSpec ? coveringBlockIds(state, anchorSpec) : [];
   const coverDetail =
     covering.length > 0
       ? `its content is already summarized in active block(s) ${covering.join(", ")}${covering.length === 1 ? ` — use search_context or decompress ${covering[0]} if you need details from it` : ""}`
       : `its refs no longer point to directly compressible content (stale block ref(s) distilled or consumed by higher-tier blocks)`;
-  // All consumed ranges contribute blockers (deduped), not just the first:
-  // a later blocked range must still be named when the batch is rejected.
-  const refoldReasons = [
-    ...new Set(
-      consumedRanges.flatMap((spec) => {
-        const decision = refoldDecisions.get(spec);
-        return decision?.kind === "blocked" ? decision.reasons : [];
-      }),
-    ),
-  ];
-  const refoldSuffix = (reasons: string[]) =>
-    reasons.length > 0
-      ? ` Refold blocked: ${reasons.join("; ")}. Restore the affected block(s) inline (decompress with inline:true), then recompressing the same range updates them in place`
-      : "";
-  const refoldDetail = refoldSuffix(refoldReasons);
-  // #402: under full-log hosts a covered span RESOLVES (status ok) instead of
-  // classifying as consumed, so its blockers never reach refoldReasons above —
-  // without them the bare "too small" hint below hides the real fix (restore
-  // the covering block inline).
-  const okBlockedReasons = [
-    ...new Set(
-      [...classifications.entries()].flatMap(([spec, resolution]) => {
-        if (skipSpecs.has(spec) || resolution.status !== "ok") return [];
-        const decision = refoldDecisions.get(spec);
-        return decision?.kind === "blocked" ? decision.reasons : [];
-      }),
-    ),
-  ];
   const danglingRefs = consumedRanges.flatMap(
     (spec) => danglingBySpec.get(spec) ?? [],
   );
@@ -740,9 +646,11 @@ function evaluateCompressRangeGate(ctx: {
       : consumedRanges.length > 0
         ? danglingRefs.length > 0
           ? `Requested range(s) cannot be anchored (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}): refs ${danglingRefs.join(", ")} are known to this session but no longer back any visible or folded message — the client rewrote or dropped those messages (an edit reissues a new ref; host-native compaction or a bulk history rewrite drops them outright), and no active block covers them. These refs are now recorded as DEAD: no range that includes them can compress now or later, whatever the neighbors. Do not retry this range in any form — run acp_status and target only the live refs it reports. ${diagnostics}`
-          : `Requested range(s) already compressed (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — ${coverDetail}${refoldDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(config, state)}`
+          : `Requested range(s) already compressed (e.g. ${firstConsumed!.startRef}..${firstConsumed!.endRef}) — ${coverDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(config, state)}`
         : countedRanges > 0
-          ? `Total compressible content too small (${totalRangeChars} chars across ${countedRanges} range(s), min ${config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.${refoldSuffix(okBlockedReasons)}`
+          ? allCountedCovered && firstCountedSpec
+            ? `Requested range(s) already compressed (e.g. ${firstCountedSpec.startRef}..${firstCountedSpec.endRef}) — ${coverDetail}. Nothing new to compress in that window. ${diagnostics} Continue the task, or run acp_status and target one of the CURRENT compressible ranges it reports.${tierActionHint(config, state)}`
+            : `Total compressible content too small (${totalRangeChars} chars across ${countedRanges} range(s), min ${config.compress.minCompressRange}). Combine more messages into your range(s) to meet the threshold.`
           : null;
   if (gateMessage === null) {
     // No range was counted (every spec failed classification, e.g.
@@ -776,12 +684,14 @@ function evaluateCompressRangeGate(ctx: {
   // Return it as the no-op success class instead: same informative text, zero
   // errors, host renders a "[Compression no-op:" receipt that folds away
   // (#4289 class). Mixed batches (some consumed + some live-but-too-small)
-  // keep the refusal — there is real work left to re-plan.
+  // keep the refusal — there is real work left to re-plan. #9726: the
+  // full-log-host twin counts as pure too — every counted range fully covered
+  // by active blocks (nothing hidden, so nothing classifies as consumed).
   const pureResubmit =
-    countedRanges === 0 &&
-    consumedRanges.length > 0 &&
     danglingRefs.length === 0 &&
-    unknownCount === 0;
+    unknownCount === 0 &&
+    ((countedRanges === 0 && consumedRanges.length > 0) ||
+      (allCountedCovered && consumedRanges.length === 0));
   if (pureResubmit) {
     return {
       state,
@@ -823,7 +733,6 @@ function evaluateCompressRangeGate(ctx: {
 function validateSummaries(
   ranges: RangeSpec[],
   classifications: Map<RangeSpec, RangeResolution>,
-  refoldDecisions: Map<RangeSpec, RefoldDecision>,
   skipSpecs: Set<RangeSpec>,
   compressConfig: Config["compress"],
 ): {
@@ -836,11 +745,7 @@ function validateSummaries(
     if (skipSpecs.has(spec)) continue;
     const resolution = classifications.get(spec);
     if (resolution === undefined) continue;
-    const foldsFresh = resolution.status === "ok";
-    const foldsRefold =
-      resolution.status === "consumed" &&
-      refoldDecisions.get(spec)?.kind === "refold";
-    if (!foldsFresh && !foldsRefold) continue;
+    if (resolution.status !== "ok") continue;
     foldCandidates.push(spec);
   }
   const lengthFailures: string[] = [];
@@ -899,7 +804,7 @@ function validateSummaries(
  *  against earlier siblings that landed in the SAME batch. Any throw is
  *  collected into applyErrors; the orchestrator rolls the WHOLE batch back
  *  (atomic-batch semantics, #3003 double-seam prevention). Returns the
- *  accumulators; mutates state (block creation / refolds). `runIdOf` is the
+ *  accumulators; mutates state (block creation). `runIdOf` is the
  *  orchestrator's lazy run-id allocator (#2370 — never advance nextRunId on a
  *  no-op failure); `countTokens` the core's token counter. */
 function buildBlocks(ctx: {
@@ -909,7 +814,6 @@ function buildBlocks(ctx: {
   config: Config;
   classifications: Map<RangeSpec, RangeResolution>;
   skipSpecs: Set<RangeSpec>;
-  refoldDecisions: Map<RangeSpec, RefoldDecision>;
   danglingBySpec: Map<RangeSpec, string[]>;
   protectedMessageIds: Set<string>;
   batchFloorByTotal: boolean;
@@ -931,7 +835,6 @@ function buildBlocks(ctx: {
     config,
     classifications,
     skipSpecs,
-    refoldDecisions,
     danglingBySpec,
     protectedMessageIds,
     batchFloorByTotal,
@@ -959,34 +862,11 @@ function buildBlocks(ctx: {
     const resolution = classifications.get(spec);
     if (resolution === undefined) continue;
     if (resolution.status === "consumed") {
-      const decision = refoldDecisions.get(spec);
-      if (decision?.kind === "refold") {
-        try {
-          applyRefolds({
-            spec,
-            state,
-            runId: runIdOf(),
-            config,
-            blockIds: decision.blocks.map((block) => block.blockId),
-            minFloorCovered: batchFloorByTotal,
-          });
-          blocksCreated += decision.blocks.length;
-        } catch (error) {
-          applyErrors.push(
-            rangeError(
-              spec,
-              error instanceof Error ? error.message : String(error),
-            ),
-          );
-        }
-        continue;
-      }
-      const reasons = decision?.kind === "blocked" ? decision.reasons : [];
       const dangling = danglingBySpec.get(spec);
       warnings.push(
         dangling && dangling.length > 0
           ? `Skipped range (${spec.startRef}..${spec.endRef}) — its refs ${dangling.join(", ")} are DEAD (the client rewrote or dropped those messages); this range can never compress, do not retry it.`
-          : `Skipped range (${spec.startRef}..${spec.endRef}) — already compressed${reasons.length > 0 ? `: ${reasons.join("; ")}` : " (messages consumed by existing block(s))"}; nothing to compress.`,
+          : `Skipped range (${spec.startRef}..${spec.endRef}) — already compressed (messages consumed by existing block(s)); nothing to compress.`,
       );
       continue;
     }
@@ -1026,11 +906,7 @@ function buildBlocks(ctx: {
         minFloorCovered: batchFloorByTotal,
         now,
       });
-      blocksCreated += outcome.noop
-        ? 0
-        : outcome.refolded
-          ? outcome.refolded.length
-          : 1;
+      blocksCreated += outcome.noop ? 0 : 1;
       tokensCompressed += outcome.tokens;
       warnings.push(...outcome.warnings);
     } catch (error) {
@@ -1233,7 +1109,6 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
   const protectedMessageIds =
     input.protectedMessageIds ??
     computeProtectedRefs(input.messages, state, input.config, countTokens);
-  const preExistingCoverage = collectCoverage(state);
 
   // parseRanges 1/4 — classify every requested range ONCE.
   const { classifications, classificationErrors, consumedRanges } =
@@ -1245,9 +1120,8 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
     classifications,
     ranges,
   );
-  // parseRanges 3/4 — refold-in-place decisions (#398/#400) + counts.
-  const { refoldDecisions, allRefold, resolvableCount, unknownCount } =
-    decideRefolds(ranges, classifications, preExistingCoverage, state);
+  // parseRanges 3/4 — classification counts for the gate.
+  const { resolvableCount, unknownCount } = computeRangeCounts(classifications);
   // parseRanges 4/4 — overlap detection (earliest wins, warn+skip).
   const { skipSpecs, warnings: overlapWarnings } =
     computeOverlapSkips(classifications);
@@ -1266,12 +1140,10 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
     classifications,
     skipSpecs,
     consumedRanges,
-    refoldDecisions,
     danglingBySpec,
     state,
     inputState: gateInputState,
     config: input.config,
-    allRefold,
     resolvableCount,
     unknownCount,
     classificationErrors,
@@ -1302,7 +1174,6 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
   const summaryCheck = validateSummaries(
     ranges,
     classifications,
-    refoldDecisions,
     skipSpecs,
     input.config.compress,
   );
@@ -1335,7 +1206,6 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
     config: input.config,
     classifications,
     skipSpecs,
-    refoldDecisions,
     danglingBySpec,
     protectedMessageIds,
     batchFloorByTotal,
@@ -2625,9 +2495,6 @@ interface SingleRangeInput {
 interface SingleRangeOutcome {
   tokens: number;
   warnings: string[];
-  /** #400: set when the range ended as an in-place refold instead of creating
-   * a fresh block — the ids of the blocks updated (caller counts these, not 1). */
-  refolded?: string[];
   /** #4521: set when the range resolved legally but folded nothing (all
    *  content already covered, or entirely inside the protected zone). The
    *  caller counts zero blocks and records the warning instead of rejecting
@@ -2763,28 +2630,6 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     filteredIds.length === 0 &&
     consumedBlockIds.length > 0
   ) {
-    // Refold-in-place under full-log hosts (#398/#400): the range RESOLVED
-    // (inline-restored originals are still in the view) yet adds no NEW
-    // direct messages — the pruned-host equivalent of this range classifies
-    // as "consumed". Consult the same restored-inline rule here so both host
-    // worlds share one entry point: a valid refold updates the in-span
-    // blocks in place; everything else keeps the legacy rejection verbatim.
-    const decision = evaluateRefold(input.state, input.spec);
-    if (decision.kind === "refold") {
-      applyRefolds({
-        spec: input.spec,
-        state: input.state,
-        runId: input.runId,
-        config: input.config,
-        blockIds: decision.blocks.map((block) => block.blockId),
-        minFloorCovered: input.minFloorCovered,
-      });
-      return {
-        tokens: 0,
-        warnings,
-        refolded: decision.blocks.map((block) => block.blockId),
-      };
-    }
     const first = consumedBlockIds[0]!;
     const last = consumedBlockIds[consumedBlockIds.length - 1]!;
     // #4521: full-log hosts resolve covered spans as "ok" (never classified
@@ -2874,7 +2719,7 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
   // #8015: an auto-split stripped the kept higher-tier block's ids from the
   // coverage but the requested refs still span them — persisting them would
   // claim ownership the block does not have (two active blocks with overlapping
-  // recorded spans, refold "partially covered" on the real coverage). Record
+  // recorded spans, "partially covered" on the real coverage). Record
   // the covered frontier instead; untouched folds keep the requested refs.
   const coveredRefs =
     boundaryKeptBlockIds.length > 0

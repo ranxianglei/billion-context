@@ -925,7 +925,7 @@ export interface ProjectionShared {
   integrityScopes: Map<ReadonlySet<string> | undefined, IntegrityScope>;
   /** Index spans [start..end] of every active block's effectiveMessageIds
    *  over `messages`, sorted by start — the clampAdjustmentAtCoverage
-   *  refold-vs-drag discriminator. Rebuilding per unit is the #5337
+   *  re-fold-vs-drag discriminator. Rebuilding per unit is the #5337
    *  quadratic class; one build serves the whole pass. Immutable. */
   blockSpans: BlockIndexSpan[];
 }
@@ -1150,7 +1150,7 @@ function applyPairBoundaryAdjustments(
  * tool_call_id), so folding the visible part while the covered partner stays
  * covered is the allowed reverse-split shape. The requested span itself is
  * NEVER clamped — only the adjustment's widening — so hand-built ranges that
- * deliberately target covered spans (refold candidates) keep resolving.
+ * deliberately target covered spans (re-fold candidates) keep resolving.
  *
  * #1592 refines the cut into a discriminator on the active block's span
  * (blockSpans): a widened boundary that runs into a block the REQUESTED span
@@ -1215,7 +1215,7 @@ function clampAdjustmentAtCoverage(
   //  - requested span overlaps the block → CONTAIN: push the widened
   //    boundary to the block's far edge (or keep the deeper widening the
   //    adjustment already produced) so the old block is wholly re-folded and
-  //    its summary replaced — the merge/refold semantics.
+  //    its summary replaced — the merge/re-fold semantics.
   //  - requested span disjoint from the block → KEEP-OUT: pull the widened
   //    boundary back before the block's near edge — the mega-turn killer
   //    (nested/consumed machinery resolves the drag to fold-nothing).
@@ -1224,7 +1224,7 @@ function clampAdjustmentAtCoverage(
   // Pull the widened TAIL back to just before the first covered member of a
   // disjoint block, contain a re-folded one, and the widened HEAD likewise.
   // Only the WIDENED portion is clamped — covered ids inside the requested
-  // span stay (refold/consumed semantics).
+  // span stay (re-fold/consumed semantics).
   let clamped = false;
   for (let i = resolved.endIndex + 1; i <= endIdx; ) {
     if (!isCovered(i)) {

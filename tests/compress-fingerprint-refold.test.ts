@@ -1,9 +1,7 @@
-// #1294: compress receipt carries a per-block summary fingerprint (P1) and an
-// inline decompress ends with the frozen re-fold hint carrying the kernel K1
-// refs (P2). Deterministic unit coverage only — the in-place refold e2e
-// (compress → inline decompress → refold updates the SAME block id) requires
-// the acp-kernel refold-in-place branch (#398) and is exercised manually on
-// top of an overlaid kernel build.
+// #1294: the compress receipt carries a per-block summary fingerprint (P1).
+// Deterministic unit coverage only. (#9726: the P2 re-fold hint died with the
+// refold-in-place mechanism — inline decompress now ends with the plain
+// restored content; the toFile receipt shape is pinned below.)
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CompressionState, CoreMessage } from "acp-kernel";
@@ -69,20 +67,6 @@ function storedSummary(state: CompressionState, blockId: string): string {
     const block = state.blocks.find((b) => b.blockId === blockId);
     assert.ok(block, `block ${blockId} exists in state`);
     return block.summary;
-}
-
-/** m-ref span of a block from its recorded coverage (null when unresolvable). */
-function spanOf(state: CompressionState, blockId: string): [string, string] | null {
-    const block = state.blocks.find((b) => b.blockId === blockId);
-    if (!block) return null;
-    const nums: number[] = [];
-    for (const raw of block.effectiveMessageIds) {
-        const m = /^m(\d+)$/.exec(state.messageRefs.byRaw[raw] ?? "");
-        if (m) nums.push(Number(m[1]));
-    }
-    if (nums.length === 0) return null;
-    const pad = (x: number) => `m${String(x).padStart(5, "0")}`;
-    return [pad(Math.min(...nums)), pad(Math.max(...nums))];
 }
 
 test("#1294 P1: long two-section summary yields an exact fingerprint line", () => {
@@ -173,35 +157,6 @@ test("#1294 P1: a failed re-compress emits no fingerprint lines and keeps its re
     assert.ok(again.startsWith("[Compression no-op"), again.split("\n")[0]);
     assert.match(again, /do not resend/);
     assert.doesNotMatch(again, /full summary /);
-});
-
-test("#1294 P2: inline decompress ends with the frozen re-fold hint and exact K1 refs", () => {
-    _setStoreForTest(new SessionStore({ enabled: true }));
-    const ctx = makeCtx();
-    seedTurn(ctx, [["user", "setup steps discussed early"], ["assistant", "a".repeat(400)]]);
-    const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Early history covered the initial setup conversation between user and assistant." }] }), ctx).text;
-    assert.ok(applied.includes("tokens saved"), applied);
-    const [lo, hi] = spanOf(ctx.session.state, "b1")!;
-    const out = resolveDecompress({ blockId: "b1" }, ctx).text;
-    assert.match(out, /^\[Block b1 content/, out.slice(0, 60));
-    assert.ok(out.endsWith(`\n\nRe-fold: call compress("${lo}–${hi}", <fresh summary>) → updates block b1 in place (same id, new summary).`), out);
-});
-
-test("#1294 P2: spans that are not derivable degrade to the generic hint (no refs)", () => {
-    _setStoreForTest(new SessionStore({ enabled: true }));
-    const ctx = makeCtx();
-    seedTurn(ctx, [["user", "hello there"], ["assistant", "x".repeat(500)]]);
-    const applied = applyRanges(parseCompressInput({ content: [{ startId: "m00001", endId: "m00002", summary: "Short stored summary for the degraded-hint path." }] }), ctx).text;
-    assert.ok(applied.includes("tokens saved"), applied);
-    // Strip the kernel's recorded span (multi-segment / older-generation
-    // blocks carry no start/end refs) so resolveBlockSpan falls through to the
-    // byRaw lookup — which we also wipe — forcing the undecidable-span path.
-    for (const b of ctx.session.state.blocks) {
-        if (b.blockId === "b1") { delete b.startRef; delete b.endRef; }
-    }
-    ctx.session.state.messageRefs.byRaw = {};
-    const out = resolveDecompress({ blockId: "b1" }, ctx).text;
-    assert.ok(out.endsWith("\n\nRe-fold: call compress over the restored messages with a fresh summary → updates block b1 in place (same id, new summary)."), out);
 });
 
 test("#1294 P2: large bodies spill to a temp file and carry NO re-fold hint", () => {
