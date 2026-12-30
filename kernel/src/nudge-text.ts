@@ -349,6 +349,9 @@ export function renderNudgeText(
         breakdownStr,
         "",
         prompts.howToCompressRules,
+        ...(decision.turnAligned === true && prompts.turnModeCompressionPreamble
+          ? ["", prompts.turnModeCompressionPreamble]
+          : []),
         "",
         "Only use IDs from visible messages above. Compress older work first.",
         "",
@@ -371,6 +374,9 @@ export function renderNudgeText(
       breakdownStr,
       "",
       prompts.howToCompressRules,
+      ...(decision.turnAligned === true && prompts.turnModeCompressionPreamble
+        ? ["", prompts.turnModeCompressionPreamble]
+        : []),
       "",
       rangesStr,
       ...(blockMapStr ? ["", blockMapStr] : []),

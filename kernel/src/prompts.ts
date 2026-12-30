@@ -4,6 +4,7 @@ import {
   LANGUAGE_PRESERVATION_RULE,
   TIER2_DISTILL_RULES,
   TIER3_CONDENSE_RULES,
+  TURN_MODE_COMPRESSION_PREAMBLE,
 } from "./compression-rules.js";
 
 /**
@@ -27,6 +28,11 @@ export interface Prompts {
   tier2DistillRules: string;
   /** Rules for tier-3 ultra-condensation of distilled summaries. */
   tier3CondenseRules: string;
+  /** #9753 turn-mode preamble, rendered after howToCompressRules when
+   *  turn-aligned folding is ON. Additive (a new mode's guidance, never a
+   *  replacement for the rules above); optional so existing callers and the
+   *  languagePreservation path stay source-compatible. */
+  turnModeCompressionPreamble?: string;
 }
 
 /**
@@ -39,6 +45,7 @@ export const defaultPrompts: Prompts = Object.freeze({
   howToCompressRules: HOW_TO_COMPRESS_RULES,
   tier2DistillRules: TIER2_DISTILL_RULES,
   tier3CondenseRules: TIER3_CONDENSE_RULES,
+  turnModeCompressionPreamble: TURN_MODE_COMPRESSION_PREAMBLE,
 }) as Prompts;
 
 export interface ResolvePromptsOptions {
@@ -89,6 +96,7 @@ export function resolvePrompts(
   const merged: Prompts = { ...defaultPrompts, ...clean };
   if (options.languagePreservation) {
     return {
+      ...merged,
       compressPhilosophy: `${merged.compressPhilosophy}\n- ${LANGUAGE_PRESERVATION_RULE}`,
       howToCompressRules: `${merged.howToCompressRules}\n\n${LANGUAGE_PRESERVATION_RULE}`,
       tier2DistillRules: `${merged.tier2DistillRules}\n\n${LANGUAGE_PRESERVATION_RULE}`,

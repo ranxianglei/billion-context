@@ -2160,12 +2160,24 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       ctx.config.recommendStrategy === "turn"
         ? turnStrategy
         : messageRangeStrategy;
+    // #9753: nudge pressure → per-block chunk target. The context that has
+    // grown since the last nudge reference is the pressure signal; TurnStrategy
+    // chunks turn-aligned content up to this target (a big pressure → bigger
+    // blocks). Unset / <=0 → the strategy falls back to
+    // config.compress.minCompressRange. MessageRangeStrategy ignores it.
+    const pressureRef =
+      io.state.nudge?.lastNudgeShownTokens ||
+      io.state.nudge?.lastPerMessageNudgeTokens ||
+      0;
+    const pressureTarget =
+      pressureRef > 0 ? Math.max(0, ctx.tokenCount - pressureRef) : undefined;
     const proposal = strategy.propose({
       view: { messages: buildArray, blocks: io.state.blocks ?? [] },
       state: io.state,
       config: ctx.config,
       countTokens: ctx.countTokens,
       screenSource: screenArray,
+      pressureTarget,
       warn,
     });
     const { contextRanges, mergedUnits } = proposal;
