@@ -412,7 +412,7 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
         // idless: no ack machine, no client-side persistence. opencode 2.x runs
         // a FRESH CLI process per turn (`opencode run -s ses_*`), and the
         // client re-derives its anchor from the conversation it already holds
-        // (the last element carrying the server's dir="res" reply tag) — a
+        // (the last element carrying the server's <bili-anchor rid="N"> wire anchor) — a
         // fresh process has no anchor yet and ships its whole conversation,
         // which the server full-parses. No on-disk boundary state is needed.
         // Plus once-per-(session,reason) log dedup sets (cap 64, same

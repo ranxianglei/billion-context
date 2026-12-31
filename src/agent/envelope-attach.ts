@@ -8,11 +8,11 @@
 // client truncates to [anchor + delta] — the same full→incremental shape the
 // proxy channel sends — so both channels ride ONE server path (rid de-dup +
 // tailKey + deferred booking). The anchor is re-derived from the client's own
-// conversation: since #9041 the primary marker is the server's wire anchor
-// appended to the END of the last booked reply (findLastAnchorIndex), with
-// the legacy `dir="res"` tag element as the fallback for rows that booked
-// without an anchor — the LATER of the two wins (pickCutIndex), the exact
-// choice the server's probe makes. Idless: no ack, no on-disk boundary. With
+// conversation: since #9041 the marker is the server's wire anchor
+// (`<bili-anchor rid="N">`) appended to the END of the last booked reply
+// (findLastAnchorIndex) — the ONLY cut point. The legacy `dir="res"` tag
+// fallback is RETIRED (#9036/#9051, rule 0: no silent fallback); the
+// server's probe cuts at the same anchor. Idless: no ack, no on-disk boundary. With
 // no anchor (a fresh conversation's first request, or the turn right after
 // compaction rewrites history) the whole conversation rides as a full body —
 // the server full-parses it. The egress plane gate (egressPlaneGateOn) is the
@@ -25,7 +25,7 @@
 //     body into a gate-off legacy path and died upstream — so the client must
 //     not shape unless the server would act).
 //   - the conversation truncation — cut at the last anchor element (the
-//     #9041 wire anchor, or the `dir="res"` tag when no anchor is present),
+//     #9041 wire anchor — the only cut point; the `dir="res"` tag fallback is retired),
 //     preserving the leading system/developer run for openai/responses
 //     (leadingSystemRunLen); anthropic/google carry the system in a top-level
 //     field the truncated body leaves untouched.
@@ -168,7 +168,7 @@ export interface EnvelopeAttach {
 }
 
 /** NO client-side persistence (#8994 idless). The anchor lives IN the
- *  conversation (the #9041 wire anchor, or its `dir="res"` acp tag), so the
+ *  conversation (the #9041 wire anchor), so the
  *  client re-derives the cut point from the conversation it already holds —
  *  no ack, no on-disk boundary, no cmd "base" handshake. A per-turn-restarting
  *  process needs no persisted state:
@@ -247,7 +247,7 @@ export function createEnvelopeAttach(): EnvelopeAttach {
             // stamped on the FULL conversation upstream would be stale —
             // N ids against a truncated M-element conversation — and the
             // server's stage0 pin degrades on the mismatch. The new flow
-            // anchors on res-tags (rid de-dup), never on client msgids, so
+            // anchors on the server's wire anchor (rid de-dup), never on client msgids, so
             // both id channels are dropped here (owner ruling: id channels
             // are OFF in egress mode).
             const { biliMsgIds: _dropMsgIds, biliLedgerSeqs: _dropSeqs, ...rest } = payload;

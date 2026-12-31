@@ -681,8 +681,8 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // ── Incremental turn client (#8994 — the x_bili_env envelope is retired) ──
 // The client sends an ORDINARY request body whose conversation is truncated
 // client-side to [anchor + delta]: the anchor is the last element carrying the
-// server's reply tag (dir="res"), re-derived from the conversation the client
-// already holds (idless — no ack, no on-disk boundary state). No anchor (first
+// server's <bili-anchor rid="N"> wire anchor (#9041), re-derived from the
+// conversation the client already holds (idless — no ack, no on-disk boundary state). No anchor (first
 // turn, or compaction rewrote history) → the full conversation goes out and the
 // server full-parses it. Both the plugin and proxy channels ride ONE server
 // path (rid de-dup + tailKey + deferred booking). The shared protocol half
@@ -727,8 +727,8 @@ export function envelopeWireEntriesOf(
 /** Shape the outbound body for the incremental turn (#8994 — the x_bili_env
  *  envelope and minimal body are retired). The shared SDK truncates the
  *  conversation client-side to [anchor + delta] (anchor = the last element
- *  carrying the server's dir="res" reply tag, re-derived from the conversation
- *  the client holds — idless, no ack / on-disk boundary); a fresh process
+ *  carrying the server's <bili-anchor rid="N"> wire anchor, re-derived from the
+ *  conversation the client holds — idless, no ack / on-disk boundary); a fresh process
  *  (e.g. `pi --continue` after a restart, #8782) holds no anchor yet, so its
  *  first turn ships the full conversation and the server full-parses it.
  *  Returns the body to send, or `undefined` = the ordinary full body goes out
