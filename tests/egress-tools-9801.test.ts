@@ -36,6 +36,8 @@ import {
 import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { readFlowTools, rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { clientToolsInput } from "../src/server/egress-lane-io.ts";
+import { CONVERTERS } from "../src/server/lane-converters.ts";
+import type { ToWireArgs } from "../src/server/lane-runtime.ts";
 
 // A tools head row exactly as buildEgressViewRows emits it (no role/direction).
 function toolsRow(bytes: string): EgressViewRow {
@@ -207,4 +209,34 @@ test("F8 regression: incremental tail-append beside a tools head row appends AFT
     assert.equal(ins.after, 2, "anchored after the last message (rid 2), NOT after the tools head row (rid -1)");
     const view = egressReplay(prev, ops);
     assert.deepEqual(view.map((r) => r.rid), [0, -1, 1, 2, 3], "history order preserved; new turn appended at the end");
+});
+
+// #9801 review-B: the non-idless patchResponsesInput path preserves the client's
+// leading additional_tools run via slot.original. Serving the authoritative
+// head-row declaration must emit it EXACTLY ONCE at input[0] — strip the
+// preserved run first, never double-prepend.
+test("serve: non-idless patch path emits the authoritative additional_tools exactly once (no double-prepend)", () => {
+    const fn = { type: "function", name: "shell", description: "run a command", parameters: { type: "object", properties: {} }, strict: false };
+    const toolsDecl = [{ type: "additional_tools", tools: [fn] }];
+    const parsed = {
+        model: "gpt-test",
+        input: [...toolsDecl, { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] }],
+        tools: [fn],
+    };
+    // egressPlaneOn:false keeps canonical ids → a NON-idless projection, so toWire
+    // takes patchResponsesInput (which preserves the leading additional_tools).
+    const conv = CONVERTERS.responses.toCore(parsed, { egressPlaneOn: false });
+    const projection = (conv.laneState as { projection?: { msgs: Array<{ id?: string }> } }).projection;
+    assert.ok(projection && projection.msgs.length > 0 && projection.msgs.every((m) => m.id), "precondition: non-idless projection");
+    const body = CONVERTERS.responses.toWire({
+        core: conv.msgs, nudgeText: undefined, model: "gpt-test", flowSystem: "", tools: parsed.tools,
+        parsed, session: { id: "sess-tools-serve", metadata: {} }, stream: true, opts: {}, config: {},
+        upstreamOrigin: "http://127.0.0.1:1", strictEchoArmed: false, log: () => {},
+        laneState: conv.laneState, storedToolsInput: JSON.stringify(toolsDecl),
+    } as unknown as ToWireArgs);
+    const input = body.input as Array<{ type?: string }>;
+    let lead = 0;
+    while (lead < input.length && input[lead].type === "additional_tools") lead++;
+    assert.equal(lead, 1, "exactly ONE leading additional_tools item at input[0]");
+    assert.equal(input.filter((i) => i.type === "additional_tools").length, 1, "no duplicated additional_tools anywhere in the body");
 });

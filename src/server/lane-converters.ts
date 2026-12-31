@@ -684,7 +684,14 @@ const responsesAdapter: WireLaneAdapter = {
         if (!isContinue && a.storedToolsInput !== undefined && a.storedToolsInput.length > 0) {
             const decl = JSON.parse(a.storedToolsInput) as ResponseInputItem[];
             if (Array.isArray(decl) && decl.length > 0) {
-                rebuiltInput = [...decl, ...(rebuiltInput as ResponseInputItem[])];
+                // The non-idless patchResponsesInput path preserves the client's
+                // leading additional_tools run via slot.original; strip that run
+                // first so the authoritative head-row declaration is emitted
+                // exactly once at input[0] — never duplicated (#9801 review-B).
+                const body = rebuiltInput as ResponseInputItem[];
+                let lead = 0;
+                while (lead < body.length && (body[lead] as { type?: string }).type === "additional_tools") lead++;
+                rebuiltInput = [...decl, ...body.slice(lead)];
             }
         }
         // developer message: the system head injected at the head role.
