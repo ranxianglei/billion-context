@@ -153,3 +153,64 @@ test("multiple candidates: only the block-overlapping one is excluded", () => {
     ["m00003", "m00005"],
   );
 });
+
+// #9800 MAJOR-1 (review): the block-span overlap check alone does NOT protect a
+// block's SUMMARY CARRIER. The carrier (the compress tool-call exchange that
+// holds the block's only in-flow summary) is appended AFTER the content it
+// carries, so its ref is structurally OUTSIDE the block's startRef..endRef span.
+// A raw range over the carrier therefore slips past consumesActiveBlock — the
+// carrier check in plan() must catch it (folding the carrier deletes the
+// still-active block's summary from the egress flow table).
+test("a raw range covering an active block's summary carrier is excluded even when it avoids the block span (#9800 carrier half)", () => {
+  // blk1 covers m00001..m00002 (a1,a2); its carrier exchange (toolCallId tc1)
+  // is m00003/m00004; m00005..m00006 are fresh.
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", text: "the summary", toolCallId: "tc1" }, // m00003
+    { id: "carrierResult", role: "tool", contentType: "tool-result", text: "ok", toolCallId: "tc1" }, // m00004
+    textMsg("c1", "fresh"), // m00005
+    textMsg("c2", "fresh"), // m00006
+  ];
+  const blocks: CompressionBlock[] = [
+    { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
+  ];
+  const state = stateWith(messages, blocks);
+  // Range over the carrier exchange only — does NOT overlap the block span
+  // (m00001..m00002), so consumesActiveBlock alone would NOT catch it.
+  const result = plan.plan({
+    candidates: [{ startRef: "m00003", endRef: "m00004" }],
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 0, "range covering an active carrier must be excluded");
+});
+
+test("a raw range after an active carrier (fresh only) is kept (#9800 carrier half)", () => {
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", text: "the summary", toolCallId: "tc1" }, // m00003
+    { id: "carrierResult", role: "tool", contentType: "tool-result", text: "ok", toolCallId: "tc1" }, // m00004
+    textMsg("c1", "fresh"), // m00005
+    textMsg("c2", "fresh"), // m00006
+  ];
+  const blocks: CompressionBlock[] = [
+    { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
+  ];
+  const state = stateWith(messages, blocks);
+  // Fresh range entirely after the carrier — must be kept (the carrier check
+  // only excludes ranges that actually span a carrier ref).
+  const result = plan.plan({
+    candidates: [{ startRef: "m00005", endRef: "m00006" }],
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 1, "fresh range after the carrier must be kept");
+  assert.equal(result.ranges[0].startRef, "m00005");
+  assert.equal(result.ranges[0].endRef, "m00006");
+});

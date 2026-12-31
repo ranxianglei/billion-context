@@ -37,6 +37,10 @@ import type {
   CoreMessage,
 } from "./types.js";
 import { collectAgedCompressCallIds } from "./protected.js";
+import {
+  collectCompressCarrierCallIds,
+  collectCompressCarrierMessageIds,
+} from "./compress-carriers.js";
 
 /**
  * #4348 fold exemptions: remove aged compress exchanges from a candidate
@@ -119,6 +123,41 @@ function consumesActiveBlock(state: CompressionState, range: PlanRange): boolean
   return false;
 }
 
+/**
+ * #9800 (measure 4, carrier half) — the message refs (as numbers) of the summary
+ * carriers of ACTIVE blocks.
+ *
+ * A compress tool-call message is the summary carrier for the block it created:
+ * while the call is visible the pruned view does NOT render the block's summary
+ * anchor (prune.ts #4311), and the plugin channel's anchor is an empty shell, so
+ * the summary exists ONLY in the call message. The carrier ref is structurally
+ * OUTSIDE its own block's recorded span (the call is appended after the content
+ * it carries, so carrierRef > block.endRef) — consumesActiveBlock's span-overlap
+ * check therefore does NOT catch a range that covers the carrier while avoiding
+ * the block span. This precomputes the carrier refs so the plan can force-exclude
+ * any range covering one: the plan-stage backstop for the recommender's measure-3
+ * carrier holes (recommend.ts / turn-strategy.ts).
+ */
+function collectActiveCarrierRefs(
+  state: CompressionState,
+  messages: CoreMessage[],
+): Set<number> {
+  const refs = new Set<number>();
+  const carrierCallIds = collectCompressCarrierCallIds(state);
+  if (carrierCallIds.size === 0) return refs;
+  const carrierMsgIds = collectCompressCarrierMessageIds(messages, carrierCallIds);
+  if (carrierMsgIds.size === 0) return refs;
+  const byRaw = state.messageRefs?.byRaw;
+  if (!byRaw) return refs;
+  for (const msgId of carrierMsgIds) {
+    const ref = byRaw[msgId];
+    if (ref === undefined) continue;
+    const refNum = messageRefNumber(ref);
+    if (refNum !== null) refs.add(refNum);
+  }
+  return refs;
+}
+
 export interface PlanInput<TRange extends PlanRange = CompressibleRange> {
   /**
    * The ranges the caller intends to fold this pass — submitted by the model
@@ -155,7 +194,8 @@ export interface PlanStrategy {
 /**
  * #4348-aware + #9800-enforcing plan: strips aged compress exchanges from the
  * candidate protected set, and force-excludes any candidate range that would
- * consume an active compression block (the "t1 does not consume t1" ruling).
+ * consume an active compression block or delete its summary carrier (the "t1
+ * does not consume t1" ruling).
  * Selection policy (how much to fold) is the caller's job (#9793); the plan owns
  * what folds and what is protected. Other PlanStrategy implementations can
  * encode different protection / selection policies.
@@ -172,12 +212,22 @@ export class DefaultPlanStrategy implements PlanStrategy {
       candidateProtectedRefs,
     );
     // #9800 (measure 4): force-exclude any candidate range that would consume an
-    // active compression block. A raw message-ref fold overlapping an active
-    // block is dropped here, so the executor never folds it and the block
-    // survives (the "t1 does not consume t1" ruling). The recommender already
-    // avoids proposing such ranges (measure 3); this is the plan-stage backstop
-    // for model-submitted ranges.
-    const ranges = candidates.filter((range) => !consumesActiveBlock(state, range));
+    // active compression block OR delete an active block's summary carrier, so
+    // the executor never folds it and the block + its summary survive (the "t1
+    // does not consume t1" ruling). A block-id (distillation) range is never
+    // excluded. The recommender already avoids proposing such ranges (measure 3);
+    // this is the plan-stage backstop for model-submitted ranges.
+    const carrierRefs = collectActiveCarrierRefs(state, messages);
+    const ranges = candidates.filter((range) => {
+      if (consumesActiveBlock(state, range)) return false;
+      const rStart = messageRefNumber(range.startRef);
+      const rEnd = messageRefNumber(range.endRef);
+      if (rStart === null || rEnd === null) return true; // block-id range
+      for (const carrierRef of carrierRefs) {
+        if (carrierRef >= rStart && carrierRef <= rEnd) return false;
+      }
+      return true;
+    });
     return { ranges, protectedRefs };
   }
 }
