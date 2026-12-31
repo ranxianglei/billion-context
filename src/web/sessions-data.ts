@@ -1,4 +1,4 @@
-import { defaultCountTokens, orderedRefPair, type CompressionBlock } from "acp-kernel";
+import { coveredRangesOf, defaultCountTokens, orderedRefPair, type CompressionBlock } from "acp-kernel";
 import { blockContentSnapshot, listSessions, displayContextBest, type ContextBest, type Session, type BlockContent } from "../session.js";
 import { conflictClientOf, conflictEventsOf } from "../conflict-watch.js";
 import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "../thirdparty-scan.js";
@@ -317,6 +317,12 @@ interface WebSessionDetail extends WebSessionSummary {
         createdAt: number;
         startRef?: string;
         endRef?: string;
+        /** #9774: the block's PROVEN message coverage — disjoint inclusive
+         *  ledger-seq ranges (1-based ref display space) via the kernel's
+         *  coveredRangesOf shim (legacy startSeq/endSeq lifted, -1/-1
+         *  sentinel dropped). Absent when the fold proved no coverage;
+         *  startRef/endRef remain the request span, which may overlap. */
+        coveredRanges?: Array<{ start: number; end: number }>;
         active: boolean;
         /** Present when the block's summary was written by the external
          *  summary chain — the web block badge mirrors /acp's "⚡ext". */
@@ -1379,6 +1385,11 @@ export interface WebSessionTreeNode {
     // live tree-map nodes can label "mXXXX–mYYYY" without shipping summaries.
     startRef?: string;
     endRef?: string;
+    // #9774: the block's proven disjoint coverage (inclusive ledger-seq
+    // ranges) — the same coveredRangesOf the detail feed ships, so live
+    // tree nodes label the REAL covered refs, not the request span that
+    // may overlap neighbours. Absent = fold proved no coverage.
+    coveredRanges?: Array<{ start: number; end: number }>;
     parentBlockId?: string;
     directBlockIds: string[];
 }
@@ -1400,11 +1411,15 @@ export async function buildSessionTree(id: string): Promise<{ blocks: WebSession
             b.startRef !== undefined && b.endRef !== undefined
                 ? orderedRefPair(b.startRef, b.endRef)
                 : null;
+        // #9774: proven disjoint coverage when the kernel stamped it; the
+        // client prefers it over the (possibly overlapping) request span.
+        const covered = coveredRangesOf(b);
         return {
             blockId: b.blockId,
             tier: b.tier,
             active: b.active !== false,
             ...(span ? { startRef: span[0], endRef: span[1] } : {}),
+            ...(covered.length > 0 ? { coveredRanges: covered } : {}),
             ...(parentOf.get(b.blockId) !== undefined ? { parentBlockId: parentOf.get(b.blockId)! } : {}),
             directBlockIds: (b.directBlockIds || []).slice(),
         };
@@ -1622,6 +1637,10 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
                 b.startRef !== undefined && b.endRef !== undefined
                     ? orderedRefPair(b.startRef, b.endRef)
                     : null;
+            // #9774: ship the kernel's proven coverage (disjoint inclusive
+            // ledger-seq ranges) so the tree draws what the block ACTUALLY
+            // covers instead of the request span, which may overlap neighbours.
+            const covered = coveredRangesOf(b);
             return {
                 blockId: b.blockId,
                 tier: b.tier,
@@ -1630,6 +1649,7 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
                 compressedTokens: b.compressedTokens,
                 createdAt: b.createdAt,
                 ...(span ? { startRef: span[0], endRef: span[1] } : {}),
+                ...(covered.length > 0 ? { coveredRanges: covered } : {}),
                 ...(span === null && b.startRef !== undefined ? { startRef: b.startRef } : {}),
                 ...(span === null && b.endRef !== undefined ? { endRef: b.endRef } : {}),
                 active: b.active,

@@ -536,6 +536,7 @@ interface PaneBlock {
     topic?: string;
     startRef?: string;
     endRef?: string;
+    coveredRanges?: Array<{ start: number; end: number }>;
     parentBlockId?: string;
     compressedTokens?: number;
     summaryTokens?: number;
@@ -544,6 +545,8 @@ interface PaneApi {
     collapTreeLayout(blocks: PaneBlock[], expanded: Record<string, boolean>): { nodes: { b: PaneBlock; x: number; y: number }[]; links: unknown[]; sizes: Record<string, number> };
     renderCollapSvg(blocks: PaneBlock[], expanded: Record<string, boolean>, selectedBid?: string): { html: string };
     buildTreePane(blocks: PaneBlock[]): string;
+    refRangeOf(b: PaneBlock): string | null;
+    coveredRangesLabel(b: PaneBlock): string | null;
 }
 function loadPaneApi(): PaneApi {
     const start = WEB_CLIENT.indexOf("function blockTreeStats(");
@@ -560,7 +563,7 @@ function loadPaneApi(): PaneApi {
         "var window={};",
     ].join("");
     const ctx = vm.createContext({});
-    vm.runInContext(stubs + WEB_CLIENT.slice(start, end) + "\nthis.api={collapTreeLayout:collapTreeLayout,renderCollapSvg:renderCollapSvg,buildTreePane:buildTreePane};this.api", ctx, { filename: "web-pane.js" });
+    vm.runInContext(stubs + WEB_CLIENT.slice(start, end) + "\nthis.api={collapTreeLayout:collapTreeLayout,renderCollapSvg:renderCollapSvg,buildTreePane:buildTreePane,refRangeOf:refRangeOf,coveredRangesLabel:coveredRangesLabel};this.api", ctx, { filename: "web-pane.js" });
     return (ctx as { api: PaneApi }).api;
 }
 
@@ -636,4 +639,93 @@ test("#5417: the treemap node fills follow the theme instead of pinning light hu
         assert.ok(darkMedia.includes(v + ":"), `OS-dark palette defines ${v}`);
         assert.ok(darkPin.includes(v + ":"), `pinned-dark palette defines ${v}`);
     }
+});
+
+// ---------------------------------------------------------------------------
+// #9774: the tree draws the block's PROVEN coverage (coveredRanges — disjoint
+// inclusive ledger-seq intervals), not the request span (startRef/endRef)
+// that may overlap neighbours and read as "this block swallowed those".
+// ---------------------------------------------------------------------------
+
+test("#9774: detail and live tree carry the sanitized coveredRanges; unproven folds ship nothing", async () => {
+    // The issue's own scenario: b3's request span (m00047–m00053) overlaps
+    // b1/b2's spans, but its proven coverage is disjoint from both.
+    const b1 = mkBlock("b1", 1, "s1", ["r1"], ["r1"], [], ["m00001", "m00050"]);
+    b1.coveredRanges = [{ start: 1, end: 50 }];
+    const b2 = mkBlock("b2", 2, "s2", ["r2"], ["r2"], ["b1"], ["m00052", "m00089"]);
+    b2.coveredRanges = [{ start: 52, end: 89 }];
+    // b3: multi-interval coverage (a protected-message hole splits it) plus
+    // junk the kernel shim must drop: the -1/-1 "no claim" sentinel, an
+    // inverted range and a non-integer bound.
+    const b3 = mkBlock("b3", 2, "s3", ["r3"], ["r3"], [], ["m00047", "m00053"]);
+    b3.coveredRanges = [
+        { start: -1, end: -1 },
+        { start: 2, end: 1 },
+        { start: 1.5, end: 3 },
+        { start: 47, end: 50 },
+        { start: 52, end: 53 },
+    ];
+    // b4: legacy pre-#9120 single-interval state — the shim lifts it.
+    const b4 = mkBlock("b4", 1, "s4", ["r4"], ["r4"], [], ["m00060", "m00070"]);
+    (b4 as unknown as { startSeq: number; endSeq: number }).startSeq = 60;
+    (b4 as unknown as { startSeq: number; endSeq: number }).endSeq = 70;
+    // b5: unproven fold — no coveredRanges, no legacy bounds → no field.
+    const b5 = mkBlock("b5", 1, "s5", ["r5"], ["r5"], [], ["m00090", "m00099"]);
+    seedSession("tree-covered", [b1, b2, b3, b4, b5]);
+    _resetDiskCacheForTest();
+
+    const d = await buildSessionDetail("tree-covered");
+    assert.ok(d);
+    const byId = new Map(d.blockDetails.map((b) => [b.blockId, b]));
+    assert.deepEqual(byId.get("b1")!.coveredRanges, [{ start: 1, end: 50 }]);
+    assert.deepEqual(byId.get("b3")!.coveredRanges, [{ start: 47, end: 50 }, { start: 52, end: 53 }],
+        "the sentinel, the inverted range and the non-integer bound are dropped; the two proven intervals survive");
+    assert.deepEqual(byId.get("b4")!.coveredRanges, [{ start: 60, end: 70 }],
+        "legacy startSeq/endSeq lifts through the coveredRangesOf shim");
+    assert.equal(byId.get("b5")!.coveredRanges, undefined, "an unproven fold ships no coverage claim");
+    assert.ok(!("coveredRanges" in byId.get("b5")!), "the field is absent, not empty, when unproven");
+    // The request spans stay on the wire untouched — they are the fallback
+    // label, and snapshot alignment still anchors on them.
+    assert.equal(byId.get("b3")!.startRef, "m00047");
+    assert.equal(byId.get("b3")!.endRef, "m00053");
+
+    const tree = await buildSessionTree("tree-covered");
+    assert.ok(tree);
+    const tById = new Map(tree.blocks.map((b) => [b.blockId, b]));
+    assert.deepEqual(tById.get("b1")!.coveredRanges, [{ start: 1, end: 50 }]);
+    assert.deepEqual(tById.get("b3")!.coveredRanges, [{ start: 47, end: 50 }, { start: 52, end: 53 }]);
+    assert.deepEqual(tById.get("b4")!.coveredRanges, [{ start: 60, end: 70 }]);
+    assert.ok(!("coveredRanges" in tById.get("b5")!), "the compact live feed ships coverage only when proven");
+});
+
+test("#9774: tree labels draw the proven coveredRanges — disjoint truth, not the overlapping span", () => {
+    const api = loadPaneApi();
+    // The issue's scenario: three blocks whose request spans overlap, but
+    // whose coveredRanges are disjoint.
+    const blocks: PaneBlock[] = [
+        { blockId: "b1", tier: 1, active: true, startRef: "m00001", endRef: "m00050", coveredRanges: [{ start: 1, end: 50 }] },
+        { blockId: "b2", tier: 2, active: true, startRef: "m00052", endRef: "m00089", coveredRanges: [{ start: 52, end: 89 }] },
+        { blockId: "b3", tier: 2, active: true, startRef: "m00047", endRef: "m00053", coveredRanges: [{ start: 47, end: 50 }, { start: 52, end: 53 }] },
+    ];
+    assert.equal(api.refRangeOf(blocks[0]), "m00001–m00050");
+    assert.equal(api.refRangeOf(blocks[2]), "m00047–m00050, m00052–m00053",
+        "the overlapping request span never reaches the label; the disjoint intervals do");
+    // Single-point coverage renders as one ref.
+    assert.equal(api.refRangeOf({ blockId: "x", active: true, coveredRanges: [{ start: 5, end: 5 }] }), "m00005");
+    // No coveredRanges → the request span fallback is unchanged (#4173 labels).
+    assert.equal(api.refRangeOf({ blockId: "y", active: true, startRef: "m00001", endRef: "m00030" }), "m00001–m00030");
+    assert.equal(api.refRangeOf({ blockId: "y1", active: true, startRef: "m00007", endRef: "m00007" }), "m00007");
+    assert.equal(api.refRangeOf({ blockId: "z", active: true }), "");
+    // Empty / malformed coverage degrades to the span, never to a fake ref.
+    assert.equal(api.refRangeOf({ blockId: "e", active: true, startRef: "m00001", endRef: "m00002", coveredRanges: [] }), "m00001–m00002");
+    const junkOnly = { blockId: "j", active: true, startRef: "m00009", endRef: "m00011", coveredRanges: [{ start: "x", end: 2 }] } as unknown as PaneBlock;
+    assert.equal(api.refRangeOf(junkOnly), "m00009–m00011", "a junk-only range list falls back to the span");
+    const mixed = { blockId: "m", active: true, coveredRanges: [{ start: "x", end: 2 }, { start: 4, end: 6 }] } as unknown as PaneBlock;
+    assert.equal(api.refRangeOf(mixed), "m00004–m00006", "junk entries are skipped, valid ones kept");
+    // seq below the ref floor (m00001) has no ref — show the raw number.
+    assert.equal(api.coveredRangesLabel({ blockId: "s", active: true, coveredRanges: [{ start: 0, end: 0 }] }), "0");
+    // The SVG node label + aria-label carry the full covered label.
+    const svg = api.renderCollapSvg(blocks, {}, "").html;
+    assert.ok(svg.includes("m00047–m00050, m00052–m00053"), "the node label shows the disjoint intervals");
+    assert.ok(!svg.includes("m00047–m00053"), "the overlapping request span is gone from the drawing");
 });

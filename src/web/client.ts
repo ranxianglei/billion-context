@@ -3221,7 +3221,33 @@ function changelogCatOf(rawLine) {
         p.push("</svg>");
         return { html: p.join("") };
     }
+    // #9774: a block's coveredRanges are disjoint inclusive ledger-seq
+    // ranges. On the egress plane seq == rid and a stamped message's ref is
+    // exactly "m" + zero-padded seq (kernel indexToRef), so the label can
+    // render the REAL covered refs instead of the request span — which may
+    // overlap neighbours and reads as "this block swallowed those".
+    function refLabelOfSeq(n) {
+        // Refs start at m00001; below that no ref exists — show the raw
+        // number rather than inventing an m00000 label.
+        if (typeof n !== "number" || !isFinite(n) || n < 1) return String(n);
+        return "m" + String(n).padStart(5, "0");
+    }
+    function coveredRangesLabel(b) {
+        const ranges = b && b.coveredRanges;
+        if (!ranges || !ranges.length) return null;
+        const parts = [];
+        for (let i = 0; i < ranges.length; i++) {
+            const r = ranges[i];
+            if (!r || typeof r.start !== "number" || typeof r.end !== "number") continue;
+            parts.push(r.start === r.end ? refLabelOfSeq(r.start) : refLabelOfSeq(r.start) + "–" + refLabelOfSeq(r.end));
+        }
+        return parts.length ? parts.join(", ") : null;
+    }
     function refRangeOf(b) {
+        // #9774: proven coverage first; the request span is the fallback
+        // for folds the kernel never proved (no coveredRanges stamped).
+        const cov = coveredRangesLabel(b);
+        if (cov) return cov;
         if (!b.startRef) return "";
         return b.endRef && b.endRef !== b.startRef ? b.startRef + "–" + b.endRef : String(b.startRef);
     }
@@ -3939,6 +3965,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         }
     }
     function refRangeOf(b) {
+        // #9774: proven disjoint coverage first, request span as fallback
+        // (same helper pair as the tree-drawing refRangeOf above).
+        const cov = coveredRangesLabel(b);
+        if (cov) return cov;
         return b.startRef ? (b.endRef && b.endRef !== b.startRef ? b.startRef + "–" + b.endRef : b.startRef) : null;
     }
     function buildBlockMd(b) {
@@ -6102,6 +6132,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                         out.directBlockIds = (x.directBlockIds || []).slice();
                         if (x.startRef !== undefined) out.startRef = x.startRef;
                         if (x.endRef !== undefined) out.endRef = x.endRef;
+                        if (x.coveredRanges !== undefined) out.coveredRanges = x.coveredRanges; // #9774: tick wins, same as the span
                         if (x.parentBlockId !== undefined) out.parentBlockId = x.parentBlockId;
                         return out;
                     });
