@@ -863,9 +863,9 @@ export function clientToolsInput(
             }
         }
         if (items !== undefined && items.length > 0) return JSON.stringify(items);
-        // #9801 removal: an explicitly-present-but-empty declaration clears the stored
-        // tools (declared-empty, not absent); undefined = omission (keep established).
-        return items !== undefined ? "[]" : undefined;
+        // #9801: no additional_tools items present = absent (omission keeps established).
+        // An explicit empty declaration is an additional_tools item with tools:[] (length>0, stored above).
+        return undefined;
     }
     const tools = parsed["tools"];
     if (Array.isArray(tools) && tools.length > 0) return JSON.stringify(tools);

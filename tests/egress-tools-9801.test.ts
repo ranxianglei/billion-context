@@ -170,7 +170,7 @@ test("clientToolsInput: top-level tools for anthropic / openai / google", () => 
         const got = clientToolsInput({ tools }, protocol, "messages");
         assert.equal(got, JSON.stringify(tools), `${protocol} stores the top-level tools declaration`);
     }
-    assert.equal(clientToolsInput({ tools: [] }, "openai", "messages"), undefined, "empty declaration → none");
+    assert.equal(clientToolsInput({ tools: [] }, "openai", "messages"), "[]", "explicit empty declaration → removal marker");
     assert.equal(clientToolsInput({}, "anthropic", "messages"), undefined, "absent declaration → none");
 });
 
