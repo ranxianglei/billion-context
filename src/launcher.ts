@@ -34,6 +34,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import timers from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { pathToFileURL } from "node:url";
 import { execFile, execFileSync, spawn, spawnSync, type StdioOptions } from "node:child_process";
@@ -275,9 +276,11 @@ interface ProxyHandle {
     /** #5641: the OUTCOME of the owner-watcher registration on attach.
      *  `attached`/transport-ready must not imply the shared proxy's watchdog
      *  acknowledged us — a transient failure leaves "failed" here even though
-     *  traffic flows fine, and only a later acknowledged heartbeat proves
-     *  recovery. Consumers reasoning about lifecycle guarantees read THIS. */
+     *  traffic flows fine. A background registration can update this outcome.
+     *  Heartbeat recovery is reported separately via the attach diagnostic. */
     watcherRegistration?: WatcherRegistration;
+    /** Release this Pi attachment without shutting down the shared proxy. */
+    stopWatcher?: () => void;
 }
 
 export interface LauncherDeps {
@@ -320,7 +323,7 @@ export interface LauncherDeps {
      *  <origin>/__bili/watcher; 409 (daemon proxy) is refused-and-silent at
      *  THIS layer but flags the handle (#1322), any other failure warns and
      *  degrades to the single-owner watchdog behavior. */
-    registerWatcher?: (origin: string, pid: number) => Promise<WatcherRegistration>;
+    registerWatcher?: (origin: string, pid: number, signal?: AbortSignal) => Promise<WatcherRegistration>;
     /** #1623: diagnostic sink for attach-decision outcomes (probe drops,
      *  compatibility skips, gate refusals) — these used to be silent, which
      *  made "why did we spawn instead of attach" undiagnosable. Default tees
@@ -4153,19 +4156,28 @@ export function formatWatcherError(err: unknown): string {
  *  a daemon proxy means the "dies with the session" contract is void.
  *  #5641: failures warn with origin/pid and the nested cause code so the log
  *  line is actionable instead of a bare "fetch failed". */
-export async function registerWatcherDefault(origin: string, pid: number): Promise<WatcherRegistration> {
+export async function registerWatcherDefault(origin: string, pid: number, signal?: AbortSignal): Promise<WatcherRegistration> {
     // The recovery path depends on WHOSE pid was registered: our own gets an
     // owner heartbeat that re-registers every beat (and reports recovery); a
     // foreign pid has no heartbeat, so bounded retries are its whole chance.
     const tail = pid === process.pid
         ? "a later heartbeat will re-register us and report recovery"
         : "no heartbeat runs for a foreign owner pid — registration stays unconfirmed unless a retry succeeds";
+    if (signal?.aborted) return "failed";
+    // Relay cancellation and the per-POST deadline even on early Node 20
+    // where AbortSignal.any is unavailable.
+    const timeout = AbortSignal.timeout(2_000);
+    const request = signal && new AbortController();
+    const cancel = () => request?.abort(signal?.reason);
+    const expire = () => request?.abort(timeout.reason);
+    signal?.addEventListener("abort", cancel);
+    if (request) timeout.addEventListener("abort", expire);
     try {
         const res = await fetch(`${origin}/__bili/watcher`, {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({ pid }),
-            signal: AbortSignal.timeout(2_000),
+            signal: request?.signal ?? timeout,
         });
         // 409 = daemon proxy (watchdog unarmed) — nothing to register there;
         // silence stays at this layer, the handle carries the flag instead.
@@ -4176,8 +4188,12 @@ export async function registerWatcherDefault(origin: string, pid: number): Promi
         }
         return "ok";
     } catch (err) {
+        if (signal?.aborted) return "failed";
         console.error(`bili: watcher registration at ${origin} (owner pid ${pid}) failed — the shared proxy may exit when its first owner does (${formatWatcherError(err)}); ${tail}`);
         return "failed";
+    } finally {
+        signal?.removeEventListener("abort", cancel);
+        if (request) timeout.removeEventListener("abort", expire);
     }
 }
 
@@ -4270,6 +4286,8 @@ function instanceCompatible(inst: ProxyInstanceFile, opts: LaunchOptions, codeFi
     return instanceShapeMismatch(inst, opts, foreignLanes);
 }
 
+type ProbedInstance = { inst: ProxyInstanceFile; health: HealthInfo | undefined };
+
 /** #1232: every healthy live instance — not just the last writer of the
  *  single proxy-origin file. With per-lane proxies (#1225/#1231) that file
  *  points at whichever instance registered LAST, which may be another
@@ -4281,13 +4299,13 @@ async function probeLiveInstances(
     fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
     diag?: (msg: string) => void,
     isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
-): Promise<Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>> {
+): Promise<Array<ProbedInstance>> {
     const seen = new Map<string, ProxyInstanceFile>();
     const inst = readInstance();
     if (isProxyInstanceFile(inst)) seen.set(inst.instanceId || inst.origin, inst);
     for (const live of discoverLiveInstances()) seen.set(live.instanceId || live.origin, live);
     const checked = await Promise.all(
-        [...seen.values()].map(async (c): Promise<{ inst: ProxyInstanceFile; health: HealthInfo | undefined } | undefined> => {
+        [...seen.values()].map(async (c): Promise<ProbedInstance | undefined> => {
             if (!isPidAlive(c.pid)) { diag?.(`native-attach: drop ${c.origin} (pid ${c.pid}): owner process gone`); return undefined; }
             const health = await fetchHealthInfo(c.origin);
             if (!health || !health.ok) {
@@ -4315,7 +4333,7 @@ async function probeLiveInstances(
             return { inst: c, health };
         }),
     );
-    return checked.filter((c): c is { inst: ProxyInstanceFile; health: HealthInfo | undefined } => c !== undefined);
+    return checked.filter((c): c is ProbedInstance => c !== undefined);
 }
 
 /** #1335: the attach gate — a listener may be attached to only when its
@@ -4377,7 +4395,7 @@ function normalizeOrigin(o: string): string {
  *  lane-less / user-zone daemon), while "global-fallback" keeps the pre-#2877
  *  wildcard fallback. */
 function pickAttachable(
-    candidates: Array<{ inst: ProxyInstanceFile; health: HealthInfo | undefined }>,
+    candidates: Array<ProbedInstance>,
     opts: LaunchOptions,
     codeFingerprint: string | undefined,
     attachExternal: boolean,
@@ -4386,8 +4404,8 @@ function pickAttachable(
     refusedLog: Set<string>,
     diag?: (msg: string) => void,
     foreignLanes: readonly string[] = [],
-): ProxyInstanceFile | undefined {
-    let best: ProxyInstanceFile | undefined;
+): ProbedInstance | undefined {
+    let best: ProbedInstance | undefined;
     let bestClass = Number.MAX_SAFE_INTEGER;
     let bestStartedAt = Number.NEGATIVE_INFINITY;
     for (const c of candidates) {
@@ -4465,7 +4483,7 @@ function pickAttachable(
         }
         const cls = attachClass(c.inst, opts.lane, foreignLanes);
         if (cls < bestClass || (cls === bestClass && c.inst.startedAt > bestStartedAt)) {
-            best = c.inst;
+            best = c;
             bestClass = cls;
             bestStartedAt = c.inst.startedAt;
         }
@@ -4495,11 +4513,11 @@ async function waitForStarterInstance(
     diag?: (msg: string) => void,
     foreignLanes: readonly string[] = [],
     isConnectable: (origin: string) => Promise<boolean> = tcpConnectable,
-): Promise<ProxyInstanceFile | undefined> {
+): Promise<ProbedInstance | undefined> {
     const deadline = now() + SPAWN_BUDGET_MS;
-    const probe = async (): Promise<ProxyInstanceFile | undefined> =>
+    const probe = async (): Promise<ProbedInstance | undefined> =>
         pickAttachable(await probeLiveInstances(readInstance, fetchHealthInfo, diag, isConnectable), opts, codeFingerprint, attachExternal, attachPolicy, attachUrl, refusedLog, diag, foreignLanes);
-    let inst: ProxyInstanceFile | undefined;
+    let inst: ProbedInstance | undefined;
     while (now() < deadline) {
         await sleepImpl(HEALTH_POLL_INTERVAL_MS);
         inst = await probe();
@@ -4544,7 +4562,7 @@ export async function findLiveAttachableInstance(
     const foreignLanes = (deps.attachLanePriority ?? resolveNativeAttachLanePriority)();
     const attachDiag = deps.attachDiag ?? defaultAttachDiag(opts.debug);
     const probed = await probeLiveInstances(readInstance, fetchHealthInfo, attachDiag, deps.isConnectable ?? tcpConnectable);
-    return pickAttachable(probed, opts, entryScriptFingerprint(deps.scriptPath ?? process.argv[1]), attachExternal, attachPolicy, attachUrl, new Set(), attachDiag, foreignLanes);
+    return pickAttachable(probed, opts, entryScriptFingerprint(deps.scriptPath ?? process.argv[1]), attachExternal, attachPolicy, attachUrl, new Set(), attachDiag, foreignLanes)?.inst;
 }
 
 export function findFreePort(preferred: number, host = LAUNCHER_DEFAULT_HOST): Promise<number> {
@@ -5516,11 +5534,26 @@ export function startOwnerHeartbeat(
 /** #5152: one worker per origin. Every attach path (spawn, attach, preferred
  *  fallback) calls startOwnerHeartbeat, and a host with several lanes would
  *  otherwise stack one worker per call for the same proxy. The worker is
- *  idempotent per (origin, pid) — a repeat call returns a no-op stop().
+ *  shared per (origin, pid) — each call owns one idempotent release.
  *
  *  Keyed by origin only: `pid` is always process.pid here (foreign pids return
  *  above), so one host attests exactly one pid to a given proxy. */
-const ownerHeartbeatWorkers = new Map<string, { stop: () => void; refs: number }>();
+interface OwnerHeartbeat {
+    stop: () => void;
+    refs: number;
+    requestAck: () => void;
+}
+const ownerHeartbeatWorkers = new Map<string, OwnerHeartbeat>();
+
+function retainOwnerHeartbeat(entry: OwnerHeartbeat): () => void {
+    entry.refs++;
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        if (--entry.refs === 0) entry.stop();
+    };
+}
 
 /** #5641: origins whose initial owner-watcher registration ended in a
  *  TRANSIENT failure — an acknowledged beat (an HTTP 2xx from
@@ -5528,21 +5561,32 @@ const ownerHeartbeatWorkers = new Map<string, { stop: () => void; refs: number }
  *  recovered with exactly ONE host-visible notice through the diagnostic
  *  channel captured at attach time. A resolved fetch returning 409/5xx never
  *  counts as recovery. Entries die on recovery, on a direct "ok"
- *  re-registration, or when the origin's last heartbeat stops; a
- *  foreign-owner-pid entry (no heartbeat runs for it) simply lives until
- *  process exit or a later direct-"ok" attach to the same origin. Exported
+ *  re-registration, or when the last heartbeat stops. Exported
  *  alongside noteWatcherHeartbeatAck so the regression suite can exercise the
  *  transition without a full proxy bring-up. */
-const watcherPendingRecovery = new Map<string, { pid: number; diag: (msg: string) => void }>();
+const watcherPendingRecovery = new Map<string, {
+    pid: number;
+    diag: (msg: string) => void;
+    retry?: AbortController;
+}>();
 
-export function markWatcherPendingRecovery(origin: string, pid: number, diag: (msg: string) => void): void {
-    watcherPendingRecovery.set(origin, { pid, diag });
+function clearWatcherPendingRecovery(origin: string): void {
+    const pending = watcherPendingRecovery.get(origin);
+    watcherPendingRecovery.delete(origin);
+    pending?.retry?.abort();
+}
+
+export function markWatcherPendingRecovery(origin: string, pid: number, diag: (msg: string) => void, retry?: AbortController): void {
+    clearWatcherPendingRecovery(origin);
+    watcherPendingRecovery.set(origin, { pid, diag, retry });
+    // A previous attach may already have consumed the shared worker’s one-shot ACK.
+    if (retry) ownerHeartbeatWorkers.get(origin)?.requestAck();
 }
 
 export function noteWatcherHeartbeatAck(origin: string): void {
     const pending = watcherPendingRecovery.get(origin);
     if (pending === undefined) return;
-    watcherPendingRecovery.delete(origin);
+    clearWatcherPendingRecovery(origin);
     pending.diag(
         `bili: watcher registration recovered at ${origin} (owner pid ${pending.pid}) — the shared proxy's watchdog now tracks this owner again; ` +
         `the earlier "may exit when its first owner does" warning is cleared`,
@@ -5571,7 +5615,7 @@ function runOwnerHeartbeatLoop(
                 // pending→recovered transition — a resolved non-ok response
                 // must not flip it.
                 const result = await post(JSON.stringify({ pid, hb: true }));
-                if (result === true && origin !== undefined) noteWatcherHeartbeatAck(origin);
+                if (!stopped && result === true && origin !== undefined) noteWatcherHeartbeatAck(origin);
             } catch {
                 // transient failure — the next beat retries and the server-side
                 // grace window absorbs single misses
@@ -5591,9 +5635,12 @@ const OWNER_HEARTBEAT_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { origin, pid, intervalMs, timeoutMs } = workerData;
 let stopped = false;
-parentPort.on("message", (m) => { if (m === "stop") stopped = true; });
+let acked = false;
+parentPort.on("message", (m) => {
+    if (m === "stop") stopped = true;
+    if (m === "requestAck") acked = false;
+});
 const beat = async () => {
-    let acked = false;
     while (!stopped) {
         await new Promise((r) => { const t = setTimeout(r, intervalMs); t.unref?.(); });
         if (stopped) return;
@@ -5642,18 +5689,9 @@ export function runOwnerHeartbeatWorker(
         (source, workerData) => new Worker(source, { eval: true, workerData }),
 ): () => void {
     const existing = ownerHeartbeatWorkers.get(origin);
-    if (existing !== undefined) {
-        // Same proxy, same host pid: the running worker already attests us.
-        // Refcount so the first stop() does not silence a later caller's beat.
-        existing.refs += 1;
-        let released = false;
-        return () => {
-            if (released) return;
-            released = true;
-            existing.refs -= 1;
-        };
-    }
+    if (existing !== undefined) return retainOwnerHeartbeat(existing);
     let stopped = false;
+    let acked = false;
     let worker: OwnerBeatWorker | undefined;
     let fallbackStop: (() => void) | undefined;
     try {
@@ -5662,7 +5700,10 @@ export function runOwnerHeartbeatWorker(
             // #5641: the worker's one-shot "ack" (first 2xx beat) drives the
             // pending→recovered transition. "stopped" and anything else are
             // ignored — no per-heartbeat logging.
-            if (message === "ack") noteWatcherHeartbeatAck(origin);
+            if (!stopped && message === "ack") {
+                acked = true;
+                noteWatcherHeartbeatAck(origin);
+            }
             // A "message" listener RE-REFS the worker's port (Node MessagePort
             // semantics) — re-assert the unref contract (#5152: the beat must
             // never hold the host process open) after every delivery.
@@ -5681,9 +5722,8 @@ export function runOwnerHeartbeatWorker(
         beatWorker.unref();
         worker = beatWorker;
     } catch {
-        return runOwnerHeartbeatLoop(defaultOwnerPost(origin), pid, intervalMs, origin);
+        fallbackStop = runOwnerHeartbeatLoop(defaultOwnerPost(origin), pid, intervalMs, origin);
     }
-    const entry = { refs: 1, stop: (): void => { /* replaced below */ } };
     const stop = (): void => {
         if (stopped) return;
         stopped = true;
@@ -5691,22 +5731,24 @@ export function runOwnerHeartbeatWorker(
         // #5641: no more beats will come for this origin from this process, so
         // a pending registration failure can never recover now — drop the
         // entry; a fresh attach re-marks it.
-        watcherPendingRecovery.delete(origin);
+        clearWatcherPendingRecovery(origin);
         // Best-effort: tell the worker to stop, then tear it down regardless so
         // a wedged worker can never outlive the host that owns it.
         try { worker?.postMessage("stop"); } catch { /* already gone */ }
         setTimeout(() => { void worker?.terminate(); }, 50).unref?.();
         fallbackStop?.();
     };
-    entry.stop = stop;
-    ownerHeartbeatWorkers.set(origin, entry);
-    let released = false;
-    return () => {
-        if (released) return;
-        released = true;
-        entry.refs -= 1;
-        if (entry.refs <= 0) entry.stop();
+    const entry: OwnerHeartbeat = {
+        refs: 0,
+        stop,
+        requestAck() {
+            if (!acked) return;
+            acked = false;
+            try { worker?.postMessage("requestAck"); } catch { /* fallback loop reports every ACK */ }
+        },
     };
+    ownerHeartbeatWorkers.set(origin, entry);
+    return retainOwnerHeartbeat(entry);
 }
 
 /** The default in-thread beat sender (fallback path). #5641: resolves
@@ -5756,34 +5798,37 @@ export async function ensureProxyRunning(
     // Same expression as the spawn path's BILI_PARENT_PID: one owner-pid
     // semantic for spawned AND attached proxies (#1190).
     const watchPid = opts.parentPid ?? process.pid;
-    // #1190: every ATTACH registers our owner pid with the shared proxy's
-    // watchdog so its exit cannot kill the sessions still riding on it
-    // (#7/#1183). Awaited before returning: a spawner that dies right after a
-    // second session attaches must not beat the registration to the grace
-    // window.
-    // #5641: a TRANSIENT failure (transport fault) is retried a small bounded
-    // number of times within WATCHER_REG_ATTEMPTS × 2s + backoffs — for a
-    // foreign owner pid there is no heartbeat to repair it later, and even
-    // for our own pid each retry shortens the unregistered window. "refused"
-    // (409) is a policy answer and is never retried.
-    const registerOwner = async (inst: ProxyInstanceFile): Promise<WatcherRegistration> => {
-        let reg = await registerWatcher(inst.origin, watchPid);
-        for (let attempt = 1; reg === "failed" && attempt < WATCHER_REG_ATTEMPTS; attempt++) {
-            await sleepImpl(WATCHER_REG_RETRY_BACKOFF_MS);
-            reg = await registerWatcher(inst.origin, watchPid);
+    // #5641: keep the same retry budget in both paths. Only background
+    // retries use an unref’d, cancellable delay and an abortable POST.
+    const retryOwner = async (origin: string, signal?: AbortSignal): Promise<WatcherRegistration> => {
+        for (let attempt = 1; attempt < WATCHER_REG_ATTEMPTS; attempt++) {
+            if (signal) {
+                await timers.setTimeout(WATCHER_REG_RETRY_BACKOFF_MS, undefined, { ref: false, signal });
+                if (signal.aborted) break;
+            } else {
+                await sleepImpl(WATCHER_REG_RETRY_BACKOFF_MS);
+            }
+            const result = await registerWatcher(origin, watchPid, signal);
+            if (result !== "failed") return result;
         }
-        return reg;
+        return "failed";
     };
-    const attachTo = async (inst: ProxyInstanceFile): Promise<ProxyHandle> => {
+    const attachTo = async ({ inst, health }: ProbedInstance): Promise<ProxyHandle> => {
         // #3404: host-safe channel (#3200) — a raw console.* here lands on the
         // physical screen bypassing an in-host TUI renderer (host-log.ts),
         // e.g. into Pi's input draft after herdr session restore.
         attachDiag(`bili: attaching to running proxy at ${inst.origin} (pid ${inst.pid})`);
-        const reg = await registerOwner(inst);
+        // #1190: always await the first registration in case the original
+        // owner exits immediately. Only external Pi with a healthy proxy and
+        // its own heartbeat can move the remaining attempts off bootstrap.
+        const piOwner = opts.lane === "pi" && watchPid === process.pid;
+        const background = piOwner && health?.ok === true;
+        let reg = await registerWatcher(inst.origin, watchPid);
+        if (reg === "failed" && !background) reg = await retryOwner(inst.origin);
         // #3544: keep re-asserting our liveness so the proxy's watchdog ages us
         // out by HEARTBEAT expiry, not just kill(pid,0) (identity-blind under
         // Windows pid reuse). No-op unless we own the pid.
-        startOwnerHeartbeat(inst.origin, watchPid);
+        const stopHeartbeat = startOwnerHeartbeat(inst.origin, watchPid);
         // #1322: a refusal means the shared proxy has NO session-lifecycle
         // watchdog (started without BILI_PARENT_PID, e.g. manually on a stable
         // port) — it will outlive every session; host-native bootstraps must
@@ -5792,16 +5837,38 @@ export async function ensureProxyRunning(
         // traffic does not imply the watchdog acknowledged us.
         const handle: ProxyHandle = { origin: inst.origin, port: inst.port, attached: true, watcherRegistration: reg };
         if (reg === "refused") handle.refusedWatcher = true;
-        if (reg === "failed") {
-            // The shared proxy may be healthy again on the next beat: remember
-            // the pending failure so the first ACKNOWLEDGED heartbeat flips it
-            // to recovered with one host-visible notice (host-safe channel —
-            // never a raw console.* on the attach path).
-            markWatcherPendingRecovery(inst.origin, watchPid, attachDiag);
-        } else {
-            // A direct "ok" proves registration right now — drop any stale
-            // pending entry for this origin (e.g. a sibling lane failed first).
-            watcherPendingRecovery.delete(inst.origin);
+        // A foreign PID has no heartbeat. Its final result belongs only to
+        // this handle and must never consume our pending recovery at the URL.
+        if (watchPid !== process.pid) return handle;
+        const retry = background && reg === "failed" ? new AbortController() : undefined;
+        if (piOwner) {
+            handle.stopWatcher = () => {
+                // A replacement may already be watching this same origin.
+                if (retry && watcherPendingRecovery.get(inst.origin)?.retry === retry) clearWatcherPendingRecovery(inst.origin);
+                stopHeartbeat?.();
+            };
+        }
+        if (reg !== "failed") {
+            clearWatcherPendingRecovery(inst.origin);
+            return handle;
+        }
+        markWatcherPendingRecovery(inst.origin, watchPid, attachDiag, retry);
+        if (retry) {
+            // Whichever POST or heartbeat succeeds first consumes the
+            // pending notice. Exhaustion leaves it armed for the heartbeat.
+            void retryOwner(inst.origin, retry.signal).then(result => {
+                if (retry.signal.aborted || result === "failed") return;
+                handle.watcherRegistration = result;
+                if (result === "ok") {
+                    noteWatcherHeartbeatAck(inst.origin);
+                } else {
+                    handle.refusedWatcher = true;
+                    clearWatcherPendingRecovery(inst.origin);
+                    attachDiag(`bili: watcher registration refused at ${inst.origin} (owner pid ${watchPid}) — no session watchdog`);
+                }
+            }).catch(err => {
+                if (!retry.signal.aborted) attachDiag(`bili: watcher retry at ${inst.origin} (owner pid ${watchPid}) failed: ${formatWatcherError(err)}`);
+            });
         }
         return handle;
     };
@@ -6398,7 +6465,7 @@ export async function ensureProxyRunning(
                 attachDiag(adoptedNewerVersion !== undefined
                     ? `bili: adopting serving twin ${inst.origin} (pid ${inst.pid}) — reports v${adoptedNewerVersion}, strictly NEWER than this lane's v${VERSION}: the older generation yields so this spawn rides the newer build instead of deadlocking behind it (#4125)`
                     : `bili: adopting serving twin ${inst.origin} (pid ${inst.pid}) — the spawned child lost the #3044 duplicate race to it; requests ride the existing instance (#3654)`);
-                return attachTo(inst);
+                return attachTo({ inst, health: undefined });
             }
             return undefined;
         };
@@ -6414,7 +6481,7 @@ export async function ensureProxyRunning(
                 if (late) {
                     // #3404: successful-attach announcement on the recovery
                     // path — same class as attachTo, host-safe channel.
-                    attachDiag(`bili: attached to ${late.origin} (pid ${late.pid}) — it published its instance record after the initial discovery`);
+                    attachDiag(`bili: attached to ${late.inst.origin} (pid ${late.inst.pid}) — it published its instance record after the initial discovery`);
                     return attachTo(late);
                 }
             }
@@ -6622,7 +6689,7 @@ function killAbandonedChild(child: SpawnChild | undefined): void {
 }
 
 export function stopProxy(handle: ProxyHandle): void {
-    if (handle.attached) return;
+    if (handle.attached) return handle.stopWatcher?.();
     const child = handle.child;
     if (!child || child.pid === undefined) return;
     if (process.platform === "win32") {
@@ -6658,7 +6725,7 @@ export async function stopProxyGuarded(
     handle: ProxyHandle,
     fetchHealthInfo: (origin: string) => Promise<HealthInfo | undefined>,
 ): Promise<void> {
-    if (handle.attached) return;
+    if (handle.attached) return handle.stopWatcher?.();
     const child = handle.child;
     if (!child || child.pid === undefined) return;
     if (process.platform === "win32") {

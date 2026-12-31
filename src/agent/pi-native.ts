@@ -153,12 +153,22 @@ state.prepareDirectSend = createPiDirectSendGuard();
 // 400 comes back as an unrecoverable "input exceeds the context window".
 state.declaredWindowForDirect = piDeclaredWindowForDirect;
 
+// The watcher belongs to the external proxy attachment across Pi session
+// switches. Release it when routing moves on or the host gives up that proxy.
+let stopWatcher: (() => void) | undefined;
+function releaseWatcher(): void {
+    stopWatcher?.();
+    stopWatcher = undefined;
+}
+
 async function bootstrap(): Promise<string | undefined> {
     try {
         const handle = await ensureProxyRunning(
             { host: LAUNCHER_DEFAULT_HOST, port: 0, passthrough: false, debug: false, lane: "pi" },
             { scriptPath: nativeProxyScriptPath() },
         );
+        releaseWatcher();
+        stopWatcher = handle.stopWatcher;
         const origin = handle.origin;
         state.origin = origin;
         process.env.BILLION_CONTEXT_PROXY = origin;
@@ -272,6 +282,7 @@ export function armNativePi(p: typeof plan): void {
             const start = singleFlight(() => verifyAttachAndRecover(attachOrigin));
             state.respawn = start;
             state.onGiveUp = () => {
+                releaseWatcher();
                 delete process.env.BILLION_CONTEXT_PROXY;
             };
             // #1365: late routed evidence — if model traffic later arrives baked
@@ -282,6 +293,7 @@ export function armNativePi(p: typeof plan): void {
                 if (state.origin === origin) return;
                 void fetchProxyVersion(origin).catch(() => undefined).then((version) => {
                     if (version === undefined || state.origin === origin) return;
+                    releaseWatcher();
                     state.origin = origin;
                     process.env.BILLION_CONTEXT_PROXY = origin;
                     logHostEvent("warn", "[native-client]", `bili-native(pi): model channel pinned to ${origin} — rebinding bili tools there`);
@@ -336,6 +348,7 @@ export function armNativePi(p: typeof plan): void {
         // promise so the reader can await the writer instead of racing it.
         setNativeOriginWaiter({ wait: () => readyOrigin(state) });
         state.onGiveUp = () => {
+            releaseWatcher();
             delete process.env.BILLION_CONTEXT_PROXY;
         };
         state.ready = start();
@@ -382,6 +395,7 @@ export function _noteRoutedForTest(url: string): void {
 /** Test hook: reset the module-level state in place (closures capture the
  *  object reference) so suites can drive armNativePi repeatedly. */
 export function _resetNativeStateForTest(): void {
+    releaseWatcher();
     state.attach = undefined;
     state.origin = undefined;
     state.routedOrigin = undefined;
