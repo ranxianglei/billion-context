@@ -5764,6 +5764,16 @@ export async function runPassiveCompress(args: {
         state: session.state,
         config,
     });
+    // #9800 F4: surface plan refusals — the passive path had no way to see that
+    // candidate ranges were dropped (harvest-stall shape, #5698): a stall with
+    // rejections is a pressure problem worth logging, not a mystery.
+    for (const { range, reason } of plan.rejected) {
+        log("info", [
+            "[acp-passive] plan refused range",
+            range.startRef + ".." + range.endRef,
+            "(" + reason + ")",
+        ].join(" "));
+    }
     if (plan.ranges.length === 0) return { ok: false, detail: "plan produced no ranges" };
     // 2. Summary — side-channel call to this session's own model, ONE per plan range
     //    (the executor folds all of them in a single applyCompression call; today the

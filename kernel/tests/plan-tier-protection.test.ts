@@ -330,3 +330,41 @@ test("a mixed message/block range is excluded (#9800 F2)", () => {
   assert.equal(result.ranges.length, 0, "mixed message/block range must be excluded");
 });
 
+// #9800 F4: the plan records each refused range WITH its reason (no silent
+// drops) — the model path can tell the caller, the passive path can log.
+test("plan records each rejected range with its reason (#9800 F4)", () => {
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", text: "the summary", toolCallId: "tc1" }, // m00003
+    { id: "carrierResult", role: "tool", contentType: "tool-result", text: "ok", toolCallId: "tc1" }, // m00004
+    textMsg("c1", "fresh"), // m00005
+    textMsg("c2", "fresh"), // m00006
+  ];
+  const blocks: CompressionBlock[] = [
+    { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
+  ];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [
+      { startRef: "m00003", endRef: "m00004" }, // covers the carrier
+      { startRef: "m00001", endRef: "m00002" }, // overlaps blk1 span
+      { startRef: "m00003", endRef: "b1" }, // mixed m..b
+      { startRef: "m00005", endRef: "m00006" }, // fresh -> kept
+    ],
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 1, "only the fresh range survives");
+  assert.equal(result.ranges[0].startRef, "m00005");
+  assert.equal(result.rejected.length, 3, "three ranges refused, each with a reason");
+  const bySpan = new Map(
+    result.rejected.map((r) => [r.range.startRef + ".." + r.range.endRef, r.reason]),
+  );
+  assert.equal(bySpan.get("m00003..m00004"), "covers-active-carrier");
+  assert.equal(bySpan.get("m00001..m00002"), "consumes-active-block");
+  assert.equal(bySpan.get("m00003..b1"), "mixed-endpoints");
+});
+

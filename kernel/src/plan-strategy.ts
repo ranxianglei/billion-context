@@ -209,6 +209,17 @@ export interface PlanInput<TRange extends PlanRange = CompressibleRange> {
   config: Config;
 }
 
+/** #9800 F4: why the plan refused a candidate range (no silent drops). */
+export type FoldRejectionReason =
+  /** Endpoint resolves to a rendered summary node (acp_summary_bN). */
+  | "summary-endpoint"
+  /** One message ref + one block ref — ambiguous for the executor's index span. */
+  | "mixed-endpoints"
+  /** Raw range overlaps an active block's recorded span (would consume it). */
+  | "consumes-active-block"
+  /** Raw range covers an active block's summary-carrier ref. */
+  | "covers-active-carrier";
+
 export interface FoldPlan<TRange extends PlanRange = CompressibleRange> {
   /** The ranges to fold this pass — the executor folds exactly these. */
   ranges: TRange[];
@@ -217,6 +228,14 @@ export interface FoldPlan<TRange extends PlanRange = CompressibleRange> {
    * is foldable. The executor truncates a fold at exactly these (and no others).
    */
   protectedRefs: Set<string>;
+  /**
+   * #9800 F4: the candidate ranges this plan REFUSED, each with the reason — so
+   * a dropped range is observable (the model path can tell the caller, the
+   * passive path can log) instead of vanishing silently. Empty when nothing is
+   * refused. Selection policy lives in the caller (#9793); this is the plan's
+   * refusal ledger.
+   */
+  rejected: Array<{ range: TRange; reason: FoldRejectionReason }>;
 }
 
 export interface PlanStrategy {
@@ -252,7 +271,10 @@ export class DefaultPlanStrategy implements PlanStrategy {
     // excluded. The recommender already avoids proposing such ranges (measure 3);
     // this is the plan-stage backstop for model-submitted ranges.
     const carrierRefs = collectActiveCarrierRefs(state, messages);
-    const ranges = candidates.filter((range) => {
+    // #9800 F4: collect refusals with their reason instead of dropping silently.
+    const ranges: TRange[] = [];
+    const rejected: Array<{ range: TRange; reason: FoldRejectionReason }> = [];
+    for (const range of candidates) {
       // #9800 summary-node ref door: a range whose endpoint resolves to a
       // rendered summary node (acp_summary_bN) carries a fresh ref outside its
       // block's span, so it slips past the span + carrier guards below — but the
@@ -261,8 +283,10 @@ export class DefaultPlanStrategy implements PlanStrategy {
       if (
         isSummaryEndpoint(state, messages, range.startRef) ||
         isSummaryEndpoint(state, messages, range.endRef)
-      )
-        return false;
+      ) {
+        rejected.push({ range, reason: "summary-endpoint" });
+        continue;
+      }
       const rStartRaw = messageRefNumber(range.startRef);
       const rEndRaw = messageRefNumber(range.endRef);
       // #9800 F2: classify endpoints before applying guards. Mixed message/block
@@ -271,9 +295,18 @@ export class DefaultPlanStrategy implements PlanStrategy {
       // either endpoint matching a block's recorded span — so reject rather than
       // silently exempt. Both non-message = block-boundary distillation (exempt);
       // both message = raw fold (block-overlap + carrier guards below).
-      if ((rStartRaw === null) !== (rEndRaw === null)) return false; // mixed → reject
-      if (rStartRaw === null || rEndRaw === null) return true; // both block refs: distillation
-      if (consumesActiveBlock(state, range)) return false;
+      if ((rStartRaw === null) !== (rEndRaw === null)) {
+        rejected.push({ range, reason: "mixed-endpoints" });
+        continue;
+      }
+      if (rStartRaw === null || rEndRaw === null) {
+        ranges.push(range); // both block refs: distillation
+        continue;
+      }
+      if (consumesActiveBlock(state, range)) {
+        rejected.push({ range, reason: "consumes-active-block" });
+        continue;
+      }
       // #9800: normalize reversed endpoint order. The executor's resolveBoundaries
       // swaps reversed refs (m00010..m00002 folds the same span as m00002..m00010),
       // so the carrier-coverage check must compare against the normalized span —
@@ -281,11 +314,19 @@ export class DefaultPlanStrategy implements PlanStrategy {
       // past the guard (the carrier sits inside the span the executor will fold).
       const rStart = Math.min(rStartRaw, rEndRaw);
       const rEnd = Math.max(rStartRaw, rEndRaw);
+      let coversCarrier = false;
       for (const carrierRef of carrierRefs) {
-        if (carrierRef >= rStart && carrierRef <= rEnd) return false;
+        if (carrierRef >= rStart && carrierRef <= rEnd) {
+          coversCarrier = true;
+          break;
+        }
       }
-      return true;
-    });
-    return { ranges, protectedRefs };
+      if (coversCarrier) {
+        rejected.push({ range, reason: "covers-active-carrier" });
+        continue;
+      }
+      ranges.push(range);
+    }
+    return { ranges, protectedRefs, rejected };
   }
 }

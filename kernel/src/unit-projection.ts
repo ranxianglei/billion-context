@@ -11,6 +11,10 @@ import {
 } from "./boundaries.js";
 import { isSummaryMessageId } from "./prune.js";
 import {
+  collectCompressCarrierCallIds,
+  collectCompressCarrierMessageIds,
+} from "./compress-carriers.js";
+import {
   collectFailedCompressCallIds,
   collectLatestProtected,
   hasUnrecoverableMediaPayload,
@@ -179,8 +183,14 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   if (plainRange && !shared) {
     // #2663: the selector screens with this same predicate — one definition,
     // two call sites, so advertise/validate cannot drift apart again.
+    // #9800 (F3): also protect compress carriers (the summary holders) of active
+    // blocks, mirroring buildProjectionShared — executor-level backstop.
+    const compressCarrierMsgIds = collectCompressCarrierMessageIds(
+      input.messages,
+      collectCompressCarrierCallIds(input.state),
+    );
     for (const message of input.messages) {
-      if (isLiveCheckpointCarrier(message, input.state)) {
+      if (isLiveCheckpointCarrier(message, input.state) || compressCarrierMsgIds.has(message.id)) {
         liveCarrierIds.add(message.id);
       }
     }
@@ -937,8 +947,20 @@ export function buildProjectionShared(
   _countTokens: (text: string) => number = defaultCountTokens,
 ): ProjectionShared {
   const liveCarrierIds = new Set<string>();
+  // #9800 (F3): compress tool-call messages are the summary carrier for the block
+  // they created. While the block is active the pruned view does NOT render the
+  // anchor (prune.ts #4311) and the plugin-channel anchor is an empty shell, so
+  // the summary exists ONLY in the call message. Protect them at the executor too
+  // (checkpoint carriers already are), so a plain range that slips past the plan
+  // guards cannot fold the summary away. Stale carriers (block consumed) fold.
+  const compressCarrierMsgIds = collectCompressCarrierMessageIds(
+    messages,
+    collectCompressCarrierCallIds(state),
+  );
   for (const message of messages) {
-    if (isLiveCheckpointCarrier(message, state)) liveCarrierIds.add(message.id);
+    if (isLiveCheckpointCarrier(message, state) || compressCarrierMsgIds.has(message.id)) {
+      liveCarrierIds.add(message.id);
+    }
   }
   const failedCompressCallIds = collectFailedCompressCallIds(messages, config);
   const latestProtected = collectLatestProtected(messages, config);
