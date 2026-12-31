@@ -39,10 +39,6 @@ import type {
 import { collectAgedCompressCallIds } from "./protected.js";
 import { refToIndex, indexToRef } from "./refs.js";
 import { isRenderedSummaryMessage } from "./prune.js";
-import {
-  collectCompressCarrierCallIds,
-  collectCompressCarrierMessageIds,
-} from "./compress-carriers.js";
 
 /**
  * #4348 fold exemptions: remove aged compress exchanges from a candidate
@@ -95,76 +91,6 @@ export interface PlanRange {
  */
 function messageRefNumber(ref: string): number | null {
   return refToIndex(ref);
-}
-
-/**
- * #9800 (measure 4) — would folding `range` consume an ACTIVE compression block?
- *
- * A raw message-ref range (startRef/endRef are mNNNNN) whose ref span overlaps
- * an active block's recorded span (startRef..endRef) would, at execute time, be
- * re-scanned as nested inside that block and consume it — the "t1 eats t1"
- * straddle. The ruling is that t1 never consumes t1: a raw fold produces tier 1
- * and may consume NO existing block; folding blocks requires block-boundary
- * distillation (block-id refs bN..bM), a different ref space that is never
- * rejected here.
- *
- * The recommender already avoids proposing such ranges (measure 3: covered +
- * compress-carrier holes). This is the plan-stage backstop that force-excludes
- * them even when a model submits an overlapping range directly.
- */
-function consumesActiveBlock(state: CompressionState, range: PlanRange): boolean {
-  const rStartRaw = messageRefNumber(range.startRef);
-  const rEndRaw = messageRefNumber(range.endRef);
-  if (rStartRaw === null || rEndRaw === null) return false; // block-id range: distillation
-  // #9800: the executor normalizes reversed refs (resolveBoundaries swaps them), so
-  // the overlap check must too — a reversed range covers the same span as its
-  // forward form, and comparing raw endpoints would make the span test vacuous.
-  const rStart = Math.min(rStartRaw, rEndRaw);
-  const rEnd = Math.max(rStartRaw, rEndRaw);
-  const blocks = state.blocks ?? [];
-  for (const b of blocks) {
-    if (!b.active || b.startRef === undefined || b.endRef === undefined) continue;
-    const bStart = messageRefNumber(b.startRef);
-    const bEnd = messageRefNumber(b.endRef);
-    if (bStart === null || bEnd === null) continue;
-    if (bStart <= rEnd && bEnd >= rStart) return true; // ref-span overlap
-  }
-  return false;
-}
-
-/**
- * #9800 (measure 4, carrier half) — the message refs (as numbers) of the summary
- * carriers of ACTIVE blocks.
- *
- * A compress tool-call message is the summary carrier for the block it created:
- * while the call is visible the pruned view does NOT render the block's summary
- * anchor (prune.ts #4311), and the plugin channel's anchor is an empty shell, so
- * the summary exists ONLY in the call message. The carrier ref is structurally
- * OUTSIDE its own block's recorded span (the call is appended after the content
- * it carries, so carrierRef > block.endRef) — consumesActiveBlock's span-overlap
- * check therefore does NOT catch a range that covers the carrier while avoiding
- * the block span. This precomputes the carrier refs so the plan can force-exclude
- * any range covering one: the plan-stage backstop for the recommender's measure-3
- * carrier holes (recommend.ts / turn-strategy.ts).
- */
-function collectActiveCarrierRefs(
-  state: CompressionState,
-  messages: CoreMessage[],
-): Set<number> {
-  const refs = new Set<number>();
-  const carrierCallIds = collectCompressCarrierCallIds(state);
-  if (carrierCallIds.size === 0) return refs;
-  const carrierMsgIds = collectCompressCarrierMessageIds(messages, carrierCallIds);
-  if (carrierMsgIds.size === 0) return refs;
-  const byRaw = state.messageRefs?.byRaw;
-  if (!byRaw) return refs;
-  for (const msgId of carrierMsgIds) {
-    const ref = byRaw[msgId];
-    if (ref === undefined) continue;
-    const refNum = messageRefNumber(ref);
-    if (refNum !== null) refs.add(refNum);
-  }
-  return refs;
 }
 
 /**
@@ -271,13 +197,15 @@ export class DefaultPlanStrategy implements PlanStrategy {
       config,
       candidateProtectedRefs,
     );
-    // #9800 (measure 4): force-exclude any candidate range that would consume an
-    // active compression block OR delete an active block's summary carrier, so
-    // the executor never folds it and the block + its summary survive (the "t1
-    // does not consume t1" ruling). A block-id (distillation) range is never
-    // excluded. The recommender already avoids proposing such ranges (measure 3);
-    // this is the plan-stage backstop for model-submitted ranges.
-    const carrierRefs = collectActiveCarrierRefs(state, messages);
+    // #9800 ruling (user 2026-12-31): the compress-call (summary carrier) and
+    // block-consumption protection lives at the EXECUTOR, not here. The executor
+    // (unit-projection.ts F3 backstop) excludes active-block compress carriers
+    // from rangeMessageIds, and the #1592 clamp contains a re-overlapping fold —
+    // so a raw range that re-overlaps an active block / covers a carrier still
+    // folds its UNCOVERED cells and keeps the carrier + block summary visible.
+    // The plan no longer force-excludes such ranges wholesale (that dropped the
+    // new content too — the A2/A3 stub regression). It keeps only the two
+    // endpoint-shape guards the executor cannot disambiguate on its own.
     // #9800 F4: collect refusals with their reason instead of dropping silently.
     const ranges: TRange[] = [];
     const rejected: Array<{ range: TRange; reason: FoldRejectionReason }> = [];
@@ -306,32 +234,10 @@ export class DefaultPlanStrategy implements PlanStrategy {
         rejected.push({ range, reason: "mixed-endpoints" });
         continue;
       }
-      if (rStartRaw === null || rEndRaw === null) {
-        ranges.push(range); // both block refs: distillation
-        continue;
-      }
-      if (consumesActiveBlock(state, range)) {
-        rejected.push({ range, reason: "consumes-active-block" });
-        continue;
-      }
-      // #9800: normalize reversed endpoint order. The executor's resolveBoundaries
-      // swaps reversed refs (m00010..m00002 folds the same span as m00002..m00010),
-      // so the carrier-coverage check must compare against the normalized span —
-      // otherwise a reversed range makes the [rStart,rEnd] interval empty and slips
-      // past the guard (the carrier sits inside the span the executor will fold).
-      const rStart = Math.min(rStartRaw, rEndRaw);
-      const rEnd = Math.max(rStartRaw, rEndRaw);
-      let coversCarrier = false;
-      for (const carrierRef of carrierRefs) {
-        if (carrierRef >= rStart && carrierRef <= rEnd) {
-          coversCarrier = true;
-          break;
-        }
-      }
-      if (coversCarrier) {
-        rejected.push({ range, reason: "covers-active-carrier" });
-        continue;
-      }
+      // Both non-message = block-boundary distillation; both message = raw fold.
+      // The executor handles both: it excludes active-block compress carriers
+      // (F3 backstop) and contains a re-overlapping fold (#1592 clamp), folding
+      // only the range's uncovered cells. No plan-level exclusion.
       ranges.push(range);
     }
     return { ranges, protectedRefs, rejected };

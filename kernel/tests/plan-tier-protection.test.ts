@@ -1,7 +1,15 @@
-// #9800 measure 4 — the plan stage force-excludes candidate ranges that would
-// consume an active compression block ("t1 does not consume t1"). A raw
-// message-ref range overlapping an active block is dropped; a range over fresh
-// messages, or a block-id (distillation) range, is kept.
+// #9800 — the plan stage's endpoint-shape guards + the #9800 ruling on
+// block/consumption protection. Per the #9800 ruling (user 2026-12-31), the
+// compress-call (summary carrier) and block-consumption protection lives at the
+// EXECUTOR, not here: a raw range that re-overlaps an active block or covers a
+// carrier PASSES THROUGH the plan and folds there — the executor's re-fold keeps
+// the overlapped same-tier block active (overlapping coexistence), and the F3
+// backstop skips the block's compress carrier. The plan keeps ONLY the two
+// endpoint-shape guards the executor cannot disambiguate on its own:
+//   - summary-endpoint: an endpoint resolves to a rendered acp_summary_bN node.
+//   - mixed-endpoints: one message ref + one block ref (ambiguous index span).
+// The pass-through tests below are regression-guards: they lock in that ruling,
+// so re-introducing a plan-level block/consumer exclusion turns them red.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createInitialState } from "../src/state.js";
@@ -67,8 +75,13 @@ function stateWith(
 
 const plan = new DefaultPlanStrategy();
 
-test("a raw message-ref range overlapping an active block is excluded (#9800 t1-no-t1)", () => {
+test("a raw message-ref range overlapping an active block passes through the plan (#9800 ruling: executor re-fold keeps the block active)", () => {
   // m00001 fresh, m00002..m00004 in an active tier-1 block, m00005..m00006 fresh.
+  // #9800 ruling: block-consumption protection lives at the EXECUTOR — the
+  // re-fold keeps the overlapped block active (coverage may coexist) — so the
+  // plan does NOT drop this range; it folds the range's cells and leaves the
+  // block in place. Dropping it wholesale here is what caused the A2/A3 stub
+  // regression (the new content was dropped too).
   const messages = [
     textMsg("a1", "fresh"),
     textMsg("b1", "block"),
@@ -86,7 +99,8 @@ test("a raw message-ref range overlapping an active block is excluded (#9800 t1-
     state,
     config: defaultConfig(),
   });
-  assert.equal(result.ranges.length, 0, "overlapping raw range must be excluded");
+  assert.equal(result.ranges.length, 1, "overlapping raw range passes through the plan");
+  assert.equal(result.rejected.length, 0, "no plan-level rejection");
 });
 
 test("a raw message-ref range over fresh messages (no block overlap) is kept", () => {
@@ -125,7 +139,7 @@ test("a block-id (distillation) range is never excluded even if it spans blocks"
   assert.equal(result.ranges.length, 1, "block-id distillation range is kept");
 });
 
-test("multiple candidates: only the block-overlapping one is excluded", () => {
+test("multiple candidates: all pass through the plan now (#9800 ruling)", () => {
   const messages = [
     textMsg("a1", "block"), // m00001
     textMsg("a2", "block"), // m00002
@@ -138,30 +152,29 @@ test("multiple candidates: only the block-overlapping one is excluded", () => {
   const state = stateWith(messages, blocks);
   const result = plan.plan({
     candidates: [
-      { startRef: "m00001", endRef: "m00002" }, // overlaps block → excluded
-      { startRef: "m00003", endRef: "m00004" }, // fresh → kept
-      { startRef: "m00005", endRef: "m00006" }, // fresh → kept
+      { startRef: "m00001", endRef: "m00002" }, // overlaps block -> passes through (executor re-fold)
+      { startRef: "m00003", endRef: "m00004" }, // fresh -> kept
+      { startRef: "m00005", endRef: "m00006" }, // fresh -> kept
     ],
     candidateProtectedRefs: new Set<string>(),
     messages,
     state,
     config: defaultConfig(),
   });
-  assert.equal(result.ranges.length, 2, "only the overlapping range is excluded");
+  assert.equal(result.ranges.length, 3, "every candidate passes through the plan");
   assert.deepEqual(
     result.ranges.map((r) => r.startRef),
-    ["m00003", "m00005"],
+    ["m00001", "m00003", "m00005"],
   );
+  assert.equal(result.rejected.length, 0, "no plan-level rejection");
 });
 
-// #9800 MAJOR-1 (review): the block-span overlap check alone does NOT protect a
-// block's SUMMARY CARRIER. The carrier (the compress tool-call exchange that
-// holds the block's only in-flow summary) is appended AFTER the content it
-// carries, so its ref is structurally OUTSIDE the block's startRef..endRef span.
-// A raw range over the carrier therefore slips past consumesActiveBlock — the
-// carrier check in plan() must catch it (folding the carrier deletes the
-// still-active block's summary from the egress flow table).
-test("a raw range covering an active block's summary carrier is excluded even when it avoids the block span (#9800 carrier half)", () => {
+// #9800 carrier protection moved to the EXECUTOR (F3 backstop). The plan used to
+// force-exclude a raw range that covered an active block's summary carrier; per
+// the ruling it now passes the range through and the executor skips the carrier
+// (the block's only in-flow summary stays visible). This is a regression-guard:
+// re-adding a plan-level carrier exclusion turns it red.
+test("a raw range covering an active block's summary carrier passes through the plan (#9800 ruling: executor F3 backstop skips the carrier)", () => {
   // blk1 covers m00001..m00002 (a1,a2); its carrier exchange (toolCallId tc1)
   // is m00003/m00004; m00005..m00006 are fresh.
   const messages: CoreMessage[] = [
@@ -177,7 +190,8 @@ test("a raw range covering an active block's summary carrier is excluded even wh
   ];
   const state = stateWith(messages, blocks);
   // Range over the carrier exchange only — does NOT overlap the block span
-  // (m00001..m00002), so consumesActiveBlock alone would NOT catch it.
+  // (m00001..m00002). The plan passes it through; the executor's F3 backstop
+  // skips the carrier so the summary survives in the flow table.
   const result = plan.plan({
     candidates: [{ startRef: "m00003", endRef: "m00004" }],
     candidateProtectedRefs: new Set<string>(),
@@ -185,7 +199,8 @@ test("a raw range covering an active block's summary carrier is excluded even wh
     state,
     config: defaultConfig(),
   });
-  assert.equal(result.ranges.length, 0, "range covering an active carrier must be excluded");
+  assert.equal(result.ranges.length, 1, "range covering a carrier passes through the plan");
+  assert.equal(result.rejected.length, 0, "no plan-level rejection");
 });
 
 test("a raw range after an active carrier (fresh only) is kept (#9800 carrier half)", () => {
@@ -201,8 +216,7 @@ test("a raw range after an active carrier (fresh only) is kept (#9800 carrier ha
     { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
   ];
   const state = stateWith(messages, blocks);
-  // Fresh range entirely after the carrier — must be kept (the carrier check
-  // only excludes ranges that actually span a carrier ref).
+  // Fresh range entirely after the carrier — must be kept.
   const result = plan.plan({
     candidates: [{ startRef: "m00005", endRef: "m00006" }],
     candidateProtectedRefs: new Set<string>(),
@@ -215,12 +229,11 @@ test("a raw range after an active carrier (fresh only) is kept (#9800 carrier ha
   assert.equal(result.ranges[0].endRef, "m00006");
 });
 
-// #9800 (reversed-endpoint review): the plan guards compare ref intervals as
-// [rStart, rEnd]. A REVERSED range (startRef > endRef) makes that interval empty,
-// so a carrier slips past the guard — but the executor's resolveBoundaries swaps
-// reversed refs and folds the carrier anyway. The plan must normalize endpoint
-// order before the block-overlap / carrier-coverage checks.
-test("a reversed range covering an active carrier is excluded (#9800 reversed endpoints)", () => {
+// #9800 reversed endpoints: the executor's resolveBoundaries swaps reversed refs
+// (boundaries.ts) and normalizes case, so a reversed range folds the same cells
+// a forward range would. The plan no longer pre-normalizes / pre-excludes; it
+// passes the range through and the executor handles the order. Regression-guard.
+test("a reversed range passes through the plan (#9800 ruling: executor normalizes endpoint order)", () => {
   // Same fixture as the carrier-half test: blk1 spans m00001..m00002, its carrier
   // exchange (tc1) is m00003/m00004, m00005..m00006 are fresh.
   const messages: CoreMessage[] = [
@@ -235,11 +248,9 @@ test("a reversed range covering an active carrier is excluded (#9800 reversed en
     { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
   ];
   const state = stateWith(messages, blocks);
-  // Reversed range m00006..m00003 (startRef > endRef). Normalized it covers
-  // [m00003, m00006] — includes the carrier (m00003/m00004) and does NOT overlap
-  // the block span (m00001..m00002), so only the (normalized) carrier check can
-  // catch it. Pre-fix the empty [6,3] interval let it through and the executor
-  // folded the carrier (summary lost from the egress flow table).
+  // Reversed range m00006..m00003 (startRef > endRef). The executor normalizes it
+  // to [m00003, m00006] and its F3 backstop skips the carrier; the plan passes it
+  // through untouched.
   const result = plan.plan({
     candidates: [{ startRef: "m00006", endRef: "m00003" }],
     candidateProtectedRefs: new Set<string>(),
@@ -247,12 +258,13 @@ test("a reversed range covering an active carrier is excluded (#9800 reversed en
     state,
     config: defaultConfig(),
   });
-  assert.equal(result.ranges.length, 0, "reversed range covering an active carrier must be excluded");
+  assert.equal(result.ranges.length, 1, "reversed range passes through the plan");
+  assert.equal(result.rejected.length, 0, "no plan-level rejection");
 });
 
 // #9800 (summary-node door review): a rendered-summary node (acp_summary_bN) is a
 // system/text message whose ref sits OUTSIDE its block's recorded span. A range
-// starting at it slips past the span-overlap and carrier guards, but the
+// starting at it slips past the span-overlap and carrier logic, but the
 // executor's index-based nesting (blockVisibleInRange) still consumes the block,
 // deleting the summary with zero errors. The plan must reject any range whose
 // endpoint is a rendered-summary node (the recommender never proposes one).
@@ -305,9 +317,11 @@ test("a range starting at an UPPERCASE rendered summary node is excluded (#9800 
   assert.equal(result.rejected[0]?.reason, "summary-endpoint", "the summary-endpoint guard must fire");
 });
 
-// #9800 F1 (committed case): an UPPERCASE message ref must parse as a message ref
-// (refToIndex lowercases), not slip past the guards as a block-id distillation.
-test("an uppercase message ref covering an active carrier is excluded (#9800 F1)", () => {
+// #9800 F1: an UPPERCASE message ref must parse as a message ref (refToIndex
+// lowercases), not slip past as a block-id distillation. Per the ruling the plan
+// no longer excludes it; the executor canonicalizes case, so it folds normally.
+// Regression-guard.
+test("an uppercase message ref passes through the plan (#9800 ruling: executor canonicalizes case via refToIndex)", () => {
   const messages: CoreMessage[] = [
     textMsg("a1", "block"), // m00001
     textMsg("a2", "block"), // m00002
@@ -327,12 +341,13 @@ test("an uppercase message ref covering an active carrier is excluded (#9800 F1)
     state,
     config: defaultConfig(),
   });
-  assert.equal(result.ranges.length, 0, "uppercase ref covering an active carrier must be excluded");
+  assert.equal(result.ranges.length, 1, "uppercase ref passes through the plan");
+  assert.equal(result.rejected.length, 0, "no plan-level rejection");
 });
 
 // #9800 F2 (committed case): a MIXED message/block endpoint is ambiguous (the
 // executor resolves the block endpoint to an index span the plan's ref arithmetic
-// cannot validate), so reject rather than silently exempt.
+// cannot validate), so reject rather than silently exempt. This guard REMAINS.
 test("a mixed message/block range is excluded (#9800 F2)", () => {
   const messages: CoreMessage[] = [
     textMsg("a1", "block"), // m00001
@@ -355,7 +370,9 @@ test("a mixed message/block range is excluded (#9800 F2)", () => {
 });
 
 // #9800 F4: the plan records each refused range WITH its reason (no silent
-// drops) — the model path can tell the caller, the passive path can log.
+// drops) — the model path can tell the caller, the passive path can log. After
+// the #9800 ruling the only raw-range refusal left is mixed-endpoints; the
+// carrier-covering and block-overlapping ranges now pass through.
 test("plan records each rejected range with its reason (#9800 F4)", () => {
   const messages: CoreMessage[] = [
     textMsg("a1", "block"), // m00001
@@ -371,9 +388,9 @@ test("plan records each rejected range with its reason (#9800 F4)", () => {
   const state = stateWith(messages, blocks);
   const result = plan.plan({
     candidates: [
-      { startRef: "m00003", endRef: "m00004" }, // covers the carrier
-      { startRef: "m00001", endRef: "m00002" }, // overlaps blk1 span
-      { startRef: "m00003", endRef: "b1" }, // mixed m..b
+      { startRef: "m00003", endRef: "m00004" }, // covers the carrier -> passes through (executor F3 skips it)
+      { startRef: "m00001", endRef: "m00002" }, // overlaps blk1 span -> passes through (executor re-fold)
+      { startRef: "m00003", endRef: "b1" }, // mixed m..b -> refused
       { startRef: "m00005", endRef: "m00006" }, // fresh -> kept
     ],
     candidateProtectedRefs: new Set<string>(),
@@ -381,14 +398,15 @@ test("plan records each rejected range with its reason (#9800 F4)", () => {
     state,
     config: defaultConfig(),
   });
-  assert.equal(result.ranges.length, 1, "only the fresh range survives");
-  assert.equal(result.ranges[0].startRef, "m00005");
-  assert.equal(result.rejected.length, 3, "three ranges refused, each with a reason");
-  const bySpan = new Map(
-    result.rejected.map((r) => [r.range.startRef + ".." + r.range.endRef, r.reason]),
+  assert.equal(result.ranges.length, 3, "carrier-covering, block-overlapping, and fresh ranges all pass through");
+  assert.deepEqual(
+    result.ranges.map((r) => r.startRef),
+    ["m00003", "m00001", "m00005"],
   );
-  assert.equal(bySpan.get("m00003..m00004"), "covers-active-carrier");
-  assert.equal(bySpan.get("m00001..m00002"), "consumes-active-block");
-  assert.equal(bySpan.get("m00003..b1"), "mixed-endpoints");
+  assert.equal(result.rejected.length, 1, "only the mixed-endpoint range is refused");
+  assert.equal(
+    result.rejected[0]?.range.startRef + ".." + result.rejected[0]?.range.endRef,
+    "m00003..b1",
+  );
+  assert.equal(result.rejected[0]?.reason, "mixed-endpoints");
 });
-
