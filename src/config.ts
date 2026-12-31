@@ -674,7 +674,7 @@ export type CompressSettings = {
      *  enabled at some level. Deepest-wins like every other scalar field. */
     rules?: boolean;
 
-    /** Passive compression (#9768): when enabled, the host compresses on the
+    /** Passive compression: when enabled, the host compresses on the
      *  model's behalf once a nudge fires — the system calls `compress` itself
      *  (the same model generates the summary via a side request) instead of
      *  injecting a directive and waiting for the model to call the tool. Off

@@ -533,7 +533,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
                         if ((config as { passiveCompress?: boolean }).passiveCompress === true) {
-                            // #9768 passive compression (opt-in via compress.passiveCompress):
+                            // Passive compression (opt-in via compress.passiveCompress):
                             // the injection timing has arrived, so the SYSTEM calls compress
                             // itself — generate the summary via a side-channel call to this
                             // session's own model, then applyCompression + commit — instead of
@@ -548,7 +548,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                             if (!pc.ok) log("info", "[" + sessionId + "] [acp-passive] passive compress skipped: " + (pc.detail ?? "?"));
                         } else {
                             // Default (passiveCompress off): inject the directive and let the
-                            // model call the compress tool itself (pre-#9768 behavior).
+                            // model call the compress tool itself (the previous behavior).
                             const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config));
                             nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
                             nudgeKind = "directive";

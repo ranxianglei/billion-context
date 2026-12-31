@@ -268,7 +268,7 @@ export function extractDecisionText(
     return parts.join("");
 }
 
-/** Passive-compression summary prompt (#9768). The system now calls compress
+/** Passive-compression summary prompt. The system now calls compress
  *  itself instead of injecting a directive and waiting for the model to call
  *  the compress tool, so this is the instruction the side-channel model call
  *  receives: write the summary that will REPLACE the span in the live context.

@@ -5638,7 +5638,7 @@ export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCa
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
 
 // ---------------------------------------------------------------------------
-// #9768 passive compression — the system calls compress ITSELF.
+// Passive compression — the system calls compress ITSELF.
 //
 // Previously the tier-1 nudge injected a directive into the main request and
 // waited for the model to call the compress tool (which ran applyCompression in
