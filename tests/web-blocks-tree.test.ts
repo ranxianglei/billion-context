@@ -722,8 +722,16 @@ test("#9774: tree labels draw the proven coveredRanges — disjoint truth, not t
     assert.equal(api.refRangeOf(junkOnly), "m00009–m00011", "a junk-only range list falls back to the span");
     const mixed = { blockId: "m", active: true, coveredRanges: [{ start: "x", end: 2 }, { start: 4, end: 6 }] } as unknown as PaneBlock;
     assert.equal(api.refRangeOf(mixed), "m00004–m00006", "junk entries are skipped, valid ones kept");
-    // seq below the ref floor (m00001) has no ref — show the raw number.
-    assert.equal(api.coveredRangesLabel({ blockId: "s", active: true, coveredRanges: [{ start: 0, end: 0 }] }), "0");
+    // The client mirrors the server predicate: inverted, non-integer and
+    // non-safe-integer entries never reach a label.
+    const weak = { blockId: "w0", active: true, startRef: "m00001", endRef: "m00009", coveredRanges: [{ start: 5, end: 1 }, { start: 1.5, end: 3 }, { start: 1e21, end: 1e21 + 1 }] } as unknown as PaneBlock;
+    assert.equal(api.refRangeOf(weak), "m00001–m00009", "inverted / non-integer / unsafe entries are all skipped");
+    // Legacy unordered storage still renders in seq order — the issue asks for
+    // clear, canonical boundaries.
+    assert.equal(api.coveredRangesLabel({ blockId: "o", active: true, coveredRanges: [{ start: 52, end: 53 }, { start: 47, end: 50 }] }), "m00047–m00050, m00052–m00053");
+    // seq below the ref floor (m00001) has no ref — say "seq N", never a
+    // fabricated m00000.
+    assert.equal(api.coveredRangesLabel({ blockId: "s", active: true, coveredRanges: [{ start: 0, end: 0 }] }), "seq 0");
     // The SVG node label + aria-label carry the full covered label.
     const svg = api.renderCollapSvg(blocks, {}, "").html;
     assert.ok(svg.includes("m00047–m00050, m00052–m00053"), "the node label shows the disjoint intervals");

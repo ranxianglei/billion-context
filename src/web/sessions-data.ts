@@ -1375,9 +1375,9 @@ export function buildSessionDetail(id: string): Promise<WebSessionDetail | null>
 
 // #4173 (live tree thumbnail): the compact edge feed behind GET /sessions/<id>/tree.
 // Block id, tier, activity, fold edges and proven coverage only (#9774 added
-// coveredRanges) — no summaries, tokens or message text: a 180-block session
-// ships a few KB so the web UI can re-poll every 5s while a live compression
-// run redraws the page-head minimap.
+// coveredRanges) — no summaries, tokens or message text. Measured: a 180-block
+// session with holey coverage ships ~36KB (spans-only was ~22KB); the 5s poll
+// only runs while a detail view is visible.
 export interface WebSessionTreeNode {
     blockId: string;
     tier: number;
