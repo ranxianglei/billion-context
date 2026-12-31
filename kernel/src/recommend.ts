@@ -256,6 +256,45 @@ function markNoMergeAcrossHoles(
 }
 
 /**
+ * #9753: single source of truth for assembling a CompressibleRange from
+ * accumulated per-message sums. buildCompressibleRanges (MessageRangeStrategy)
+ * and TurnStrategy's buildSpanRange both call this, so the two strategies can
+ * never drift apart on range metrics. (They used to: buildCompressibleRanges
+ * computed toolPct as a running rounded average while buildSpanRange computed
+ * round(toolCount/count*100) — the two diverged by up to 1 point on some tool
+ * distributions.) toolPct is the exact count-weighted percentage.
+ */
+export function buildCompressibleRange(acc: {
+  firstRef: string;
+  lastRef: string;
+  firstIndex: number;
+  lastIndex: number;
+  count: number;
+  tokens: number;
+  chars: number;
+  toolCount: number;
+  userMsgs: number;
+  bridgeableGapBefore?: boolean;
+}): CompressibleRange {
+  const toolPct =
+    acc.count > 0 ? Math.round((acc.toolCount / acc.count) * 100) : 0;
+  const range: CompressibleRange = {
+    startRef: acc.firstRef,
+    endRef: acc.lastRef,
+    startIndex: acc.firstIndex,
+    endIndex: acc.lastIndex,
+    count: acc.count,
+    tokens: acc.tokens,
+    chars: acc.chars,
+    toolPct,
+    textPct: 100 - toolPct,
+    userMsgs: acc.userMsgs,
+  };
+  if (acc.bridgeableGapBefore) range.bridgeableGapBefore = true;
+  return range;
+}
+
+/**
  * Build compressible and protected range groups from the message list.
  *
  * Messages are classified into:
@@ -556,41 +595,31 @@ export function buildCompressibleRanges(
   const compressible: CompressibleRange[] = [];
   for (const group of segmentGroups(compressibleMsgs)) {
     const first = group[0]!;
-    const range: CompressibleRange = {
-      startRef: first.ref,
-      endRef: first.ref,
-      startIndex: first.index,
-      endIndex: first.index,
-      count: 1,
-      tokens: first.tokens,
-      chars: first.chars,
-      toolPct: first.isTool ? 100 : 0,
-      textPct: first.isTool ? 0 : 100,
-      userMsgs: first.isUser ? 1 : 0,
-      ...(first.gapBefore && !first.gapHard
-        ? { bridgeableGapBefore: true }
-        : {}),
-    };
-    for (let i = 1; i < group.length; i++) {
-      const info = group[i]!;
-      range.endRef = info.ref;
-      range.endIndex = info.index;
-      range.count++;
-      range.tokens += info.tokens;
-      range.chars = (range.chars ?? 0) + info.chars;
-      if (info.isUser) range.userMsgs = (range.userMsgs ?? 0) + 1;
-      if (info.isTool) {
-        range.toolPct = Math.round(
-          (range.toolPct * (range.count - 1) + 100) / range.count,
-        );
-      } else {
-        range.toolPct = Math.round(
-          (range.toolPct * (range.count - 1)) / range.count,
-        );
-      }
-      range.textPct = 100 - range.toolPct;
+    const last = group[group.length - 1]!;
+    let tokens = 0;
+    let chars = 0;
+    let toolCount = 0;
+    let userMsgs = 0;
+    for (const info of group) {
+      tokens += info.tokens;
+      chars += info.chars;
+      if (info.isTool) toolCount++;
+      if (info.isUser) userMsgs++;
     }
-    compressible.push(range);
+    compressible.push(
+      buildCompressibleRange({
+        firstRef: first.ref,
+        lastRef: last.ref,
+        firstIndex: first.index,
+        lastIndex: last.index,
+        count: group.length,
+        tokens,
+        chars,
+        toolCount,
+        userMsgs,
+        bridgeableGapBefore: first.gapBefore && !first.gapHard,
+      }),
+    );
   }
 
   // Build protected groups (contiguous)

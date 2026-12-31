@@ -41,6 +41,7 @@ import { classifyTurnMessages } from "./turn-anchors.js";
 import { isToolMessage } from "./message-kind.js";
 import { countMessageTokens } from "./tokenize.js";
 import {
+  buildCompressibleRange,
   computeProtectedRefs,
   screenRecommendedUnits,
 } from "./recommend.js";
@@ -199,10 +200,11 @@ export class TurnStrategy implements RecommendStrategy {
 /**
  * Build a CompressibleRange over messages[start..end] inclusive, skipping any
  * message without a ref (unaddressable). The span INCLUDES its leading anchor
- * (the caller guarantees messages[start] is a turn anchor). Mirrors the
- * accumulation in buildCompressibleRanges (recommend.ts:556-593) so the range
- * carries the same fields (chars for the apply-side minCompressRange gate,
- * userMsgs, toolPct/textPct, startIndex/endIndex for positional ordering).
+ * (the caller guarantees messages[start] is a turn anchor). Assembles the range
+ * through buildCompressibleRange (recommend.ts) — the SAME helper
+ * buildCompressibleRanges uses — so the two strategies cannot drift apart on
+ * range fields (chars for the apply-side minCompressRange gate, userMsgs,
+ * toolPct/textPct, startIndex/endIndex for positional ordering).
  */
 function buildSpanRange(
   messages: readonly CoreMessage[],
@@ -239,19 +241,17 @@ function buildSpanRange(
     if (isToolMessage(m)) toolCount++;
   }
   if (count === 0 || firstRef === null || lastRef === null) return null;
-  const toolPct = Math.round((toolCount / count) * 100);
-  return {
-    startRef: firstRef,
-    endRef: lastRef,
-    startIndex: firstIndex,
-    endIndex: lastIndex,
+  return buildCompressibleRange({
+    firstRef,
+    lastRef,
+    firstIndex,
+    lastIndex,
     count,
     tokens,
     chars,
-    toolPct,
-    textPct: 100 - toolPct,
+    toolCount,
     userMsgs,
-  };
+  });
 }
 
 /**
