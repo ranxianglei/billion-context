@@ -699,11 +699,12 @@ function isResendProbePassthroughShape(protocol: WireProtocol, view: ProbeScanVi
  * #8966 dir 1/4).
  * Two outcomes on the egress plane (#9633 — the legacy full-parse fallback is
  * retired):
- *  - GATE MISS (plane off, pf-owned, responses-compact): returns null. These
- *    are the requests this arm never owned — the caller's parse path stays.
- *    A conversation-shaped body NEVER misses the gate: every other outcome
- *    below arms the incremental path (anchored / anchor-lost fork / bootstrap)
- *    or throws.
+ *  - GATE MISS (plane off, pf-owned, responses-compact, or a #9758
+ *    passthrough shape — a side server-tool utility / a dsh compaction call):
+ *    returns null. These are the requests this arm never owned — the caller's
+ *    parse path stays. Apart from those passthrough shapes, a conversation-shaped
+ *    body does not miss the gate: every other outcome below arms the incremental
+ *    path (anchored / anchor-lost fork / bootstrap) or throws.
  *  - HARD REJECTION (the body carries an anchor, but the fork point is
  *    ambiguous or unusable: duplicate rid, anchor not on a conversation
  *    element, anchor not on a server-reply element, oversized tail,
