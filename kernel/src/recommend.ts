@@ -60,7 +60,7 @@ function isSyntheticOrPruned(
 /**
  * computeProtectedRefs — the recent soft-protection zone.
  *
- * #9768 (owner directive 2026-12-31): recent-protection is REMOVED. This
+ * Owner directive (2026-12-31): recent-protection is REMOVED. This
  * function used to compute a tail "soft-protected zone" from three recency
  * rules — (1) last-N messages (config.preserveRecentMessages), (2) last-N
  * tokens (config.preserveRecentTokens), (3) last visible user message — plus
@@ -87,7 +87,7 @@ export function computeProtectedRefs(
   _state: CompressionState,
   _config: Config,
   // #8434 F-4: retained on the production estimator for signature
-  // compatibility; unused since #9768 removed the recent-zone this budgeted.
+  // compatibility; unused since the recent-zone this budgeted was removed.
   _countTokens: (text: string) => number = defaultCountTokens,
 ): Set<string> {
   return new Set<string>();
