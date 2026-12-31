@@ -24,7 +24,7 @@
 **客户端模式 vs proxy 模式**——增量从哪来，按通道不同：
 
 - **客户端（plugin / native）模式——客户端配合着截断。** 每个 host 适配器共用一个接缝（`src/agent/envelope-attach.ts`）：发送前，客户端把自己的对话截断成 **`[锚点 + 增量]`**——锚点是**服务端的 wire 锚**（append 在最后一条已入账回复的末尾，#9041 `findLastAnchorIndex`；客户端侧是 `src/server/egress-anchor.ts` 的镜像）。它**无状态**：无 ack、无 on-disk 边界、无信封——#8994 退役了 `x_bili_env` wire，且 egress 模式下 id 通道关闭。截断后的 body 骑**与 proxy 通道同一条服务端增量路径**（rid 去重 + tailKey + deferred booking）。**无锚点**时——新会话的首个请求，或 compaction 重写历史后的那一轮——整段对话当全量发，服务端全量解析。Rule 0：SDK 绝不猜截断点、绝不静默兜底、绝不 partial-send。
-- **proxy 模式**（匿名 / idle proxy 通道——无 plugin 头、无信封）：客户端**每轮重发完整对话**，由*服务端截取*——egress 增量探针（#8966）走原始 body，找最后一个 `dir="res"` rid 锚点（客户端回声服务端最新回复），**从账本取种子**（前缀绝不解析），只解码**增量尾部**。四种 wire 协议通吃。
+- **proxy 模式**（匿名 / idle proxy 通道——无 plugin 头、无信封）：客户端**每轮重发完整对话**，由*服务端截取*——egress 增量探针（#8966）走原始 body，找最后一个 `<bili-anchor>` rid 锚点——回声在重发历史里的服务端 wire 锚（#9051，res-tag 切分兜底已退役）——**从账本取种子**（前缀绝不解析），只解码**增量尾部**。四种 wire 协议通吃。
 
 所以锚点是 wire 上增量的唯一真源：客户端要么配合着只发 `[锚点 + 增量]`，要么全量重发、由服务端找到同一个锚点截取。无论哪种，记录接缝与内核契约都完全相同。
 
