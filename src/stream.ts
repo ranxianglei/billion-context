@@ -1674,7 +1674,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
             messages: foldView,
             state: ctx.session.state,
             config: ctx.config,
-            ...(exclusionRefs.size > 0 ? { protectedMessageIds: exclusionRefs } : {}),
+            protectedMessageIds: exclusionRefs,
             ...(foldSrc !== null && foldSrc.length > 0
                 ? {
                     fold: {
@@ -2286,11 +2286,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
-                    // persist the fold's exclusion plan (the recommender's
-                    // ProtectedRange[]) on the birthed blocks — the DB-side
-                    // counterpart of the deletion ranges, so the {compress,
-                    // exclude} plan is reconstructable from the ledger.
-                    excludedRanges: ctx.lastNudge?.protectedRanges,
+                    // persist the fold's EFFECTIVE exclusion plan on the
+                    // birthed blocks — the PLAN's protected set (post-#4348:
+                    // aged compress stripped), NOT the recommender's raw
+                    // candidates. A candidate ref the plan stripped (aged
+                    // compress the fold folded through) must not be stamped as
+                    // excluded. `refs` on each range is the authoritative
+                    // effective set; span/count/tools describe the proposed
+                    // group. The DB-side counterpart of the deletion ranges, so
+                    // the {compress, exclude} plan is reconstructable.
+                    excludedRanges: (ctx.lastNudge?.protectedRanges ?? [])
+                        .map((pr) => ({
+                            ...pr,
+                            refs: (pr.refs ?? []).filter((ref) => exclusionRefs.has(ref)),
+                        }))
+                        .filter((pr) => (pr.refs?.length ?? 0) > 0),
                     // #9740: plugin-channel folds book no carriers — the
                     // compress pair riding the client's history carries the
                     // summary (set by the plugin tool handler); proxy-mode
