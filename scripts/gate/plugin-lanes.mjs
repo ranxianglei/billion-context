@@ -397,6 +397,15 @@ const NUDGE_WIRE_RE = /efficiency nudge to compress early|Context limit reached 
 // (the anchor-protection promise at the wire, not just in kernel unit tests).
 // The probe is the fixed prefix of t1Prompt; t2/t3/t4 prompts never contain it.
 const TURN_ALIGNED = String(process.env.GATE_TURN_ALIGNED || "") === "1";
+// #9753 turn-STRATEGY folding (GATE_TURN_STRATEGY=1): the NEW TurnStrategy
+// (compress.recommendStrategy:"turn") groups consecutive turns into one fold
+// range and renders the TURN-MODE COMPRESSION preamble into the nudge. It
+// implies turnAligned (TurnStrategy needs anchors). Analogous to GATE_TURN_ALIGNED
+// (#8432), which turns on anchor protection with the traditional message-range
+// strategy. Injected via writeWindow's bili.json compress block, which every
+// lane (native plugin lanes included) reads for compress config.
+const TURN_STRATEGY = String(process.env.GATE_TURN_STRATEGY || "") === "1";
+const TURN_MODE_WIRE_RE = /TURN-MODE COMPRESSION/;
 const TURN_NOTE_WIRE_RE = /Turn-aligned mode is ON/;
 const TURN_ANCHOR_WIRE_PROBE = "Read corpus.md in your cwd fully";
 // Recall must be a REAL answer: the full deterministic codeword on a TITLE line.
@@ -506,7 +515,10 @@ async function setupLane(agent, recipe) {
           ),
         },
       },
-      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
+      // #9753: recipe.biliCompress lets ONE lane turn the strategy on without a
+      // global knob — opencode2turn carries {turnAligned,recommendStrategy:"turn"}
+      // while opencode2review (same run) stays the baseline.
+      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED || TURN_STRATEGY ? { turnAligned: true } : {}), ...(TURN_STRATEGY ? { recommendStrategy: "turn" } : {}), ...(recipe.biliCompress || {}) },
       ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
@@ -593,6 +605,7 @@ async function runLane(agent, recipe) {
   const marathonMinFolds = marathonFast ? 1 : MARATHON_MIN_FOLDS;
 
   try {
+    ctx.reviewTask = recipe.reviewTask;
     await recipe.setup(ctx);
     // One-time host warmup BEFORE timed turns: opencode v1 runs a one-time
     // sqlite storage migration on fresh XDG ("Performing one time database
@@ -1132,17 +1145,46 @@ async function runLane(agent, recipe) {
     const noteOnWire = reqs.some((r) => TURN_NOTE_WIRE_RE.test(JSON.stringify(r.body || {})));
     record(agent, "turn-aligned note rides the wire nudge", !wireNudge || noteOnWire,
       wireNudge ? (noteOnWire ? "wire:nudge+note" : "wire:nudge-seen-but-note-MISSING (#8432 note not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
-    // (2) Anchor protection at the wire: the t1 user message is a turn anchor
-    // — post-fold wire requests must still carry it verbatim. Every fold
-    // path makes the LAST request post-fold (preflight folds before
-    // forwarding the overshooting request; a model-side fold is followed by
-    // more requests; with no fold the anchor is trivially on the wire and
-    // the fold assertion above is the red one). Checking the last 10
-    // requests absorbs host-side request-shape quirks.
+    // (2) First-user-message (prune pin) at the wire: the t1 user message is
+    // the FIRST user message, pinned on the wire by prune's firstUserIndex
+    // (prefix-cache anchor). Post-fold wire requests must still carry it
+    // verbatim. (Owner directive 2026-12-31: turn-anchor PROTECTION was
+    // removed — non-first anchors now fold like ordinary messages — but the
+    // FIRST user message still survives via the prune pin, so this wire check
+    // stays valid, just for a different reason.) Last 10 requests absorb
+    // host-side request-shape quirks.
     const tail = reqs.slice(-10);
     const anchorSeen = tail.some((r) => JSON.stringify(r.body || {}).includes(TURN_ANCHOR_WIRE_PROBE));
-    record(agent, "turn anchor verbatim on post-fold wire", anchorSeen,
-      anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — anchor protection not visible at the wire`);
+    record(agent, "first user message (prune pin) verbatim on post-fold wire", anchorSeen,
+      anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — first-user prune pin not visible at the wire`);
+  }
+
+  // #9753 turn-STRATEGY (GATE_TURN_STRATEGY=1): the TURN-MODE COMPRESSION preamble
+  // must ride the wire nudge — the kernel renders it into the nudge when
+  // turn-aligned folding is on (renderNudgeText, gated on decision.turnAligned).
+  // Vacuous with no wire nudge; the hard nudge-delivery assertion above owns that.
+  if (TURN_STRATEGY) {
+    const preambleOnWire = reqs.some((r) => TURN_MODE_WIRE_RE.test(JSON.stringify(r.body || {})));
+    record(agent, "turn-mode preamble rides the wire nudge", !wireNudge || preambleOnWire,
+      wireNudge ? (preambleOnWire ? "wire:nudge+preamble" : "wire:nudge-seen-but-preamble-MISSING (#9753 TURN-MODE COMPRESSION not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
+    // #9753 post-fold SHAPE at the wire: when the run folded, the turn shape
+    // must be visible — the summary carrier (acp_summary_) present AND turn
+    // anchors (user messages) still on the post-fold wire. "N anchors +
+    // 1 summary, content folded." Unit tests assert the exact counts; this is
+    // the wire-level proxy for the marathon/review lanes.
+    const foldHappened = logHas(biliLog, /Compressed m/);
+    const carrierOnWire = reqs.some((r) => /acp_summary_/.test(JSON.stringify(r.body || {})));
+    let userAnchorOnTail = false;
+    for (const r of reqs.slice(-10)) {
+      const b = r.body || {};
+      const input = b.input || b.messages || [];
+      if (Array.isArray(input) && input.some((m) => m && m.role === "user")) { userAnchorOnTail = true; break; }
+    }
+    record(agent, "post-fold wire shape: carrier + user anchors",
+      !foldHappened || (carrierOnWire && userAnchorOnTail),
+      foldHappened
+        ? (carrierOnWire && userAnchorOnTail ? "wire:carrier+user-anchors (turn shape ok)" : "BROKEN turn shape: carrier=" + carrierOnWire + " userAnchorsOnTail=" + userAnchorOnTail)
+        : "no fold this run (vacuous — carrier only appears after a fold)");
   }
 
   const noise = logUnknownTools(biliLog, 3);
@@ -1260,6 +1302,7 @@ async function runReviewLane(agent, recipe) {
   const sid = { v: null };
   const turns = task.turns;
   try {
+    ctx.reviewTask = recipe.reviewTask;
     await recipe.setup(ctx);
     if (!fs.existsSync(ocDb)) {
       const root = path.join(laneDir, "xdg/data");
@@ -1453,6 +1496,20 @@ async function runReviewLane(agent, recipe) {
     } else {
       record(agent, "review ledger verdict (R1..R8)", false,
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
+    }
+  }
+  // ---- #9753 turn-strategy shape gate (T1..T6) — turn-strategy lanes only ----
+  // The review R1..R8 verdict above reconciles ledger MECHANICS; this gates the
+  // turn-strategy SHAPE: first user message survives (prune pin), user messages
+  // fold like ordinary messages (Rule 4 removed 2026-12-31), a carrier per fold,
+  // no double-fold. Owner ruling 2026-12-30/31: permanent gate for any
+  // lane running recommendStrategy:"turn". SKIPs (exit 2) when the plane is absent.
+  if (recipe.biliCompress && recipe.biliCompress.recommendStrategy === "turn" && sid.v && biliDb && fs.existsSync(biliDb)) {
+    const t = spawnSync("node", [path.join(HERE, "turn-shape-assert.mjs"), "--bili-db", biliDb, "--session", sid.v], { encoding: "utf8", timeout: 60_000 });
+    if (t.status !== 2) {
+      const failLines = String(t.stdout || "").split("\n").filter((l) => l.startsWith("FAIL"));
+      record(agent, "turn-shape DB gate (T1..T6: anchors preserved, carrier present, no double-fold)", t.status === 0,
+        t.status === 0 ? "all turn-shape checks pass" : failLines.map((l) => l.slice(0, 180)).join("; ").slice(0, 400));
     }
   }
   // ---- generic eg-mode DB calibration (user-enumerated eg-on invariants) ----
@@ -1686,6 +1743,23 @@ const REVIEW_TASK_PR8728 = {
   ],
 };
 
+// #9701 review task: the compression-pipeline refactor PR (large diff, forces
+// real context growth so the nudge + turn-mode path actually fire). prCommit is
+// merged (ancestor of the candidate base), present in the read-only mirror.
+const REVIEW_TASK_PR9701 = {
+  checkpointEvery: 5,
+  prCommit: "e3c92100b96c3b3e5fba4bf626dc9fee9809abe1",
+  diffFile: "pr-9701.diff",
+  turns: [
+  "You are reviewing pull request #9701 on billion-context (commit e3c92100b96c3b3e5fba4bf626dc9fee9809abe1, a large refactor of the compression pipeline: pure-function conversion, layered nudge persistence, and a fix for forks losing nudge state). The full PR diff with its commit message is at review/pr-9701.diff relative to your current directory - read it first. If that file is absent, review the compression implementation in the repository instead. Do all of this now using your tools: (1) read the diff and its commit message; (2) read the surrounding implementation kernel/src/compress.ts, the new kernel/src/fold-pressure.ts, and kernel/src/types.ts from the repository; (3) analyze the pure-function refactor: which compression-pipeline logic became pure functions, what state is now threaded explicitly instead of mutated in place, and what fold-pressure.ts adds; (4) produce a structured review with sections Summary, Correctness, Edge cases, Test gaps, and Verdict (LGTM, comment, or request-changes) with file:line citations.",
+  "Follow-up 1: analyze the nudge layered persistence. How is nudge state now persisted per tier (for example lastNudgeShownTokens, lastShownByTier, lastT1FirePending), and where does the layered write happen? Trace the persistence path in kernel/src/compress.ts and identify any scenario where a tier stamp could be lost or written out of order. Cite exact lines.",
+  "Follow-up 2: this PR fixes forks losing nudge state (issue 9689). Find the fix in the diff, explain what the bug was (which nudge state a fork dropped), and how the refactor prevents it. Cite lines in kernel/src/compress.ts and any new tests under kernel/tests/issue9689-*.",
+  "Follow-up 3: trace the full recommend to nudge to apply path in the refactored code: how buildCompressibleRanges output feeds decideNudge, and how the nudge decision drives applyCompression. Identify any behavior changes the refactor introduces to this path, beyond pure refactoring. Cite lines in kernel/src/compress.ts.",
+  "Follow-up 4: draft the tests you would ADD for the gaps you found, in the existing style of kernel/tests/issue9689-compress-pure-stateless.test.ts and issue9689-nudge-barrier.test.ts. Write real test code (not pseudocode) covering at least: the pure-function invariants of the refactor, nudge-state survival across a fork, and turn-aligned folding with recommendStrategy set to turn.",
+  "Final turn: produce the complete PR review as a single structured comment with sections Summary, Correctness, Edge cases, Test gaps, and Verdict (LGTM, comment, or request-changes), with concrete file:line citations gathered across this session. This closes the review."
+],
+};
+
 // Dual-write the opencode2 config (XDG + cwd — some 2.x builds read
 // $XDG_CONFIG_HOME/opencode/opencode.json, the local dev build only honors
 // ./opencode.json in cwd). pluginShim: the native lane's plugin dir; proxy
@@ -1738,10 +1812,12 @@ function writeReviewFixture(ctx) {
   const fixDir = path.join(ctx.workDir, "review");
   fs.mkdirSync(fixDir, { recursive: true });
   ctx.reviewDiffWritten = false;
-  const sha = REVIEW_TASK_PR8728.prCommit;
+  const task = ctx.reviewTask || REVIEW_TASK_PR8728;
+  const sha = task.prCommit;
+  const diffName = task.diffFile || "pr-8728.diff";
   const g1 = sh("git", ["-c", "safe.directory=*", "--git-dir=/gate/src-repo", "show", sha]);
   if (g1.status === 0 && g1.stdout.includes("diff --git")) {
-    fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g1.stdout);
+    fs.writeFileSync(path.join(fixDir, diffName), g1.stdout);
     ctx.reviewDiffWritten = true;
   }
   if (!ctx.reviewDiffWritten) {
@@ -1751,7 +1827,7 @@ function writeReviewFixture(ctx) {
     // still falls through to the fetch below.
     const g2 = sh("git", ["-C", REPO, "show", sha]);
     if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-      fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
+      fs.writeFileSync(path.join(fixDir, diffName), g2.stdout);
       ctx.reviewDiffWritten = true;
     }
   }
@@ -1760,12 +1836,12 @@ function writeReviewFixture(ctx) {
     if (f.status === 0) {
       const g2 = sh("git", ["-C", REPO, "show", sha]);
       if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-        fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
+        fs.writeFileSync(path.join(fixDir, diffName), g2.stdout);
         ctx.reviewDiffWritten = true;
       }
     }
   }
-  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, "pr-8728.diff")).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
+  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, diffName)).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
 }
 
 // ---- codex/claude host-store adapters (codexreview / claudereview) ----------
@@ -2394,6 +2470,18 @@ if (AGENTS.includes("compress-health") && _chRaw !== undefined && _chRaw !== ""
 RECIPES["compress-health"] = {
   ...RECIPES.opencode,
   marathon: _chN,
+};
+
+// #9753 opencode2turn: opencode2review with the turn strategy ON, per-lane
+// (biliCompress merges into writeWindow's bili.json — no global knob needed).
+// Same 6-turn PR #8728 review; folds with recommendStrategy:"turn" + turnAligned
+// so a run of GATE_AGENTS=opencode2review,opencode2turn is a baseline-vs-turn
+// comparison under identical conditions. Review lane -> runReviewLane (R1..R8);
+// the turn-mode preamble is verified by inspecting the lane's wire nudge.
+RECIPES["opencode2turn"] = {
+  ...RECIPES.opencode2review,
+  reviewTask: REVIEW_TASK_PR9701,
+  biliCompress: { turnAligned: true, recommendStrategy: "turn" },
 };
 
 async function main() {

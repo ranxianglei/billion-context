@@ -202,6 +202,7 @@ const G = {
   // token after the fold; Lane B then proves the folded + anchored state
   // survives the model switch). Off = byte-identical to the old gate.
   turnAligned: process.argv.includes("--turn-aligned"),
+  turnStrategy: process.argv.includes("--turn-strategy"),
 };
 
 const results = [];
@@ -470,7 +471,7 @@ async function main() {
           // #8432 turn-aligned folding (--turn-aligned): opt-in mode for the
           // whole invocation. Off = key absent = byte-identical to the old
           // gate config (the shipped default stays untouched).
-          ...(G.turnAligned ? { compress: { turnAligned: true } } : {}),
+          ...(G.turnAligned || G.turnStrategy ? { compress: { turnAligned: true, ...(G.turnStrategy ? { recommendStrategy: "turn" } : {}) } } : {}),
         },
         null,
         2,

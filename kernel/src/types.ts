@@ -665,16 +665,27 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
-  /** #8432: turn-aligned folding — fold boundaries align to user turns.
-   *  Every turn-anchor user message joins the soft-protected zone (ranges
-   *  never span it; the #3953 truncation is the apply-side backstop), and
-   *  mid-turn user appends ("steers" — messages the host injects while the
-   *  model is still working) are carved like protected exchanges: span-safe,
-   *  never folded, never a fold boundary. A user message over
-   *  TURN_ANCHOR_MAX_TOKENS stays foldable (protection cap: a pasted log
-   *  must not pin un-reclaimable context). Unset = byte-identical to the
-   *  pre-#8432 behavior. See turn-anchors.ts. */
+  /** #8432/#9753: turn-aligned folding — fold boundaries align to user turns.
+   *  Gates the turn classification (turn-anchors.ts) the "turn" strategy
+   *  (TurnStrategy) uses to group turns. Anchors and steers are NOT protected
+   *  or carved at the projection layer anymore (the old #8432 soft-zone +
+   *  steer-carve behavior was removed; turn alignment now lives entirely in
+   *  the recommendation layer). Unset = byte-identical to the pre-#8432
+   *  behavior. See turn-anchors.ts. */
   turnAligned?: boolean;
+  /** #9753: which recommendation strategy the compress node runs behind the
+   *  RecommendStrategy interface. "message-range" = the traditional
+   *  array-adjacency funnel (MessageRangeStrategy). "turn" = turn-aligned
+   *  folding (TurnStrategy): recommended spans are grouped by turn. Turn
+   *  anchors are NOT protected — each turn's user message FOLDS into that
+   *  turn's summary, so the summary is the only record of the turn's user
+   *  intent (only the FIRST user message stays on the wire, via the prune
+   *  first-user pin — not anchor protection). Spans are split at covered /
+   *  dead refs, so a range never straddles an already-compressed block. The
+   *  host turns this ON by default (src/config.ts kernelConfig); an explicit
+   *  `turnAligned: false` (or "message-range") falls back to
+   *  MessageRangeStrategy. Kernel default (unset) = MessageRangeStrategy. */
+  recommendStrategy?: "message-range" | "turn";
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
    *  `modelContextLimit` may carry the output-headroom-reserved judging

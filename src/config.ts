@@ -398,15 +398,21 @@ export type CompressSettings = {
     preserveRecentMessages?: number;
     /** Token budget reserved for recent messages (kernel `preserveRecentTokens`). */
     preserveRecentTokens?: number;
-    /** Turn-aligned folding (kernel `turnAligned`, opt-in, default off).
-     *  Fold boundaries align to user turns: every turn-anchor user message
-     *  joins the soft-protected zone (no range may span a turn boundary, and
-     *  user text stays verbatim on the wire), while mid-turn user appends
-     *  ("steers") are carved like protected exchanges. A user message larger
-     *  than the kernel cap (TURN_ANCHOR_MAX_TOKENS) stays foldable so a pasted
-     *  log cannot pin un-reclaimable context. Unset = byte-identical legacy
-     *  behavior. See issue #8432. */
+    /** Turn-aligned folding (kernel `turnAligned`, default ON since #9753).
+     *  Fold boundaries align to user turns. Gates the turn classification the
+     *  "turn" recommendation strategy (TurnStrategy) uses to group turns;
+     *  anchors/steers are no longer soft-protected or carved at the
+     *  projection layer (the old #8432 behavior was removed — turn alignment
+     *  lives in the recommendation layer). An explicit `false` opts out to
+     *  byte-identical legacy behavior. See issue #8432. */
     turnAligned?: boolean;
+    /** #9753 turn-aligned RECOMMENDATION strategy (kernel `recommendStrategy`,
+     *  default "turn" since #9753). "turn" selects the TurnStrategy:
+     *  turn-aligned fold ranges (consecutive turns grouped by pressure) + the
+     *  TURN-MODE COMPRESSION nudge preamble. Implies turnAligned. Set
+     *  "message-range" to opt out to the traditional array-adjacency funnel.
+     *  #9753. */
+    recommendStrategy?: "message-range" | "turn";
     /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
      *  ranges are skipped. English/code averages ~4 chars per token, CJK
      *  ~1-2 chars per token, so the same number is ~4× more permissive for
@@ -1851,7 +1857,14 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         modelContextLimit,
         // #2578: host-side extension of the kernel's bare-name hard protection
         // to the MCP-prefixed forms of bili's own tools.
-        kernelConfig: { ...defaultConfig(modelContextLimit), isToolProtected: isMcpBiliHardProtected, isCompressTool: isMcpBiliCompress },
+        // #9753: turn-aligned recommendation is the DEFAULT product baseline
+        // (owner directive 2026-12-31). Set on the host's base kernel config so
+        // BOTH the fallback path (resolveRequestConfig / liveFileOverlayConfig
+        // `return base` when no compress settings are present) AND the resolution
+        // layer (applyCompressSettings `s ?? base`) inherit it — one source of
+        // truth. An explicit turnAligned:false / recommendStrategy:"message-range"
+        // at any config level still opts out to the legacy array-adjacency funnel.
+        kernelConfig: { ...defaultConfig(modelContextLimit), turnAligned: true, recommendStrategy: "turn", isToolProtected: isMcpBiliHardProtected, isCompressTool: isMcpBiliCompress },
         compress: {
             ...(fileConfig.compress ?? {}),
             injectTool: (env.ACP_COMPRESS_TOOL ?? (fileConfig.compress?.injectTool === false ? "0" : "1")) !== "0",
@@ -2654,7 +2667,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
     "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
-    "preserveRecentMessages", "preserveRecentTokens", "turnAligned",
+    "preserveRecentMessages", "preserveRecentTokens", "turnAligned", "recommendStrategy",
     "minCompressRange", "minCompressRangeChars",
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
@@ -3547,6 +3560,12 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("turnAligned" in obj) {
         if (typeof obj.turnAligned !== "boolean") ok = false;
         else out.turnAligned = obj.turnAligned;
+    }
+    // #9753: turn-aligned recommendation strategy — "message-range" (default)
+    // or "turn". Unknown value = config error, not a silent drop.
+    if ("recommendStrategy" in obj) {
+        if (obj.recommendStrategy !== "message-range" && obj.recommendStrategy !== "turn") ok = false;
+        else out.recommendStrategy = obj.recommendStrategy;
     }
     // #3211: an explicit 0 is meaningful (legacy any-pending), so validate
     // >= 0 instead of takeNumber's plain finite check.

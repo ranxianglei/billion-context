@@ -85,6 +85,8 @@ export const TIER2_DISTILL_RULES = `TIER 2 COMPRESSION — DISTILLATION
 
 You are compressing historical summaries (not raw conversation). These summaries have already captured the details. Your job is to DISTILL them: extract only what matters for future work, discard the process.
 
+Each tier-1 block is TURN-ALIGNED: it covers one or more complete user turns (a turn = one request + all work done to fulfill it, up to the next request). Write the distilled summary as a TASK FLOW, STRICTLY turn-bounded — never merge two turns' content into one bullet; keep turn order. Lead with these fields: turns spanned (total count of user turns), main goal, work done (outcome-first), direction changes (if the task pivoted, else "none"), key decisions.
+
 KEEP — these are the only things that survive distillation:
 - Decisions and their rationale ("chose X over Y because Z" — the "because" is load-bearing).
 - Final outcomes: version numbers shipped, PR numbers merged/closed, bugs fixed or deferred.
@@ -117,7 +119,7 @@ SIZE TARGET: 50-150 tokens per source block (excluding the header). If you can't
 
 export const TIER3_CONDENSE_RULES = `TIER 3 COMPRESSION — ULTRA-CONDENSATION
 
-You are compressing distilled summaries (Tier 2) into ultra-condensed facts (Tier 3). The distilled summaries already contain only decisions and outcomes. Your job is to reduce them to bare factual references.
+You are compressing distilled summaries (Tier 2) into ultra-condensed facts (Tier 3). The distilled summaries already contain only decisions and outcomes. Your job is to reduce them to bare factual references. Tier-2 blocks are TURN-ALIGNED (each covers a span of user turns); keep the turn count and stay strictly turn-bounded — one line per turn or turn-group, never merge two turns' facts into one line.
 
 PRIORITY — when a source block has more facts than the size target allows, keep in this order:
 1. Shipped outcomes (versions released, PRs merged) — these are permanent record.
@@ -150,3 +152,23 @@ DROP:
 - Anything marked [OBSOLETE] or [SUPERSEDED] — drop entirely, note "[N blocks obsolete]" in the summary.
 
 SIZE TARGET: 30-60 tokens per source block (including header). For a batch of N source blocks, total output ≈ N × 40 tokens. If a source block has only one trivial fact, output just the header + one line.`;
+
+/** #9753 turn-mode compression preamble. Rendered in the nudge (and available
+ *  to the system prompt) when turn-aligned folding is ON, right after
+ *  HOW_TO_COMPRESS_RULES. The unbounded model treated a range as "whatever the
+ *  model keeps"; turn mode makes the range's STRUCTURE explicit: it spans whole
+ *  user turns, and each turn is normally one small task's running log. This
+ *  tells the model to summarize each turn as a task flow (asked / did / found /
+ *  remains) and to group by turn, instead of free-associating across the span.
+ *  Additive — the KEEP VERBATIM / DROP / PRIORITY rules still apply below it. */
+export const TURN_MODE_COMPRESSION_PREAMBLE = `TURN-MODE COMPRESSION
+
+The ranges you compress are turn-aligned: each range covers one or more complete turns. A turn is one user request plus everything done to address it (tool calls, experiments, findings, decisions), up to the next user request. Each turn is usually the running log of one small task.
+
+When summarizing a turn-aligned range, write each turn as a task flow:
+- What was asked (this turn's user request / goal).
+- What was done (tools run, experiments, files touched, decisions made).
+- What was found (key results, numbers, conclusions).
+- What remains (open questions, next steps, unfinished work).
+
+Keep each task's through-line: a later reader should understand what the task was about and exactly where it left off. When a range spans multiple turns, group the summary by turn; within a turn, keep the task's narrative arc intact.`;

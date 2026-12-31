@@ -271,15 +271,26 @@ entries:
     site_zh: "保护 host 标记的当前任务 prompt 不被折叠（字面子串）。"
   - key: compress.turnAligned
     type: boolean
-    default: "off"
+    default: "on"
     group: compress
     id: ct.ta
     render: compress-row
-    desc_en: "Turn-aligned folding (opt-in, issue #8432): fold boundaries align to user turns. Turn-anchor user messages join the soft-protected zone and stay verbatim on the wire; mid-turn user appends (steers) are carved from folds like protected exchanges and never act as a boundary; a user message larger than the kernel cap (~8000 est. tokens) stays foldable so a pasted log cannot pin un-reclaimable context. Unset = byte-identical legacy behavior."
-    desc_zh: "按用户轮次对齐折叠（可选，issue #8432）：折叠边界对齐 user turn。turn 起始的 user 消息进入软保护区、在 wire 上保持原文；轮次进行中追加的 user 消息（steer）与被保护工具消息同样从折叠中挖除、且不作为边界；超过内核上限（约 8000 tokens）的 user 消息仍可折叠，避免大日志长期占用上下文。未设置 = 与旧行为字节级一致。"
-    desc_ja: "ターン整列フォールド（オプション、issue #8432）：フォールド境界をユーザーターンに整列。ターンの先頭ユーザーメッセージはソフト保護圏に入り原文のまま残る。ターン中に追加されたユーザーメッセージ（steer）は保護ツールと同様にフォールドから除外され、境界にもならない。カーネル上限（推定約 8000 トークン）を超えるユーザーメッセージはフォールド可能なまま。未設定は従来動作とバイト単位で同一。"
-    site_en: "Align fold boundaries to user turns (opt-in): anchors stay verbatim, mid-turn appends are carved, oversized user messages stay foldable."
-    site_zh: "折叠边界对齐用户轮次（可选）：锚点保持原文、轮中追加被挖除、超大 user 消息仍可折叠。"
+    desc_en: "Turn-aligned folding (default ON since #9753, issue #8432): fold boundaries align to user turns. Each turn's user message folds into that turn's summary — afterward the summary is the only record of the turn's intent (only the very first user message stays verbatim on the wire, via the prune first-user pin). Mid-turn user appends (steers) fold like ordinary messages. Set false to opt out to the legacy array-adjacency behavior."
+    desc_zh: "按用户轮次对齐折叠（#9753 起默认开启，issue #8432）：折叠边界对齐 user turn。每个 turn 的 user 消息会折叠进该 turn 的总结——之后总结就是该轮意图的唯一记录（只有最开头的 user 消息经 prune first-user pin 在 wire 上保持原文）。轮次进行中追加的 user 消息（steer）与普通消息一样折叠。设为 false 可回到旧的数组邻接行为。"
+    desc_ja: "ターン整列フォールド（#9753 以降デフォルト ON、issue #8432）：フォールド境界をユーザーターンに整列。各ターンのユーザーメッセージはそのターンの要約にフォールドされ、以降その要約がターンの意図の唯一の記録になる（最初のユーザーメッセージのみが prune first-user pin により原文のまま残る）。ターン中に追加されたユーザーメッセージ（steer）も通常のメッセージ同様にフォールドされる。false にすると従来動作に戻る。"
+    site_en: "Align fold boundaries to user turns (default ON): each turn's user message folds into its summary; only the first user message stays verbatim."
+    site_zh: "折叠边界对齐用户轮次（默认开启）：每轮 user 消息折叠进总结；只有首条 user 消息保持原文。"
+  - key: compress.recommendStrategy
+    type: string
+    default: "turn"
+    group: compress
+    id: ct.rs
+    render: compress-row
+    desc_en: "Which recommendation strategy the compress node runs (#9753). turn (default) = TurnStrategy: groups consecutive turns into one turn-aligned fold range and splits it at covered / dead-ref holes, so a range never straddles an already-compressed block. message-range = the legacy array-adjacency funnel. Implies turn-aligned folding (requires turnAligned)."
+    desc_zh: "压缩节点运行哪种推荐策略（#9753）。turn（默认）= TurnStrategy：把连续多个 turn 并成一个按轮次对齐的折叠范围，并在已覆盖 / 死引用洞处切分，使范围绝不跨越已压缩块。message-range = 旧的数组邻接漏斗。隐含轮次对齐折叠（需 turnAligned）。"
+    desc_ja: "圧縮ノードが実行する推奨戦略（#9753）。turn（デフォルト）= TurnStrategy：連続するターンを1つのターン整列フォールド範囲にまとめ、カバー済み／デッド参照の穴で分割するため、範囲が既に圧縮されたブロックを跨がない。message-range = 従来の配列隣接ファネル。ターン整列フォールドを意味する（turnAligned が必要）。"
+    site_en: "Recommendation strategy (#9753): turn (default) folds turn-aligned ranges that never straddle compressed blocks; message-range is the legacy funnel."
+    site_zh: "推荐策略（#9753）：turn（默认）按轮次对齐折叠、绝不跨越已压缩块；message-range 为旧漏斗。"
   - key: compress.protectedTools
     type: "string[]"
     default: "none"

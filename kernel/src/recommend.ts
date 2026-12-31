@@ -34,7 +34,6 @@ import {
   lastUserAnchor,
 } from "./protected.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
-import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
 import { segmentGroups } from "./segment.js";
 import {
@@ -152,19 +151,15 @@ export function computeProtectedRefs(
     }
   }
 
-  // Rule 4 (#8432): turn-aligned mode — every turn-anchor user message joins
-  // the soft zone, so recommended ranges never span a turn boundary and the
-  // #3953 truncation keeps anchors out of manual ranges too. Gated by
-  // turnAligned ALONE (not by preserveN): the mode is an independent opt-in.
-  // Mid-turn appends (steers) are NOT zone members — they are span-safe
-  // carve members (buildCompressibleRanges / filterProtectedToolMessages).
-  if (config.turnAligned === true) {
-    const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
-    for (const id of anchors) {
-      const ref = state.messageRefs.byRaw[id];
-      if (ref) result.add(ref);
-    }
-  }
+  // #9753 (owner directive 2026-12-31): Rule 4 (#8432 turn-anchor soft-zone
+  // protection) REMOVED. Turn anchors are NO LONGER blanket-protected — they
+  // fold like any other message. Turn alignment now lives ENTIRELY in the
+  // recommendation layer (TurnStrategy emits turn-aligned ranges); there is no
+  // projection-level anchor immunity. The old Rule 4 added every turn anchor to
+  // the protected zone, which made #3953 carve it at EVERY fold tier — so user
+  // messages accumulated on the wire forever and no compression could reclaim
+  // them. (The last user message is still protected by Rule 3; recent context
+  // is unaffected.)
 
   // #2886: close the tool-pair gap. neverPreserveRecentTools drops big-result
   // tools (read/bash/...) from `visible`, so a matching tool-result can never
@@ -208,21 +203,23 @@ export function computeProtectedRefs(
 
 // ─── 2. Build Compressible + Protected Ranges ────────────────────────────────
 
-/** Numeric part of a message ref ("m00005" → 5); null for non-m refs. */
-function refNumber(ref: string): number | null {
+/** Numeric part of a message ref ("m00005" → 5); null for non-m refs.
+ *  Exported for TurnStrategy (#9753) so both strategies share the hole logic. */
+export function refNumber(ref: string): number | null {
   const m = /^m(\d+)$/i.exec(ref);
   return m ? Number(m[1]) : null;
 }
 
 /** True when a recorded-dead ref sits STRICTLY between two live ref numbers —
  *  the endpoints themselves are live (a dead endpoint can't be a compressible
- *  message), so only interior holes matter (#3192/#3205). */
-function hasDeadRefBetween(
-  deadRefNums: ReadonlySet<number>,
+ *  message), so only interior holes matter (#3192/#3205). Exported for
+ *  TurnStrategy (#9753) so both strategies share the identical hole check. */
+export function hasHoleRefBetween(
+  holeNums: ReadonlySet<number>,
   lo: number,
   hi: number,
 ): boolean {
-  for (const n of deadRefNums) if (n > lo && n < hi) return true;
+  for (const n of holeNums) if (n > lo && n < hi) return true;
   return false;
 }
 
@@ -240,11 +237,11 @@ interface NoMergeTarget {
  *  gap and position adjacency alone would re-emit one doomed span bracketing the
  *  dead ref. Runs over compressible + protected together so cross-type
  *  boundaries are covered too. */
-function markNoMergeAcrossDeadHoles(
+function markNoMergeAcrossHoles(
   ranges: NoMergeTarget[],
-  deadRefNums: ReadonlySet<number>,
+  holeNums: ReadonlySet<number>,
 ): void {
-  if (deadRefNums.size === 0 || ranges.length < 2) return;
+  if (holeNums.size === 0 || ranges.length < 2) return;
   const startPos = (r: NoMergeTarget): number =>
     r.startIndex ?? refNumber(r.startRef) ?? 0;
   const order = [...ranges].sort((a, b) => startPos(a) - startPos(b));
@@ -254,10 +251,49 @@ function markNoMergeAcrossDeadHoles(
     if (prevEnd === null || curStart === null) continue;
     const lo = Math.min(prevEnd, curStart);
     const hi = Math.max(prevEnd, curStart);
-    if (hi - lo > 1 && hasDeadRefBetween(deadRefNums, lo, hi)) {
+    if (hi - lo > 1 && hasHoleRefBetween(holeNums, lo, hi)) {
       order[i]!.noMergeBefore = true;
     }
   }
+}
+
+/**
+ * #9753: single source of truth for assembling a CompressibleRange from
+ * accumulated per-message sums. buildCompressibleRanges (MessageRangeStrategy)
+ * and TurnStrategy's buildSpanRange both call this, so the two strategies can
+ * never drift apart on range metrics. (They used to: buildCompressibleRanges
+ * computed toolPct as a running rounded average while buildSpanRange computed
+ * round(toolCount/count*100) — the two diverged by up to 1 point on some tool
+ * distributions.) toolPct is the exact count-weighted percentage.
+ */
+export function buildCompressibleRange(acc: {
+  firstRef: string;
+  lastRef: string;
+  firstIndex: number;
+  lastIndex: number;
+  count: number;
+  tokens: number;
+  chars: number;
+  toolCount: number;
+  userMsgs: number;
+  bridgeableGapBefore?: boolean;
+}): CompressibleRange {
+  const toolPct =
+    acc.count > 0 ? Math.round((acc.toolCount / acc.count) * 100) : 0;
+  const range: CompressibleRange = {
+    startRef: acc.firstRef,
+    endRef: acc.lastRef,
+    startIndex: acc.firstIndex,
+    endIndex: acc.lastIndex,
+    count: acc.count,
+    tokens: acc.tokens,
+    chars: acc.chars,
+    toolPct,
+    textPct: 100 - toolPct,
+    userMsgs: acc.userMsgs,
+  };
+  if (acc.bridgeableGapBefore) range.bridgeableGapBefore = true;
+  return range;
 }
 
 /**
@@ -313,15 +349,26 @@ export function buildCompressibleRanges(
 
   const covered = coveredMessageIds(state);
 
-  // #8432 turn-aligned: mid-turn appends ("steers") are carved from fold
-  // ranges like protected exchanges — span-safe, stay visible, never a fold
-  // boundary. Turn ANCHORS are not handled here: they are zone members via
-  // computeProtectedRefs Rule 4 and hit the protectedZoneRefs hard-gap
-  // branch below.
-  const turnSteers =
-    config.turnAligned === true
-      ? classifyTurnMessages(messages, covered, config, countTokens).steers
-      : undefined;
+  // #9753: covered-region holes. A message folded into an ACTIVE block leaves
+  // the visible array (its ref stays assigned) — a ref-map hole with NO
+  // array-index gap, structurally identical to a dead-ref hole (#3192). Array-
+  // adjacency segmentation would bridge it and emit a span straddling the
+  // covered block (the "t1 eats t1" straddle: a message-range fold then absorbs
+  // the nested block at outputTier 1). Collect covered refs' numbers so the
+  // hole checks below treat covered regions exactly like dead refs. Anchors
+  // carved out of a block are NOT in effectiveMessageIds, so they stay foldable.
+  const coveredRefNums = new Set<number>();
+  for (const coveredId of covered) {
+    const coveredRef = state.messageRefs.byRaw[coveredId];
+    if (coveredRef) {
+      const n = refNumber(coveredRef);
+      if (n !== null) coveredRefNums.add(n);
+    }
+  }
+
+  // #9753 (owner directive 2026-12-31): turnSteers computation REMOVED — the
+  // steer carve is gone; mid-turn user appends fold like ordinary messages.
+  // Turn alignment lives in the recommendation layer (TurnStrategy), not here.
 
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
@@ -368,6 +415,12 @@ export function buildCompressibleRanges(
       .map((ref) => refNumber(ref))
       .filter((n): n is number => n !== null),
   );
+  // #9753: dead-ref holes UNION covered-region holes. Both are ref-map holes
+  // with no array-index gap; both must break segmentation (in-loop below) and
+  // block re-merging (markNoMergeAcrossHoles). One combined set keeps a single
+  // authoritative hole check.
+  const holeRefNums = new Set<number>(deadRefNums);
+  for (const n of coveredRefNums) holeRefNums.add(n);
   let lastCompressibleRefNum: number | null = null;
 
   for (const msg of messages) {
@@ -447,35 +500,24 @@ export function buildCompressibleRanges(
       continue;
     }
 
-    // #8432: mid-turn append (steer) — span-safe carve class: listed under
-    // protected (the nudge names it explicitly), the range may span it, and
-    // the apply-side carve keeps it visible. hardGapSinceCompressible stays
-    // untouched — same class as the protected-exchange branch above.
-    if (turnSteers?.has(msg.id)) {
-      protectedMsgs.push({
-        ref,
-        gapBefore: skipSinceProtected,
-        tokens: countMessageTokens(msg, countTokens),
-        tools: ["user (mid-turn append)"],
-        index: msgIndex,
-      });
-      skipSinceProtected = false;
-      skipSinceCompressible = true;
-      continue;
-    }
+    // #9753 (owner directive 2026-12-31): steer carve REMOVED. Mid-turn user
+    // appends are no longer a protected span-safe class — they fall through to
+    // the compressible branch below and fold like ordinary messages. Turn
+    // protection now lives only in the recommendation layer (TurnStrategy).
 
-    // #3192/#3205: break the group at a dead-ref hole between this message and
-    // the previous compressible one (a dropped message leaves no array slot, so
-    // no earlier gap flag fires). Same level as covered/pruned/carrier gaps.
+    // #3192/#3205/#9753: break the group at a ref-map hole between this message
+    // and the previous compressible one — a dead ref OR a message folded into an
+    // active block (both leave no array slot, so no earlier gap flag fires).
+    // Same level as covered/pruned/carrier gaps.
     const curRefNum = refNumber(ref);
     if (
-      deadRefNums.size > 0 &&
+      holeRefNums.size > 0 &&
       curRefNum !== null &&
       lastCompressibleRefNum !== null
     ) {
       const lo = Math.min(curRefNum, lastCompressibleRefNum);
       const hi = Math.max(curRefNum, lastCompressibleRefNum);
-      if (hi - lo > 1 && hasDeadRefBetween(deadRefNums, lo, hi)) {
+      if (hi - lo > 1 && hasHoleRefBetween(holeRefNums, lo, hi)) {
         skipSinceCompressible = true;
         hardGapSinceCompressible = true;
       }
@@ -555,41 +597,31 @@ export function buildCompressibleRanges(
   const compressible: CompressibleRange[] = [];
   for (const group of segmentGroups(compressibleMsgs)) {
     const first = group[0]!;
-    const range: CompressibleRange = {
-      startRef: first.ref,
-      endRef: first.ref,
-      startIndex: first.index,
-      endIndex: first.index,
-      count: 1,
-      tokens: first.tokens,
-      chars: first.chars,
-      toolPct: first.isTool ? 100 : 0,
-      textPct: first.isTool ? 0 : 100,
-      userMsgs: first.isUser ? 1 : 0,
-      ...(first.gapBefore && !first.gapHard
-        ? { bridgeableGapBefore: true }
-        : {}),
-    };
-    for (let i = 1; i < group.length; i++) {
-      const info = group[i]!;
-      range.endRef = info.ref;
-      range.endIndex = info.index;
-      range.count++;
-      range.tokens += info.tokens;
-      range.chars = (range.chars ?? 0) + info.chars;
-      if (info.isUser) range.userMsgs = (range.userMsgs ?? 0) + 1;
-      if (info.isTool) {
-        range.toolPct = Math.round(
-          (range.toolPct * (range.count - 1) + 100) / range.count,
-        );
-      } else {
-        range.toolPct = Math.round(
-          (range.toolPct * (range.count - 1)) / range.count,
-        );
-      }
-      range.textPct = 100 - range.toolPct;
+    const last = group[group.length - 1]!;
+    let tokens = 0;
+    let chars = 0;
+    let toolCount = 0;
+    let userMsgs = 0;
+    for (const info of group) {
+      tokens += info.tokens;
+      chars += info.chars;
+      if (info.isTool) toolCount++;
+      if (info.isUser) userMsgs++;
     }
-    compressible.push(range);
+    compressible.push(
+      buildCompressibleRange({
+        firstRef: first.ref,
+        lastRef: last.ref,
+        firstIndex: first.index,
+        lastIndex: last.index,
+        count: group.length,
+        tokens,
+        chars,
+        toolCount,
+        userMsgs,
+        bridgeableGapBefore: first.gapBefore && !first.gapHard,
+      }),
+    );
   }
 
   // Build protected groups (contiguous)
@@ -623,7 +655,7 @@ export function buildCompressibleRanges(
   }
   if (pcur) protectedRanges.push(pcur);
 
-  markNoMergeAcrossDeadHoles([...compressible, ...protectedRanges], deadRefNums);
+  markNoMergeAcrossHoles([...compressible, ...protectedRanges], holeRefNums);
 
   return {
     compressible: compressible.filter((g) => g.tokens > 0),
