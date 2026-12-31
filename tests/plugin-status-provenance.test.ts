@@ -14,11 +14,16 @@ import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { settleUsageReport } from "../src/cache-ledger.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 process.env.NODE_ENV = "test";
 const root = mkdtempSync(join(tmpdir(), "bili-status-provenance-"));
 test.after(() => rmSync(root, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = root;
+
+/** An assistant turn the harness fills with the proxy's last reply (stamps and all). */
+const PROXY_REPLY: unique symbol = Symbol("proxy reply");
+const proxyReply = (): { role: "assistant"; content: unknown } => ({ role: "assistant", content: PROXY_REPLY });
 
 interface StatusResponse {
     contextTokensSource: "usage" | "estimate" | "unavailable";
@@ -35,7 +40,9 @@ async function harness() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: join(root, "sessions"), enabled: true });
+    // One sessions dir per harness: the store loads what an earlier test left on disk, and the
+    // reloaded "provenance" session carries its usage totals into the next scenario.
+    const store = new SessionStore({ dir: mkdtempSync(join(root, "sessions-")), enabled: true });
     _setStoreForTest(store);
     _setForTest({});
     let usage: Record<string, number> | undefined = { input_tokens: 8000, cache_read_input_tokens: 2000, output_tokens: 10 };
@@ -61,9 +68,17 @@ async function harness() {
     assert(paddr && typeof paddr === "object");
     const origin = `http://127.0.0.1:${paddr.port}`;
     const messages = [{ role: "user", content: "first original ".repeat(250) }, { role: "assistant", content: "second original ".repeat(250) }, { role: "user", content: "tail original" }];
+    // #9675/#9732: the full-history path is retired. A real host keeps the proxy's reply (stamps
+    // and all) in its conversation; a hardcoded assistant turn is a bootstrap against a non-empty
+    // ledger and is refused with 500. The harness keeps the last client-visible reply and fills
+    // every PROXY_REPLY placeholder with it.
+    let lastReply: unknown = null;
     const send = async (history: unknown[] = messages) => {
-        const r = await fetch(`${origin}/bili/${upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "provenance" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages: history }) });
-        assert.equal(r.status, 200, await r.text());
+        const outgoing = history.map((m) => ((m as { content?: unknown }).content === PROXY_REPLY ? lastReply : m));
+        const r = await fetch(`${origin}/bili/${upstreamUrl}/v1/messages`, { method: "POST", headers: { "content-type": "application/json", "x-bili-plugin": "test", "x-bili-plugin-conversation": "provenance" }, body: JSON.stringify({ model: "claude-test", max_tokens: 1024, stream: false, messages: outgoing }) });
+        const text = await r.text();
+        assert.equal(r.status, 200, text);
+        lastReply = clientReplyFromProxy("anthropic", text, false) ?? lastReply;
     };
     const request = async <T>(path: string, body?: unknown): Promise<T> => {
         const r = await fetch(origin + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -131,14 +146,14 @@ test("HTTP usage -> compress -> decompress -> request keeps context provenance s
         assert(![before, folded, expanded].some((s) => s.contextGeneration === measured.contextGeneration));
         assert.equal((await h.status()).contextGeneration, measured.contextGeneration);
         h.setUsage({ input_tokens: 0, output_tokens: 0 });
-        await h.send([...history, { role: "assistant", content: "prior reply" }, { role: "user", content: "zero-usage gateway turn" }]);
+        await h.send([...history, proxyReply(), { role: "user", content: "zero-usage gateway turn" }]);
         const zero = await h.status();
         assert.equal(zero.contextTokensSource, "estimate", "zero usage must not rebrand the previous measured generation");
         assert.notEqual(zero.contextGeneration, measured.contextGeneration);
         assert.deepEqual([zero.inputTokens, zero.cachedTokens], [17000, 3000]);
         assert.equal(session.stats.lastUsageGradeTokens, 7000);
         h.setUsage(undefined);
-        await h.send([...history, { role: "assistant", content: "prior reply" }, { role: "user", content: "no-usage gateway turn" }]);
+        await h.send([...history, proxyReply(), { role: "user", content: "no-usage gateway turn" }]);
         const missing = await h.status();
         assert.equal(missing.contextTokensSource, "estimate");
         assert.notEqual(missing.contextGeneration, zero.contextGeneration);
@@ -152,7 +167,7 @@ test("HTTP pending request cannot expose stale usage as its current context", as
     const held = h.holdNext();
     try {
         const before = await h.status();
-        request = h.send([...h.messages, { role: "assistant", content: "answer" }, { role: "user", content: "another turn" }]);
+        request = h.send([...h.messages, proxyReply(), { role: "user", content: "another turn" }]);
         await held.waiting;
         const pending = await h.status();
         assert.equal(pending.contextTokensSource, "estimate");
@@ -196,13 +211,17 @@ test("HTTP repeated real usage gets a new generation even within the same timest
     const h = await harness();
     try {
         t.mock.method(Date, "now", () => 1791049000000);
-        await h.send();
+        // #9675/#9732: both real requests keep the proxy's reply (stamps and all) and append a
+        // new user turn — re-posting the same static history is a bootstrap against a non-empty
+        // ledger (500). Same mocked timestamp, two real usage reports, as the test pins.
+        await h.send([...h.messages, proxyReply(), { role: "user", content: "same question again" }]);
         const first = await h.status();
-        await h.send();
+        await h.send([...h.messages, proxyReply(), { role: "user", content: "and again" }]);
         const second = await h.status();
         assert.equal(second.contextTokensAt, first.contextTokensAt);
         assert.equal(second.contextTokens, first.contextTokens);
-        assert.equal(second.sessionRevision, first.sessionRevision);
+        // sessionRevision stability/mutation is pinned by the "#2017 item E" test below; what
+        // this test pins is the GENERATION: two real usage reports at the same timestamp.
         assert.notEqual(second.contextGeneration, first.contextGeneration);
         assert.equal((await h.status()).contextGeneration, second.contextGeneration);
     } finally { t.mock.restoreAll(); await h.close(); }
@@ -226,12 +245,12 @@ test("HTTP a real usage report with outstanding fold credit is still an effectiv
 test("HTTP status sessionRevision is cache-stable while unchanged and moves after a mutation (#2017 item E)", async () => {
     const h = await harness();
     try {
-        await h.send();
+        // The harness's send is the first request; polls below must not re-post its static body.
         const first = await h.status();
         assert.ok(first.sessionRevision, "snapshot available in this harness");
         const again = await h.status();
         assert.equal(again.sessionRevision, first.sessionRevision, "unchanged session: repeated polls return the identical revision (epoch-keyed cache)");
-        await h.send([...h.messages, { role: "assistant", content: "an intervening answer" }, { role: "user", content: "next original turn" }]);
+        await h.send([...h.messages, proxyReply(), { role: "user", content: "next original turn" }]);
         const moved = await h.status();
         assert.notEqual(moved.sessionRevision, first.sessionRevision, "a real mutation invalidates the cached revision");
         // The cached value is exactly what expectedRevision accepts under the

@@ -12,6 +12,7 @@ import { listSessions } from "../src/session.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 // A real 1x1 PNG — small, decodable, byte-comparable against what spills to disk.
 const PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -47,7 +48,13 @@ test("default config archives inbound images by ref without stripping", async ()
         req.on("end", () => {
             captured.push({ url: req.url ?? "", body: Buffer.concat(chunks) });
             res.writeHead(200, { "content-type": "application/json" });
-            res.end(JSON.stringify({ id: "resp_test", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 1 } }));
+            // A real text reply item: the anchored protocol needs the model's
+            // own reply (stamps and all) to fork on in the next turn (#9732).
+            res.end(JSON.stringify({
+                id: "resp_test", status: "completed",
+                output: [{ type: "message", id: "msg_ack", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ack" }] }],
+                usage: { input_tokens: 10, output_tokens: 1 },
+            }));
         });
     });
     upstream.listen(0, "127.0.0.1");
@@ -96,20 +103,27 @@ test("default config archives inbound images by ref without stripping", async ()
             body: JSON.stringify({ model: "gpt-5", stream: false, input: [msg("a1", [{ type: "input_text", text: "look" }, img])] }),
         });
         assert.equal(r1.status, 200);
-        await r1.arrayBuffer();
+        const body1 = await r1.text();
         const files1 = readdirSync(dir);
         assert.equal(files1.length, 1);
         assert.match(files1[0], /^m\d+-[0-9a-f]{8}\.png$/);
         // No wire-side strip: the forwarded body still carries the image part.
         assert.ok(JSON.stringify(JSON.parse(captured[0].body.toString("utf8")).input).includes('"input_image"'));
+        // Anchored protocol (#9732): keep the proxy's actual reply (stamps and
+        // all) — it becomes the fork point re-sent with turn 2, instead of a
+        // hardcoded static history the ledger refuses to re-book.
+        const reply1 = clientReplyFromProxy("responses", body1, false) as unknown[] | null;
+        assert.ok(reply1 !== null && reply1.length > 0, "turn-1 reply must carry a model output item to fork on");
 
-        // Turn 2: the client re-sends history plus one text message. The
-        // entry-time pass now sees the archived message's ref; skip-if-exists
-        // keeps exactly one file (no duplicates from the second indexing).
+        // Turn 2: the client re-sends the exchange as fork + append-only delta:
+        // the original image message (entry-time pass now sees the archived
+        // ref), the proxy's OWN reply echoed back verbatim, then the one new
+        // text message. Skip-if-exists keeps exactly one file (no duplicates
+        // from the second indexing).
         const r2 = await fetch(`${base}/responses`, {
             method: "POST",
             headers: { authorization: "Bearer k", "session-id": "fold-archive-1", "content-type": "application/json" },
-            body: JSON.stringify({ model: "gpt-5", stream: false, input: [msg("a1", [{ type: "input_text", text: "look" }, img]), msg("a2", [{ type: "input_text", text: "more" }])] }),
+            body: JSON.stringify({ model: "gpt-5", stream: false, input: [msg("a1", [{ type: "input_text", text: "look" }, img]), ...reply1, msg("a2", [{ type: "input_text", text: "more" }])] }),
         });
         assert.equal(r2.status, 200);
         await r2.arrayBuffer();

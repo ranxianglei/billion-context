@@ -156,6 +156,21 @@ export function takeEgressPending(handle: EgressPendingTurn | undefined): Egress
     return p;
 }
 
+/** #9756: this session's registered pending turns, newest first (a COPY —
+ *  mutation goes through the handles). The fold booking's pre-flush uses this
+ *  as its fallback target set when the caller has no per-request handle
+ *  (the tool-API / preflight compress paths build no reply and register no
+ *  pending themselves — but a concurrent in-flight model request's pending
+ *  may still be buffered, and folding past it is what would strand its rid
+ *  numbers). Registered order is oldest-first, so the list is reversed:
+ *  newest first — the freshest batch's baseSeq is the one most likely to
+ *  still pass the CAS guard. */
+export function listEgressPendingForSession(sessionId: string): EgressPendingTurn[] {
+    const list = pendingBySession.get(sessionId);
+    if (list === undefined) return [];
+    return [...list].reverse();
+}
+
 /** foldEarly()/discard() (interrupted turns): drop this turn's pending — the
  *  turn never reached res-done, so nothing may ever land. Returns true when
  *  an entry was dropped. */

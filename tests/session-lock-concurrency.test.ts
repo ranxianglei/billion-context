@@ -8,6 +8,7 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, peekSession } from "../src/session.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 const MODEL = "claude-sonnet-4-5";
 const SESSION = "970-concurrent-same-session";
@@ -25,6 +26,12 @@ interface UpstreamHit {
 
 function sseBlock(type: string, data: Record<string, unknown>): string {
     return `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+}
+
+/** The ledger rid of the <bili-anchor> a stamped reply carries (plane ON); -1 when plain. */
+function anchorRid(reply: unknown): number {
+    const m = /<bili-anchor rid=\\?"(\d+)/.exec(JSON.stringify(reply));
+    return m === null ? -1 : Number(m[1]);
 }
 
 function textScript(msgId: string, text: string): string {
@@ -91,11 +98,11 @@ test("#970: concurrent requests on the same session id forward concurrently (no 
     const proxyPort = (proxy.address() as { port: number }).port;
     const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`;
 
-    const post = (text: string) =>
+    const post = (text: string, messages: unknown[] = [{ role: "user", content: text }]) =>
         fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json", "x-claude-code-session-id": SESSION },
-            body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages: [{ role: "user", content: text }] }),
+            body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages }),
         });
 
     try {
@@ -122,7 +129,14 @@ test("#970: concurrent requests on the same session id forward concurrently (no 
         const rawIds = Object.values(byRef).map(String);
         assert.equal(new Set(rawIds).size, rawIds.length, "ref numbers must map to unique raw message ids (no re-issue under concurrent prepares)");
 
-        const resC = await post("main session continues");
+        // The follow-up is a warm request on a booked session (#9732): a real host
+        // resends the proxy's LATEST stamped reply (the fork point) and appends the
+        // new user turn after it. The burst booked both concurrent turns, so the
+        // latest reply is the one carrying the highest anchor rid.
+        const latestReply = [bodyA, bodyB]
+            .map((body) => clientReplyFromProxy("anthropic", body, true))
+            .sort((a, b) => anchorRid(b) - anchorRid(a))[0];
+        const resC = await post("main session continues", [latestReply, { role: "user", content: "main session continues" }]);
         const bodyC = await resC.text();
         assert.equal(resC.status, 200, `follow-up request after concurrent burst: ${bodyC.slice(0, 300)}`);
         assert.ok(bodyC.includes("message_stop"), "follow-up stream incomplete");

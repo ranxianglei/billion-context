@@ -3,6 +3,7 @@ import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 import type { ProxyOptions } from "../src/config.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -54,7 +55,7 @@ function okJson(promptTokens: number): string {
     });
 }
 
-function turn2Messages(): { role: "user" | "assistant"; content: string }[] {
+function turn2Messages(reply1: unknown): unknown[] {
     const longText = "x".repeat(20_000);
     const filler: { role: "user" | "assistant"; content: string }[] = [];
     for (let i = 1; i <= 12; i++) {
@@ -66,7 +67,7 @@ function turn2Messages(): { role: "user" | "assistant"; content: string }[] {
     // viable compressible content to point at.
     return [
         { role: "user", content: "hello" },
-        { role: "assistant", content: "ok" },
+        reply1,
         { role: "user", content: "continue" },
         { role: "assistant", content: longText },
         ...filler,
@@ -151,11 +152,17 @@ async function turn2MessageCount(s: Scenario): Promise<number> {
             body: JSON.stringify({ model: s.model, ...budget, messages: [{ role: "user", content: "hello" }] }),
         });
         assert.equal(r1.status, 200);
-        await r1.text();
+        // #9732: the full-history path is retired — turn 2 keeps the proxy's
+        // own turn-1 reply (stamps and all) as the fork point and appends the
+        // delta after it. The stamped reply replaces the old hardcoded
+        // `assistant "ok"` turn 1:1, so the forwarded message count is unchanged.
+        const r1Text = await r1.text();
+        const reply1 = clientReplyFromProxy("openai", r1Text, false);
+        assert.ok(reply1 !== null, "turn-1 reply must carry a model message to fork on");
         const r2 = await fetch(url, {
             method: "POST",
             headers,
-            body: JSON.stringify({ model: s.model, ...budget, messages: turn2Messages() }),
+            body: JSON.stringify({ model: s.model, ...budget, messages: turn2Messages(reply1) }),
         });
         assert.equal(r2.status, 200);
         await r2.text();

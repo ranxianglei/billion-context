@@ -60,7 +60,7 @@ test("ZCode memory identity requires explicit, consistent attribution", () => {
     assert.equal(zcodeMemoryConversation("another-parent", headers), undefined);
 });
 
-type Message = { role: string; content: string | null; tool_calls?: unknown[]; tool_call_id?: string };
+type Message = { role: string; content: string | null; tool_calls?: unknown[]; tool_call_id?: string; reasoning_content?: string };
 const history = (): Message[] => [
     { role: "system", content: "You are a coding assistant." },
     ...Array.from({ length: 16 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `History ${i}: ${"stable fixture content. ".repeat(100)}` })),
@@ -68,7 +68,8 @@ const history = (): Message[] => [
 
 type Captured = { body: Record<string, unknown>; headers: http.IncomingHttpHeaders };
 async function rig(plugin = false) {
-    _setStoreForTest(new SessionStore({ enabled: true }));
+    // one sessions dir per rig: the egress ledger must not leak from the previous test's run of the same session id
+    _setStoreForTest(new SessionStore({ enabled: true, dir: mkdtempSync(path.join(root, "sessions-")) }));
     setRegistry({});
     _resetPluginStateForTest();
     resetToolRingForTest();
@@ -124,7 +125,12 @@ async function rig(plugin = false) {
                 headers: { "content-type": "application/json", "x-session-id": PARENT, ...(plugin ? { "x-bili-plugin": "zcode", "x-bili-plugin-conversation": PARENT } : {}), ...headers },
                 body: JSON.stringify({ model: "gpt-test", max_tokens: 64000, messages, prompt_cache_key: "original-cache-key" }),
             });
-            assert.equal(response.status, 200, await response.text());
+            const text = await response.text();
+            assert.equal(response.status, 200, text);
+            // #9675: the server stamps every booked reply (res tag + <bili-anchor>); hand it back so the caller
+            // can keep it in the conversation the way a real host does.
+            const message = (JSON.parse(text) as { choices?: { message?: Record<string, unknown> }[] }).choices?.[0]?.message;
+            return message ? (structuredClone(message) as Message) : null;
         },
         async close() {
             proxy.close();
@@ -133,6 +139,13 @@ async function rig(plugin = false) {
             await once(relay, "close");
         },
     };
+}
+
+/** One host turn: send the conversation, then keep the server's stamped reply (anchor and all) at its tail. */
+async function hostTurn(r: Awaited<ReturnType<typeof rig>>, conversation: Message[], headers: Record<string, string> = {}) {
+    const reply = await r.turn(conversation, headers);
+    if (reply) conversation.push(reply);
+    return reply;
 }
 
 async function fold(base: string, id: string, from: string, to: string) {
@@ -144,19 +157,20 @@ for (const plugin of [false, true]) test(`memory tool rounds isolate state and m
     const r = await rig(plugin);
     try {
         const main = history();
-        await r.turn(main, { "x-zcode-session-type": "main", "x-query-id": "q1" });
+        await hostTurn(r, main, { "x-zcode-session-type": "main", "x-query-id": "q1" });
         const parent = peekSession(PARENT)!;
         assert.ok(parent);
         const refs = Object.keys(parent.state.messageRefs.byRef);
         await fold(r.base, PARENT, refs[1]!, refs[5]!);
         assert.ok(parent.state.blocks.some((b) => b.active));
-        await r.turn(main);
-        const mainWireBefore = structuredClone(r.captured.at(-1)!.body.messages);
+        main.push({ role: "user", content: "Continue the main conversation after the fold." });
+        await hostTurn(r, main);
+        const mainWireBefore = structuredClone(r.captured.at(-1)!.body.messages) as Message[];
         const before = structuredClone({ state: parent.state, stats: parent.stats, lastMessages: parent.lastMessages, conflicts: parent.metadata.conflictEvents });
         const chainBefore = structuredClone(prefixAffinity.peekChain(PARENT));
         const childId = zcodeMemoryConversation(PARENT, attribution())!;
         const worker: Message[] = [...main, { role: "user", content: "Extract project memory from the preceding conversation." }];
-        await r.turn(worker, attribution());
+        await hostTurn(r, worker, attribution());
         const child = peekSession(childId)!;
         assert.ok(child);
         assert.equal(child.metadata.derivedFromSessionId, PARENT);
@@ -175,7 +189,7 @@ for (const plugin of [false, true]) test(`memory tool rounds isolate state and m
         );
         for (let i = 0; i < 3; i++) {
             worker.push({ role: "assistant", content: `Memory analysis ${i}. ${"private worker tail. ".repeat(80)}` });
-            await r.turn(worker, { ...attribution(), "x-request-id": `request-${i}` });
+            await hostTurn(r, worker, { ...attribution(), "x-request-id": `request-${i}` });
         }
         assert.deepEqual({ state: parent.state, stats: parent.stats, lastMessages: parent.lastMessages, conflicts: parent.metadata.conflictEvents }, before);
         assert.deepEqual(prefixAffinity.peekChain(PARENT), chainBefore);
@@ -183,20 +197,32 @@ for (const plugin of [false, true]) test(`memory tool rounds isolate state and m
         assert.equal(child.stats.lastInputTokens, 7000);
         assert.equal(parent.stats.lastInputTokens, 20000);
         const childOnlyRefs = Object.keys(child.state.messageRefs.byRef).filter((ref) => !(ref in before.state.messageRefs.byRef));
-        r.compressNext(childOnlyRefs[0]!, childOnlyRefs[2]!);
-        await r.turn(worker, attribution());
+        // The host keeps the server's replies, so the child-only refs now start with the parent's
+        // echoed (stamped) reply, then "Extract …", the worker's own reply, and the Read pair.
+        // The worker-only fold target is still ["Extract …" .. the Read tool result].
+        r.compressNext(childOnlyRefs[1]!, childOnlyRefs[4]!);
+        await hostTurn(r, worker, attribution());
         assert.ok(child.state.blocks.length > parent.state.blocks.length, "model-issued compression executes in the worker, not the host-bound parent");
         assert.deepEqual(parent.state, before.state);
         const management = await forwardTool(r.base, PARENT, "acp_cache", {}, undefined, true);
         assert.equal(management.failed, false, management.text);
         assert.ok(!management.text.includes(childId), "main management must not follow the worker");
         const childState = structuredClone(child.state);
-        for (let i = 0; i < 4; i++) await r.turn(main, { "x-zcode-session-type": "main", "x-query-id": `main-${i}` });
+        for (let i = 0; i < 4; i++) {
+            main.push({ role: "user", content: `Main follow-up ${i}.` });
+            await hostTurn(r, main, { "x-zcode-session-type": "main", "x-query-id": `main-${i}` });
+        }
         assert.deepEqual(child.state, childState, "resumed main turns must not reap worker folds");
-        assert.deepEqual(r.captured.at(-1)!.body.messages, mainWireBefore, "background work must not rewrite the repeated main request");
+        const mainWireAfter = r.captured.at(-1)!.body.messages as Message[];
+        // On the wire every message carries the kernel's <acp dir="req" …> stamp ahead of its
+        // text, so the tail is located by its text, not by an exact content match.
+        const isPostFoldTail = (message: { role: string; content: unknown }) => message.role === "user" && typeof message.content === "string" && message.content.endsWith("Continue the main conversation after the fold.");
+        const firstFolded = mainWireAfter.findIndex(isPostFoldTail);
+        assert.ok(firstFolded > 0, "the post-fold main tail is still on the wire");
+        assert.deepEqual(mainWireAfter.slice(0, firstFolded), mainWireBefore.slice(0, mainWireBefore.findIndex(isPostFoldTail)), "background work must not rewrite the folded main prefix");
         assert.deepEqual(parent.state.blocks.map(({ survivedCount, generation, ...block }) => block), before.state.blocks.map(({ survivedCount, generation, ...block }) => block));
         assert.deepEqual(parent.metadata.conflictEvents, before.conflicts);
-        await r.turn(worker, attribution("q2"));
+        await hostTurn(r, worker, attribution("q2"));
         const sibling = peekSession(zcodeMemoryConversation(PARENT, attribution("q2"))!)!;
         assert.ok(sibling);
         assert.equal(sibling.metadata.derivedFromSessionId, PARENT, "new run inherits only the declared parent");
@@ -212,14 +238,16 @@ for (const plugin of [false, true]) test(`memory tool rounds isolate state and m
 test("worker-first arrival does not claim main identity; ordinary other requests remain unchanged", async () => {
     const r = await rig();
     try {
-        await r.turn(history(), attribution());
+        await hostTurn(r, history(), attribution());
         assert.equal(peekSession(PARENT), undefined);
         const child = peekSession(zcodeMemoryConversation(PARENT, attribution())!)!;
         assert.ok(child);
         const before = structuredClone(child.state);
-        await r.turn(history(), { "x-zcode-session-type": "main", "x-query-id": "q1" });
-        await r.turn(history(), { ...attribution(), "x-zcode-query-source": "title_generation" });
-        await r.turn(history(), { ...attribution(), "x-query-id": "" });
+        const main = history();
+        await hostTurn(r, main, { "x-zcode-session-type": "main", "x-query-id": "q1" });
+        // A real host sends its live conversation (stamped reply included) for the title round too.
+        await r.turn([...main], { ...attribution(), "x-zcode-query-source": "title_generation" });
+        await hostTurn(r, main, { ...attribution(), "x-query-id": "" });
         assert.ok(peekSession(PARENT));
         assert.equal(listSessions().length, 2);
         assert.deepEqual(child.state, before);

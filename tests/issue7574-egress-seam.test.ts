@@ -236,7 +236,7 @@ test("an armed diverging create bricks via the frozen full-duplicate gate — ow
     // must brick: plain AND reanchor (the gate runs on every armed record;
     // the reanchor flag feeds the U-gate's D-leg rule, not the dup-write
     // assertion).
-    const expectFullDupBrick = (fn, label) => {
+    const expectFullDupBrick = (fn: () => void, label: string) => {
         let caught;
         try { fn(); } catch (err) { caught = err; }
         assert.ok(caught instanceof EgressInvariantFaultError,

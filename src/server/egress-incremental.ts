@@ -48,6 +48,8 @@ import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
 import type { EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
+import { isServerToolUtilityCall } from "./side-request.js";
+import { isDshCompactionCallDecisive, DSH_COMPACTION_MARKER_SNIFFS } from "./dsh-compaction-guard.js";
 import { getStore } from "../persist.js";
 import { log as loggerLog } from "../logger.js";
 import { rekeyWindowCores } from "./fastpath.js";
@@ -638,6 +640,57 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
 }
 
 /**
+ * #9758: cheaply recognise the PASSTHROUGH shapes the resend probe must NOT
+ * arm. A side server-tool utility (web-search / web-fetch, #2500) and a dsh
+ * compaction call are ONE-SHOT requests, not conversation resends: they carry
+ * no anchor and no server reply, so the probe would otherwise classify them as
+ * a BOOTSTRAP hit and reject them loudly against a non-empty ledger (#9604) —
+ * even though handle.ts's body classifiers (isSideRequest /
+ * isServerToolUtilityCall / isDshCompactionCallDecisive) would have routed them
+ * to the side passthrough / authored-compaction lanes. Those classifiers run
+ * AFTER the probe and read the conversation array, which synthFromScan
+ * null-marks — so once the probe arms, they are blind (#9758).
+ *
+ * This gate runs on the synth (top-level fields survive; ONLY the conversation
+ * array is nulled) plus the LAST conversation span — cheap, no full parse, and
+ * it recognises ONLY the two shapes the existing body classifiers ALSO read off
+ * that same metadata (no content-fingerprint guessing, #8953). Anything it does
+ * not recognise falls through to the untouched #9604 / anchor-lost rulings —
+ * this is NOT a general full-parse fallback (#9633 stays retired). Returning
+ * true makes probeFromScan DECLINE the body (a gate miss) so the caller's
+ * legacy full parse + classification serve it through the normal side /
+ * compaction channel.
+ */
+function isResendProbePassthroughShape(protocol: WireProtocol, view: ProbeScanView, synth: Record<string, unknown>, arrayKey: string, body: IncrBodySource): boolean {
+    // Server-tool utility (web_search / web_fetch, #2500): the detector reads
+    // ONLY the conversation LENGTH, so a length-1 placeholder stands in for the
+    // synth-null array; view.total is the REAL element count (a multi-message
+    // body is not a single-shot utility, and the #546 "has tools -> not side"
+    // veto must not fire on a bigger body the caller would route elsewhere).
+    if (view.total === 1 && isServerToolUtilityCall({ ...synth, messages: [null] })) return true;
+    // dsh compaction call (#2709 raw-ASCII prefilter + #3733 decisive check):
+    // sniff the LAST conversation element, then run the SAME marker-decisive
+    // check handle.ts's guard uses — a conversation that merely MENTIONS the
+    // instruction mid-text never matches (the decisive check requires the final
+    // user message to START with a pinned prefix, and a responses-wire codex
+    // shared wording is explicitly NOT decisive).
+    const lastSpan = view.messageSpans[view.messageSpans.length - 1];
+    if (lastSpan !== undefined) {
+        try {
+            const lastText = body.sliceText(lastSpan.start, lastSpan.end);
+            if (DSH_COMPACTION_MARKER_SNIFFS.some((sniff) => lastText.includes(sniff))) {
+                const lastElement: unknown = JSON.parse(lastText);
+                if (isDshCompactionCallDecisive(protocol, { [arrayKey]: [lastElement] })) return true;
+            }
+        } catch {
+            // An undecodable last element is simply not a recognised compaction
+            // call — fall through to the untouched bootstrap ruling.
+        }
+    }
+    return false;
+}
+
+/**
  * Probe a raw body for a rid fork anchor from an ALREADY-CAPTURED scan +
  * anchor set. This is the shared core: the legacy path (probeIncrResend) feeds
  * it a scanMessagesSpans result + scanAnchorTags over an in-memory string; the
@@ -646,11 +699,12 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
  * #8966 dir 1/4).
  * Two outcomes on the egress plane (#9633 — the legacy full-parse fallback is
  * retired):
- *  - GATE MISS (plane off, pf-owned, responses-compact): returns null. These
- *    are the requests this arm never owned — the caller's parse path stays.
- *    A conversation-shaped body NEVER misses the gate: every other outcome
- *    below arms the incremental path (anchored / anchor-lost fork / bootstrap)
- *    or throws.
+ *  - GATE MISS (plane off, pf-owned, responses-compact, or a #9758
+ *    passthrough shape — a side server-tool utility / a dsh compaction call):
+ *    returns null. These are the requests this arm never owned — the caller's
+ *    parse path stays. Apart from those passthrough shapes, a conversation-shaped
+ *    body does not miss the gate: every other outcome below arms the incremental
+ *    path (anchored / anchor-lost fork / bootstrap) or throws.
  *  - HARD REJECTION (the body carries an anchor, but the fork point is
  *    ambiguous or unusable: duplicate rid, anchor not on a conversation
  *    element, anchor not on a server-reply element, oversized tail,
@@ -732,6 +786,14 @@ export function probeFromScan(opts: {
     // drop a truncated conversation's ledger prefix (rule 0).
     const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
     if (lastAnchor === null) {
+        // #9758: passthrough shapes (a side server-tool utility / a dsh
+        // compaction call) are one-shot requests, not conversation resends —
+        // decline them HERE (a gate miss) so the caller's full parse +
+        // classification routes them to the side / compaction lanes instead of
+        // the bootstrap booking path. Runs before extractBodySystemText so a
+        // side/compaction body whose system is not extractable is not rejected
+        // as #9496 first. Everything else keeps the #9604 / anchor-lost ruling.
+        if (isResendProbePassthroughShape(gate.protocol, view, synth, arrayKey, body)) return null;
         // #9496: ANCHOR-LOST. The body carries no <bili-anchor>, but that alone
         // is NOT "the client stripped it" (issue #9496 requirement 1: a first
         // turn, a context reset, an id-reused fresh session, or a #9359 whole

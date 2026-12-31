@@ -11,6 +11,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { setLogCapture, muteStderrLeg } from "../src/logger.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 import type { ProxyOptions } from "../src/config.ts";
 
 /**
@@ -84,11 +85,20 @@ function proxyOpts(resumeInheritance: boolean | undefined): ProxyOptions {
     };
 }
 
+// Anchored protocol (#9732): each session keeps the proxy's actual reply
+// (stamps and all) and re-sends it as the fork point, with the new user turn
+// as the append-only delta — the ledger refuses static full-history resends.
+const lastReply = new Map<string, string>();
+
 async function chat(url: string, sessionId: string, text: string): Promise<void> {
+    const prevReply = lastReply.get(sessionId);
+    const messages = prevReply === undefined
+        ? [{ role: "user", content: text }]
+        : [{ role: "assistant", content: prevReply }, { role: "user", content: text }];
     const res = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json", "x-claude-code-session-id": sessionId },
-        body: JSON.stringify({ model: "gpt-test", stream: true, messages: [{ role: "user", content: text }] }),
+        body: JSON.stringify({ model: "gpt-test", stream: true, messages }),
     });
     if (!res.ok) {
         const errBody = await res.text();
@@ -97,6 +107,8 @@ async function chat(url: string, sessionId: string, text: string): Promise<void>
     let raw = "";
     for await (const chunk of res.body!) raw += Buffer.from(chunk).toString("utf8");
     assert.ok(raw.includes("[DONE]"), "the mock upstream must stream a complete reply");
+    const reply = clientReplyFromProxy("openai", raw, true) as { content?: unknown } | null;
+    if (reply && typeof reply.content === "string") lastReply.set(sessionId, reply.content);
 }
 
 async function startHarness(resumeInheritance: boolean | undefined): Promise<{ proxy: http.Server; relay: http.Server; url: string }> {

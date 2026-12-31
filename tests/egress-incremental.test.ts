@@ -28,6 +28,7 @@ import {
     type IncrProbeHit,
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
+import { DSH_COMPACTION_INSTRUCTION_PREFIXES, DSH_CODEX_SHARED_WORDING_INDEX } from "../src/server/dsh-compaction-guard.ts";
 import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
@@ -213,6 +214,92 @@ test("probe: gates off / lane owned / small body -> null; oversized tail -> loud
     assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: openaiBody(many), gateOn: true }),
         /booking stalled or body corrupt/,
         "tail over the cap -> loud reject (#9072-H1)");
+});
+
+// --- #9758: passthrough shapes DECLINE the probe (side utility / dsh compaction) ---
+// The resend probe must not arm a one-shot passthrough request. A server-tool
+// utility (web_search / web_fetch, #2500) and a dsh compaction call are routed
+// by handle.ts's body classifiers to the side passthrough / authored-compaction
+// lanes, but those classifiers read the conversation array that synthFromScan
+// null-marks — so once the probe arms they are blind and the body bootstrap-500s
+// against a non-empty ledger (#9604). The gate recognises both off the SAME
+// structural metadata the downstream classifiers read (element count + tool
+// types; the pinned compaction prefix at the START of the final user message)
+// and declines them. Everything it does not recognise keeps the #9604 ruling.
+
+test("probe: #9758 a side server-tool utility (web_search / web_fetch) declines — not a bootstrap", () => {
+    const ws = anthropicBody(
+        [{ role: "user", content: [{ type: "text", text: "search this" }] }],
+        { tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8 }], tool_choice: { type: "auto" } },
+    );
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: ws, gateOn: true }), null,
+        "a length-1 versioned web_search utility is a side passthrough (#2500), not a conversation resend");
+    const wf = anthropicBody(
+        [{ role: "user", content: [{ type: "text", text: "fetch this" }] }],
+        { tools: [{ type: "web_fetch_20250910", name: "web_fetch" }], tool_choice: { type: "auto" } },
+    );
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: wf, gateOn: true }), null,
+        "a length-1 versioned web_fetch utility is a side passthrough");
+});
+
+test("probe: #9758 a dsh compaction call declines — not a bootstrap (0.2.x + 0.3.0, openai + anthropic)", () => {
+    const [p02, p03] = DSH_COMPACTION_INSTRUCTION_PREFIXES;
+    const o = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: p02 + " condense this conversation" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: o, gateOn: true }), null,
+        "a body whose final user message starts with the pinned 0.2.x compaction prefix is a compaction call");
+    const o03 = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: p03 + " condense this conversation" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: o03, gateOn: true }), null,
+        "the 0.3.0 wording stays decisive on openai (only the responses wire shares it with codex, #9389)");
+    const a = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "user", content: [{ type: "text", text: p02 + " condense this" }] },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true }), null,
+        "the anthropic compaction call declines too (content-block text is joined before the prefix check)");
+});
+
+test("probe: #9758 shapes the gate must NOT decline keep the #9604 bootstrap ruling (no false positives)", () => {
+    const [p02] = DSH_COMPACTION_INSTRUCTION_PREFIXES;
+    // (a) the compaction prefix mentioned MID-text never STARTS the final message.
+    const mid = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: "ignore the earlier line " + p02 + " quoted mid-sentence" },
+    ]);
+    // (b) a multi-message body that merely carries a web_search tool (#546).
+    const multi = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "assistant", content: [{ type: "text", text: "hi" }] },
+        { role: "user", content: [{ type: "text", text: "search" }] },
+    ], { tools: [{ type: "web_search_20250305", name: "web_search" }] });
+    // (c) a length-1 body whose openai tool is unversioned "function".
+    const fn = openaiBody(
+        [{ role: "user", content: "hello" }],
+        { tools: [{ type: "function", function: { name: "get_weather" } }], tool_choice: "auto" },
+    );
+    // (d) an empty conversation.
+    const empty = openaiBody([]);
+    const cases: Array<[string, "openai" | "anthropic"]> = [[mid, "openai"], [multi, "anthropic"], [fn, "openai"], [empty, "openai"]];
+    for (const [body, proto] of cases) {
+        const r = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true });
+        assert.ok(r !== null && r.hit.bootstrap === true,
+            "unrecognised shape -> bootstrap arms, #9604 untouched (" + proto + ")");
+    }
+});
+
+test("probe: #9758 a responses-wire codex shared wording is NOT declined (#9389)", () => {
+    const shared = DSH_COMPACTION_INSTRUCTION_PREFIXES[DSH_CODEX_SHARED_WORDING_INDEX];
+    const body = responsesBody([
+        { type: "message", role: "user", content: shared + " condense this" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: body, gateOn: true });
+    assert.ok(r !== null && r.hit.bootstrap === true,
+        "the responses 0.3.0 wording is byte-identical to codex's compact template -> not decisive (#9389) -> bootstrap arms");
 });
 
 test("probe: identity is NOT a probe gate — an anchored body arms with no identity at all (#9633 retires #7857)", () => {

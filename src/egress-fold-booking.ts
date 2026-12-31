@@ -22,9 +22,10 @@
 import { type FoldDeltaResult, type CoreMessage, type CompressionState, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
-import { EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
-import { EgressFullTableLoadError } from "./storage/egress-state.js";
-import { isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
+import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
+import { EgressConcurrentWriteError, EgressFullTableLoadError } from "./storage/egress-state.js";
+import { listEgressPendingForSession, type EgressPendingTurn } from "./server/egress-pending.js";
+import { isFoldCarrierId, isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
 import {
     egressBlockLedgerFor,
@@ -108,6 +109,89 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     return stampFlowNumbers(rebuilt, conversation, byRaw, new Set(session.state.deadRefs ?? []));
 }
 
+/** #9756: land this turn's deferred egress batch BEFORE a fold booking advances
+ *  the op-log seq — the follow-up #9501's review comment tracked.
+ *
+ *  The bug: a fold turn's ingress leg has already STAMPED fresh rows
+ *  (ingressEgressRows: ledgerSeq + r<rid> id, the kernel's byRaw already
+ *  carries their m<rid> refs) but the turn's deferred req batch is only
+ *  recorded at res-done — and a fold booking mid-turn advances the seq, so
+ *  the res-done flush hits the CAS guard (stale baseSeq) and is dropped.
+ *  The stamp numbers (rid 11-13 in the issue's repro) never land while the
+ *  summary carrier books ABOVE them (inflightRidFloor, #9555) → permanent
+ *  holes in the flow's rid space (egress_flow density gate: check4
+ *  "ids dense from 0"). Rids are never reused, so the holes survive forever.
+ *
+ *  The fix: flush the pending batch at the chokepoint, BEFORE
+ *  recordEgressFoldDelta advances the seq. The batch's baseSeq is still the
+ *  turn-start one (the fold has not booked yet) → the CAS guard passes →
+ *  the stamped rids land; the carrier then books above the (now-recorded)
+ *  frontier with NO skipped numbers. The pending handle stays REGISTERED
+ *  with its original batch: the res-done flush (save()/finalizeStream)
+ *  later hits the CAS guard (the seq moved — by this pre-flush AND the fold
+ *  booking) and is refused exactly like a fold turn's deferred batch was
+ *  before (#9061 self-heal: the next turn's echo re-records). The CAS is
+ *  therefore the double-write guard — the batch can land exactly once.
+ *
+ *  Target selection: the caller's per-request handle when it has one (the
+ *  wire/loop/JSON lanes plumb RewriteCtx.egressPendingHandle); otherwise
+ *  every pending registered for this session, newest first (the tool-API /
+ *  preflight compress paths build no reply — but a concurrent in-flight
+ *  model request's pending may still be buffered, and folding past it is
+ *  what would strand its rids). An entry whose ops are empty is a no-op
+ *  (nothing to land).
+ *
+ *  Failure posture: a CAS refusal (EgressConcurrentWriteError) is the
+ *  DESIGNED benign signal (#9061/#8970 — a concurrent writer moved the seq;
+ *  the batch self-heals via the echo re-record) → warn and continue, the
+ *  fold proceeds and the carrier still lands above the in-flight floor
+ *  (#9555 — today's behavior, no regression). Anything else (corrupt log,
+ *  block-plane fault) rethrows: applyRanges marks it and surfaces a 500
+ *  (rule 0 — never swallowed).
+ */
+export function preFlushEgressPendingForFold(args: {
+    sessionId: string;
+    /** This request's deferred-batch handle (RewriteCtx.egressPendingHandle).
+     *  Absent on paths that build no reply — the session-list fallback
+     *  covers those. */
+    handle?: EgressPendingTurn;
+}): void {
+    const store = getStore()?.egressOpLogStore();
+    // Invariant: unreachable via bookEgressCompressFold — its no-flow skip
+    // (same store singleton) returned before the pre-flush call, so a fold
+    // reaching here always had a store. The guard stays for direct callers;
+    // a silent return here would only ever mean "no store, nothing to land".
+    if (!store) return;
+    const targets = args.handle !== undefined ? [args.handle] : listEgressPendingForSession(args.sessionId);
+    for (const pending of targets) {
+        if (pending.ops.length === 0) continue;
+        try {
+            appendEgressTurnBatch({
+                store,
+                sessionId: pending.sessionId,
+                ops: pending.ops,
+                baseSeq: pending.baseSeq,
+                nowMs: pending.nowMs,
+                prev: pending.prev,
+                ledger: pending.ledger,
+                nudgeJson: pending.nudgeJson,
+            });
+        } catch (err) {
+            if (err instanceof EgressConcurrentWriteError) {
+                // Symmetry note: NOT wrapped in egressPlaneGateOn() (unlike the
+                // analogous suppressions in handoff-response.ts finalizeStream/
+                // save) — harmless asymmetry: bookEgressCompressFold is only
+                // reachable on egress-authority sessions, so this catch can only
+                // run on the plane. The refusal itself is the designed benign
+                // signal (#9061/#8970 precedent), not a rule-0 swallow.
+                loggerLog("warn", `[${args.sessionId}] [egress-fold] #9756 pre-flush refused by the CAS guard — a concurrent writer moved the seq; the deferred batch self-heals via the next turn's echo re-record (${String(err)})`);
+                continue;
+            }
+            throw err;
+        }
+    }
+}
+
 /**
  * #9501: book a committed compress fold into the egress op-log — retire the
  * folded rids (D-run), land the fresh summary carrier (I), sync the block
@@ -157,6 +241,24 @@ export function bookEgressCompressFold(args: {
      *  gated off, so session.state stays PRE-fold and the two planes agree.
      *  Absent on direct drivers that manage their own commit. */
     unbookedState?: CompressionState;
+    /** #9740: set by the plugin-channel tool handler. The compress
+     *  call+result pair rides the client's resent history and its arguments
+     *  carry the summary (prune's #4311 exemption keys off exactly that),
+     *  so booking an acp_summary carrier row too would record the SAME
+     *  summary twice in the flow. The carrier I-ops are filtered out here;
+     *  the D-run, block ledger, and state commit are unchanged. Proxy-mode
+     *  folds (wire/loop/preflight — no flag) book carriers unconditionally:
+     *  there the tool call is ephemeral (never enters client history) or
+     *  absent entirely, and the carrier is the summary's only landing point
+     *  (#9556). */
+    skipCarrierBooking?: boolean;
+    /** #9756: this request's deferred egress-batch handle (the wire/loop/JSON
+     *  lanes plumb it from Prepared.egressPendingHandle via
+     *  RewriteCtx.egressPendingHandle). When present, the pre-flush below
+     *  lands exactly this turn's batch before the booking advances the seq.
+     *  Absent on paths that build no reply (tool-API / preflight) — the
+     *  pre-flush then covers every pending registered for the session. */
+    egressPendingHandle?: EgressPendingTurn;
 }): string {
     const { session } = args;
     let receiptText = args.receiptText;
@@ -206,19 +308,57 @@ export function bookEgressCompressFold(args: {
     const reasoningReclaimRids = foldReasoningReclaimRids(foldDelta.reasoningBlankRefs);
     // #9556: the acp_summary carrier row is the summary's ONLY landing
     // point for a pruned client — one that folds but never echoes the
-    // compress tool-call pair back. #9373 dropped it on the plugin channel
-    // on the theory that the summary always rides the echoed pair, but a
-    // pruned client echoes no pair, so dropping the carrier lost the summary
-    // entirely: the block lost its visibility signal, died, and the summary
-    // never reached the wire. Book the carrier unconditionally. The
-    // double-visibility concern (echoed pair AND carrier) is a RENDER-time
-    // problem, not a booking-time one: when the client DOES echo the pair
-    // with a real receipt, reconcile binds the block's compressCallId and
-    // prune's #4311 exemption suppresses the kernel anchor; the booked
-    // carrier row itself is dropped by rebuildMessages as an
-    // already-rendered copy. The D-run, U ops, and the block ledger were
-    // booked either way (#8887).
-    const foldInserted = foldDelta.inserted;
+    // compress tool-call pair back. A client that DOES echo the pair is
+    // served by the pair itself: reconcile binds the block's compressCallId
+    // and prune's #4311 exemption suppresses the kernel anchor, so the
+    // summary rides the call arguments and a booked carrier row is a second
+    // record of the same summary. #9740 (owner ruling 2026-12-30): the
+    // plugin channel — where the native compress call+result pair normally
+    // rides the client's resent history — books no carriers. The D-run,
+    // block ledger, and state commit are booked either way (#8887), and a
+    // later fold retires the compress call rows themselves (t2's D-run /
+    // hide-consumed #8312) — never a carrier. Every fold WITHOUT the flag
+    // keeps the unconditional booking — proxy wire/loop/relay folds (the
+    // call is ephemeral), preflight folds (no call exists at all, #470), and
+    // degraded plugin sessions (#2155 flips them to the wire lane): there
+    // the call is ephemeral or absent, and the carrier is the pruned
+    // client's only summary path. Accepted tradeoff
+    // (#9740): when a pruned PLUGIN client echoes nothing, the summary
+    // lands on the wire only while the proxy's capture of the compress
+    // response is still in the served view (issue7478's negative lane:
+    // the captured call is the sole carrier). An un-echoed capture has
+    // no ledger ref (it was never presented to the kernel), so it is
+    // not part of any fold's input and a fold's D-run cannot retire it
+    // (#9570: retirement only from declared deletedIds) — an ECHOED
+    // capture is what a later fold's D-run retires (hide-consumed
+    // #8312). Once the capture leaves the served view the summary is
+    // lost on the wire — the block ledger still retains it for
+    // decompress.
+    // Invariant (review B-3, hardening note): on this channel `inserted`
+    // carries carriers ONLY — the fold pipeline's sole non-carrier insertion
+    // source is remint's h_ content-hash renumbering
+    // (kernel/src/instance-reid.ts), and egressOpLogSource never admits h_
+    // ids — so the filter drops whole chains and cannot leave a survivor
+    // pointing at a filtered id. Should a future change admit non-carrier
+    // insertions here, their afterId must be rewired through the filtered
+    // carriers first; until then a dangling afterId stays a loud
+    // EgressIdentityFaultError rather than being silently spliced — a broken
+    // invariant should surface, not be absorbed.
+    const foldInserted = args.skipCarrierBooking === true
+        ? foldDelta.inserted.filter((ins) => !isFoldCarrierId(ins.message.id))
+        : foldDelta.inserted;
+    // #9756: land this turn's deferred egress batch BEFORE the booking
+    // advances the seq — the follow-up #9501's review tracked. Without it
+    // the res-done flush hits the CAS guard (the booking moved the seq),
+    // the batch is dropped, and the rid numbers the ingress leg already
+    // stamped (in the kernel's byRaw) never land while the carrier books
+    // above them → permanent holes in the flow's rid space (density
+    // gate check4). With it, the stamped rids land first and the carrier
+    // books above them with no skipped numbers. A CAS refusal here (a
+    // concurrent writer moved the seq) degrades to exactly the old
+    // behavior — warn + the floor below still keeps the carrier clear of
+    // the stamped numbers (#9029 trip avoided).
+    preFlushEgressPendingForFold({ sessionId: session.id, handle: args.egressPendingHandle });
     // #9555: the rid frontier the store knows is STALE mid-turn — this
     // turn's fresh rows were stamped by ingressEgressRows (ledgerSeq +
     // r<rid> id, the kernel's byRaw already carries their m<rid> refs)
@@ -230,8 +370,11 @@ export function bookEgressCompressFold(args: {
     // ingress leg has issued so far (on-plane, every byRaw value IS a
     // ledgerSeq stamp — client-id-keyed rows included), so its highest
     // index is the true minted frontier; the carrier lands above it.
-    // Conservative by construction (rids are never reused — a skipped
-    // number costs nothing).
+    // Since #9756 the pre-flush above usually lands those rids first, so
+    // the store frontier already equals this floor and NO number is
+    // skipped; the floor stays as the defense-in-depth for the CAS-
+    // refused case (a skipped number then costs density, never reuse —
+    // rids are never reused, so the carrier still can't collide).
     const inflightRidFloor = highestUsedIndex(foldDelta.state.messageRefs);
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level

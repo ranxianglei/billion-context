@@ -177,12 +177,15 @@ test("#7478: an opencode fold keyed on the host's real tool-call id sends its su
             assert.ok(call?.function.arguments.includes(MARKER), "the tool-call arguments were rewritten");
         });
 
-        await t.test("negative: same fold, but the host no longer resends the pair: the anchor stays as the only carrier", async () => {
+        // #9740: dropping the pair does NOT drop the summary from the wire —
+        // the proxy's captured compress call stays in the flow as the sole
+        // carrier (the kernel anchor stays suppressed: #4311 sees the call).
+        await t.test("negative: same fold, but the host no longer resends the pair: the captured compress call stays the only carrier (#9740)", async () => {
             const messages = await playHost("i7478-no-pair", { sessionID: "i7478-no-pair", id: CALL_ID }, false);
             const carriers = onTheWire(messages);
             assert.equal(carriers.length, 1, `expected the summary once, saw ${carriers.length}`);
-            assert.ok(carriers[0]!.includes(ANCHOR), `without the call on the wire the kernel anchor must carry the summary:\n${carriers[0]!.slice(0, 300)}`);
-            assert.ok(!messages.some((m) => Array.isArray(m.tool_calls)), "no compress call should be on the wire");
+            assert.ok(!carriers[0]!.includes(ANCHOR), `the kernel anchor must stay suppressed — the captured call carries the summary (#4311):\n${carriers[0]!.slice(0, 300)}`);
+            assert.ok(carriers[0]!.includes(`"id":"${CALL_ID}"`) && carriers[0]!.includes(MARKER), "the captured compress call is the carrier and carries the summary (#9740)");
         });
 
         await t.test("host forwards no id but resends the pair (a pre-#8072 opencode session): the legacy record is repaired, so the summary is sent once (#8082)", async () => {

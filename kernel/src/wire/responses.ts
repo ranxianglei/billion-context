@@ -11,6 +11,7 @@ import {
 import type { ConversationIdentity } from "./util.js";
 import { hashId } from "./util.js";
 import { parseDataUrl, type BiliMessage } from "./bili-message.js";
+import { sameWireGroup } from "./wire-group.js";
 
 export type ResponseContentPart =
   | { type: "input_text"; text: string; [key: string]: unknown }
@@ -1024,6 +1025,13 @@ export function coreToResponses(
   let userRun: CoreMessage[] = [];
   for (const message of messages) {
     if (message.role === "user") {
+      // #9746: unindexed rid GAP — the ledger deleted rows between two user
+      // cores from different wire messages; they emit as separate items.
+      const prev = userRun[userRun.length - 1];
+      if (prev && !sameWireGroup(prev, message)) {
+        flushUserRun(userRun);
+        userRun = [];
+      }
       userRun.push(message);
       continue;
     }

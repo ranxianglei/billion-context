@@ -95,15 +95,15 @@ test("issue #1547: non-streaming rewriter turns settle into the cache ledger", a
     const proxyPort = (proxy.address() as { port: number }).port;
     const sessionId = "issue-1547-nonstream";
     const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`;
-    const post = (): Promise<Response> =>
+    const post = (messages: unknown[]): Promise<Response> =>
         fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": sessionId },
-            body: JSON.stringify({ model: "gpt-test", stream: false, messages: [{ role: "user", content: "hello" }] }),
+            body: JSON.stringify({ model: "gpt-test", stream: false, messages }),
         });
 
     try {
-        const resp1 = await post();
+        const resp1 = await post([{ role: "user", content: "hello" }]);
         assert.equal(resp1.status, 200);
         const body1 = (await resp1.json()) as { choices?: { message?: { content?: string } }[] };
         // #9558: the egress plane prepends the res citation tag to the reply
@@ -140,7 +140,10 @@ test("issue #1547: non-streaming rewriter turns settle into the cache ledger", a
         assert.equal(repBody.reports?.length, 1);
         assert.ok((repBody.reports?.[0]?.report ?? "").length > 0);
 
-        const resp2 = await post();
+        // #9675/#9732: the full-history path is retired. Turn 2 keeps the proxy's turn-1 reply
+        // (stamps and all) and appends the new user turn, as a real host does; re-posting the
+        // same static body is a bootstrap against a non-empty ledger (500).
+        const resp2 = await post([{ role: "user", content: "hello" }, body1.choices?.[0]?.message, { role: "user", content: "hello again" }]);
         assert.equal(resp2.status, 200);
         const s2 = getSession(sessionId);
         assert.equal(s2.stats.lastInputTokens, 2000, "zero-total report must keep lastInputTokens (#793 parity)");

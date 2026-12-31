@@ -3005,6 +3005,9 @@ async function forwardCapturedInner(
         log: (msg: string) => log("info", `[${prepared.session.id}] ${msg}`),
         debug: opts.debug,
         lastNudge: prepared.nudge,
+        // #9756: the turn's deferred egress batch — the fold booking
+        // pre-flushes it before advancing the seq (rid-density fix).
+        egressPendingHandle: prepared.egressPendingHandle,
     };
     if (prepared.stream) {
         // #2346: intrinsic runaway-enumeration terminator for the streamed response —
@@ -3148,7 +3151,7 @@ async function forwardCapturedInner(
             const loopBillingUpstream = route?.rewrittenUrl ?? (/^https?:\/\//i.test(req.url ?? "") ? req.url ?? undefined : opts.upstream);
             const loop = runCompressLoop(
                 responseBody,
-                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: (prepared.judgeBaseline ?? prepared.originalMessages) as CoreMessage[], session: prepared.session, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
+                { core, config, messages: prepared.processedMessages.length > 0 ? prepared.processedMessages : prepared.originalMessages, compressMessages: (prepared.judgeBaseline ?? prepared.originalMessages) as CoreMessage[], session: prepared.session, egressPendingHandle: prepared.egressPendingHandle, reply, log: ctx.log, proxyUrl, skippedProxy, upstreamOrigin: targetOrigin, protocol: prepared.protocol, textProtocol, debug: opts.debug, refreshFolded, separatorSlots: () => loopSeparatorSlots, visibilityMarkers, dumpSse: loopDumpDir ? (name, stream) => dumpStreamToFile(stream, loopDumpDir, name) : undefined, imageLearn: { host: upstreamHost(loopBillingUpstream), fp: `${imageBillingFor(opts, loopBillingUpstream)}:${imageTokenCapFor(opts, loopBillingUpstream)}` } },
                 parsedReq,
                 // #3280: egress goes out enveloped via wireTransform, so every
                 // round-2+ response comes back enveloped too — unwrap at the loop's

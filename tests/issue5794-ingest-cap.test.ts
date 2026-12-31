@@ -197,6 +197,11 @@ test("e2e #5794 image doctrine: an over-band body carrying images is NOT refused
     // (governed by the slot budget / receive cap / lane shed), while an
     // over-band TEXT body is refused before the sweep.
     const { ctx, calls, close } = await setup(1_000_000);
+    // Fresh session id (#9732): the egress ledger persists on disk across the
+    // file's tests, and the control test above booked rows under the shared
+    // "s-count-ingest" id — a first-turn image body must probe a LEGITIMATE
+    // bootstrap against an empty ledger, not a retired full-history resend.
+    ctx.headers["x-acp-session"] = "s-image-doctrine-ingest";
     try {
         const b64 = Buffer.alloc(600 * 1024, 1).toString("base64"); // ~800 KB each
         const r = await fetch(ctx.url, {
