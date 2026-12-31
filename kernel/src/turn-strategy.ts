@@ -58,7 +58,7 @@ import type {
   RecommendStrategy,
 } from "./recommend-strategy.js";
 
-/** Empty proposal — nothing turn-aligned to recommend (turnAligned off / no anchors). */
+/** Empty proposal — nothing turn-aligned to recommend (turnAligned off). */
 function emptyProposal(): RecommendProposal {
   const contextRanges: ContextRanges = { compressible: [], protected: [] };
   return { ranges: [], contextRanges, mergedUnits: [] };
@@ -72,6 +72,14 @@ export class TurnStrategy implements RecommendStrategy {
     const state = input.state;
     const config = input.config;
     const countTokens = input.countTokens;
+
+    // turnAligned=false opts out to the legacy strategy. The caller's
+    // selection gate (compress.ts) already requires turnAligned, but keeping
+    // the promise here makes "false opts out" true at the strategy level too
+    // (defense-in-depth): without this guard a no-anchor view with turnAligned
+    // off would fall into the synthetic-turn path below and recommend the
+    // whole view, breaking the contract documented at the call site.
+    if (config.turnAligned !== true) return emptyProposal();
 
     // Turn classification.
     const covered = coveredMessageIds(state);
@@ -132,7 +140,7 @@ export class TurnStrategy implements RecommendStrategy {
       // pressure/span logic below reclaims it; buildSpanRanges splits at
       // covered/dead holes, so an already-folded block is never straddled.
       let tokens = 0;
-      for (const m of messages) tokens += countMessageTokens(m, countTokens);
+      for (const m of messages) if (m) tokens += countMessageTokens(m, countTokens);
       if (messages.length > 0)
         turns.push({ start: 0, end: messages.length - 1, tokens });
     } else {
