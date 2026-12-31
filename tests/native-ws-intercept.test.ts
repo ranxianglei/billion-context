@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { liveStateSlotEffect, type NativeInterceptState } from "../src/agent/native-intercept.ts";
+import { lastConversationDispatch, liveStateSlotEffect, recordConversationDispatch, _resetConversationDispatchForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
 import { _resetForTest, codexResponsesWsTarget, installNativeWebSocketIntercept, nativeWebSocketInterceptInstalled, rewriteCodexResponsesWsUrl } from "../src/agent/native-ws-intercept.ts";
 
 // Same @types/node quirk as in src: the listener callback type is not global.
@@ -94,6 +94,7 @@ function WsCtor<T>(): new (...args: unknown[]) => T {
 async function withPatchedGlobal<T>(fn: () => Promise<T>): Promise<T> {
     const saved = savedDescriptor();
     _resetForTest();
+    _resetConversationDispatchForTest();
     if (saved !== undefined) Object.defineProperty(globalThis, "WebSocket", saved);
     FakeWs.instances.length = 0;
     setGlobal(FakeWs);
@@ -101,6 +102,7 @@ async function withPatchedGlobal<T>(fn: () => Promise<T>): Promise<T> {
         return await fn();
     } finally {
         _resetForTest();
+        _resetConversationDispatchForTest();
         if (saved !== undefined) Object.defineProperty(globalThis, "WebSocket", saved);
     }
 }
@@ -908,6 +910,209 @@ test("real native WebSocket refuses stale model metadata with a valid client clo
         _resetForTest();
         if (saved !== undefined) Object.defineProperty(globalThis, "WebSocket", saved);
     }
+});
+
+// ——— Conversation dispatch tracking (Codex Responses WS) —————————————————————
+
+test("WS conversation dispatch: sync proxied rewrite flips bypassed → proxied, and cached open socket refreshes only on OPEN response.create frames (#3617)", async () => {
+    await withPatchedGlobal(async () => {
+        const sid = "ws-sync-dispatch";
+        const state: NativeInterceptState = { origin: ORIGIN, ready: Promise.resolve(ORIGIN) };
+        installNativeWebSocketIntercept(state);
+
+        // Seed bypassed dispatch (e.g. an earlier unrouted HTTP call).
+        recordConversationDispatch(sid, "bypassed");
+        assert.equal(lastConversationDispatch(sid), "bypassed");
+
+        // Sync proxied WS rewrite immediately flips bypassed → proxied (mixed-case header).
+        const ws = new (WsCtor<FakeWs>())(UPSTREAM_WS, { headers: { "X-Bili-Plugin-Conversation": sid } });
+        assert.equal(ws.url, REWRITTEN);
+        assert.equal(lastConversationDispatch(sid), "proxied", "sync proxied WS rewrite flips bypassed → proxied");
+
+        // Subsequent HTTP bypassed flip on the same sid while the WS stays cached.
+        recordConversationDispatch(sid, "bypassed");
+
+        // Negative (#3617): sending while socket is not OPEN (readyState !== 1) does not refresh dispatch.
+        ws.readyState = FakeWs.CONNECTING;
+        ws.send(JSON.stringify({ type: "response.create", input: [] }));
+        assert.equal(lastConversationDispatch(sid), "bypassed", "non-OPEN send must not flip bypassed → proxied");
+
+        ws.readyState = FakeWs.OPEN;
+        // Negative (#3617): non-response.create frames (other event types, malformed JSON, binary) stay bypassed.
+        ws.send(JSON.stringify({ type: "response.cancel" }));
+        ws.send("{not-valid-json");
+        ws.send(new Uint8Array([1, 2, 3]));
+        assert.equal(lastConversationDispatch(sid), "bypassed", "non-response.create frames must not flip bypassed → proxied");
+
+        // Positive: OPEN response.create frame refreshes dispatch back to proxied.
+        ws.send(JSON.stringify({ type: "response.create", input: [] }));
+        assert.equal(lastConversationDispatch(sid), "proxied", "OPEN response.create on cached proxied socket flips bypassed → proxied");
+
+        // Negative (#3617): non-model WS passthrough never flips bypassed → proxied.
+        const sidOther = "ws-non-model-dispatch";
+        recordConversationDispatch(sidOther, "bypassed");
+        const nonModel = new (WsCtor<FakeWs>())("wss://example.com/devtools", { headers: { "x-bili-plugin-conversation": sidOther } });
+        nonModel.readyState = FakeWs.OPEN;
+        nonModel.send(JSON.stringify({ type: "response.create", input: [] }));
+        assert.equal(lastConversationDispatch(sidOther), "bypassed", "non-model WS leaves dispatch untouched");
+    });
+});
+
+test("WS conversation dispatch: deferred hookless rewrite records proxied + tracks frames, and deferred direct degrade records bypassed (#3617)", async () => {
+    await withPatchedGlobal(async () => {
+        // 1. Deferred proxied rewrite (without hooksArmed).
+        const sidProxied = "ws-deferred-hookless-proxied";
+        const stateProxied = pendingState();
+        installNativeWebSocketIntercept(stateProxied);
+        recordConversationDispatch(sidProxied, "bypassed");
+        const wsProxied = new (WsCtor<FakeWs>())(UPSTREAM_WS, { headers: { "x-bili-plugin-conversation": sidProxied } });
+        assert.equal(lastConversationDispatch(sidProxied), "bypassed", "unsettled deferred WS has not flipped dispatch yet");
+        stateProxied.readyResolve(ORIGIN);
+        await tick();
+        await tick();
+        const realProxied = FakeWs.instances[0]!;
+        assert.equal(realProxied.url, REWRITTEN);
+        assert.equal(lastConversationDispatch(sidProxied), "proxied", "settled deferred hookless WS records proxied");
+
+        // Verify trackProxiedSocket was attached on the deferred hookless socket.
+        recordConversationDispatch(sidProxied, "bypassed");
+        realProxied.readyState = FakeWs.OPEN;
+        wsProxied.send(JSON.stringify({ type: "ping" }));
+        assert.equal(lastConversationDispatch(sidProxied), "bypassed", "non-create frame on deferred hookless socket stays bypassed");
+        wsProxied.send(JSON.stringify({ type: "response.create", input: [] }));
+        assert.equal(lastConversationDispatch(sidProxied), "proxied", "response.create on deferred hookless socket refreshes proxied");
+
+        // 2. Deferred direct degrade (settled === undefined, without hooksArmed).
+        const sidDirect = "ws-deferred-direct-degrade";
+        const stateDirect = pendingState();
+        installNativeWebSocketIntercept(stateDirect);
+        recordConversationDispatch(sidDirect, "proxied");
+        const wsDirect = new (WsCtor<FakeWs>())(UPSTREAM_WS, { headers: { "x-bili-plugin-conversation": sidDirect } });
+        stateDirect.readyResolve(undefined);
+        await tick();
+        await tick();
+        const realDirect = FakeWs.instances[1]!;
+        assert.equal(realDirect.url, UPSTREAM_WS);
+        assert.equal(lastConversationDispatch(sidDirect), "bypassed", "deferred direct degrade (settled === undefined) records bypassed");
+
+        // Negative (#3617): degraded direct socket is NOT wrapped in trackProxiedSocket.
+        realDirect.readyState = FakeWs.OPEN;
+        wsDirect.send(JSON.stringify({ type: "response.create", input: [] }));
+        assert.equal(lastConversationDispatch(sidDirect), "bypassed", "response.create on degraded direct socket must stay bypassed");
+
+        // 3. Deferred direct degrade WITH hooksArmed (gate approves, origin settles undefined).
+        const sidHookDirect = "ws-deferred-hooked-direct-degrade";
+        const stateHookDirect = pendingState();
+        stateHookDirect.takeoverGate = async () => true;
+        stateHookDirect.headersFor = () => ({ "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sidHookDirect });
+        installNativeWebSocketIntercept(stateHookDirect);
+        recordConversationDispatch(sidHookDirect, "proxied");
+        new (WsCtor<FakeWs>())(UPSTREAM_WS, { headers: { "x-bili-plugin-conversation": sidHookDirect } });
+        stateHookDirect.readyResolve(undefined);
+        await tick();
+        await tick();
+        await tick();
+        const realHookDirect = FakeWs.instances[2]!;
+        assert.equal(realHookDirect.url, UPSTREAM_WS);
+        assert.equal(lastConversationDispatch(sidHookDirect), "bypassed", "hooked deferred direct degrade records bypassed");
+    });
+});
+
+test("WS conversation dispatch: deferred hooked rewrite (prepareWsFrames) records proxied, refreshes on accepted response.create, and refuses stale/gated frames without flipping bypassed (#3617)", async () => {
+    await withPatchedGlobal(async () => {
+        const sid = "ws-hooked-dispatch";
+        let model = "model-a";
+        let allowGate = true;
+        const state = dshState({
+            takeoverGate: async () => allowGate,
+            headersFor: () => ({ "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid, "x-bili-model": model }),
+        });
+        installNativeWebSocketIntercept(state);
+        recordConversationDispatch(sid, "bypassed");
+
+        const ws = new (WsCtor<FakeWs>())(UPSTREAM_WS, {});
+        await tick();
+        await tick();
+        await tick();
+        const real = FakeWs.instances[0]!;
+        assert.equal(real.url, REWRITTEN);
+        assert.equal(lastConversationDispatch(sid), "proxied", "deferred hooked WS rewrite records proxied");
+
+        // Interleaved HTTP bypassed flip while hooked WS remains open.
+        recordConversationDispatch(sid, "bypassed");
+        real.readyState = FakeWs.OPEN;
+
+        // Negative (#3617): non-response.create frames pass through without flipping bypassed → proxied.
+        ws.send(JSON.stringify({ type: "response.cancel" }));
+        ws.send("{malformed");
+        ws.send(new Uint8Array([9, 8]));
+        await tick();
+        assert.equal(real.sent.length, 3);
+        assert.equal(lastConversationDispatch(sid), "bypassed", "non-response.create frames in prepareWsFrames do not flip bypassed → proxied");
+
+        // Positive: accepted response.create flips bypassed → proxied.
+        const createFrame = JSON.stringify({ type: "response.create", model, input: [] });
+        ws.send(createFrame);
+        await tick();
+        await tick();
+        assert.equal(real.sent.length, 4);
+        assert.equal(lastConversationDispatch(sid), "proxied", "accepted response.create in prepareWsFrames refreshes proxied");
+
+        // Negative (#3617): frame refused by takeoverGate must NOT flip bypassed → proxied.
+        recordConversationDispatch(sid, "bypassed");
+        allowGate = false;
+        ws.send(createFrame);
+        await tick();
+        await tick();
+        assert.equal(real.sent.length, 4, "refused frame not sent");
+        assert.equal(real.closed, true);
+        assert.equal(lastConversationDispatch(sid), "bypassed", "gate-refused response.create must not flip bypassed → proxied");
+
+        // Negative (#3617): frame refused by model/identity change must NOT flip bypassed → proxied.
+        const sidModel = "ws-hooked-refused-model";
+        allowGate = true;
+        model = "model-a";
+        installNativeWebSocketIntercept(dshState({
+            headersFor: () => ({ "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sidModel, "x-bili-model": model }),
+        }));
+        const wsModel = new (WsCtor<FakeWs>())(UPSTREAM_WS, {});
+        await tick();
+        await tick();
+        await tick();
+        const realModel = FakeWs.instances[1]!;
+        assert.equal(lastConversationDispatch(sidModel), "proxied");
+        recordConversationDispatch(sidModel, "bypassed");
+        realModel.readyState = FakeWs.OPEN;
+        model = "model-b";
+        wsModel.send(JSON.stringify({ type: "response.create", input: [] }));
+        await tick();
+        await tick();
+        assert.equal(realModel.sent.length, 0);
+        assert.equal(realModel.closed, true);
+        assert.equal(lastConversationDispatch(sidModel), "bypassed", "identity-refused response.create must not flip bypassed → proxied");
+
+        // Negative (#3617): frame refused by origin change must NOT flip bypassed → proxied.
+        const sidOrigin = "ws-hooked-refused-origin";
+        const originState = dshState({
+            headersFor: () => ({ "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sidOrigin }),
+        });
+        installNativeWebSocketIntercept(originState);
+        const wsOrigin = new (WsCtor<FakeWs>())(UPSTREAM_WS, {});
+        await tick();
+        await tick();
+        await tick();
+        const realOrigin = FakeWs.instances[2]!;
+        assert.equal(lastConversationDispatch(sidOrigin), "proxied");
+        recordConversationDispatch(sidOrigin, "bypassed");
+        realOrigin.readyState = FakeWs.OPEN;
+        originState.origin = "http://127.0.0.1:9999";
+        wsOrigin.send(JSON.stringify({ type: "response.create", input: [] }));
+        await tick();
+        await tick();
+        assert.equal(realOrigin.sent.length, 0);
+        assert.equal(realOrigin.closed, true);
+        assert.equal(lastConversationDispatch(sidOrigin), "bypassed", "origin-refused response.create must not flip bypassed → proxied");
+    });
 });
 
 // ——— Reset —————————————————————————————————————————————————————————————————————

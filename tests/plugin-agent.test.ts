@@ -38,7 +38,8 @@ process.on("exit", () => {
 
 import { proxyBaseFromUrl, proxyBaseFromEnv, detectProxyBase, fetchManifest, forwardTool, fetchStatus, destinationRoutedThroughProxy } from "../src/agent/shared.ts";
 import { wrapCacheReport, wrapRuleReport } from "../src/acp-panel.ts";
-import biliPlugin, { createBiliPlugin } from "../src/agent/pi.ts";
+import biliPlugin, { createBiliPlugin, piDeclaredWindowForDirect, _resetPiDeclaredWindowForTest } from "../src/agent/pi.ts";
+import { installNativeFetchIntercept, lastConversationDispatch, _resetConversationDispatchForTest, _resetForTest, type NativeInterceptState } from "../src/agent/native-intercept.ts";
 import ompPlugin from "../src/agent/omp.ts";
 import { pluginInstall, pluginRemove, pluginStatusAll, PLUGIN_AGENTS, selfPackageRoot, pickPluginKey, detectOpencodeMajor, piEntryFor, PI_NPM_ENTRY, isPiEntry, claudeNativeInstalled } from "../src/plugin-install.ts";
 import { resolveProxyOrigin, forwardTool as mcpForwardTool } from "../src/mcp.ts";
@@ -2982,5 +2983,969 @@ test("before_agent_start awaits tool registration so Turn 1 system prompt includ
         });
     } finally {
         await proxy.close();
+    }
+});
+
+test("unproxied Pi wire APIs (google-interactions, bedrock-converse-stream, pi-messages): never cancel compaction, skip header/payload stamping, still record piDeclaredWindow (#3617 positive + negative)", async () => {
+    const knownProxy = await startFakeProxy({ statusOk: true });
+    const anchor = `\x3cbili-anchor rid="42"\x3e\x3c/bili-anchor\x3e`;
+    const unproxiedRoutes = [
+        { api: "google-interactions", provider: "google", baseUrl: "https://generativelanguage.googleapis.com/v1beta", window: 1_048_576 },
+        { api: "bedrock-converse-stream", provider: "amazon-bedrock", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com", window: 200_000 },
+        { api: "pi-messages", provider: "pi", baseUrl: "https://api.pi.dev/v1", window: 512_000 },
+    ] as const;
+
+    const branch = [
+        { type: "message", id: "u1", message: { role: "user", content: "first" } },
+        { type: "message", id: "a2", message: { role: "assistant", content: "booked" } },
+        { type: "message", id: "u3", message: { role: "user", content: "second" } },
+    ];
+    const anchoredChatPayload = {
+        model: "test-model",
+        messages: [
+            { role: "user", content: "first" },
+            { role: "assistant", content: `booked ${anchor}` },
+            { role: "user", content: "second" },
+        ],
+    };
+
+    try {
+        await withEnv({
+            BILLION_CONTEXT_PROXY: knownProxy.origin,
+            BILI_ROLLOUT_EGRESS_PLANE: "1",
+            BILI_MITM_HOSTS: undefined,
+        }, async () => {
+            // Positive direction: each unproxied API without an explicit /bili/ proxy baseUrl.
+            for (const route of unproxiedRoutes) {
+                _resetPiDeclaredWindowForTest();
+                _resetConversationDispatchForTest();
+                const sid = `sess-unproxied-${route.api}`;
+                const pi = makeFakePi();
+                createBiliPlugin("pi")(pi as never);
+                const ctx = {
+                    sessionManager: { getSessionId: () => sid, getBranch: () => branch },
+                    model: { id: "m-direct", provider: route.provider, api: route.api, baseUrl: route.baseUrl, contextWindow: route.window },
+                    cwd: "/tmp",
+                };
+                await pi.events.get("session_start")!({}, ctx);
+                await waitForTools(pi, 2);
+
+                // before_provider_headers MUST record piDeclaredWindow (#4894/#5025)
+                // and MUST NOT stamp x-bili-plugin* headers or mark carried.
+                const headers: Record<string, string> = {};
+                await pi.events.get("before_provider_headers")!({ headers }, ctx);
+                assert.equal(piDeclaredWindowForDirect(), route.window, `${route.api}: piDeclaredWindow still recorded`);
+                assert.deepEqual(headers, {}, `${route.api}: no x-bili-plugin* headers stamped on unproxied API`);
+
+                // before_provider_request MUST return undefined (no biliMsgIds, no truncation).
+                const reqOut = await pi.events.get("before_provider_request")!({ payload: anchoredChatPayload }, ctx);
+                assert.equal(reqOut, undefined, `${route.api}: pi before_provider_request leaves payload untouched`);
+
+                // omp before_provider_request MUST also return undefined (no prompt_cache_key).
+                const omp = makeFakePi();
+                createBiliPlugin("omp")(omp as never);
+                const ompOut = await omp.events.get("before_provider_request")!({ payload: anchoredChatPayload }, ctx);
+                assert.equal(ompOut, undefined, `${route.api}: omp before_provider_request leaves payload untouched`);
+
+                // session_before_compact MUST return undefined for both threshold and overflow,
+                // even though BILLION_CONTEXT_PROXY is set and /__bili/plugin/status returns 200 OK.
+                const compact = pi.events.get("session_before_compact")!;
+                assert.equal(await compact({ reason: "threshold" }, ctx), undefined, `${route.api}: threshold must not cancel`);
+                assert.equal(await compact({ reason: "overflow" }, ctx), undefined, `${route.api}: overflow must not cancel`);
+            }
+
+            // Mid-session /model switch: proxied turn (stamps carriedSids + truncateOk=true),
+            // then switch to an unproxied API in the SAME session.
+            {
+                _resetPiDeclaredWindowForTest();
+                _resetConversationDispatchForTest();
+                const sid = "sess-switch-to-unproxied";
+                const pi = makeFakePi();
+                createBiliPlugin("pi")(pi as never);
+                const proxiedCtx = {
+                    sessionManager: { getSessionId: () => sid, getBranch: () => branch },
+                    model: { id: "claude-x", provider: "anthropic", api: "anthropic-messages", baseUrl: `${knownProxy.origin}/bili/https://api.anthropic.com/v1`, contextWindow: 200_000 },
+                    cwd: "/tmp",
+                };
+                await pi.events.get("session_start")!({}, proxiedCtx);
+                await waitForTools(pi, 2);
+                const h1: Record<string, string> = {};
+                await pi.events.get("before_provider_headers")!({ headers: h1 }, proxiedCtx);
+                assert.equal(h1["x-bili-plugin-conversation"], sid);
+                assert.deepEqual(await pi.events.get("session_before_compact")!({ reason: "threshold" }, proxiedCtx), { cancel: true });
+
+                const switchedCtx = {
+                    sessionManager: { getSessionId: () => sid, getBranch: () => branch },
+                    model: { id: "gemini-int", provider: "google", api: "google-interactions", baseUrl: "https://generativelanguage.googleapis.com/v1beta", contextWindow: 1_048_576 },
+                    cwd: "/tmp",
+                };
+                const h2: Record<string, string> = {};
+                await pi.events.get("before_provider_headers")!({ headers: h2 }, switchedCtx);
+                assert.equal(piDeclaredWindowForDirect(), 1_048_576, "switched unproxied model updates piDeclaredWindow");
+                assert.deepEqual(h2, {}, "switched unproxied model stamps no x-bili-plugin* headers");
+                assert.equal(
+                    await pi.events.get("before_provider_request")!({ payload: anchoredChatPayload }, switchedCtx),
+                    undefined,
+                    "switched unproxied model leaves payload untouched (no leaked truncateOk)",
+                );
+                assert.equal(
+                    await pi.events.get("session_before_compact")!({ reason: "threshold" }, switchedCtx),
+                    undefined,
+                    "switched unproxied model vetoes stale carriedSids on threshold",
+                );
+                assert.equal(
+                    await pi.events.get("session_before_compact")!({ reason: "overflow" }, switchedCtx),
+                    undefined,
+                    "switched unproxied model vetoes stale carriedSids on overflow",
+                );
+            }
+
+            // Unsupported wire APIs stay unowned even with explicit /bili/-wrapped baseUrl (Fix 1:
+            // bili has no wire codec for google-interactions / bedrock-converse-stream / pi-messages).
+            for (const route of unproxiedRoutes) {
+                _resetPiDeclaredWindowForTest();
+                _resetConversationDispatchForTest();
+                const sid = `sess-wrapped-${route.api}`;
+                const pi = makeFakePi();
+                createBiliPlugin("pi")(pi as never);
+                const wrappedBase = `${knownProxy.origin}/bili/${route.baseUrl}`;
+                assert.equal(destinationRoutedThroughProxy(wrappedBase), true, "precondition: /bili/-wrapped baseUrl is proxy-routed");
+                const ctx = {
+                    sessionManager: { getSessionId: () => sid, getBranch: () => branch },
+                    model: { id: "m-wrapped", provider: route.provider, api: route.api, baseUrl: wrappedBase, contextWindow: route.window },
+                    cwd: "/tmp",
+                };
+                await pi.events.get("session_start")!({}, ctx);
+                await waitForTools(pi, 2);
+                const headers: Record<string, string> = {};
+                await pi.events.get("before_provider_headers")!({ headers }, ctx);
+                assert.equal(piDeclaredWindowForDirect(), route.window, `${route.api} with /bili/ baseUrl still records piDeclaredWindow`);
+                assert.deepEqual(headers, {}, `${route.api} with /bili/ baseUrl skips x-bili-plugin* header stamping`);
+                assert.equal(
+                    await pi.events.get("before_provider_request")!({ payload: anchoredChatPayload }, ctx),
+                    undefined,
+                    `${route.api} with /bili/ baseUrl skips pi payload mutation`,
+                );
+                const omp = makeFakePi();
+                createBiliPlugin("omp")(omp as never);
+                assert.equal(
+                    await omp.events.get("before_provider_request")!({ payload: anchoredChatPayload }, ctx),
+                    undefined,
+                    `${route.api} with /bili/ baseUrl skips omp payload mutation`,
+                );
+                const compact = pi.events.get("session_before_compact")!;
+                assert.equal(await compact({ reason: "threshold" }, ctx), undefined, `${route.api} with /bili/ baseUrl still vetoes threshold`);
+                assert.equal(await compact({ reason: "overflow" }, ctx), undefined, `${route.api} with /bili/ baseUrl still vetoes overflow`);
+            }
+
+            // Unsupported wire APIs stay unowned even when BILI_MITM_HOSTS routes their hosts through bili (Fix 1).
+            await withEnv({
+                BILI_MITM_HOSTS: "generativelanguage.googleapis.com,bedrock-runtime.us-east-1.amazonaws.com,api.pi.dev",
+            }, async () => {
+                for (const route of unproxiedRoutes) {
+                    _resetPiDeclaredWindowForTest();
+                    _resetConversationDispatchForTest();
+                    assert.equal(destinationRoutedThroughProxy(route.baseUrl), true, `precondition: ${route.api} host is MITM-routed`);
+                    const sid = `sess-mitm-${route.api}`;
+                    const pi = makeFakePi();
+                    createBiliPlugin("pi")(pi as never);
+                    const ctx = {
+                        sessionManager: { getSessionId: () => sid, getBranch: () => branch },
+                        model: { id: "m-mitm", provider: route.provider, api: route.api, baseUrl: route.baseUrl, contextWindow: route.window },
+                        cwd: "/tmp",
+                    };
+                    await pi.events.get("session_start")!({}, ctx);
+                    await waitForTools(pi, 2);
+                    const headers: Record<string, string> = {};
+                    await pi.events.get("before_provider_headers")!({ headers }, ctx);
+                    assert.equal(piDeclaredWindowForDirect(), route.window, `${route.api} under BILI_MITM_HOSTS still records piDeclaredWindow`);
+                    assert.deepEqual(headers, {}, `${route.api} under BILI_MITM_HOSTS stamps no headers`);
+                    assert.equal(
+                        await pi.events.get("before_provider_request")!({ payload: anchoredChatPayload }, ctx),
+                        undefined,
+                        `${route.api} under BILI_MITM_HOSTS skips pi payload mutation`,
+                    );
+                    const omp = makeFakePi();
+                    createBiliPlugin("omp")(omp as never);
+                    assert.equal(
+                        await omp.events.get("before_provider_request")!({ payload: anchoredChatPayload }, ctx),
+                        undefined,
+                        `${route.api} under BILI_MITM_HOSTS skips omp payload mutation`,
+                    );
+                    const compact = pi.events.get("session_before_compact")!;
+                    assert.equal(await compact({ reason: "threshold" }, ctx), undefined, `${route.api} under BILI_MITM_HOSTS vetoes threshold`);
+                    assert.equal(await compact({ reason: "overflow" }, ctx), undefined, `${route.api} under BILI_MITM_HOSTS vetoes overflow`);
+                }
+
+                // Negative (#3617): supported google-generative-ai on the SAME MITM host keeps proxy-owned behavior.
+                _resetPiDeclaredWindowForTest();
+                _resetConversationDispatchForTest();
+                const sidGen = "sess-mitm-google-gen";
+                const piGen = makeFakePi();
+                createBiliPlugin("pi")(piGen as never);
+                const genCtx = {
+                    sessionManager: { getSessionId: () => sidGen, getBranch: () => branch },
+                    model: { id: "gemini-2.5-pro", provider: "google", api: "google-generative-ai", baseUrl: "https://generativelanguage.googleapis.com/v1beta", contextWindow: 1_048_576 },
+                    cwd: "/tmp",
+                };
+                await piGen.events.get("session_start")!({}, genCtx);
+                await waitForTools(piGen, 2);
+                const genHeaders: Record<string, string> = {};
+                await piGen.events.get("before_provider_headers")!({ headers: genHeaders }, genCtx);
+                assert.equal(genHeaders["x-bili-plugin"], "pi", "google-generative-ai under BILI_MITM_HOSTS still stamps plugin header");
+                assert.equal(genHeaders["x-bili-plugin-conversation"], sidGen);
+                assert.deepEqual(await piGen.events.get("session_before_compact")!({ reason: "threshold" }, genCtx), { cancel: true }, "google-generative-ai under BILI_MITM_HOSTS keeps cancel:true");
+                assert.deepEqual(await piGen.events.get("session_before_compact")!({ reason: "overflow" }, genCtx), { cancel: true });
+            });
+
+            // Negative assertion (#3617): supported HTTP APIs and omitted api keep proxy-owned behavior.
+            const supportedApis: Array<string | undefined> = [
+                "openai-completions",
+                "anthropic-messages",
+                "openai-responses",
+                "google-generative-ai",
+                undefined,
+            ];
+            for (const api of supportedApis) {
+                _resetPiDeclaredWindowForTest();
+                _resetConversationDispatchForTest();
+                const label = api ?? "omitted";
+                const sid = `sess-supported-${label}`;
+                const pi = makeFakePi();
+                createBiliPlugin("pi")(pi as never);
+                const ctx = {
+                    sessionManager: { getSessionId: () => sid },
+                    model: {
+                        id: "m-http",
+                        provider: "provider-http",
+                        ...(api !== undefined ? { api } : {}),
+                        baseUrl: "https://api.example.com/v1",
+                        contextWindow: 200_000,
+                    },
+                    cwd: "/tmp",
+                };
+                await pi.events.get("session_start")!({}, ctx);
+                await waitForTools(pi, 2);
+                const headers: Record<string, string> = {};
+                await pi.events.get("before_provider_headers")!({ headers }, ctx);
+                assert.equal(headers["x-bili-plugin"], "pi", `${label}: stamps plugin header`);
+                assert.equal(headers["x-bili-plugin-conversation"], sid);
+                const compact = pi.events.get("session_before_compact")!;
+                assert.deepEqual(await compact({ reason: "threshold" }, ctx), { cancel: true }, `${label}: threshold still cancels`);
+                assert.deepEqual(await compact({ reason: "overflow" }, ctx), { cancel: true }, `${label}: overflow still cancels`);
+            }
+        });
+    } finally {
+        _resetPiDeclaredWindowForTest();
+        _resetConversationDispatchForTest();
+        await knownProxy.close();
+    }
+});
+
+test("virtual router (pi-virtual) mixed proxied failover + unproxied primary turns: ownsCompaction positive + negative matrix (#3617)", async () => {
+    const knownProxy = await startFakeProxy({ statusOk: true });
+    const assistantEntry = (opts: { provider: string; model: string; api?: string; stopReason?: string }) => ({
+        type: "message",
+        message: {
+            role: "assistant",
+            content: [],
+            ...(opts.api !== undefined ? { api: opts.api } : {}),
+            provider: opts.provider,
+            model: opts.model,
+            stopReason: opts.stopReason ?? "stop",
+            usage: {},
+            timestamp: Date.now(),
+        },
+    });
+    const virtualCtx = (sid: string, branch: unknown, registry?: { find?: (p: string, m: string) => { baseUrl?: unknown; api?: unknown } | undefined }) => ({
+        sessionManager: { getSessionId: () => sid, getBranch: () => branch },
+        model: { contextWindow: 1_000_000, baseUrl: "", provider: "router", id: "gemini-router", api: "pi-virtual" },
+        ...(registry !== undefined ? { modelRegistry: registry } : {}),
+        cwd: "/tmp",
+    });
+
+    // Helper: create a Pi instance whose sid is BOTH locally carried (carriedSids via
+    // an earlier proxied failover turn) AND remotely confirmed (knownProxy statusOk:true).
+    const makeCarriedVirtualPi = async (sid: string, initialBranch: unknown, registry?: { find?: (p: string, m: string) => { baseUrl?: unknown; api?: unknown } | undefined }): Promise<FakePi> => {
+        const pi = makeFakePi();
+        createBiliPlugin("pi")(pi as never);
+        const initCtx = virtualCtx(sid, initialBranch, registry);
+        await pi.events.get("session_start")!({}, initCtx);
+        await waitForTools(pi, 2);
+        const headers: Record<string, string> = {};
+        await pi.events.get("before_provider_headers")!({ headers }, initCtx);
+        assert.equal(headers["x-bili-plugin-conversation"], sid, "precondition: earlier failover turn marked sid carried");
+        return pi;
+    };
+
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: knownProxy.origin, BILI_NON_HTTP_PROVIDERS: undefined, BILI_PROVIDER_REWRITES: undefined }, async () => {
+            const proxiedTurn = assistantEntry({ provider: "magpie", model: "gpt-4o", api: "openai-completions" });
+            const interactionsTurnWithApi = assistantEntry({ provider: "google", model: "gemini-2.5-pro", api: "google-interactions" });
+            const interactionsTurnNoApi = assistantEntry({ provider: "google", model: "gemini-2.5-pro" });
+            const bridgeTurn = assistantEntry({ provider: "claude-bridge", model: "claude-opus", api: "anthropic-messages" });
+
+            const mixedRegistry = {
+                find: (provider: string, modelId: string) => {
+                    if (provider === "magpie" && modelId === "gpt-4o") return { api: "openai-completions", baseUrl: "https://magpie.example.com/v1" };
+                    if (provider === "google" && modelId === "gemini-2.5-pro") return { api: "google-interactions", baseUrl: "https://generativelanguage.googleapis.com/v1beta" };
+                    if (provider === "amazon-bedrock" && modelId === "claude-bedrock") return { api: "bedrock-converse-stream", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com" };
+                    if (provider === "pi" && modelId === "pi-m1") return { api: "pi-messages", baseUrl: "https://api.pi.dev/v1" };
+                    if (provider === "claude-bridge" && modelId === "claude-opus") return { api: "anthropic-messages", baseUrl: "claude-bridge" };
+                    if (provider === "anthropic" && modelId === "claude-x") return { api: "anthropic-messages", baseUrl: `${knownProxy.origin}/bili/https://api.anthropic.com/v1` };
+                    return undefined;
+                },
+            };
+
+            // (A) Latest physical response has msg.api === "google-interactions" in event.branchEntries
+            // after an earlier proxied failover turn → must return undefined for threshold + overflow.
+            {
+                const sid = "sess-virt-msg-api";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const branch = [proxiedTurn, interactionsTurnWithApi];
+                const ctx = virtualCtx(sid, [proxiedTurn], mixedRegistry);
+                const compact = pi.events.get("session_before_compact")!;
+                assert.equal(await compact({ reason: "threshold", branchEntries: branch }, ctx), undefined, "virtual + msg.api=google-interactions in branchEntries vetoes threshold");
+                assert.equal(await compact({ reason: "overflow", branchEntries: branch }, ctx), undefined, "virtual + msg.api=google-interactions in branchEntries vetoes overflow");
+            }
+
+            // (B) Virtual overflow recovery (Fix 2: ownsCompaction includes stopReason === "error"
+            // while skipping "aborted" and "pi-virtual" entries) + sessionManager.getBranch() fallback.
+            {
+                const sid = "sess-virt-overflow-error";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const compact = pi.events.get("session_before_compact")!;
+
+                // (B1) getBranch() fallback when event.branchEntries is omitted, with trailing aborted attempt skipped.
+                const branchAbortedTail = [proxiedTurn, interactionsTurnWithApi, assistantEntry({ provider: "magpie", model: "gpt-4o", api: "openai-completions", stopReason: "aborted" })];
+                assert.equal(await compact({ reason: "threshold" }, virtualCtx(sid, branchAbortedTail, mixedRegistry)), undefined, "getBranch fallback + skipped aborted tail vetoes threshold");
+                assert.equal(await compact({ reason: "overflow" }, virtualCtx(sid, branchAbortedTail, mixedRegistry)), undefined, "getBranch fallback + skipped aborted tail vetoes overflow");
+
+                // (B2) Trailing google-interactions error after earlier proxied turn MUST veto overflow + threshold.
+                const branchInteractionsError = [proxiedTurn, assistantEntry({ provider: "google", model: "gemini-2.5-pro", api: "google-interactions", stopReason: "error" })];
+                assert.equal(await compact({ reason: "overflow", branchEntries: branchInteractionsError }, virtualCtx(sid, [proxiedTurn], mixedRegistry)), undefined, "trailing google-interactions error vetoes overflow");
+                assert.equal(await compact({ reason: "threshold", branchEntries: branchInteractionsError }, virtualCtx(sid, [proxiedTurn], mixedRegistry)), undefined, "trailing google-interactions error vetoes threshold");
+                assert.equal(await compact({ reason: "overflow" }, virtualCtx(sid, branchInteractionsError, mixedRegistry)), undefined, "trailing google-interactions error via getBranch vetoes overflow");
+
+                // (B3) Negative (#3617): trailing aborted google-interactions is skipped → earlier proxied turn keeps cancel:true.
+                const branchInteractionsAborted = [proxiedTurn, assistantEntry({ provider: "google", model: "gemini-2.5-pro", api: "google-interactions", stopReason: "aborted" })];
+                assert.deepEqual(await compact({ reason: "overflow", branchEntries: branchInteractionsAborted }, virtualCtx(sid, branchInteractionsAborted, mixedRegistry)), { cancel: true }, "trailing aborted google-interactions is skipped on overflow");
+                assert.deepEqual(await compact({ reason: "threshold", branchEntries: branchInteractionsAborted }, virtualCtx(sid, branchInteractionsAborted, mixedRegistry)), { cancel: true }, "trailing aborted google-interactions is skipped on threshold");
+
+                // (B4) Negative (#3617): trailing pi-virtual error entry is skipped → earlier proxied turn keeps cancel:true.
+                const branchVirtualError = [proxiedTurn, assistantEntry({ provider: "router", model: "gemini-router", api: "pi-virtual", stopReason: "error" })];
+                assert.deepEqual(await compact({ reason: "overflow", branchEntries: branchVirtualError }, virtualCtx(sid, branchVirtualError, mixedRegistry)), { cancel: true }, "trailing pi-virtual error is skipped on overflow");
+                assert.deepEqual(await compact({ reason: "threshold", branchEntries: branchVirtualError }, virtualCtx(sid, branchVirtualError, mixedRegistry)), { cancel: true }, "trailing pi-virtual error is skipped on threshold");
+
+                // (B5) Negative (#3617): trailing supported openai-completions error keeps cancel:true (both after proxied and after unproxied).
+                const branchSupportedError = [proxiedTurn, assistantEntry({ provider: "magpie", model: "gpt-4o", api: "openai-completions", stopReason: "error" })];
+                assert.deepEqual(await compact({ reason: "overflow", branchEntries: branchSupportedError }, virtualCtx(sid, branchSupportedError, mixedRegistry)), { cancel: true }, "trailing supported openai-completions error keeps cancel:true on overflow");
+                assert.deepEqual(await compact({ reason: "threshold", branchEntries: branchSupportedError }, virtualCtx(sid, branchSupportedError, mixedRegistry)), { cancel: true }, "trailing supported openai-completions error keeps cancel:true on threshold");
+                const branchSupportedErrorAfterUnproxied = [proxiedTurn, interactionsTurnWithApi, assistantEntry({ provider: "magpie", model: "gpt-4o", api: "openai-completions", stopReason: "error" })];
+                assert.deepEqual(await compact({ reason: "threshold" }, virtualCtx(sid, branchSupportedErrorAfterUnproxied, mixedRegistry)), { cancel: true }, "trailing supported error after unproxied turn establishes supported route");
+                assert.deepEqual(await compact({ reason: "overflow" }, virtualCtx(sid, branchSupportedErrorAfterUnproxied, mixedRegistry)), { cancel: true });
+            }
+
+            // (C) msg.api omitted, resolved from modelRegistry.find(provider, modelId).api === "google-interactions".
+            {
+                const sid = "sess-virt-reg-api";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const branch = [proxiedTurn, interactionsTurnNoApi];
+                const ctx = virtualCtx(sid, branch, mixedRegistry);
+                const compact = pi.events.get("session_before_compact")!;
+                assert.equal(await compact({ reason: "threshold", branchEntries: branch }, ctx), undefined, "registry api=google-interactions vetoes threshold");
+                assert.equal(await compact({ reason: "overflow", branchEntries: branch }, ctx), undefined, "registry api=google-interactions vetoes overflow");
+            }
+
+            // (D) Latest physical response has non-http(s) physical baseUrl ("claude-bridge"), NOT opted in.
+            {
+                const sid = "sess-virt-nonhttp";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const branch = [proxiedTurn, bridgeTurn];
+                const ctx = virtualCtx(sid, branch, mixedRegistry);
+                const compact = pi.events.get("session_before_compact")!;
+                assert.equal(await compact({ reason: "threshold", branchEntries: branch }, ctx), undefined, "non-http physical baseUrl without opt-in vetoes threshold");
+                assert.equal(await compact({ reason: "overflow", branchEntries: branch }, ctx), undefined, "non-http physical baseUrl without opt-in vetoes overflow");
+            }
+
+            // (E) modelRegistry.find throws → fail safe to native compaction (undefined).
+            {
+                const sid = "sess-virt-reg-throws";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const throwingCtx = virtualCtx(sid, [proxiedTurn], {
+                    find: () => { throw new Error("registry exploded"); },
+                });
+                const compact = pi.events.get("session_before_compact")!;
+                assert.equal(await compact({ reason: "threshold", branchEntries: [proxiedTurn] }, throwingCtx), undefined, "throwing registry lookup fails safe to native compaction");
+            }
+
+            // (F) Negative (#3617): latest non-error physical response is on a proxied route
+            // (after an earlier google-interactions turn, even with a trailing aborted google-interactions attempt)
+            // → must still return { cancel: true }.
+            {
+                const sid = "sess-virt-proxied-latest";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const branchHttp = [
+                    interactionsTurnWithApi,
+                    proxiedTurn,
+                    assistantEntry({ provider: "google", model: "gemini-2.5-pro", api: "google-interactions", stopReason: "aborted" }),
+                ];
+                const compact = pi.events.get("session_before_compact")!;
+                assert.deepEqual(
+                    await compact({ reason: "threshold", branchEntries: branchHttp }, virtualCtx(sid, branchHttp, mixedRegistry)),
+                    { cancel: true },
+                    "latest non-error openai-completions HTTP route keeps cancel:true",
+                );
+                assert.deepEqual(
+                    await compact({ reason: "overflow", branchEntries: branchHttp }, virtualCtx(sid, branchHttp, mixedRegistry)),
+                    { cancel: true },
+                    "latest non-error openai-completions HTTP route keeps cancel:true on overflow",
+                );
+
+                const branchWrapped = [interactionsTurnWithApi, assistantEntry({ provider: "anthropic", model: "claude-x", api: "anthropic-messages" })];
+                assert.deepEqual(
+                    await compact({ reason: "threshold", branchEntries: branchWrapped }, virtualCtx(sid, branchWrapped, mixedRegistry)),
+                    { cancel: true },
+                    "latest non-error /bili/-wrapped anthropic-messages route keeps cancel:true",
+                );
+            }
+
+            // (G) Negative (#3617): non-http(s) physical route opted into BILI_NON_HTTP_PROVIDERS still cancels when carried/confirmed.
+            await withEnv({ BILI_NON_HTTP_PROVIDERS: "claude-bridge" }, async () => {
+                const sid = "sess-virt-nonhttp-optin";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const branch = [proxiedTurn, bridgeTurn];
+                const ctx = virtualCtx(sid, branch, mixedRegistry);
+                const compact = pi.events.get("session_before_compact")!;
+                assert.deepEqual(await compact({ reason: "threshold", branchEntries: branch }, ctx), { cancel: true }, "opted-in non-http physical route cancels threshold");
+                assert.deepEqual(await compact({ reason: "overflow", branchEntries: branch }, ctx), { cancel: true }, "opted-in non-http physical route cancels overflow");
+            });
+
+            // (H) Fix 1: unproxied APIs stay unowned on pi-virtual even when rewritten through /bili/
+            // via BILI_PROVIDER_REWRITES OR when BILI_MITM_HOSTS lists their hosts.
+            await withEnv({ BILI_PROVIDER_REWRITES: JSON.stringify({ google: `${knownProxy.origin}/bili/https://generativelanguage.googleapis.com/v1beta` }) }, async () => {
+                const sid = "sess-virt-rewritten-google";
+                const pi = await makeCarriedVirtualPi(sid, [interactionsTurnWithApi]);
+                const ctx = virtualCtx(sid, [interactionsTurnWithApi]);
+                const compact = pi.events.get("session_before_compact")!;
+                assert.equal(await compact({ reason: "threshold", branchEntries: [interactionsTurnWithApi] }, ctx), undefined, "BILI_PROVIDER_REWRITES /bili/ rewrite still vetoes google-interactions on threshold");
+                assert.equal(await compact({ reason: "overflow", branchEntries: [interactionsTurnWithApi] }, ctx), undefined, "BILI_PROVIDER_REWRITES /bili/ rewrite still vetoes google-interactions on overflow");
+            });
+
+            await withEnv({
+                BILI_MITM_HOSTS: "generativelanguage.googleapis.com,bedrock-runtime.us-east-1.amazonaws.com,api.pi.dev",
+            }, async () => {
+                const mitmUnproxiedTurns = [
+                    interactionsTurnWithApi,
+                    assistantEntry({ provider: "amazon-bedrock", model: "claude-bedrock", api: "bedrock-converse-stream" }),
+                    assistantEntry({ provider: "pi", model: "pi-m1", api: "pi-messages" }),
+                ];
+                for (const turn of mitmUnproxiedTurns) {
+                    const api = turn.message.api!;
+                    const sid = `sess-virt-mitm-${api}`;
+                    const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                    const branch = [proxiedTurn, turn];
+                    const ctx = virtualCtx(sid, [proxiedTurn], mixedRegistry);
+                    const compact = pi.events.get("session_before_compact")!;
+                    assert.equal(await compact({ reason: "threshold", branchEntries: branch }, ctx), undefined, `virtual ${api} under BILI_MITM_HOSTS vetoes threshold`);
+                    assert.equal(await compact({ reason: "overflow", branchEntries: branch }, ctx), undefined, `virtual ${api} under BILI_MITM_HOSTS vetoes overflow`);
+                }
+            });
+
+            // (I) Fix 7: omp session_before_compact forwards event.branchEntries to ownsCompaction.
+            {
+                const sid = "sess-omp-virt-branch-entries";
+                const omp = makeFakePi();
+                createBiliPlugin("omp")(omp as never);
+                const ompCompact = omp.events.get("session_before_compact")!;
+                const ompAutoStart = omp.events.get("auto_compaction_start")!;
+                const branchOverflow = [proxiedTurn, assistantEntry({ provider: "google", model: "gemini-2.5-pro", api: "google-interactions", stopReason: "error" })];
+
+                // getBranch() only holds proxiedTurn, while event.branchEntries carries the trailing google-interactions error.
+                ompAutoStart({}, undefined);
+                assert.equal(
+                    await ompCompact({ branchEntries: branchOverflow }, virtualCtx(sid, [proxiedTurn], mixedRegistry)),
+                    undefined,
+                    "omp forwards event.branchEntries: virtual overflow on google-interactions returns undefined",
+                );
+
+                // Negative (#3617): proxied event.branchEntries returns { cancel: true } even if getBranch() is stale unproxied.
+                ompAutoStart({}, undefined);
+                assert.deepEqual(
+                    await ompCompact({ branchEntries: [proxiedTurn] }, virtualCtx(sid, [interactionsTurnWithApi], mixedRegistry)),
+                    { cancel: true },
+                    "omp forwards event.branchEntries: proxied branch returns cancel:true",
+                );
+            }
+
+            // (J) Fix 7: empty-string msg.api falls back to modelRegistry.find(...).api,
+            // and empty-string reg.baseUrl falls back to BILI_PROVIDER_REWRITES (or env).
+            {
+                const emptyApiGoogle = assistantEntry({ provider: "google", model: "gemini-2.5-pro", api: "" });
+                const emptyApiMagpie = assistantEntry({ provider: "magpie", model: "gpt-4o", api: "" });
+                const sid = "sess-virt-empty-api";
+                const pi = await makeCarriedVirtualPi(sid, [proxiedTurn], mixedRegistry);
+                const compact = pi.events.get("session_before_compact")!;
+
+                // Positive: msg.api === "" falls back to registry api === "google-interactions" → vetoes.
+                assert.equal(
+                    await compact({ reason: "threshold", branchEntries: [proxiedTurn, emptyApiGoogle] }, virtualCtx(sid, [proxiedTurn], mixedRegistry)),
+                    undefined,
+                    'msg.api === "" falls back to modelRegistry.find().api (google-interactions) on threshold',
+                );
+                assert.equal(
+                    await compact({ reason: "overflow", branchEntries: [proxiedTurn, emptyApiGoogle] }, virtualCtx(sid, [proxiedTurn], mixedRegistry)),
+                    undefined,
+                    'msg.api === "" falls back to modelRegistry.find().api (google-interactions) on overflow',
+                );
+
+                // Negative (#3617): msg.api === "" falls back to registry api === "openai-completions" → cancel:true.
+                assert.deepEqual(
+                    await compact({ reason: "threshold", branchEntries: [proxiedTurn, emptyApiMagpie] }, virtualCtx(sid, [proxiedTurn], mixedRegistry)),
+                    { cancel: true },
+                    'msg.api === "" falls back to supported registry api (openai-completions)',
+                );
+
+                // Negative (#3617): msg.api === "" with empty/missing registry api + HTTP baseUrl → cancel:true.
+                const emptyApiReg = {
+                    find: () => ({ api: "", baseUrl: "https://magpie.example.com/v1" }),
+                };
+                assert.deepEqual(
+                    await compact({ reason: "threshold", branchEntries: [proxiedTurn, emptyApiMagpie] }, virtualCtx(sid, [proxiedTurn], emptyApiReg)),
+                    { cancel: true },
+                    'msg.api === "" + reg.api === "" does not falsely veto supported HTTP route',
+                );
+
+                // reg.baseUrl === "" falls back to BILI_PROVIDER_REWRITES (even with BILLION_CONTEXT_PROXY unset).
+                const emptyBaseRegistry = {
+                    find: (provider: string, modelId: string) => {
+                        if (provider === "magpie" && modelId === "gpt-4o") return { api: "openai-completions", baseUrl: "" };
+                        if (provider === "google" && modelId === "gemini-2.5-pro") return { api: "google-interactions", baseUrl: "" };
+                        return undefined;
+                    },
+                };
+                await withEnv({
+                    BILLION_CONTEXT_PROXY: undefined,
+                    BILI_PROVIDER_REWRITES: JSON.stringify({
+                        magpie: `${knownProxy.origin}/bili/https://magpie.example.com/v1`,
+                        google: `${knownProxy.origin}/bili/https://generativelanguage.googleapis.com/v1beta`,
+                    }),
+                }, async () => {
+                    const piRew = makeFakePi();
+                    createBiliPlugin("pi")(piRew as never);
+                    const compactRew = piRew.events.get("session_before_compact")!;
+                    assert.deepEqual(
+                        await compactRew({ reason: "threshold", branchEntries: [proxiedTurn] }, virtualCtx("sess-empty-base-ok", [proxiedTurn], emptyBaseRegistry)),
+                        { cancel: true },
+                        'reg.baseUrl === "" falls back to BILI_PROVIDER_REWRITES for supported API',
+                    );
+                    assert.equal(
+                        await compactRew({ reason: "threshold", branchEntries: [proxiedTurn, emptyApiGoogle] }, virtualCtx("sess-empty-base-veto", [proxiedTurn], emptyBaseRegistry)),
+                        undefined,
+                        'reg.baseUrl === "" + msg.api === "" falls back to BILI_PROVIDER_REWRITES and registry api (veto)',
+                    );
+                });
+
+                // Negative (#3617): reg.baseUrl === "" with no BILI_PROVIDER_REWRITES falls through to env cleanly (not non-HTTP veto).
+                assert.deepEqual(
+                    await compact({ reason: "threshold", branchEntries: [proxiedTurn] }, virtualCtx(sid, [proxiedTurn], emptyBaseRegistry)),
+                    { cancel: true },
+                    'reg.baseUrl === "" without BILI_PROVIDER_REWRITES does not trigger non-HTTP veto',
+                );
+            }
+        });
+    } finally {
+        _resetConversationDispatchForTest();
+        await knownProxy.close();
+    }
+});
+
+test("virtual model (pi-virtual) before_provider_request: leaves unproxied provider payloads (Interactions, Bedrock, pi-messages) untouched while keeping Responses/Chat/Anthropic/Google contents intact (#3617)", async () => {
+    const knownProxy = await startFakeProxy({ statusOk: true });
+    const anchor = `\x3cbili-anchor rid="9"\x3e\x3c/bili-anchor\x3e`;
+    const responsesBranch = [
+        { type: "message", id: "r1", message: { role: "user", content: "first" } },
+        { type: "message", id: "r2", message: { role: "assistant", content: [{ type: "text", text: "booked" }] } },
+        { type: "message", id: "r3", message: { role: "user", content: "second" } },
+    ];
+    const openAiResponsesPayload = {
+        model: "gpt-5",
+        instructions: "You are a helpful assistant.",
+        input: [
+            { type: "message", role: "user", content: "first" },
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: `booked ${anchor}` }] },
+            { type: "message", role: "user", content: "second" },
+        ],
+    };
+    const openAiResponsesNoInstructionsPayload = {
+        model: "gpt-5",
+        previous_response_id: "resp_123",
+        input: [
+            { type: "message", role: "user", content: "first" },
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: `booked ${anchor}` }] },
+            { type: "message", role: "user", content: "second" },
+        ],
+    };
+    const openAiChatPayload = {
+        model: "gpt-4o",
+        context: { traceId: "ok-because-messages-present" },
+        messages: [
+            { role: "user", content: "first" },
+            { role: "assistant", content: `booked ${anchor}` },
+            { role: "user", content: "second" },
+        ],
+    };
+    const anthropicPayload = {
+        model: "claude-sonnet-4-5",
+        system: "You are a helpful assistant.",
+        max_tokens: 1024,
+        messages: [
+            { role: "user", content: [{ type: "text", text: "first" }] },
+            { role: "assistant", content: [{ type: "text", text: `booked ${anchor}` }] },
+            { role: "user", content: [{ type: "text", text: "second" }] },
+        ],
+    };
+    const googleContentsPayload = {
+        model: "gemini-2.5-pro",
+        system_instruction: { parts: [{ text: "Be concise." }] },
+        generationConfig: { temperature: 0.2 },
+        contents: [
+            { role: "user", parts: [{ text: "first" }] },
+            { role: "model", parts: [{ text: `booked ${anchor}` }] },
+            { role: "user", parts: [{ text: "second" }] },
+        ],
+    };
+    const unproxiedPayloads: Array<{ label: string; payload: Record<string, unknown> }> = [
+        {
+            label: "Interactions user_input step",
+            payload: {
+                model: "gemini-2.5-pro",
+                input: [{ type: "user_input", content: "hello" }],
+            },
+        },
+        {
+            label: "Interactions model_output + thought + function_result steps",
+            payload: {
+                model: "gemini-2.5-pro",
+                input: [
+                    { type: "thought", text: "thinking" },
+                    { type: "model_output", content: `reply ${anchor}` },
+                    { type: "function_result", name: "read", result: "ok" },
+                ],
+            },
+        },
+        {
+            label: "Interactions string system_instruction without instructions/contents",
+            payload: {
+                model: "gemini-2.5-pro",
+                system_instruction: "Be concise.",
+                input: [{ role: "user", content: "hello" }],
+            },
+        },
+        {
+            label: "Interactions object system_instruction without instructions/contents",
+            payload: {
+                model: "gemini-2.5-pro",
+                system_instruction: { parts: [{ text: "Be concise." }] },
+                input: [{ role: "user", content: "hello" }],
+            },
+        },
+        {
+            label: "Interactions generation_config without instructions/contents",
+            payload: {
+                model: "gemini-2.5-pro",
+                generation_config: { temperature: 0.2 },
+                input: [{ role: "user", content: "hello" }],
+            },
+        },
+        {
+            label: "Interactions previous_interaction_id",
+            payload: {
+                model: "gemini-2.5-pro",
+                previous_interaction_id: "inter-prev-1",
+                input: [{ role: "user", content: "follow up" }],
+            },
+        },
+        {
+            label: "Interactions top-level Content_2 text item without role",
+            payload: {
+                model: "gemini-2.5-pro",
+                input: [{ type: "text", text: "hi" }],
+            },
+        },
+        {
+            label: "Interactions top-level Content_2 image item without role",
+            payload: {
+                model: "gemini-2.5-pro",
+                input: [{ type: "image", data: "AAAA", mime_type: "image/png" }],
+            },
+        },
+        {
+            label: "Interactions agent_config",
+            payload: {
+                model: "gemini-2.5-pro",
+                agent_config: { type: "deep-research" },
+                input: [{ role: "user", content: "research" }],
+            },
+        },
+        {
+            label: "Interactions webhook_config",
+            payload: {
+                model: "gemini-2.5-pro",
+                webhook_config: { uris: ["https://example.com/hook"] },
+                input: [{ role: "user", content: "notify" }],
+            },
+        },
+        {
+            label: "Interactions google_search_call step",
+            payload: {
+                model: "gemini-2.5-pro",
+                input: [{ type: "google_search_call", arguments: { queries: ["billion-context"] } }],
+            },
+        },
+        {
+            label: "Interactions code_execution_call + url_context_call + google_maps_call steps",
+            payload: {
+                model: "gemini-2.5-pro",
+                input: [
+                    { type: "code_execution_call", arguments: { code: "1+1" } },
+                    { type: "url_context_call", arguments: { urls: ["https://example.com"] } },
+                    { type: "google_maps_call", arguments: { queries: ["coffee"] } },
+                ],
+            },
+        },
+        {
+            label: "Bedrock ConverseStreamCommandInput (modelId without model + messages[])",
+            payload: {
+                modelId: "anthropic.claude-3-5-sonnet-20241022-v2:0",
+                inferenceConfig: { maxTokens: 512 },
+                messages: [
+                    { role: "user", content: [{ text: "first" }] },
+                    { role: "assistant", content: [{ text: `booked ${anchor}` }] },
+                    { role: "user", content: [{ text: "second" }] },
+                ],
+            },
+        },
+        {
+            label: "pi-messages (context object without messages/input/contents)",
+            payload: {
+                model: "pi-model",
+                context: { messages: [{ role: "user", content: "first" }] },
+            },
+        },
+    ];
+
+    try {
+        // Use a proxy-visible baseUrl on the virtual model so stampMsgIdEnvelope / attachEnvelope /
+        // omp prompt_cache_key WOULD fire if the unproxied-payload guard did not catch the payload.
+        const makeVirtualCtx = (sid: string, baseUrl: string) => ({
+            sessionManager: { getSessionId: () => sid, getBranch: () => responsesBranch },
+            model: { id: "gemini-router", provider: "router", api: "pi-virtual", baseUrl, contextWindow: 1_000_000 },
+            cwd: "/tmp",
+        });
+
+        // 1. Egress OFF (stampMsgIdEnvelope path) + omp prompt_cache_key path.
+        await withEnv({ BILLION_CONTEXT_PROXY: knownProxy.origin, BILI_ROLLOUT_EGRESS_PLANE: "0" }, async () => {
+            const sid = "sess-virt-req-egoff";
+            const pi = makeFakePi();
+            createBiliPlugin("pi")(pi as never);
+            const omp = makeFakePi();
+            createBiliPlugin("omp")(omp as never);
+            const ctx = makeVirtualCtx(sid, `${knownProxy.origin}/bili/https://api.openai.com/v1`);
+            await pi.events.get("session_start")!({}, ctx);
+            await waitForTools(pi, 2);
+            const headers: Record<string, string> = {};
+            await pi.events.get("before_provider_headers")!({ headers }, ctx);
+
+            const regsBefore = knownProxy.registers.length;
+            const rtBefore = knownProxy.runtimeInfos.length;
+            for (const { label, payload } of unproxiedPayloads) {
+                const piOut = await pi.events.get("before_provider_request")!({ payload }, ctx);
+                assert.equal(piOut, undefined, `pi virtual before_provider_request must ignore unproxied payload (${label})`);
+                const ompOut = await omp.events.get("before_provider_request")!({ payload }, ctx);
+                assert.equal(ompOut, undefined, `omp virtual before_provider_request must ignore unproxied payload (${label})`);
+            }
+            // Proves early-return short-circuited before registerTools/reportOmpRuntimeInfo
+            // even for shapes like pi-messages where detectWireFormat would be undefined anyway.
+            assert.equal(knownProxy.registers.length, regsBefore, "unproxied payloads short-circuit omp before identity register");
+            assert.equal(knownProxy.runtimeInfos.length, rtBefore, "unproxied payloads short-circuit omp before runtime-info report");
+
+            // Negative (#3617): OpenAI Responses (with and without instructions), OpenAI Chat,
+            // Anthropic, and Google contents are NOT skipped.
+            for (const [label, payload] of [
+                ["OpenAI Responses (with instructions)", openAiResponsesPayload],
+                ["OpenAI Responses (without instructions)", openAiResponsesNoInstructionsPayload],
+                ["OpenAI Chat", openAiChatPayload],
+                ["Anthropic", anthropicPayload],
+            ] as const) {
+                const piOut = await pi.events.get("before_provider_request")!({ payload }, ctx) as Record<string, unknown> | undefined;
+                assert.ok(piOut !== undefined, `${label} must still be stamped by pi`);
+                assert.deepEqual(piOut.biliMsgIds, ["r1", "r2", "r3"], `${label}: stampMsgIdEnvelope unaffected`);
+
+                const ompOut = await omp.events.get("before_provider_request")!({ payload }, ctx) as Record<string, unknown> | undefined;
+                assert.ok(ompOut !== undefined, `${label} must still be stamped by omp`);
+                assert.equal(ompOut.prompt_cache_key, sid, `${label}: omp prompt_cache_key unaffected`);
+                assert.deepEqual(ompOut.biliMsgIds, ["r1", "r2", "r3"], `${label}: omp biliMsgIds unaffected`);
+            }
+
+            // Negative (#3617): Google contents (even with snake_case system_instruction) is NOT skipped.
+            const ompGoogleOut = await omp.events.get("before_provider_request")!({ payload: googleContentsPayload }, ctx) as Record<string, unknown> | undefined;
+            assert.ok(ompGoogleOut !== undefined, "Google contents must still be stamped by omp");
+            assert.equal(ompGoogleOut.prompt_cache_key, sid, "Google contents gets omp prompt_cache_key");
+            const freshPiGoogle = makeFakePi();
+            createBiliPlugin("pi")(freshPiGoogle as never);
+            await freshPiGoogle.events.get("before_provider_request")!({ payload: googleContentsPayload }, ctx);
+            assert.equal(freshPiGoogle.tools.length, 2, "Google contents is not short-circuited by pi before_provider_request");
+
+            // Negative (#3617): OpenAI Responses string input is NOT skipped by isUnproxiedProviderPayload.
+            const freshOmpStrInput = makeFakePi();
+            createBiliPlugin("omp")(freshOmpStrInput as never);
+            const regsBeforeStr = knownProxy.registers.length;
+            await freshOmpStrInput.events.get("before_provider_request")!({ payload: { model: "gpt-5", input: "hi" } }, makeVirtualCtx("sess-virt-str-input", `${knownProxy.origin}/bili/https://api.openai.com/v1`));
+            assert.equal(knownProxy.registers.length, regsBeforeStr + 1, "OpenAI Responses string input is not skipped by isUnproxiedProviderPayload");
+        });
+
+        // 2. Egress ON (attachEnvelope truncation path) + virtual model with empty baseUrl.
+        await withEnv({ BILLION_CONTEXT_PROXY: knownProxy.origin, BILI_ROLLOUT_EGRESS_PLANE: "1" }, async () => {
+            const sid = "sess-virt-req-egon";
+            const pi = makeFakePi();
+            createBiliPlugin("pi")(pi as never);
+            const ctx = makeVirtualCtx(sid, `${knownProxy.origin}/bili/https://api.openai.com/v1`);
+            await pi.events.get("session_start")!({}, ctx);
+            await waitForTools(pi, 2);
+            const headers: Record<string, string> = {};
+            await pi.events.get("before_provider_headers")!({ headers }, ctx);
+
+            for (const { label, payload } of unproxiedPayloads) {
+                const out = await pi.events.get("before_provider_request")!({ payload }, ctx);
+                assert.equal(out, undefined, `egress-on pi virtual must not mutate unproxied payload (${label})`);
+            }
+
+            // Negative (#3617): OpenAI Responses (with and without instructions), OpenAI Chat, and Anthropic still get truncated by attachEnvelope.
+            for (const [label, payload, key] of [
+                ["OpenAI Responses (with instructions)", openAiResponsesPayload, "input"],
+                ["OpenAI Responses (without instructions)", openAiResponsesNoInstructionsPayload, "input"],
+                ["OpenAI Chat", openAiChatPayload, "messages"],
+                ["Anthropic", anthropicPayload, "messages"],
+            ] as const) {
+                const out = await pi.events.get("before_provider_request")!({ payload }, ctx) as Record<string, unknown> | undefined;
+                assert.ok(out !== undefined, `egress-on ${label} must still be truncated by attachEnvelope`);
+                assert.equal(out.biliMsgIds, undefined, `${label}: attachEnvelope drops biliMsgIds on truncated egress body`);
+                const truncated = out[key] as Array<{ role?: string }>;
+                assert.equal(truncated.length, 2, `${label}: pre-anchor user item dropped, [anchor + delta] kept`);
+                assert.equal(truncated[0]?.role, "assistant");
+                assert.equal(truncated[1]?.role, "user");
+            }
+            const respOut = await pi.events.get("before_provider_request")!({ payload: openAiResponsesPayload }, ctx) as Record<string, unknown> | undefined;
+            assert.equal(respOut?.instructions, "You are a helpful assistant.", "top-level instructions preserved");
+
+            // Also verify real pi-virtual baseUrl:"" leaves unproxied payloads untouched.
+            const emptyBaseCtx = makeVirtualCtx("sess-virt-empty-base", "");
+            const emptyHeaders: Record<string, string> = {};
+            await pi.events.get("before_provider_headers")!({ headers: emptyHeaders }, emptyBaseCtx);
+            assert.equal(
+                await pi.events.get("before_provider_request")!({ payload: unproxiedPayloads[0]!.payload }, emptyBaseCtx),
+                undefined,
+                "virtual model with empty baseUrl leaves unproxied payload untouched",
+            );
+        });
+    } finally {
+        _resetPiDeclaredWindowForTest();
+        _resetConversationDispatchForTest();
+        await knownProxy.close();
+    }
+});
+
+test("pi ownsCompaction honors live lastConversationDispatch(sid): bypassed vetoes carried/confirmed sessions, proxied restores cancel (#3617)", async () => {
+    const knownProxy = await startFakeProxy({ statusOk: true });
+    const savedFetch = globalThis.fetch;
+    const realFetch = savedFetch;
+    let fakeMode: "delegate" | "down" = "delegate";
+
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: knownProxy.origin }, async () => {
+            _resetForTest();
+            // Underlying fetch: forward /__bili/ control calls to the real fake proxy so
+            // manifest/status work end-to-end, while stubbing upstream model/unrouted endpoints.
+            globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+                const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+                if (url.startsWith(`${knownProxy.origin}/__bili/`)) return realFetch(input, init);
+                if (fakeMode === "down" && url.includes("/bili/")) throw new TypeError("fetch failed");
+                return new Response("{}", { status: 200 });
+            }) as typeof fetch;
+
+            const state: NativeInterceptState = {
+                origin: knownProxy.origin,
+                ready: Promise.resolve(knownProxy.origin),
+                respawn: async () => undefined,
+            };
+            assert.equal(installNativeFetchIntercept(state), true);
+
+            const sid = "sess-live-dispatch-veto";
+            const pi = makeFakePi();
+            createBiliPlugin("pi")(pi as never);
+
+            // Case 1: Ordinary HTTP model (NOT in UNPROXIED_PI_APIS) with carriedSids + remote 200 OK.
+            const httpCtx = {
+                sessionManager: { getSessionId: () => sid },
+                model: { id: "custom-model", provider: "custom", api: "openai-completions", baseUrl: "https://custom.example.com/v1", contextWindow: 200_000 },
+                cwd: "/tmp",
+            };
+            await pi.events.get("session_start")!({}, httpCtx);
+            await waitForTools(pi, 2);
+            const headers: Record<string, string> = {};
+            await pi.events.get("before_provider_headers")!({ headers }, httpCtx);
+            assert.equal(headers["x-bili-plugin-conversation"], sid);
+
+            const compact = pi.events.get("session_before_compact")!;
+            assert.deepEqual(await compact({ reason: "threshold" }, httpCtx), { cancel: true }, "carried session initially owns compaction");
+
+            // Unrouted POST for an endpoint NOT in UNPROXIED_PI_APIS flips dispatch → bypassed.
+            await globalThis.fetch("https://custom.example.com/v2/proprietary-generate", {
+                method: "POST",
+                headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid },
+                body: "{}",
+            });
+            assert.equal(lastConversationDispatch(sid), "bypassed");
+            assert.equal(await compact({ reason: "threshold" }, httpCtx), undefined, "bypassed dispatch vetoes carriedSids + 200 status on threshold");
+            assert.equal(await compact({ reason: "overflow" }, httpCtx), undefined, "bypassed dispatch vetoes carriedSids + 200 status on overflow");
+
+            // Case 2: Virtual router whose branch has NO assistant entry yet also respects bypassed dispatch.
+            const emptyVirtualCtx = {
+                sessionManager: { getSessionId: () => sid, getBranch: () => [] },
+                model: { id: "gemini-router", provider: "router", api: "pi-virtual", baseUrl: "", contextWindow: 1_000_000 },
+                cwd: "/tmp",
+            };
+            assert.equal(await compact({ reason: "threshold", branchEntries: [] }, emptyVirtualCtx), undefined, "virtual router with empty branch respects bypassed dispatch");
+            assert.equal(await compact({ reason: "overflow", branchEntries: [] }, emptyVirtualCtx), undefined);
+
+            // Case 3: Subsequent proxied request flips dispatch back → proxied, restoring { cancel: true }.
+            await globalThis.fetch("https://custom.example.com/v1/chat/completions", {
+                method: "POST",
+                headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid },
+                body: "{}",
+            });
+            assert.equal(lastConversationDispatch(sid), "proxied");
+            assert.deepEqual(await compact({ reason: "threshold" }, httpCtx), { cancel: true }, "subsequent proxied request restores threshold cancel");
+            assert.deepEqual(await compact({ reason: "overflow" }, httpCtx), { cancel: true }, "subsequent proxied request restores overflow cancel");
+            assert.deepEqual(await compact({ reason: "threshold", branchEntries: [] }, emptyVirtualCtx), { cancel: true }, "virtual router resumes cancel once proxied");
+
+            // Case 4: Proxied request degrades to directSendOrRefuse (proxy dies, respawn fails) → bypassed vetoes compaction again.
+            fakeMode = "down";
+            const degraded = await globalThis.fetch("https://custom.example.com/v1/chat/completions", {
+                method: "POST",
+                headers: { "x-bili-plugin": "pi", "x-bili-plugin-conversation": sid },
+                body: "{}",
+            });
+            assert.equal(degraded.status, 200);
+            assert.equal(lastConversationDispatch(sid), "bypassed");
+            assert.equal(await compact({ reason: "threshold" }, httpCtx), undefined, "directSendOrRefuse degradation disarms compaction ownership");
+            assert.equal(await compact({ reason: "overflow" }, httpCtx), undefined);
+        });
+    } finally {
+        globalThis.fetch = savedFetch;
+        _resetForTest();
+        _resetPiDeclaredWindowForTest();
+        await knownProxy.close();
     }
 });
