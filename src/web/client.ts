@@ -3221,7 +3221,49 @@ function changelogCatOf(rawLine) {
         p.push("</svg>");
         return { html: p.join("") };
     }
+    // #9774: a block's coveredRanges are disjoint inclusive ledger-seq
+    // ranges. On the egress plane seq == rid and a stamped message's ref is
+    // exactly "m" + zero-padded seq (kernel indexToRef), so the label can
+    // render the REAL covered refs instead of the request span — which may
+    // overlap neighbours and reads as "this block swallowed those".
+    function refLabelOfSeq(n) {
+        // Refs start at m00001; below the floor (or off the integer grid —
+        // only hand-edited payloads get there, the kernel stamps whole
+        // ledger seqs) no ref exists: label it "seq N" rather than inventing
+        // an m00000 label or a bare number that reads like a ref.
+        // Known limit: on the egress plane a stamped message's ref IS
+        // indexToRef(ledgerSeq) by construction (assignRefs stamps or
+        // throws); legacy unaligned states (pre-restamp window, parked
+        // movers #5196) can hold counter-allocated refs that differ.
+        if (!Number.isSafeInteger(n) || n < 1) return "seq " + n;
+        return "m" + String(n).padStart(5, "0");
+    }
+    function coveredRangesLabel(b) {
+        const ranges = b && b.coveredRanges;
+        if (!ranges || !ranges.length) return null;
+        // Mirror the server predicate (kernel coveredRangesOf): safe integers,
+        // start >= 0, end >= start — and render in seq order even when a
+        // legacy/hand-edited array was stored unordered.
+        const ok = [];
+        for (let i = 0; i < ranges.length; i++) {
+            const r = ranges[i];
+            if (!r || !Number.isSafeInteger(r.start) || !Number.isSafeInteger(r.end)) continue;
+            if (r.start < 0 || r.end < r.start) continue;
+            ok.push(r);
+        }
+        ok.sort(function (p, q) { return p.start - q.start; });
+        const parts = [];
+        for (let i = 0; i < ok.length; i++) {
+            const r = ok[i];
+            parts.push(r.start === r.end ? refLabelOfSeq(r.start) : refLabelOfSeq(r.start) + "–" + refLabelOfSeq(r.end));
+        }
+        return parts.length ? parts.join(", ") : null;
+    }
     function refRangeOf(b) {
+        // #9774: proven coverage first; the request span is the fallback
+        // for folds the kernel never proved (no coveredRanges stamped).
+        const cov = coveredRangesLabel(b);
+        if (cov) return cov;
         if (!b.startRef) return "";
         return b.endRef && b.endRef !== b.startRef ? b.startRef + "–" + b.endRef : String(b.startRef);
     }
@@ -3939,6 +3981,13 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         }
     }
     function refRangeOf(b) {
+        // #9774: proven disjoint coverage first, request span as fallback.
+        // NOTE: this is the SECOND refRangeOf declaration in this IIFE — the
+        // later one wins at runtime for every call site (the copy up in the
+        // tree code is shadowed); the tests pin BOTH copies, so keep them in
+        // sync until the duplicate is removed.
+        const cov = coveredRangesLabel(b);
+        if (cov) return cov;
         return b.startRef ? (b.endRef && b.endRef !== b.startRef ? b.startRef + "–" + b.endRef : b.startRef) : null;
     }
     function buildBlockMd(b) {
@@ -6102,6 +6151,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                         out.directBlockIds = (x.directBlockIds || []).slice();
                         if (x.startRef !== undefined) out.startRef = x.startRef;
                         if (x.endRef !== undefined) out.endRef = x.endRef;
+                        // #9774: the tick is authoritative — if a tick ever drops
+                        // the proof, the rich base's stale claim must not survive.
+                        if (x.coveredRanges !== undefined) out.coveredRanges = x.coveredRanges;
+                        else delete out.coveredRanges;
                         if (x.parentBlockId !== undefined) out.parentBlockId = x.parentBlockId;
                         return out;
                     });
