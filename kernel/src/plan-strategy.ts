@@ -33,8 +33,62 @@
  *   stage and the model-driven path both call it — one source of truth, so
  *   recommendation and execution never disagree about compress receipts.
  */
-import type { CompressibleRange, Config, CompressionState, CoreMessage } from "./types.js";
+import type {
+  CompressibleRange,
+  Config,
+  CompressionState,
+  CoreMessage,
+} from "./types.js";
 import { collectAgedCompressCallIds } from "./protected.js";
+
+/**
+ * Rule-based TIER protection (the #4348 "protect newest 3 compress exchanges"
+ * is only a small exhaust optimization — this is the load-bearing rule). A fold
+ * that DISTILLS existing blocks produces a block one tier above the lowest tier
+ * it consumes; it may only consume blocks of a STRICTLY LOWER tier than the one
+ * it produces. So a fold producing tier T protects every existing block of
+ * tier >= T and consumes only tier < T blocks:
+ *   - a t1 fold (raw messages only, produces tier 1) consumes NO existing block;
+ *   - a t2 fold (distills tier-1 blocks, produces tier 2) consumes tier-1 but
+ *     protects tier-2+;
+ *   - a t3 fold consumes tier 1/2, protects tier-3+.
+ * This is the fix for the reported bug: a LATER fold consuming/removing an
+ * EARLIER compression block, because nothing in the plan shielded it. The
+ * protection lives in the PLAN (the single source of truth for protection), so
+ * both the model-driven and passive paths agree on it.
+ *
+ * Returns the raw message ids (directMessageIds) of the protected blocks, which
+ * the caller turns into refs. Blocks are matched to a candidate range by their
+ * ref span (startRef..endRef) overlapping the range.
+ */
+export function collectTierProtectedBlockMessageIds(
+  state: CompressionState,
+  candidates: ReadonlyArray<PlanRange>,
+): Set<string> {
+  const protectedIds = new Set<string>();
+  const blocks = state.blocks ?? [];
+  if (blocks.length === 0 || candidates.length === 0) return protectedIds;
+  for (const range of candidates) {
+    const overlapping = blocks.filter(
+      (b) =>
+        b.active &&
+        b.startRef !== undefined &&
+        b.endRef !== undefined &&
+        b.startRef <= range.endRef &&
+        b.endRef >= range.startRef,
+    );
+    if (overlapping.length === 0) continue; // raw-only fold: consumes nothing
+    const minTier = Math.min(...overlapping.map((b) => b.tier));
+    const producedTier = Math.min(3, minTier + 1); // tier this fold produces
+    // protect every block of tier >= the tier this fold produces
+    for (const b of overlapping) {
+      if (b.tier >= producedTier) {
+        for (const id of b.directMessageIds) protectedIds.add(id);
+      }
+    }
+  }
+  return protectedIds;
+}
 
 /**
  * #4348 fold exemptions: remove aged compress exchanges from a candidate
@@ -64,13 +118,26 @@ export function applyFoldExemptions(
   return protectedRefs;
 }
 
-export interface PlanInput {
+/**
+ * The minimal range shape the plan stage needs. Both the model's
+ * CompressRangeSpec (carries a summary) and the recommender's
+ * CompressibleRange (carries count/tokens) satisfy it. The plan passes ranges
+ * through UNTOUCHED — only the protection set is computed here — so it is
+ * generic over the caller's range type (model path: CompressRangeSpec; passive
+ * path: CompressibleRange).
+ */
+export interface PlanRange {
+  startRef: string;
+  endRef: string;
+}
+
+export interface PlanInput<TRange extends PlanRange = CompressibleRange> {
   /**
    * The ranges the caller intends to fold this pass — submitted by the model
-   * (future model-driven plan) or pressure-selected from the menu by the
-   * passive path (#9793). The plan converts them into the execution plan.
+   * (model-driven plan) or pressure-selected from the menu by the passive
+   * path (#9793). The plan converts them into the execution plan.
    */
-  candidates: CompressibleRange[];
+  candidates: TRange[];
   /** Candidate protected refs from the recommender (ProtectedRange.refs). */
   candidateProtectedRefs: ReadonlySet<string>;
   /** The message view the fold runs on (the same view the executor sees). */
@@ -81,9 +148,9 @@ export interface PlanInput {
   config: Config;
 }
 
-export interface FoldPlan {
+export interface FoldPlan<TRange extends PlanRange = CompressibleRange> {
   /** The ranges to fold this pass — the executor folds exactly these. */
-  ranges: CompressibleRange[];
+  ranges: TRange[];
   /**
    * The effective protected refs — candidates minus whatever this plan decided
    * is foldable. The executor truncates a fold at exactly these (and no others).
@@ -94,7 +161,7 @@ export interface FoldPlan {
 export interface PlanStrategy {
   readonly name: string;
   /** Pure: turns candidate ranges + candidate protections into a concrete plan. */
-  plan(input: PlanInput): FoldPlan;
+  plan<TRange extends PlanRange>(input: PlanInput<TRange>): FoldPlan<TRange>;
 }
 
 /**
@@ -108,11 +175,25 @@ export interface PlanStrategy {
 export class DefaultPlanStrategy implements PlanStrategy {
   readonly name = "default";
 
-  plan(input: PlanInput): FoldPlan {
+  plan<TRange extends PlanRange>(input: PlanInput<TRange>): FoldPlan<TRange> {
     const { candidates, messages, config, state, candidateProtectedRefs } = input;
-    return {
-      ranges: candidates,
-      protectedRefs: applyFoldExemptions(messages, state, config, candidateProtectedRefs),
-    };
+    const protectedRefs = applyFoldExemptions(
+      messages,
+      state,
+      config,
+      candidateProtectedRefs,
+    );
+    // Rule-based tier protection: shield the direct messages of every existing
+    // block of tier >= the tier a candidate fold would produce, so a later fold
+    // never consumes an earlier compression block (the reported bug). Merged
+    // into the plan's protected set — the executor carves around these refs.
+    const byRaw = state.messageRefs?.byRaw;
+    if (byRaw) {
+      for (const id of collectTierProtectedBlockMessageIds(state, candidates)) {
+        const ref = byRaw[id];
+        if (ref !== undefined) protectedRefs.add(ref);
+      }
+    }
+    return { ranges: candidates, protectedRefs };
   }
 }

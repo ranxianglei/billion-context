@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, applyFoldExemptions, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, DefaultPlanStrategy, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -24,6 +24,9 @@ import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 import type { EgressPendingTurn } from "./server/egress-pending.js";
+
+// Stateless plan strategy — one instance serves every fold (model + passive paths).
+const defaultPlanStrategy = new DefaultPlanStrategy();
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -1661,18 +1664,19 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         for (const pr of ctx.lastNudge?.protectedRanges ?? []) {
             for (const ref of pr.refs ?? []) candidateExclusionRefs.add(ref);
         }
-        const exclusionRefs = applyFoldExemptions(
-            foldView,
-            ctx.session.state,
-            ctx.config,
-            candidateExclusionRefs,
-        );
-        const res = ctx.core.applyCompression({
-            ranges,
+        const foldPlan = defaultPlanStrategy.plan({
+            candidates: ranges,
+            candidateProtectedRefs: candidateExclusionRefs,
             messages: foldView,
             state: ctx.session.state,
             config: ctx.config,
-            protectedMessageIds: exclusionRefs,
+        });
+        const res = ctx.core.applyCompression({
+            ranges: foldPlan.ranges,
+            messages: foldView,
+            state: ctx.session.state,
+            config: ctx.config,
+            protectedMessageIds: foldPlan.protectedRefs,
             ...(foldSrc !== null && foldSrc.length > 0
                 ? {
                     fold: {
@@ -2296,7 +2300,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     excludedRanges: (ctx.lastNudge?.protectedRanges ?? [])
                         .map((pr) => ({
                             ...pr,
-                            refs: (pr.refs ?? []).filter((ref) => exclusionRefs.has(ref)),
+                            refs: (pr.refs ?? []).filter((ref) => foldPlan.protectedRefs.has(ref)),
                         }))
                         .filter((pr) => (pr.refs?.length ?? 0) > 0),
                     // #9740: plugin-channel folds book no carriers — the

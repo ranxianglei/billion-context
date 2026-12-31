@@ -5651,7 +5651,6 @@ export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, c
 // Zero dependency on external-summary.
 // ---------------------------------------------------------------------------
 
-const SUMMARY_TIMEOUT_MS = 60_000;
 const SUMMARY_MAX_TOKENS = 8_000;
 
 // recommend→plan→execute (passive): the plan stage. Stateless, so one instance
@@ -5688,7 +5687,11 @@ export async function runSummaryCall(args: {
                 log("warn", `[acp-passive] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
             }
         }
-        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, SUMMARY_TIMEOUT_MS);
+        // No artificial timeout cap: the summary is a side call to this session's
+        // own model — its latency IS the model's generation time, so a tight wall-clock
+        // cap would only truncate legitimately slow summaries. fetchWithTimeout still
+        // arms its standard idle watchdog (stuck-stream protection) via the default budget.
+        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) });
         try {
             if (!response.ok) {
                 log("warn", `[acp-passive] session=${session.id} summary call HTTP ${response.status}`);
