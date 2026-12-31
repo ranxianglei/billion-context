@@ -1093,12 +1093,13 @@ export function upsertEgressRows(
         // #9021 (NIT-1): claim the number so a SECOND row stamped with the same
         // rid this pass cannot fresh-I it too (egressReplay would see a duplicate).
         consumed.add(insRid);
-        // #9174: anchor a fresh row after the last anchored row; when none was
-        // anchored in this pass (last is null — first row — or 0 — the system
-        // row just processed) and the ledger already has rows, anchor after the
-        // ledger frontier so a tail-append lands AFTER the existing flow, not
-        // after the system header.
-        const anchorRid: number | null = (last !== null && last !== 0) ? last : (prevFrontierRid ?? last);
+        // #9174: anchor a fresh row after the last anchored MESSAGE row; when none
+        // was anchored in this pass (last is null — first row — or a head sentinel
+        // <=0 — system rid 0 / tools rid -1 just processed) and the ledger already
+        // has rows, anchor after the ledger frontier so a tail-append lands AFTER
+        // the existing flow, not after a head row. #9801: a head sentinel must not
+        // become the anchor (it would insert the new message before the history).
+        const anchorRid: number | null = (last !== null && last > 0) ? last : (prevFrontierRid ?? last);
         const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: anchorRid, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
         if (r.role !== undefined) ins.role = r.role;
         if (r.partNum !== undefined) ins.partNum = r.partNum;

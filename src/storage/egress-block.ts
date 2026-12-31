@@ -66,7 +66,7 @@
  */
 
 import type { SqliteDatabase } from "./driver.js";
-import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, KSTATE_NUDGE_KEY, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, EgressStateCorruptError, isEgressHeadRow, KSTATE_NUDGE_KEY, rebuildEgressStateFromFlow, type EgressViewRow } from "./egress-state.js";
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
@@ -482,7 +482,7 @@ export function rebuildEgressKstateOverlay(
             // keep working exactly as before.
             idKey = parsed != null && typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : undefined;
         }
-        if (idKey === undefined || idKey === EGRESS_SYSTEM_MSGID) continue;
+        if (idKey === undefined || isEgressHeadRow(row.msgid)) continue; // #9801: head rows (system/tools) are not conversation messages — no citation ref (tools rid -1 would mint 'm000-1')
         const ref = "m" + String(row.rid).padStart(5, "0");
         const wireId = renderCoreId(idKey, row.partNum ?? 0);
         // 2026-11-29 (owner ruling): the kernel looks its ref map up by the

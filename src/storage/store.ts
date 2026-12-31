@@ -36,6 +36,7 @@ import {
     egressConversationAtOpSeq as egressConversationAtOpSeqInDb,
     EgressStateCorruptError,
     EgressFullTableLoadError,
+    isEgressHeadRow,
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
@@ -2837,7 +2838,7 @@ export class UnifiedStore {
             // no-flow case (view.length === 0) falls through below, not a catch.
             const view = egressStateRead(this.db, sid);
             if (view.length > 0) {
-                return view.filter((r) => r.msgid !== EGRESS_SYSTEM_MSGID).map(egressRowPinId);
+                return view.filter((r) => !isEgressHeadRow(r.msgid)).map(egressRowPinId); // #9801: head rows (system/tools) are not pin identities
             }
         }
         return this.snapMsgIdLiveIds(sid);
