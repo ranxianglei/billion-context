@@ -4,7 +4,7 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { prune } from "../src/prune.js";
 import { assignRefs } from "../src/refs.js";
-import type { Config, CoreMessage } from "../src/types.js";
+import type { Config, CoreMessage, CompressionBlock } from "../src/types.js";
 
 function msg(
   id: string,
@@ -354,5 +354,60 @@ test("dsh shape: plain range with tool-pair growth consumes the old block yet sk
   assert.ok(
     visible.some((m) => m.id === "9"),
     "carrier stays visible",
+  );
+});
+
+test("plain message-ref range skips a live compress carrier and keeps it visible (#9800 F3 executor backstop)", () => {
+  // #9800 F3: a compress tool-call message is the summary carrier for the block
+  // it created (prune #4311 skips the anchor while the call is visible). The plan
+  // guards are the primary defense; this is the executor backstop — a plain
+  // message-ref range that still touches the carrier must skip it, exactly like a
+  // checkpoint carrier (#335), so the summary survives in the flow table.
+  const core = createCore();
+  const messages: CoreMessage[] = [
+    { id: "c0", role: "assistant", contentType: "text", text: "x".repeat(2000) },
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", text: "the summary", toolCallId: "tc1" },
+    { id: "carrierResult", role: "tool", contentType: "tool-result", text: "ok", toolCallId: "tc1" },
+    { id: "c1", role: "assistant", contentType: "text", text: "x".repeat(2000) },
+    { id: "c2", role: "assistant", contentType: "text", text: "x".repeat(2000) },
+  ];
+  const state = createInitialState();
+  state.messageRefs = assignRefs(messages, { existing: state.messageRefs, nextIndex: 1 }).map;
+  // b1 is an active block whose summary carrier is the compress exchange tc1.
+  // b1's folded content ("folded") is NOT in the visible view; the carrier and
+  // the fresh messages around it are.
+  const blk: CompressionBlock = {
+    blockId: "b1", runId: "r1", tier: 1, active: true, topic: "", summary: "covered region",
+    directMessageIds: ["folded"], effectiveMessageIds: ["folded"], directBlockIds: [],
+    compressedTokens: 0, createdAt: Date.now(), survivedCount: 0, generation: "young",
+    compressCallId: "tc1",
+  };
+  state.blocks = [blk];
+  const result = core.applyCompression({
+    ranges: [
+      { startRef: "m00002", endRef: "m00005", summary: "plain range across the compress carrier" },
+    ],
+    messages,
+    state,
+    config: config(),
+  });
+  assert.equal(result.result.blocksCreated, 1);
+  const newBlock = result.state.blocks[result.state.blocks.length - 1]!;
+  assert.ok(
+    !newBlock.effectiveMessageIds.includes("carrierCall"),
+    "compress carrier must not be folded into the plain range block (#9800 F3)",
+  );
+  assert.ok(
+    !newBlock.effectiveMessageIds.includes("carrierResult"),
+    "compress receipt must not be folded into the plain range block (#9800 F3)",
+  );
+  assert.ok(
+    (result.result.warnings ?? []).some((w) => w.includes("compress")),
+    "the carrier skip must be reported, not silent",
+  );
+  const visible = prune(messages, result.state);
+  assert.ok(
+    visible.some((m) => m.id === "carrierCall"),
+    "the compress carrier stays in the visible projection",
   );
 });

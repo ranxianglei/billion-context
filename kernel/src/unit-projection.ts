@@ -223,9 +223,9 @@ export function projectUnit(input: UnitProjectionInput): UnitProjection {
   const skippedCarrierIds = adjustedIds.filter((id) => liveCarrierIds.has(id));
   if (skippedCarrierIds.length > 0) {
     warnings.push(
-      `Excluded ${skippedCarrierIds.length} checkpoint message(s) ${skippedCarrierIds.join(
+      `Excluded ${skippedCarrierIds.length} checkpoint/compress summary-carrier message(s) ${skippedCarrierIds.join(
         ", ",
-      )} from the compression range — they carry the visible summary of still-active block(s), which a plain message-ref range does not supersede. The checkpoints stay visible; to fold them, reference the block ids (bN..bM) instead.`,
+      )} from the compression range — they carry the visible summary of still-active block(s), which a plain message-ref range does not supersede. The carriers stay visible; to fold them, reference the block ids (bN..bM) instead.`,
     );
   }
   const rangeMessageIds = adjustedIds.filter(
