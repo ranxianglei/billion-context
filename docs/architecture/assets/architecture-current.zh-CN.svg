@@ -97,7 +97,7 @@
   <text x="848" y="280" class="b">rid 账本</text>
   <text x="848" y="300" class="s">（id 永不复用）</text>
   <text x="848" y="320" class="s">CompressionState →</text>
-  <text x="848" y="334" class="s">state_fields 表</text>
+  <text x="848" y="334" class="s">session_ext + 块 kstate_json</text>
 
   <!-- 6. serveFromLedger + egress mapping -->
   <rect x="1026" y="130" width="196" height="210" rx="8" fill="#e0e7ff" stroke="#4f46e5"/>
@@ -160,7 +160,7 @@
   <text x="66" y="778" class="ok">✓ 痛点 1 已解决——state 单一来源</text>
   <text x="66" y="800" class="okb">state 曾住三处（双写分叉、#5403 OOM、</text>
   <text x="66" y="816" class="okb">重启重组）。现在：egress state 视图 +</text>
-  <text x="66" y="832" class="okb">state_fields 表；账本写一次、读一次。</text>
+  <text x="66" y="832" class="okb">session_ext kstate；账本写一次、读一次。</text>
 
   <rect x="496" y="752" width="430" height="86" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
   <text x="512" y="778" class="ok">✓ 痛点 2 已解决——身份落盘</text>

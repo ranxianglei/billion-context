@@ -98,7 +98,7 @@
   <text x="848" y="280" class="b">rid ledger</text>
   <text x="848" y="300" class="s">(ids never reused)</text>
   <text x="848" y="320" class="s">CompressionState →</text>
-  <text x="848" y="334" class="s">state_fields table</text>
+  <text x="848" y="334" class="s">session_ext + block kstate_json</text>
 
   <!-- 6. serveFromLedger + egress mapping -->
   <rect x="1026" y="130" width="196" height="210" rx="8" fill="#e0e7ff" stroke="#4f46e5"/>
@@ -161,7 +161,7 @@
   <text x="66" y="778" class="ok">✓ Pain 1 resolved — state has one source</text>
   <text x="66" y="800" class="okb">state lived in three places (dual-write fork, #5403 OOM,</text>
   <text x="66" y="816" class="okb">restart re-assembly). Now: egress state view + the</text>
-  <text x="66" y="832" class="okb">state_fields table; the ledger is written once, read once.</text>
+  <text x="66" y="832" class="okb">session_ext kstate; the ledger is written once, read once.</text>
 
   <rect x="496" y="752" width="430" height="86" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
   <text x="512" y="778" class="ok">✓ Pain 2 resolved — identity lands on disk</text>
