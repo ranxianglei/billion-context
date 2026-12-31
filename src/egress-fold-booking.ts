@@ -23,7 +23,7 @@ import { type FoldDeltaResult, type CoreMessage, type CompressionState, highestU
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
-import { EgressConcurrentWriteError, EgressFullTableLoadError } from "./storage/egress-state.js";
+import { EgressConcurrentWriteError, EgressFullTableLoadError, isEgressHeadRow } from "./storage/egress-state.js";
 import { listEgressPendingForSession, type EgressPendingTurn } from "./server/egress-pending.js";
 import { isFoldCarrierId, isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
@@ -99,7 +99,7 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     // flow writer refused them). They are OUTBOUND-ONLY artifacts — drop them
     // at the source so every consumer (fold/fork/compress) replays a clean
     // conversation and the fold's full diff force-retires the stale rows.
-    const conversation = view.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || byRaw[r.msgid] !== undefined) && !isResponsesTurnSeparatorId(r.msgid));
+    const conversation = view.filter((r) => !isEgressHeadRow(r.msgid) && (byRaw[`r${r.rid}`] !== undefined || byRaw[r.msgid] !== undefined) && !isResponsesTurnSeparatorId(r.msgid)); // #9801: head rows (system/tools) are not fold conversation
     if (conversation.length === 0) return null;
     const rebuilt = rebuildCoreFromLog(conversation);
     if (!rebuilt) return null;

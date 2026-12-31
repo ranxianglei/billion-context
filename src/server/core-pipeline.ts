@@ -150,10 +150,14 @@ export function recordEgressLaneTurn(args: {
      *  Persisted to the system row's `sys_in`; `systemText` stays in
      *  `bytes`. Required: the lane always holds the split. */
     systemInput: string;
+    /** #9801: the client's RAW tool-declaration bytes for the tools head row
+     *  (egress-tools). The proxy-injected bili tools are NOT stored. Omitted =
+     *  no tools row this turn. */
+    toolsInput?: string;
     chainDeclared?: boolean;
     deferTo: EgressDeferHandler;
 }): EgressViewRow[] | null {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, toolsInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
     // #9606: PURE RESEND — the swap layer found ZERO fresh rows (tailFrom < 0
     // with no unpaired rows; #9607: the interleaved shape — a paired row after
@@ -187,6 +191,7 @@ export function recordEgressLaneTurn(args: {
         conversation: recordConversation,
         systemText,
         systemInput,
+        toolsInput,
         log,
         blockLedger: egressBlockLedgerFor(session),
         armed: egressArmed,

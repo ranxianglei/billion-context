@@ -49,7 +49,7 @@
  * corrupted/truncated log).
  */
 
-import { upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
+import { upsertEgressRows, egressReplay, EgressStateCorruptError, EGRESS_SYSTEM_MSGID, EGRESS_TOOLS_MSGID, EGRESS_TOOLS_RID, isEgressHeadRow, egressHeadRowRid, EGRESS_R_ROOT_RE, EgressIdentityFaultError, EgressConcurrentWriteError, type EgressDirection, type EgressOp, type EgressViewRow, type InsertOp, type UpdateOp } from "./egress-state.js";
 import { buildEgressBlockSnapshots, diffBlockSet, serializeKstateConstants, serializeKstateResidual, type EgressBlockLedgerInput, type EgressBlockOp, type EgressBlockSnapshot } from "./egress-block.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import type { EgressFoldBlockWrite } from "./egress-fold.js";
@@ -244,7 +244,10 @@ function assertEgressOpsInvariants(
     for (const op of ops) {
         // #9013: the system row IS the sentinel rid 0 — the exemption keys
         // on the rid, not the msgid constant (a U carries no msgid at all).
-        if (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev)) {
+        // #9801: the tools head row (rid -1) is exempt for the same reason —
+        // the store owns both head rows; a U on either is the armed gate's
+        // allowed carrier update, never content drift.
+        if (op.type === "U" && op.rid > 0 && !isServerIdMigrationU(op, prev)) {
             if (isKernelTruncationU(op, truncatedRids)) {
                 // #8921 audit: log every exemption so the ledger stays auditable.
                 loggerLog("info", `[egress] #8921 kernel-truncation U exempted (kernel latch provenance): session=${sessionId} rid=${op.rid} bytes=${op.bytes.length}`);
@@ -657,7 +660,7 @@ function egressParseOpRecord(sessionId: string, op: Extract<EgressOp, { type: "I
 export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp[]): void {
     for (const op of ops) {
         if (op.type === "D") continue;
-        if (op.rid === 0) continue; // #9013: the system row IS the sentinel rid 0
+        if (op.rid <= 0) continue; // #9013/#9801: head rows (system rid 0 / tools rid -1) carry no citation
         if (!Number.isInteger(op.rid) || op.rid < 1) {
             throw new EgressInvariantFaultError(
                 `egress session=${sessionId}: ${op.type} op on a non-system row carries non-addressable rid ${op.rid} — every recorded row lands with a citation tag`,
@@ -723,7 +726,7 @@ export function stampEgressOpCitations(sessionId: string, ops: readonly EgressOp
 export function assertEgressCitationInvariant(sessionId: string, ops: readonly EgressOp[]): void {
     for (const op of ops) {
         if (op.type === "D") continue;
-        if (op.rid === 0) continue; // #9013: the system row IS the sentinel rid 0
+        if (op.rid <= 0) continue; // #9013/#9801: head rows (system rid 0 / tools rid -1) carry no citation
         const rec = egressParseOpRecord(sessionId, op);
         if (rec.contentType === "tool-call") continue; // arguments payload, not citable text (see stampEgressOpCitations)
         const text = typeof rec.text === "string" ? rec.text : "";
@@ -846,18 +849,18 @@ function recordEgressTurnCore(args: EgressRecordArgs): EgressViewRow[] {
     // is exempt — the store owns that row.
     {
         const liveRids = new Set<number>();
-        for (const row of prev) if (typeof row.rid === "number" && row.rid !== 0) liveRids.add(row.rid);
+        for (const row of prev) if (typeof row.rid === "number" && row.rid > 0) liveRids.add(row.rid);
         for (const op of ops) {
             if (op.type === "D") {
                 for (let rid = op.start; rid <= op.end; rid += 1) liveRids.delete(rid);
             } else if (op.type === "I") {
-                if (op.rid !== 0 && liveRids.has(op.rid)) {
+                if (op.rid > 0 && liveRids.has(op.rid)) {
                     throw new EgressStateCorruptError(
                         sessionId,
                         `duplicate row id ${op.rid} (msgid ${op.msgid}) — reported as I but the row already exists: it is a U. The record leg records the upstream report as-is; it does not relabel or re-derive (#9609)`,
                     );
                 }
-                if (op.rid !== 0) liveRids.add(op.rid);
+                if (op.rid > 0) liveRids.add(op.rid);
             }
         }
     }
@@ -992,7 +995,7 @@ export function buildFoldDeltaOps(args: {
     const prevByRid = new Map<number, EgressViewRow>();
     const prevByMsgid = new Map<string, EgressViewRow>();
     for (const r of args.prev) {
-        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (isEgressHeadRow(r.msgid)) continue;
         if (typeof r.rid !== "number" || r.rid < 1) {
             throw new EgressIdentityFaultError(
                 `fold delta: prev row "${r.msgid}" carries no valid ledger rid — the store view is corrupt; refusing to map a delta against it`);

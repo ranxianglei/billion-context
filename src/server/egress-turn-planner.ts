@@ -9,7 +9,7 @@
 
 import { buildEgressViewRows, egressEchoContentEq } from "../storage/egress-view.js";
 import { EgressInvariantFaultError, isIdRemintU, isKernelTruncationU, isReasoningBlankU, isServerIdMigrationU, type EgressOpLogStore, type EgressRecordArgs, type EgressSourceMsg } from "../storage/egress-record.js";
-import { buildCreateReanchorOps, buildFoldOps, buildReconcileOps, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressChainAnchorError, EgressIdentityFaultError, upsertEgressRows, type EgressOp, type EgressViewRow } from "../storage/egress-state.js";
+import { buildCreateReanchorOps, buildFoldOps, buildReconcileOps, EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, EGRESS_TOOLS_RID, EgressChainAnchorError, EgressIdentityFaultError, upsertEgressRows, type EgressOp, type EgressViewRow } from "../storage/egress-state.js";
 import { isResponsesTurnSeparatorId } from "../turn-separator.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 
@@ -260,6 +260,10 @@ export type EgressTurnPlanArgs = {
      *  fast-path key (was fold-only → a plain turn's nudge delta was lost on
      *  restart). Optional: absent = this turn does not persist nudge. */
     nudgeJson?: string;
+    /** #9801: the client's RAW tool-declaration bytes for the tools head row
+     *  (egress-tools). Omitted = no tools row this turn. The proxy-injected bili
+     *  tools are NOT stored — only the client's own declaration, byte-faithful. */
+    toolsInput?: string;
     /** #8970 (deferred req booking — the issue's final rule: book the req
      *  only at res done): when present (and the turn is not a compress fold),
      *  the append does NOT run at prepare time. The fully-computed batch
@@ -304,7 +308,7 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
     // retired with the pin mechanism — it protected the dual-identity system
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
-    const next = buildEgressViewRows(conversation, systemText);
+    const next = buildEgressViewRows(conversation, systemText, args.toolsInput);
     // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
     // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
     // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them
@@ -459,7 +463,7 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
     if (
         args.chainDeclared === true
         && args.reanchor !== true
-        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids)))
+        && ops.some((op) => op.type === "D" || (op.type === "U" && op.rid !== 0 && op.rid !== EGRESS_TOOLS_RID && !isServerIdMigrationU(op, prev) && !isIdRemintU(op, prev) && !isKernelTruncationU(op, args.truncatedRids) && !isReasoningBlankU(op, args.reasoningBlankRids))) // #9801: tools head U (rid -1) is server-rendered, not a chain-tail rewrite
     ) {
         throw new EgressChainAnchorError(
             `previous_response_id chain declaration unverifiable (no response-id registry exists server-side) and recording this turn would rewrite or retire existing ledger rows (session ${sessionId}) — the ledger is NOT re-based on a chain tail; nothing was recorded, recovery is to resend the full input without previous_response_id`,

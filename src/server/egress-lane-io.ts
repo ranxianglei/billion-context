@@ -55,11 +55,11 @@ import { buildEgressViewRows, egressEchoContentEq, LEADING_ACP_TAG_RE } from "..
 import { planEgressTurn } from "./egress-turn-planner.js";
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import type { CompressResultRecord } from "../compress-result.js";
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError } from "../storage/egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EgressConcurrentWriteError, EgressFullTableLoadError, isEgressHeadRow } from "../storage/egress-state.js";
 import { EnvelopeRejectError } from "./envelope.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { outputBudgetField, readOutputBudget } from "./budget.js";
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { rebuildCoreFromLog, readFlowTools } from "../storage/egress-serve.js";
 import { isFoldCarrierId } from "../turn-separator.js";
 import { getStore } from "../persist.js";
 import type { EgressViewRow } from "../storage/egress-state.js";
@@ -819,6 +819,59 @@ export function establishedSystemFor(sessionId: string): string {
     return st.egressSystemInput?.(sessionId) ?? "";
 }
 
+// #9801: the stored client tools declaration for a session — the tools analog of
+// establishedSystemFor. Serves an omission turn (client declared no tools) and a
+// recording-failure turn from the authoritative flow instead of dropping the tools.
+export function establishedToolsFor(sessionId: string): string | undefined {
+    const st = getStore().egressOpLogStore();
+    if (st === null || st === undefined) return undefined;
+    const view = st.egressStateView(sessionId);
+    const t = readFlowTools(view);
+    return t !== undefined && t.length > 0 ? t : undefined;
+}
+
+/**
+ * #9801: the client's RAW tool-declaration bytes for the tools head row, per
+ * protocol. The responses lane's tool declarations ride the wire-only leading
+ * input[].additional_tools run (the probe collects them on every resend,
+ * #5527×#9633); the other three lanes declare tools in the top-level `tools`
+ * parameter. Returns the canonical JSON of the declaration (deterministic for
+ * a given client declaration, so the #8908 per-row upsert writes a U only when
+ * the declaration CHANGES — owner ruling m00249), or undefined when the client
+ * declared none (no tools row; a later omission serves the stored row).
+ */
+export function clientToolsInput(
+    parsed: Record<string, unknown>,
+    protocol: string,
+    convField: string,
+    preambleToolItems?: readonly Record<string, unknown>[],
+): string | undefined {
+    if (protocol === "responses") {
+        let items = preambleToolItems;
+        if (items === undefined || items.length === 0) {
+            const arr = parsed[convField];
+            if (Array.isArray(arr)) {
+                const collected: Record<string, unknown>[] = [];
+                for (const el of arr) {
+                    if (el === null || typeof el !== "object") break;
+                    const rec = el as Record<string, unknown>;
+                    if (rec["type"] === "additional_tools") collected.push(rec);
+                    else if (rec["role"] === "system" || rec["role"] === "developer") continue;
+                    else break;
+                }
+                items = collected;
+            }
+        }
+        if (items !== undefined && items.length > 0) return JSON.stringify(items);
+        // #9801: no additional_tools items present = absent (omission keeps established).
+        // An explicit empty declaration is an additional_tools item with tools:[] (length>0, stored above).
+        return undefined;
+    }
+    const tools = parsed["tools"];
+    if (Array.isArray(tools) && tools.length > 0) return JSON.stringify(tools);
+    return Array.isArray(tools) ? "[]" : undefined; // #9801: explicit empty array = removal
+}
+
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -834,6 +887,8 @@ export function recordEgressTurnSafely(
         /** #9275: the client's RAW system for the system row's `sys_in` (see
          *  recordEgressTurn systemInput). Omitted = legacy single-text stamp. */
         systemInput?: string;
+        /** #9801: the client's RAW tool-declaration bytes for the tools head row. */
+        toolsInput?: string;
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
@@ -890,6 +945,7 @@ export function recordEgressTurnSafely(
             conversation: args.conversation,
             systemText: args.systemText,
             systemInput: args.systemInput,
+            toolsInput: args.toolsInput,
             nowMs: Date.now(),
             blockLedger: args.blockLedger,
             armed: args.armed,
@@ -980,7 +1036,7 @@ export function stampFlowNumbers(
     // un-filtered view — the production caller (egressOpLogSource) pre-filters,
     // so this is a no-op there. Never pair positionally against rows that
     // still contain system rows: that would silently shift every stamp.
-    const numbered = rows.filter((r) => r.type !== "system");
+    const numbered = rows.filter((r) => !isEgressHeadRow(r.msgid)); // #9801: mirror rebuildCoreFromLog's head-row skip (system AND tools) so stamps pair 1:1
     let touched = false;
     const out = rebuilt.map((m, i) => {
         const row = numbered[i];
