@@ -1,26 +1,27 @@
 /**
- * Turn-aligned folding classification (#8432).
+ * Turn-aligned classification (#8432, re-scoped by #9753).
  *
- * Turn-aligned mode splits the user channel into two roles:
+ * Classifies user-channel messages by position into two roles:
  *
- *   - **turn anchors** — the user message that STARTS a turn. They join the
- *     soft-protected zone (computeProtectedRefs Rule 4): no recommended
- *     range may span one, and the #3953 truncation is the apply-side
- *     backstop. User text therefore stays verbatim on the wire, and the
- *     summary never has to re-quote it (the nudge says so explicitly).
- *   - **mid-turn appends ("steers")** — user messages the host injects
- *     while the model is still working (opencode's `delivery: "steer"`,
- *     queued prompts that land mid-work, follow-ups typed during a run).
- *     They are carved from fold ranges exactly like protected exchanges
- *     (span-safe: a range may span them, the carve keeps them visible),
- *     and they never act as a fold boundary — the turn they were appended
- *     to owns the boundary.
+ *   - **turn anchors** — the user message that STARTS a turn. TurnStrategy
+ *     (#9753) uses these as the boundaries of its turn-aligned fold ranges.
+ *     Anchors are NOT protected: #9753 removed the old #8432 soft zone
+ *     (Rule 4), so a turn's user message FOLDS into that turn's summary like
+ *     any other message. The summary is the only record of the turn's intent
+ *     (see TURN_ALIGNED_NOTE); only the FIRST user message stays on the wire,
+ *     via the prune first-user pin.
+ *   - **mid-turn appends ("steers")** — user messages the host injects while
+ *     the model is still working (opencode's `delivery: "steer"`, queued
+ *     prompts, follow-ups typed during a run). #9753 removed the steer carve,
+ *     so steers fold like ordinary messages (not span-safe protected). They
+ *     are still classified — the predecessor scan is what separates them from
+ *     anchors — though anchors are the only set consumed today.
  *
  * Classification is wire-shape only (the kernel never sees host metadata):
  * the nearest VISIBLE, non-synthetic predecessor message decides.
  *
  *   - predecessor is a tool-call / tool-result / another user message
- *     → the model was still working (or the user chained messages): append.
+ *     → the model was still working (or the user chained messages): steer.
  *   - predecessor is an assistant / system / reasoning message, or there is
  *     none (session start) → a new turn started: anchor.
  *
@@ -30,9 +31,8 @@
  * work the turn produced.
  *
  * Known heuristic limit: a prompt typed right after an ESC interrupt also
- * follows a tool-result, so it classifies as an append. The consequence is
- * only one lost fold boundary (the message stays visible either way) — never
- * a wrong fold.
+ * follows a tool-result, so it classifies as a steer. The consequence is only
+ * one lost fold boundary — never a wrong fold.
  */
 
 import type { Config, CoreMessage } from "./types.js";
@@ -41,9 +41,12 @@ import { virtualToolPathOf } from "./protected.js";
 import { defaultCountTokens } from "./tokenize.js";
 
 export interface TurnClassification {
-  /** Raw ids of turn-anchor user messages (soft-zone members). */
+  /** Raw ids of turn-anchor user messages — TurnStrategy's fold boundaries.
+   *  NOT protected: they fold into the summary (#9753). */
   anchors: Set<string>;
-  /** Raw ids of mid-turn appends (span-safe carve, never a boundary). */
+  /** Raw ids of mid-turn appends. NOT carved (#9753) — they fold like ordinary
+   *  messages; classified for completeness (anchors are the only set consumed
+   *  today). */
   steers: Set<string>;
 }
 
@@ -76,11 +79,10 @@ function isInvisibleToTurns(
  * pass the real set wherever the classification gates a fold (#8434
  * Finding B): a folded assistant predecessor changes the nearest VISIBLE
  * predecessor, so an empty set can classify the first message after a fold
- * differently than the screening side did. The default estimator is the
- * production one (CJK-aware, tokenize.ts): the protection cap must be
- * judged with the same estimator on the advertise and execute sides
- * (#8434 Finding A) — chars/4 underestimates CJK mass and would advertise
- * an oversized message as foldable while the cap check rejects it.
+ * differently than the screening side did.
+ *
+ * (`_countTokens` is retained for call-signature stability; the #8432
+ * protection cap it once sized was removed in #9753, so it is unused.)
  *
  * Returns empty sets when turnAligned is not enabled (zero behavior change).
  */

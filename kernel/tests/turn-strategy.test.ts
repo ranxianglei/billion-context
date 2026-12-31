@@ -5,8 +5,9 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import { prune } from "../src/prune.js";
-import type { Config, CoreMessage } from "../src/types.js";
+import type { Config, CoreMessage, CompressionBlock } from "../src/types.js";
 import { defaultCountTokens } from "../src/tokenize.js";
+import { refNumber } from "../src/recommend.js";
 
 function config(overrides: Partial<Config> = {}): Config {
   return {
@@ -270,5 +271,79 @@ test("TurnStrategy: pressure value drives an end-to-end oversized-turn fold (anc
     contentSurvivors.length,
     0,
     "all turn content folds away, got: " + JSON.stringify(ids),
+  );
+});
+
+
+// --- #9753 straddle safety: a turn span must split at a covered hole (an
+// already-folded block) instead of straddling it. This is the TurnStrategy
+// counterpart of covered-region-straddle.test.ts (which covers the legacy
+// MessageRangeStrategy). Without the hole check, buildSpanRanges would emit one
+// range spanning the covered ref and applyCompression would absorb the nested
+// block at outputTier 1 ("t1 eats t1").
+
+function coveredBlock(effectiveMessageIds: string[]): CompressionBlock {
+  return {
+    blockId: "b1",
+    runId: "r1",
+    tier: 1,
+    active: true,
+    topic: "",
+    summary: "covered region",
+    directMessageIds: effectiveMessageIds,
+    effectiveMessageIds,
+    directBlockIds: [],
+    compressedTokens: 0,
+    createdAt: Date.now(),
+    survivedCount: 0,
+    generation: "young",
+  };
+}
+
+test("TurnStrategy: a turn span splits at a covered hole instead of straddling the active block", () => {
+  // u1(anchor) a1 a2 a3 u2(anchor). 'a2' (m00003) is folded into an ACTIVE
+  // block, so it left the visible array — its ref stays assigned (a ref-map
+  // hole with no array-index gap). TurnStrategy must NOT bridge it.
+  const messages: CoreMessage[] = [
+    msg("u1", "q1"),
+    msg("a1", "x".repeat(50), "assistant"),
+    msg("a2", "x".repeat(50), "assistant"),
+    msg("a3", "x".repeat(50), "assistant"),
+    msg("u2", "q2"),
+  ];
+  const state = createInitialState();
+  state.messageRefs = assignRefs(messages, {
+    existing: state.messageRefs,
+    nextIndex: 1,
+  }).map;
+  state.blocks = [coveredBlock(["a2"])];
+  // Visible view: a2 removed; refs m00001..m00005 stay assigned.
+  const visible = [messages[0], messages[1], messages[3], messages[4]]; // u1,a1,a3,u2
+  const proposal = new TurnStrategy().propose({
+    view: { messages: visible, blocks: state.blocks },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+  });
+  const ranges = proposal.contextRanges.compressible;
+  // HARD property: no recommended range may span the covered m00003.
+  for (const r of ranges) {
+    const s = refNumber(r.startRef)!;
+    const e = refNumber(r.endRef)!;
+    assert.ok(
+      !(s <= 3 && 3 <= e),
+      "range " + r.startRef + "-" + r.endRef + " straddles covered m00003",
+    );
+  }
+  // The span split at the hole: a range ends at m00002 (before) and one starts
+  // at m00004 (after), rather than one range m00001..m00004.
+  const pairs = ranges.map((r) => [r.startRef, r.endRef]);
+  assert.ok(
+    pairs.some(([s, e]) => s === "m00001" && e === "m00002"),
+    "a sub-range must end before the hole: " + JSON.stringify(pairs),
+  );
+  assert.ok(
+    pairs.some(([s]) => s === "m00004"),
+    "a sub-range must start after the hole: " + JSON.stringify(pairs),
   );
 });

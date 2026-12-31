@@ -203,16 +203,18 @@ export function computeProtectedRefs(
 
 // ─── 2. Build Compressible + Protected Ranges ────────────────────────────────
 
-/** Numeric part of a message ref ("m00005" → 5); null for non-m refs. */
-function refNumber(ref: string): number | null {
+/** Numeric part of a message ref ("m00005" → 5); null for non-m refs.
+ *  Exported for TurnStrategy (#9753) so both strategies share the hole logic. */
+export function refNumber(ref: string): number | null {
   const m = /^m(\d+)$/i.exec(ref);
   return m ? Number(m[1]) : null;
 }
 
 /** True when a recorded-dead ref sits STRICTLY between two live ref numbers —
  *  the endpoints themselves are live (a dead endpoint can't be a compressible
- *  message), so only interior holes matter (#3192/#3205). */
-function hasHoleRefBetween(
+ *  message), so only interior holes matter (#3192/#3205). Exported for
+ *  TurnStrategy (#9753) so both strategies share the identical hole check. */
+export function hasHoleRefBetween(
   holeNums: ReadonlySet<number>,
   lo: number,
   hi: number,

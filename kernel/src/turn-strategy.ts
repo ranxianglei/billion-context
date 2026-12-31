@@ -11,24 +11,24 @@
  *     passed by the caller / nudge; falls back to config.compress.minCompressRange):
  *     consecutive SMALL turns accumulate into one block; a turn LARGER than the
  *     pressure is split into multiple blocks. "Group several turns" and "split one
- *     big turn" are the SAME accumulation path — no special-casing. target <= 0 =>
- *     all turns into one range. The tail is always emitted.
- *   - Each fold range STARTS at its first message: an anchor start makes #3953
- *     CARVE the anchor (the user message stays visible); a content start folds.
+ *     big turn" are the SAME accumulation path — no special-casing.
  *
- * Why the range starts at the anchor (the decisive mechanism):
- *   At apply, #3953 (unit-projection.ts:414) truncates a fold at the first
- *   INTERIOR protected message — but ONLY when `firstProtectedIdx > 0`. When
- *   the range's FIRST message is protected (the anchor, firstProtectedIdx===0)
- *   it does NOT truncate; it CARVES every protected message out (anchors stay
- *   visible, never folded) and folds the intervening content into one summary.
- *   So a range that starts at an anchor yields exactly the t1 shape the design
- *   calls for: N preserved turn anchors + 1 summary block. No projection-layer
- *   change is required — #3953 already carves HEAD-protected ranges.
+ * What happens to the anchor at apply (#9753 — Rule 4 removed):
+ *   Turn anchors are NO LONGER soft-protected, so #3953 does NOT carve them —
+ *   a turn's user message FOLDS into that turn's summary like any other
+ *   message. The summary is therefore the only record of the turn's user
+ *   intent, which is why TURN_ALIGNED_NOTE / the turn-mode preamble instruct
+ *   the model to capture "what was asked / done / found / remains" per turn.
+ *   (Only the FIRST user message stays on the wire, via the prune first-user
+ *   pin — prune.ts — not via any anchor protection.)
  *
- * This is an EXPERIMENTAL strategy (user: "先这样做做实验才能知道最好策略").
- * It is selected explicitly; MessageRangeStrategy remains the default so the
- * existing behavior is untouched until the experiment is wired in.
+ * Straddle safety (#9753, shared with MessageRangeStrategy):
+ *   buildSpanRanges splits a span at every ref-map HOLE — a covered ref (an
+ *   already-folded block) or a recorded-dead ref — using the SAME refNumber /
+ *   hasHoleRefBetween helpers buildCompressibleRanges uses. A turn range can
+ *   therefore never span an already-compressed block: the span is cut into the
+ *   sub-ranges on either side of the hole, and the post-hole range is marked
+ *   noMergeBefore so the merge pass cannot re-bridge it.
  */
 import type {
   CompressibleRange,
@@ -43,6 +43,8 @@ import { countMessageTokens } from "./tokenize.js";
 import {
   buildCompressibleRange,
   computeProtectedRefs,
+  hasHoleRefBetween,
+  refNumber,
   screenRecommendedUnits,
 } from "./recommend.js";
 import type {
@@ -78,6 +80,22 @@ export class TurnStrategy implements RecommendStrategy {
     );
     if (anchors.size === 0) return emptyProposal();
 
+    // Ref-map holes = covered refs (already-folded blocks) ∪ dead refs. These
+    // are the barriers buildSpanRanges splits at — the same hole set
+    // MessageRangeStrategy uses, so neither strategy can straddle a block.
+    const holeRefNums = new Set<number>();
+    for (const deadRef of state.deadRefs ?? []) {
+      const n = refNumber(deadRef);
+      if (n !== null) holeRefNums.add(n);
+    }
+    for (const coveredId of covered) {
+      const r = state.messageRefs.byRaw[coveredId];
+      if (r) {
+        const n = refNumber(r);
+        if (n !== null) holeRefNums.add(n);
+      }
+    }
+
     // Order anchors by array index.
     const indexOf = new Map<string, number>();
     messages.forEach((m, i) => indexOf.set(m.id, i));
@@ -106,36 +124,56 @@ export class TurnStrategy implements RecommendStrategy {
     // SMALL turns accumulate into one block; a turn LARGER than the pressure is
     // split into multiple blocks. "Group several turns" and "split one big turn"
     // are the same accumulation (user: the two are 融洽的, 没有矛盾和边界).
-    // Each group's range STARTS at its first message: when that message is a
-    // turn anchor, #3953 CARVES the anchor (the user message stays visible)
-    // instead of truncating at it (see the file header); a content-start range
-    // folds. target <= 0 => the degenerate "all turns into one range" shape.
-    // The tail is always emitted (不够推荐的末尾就是一组).
     const target = input.pressureTarget ?? config.compress.minCompressRange;
     const turnRanges: CompressibleRange[] = [];
-    if (target <= 0) {
-      const r = buildSpanRange(
-        messages,
-        turns[0]!.start,
-        turns[turns.length - 1]!.end,
-        state,
-        countTokens,
+
+    // Head span (#9753): any messages BEFORE the first visible anchor belong to
+    // no turn (an early anchor may be covered/folded, leaving earlier content
+    // orphaned). Emit them as their own content-start range so they stay
+    // foldable instead of accumulating on the wire forever.
+    if (turns[0]!.start > 0) {
+      turnRanges.push(
+        ...buildSpanRanges(
+          messages,
+          0,
+          turns[0]!.start - 1,
+          state,
+          countTokens,
+          holeRefNums,
+          covered,
+        ),
       );
-      if (r) turnRanges.push(r);
+    }
+
+    if (target <= 0) {
+      turnRanges.push(
+        ...buildSpanRanges(
+          messages,
+          turns[0]!.start,
+          turns[turns.length - 1]!.end,
+          state,
+          countTokens,
+          holeRefNums,
+          covered,
+        ),
+      );
     } else {
       let pendingStart: number | null = null;
       let pendingEnd = -1;
       let pendingChars = 0;
       const flush = (): void => {
         if (pendingStart !== null) {
-          const r = buildSpanRange(
-            messages,
-            pendingStart,
-            pendingEnd,
-            state,
-            countTokens,
+          turnRanges.push(
+            ...buildSpanRanges(
+              messages,
+              pendingStart,
+              pendingEnd,
+              state,
+              countTokens,
+              holeRefNums,
+              covered,
+            ),
           );
-          if (r) turnRanges.push(r);
         }
         pendingStart = null;
         pendingEnd = -1;
@@ -144,8 +182,7 @@ export class TurnStrategy implements RecommendStrategy {
       for (const t of turns) {
         if (t.chars > target) {
           // Oversized turn: emit the accumulated small turns first, then split
-          // this turn into ~target-sized pieces (the first piece keeps the
-          // anchor; the rest are pure content).
+          // this turn into ~target-sized pieces.
           flush();
           for (const r of splitTurnRange(
             messages,
@@ -154,6 +191,8 @@ export class TurnStrategy implements RecommendStrategy {
             target,
             state,
             countTokens,
+            holeRefNums,
+            covered,
           )) {
             turnRanges.push(r);
           }
@@ -172,11 +211,10 @@ export class TurnStrategy implements RecommendStrategy {
       protected: [],
     };
 
-    // Screen the grouped ranges. The projection #3953-carves each range's
-    // leading anchor (and any interior protected message) out of the fold.
-    // #9753: screen on the array class applyCompression runs on (the host's
-    // screenSource when provided), mirroring MessageRangeStrategy. No-op when
-    // screenSource is unset — ranges are built on view.messages either way.
+    // Screen the grouped ranges on the array class applyCompression runs on
+    // (the host's screenSource when provided), mirroring MessageRangeStrategy.
+    // No-op when screenSource is unset — ranges are built on view.messages
+    // either way.
     const screenArray = input.screenSource ?? messages;
     const screenProtectedRefs = computeProtectedRefs(
       screenArray,
@@ -198,21 +236,26 @@ export class TurnStrategy implements RecommendStrategy {
 }
 
 /**
- * Build a CompressibleRange over messages[start..end] inclusive, skipping any
- * message without a ref (unaddressable). The span INCLUDES its leading anchor
- * (the caller guarantees messages[start] is a turn anchor). Assembles the range
- * through buildCompressibleRange (recommend.ts) — the SAME helper
+ * Build the foldable CompressibleRange(s) over messages[start..end] inclusive,
+ * splitting at every ref-map HOLE (a covered ref — an already-folded block — or
+ * a recorded-dead ref). Messages without a ref are unaddressable and skipped;
+ * covered messages are skipped (they are the hole, not foldable content). Each
+ * emitted sub-range ends before a hole and the sub-range that opens AFTER a hole
+ * is marked noMergeBefore so the merge pass cannot re-bridge across it. Assembles
+ * each sub-range through buildCompressibleRange (recommend.ts) — the SAME helper
  * buildCompressibleRanges uses — so the two strategies cannot drift apart on
- * range fields (chars for the apply-side minCompressRange gate, userMsgs,
- * toolPct/textPct, startIndex/endIndex for positional ordering).
+ * range fields.
  */
-function buildSpanRange(
+function buildSpanRanges(
   messages: readonly CoreMessage[],
   start: number,
   end: number,
   state: CompressionState,
   countTokens: CountTokensFn,
-): CompressibleRange | null {
+  holeRefNums: ReadonlySet<number>,
+  covered: ReadonlySet<string>,
+): CompressibleRange[] {
+  const ranges: CompressibleRange[] = [];
   let count = 0;
   let tokens = 0;
   let chars = 0;
@@ -222,11 +265,54 @@ function buildSpanRange(
   let lastRef: string | null = null;
   let firstIndex = -1;
   let lastIndex = -1;
+  let lastRefNum: number | null = null;
+  let openedAfterHole = false;
+
+  const flush = (): void => {
+    if (count > 0 && firstRef !== null && lastRef !== null) {
+      const range = buildCompressibleRange({
+        firstRef,
+        lastRef,
+        firstIndex,
+        lastIndex,
+        count,
+        tokens,
+        chars,
+        toolCount,
+        userMsgs,
+      });
+      if (openedAfterHole) range.noMergeBefore = true;
+      ranges.push(range);
+    }
+    count = 0;
+    tokens = 0;
+    chars = 0;
+    userMsgs = 0;
+    toolCount = 0;
+    firstRef = null;
+    lastRef = null;
+    firstIndex = -1;
+    lastIndex = -1;
+    openedAfterHole = false;
+  };
+
   for (let i = start; i <= end; i++) {
     const m = messages[i];
     if (!m) continue;
+    if (covered.has(m.id)) continue; // covered message = the hole itself, skip
     const ref = state.messageRefs.byRaw[m.id];
     if (!ref) continue; // unrefed → unaddressable, skip
+    const refNum = refNumber(ref);
+    // A hole strictly between the last accumulated ref and this one → close the
+    // current sub-range; the next one opens after the hole (noMergeBefore).
+    if (lastRefNum !== null && refNum !== null) {
+      const lo = Math.min(refNum, lastRefNum);
+      const hi = Math.max(refNum, lastRefNum);
+      if (hi - lo > 1 && hasHoleRefBetween(holeRefNums, lo, hi)) {
+        flush();
+        openedAfterHole = true;
+      }
+    }
     if (firstRef === null) {
       firstRef = ref;
       firstIndex = i;
@@ -239,28 +325,19 @@ function buildSpanRange(
     tokens += countMessageTokens(m, countTokens);
     if (m.role === "user") userMsgs++;
     if (isToolMessage(m)) toolCount++;
+    lastRefNum = refNum;
   }
-  if (count === 0 || firstRef === null || lastRef === null) return null;
-  return buildCompressibleRange({
-    firstRef,
-    lastRef,
-    firstIndex,
-    lastIndex,
-    count,
-    tokens,
-    chars,
-    toolCount,
-    userMsgs,
-  });
+  flush();
+  return ranges;
 }
 
 /**
- * Split one oversized turn [start..end] into ~target-sized sub-ranges. The
- * first sub-range starts at `start` (the turn's anchor, so #3953 carves it and
- * the user message stays visible); subsequent sub-ranges are pure content. Cuts
- * at a message boundary once the accumulated chars reach the target (a single
- * message larger than the target cannot be split further — it makes its piece
- * oversized, which is the best available). The leftover tail is always emitted.
+ * Split one oversized turn [start..end] into ~target-sized sub-ranges. Each
+ * piece is built via buildSpanRanges (so a piece is itself cut at any hole
+ * inside it). Cuts at a message boundary once the accumulated chars reach the
+ * target (a single message larger than the target cannot be split further — it
+ * makes its piece oversized, which is the best available). The leftover tail is
+ * always emitted.
  */
 function splitTurnRange(
   messages: readonly CoreMessage[],
@@ -269,6 +346,8 @@ function splitTurnRange(
   target: number,
   state: CompressionState,
   countTokens: CountTokensFn,
+  holeRefNums: ReadonlySet<number>,
+  covered: ReadonlySet<string>,
 ): CompressibleRange[] {
   const ranges: CompressibleRange[] = [];
   let subStart = start;
@@ -276,15 +355,17 @@ function splitTurnRange(
   for (let i = start; i <= end; i++) {
     subChars += messages[i]?.text?.length ?? 0;
     if (subChars >= target) {
-      const r = buildSpanRange(messages, subStart, i, state, countTokens);
-      if (r) ranges.push(r);
+      ranges.push(
+        ...buildSpanRanges(messages, subStart, i, state, countTokens, holeRefNums, covered),
+      );
       subStart = i + 1;
       subChars = 0;
     }
   }
   if (subStart <= end) {
-    const r = buildSpanRange(messages, subStart, end, state, countTokens);
-    if (r) ranges.push(r);
+    ranges.push(
+      ...buildSpanRanges(messages, subStart, end, state, countTokens, holeRefNums, covered),
+    );
   }
   return ranges;
 }

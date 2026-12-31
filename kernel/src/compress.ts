@@ -2153,24 +2153,34 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
     // verbatim (build/screen array split + the two protected-set computations
     // preserved). Swapping recommendation algorithms = swapping the strategy
     // instance; nothing downstream of this node changes.
-    // #9753: strategy selection — "turn" opts into turn-aligned folding
-    // (TurnStrategy); unset / anything else runs the traditional
-    // MessageRangeStrategy (byte-identical to before).
+    // #9753: strategy selection — "turn" + turnAligned opts into turn-aligned
+    // folding (TurnStrategy); anything else runs the traditional
+    // MessageRangeStrategy (byte-identical to before). turnAligned is REQUIRED:
+    // TurnStrategy's classifyTurnMessages returns no anchors when turnAligned is
+    // not true, so recommending "turn" without it would silently recommend
+    // nothing — requiring both keeps the "false opts out to the legacy strategy"
+    // promise true (review #9764 finding 2).
     const strategy =
-      ctx.config.recommendStrategy === "turn"
+      ctx.config.recommendStrategy === "turn" && ctx.config.turnAligned === true
         ? turnStrategy
         : messageRangeStrategy;
     // #9753: nudge pressure → per-block chunk target. The context that has
     // grown since the last nudge reference is the pressure signal; TurnStrategy
     // chunks turn-aligned content up to this target (a big pressure → bigger
-    // blocks). Unset / <=0 → the strategy falls back to
-    // config.compress.minCompressRange. MessageRangeStrategy ignores it.
+    // blocks). MessageRangeStrategy ignores it. When there is no growth since the
+    // last nudge (or no nudge yet), pass undefined — NOT 0 — so the strategy
+    // falls back to config.compress.minCompressRange; a literal 0 would hit
+    // TurnStrategy's degenerate "all turns into one range" path and could fold a
+    // healthy context into a single block right after a fold shrank it (review
+    // #9764 finding 6).
     const pressureRef =
       io.state.nudge?.lastNudgeShownTokens ||
       io.state.nudge?.lastPerMessageNudgeTokens ||
       0;
     const pressureTarget =
-      pressureRef > 0 ? Math.max(0, ctx.tokenCount - pressureRef) : undefined;
+      pressureRef > 0 && ctx.tokenCount > pressureRef
+        ? ctx.tokenCount - pressureRef
+        : undefined;
     const proposal = strategy.propose({
       view: { messages: buildArray, blocks: io.state.blocks ?? [] },
       state: io.state,
