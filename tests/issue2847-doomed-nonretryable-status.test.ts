@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -151,7 +152,9 @@ async function seedStuckMeter(ctx: Ctx, sessionId: string, lastInputTokens = 7_3
     s.stats.lastInputTokensOrigin = "http://127.0.0.1:1";
 }
 
-test("e2e #2847: a multi-MB doomed-shape payload is folded-then-forwarded — the upstream's own verdict is authoritative (#7537)", async () => {
+test("e2e #2847: a multi-MB doomed-shape payload is folded-then-forwarded — the upstream's own verdict is authoritative (#7537)", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const root = mkdtempSync(path.join(tmpdir(), "bili-2847-"));
     const { ctx, calls, close } = await setup();
     try {

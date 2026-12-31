@@ -1,4 +1,5 @@
 import { test, before } from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -352,7 +353,9 @@ test("#408: persist — flat v1 negative lastInputTokens clamps to 0 on load", a
     });
 });
 
-test("#408/#660: prepareOpenai — post-fold provider usage reaches the host verbatim", async () => {
+test("#408/#660: prepareOpenai — post-fold provider usage reaches the host verbatim", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstreamBodies: string[] = [];
@@ -462,7 +465,9 @@ mitm: { enabled: false, domains: [] },
     }
 });
 
-test("#590: pi plugin mode reports folded usage verbatim", async () => {
+test("#590: pi plugin mode reports folded usage verbatim", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
@@ -587,7 +592,9 @@ mitm: { enabled: false, domains: [] },
     }
 });
 
-test("#623: omp plugin mode reports folded usage verbatim", async () => {
+test("#623: omp plugin mode reports folded usage verbatim", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     // Mirrors the #590 pi e2e, binding the session as omp; reusing the proven
     // pi fixture guarantees a real fold (not a vacuous pass).
     _setStoreForTest(new SessionStore({ enabled: true }));
@@ -847,7 +854,9 @@ async function setupZCodeCompressedSession(h: { bodies: string[]; url: string })
     return h.bodies.length;
 }
 
-test("#648/#660: ZCode (anthropic wire, plain proxy client) reports folded usage verbatim", async () => {
+test("#648/#660: ZCode (anthropic wire, plain proxy client) reports folded usage verbatim", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     await withZCodeHarness(async (h) => {
         const afterSetup = await setupZCodeCompressedSession(h);
         const r2 = await fetch(h.url, {
@@ -992,7 +1001,9 @@ async function setupCodexCompressedSession(h: { bodies: string[]; url: string },
     return h.bodies.length;
 }
 
-test("#645/#660: codex UA client (responses wire) reports folded usage verbatim", async () => {
+test("#645/#660: codex UA client (responses wire) reports folded usage verbatim", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     await withCodexHarness(async (h) => {
         const afterSetup = await setupCodexCompressedSession(h, CODEX_UA_645);
         const r2 = await fetch(h.url, {

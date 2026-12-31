@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -160,7 +161,8 @@ const post = (ctx: Ctx, messages: Array<{ role: string; content: string }>) =>
         body: JSON.stringify({ model: "gpt-test", stream: true, messages }),
     });
 
-for (const pluginMode of [false, true]) test(`a probe that the local egress fuse would reject folds before forwarding (${pluginMode ? "plugin" : "proxy"})`, async () => {
+for (const pluginMode of [false, true]) test(`a probe that the local egress fuse would reject folds before forwarding (${pluginMode ? "plugin" : "proxy"})`, async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
     const { ctx, calls, close } = await setup(undefined, 1_000_000);
     try {
         const sessionId = `probe-egress-cjk-${pluginMode ? "plugin" : "proxy"}`;
@@ -201,7 +203,9 @@ async function seedStuckMeter(ctx: Ctx, sessionId: string, lastInputTokens = 7_3
     s.stats.lastInputTokensOrigin = "http://127.0.0.1:1";
 }
 
-test("e2e #2313 a: estimate-only trigger forwards once instead of folding — success settles a usage baseline", async () => {
+test("e2e #2313 a: estimate-only trigger forwards once instead of folding — success settles a usage baseline", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const { ctx, calls, close } = await setup();
     try {
         await seedStuckMeter(ctx, "i2313-a");
@@ -227,7 +231,9 @@ test("e2e #2313 a: estimate-only trigger forwards once instead of folding — su
     }
 });
 
-test("e2e #2313 b: probe 400 arms current-route evidence (origin-stamped) — the #1195 refold folds within the request", async () => {
+test("e2e #2313 b: probe 400 arms current-route evidence (origin-stamped) — the #1195 refold folds within the request", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const rejectBody = JSON.stringify({ error: { message: "prompt is too long: 33000 tokens > 20000 maximum" } });
     const { ctx, calls, close } = await setup(rejectBody);
     try {
@@ -255,7 +261,9 @@ test("e2e #2313 b: probe 400 arms current-route evidence (origin-stamped) — th
     }
 });
 
-test("e2e #2313 c: with a current-route usage baseline the fold-first behavior is unchanged", async () => {
+test("e2e #2313 c: with a current-route usage baseline the fold-first behavior is unchanged", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const { ctx, calls, close } = await setup();
     try {
         // Evidence present: usage-grade baseline measured on THIS route.
@@ -283,7 +291,9 @@ test("e2e #2313 c: with a current-route usage baseline the fold-first behavior i
     }
 });
 
-test("e2e #2313 d: probe 400 without a parseable window arms the fallback shrink origin-stamped — the #1195 refold still recovers", async () => {
+test("e2e #2313 d: probe 400 without a parseable window arms the fallback shrink origin-stamped — the #1195 refold still recovers", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     // No window number in the rejection → armOverflowShrink's fallback branch
     // (arm at min(declared, payload estimate)) — the branch test b's stated-
     // window rejection never reaches. Without ITS origin stamp the arm keeps
@@ -312,7 +322,9 @@ test("e2e #2313 d: probe 400 without a parseable window arms the fallback shrink
     }
 });
 
-test("e2e #2313 e: a probe 400 stating only an input-length RANGE arms the shrink — the DashScope livelock recovers", async () => {
+test("e2e #2313 e: a probe 400 stating only an input-length RANGE arms the shrink — the DashScope livelock recovers", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     // DashScope compatible-mode rejects an over-long input as "Range of input
     // length should be [1, 20000]" — no token/length-subject phrase, so while it
     // was unrecognized as an overflow the arm never fired, the probe gate

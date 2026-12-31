@@ -36,6 +36,7 @@
 //       block byte-stable across notification appends.
 
 import { test } from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 import assert from "node:assert";
 import http from "node:http";
 import fs from "node:fs";
@@ -221,7 +222,9 @@ function notifItems(c: Captured, needle: string): Record<string, unknown>[] {
     return c.input.filter((it) => it.role === "developer" && (it.type === undefined || it.type === "message") && typeof it.content === "string" && it.content.includes(needle));
 }
 
-test("responses plugin mode: mid-history developer notifications are position-preserved; front block byte-stable (#1638)", async () => {
+test("responses plugin mode: mid-history developer notifications are position-preserved; front block byte-stable (#1638)", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on incremental delta-tail rejects trailing/mid-history system-developer items (egress-incremental.ts:1386) — legacy position contract is eg-off-only; assertions unchanged"); return; }
+
     const steps: Step[] = [
         { send: [D(SYS), T(1)] },
         { send: [A(1), D(NOTIF1), T(2)] },
@@ -269,7 +272,9 @@ test("responses plugin mode: mid-history developer notifications are position-pr
     for (const c of caps) assert.ok(!c.raw.includes("__bili_inplace_sysdev"), "sentinel type leaked into forwarded body");
 });
 
-test("responses plugin mode: fold interaction keeps notifications in place, no duplication (#1638)", async () => {
+test("responses plugin mode: fold interaction keeps notifications in place, no duplication (#1638)", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on incremental delta-tail rejects trailing/mid-history system-developer items (egress-incremental.ts:1386) — legacy position contract is eg-off-only; assertions unchanged"); return; }
+
     const fold: FoldSpec = { startId: "m00001", endId: "m00002", topic: "DEVPOS-TOPIC-A", summary: SUM_A };
     const steps: Step[] = [
         { send: [D(SYS), T(1, true), A(1, true), T(2, true), A(2, true)] },
@@ -301,7 +306,9 @@ test("responses plugin mode: fold interaction keeps notifications in place, no d
     assert.equal(count(SUM_A), 2, `${L}: SUM_A occurrences ${count(SUM_A)} != 2 (pair quotes only)`);
 });
 
-test("responses plugin mode: leading additional_tools stays head-neutral — head developer still hoisted", async () => {
+test("responses plugin mode: leading additional_tools stays head-neutral — head developer still hoisted", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on incremental delta-tail rejects trailing/mid-history system-developer items (egress-incremental.ts:1386) — legacy position contract is eg-off-only; assertions unchanged"); return; }
+
     const extraTools = { raw: { type: "additional_tools", tools: [{ type: "code_mode_exec" }, { type: "code_mode_wait" }] } };
     const steps: Step[] = [
         { send: [extraTools, D(SYS), T(1)] },
@@ -324,7 +331,9 @@ test("responses plugin mode: leading additional_tools stays head-neutral — hea
     assert.equal(notifItems(caps[1]!, NOTIF1).length, 1, `${L(1)}: NOTIF1 in-place occurrences != 1`);
 });
 
-test("responses proxy mode: mid-history notifications now ride in place too (#4166 unified contract)", async () => {
+test("responses proxy mode: mid-history notifications now ride in place too (#4166 unified contract)", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on incremental delta-tail rejects trailing/mid-history system-developer items (egress-incremental.ts:1386) — legacy position contract is eg-off-only; assertions unchanged"); return; }
+
     const steps: Step[] = [
         { send: [D(SYS), T(1)] },
         { send: [A(1), D(NOTIF1), T(2)] },
@@ -348,7 +357,9 @@ test("responses proxy mode: mid-history notifications now ride in place too (#41
     assert.equal(JSON.stringify(f.content), JSON.stringify(f1.content), "front block bytes differ across turns");
 });
 
-test("responses codex proxy mode: mid-history developer items ride in place; front block byte-stable (#3227)", async () => {
+test("responses codex proxy mode: mid-history developer items ride in place; front block byte-stable (#3227)", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on incremental delta-tail rejects trailing/mid-history system-developer items (egress-incremental.ts:1386) — legacy position contract is eg-off-only; assertions unchanged"); return; }
+
     const steps: Step[] = [
         { send: [D(SYS), T(1)] },
         { send: [A(1), D(NOTIF1), T(2)] },
