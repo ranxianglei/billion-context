@@ -6,16 +6,16 @@
 >
 > **ライブドキュメント（オーナー裁定 2026-11-08）。** モジュール境界、図示されたデータフロー、テーブル、レーン、またはワイヤーパスを変更する PR は、同じ PR 内で影響を受けるページ、図、およびこのハブテーブルを更新する必要があります。CI は機械的な部分（`tools/check-architecture-docs.mjs`）を強制します。ルールの本文は [AGENTS.md](../AGENTS.md) の "Documentation Layout" セクションにあります。
 
-## 全体アーキテクチャ（2026-11-08 時点、master、ストレージスキーマ v11）
+## 全体アーキテクチャ（2026-12-31 時点、master、ストレージスキーマ v12）
 
 ![全体アーキテクチャ](./architecture/assets/architecture-current.en.svg)
 （ビットマップフォールバック: [architecture-current.en.png](./architecture/assets/architecture-current.en.png)）
 
 読み方:
 
-- **左から右へは 1 つのモデルリクエストの流れです。** ホストレーン（dsh / pi / opencode / codex / ベアプロキシクライアント）はすでにアイデンティティ（ヘッダー内のセッション ID。プラグインレーンはエンベロープ内で要素ごとのホスト msgid を保持 — #5842 コレクター）を保持しています。イングレスアダプター（`prepare-*`）はワイヤーを正規化し、`lane-decisions` はリクエストの形状 × スティッキーセッションバインディングに基づいてリクエストを 4 つのレーンのいずれかにルーティングします。レーンは正規化されたコアを **acp-kernel** 圧縮エンジン（フォールド判定 / サマリー / リファレンス台帳 — コアはホスト作業によって書き換えられることはありません）に渡し、エグレスマッピング（`coreTo*`）は 4 つのワイヤー向けに再シリアライズし、モデルエンドポイントが応答します。
-- **インディゴ色の帯は単一の SQLite ファイル**（スキーマ v11）です：行レベルのソースオブトゥルース。12 個のテーブルチップと赤い **kstate JSON** チップ。
-- **右側の 3 つの赤いボックスは、#5643 の進化（スナップショットテーブル圧縮基盤）が対象とする構造的なペインポイント**です：3 か所に分散して存在する状態、ディスクに永続化されないホストアイデンティティ、そして統一されたスナップショットテーブルではなく各スライスを個別にパッチするファストパス。下部のストリップは進化の目標（6 段階の固定チェーン、単一のストレージソースオブトゥルース）を示しています — これは*提案*（#5643）であり、まだ構築されていません。
+- **左から右へは 1 つのモデルリクエストの流れです。** ホストレーン（dsh / pi / opencode / codex / ベアプロキシクライアント）はすでにアイデンティティを保持しています（ヘッダー内のセッション ID。プラグインレーンはエンベロープ内で要素ごとのホスト msgid を保持）。イングレスアダプター（\`prepare-*\`）はワイヤーを正規化し、エンベロープを取り除きます。egress プレーンが**デフォルトオン**（オーナー裁定 2026-12-09）になったため、メインパスは **egress プレーン増分プローブ**（\`src/server/egress-incremental.ts\`）です。rid 基準（サーバー発行の ACP \`rid\` タグであり、バイト接頭辞ではない）で動作し、接頭辞は egress 台帳からシードし、増分テールのみをデコードします——プレーン上ではレガシーの全量パースは廃止されました（#9633）。\`lane-decisions\`（egress 対応）がレーンごとの compress / nudge / billing 判断を解決し、共有 middle \`runCorePipeline\`（#9174）が **acp-kernel** のフォールド判定を実行します（カーネルはホスト作業によって書き換えられません）。記録シーム（\`recordEgressLaneTurn\`：\`egress_flow\` + \`egress_state\` + ブロックテーブル、同一トランザクション）でターンを記録し、\`serveFromLedger\` が**マテリアライズされた state ビュー**からエグレスを提供します — モデルが見るものを決定するのは state テーブルです（オーナー裁定 2026-12-31）。カーネル入力は state ビュー + 新規テールです（#8312）。エグレスマッピング（\`coreTo*\`）が 4 つのワイヤー向けに再シリアライズし、モデルエンドポイントが応答します。プレーン前のパス（レガシー全量再送、増分プラグインレーン、D レーンのスナップショットレンダリング）はプレーンオフ / デグレード時のフォールバックとして残ります。v5 ウォーターマーク fastpath は廃止されました（#9435）。
+- **インディゴ色の帯は単一の SQLite ファイル**（スキーマ v12）です — 行レベルのソースオブトゥルースです。sessions / messages / content / blocks / refs / checkpoints / kv_store などの core tables のほかに、**egress プレーンファミリー**を載せました — \`egress_flow\`（append-only 台帳、\`rid\` 採番）、\`egress_state\`（マテリアライズされた live ビュー）、ブロック台帳（\`egress_block_flow\` / \`egress_block_state\`）、\`egress_usage\`、\`egress_debug\`。さらに \`l1_world\`（stage-0 アイデンティティ台帳）と \`state_fields\` テーブル（kstate スリム分割：無界の CompressionState フィールドを \`sessions.kstate_json\` カラムから移出、#6785）です。
+- **旧図が赤字で囲んでいた 3 つの構造的ペインポイントは解決されました。** 状態はもう 3 か所に分散していません（egress state ビュー + \`state_fields\` テーブルが単一ソース）。ホストアイデンティティはディスクに永続化されます（\`l1_world\`、stage-0 アイデンティティ台帳）。ファストパスも各スライスを個別にパッチすることはありません（egress プレーンがエグレス提供を統一）。#5643 の 6 段階チェーン（生バイト → プロトコル変換 → 書き換え → スナップショットテーブル適用 → エグレスマッピング → エグレス）は**構築済み**です — \`l1_world\` が stage 0 であり、egress プレーンがスナップショットテーブル適用 + マテリアライズ state です。提案ではありません。詳しくは [egress-plane](./egress-plane.md) · [中文](./egress-plane.zh-CN.md) を参照してください。
 
 ## モジュール台帳
 
@@ -25,8 +25,8 @@
 | `pipeline` | リクエストパイプライン（handle / prepare-* / relay / inject） | [pipeline.md](./architecture/pipeline.md) · [zh](./architecture/pipeline.zh-CN.md) · [ja](./architecture/pipeline.ja.md) | ✅ |
 | `lanes` | ホストレーン（dsh / pi / opencode / codex / ベアプロキシ + lane-decisions） | [lanes.md](./architecture/lanes.md) · [zh](./architecture/lanes.zh-CN.md) · [ja](./architecture/lanes.ja.md) | ✅ |
 | `kernel` | 圧縮エンジン（acp-kernel: フォールド、サマリー、リファレンス台帳） | [kernel.md](./architecture/kernel.md) · [zh](./architecture/kernel.zh-CN.md) · [ja](./architecture/kernel.ja.md) | ✅ |
-| `identity` | セッションおよびメッセージのアイデンティティ（セッション ID、ペルソナフォーク、msgid チャネル） | [identity.md](./architecture/identity.md) · [zh](./architecture/identity.zh-CN.md) · [ja](./architecture/identity.ja.md) | ✅ |
-| `fastpaths` | ファストパス（増分レーン、v5 ウォーターマーク、D レーンのスナップショットレンダリング） | [fastpaths.md](./architecture/fastpaths.md) · [zh](./architecture/fastpaths.zh-CN.md) · [ja](./architecture/fastpaths.ja.md) | ✅ |
+| `identity` | セッションおよびメッセージのアイデンティティ（セッション ID、ペルソナフォーク、msgid チャネル、egress `rid`） | [identity.md](./architecture/identity.md) · [zh](./architecture/identity.zh-CN.md) · [ja](./architecture/identity.ja.md) | ✅ |
+| `fastpaths` | ファストパスとデグレードフォールバック（増分レーン、D レーンのスナップショットレンダリング；v5 ウォーターマークは廃止 #9435） | [fastpaths.md](./architecture/fastpaths.md) · [zh](./architecture/fastpaths.zh-CN.md) · [ja](./architecture/fastpaths.ja.md) | ✅ |
 | `webui` | Web パネルおよび管理画面 | [webui.md](./architecture/webui.md) · [zh](./architecture/webui.zh-CN.md) · [ja](./architecture/webui.ja.md) | ✅ |
 | `update` | セルフアップデート、アドバイザリー、プラグインインストール | [update.md](./architecture/update.md) · [zh](./architecture/update.zh-CN.md) · [ja](./architecture/update.ja.md) | ✅ |
 

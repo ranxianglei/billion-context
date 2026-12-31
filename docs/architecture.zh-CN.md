@@ -6,16 +6,16 @@
 >
 > **实时维护文档（owner 裁定 2026-11-08）**：任何改动模块边界 / 数据流 / 表 / 车道 / 线上路径的 PR，必须**同一 PR** 更新对应页面 + 图 + 本总表。机械部分由 CI 强制（`tools/check-architecture-docs.mjs`）；规则条文见 [AGENTS.md](../AGENTS.md)「Documentation Layout」。
 
-## 整体架构（截至 2026-11-08，master，存储 schema v11）
+## 整体架构（截至 2026-12-31，master，存储 schema v12）
 
 ![整体架构](./architecture/assets/architecture-current.zh-CN.svg)
 （位图备选：[architecture-current.zh-CN.png](./architecture/assets/architecture-current.zh-CN.png)）
 
 读图方式：
 
-- **从左到右是一次模型请求的完整路径。** 宿主车道（dsh / pi / opencode / codex / 裸代理客户端）自带身份（session id 走请求头；插件车道逐元素宿主 msgid 走信封——#5842 采集）。入站适配器 `prepare-*` 归一化 wire，`lane-decisions` 按请求形状 × 会话粘滞绑定把请求分到四条车道之一，车道把 canonical cores 交给 **acp-kernel 压缩内核**（折叠判定 / 摘要 / ref 账本——宿主侧工作从不改写内核），出站映射 `coreTo*` 重序列化到四条 wire，模型端点应答。
-- **靛色带是唯一的 SQLite 文件**（schema v11）：行级事实源。12 张表 chips + 红色 **kstate JSON** chip。
-- **右侧三个红盒是结构性痛点**，#5643 演进提案（快照表压缩底座）针对的就是它们：状态三处住、宿主身份不落盘、快路径各自打补丁。底部一行是演进目标（六段固定链、单一存储真源）——那是**提案**（#5643），尚未实现。
+- **从左到右是一次模型请求的完整路径。** 宿主车道（dsh / pi / opencode / codex / 裸代理客户端）自带身份（session id 走请求头；插件车道逐元素宿主 msgid 走信封）。入站适配器 \`prepare-*\` 归一化 wire 并剥掉信封。egress 平面**默认开启**（owner 裁定 2026-12-09）后，主路径是 **egress 平面增量探针**（\`src/server/egress-incremental.ts\`）：以 rid 为锚（服务端签发的 ACP \`rid\` 标签，绝非字节前缀），前缀从 egress 账本取种子、只解码增量尾——全量解析在平面上已退役（#9633）。\`lane-decisions\`（egress-aware）解析各车道的 compress / nudge / billing 决策；共享中段 \`runCorePipeline\`（#9174）跑 **acp-kernel** 折叠判定（内核从不被宿主工作改写），并经记录接缝（\`recordEgressLaneTurn\`：\`egress_flow\` + \`egress_state\` + 块表，同一事务）入账本轮；\`serveFromLedger\` 从**物化 state 视图**提供出站——state 表决定模型看到什么（owner 裁定 2026-12-31），内核输入 = state 视图 + 新尾（#8312）。出站映射 \`coreTo*\` 重序列化到四条 wire，模型端点应答。平面前的路径（legacy 全量重发、增量插件车道、D-lane 快照渲染）作为平面关闭 / 降级兜底保留；v5 watermark 快路径已退役（#9435）。
+- **靛色带是唯一的 SQLite 文件**（schema v12）：行级事实源。除核心表（sessions / messages / content / blocks / refs / checkpoints / kv_store / …）外，现在承载 **egress 平面表族**——\`egress_flow\`（追加式账本，\`rid\` 发号）、\`egress_state\`（物化活视图）、块账本（\`egress_block_flow\` / \`egress_block_state\`）、\`egress_usage\`、\`egress_debug\`——外加 \`l1_world\`（stage-0 身份账本）与 \`state_fields\` 表（kstate 瘦身拆分：无界 CompressionState 字段移出 \`sessions.kstate_json\` 列，#6785）。
+- **旧图右侧红盒的三个结构性痛点已解决。** 状态不再三处住（egress state 视图 + \`state_fields\` 表是唯一来源）；宿主身份落盘（\`l1_world\`，stage-0 身份账本）；快路径不再各自打补丁（egress 平面统一出站服务）。#5643 六段链（原始字节 → 协议翻译 → 改写 → 快照表应用 → 出站映射 → 出站）**已建成**——\`l1_world\` 是 stage 0，egress 平面是快照表应用 + 物化 state——不再是提案。出站主干详见 [egress-plane](./egress-plane.zh-CN.md)。
 
 ## 模块总表
 
@@ -25,8 +25,8 @@
 | `pipeline` | 请求管道（handle / prepare-* / relay / inject） | [pipeline.zh-CN.md](./architecture/pipeline.zh-CN.md) · [EN](./architecture/pipeline.md) | ✅ |
 | `lanes` | 宿主车道（dsh / pi / opencode / codex / 裸代理 + lane-decisions；Pi Anthropic 全量请求兼容） | [lanes.zh-CN.md](./architecture/lanes.zh-CN.md) · [EN](./architecture/lanes.md) | ✅ |
 | `kernel` | 压缩内核（acp-kernel：折叠 / 摘要 / ref 账本） | [kernel.zh-CN.md](./architecture/kernel.zh-CN.md) · [EN](./architecture/kernel.md) | ✅ |
-| `identity` | 会话与消息身份（session id / persona fork / msgid 通道） | [identity.zh-CN.md](./architecture/identity.zh-CN.md) · [EN](./architecture/identity.md) | ✅ |
-| `fastpaths` | 快路径（增量车道 / v5 watermark / D-lane 快照渲染） | [fastpaths.zh-CN.md](./architecture/fastpaths.zh-CN.md) · [EN](./architecture/fastpaths.md) | ✅ |
+| `identity` | 会话与消息身份（session id / persona fork / msgid 通道 / egress `rid`） | [identity.zh-CN.md](./architecture/identity.zh-CN.md) · [EN](./architecture/identity.md) | ✅ |
+| `fastpaths` | 快路径与降级兜底（增量车道 / D-lane 快照渲染；v5 watermark 已退役 #9435） | [fastpaths.zh-CN.md](./architecture/fastpaths.zh-CN.md) · [EN](./architecture/fastpaths.md) | ✅ |
 | `webui` | Web 面板与 admin 面 | [webui.zh-CN.md](./architecture/webui.zh-CN.md) · [EN](./architecture/webui.md) | ✅ |
 | `update` | 自更新、advisory、插件安装 | [update.zh-CN.md](./architecture/update.zh-CN.md) · [EN](./architecture/update.md) | ✅ |
 

@@ -1,6 +1,6 @@
 # 模块：Web 面板与 admin 面（`src/web` + `src/server/admin.ts`）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [webui.md](./webui.md) · 截至 2026-11-08，master
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [webui.md](./webui.md) · 截至 2026-12-31，master
 
 ![Web 面板模块](./assets/webui.zh-CN.svg)
 （位图备选：[webui.zh-CN.png](./assets/webui.zh-CN.png)）

@@ -1,6 +1,6 @@
 # 模块：压缩内核（`kernel/` — acp-kernel，仓内）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [kernel.md](./kernel.md) · 截至 2026-11-08，master，kernel v0.0.184
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [kernel.md](./kernel.md) · 截至 2026-12-31，master，kernel v0.0.254
 
 ![压缩内核模块](./assets/kernel.zh-CN.svg)
 （位图备选：[kernel.zh-CN.png](./assets/kernel.zh-CN.png)）

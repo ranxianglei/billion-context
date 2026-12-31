@@ -1,6 +1,6 @@
 # 模块：快路径（增量车道 / v5 水位 / D-lane / legacy）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [fastpaths.md](./fastpaths.md) · 截至 2026-11-08，master
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [fastpaths.md](./fastpaths.md) · 截至 2026-12-31，master
 
 ![快路径模块](./assets/fastpaths.zh-CN.svg)
 （位图备选：[fastpaths.zh-CN.png](./assets/fastpaths.zh-CN.png)）
