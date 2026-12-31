@@ -119,3 +119,37 @@ test("#9753: default tier2Trigger (1000) does NOT make a few t1 blocks count-rea
       ")",
   );
 });
+
+// THE pressure test: count path is OFF (tier2Trigger=1000, only 2 blocks), so
+// t2 can ONLY fire via the token-pressure/mass path. Same high usage as the
+// counter-case above, but the tier-1 summary MASS clears the min-pressure-
+// benefit floor. If this routes to tier 2, t2 is pressure-driven (not count).
+test("#9753: t2 fires by PRESSURE+MASS alone with the count path OFF (tier2Trigger=1000)", () => {
+  const core = createCore();
+  const cfg = config({ tiers: { enabled: true, tier2Trigger: 1000, tier3Trigger: 2000 } });
+  const messages = turns(4);
+  let state = assignAll(messages);
+  const big = "x".repeat(24000); // ~6000 tok each => ~12000 tier-2 pending > minBenefit 5000
+  const res = core.applyCompression({
+    ranges: [
+      { startRef: "m00001", endRef: "m00004", summary: big, topic: "batch-a" },
+      { startRef: "m00005", endRef: "m00008", summary: big, topic: "batch-b" },
+    ],
+    messages,
+    state,
+    config: cfg,
+  });
+  assert.deepEqual(res.result.errors, [], "applyCompression must not error");
+  state = res.state;
+  const t1 = state.blocks.filter((b) => b.active && b.tier === 1);
+  assert.equal(t1.length, 2, "2 active tier-1 blocks — but 2 << tier2Trigger 1000, count path OFF");
+  const turn = core.processTurn({ messages, state, config: cfg, tokenCount: 92_000 });
+  assert.equal(
+    turn.nudge.tier,
+    2,
+    "t2 MUST fire via pressure+mass alone (count path off); got tier=" +
+      turn.nudge.tier +
+      " reason=" +
+      turn.nudge.reason,
+  );
+});
