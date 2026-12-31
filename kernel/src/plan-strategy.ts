@@ -37,6 +37,7 @@ import type {
   CoreMessage,
 } from "./types.js";
 import { collectAgedCompressCallIds } from "./protected.js";
+import { refToIndex } from "./refs.js";
 import {
   collectCompressCarrierCallIds,
   collectCompressCarrierMessageIds,
@@ -83,14 +84,16 @@ export interface PlanRange {
 }
 
 /**
- * Parse a message ref ("mNNNNN") to its number, or null for anything else. A
- * block-id ref ("bN") denotes block-boundary distillation, not a raw fold, and
- * is never rejected by #9800 measure 4.
+ * Parse a message ref ("mNNNNN") to its number, or null for anything else.
+ * Delegates to the canonical refToIndex (kernel/src/refs.ts), which trims,
+ * lowercases, and bounds-checks — so an uppercase "M00003" parses as a message
+ * ref exactly as every other ref parser here does (#9800 F1: the old
+ * startsWith("m") was case-sensitive and let uppercase refs slip past the plan
+ * guards). A block-id ref ("bN") denotes block-boundary distillation, not a raw
+ * fold, and is never rejected by #9800 measure 4.
  */
 function messageRefNumber(ref: string): number | null {
-  if (!ref.startsWith("m")) return null;
-  const n = Number(ref.slice(1));
-  return Number.isFinite(n) ? n : null;
+  return refToIndex(ref);
 }
 
 /**
@@ -219,10 +222,17 @@ export class DefaultPlanStrategy implements PlanStrategy {
     // this is the plan-stage backstop for model-submitted ranges.
     const carrierRefs = collectActiveCarrierRefs(state, messages);
     const ranges = candidates.filter((range) => {
-      if (consumesActiveBlock(state, range)) return false;
       const rStart = messageRefNumber(range.startRef);
       const rEnd = messageRefNumber(range.endRef);
-      if (rStart === null || rEnd === null) return true; // block-id range
+      // #9800 F2: classify endpoints before applying guards. Mixed message/block
+      // endpoints are ambiguous — the executor resolves the block endpoint to an
+      // index span that can consume an active block or cover a carrier without
+      // either endpoint matching a block's recorded span — so reject rather than
+      // silently exempt. Both non-message = block-boundary distillation (exempt);
+      // both message = raw fold (block-overlap + carrier guards below).
+      if ((rStart === null) !== (rEnd === null)) return false; // mixed → reject
+      if (rStart === null || rEnd === null) return true; // both block refs: distillation
+      if (consumesActiveBlock(state, range)) return false;
       for (const carrierRef of carrierRefs) {
         if (carrierRef >= rStart && carrierRef <= rEnd) return false;
       }

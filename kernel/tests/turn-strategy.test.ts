@@ -347,3 +347,50 @@ test("TurnStrategy: a turn span splits at a covered hole instead of straddling t
     "a sub-range must start after the hole: " + JSON.stringify(pairs),
   );
 });
+
+test("TurnStrategy: no recommended range spans a compress carrier message (#9800 measure 3)", () => {
+  // u1(anchor) a1 <carrier: tool-call tc1 + tool-result tc1> a2 u2(anchor).
+  // The carrier is an ACTIVE block's summary carrier (the compress tool-call
+  // exchange tc1, carried on b1.compressCallId). It is visible in the flow, so
+  // measure 3 must make it a HOLE: no turn-aligned range may span it, because
+  // folding it would delete the summary from the flow table.
+  const messages: CoreMessage[] = [
+    msg("u1", "q1"),
+    msg("a1", "x".repeat(50), "assistant"),
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", toolCallId: "tc1", toolName: "compress", text: "the summary" },
+    { id: "carrierResult", role: "tool", contentType: "tool-result", toolCallId: "tc1", text: "ok" },
+    msg("a2", "x".repeat(50), "assistant"),
+    msg("u2", "q2"),
+  ];
+  const state = createInitialState();
+  state.messageRefs = assignRefs(messages, {
+    existing: state.messageRefs,
+    nextIndex: 1,
+  }).map;
+  const carrier: CompressionBlock = {
+    ...coveredBlock(["foldedX"]),
+    compressCallId: "tc1",
+  };
+  state.blocks = [carrier];
+  const proposal = new TurnStrategy().propose({
+    view: { messages, blocks: state.blocks },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+  });
+  const ranges = proposal.contextRanges.compressible;
+  assert.ok(ranges.length >= 1, "fixture must produce at least one range (non-vacuous)");
+  // HARD property: no recommended range may span the carrier (m00003 / m00004).
+  for (const r of ranges) {
+    const s = refNumber(r.startRef)!;
+    const e = refNumber(r.endRef)!;
+    assert.ok(
+      !(s <= 3 && 3 <= e),
+      "range " + r.startRef + "-" + r.endRef + " straddles carrier m00003",
+    );
+    assert.ok(
+      !(s <= 4 && 4 <= e),
+      "range " + r.startRef + "-" + r.endRef + " straddles carrier m00004",
+    );
+  }
+});

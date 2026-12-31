@@ -1651,15 +1651,14 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const foldReasoningBlank = ctx.session.metadata.reasoningBlank as
             | { enabled?: boolean; threshold?: number; tail?: boolean }
             | undefined;
-        // recommend→execute (model-driven): the model picked the ranges (the
-        // compress tool call above); the executor (applyCompression) is a PURE
-        // EXECUTOR — it makes no protection decisions of its own (the
-        // `?? computeProtectedRefs(...)` fallback is gone). This path applies the
-        // #4348 fold exemptions directly — applyFoldExemptions, the same single
-        // source of truth the plan stage (DefaultPlanStrategy) uses — so aged
-        // compress exchanges (foldable machine exhaust) are stripped from the
-        // carve's protected set. The plan→execute path (passive, #9793) routes
-        // through DefaultPlanStrategy instead; both call applyFoldExemptions.
+        // recommend→plan→execute (model-driven): the model picked the ranges (the
+        // compress tool call above); this path routes them through
+        // DefaultPlanStrategy.plan — the same plan stage the passive path (#9793)
+        // uses — so BOTH paths funnel through one plan owning the #4348 fold
+        // exemptions (aged compress exchanges stripped from the carve's protected
+        // set) AND the #9800 measure-4 guards (no range consumes an active block
+        // or its summary carrier). applyCompression is a PURE EXECUTOR — it makes
+        // no protection decisions of its own.
         const candidateExclusionRefs = new Set<string>();
         for (const pr of ctx.lastNudge?.protectedRanges ?? []) {
             for (const ref of pr.refs ?? []) candidateExclusionRefs.add(ref);

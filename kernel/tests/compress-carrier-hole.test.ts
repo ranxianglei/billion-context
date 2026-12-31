@@ -56,8 +56,13 @@ function carrierSetup() {
 test("#9800 measure 3: buildCompressibleRanges never advertises a range spanning an active compress carrier", () => {
   const { messages, state } = carrierSetup();
   const { compressible } = buildCompressibleRanges(messages, state, config());
-  console.log("PROBE carrier-hole compressible spans:", JSON.stringify(spans(compressible)));
-  const carrierNums = [2, 3];
+  // Derive the carrier refs from the fixture (not hardcoded) so shifting the
+  // fixture cannot silently turn this into a no-op.
+  const carrierNums = [
+    state.messageRefs.byRaw["carrierCall"],
+    state.messageRefs.byRaw["carrierResult"],
+  ].map(refNum);
+  // Negative: no advertised range may span a carrier ref.
   for (const r of compressible) {
     const s = refNum(r.startRef);
     const e = refNum(r.endRef);
@@ -65,4 +70,10 @@ test("#9800 measure 3: buildCompressibleRanges never advertises a range spanning
       assert.ok(!(s <= n && n <= e), "range " + r.startRef + ".." + r.endRef + " must not span carrier ref m0000" + n);
     }
   }
+  // Positive: the messages around the carrier are still advertised — guards
+  // against a degenerate "treat everything as a hole" implementation that
+  // returns zero ranges and trivially passes the negative check.
+  const advertised = new Set(spans(compressible).map((pair) => pair[0]));
+  assert.ok(advertised.has("m00001"), "c0 before the carrier must still be advertised");
+  assert.ok(advertised.has("m00004"), "c1 after the carrier must still be advertised");
 });
