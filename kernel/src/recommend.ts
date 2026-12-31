@@ -212,12 +212,12 @@ function refNumber(ref: string): number | null {
 /** True when a recorded-dead ref sits STRICTLY between two live ref numbers —
  *  the endpoints themselves are live (a dead endpoint can't be a compressible
  *  message), so only interior holes matter (#3192/#3205). */
-function hasDeadRefBetween(
-  deadRefNums: ReadonlySet<number>,
+function hasHoleRefBetween(
+  holeNums: ReadonlySet<number>,
   lo: number,
   hi: number,
 ): boolean {
-  for (const n of deadRefNums) if (n > lo && n < hi) return true;
+  for (const n of holeNums) if (n > lo && n < hi) return true;
   return false;
 }
 
@@ -235,11 +235,11 @@ interface NoMergeTarget {
  *  gap and position adjacency alone would re-emit one doomed span bracketing the
  *  dead ref. Runs over compressible + protected together so cross-type
  *  boundaries are covered too. */
-function markNoMergeAcrossDeadHoles(
+function markNoMergeAcrossHoles(
   ranges: NoMergeTarget[],
-  deadRefNums: ReadonlySet<number>,
+  holeNums: ReadonlySet<number>,
 ): void {
-  if (deadRefNums.size === 0 || ranges.length < 2) return;
+  if (holeNums.size === 0 || ranges.length < 2) return;
   const startPos = (r: NoMergeTarget): number =>
     r.startIndex ?? refNumber(r.startRef) ?? 0;
   const order = [...ranges].sort((a, b) => startPos(a) - startPos(b));
@@ -249,7 +249,7 @@ function markNoMergeAcrossDeadHoles(
     if (prevEnd === null || curStart === null) continue;
     const lo = Math.min(prevEnd, curStart);
     const hi = Math.max(prevEnd, curStart);
-    if (hi - lo > 1 && hasDeadRefBetween(deadRefNums, lo, hi)) {
+    if (hi - lo > 1 && hasHoleRefBetween(holeNums, lo, hi)) {
       order[i]!.noMergeBefore = true;
     }
   }
@@ -308,6 +308,23 @@ export function buildCompressibleRanges(
 
   const covered = coveredMessageIds(state);
 
+  // #9753: covered-region holes. A message folded into an ACTIVE block leaves
+  // the visible array (its ref stays assigned) — a ref-map hole with NO
+  // array-index gap, structurally identical to a dead-ref hole (#3192). Array-
+  // adjacency segmentation would bridge it and emit a span straddling the
+  // covered block (the "t1 eats t1" straddle: a message-range fold then absorbs
+  // the nested block at outputTier 1). Collect covered refs' numbers so the
+  // hole checks below treat covered regions exactly like dead refs. Anchors
+  // carved out of a block are NOT in effectiveMessageIds, so they stay foldable.
+  const coveredRefNums = new Set<number>();
+  for (const coveredId of covered) {
+    const coveredRef = state.messageRefs.byRaw[coveredId];
+    if (coveredRef) {
+      const n = refNumber(coveredRef);
+      if (n !== null) coveredRefNums.add(n);
+    }
+  }
+
   // #9753 (owner directive 2026-12-31): turnSteers computation REMOVED — the
   // steer carve is gone; mid-turn user appends fold like ordinary messages.
   // Turn alignment lives in the recommendation layer (TurnStrategy), not here.
@@ -357,6 +374,12 @@ export function buildCompressibleRanges(
       .map((ref) => refNumber(ref))
       .filter((n): n is number => n !== null),
   );
+  // #9753: dead-ref holes UNION covered-region holes. Both are ref-map holes
+  // with no array-index gap; both must break segmentation (in-loop below) and
+  // block re-merging (markNoMergeAcrossHoles). One combined set keeps a single
+  // authoritative hole check.
+  const holeRefNums = new Set<number>(deadRefNums);
+  for (const n of coveredRefNums) holeRefNums.add(n);
   let lastCompressibleRefNum: number | null = null;
 
   for (const msg of messages) {
@@ -441,18 +464,19 @@ export function buildCompressibleRanges(
     // the compressible branch below and fold like ordinary messages. Turn
     // protection now lives only in the recommendation layer (TurnStrategy).
 
-    // #3192/#3205: break the group at a dead-ref hole between this message and
-    // the previous compressible one (a dropped message leaves no array slot, so
-    // no earlier gap flag fires). Same level as covered/pruned/carrier gaps.
+    // #3192/#3205/#9753: break the group at a ref-map hole between this message
+    // and the previous compressible one — a dead ref OR a message folded into an
+    // active block (both leave no array slot, so no earlier gap flag fires).
+    // Same level as covered/pruned/carrier gaps.
     const curRefNum = refNumber(ref);
     if (
-      deadRefNums.size > 0 &&
+      holeRefNums.size > 0 &&
       curRefNum !== null &&
       lastCompressibleRefNum !== null
     ) {
       const lo = Math.min(curRefNum, lastCompressibleRefNum);
       const hi = Math.max(curRefNum, lastCompressibleRefNum);
-      if (hi - lo > 1 && hasDeadRefBetween(deadRefNums, lo, hi)) {
+      if (hi - lo > 1 && hasHoleRefBetween(holeRefNums, lo, hi)) {
         skipSinceCompressible = true;
         hardGapSinceCompressible = true;
       }
@@ -600,7 +624,7 @@ export function buildCompressibleRanges(
   }
   if (pcur) protectedRanges.push(pcur);
 
-  markNoMergeAcrossDeadHoles([...compressible, ...protectedRanges], deadRefNums);
+  markNoMergeAcrossHoles([...compressible, ...protectedRanges], holeRefNums);
 
   return {
     compressible: compressible.filter((g) => g.tokens > 0),
