@@ -31,8 +31,15 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { noteUnresolvedModelSession, UNRESOLVED_MODEL_SESSION_THRESHOLD, _resetUnresolvedModelSessionsForTest } from "../src/server/context-window.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 type LogEntry = { level: string; msg: string };
+
+// #9732: the egress plane is rid-anchored — a same-session repeat forks on the
+// proxy's echoed reply. Track the last stamped reply per session so drive()
+// replays the canonical client shape (echoed turn + new user) instead of a bare
+// resend (which eg-on rejects as bootstrap-over-nonempty-ledger, 500).
+const echoedReplies = new Map<string, unknown>();
 
 test("#5490 unit: noteUnresolvedModelSession counts DISTINCT sessions and fires exactly once", () => {
     _resetUnresolvedModelSessionsForTest();
@@ -104,19 +111,28 @@ async function startHarness(routesFor: RoutesFor, compress?: NonNullable<ProxyOp
 }
 
 async function drive(proxyPort: number, upPort: number, model: string, session: string): Promise<void> {
+    // #9732: fork on the echoed prior reply when this session already has one;
+    // the model-resolution contract under test is unchanged by the echo prefix.
+    const prev = echoedReplies.get(session);
+    const messages = prev !== undefined
+        ? [prev, { role: "user", content: "hello" }]
+        : [{ role: "user", content: "hello" }];
     const r = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upPort}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": session },
         // max_tokens must clear the side-request threshold (<=200 → passthrough,
         // kernel pipeline skipped) or [window-change] is never reached.
-        body: JSON.stringify({ model, max_tokens: 300, stream: true, messages: [{ role: "user", content: "hello" }] }),
+        body: JSON.stringify({ model, max_tokens: 300, stream: true, messages }),
     });
-    assert.equal(r.status, 200, `request must succeed, got ${r.status}: ${await r.text().catch(() => "")}`);
-    await r.body?.cancel().catch(() => { /* drained */ });
+    const text = await r.text();
+    assert.equal(r.status, 200, `request must succeed, got ${r.status}: ${text}`);
+    const echoed = clientReplyFromProxy("openai", text, true);
+    if (echoed !== null) echoedReplies.set(session, echoed);
 }
 
 async function withHarness<T>(routesFor: RoutesFor, compress: NonNullable<ProxyOptions["compress"]> | undefined, fn: (h: Awaited<ReturnType<typeof startHarness>>, logs: LogEntry[]) => Promise<void>): Promise<void> {
     _resetUnresolvedModelSessionsForTest();
+    echoedReplies.clear();
     const logs: LogEntry[] = [];
     setLogCapture((level, msg) => { logs.push({ level, msg }); });
     const h = await startHarness(routesFor, compress);

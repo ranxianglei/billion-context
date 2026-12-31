@@ -181,8 +181,13 @@ test("codex WS: probe and turns share ONE upstream connection (#3073)", { timeou
     const f = await fixture();
     try {
         await f.probe();
-        completed(await f.turn([user("shared-upstream-one")]));
-        completed(await f.turn([user("shared-upstream-one"), { type: "message", role: "assistant", content: [{ type: "output_text", text: "prior" }] }, user("shared-upstream-two")]));
+        const events1 = await f.turn([user("shared-upstream-one")]);
+        completed(events1);
+        // eg-on fork point: replay the stamped turn-1 output items (message +
+        // reasoning anchor) the client actually received, not a hand-written
+        // plain assistant — same echo discipline as codex-turn-isolation.
+        const echo1 = events1.filter(e => e.type === "response.output_item.done").map(e => e.item as Item);
+        completed(await f.turn([user("shared-upstream-one"), ...echo1, user("shared-upstream-two")]));
         assert.equal(f.rows.length, 3);
         // #3073 regression: the probe bypasses the pipeline that stamps
         // x-bili-hop / x-bili-tunnel on turn envelopes, so its handshake key
@@ -306,8 +311,10 @@ test("codex WS: later turns replay full history; no previous_response_id is ever
     const f = await fixture();
     try {
         await f.probe();
-        completed(await f.turn([user("turn-one-material")]));
-        completed(await f.turn([user("turn-one-material"), { type: "message", role: "assistant", content: [{ type: "output_text", text: "prior answer" }] }, user("turn-two")]));
+        const events1 = await f.turn([user("turn-one-material")]);
+        completed(events1);
+        const echo1 = events1.filter(e => e.type === "response.output_item.done").map(e => e.item as Item);
+        completed(await f.turn([user("turn-one-material"), ...echo1, user("turn-two")]));
         
         assert.equal(f.rows.length, 3);
         for (const row of f.rows) assert.equal(row.request.previous_response_id, undefined);
@@ -330,10 +337,13 @@ test("codex WS: folding covered history shrinks the replayed turn", { timeout: 3
         // turn would replace the kernel's conversation view instead of growing it.
         const replay: Item[] = [];
         const play = async (text: string): Promise<void> => {
-            const reply = completed(await f.turn([...replay, user(text)]));
+            const events = await f.turn([...replay, user(text)]);
+            completed(events);
             replay.push(user(text));
-            const message = Array.isArray(reply.output) ? (reply.output.find(item => item && typeof item === "object" && item.type === "message") as Item | undefined) : undefined;
-            if (message) replay.push(message);
+            // eg-on needs the full stamped reply (message + reasoning anchor) as
+            // the fork point; a message-only extraction drops the anchor and the
+            // next turn bootstraps instead of appending.
+            for (const e of events) if (e.type === "response.output_item.done" && e.item && typeof e.item === "object") replay.push(e.item as Item);
         };
         await play("session purpose: codex prefix-lane ACP integration");
         await play("OLD-BULKY-SENTINEL " + "unique filler content ".repeat(1200));
