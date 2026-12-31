@@ -60,8 +60,11 @@ const carriers = stateRows.filter((s) => s.type === "acp_summary").map((s) => s.
 // rid -> [blockIds covering it]; blockId -> coveredRanges
 const coveredBy = {};
 const blockCR = {};
+const blockActive = {};
 for (const b of blockRows) {
-  const cr = j(b.payload).coveredRanges || [];
+  const payload = j(b.payload);
+  blockActive[b.block_id] = payload.active !== false;
+  const cr = payload.coveredRanges || [];
   blockCR[b.block_id] = cr;
   for (const r of cr) for (let x = r.start; x <= r.end; x++) { (coveredBy[x] = coveredBy[x] || []).push(b.block_id); }
 }
@@ -92,9 +95,14 @@ const t4ok = firstUser === null || !dSet.has(firstUser);
 record("T4 first user message not deleted (informational)", t4ok,
   firstUser === null ? "no user messages (vacuous)" : t4ok ? "first user rid=" + firstUser + " not in any D range" : "NOTE: first user rid=" + firstUser + " inside a D range (prune pin keeps it on the wire regardless)");
 
-// ---- T5 (HARD): no double-cover ----
-const t5d = Object.entries(coveredBy).filter(([, bs]) => new Set(bs).size > 1);
-record("T5 no rid covered by two blocks (no double-fold)", t5d.length === 0,
+// ---- T5 (HARD): no double-cover (ACTIVE blocks only) ----
+// A deactivated block (active=false) no longer covers — it was superseded by a
+// later fold. Counting it as "covering" false-positives legitimate block
+// replacement (run4: b2 deactivated at op_seq 45, then b4 re-folded its region
+// at op_seq 47 — no two ACTIVE blocks ever overlapped). The invariant is: no
+// rid covered by two ACTIVE blocks simultaneously.
+const t5d = Object.entries(coveredBy).filter(([, bs]) => new Set(bs.filter((id) => blockActive[id])).size > 1);
+record("T5 no rid covered by two ACTIVE blocks (no double-fold)", t5d.length === 0,
   t5d.length === 0 ? "every rid covered <=1x" : "VIOLATION: " + t5d.slice(0, 10).map(([r, bs]) => r + "->" + [...new Set(bs)].join("+")).join(", "));
 
 // ---- T6 (info): shape classification ----
