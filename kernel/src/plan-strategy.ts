@@ -38,6 +38,7 @@ import type {
 } from "./types.js";
 import { collectAgedCompressCallIds } from "./protected.js";
 import { refToIndex } from "./refs.js";
+import { isRenderedSummaryMessage } from "./prune.js";
 import {
   collectCompressCarrierCallIds,
   collectCompressCarrierMessageIds,
@@ -166,6 +167,31 @@ function collectActiveCarrierRefs(
   return refs;
 }
 
+/**
+ * #9800 (measure 4, summary-node door) — does `ref` resolve to a rendered block
+ * summary node (acp_summary_bN, the exact shape prune emits)?
+ *
+ * A rendered-summary node carries a fresh ref that sits OUTSIDE its block's
+ * recorded span, so a range starting at it slips past both the span-overlap and
+ * carrier guards — but the executor's index-based nesting scan
+ * (blockVisibleInRange, boundaries.ts) still finds the block "visible in range"
+ * and consumes it, deleting the summary with zero errors/warnings (the livelock
+ * guard needs an empty filtered set, so it does not fire). The recommender never
+ * proposes such a range (it skips summary nodes), and folding a block is
+ * expressed by its block id (bN), never its rendered-summary node — so the plan
+ * force-excludes any range whose endpoint is one.
+ */
+function isSummaryEndpoint(
+  state: CompressionState,
+  messages: CoreMessage[],
+  ref: string,
+): boolean {
+  const msgId = state.messageRefs?.byRef?.[ref];
+  if (msgId === undefined) return false;
+  const msg = messages.find((m) => m.id === msgId);
+  return msg !== undefined && isRenderedSummaryMessage(msg);
+}
+
 export interface PlanInput<TRange extends PlanRange = CompressibleRange> {
   /**
    * The ranges the caller intends to fold this pass — submitted by the model
@@ -227,6 +253,16 @@ export class DefaultPlanStrategy implements PlanStrategy {
     // this is the plan-stage backstop for model-submitted ranges.
     const carrierRefs = collectActiveCarrierRefs(state, messages);
     const ranges = candidates.filter((range) => {
+      // #9800 summary-node ref door: a range whose endpoint resolves to a
+      // rendered summary node (acp_summary_bN) carries a fresh ref outside its
+      // block's span, so it slips past the span + carrier guards below — but the
+      // executor's index-based nesting still consumes the block. Reject it (the
+      // recommender never proposes it; folding a block uses its block id).
+      if (
+        isSummaryEndpoint(state, messages, range.startRef) ||
+        isSummaryEndpoint(state, messages, range.endRef)
+      )
+        return false;
       const rStartRaw = messageRefNumber(range.startRef);
       const rEndRaw = messageRefNumber(range.endRef);
       // #9800 F2: classify endpoints before applying guards. Mixed message/block

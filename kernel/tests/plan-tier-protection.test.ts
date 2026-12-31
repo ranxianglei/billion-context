@@ -249,3 +249,84 @@ test("a reversed range covering an active carrier is excluded (#9800 reversed en
   });
   assert.equal(result.ranges.length, 0, "reversed range covering an active carrier must be excluded");
 });
+
+// #9800 (summary-node door review): a rendered-summary node (acp_summary_bN) is a
+// system/text message whose ref sits OUTSIDE its block's recorded span. A range
+// starting at it slips past the span-overlap and carrier guards, but the
+// executor's index-based nesting (blockVisibleInRange) still consumes the block,
+// deleting the summary with zero errors. The plan must reject any range whose
+// endpoint is a rendered-summary node (the recommender never proposes one).
+test("a range starting at a rendered summary node is excluded (#9800 summary-node door)", () => {
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "acp_summary_blk1", role: "system", contentType: "text", text: "summary" }, // m00003
+    textMsg("c1", "fresh"), // m00004
+    textMsg("c2", "fresh"), // m00005
+  ];
+  const blocks: CompressionBlock[] = [block("blk1", 1, ["a1", "a2"], "m00001", "m00002")];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [
+      { startRef: "m00003", endRef: "m00004" }, // starts at the summary node -> reject
+      { startRef: "m00004", endRef: "m00005" }, // fresh, touches no summary node -> keep
+    ],
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 1, "only the fresh range survives");
+  assert.equal(result.ranges[0].startRef, "m00004");
+  assert.equal(result.ranges[0].endRef, "m00005");
+});
+
+// #9800 F1 (committed case): an UPPERCASE message ref must parse as a message ref
+// (refToIndex lowercases), not slip past the guards as a block-id distillation.
+test("an uppercase message ref covering an active carrier is excluded (#9800 F1)", () => {
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", text: "the summary", toolCallId: "tc1" }, // m00003
+    { id: "carrierResult", role: "tool", contentType: "tool-result", text: "ok", toolCallId: "tc1" }, // m00004
+    textMsg("c1", "fresh"), // m00005
+    textMsg("c2", "fresh"), // m00006
+  ];
+  const blocks: CompressionBlock[] = [
+    { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
+  ];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [{ startRef: "M00003", endRef: "M00004" }], // uppercase, covers the carrier
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 0, "uppercase ref covering an active carrier must be excluded");
+});
+
+// #9800 F2 (committed case): a MIXED message/block endpoint is ambiguous (the
+// executor resolves the block endpoint to an index span the plan's ref arithmetic
+// cannot validate), so reject rather than silently exempt.
+test("a mixed message/block range is excluded (#9800 F2)", () => {
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", text: "the summary", toolCallId: "tc1" }, // m00003
+    { id: "carrierResult", role: "tool", contentType: "tool-result", text: "ok", toolCallId: "tc1" }, // m00004
+  ];
+  const blocks: CompressionBlock[] = [
+    { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
+  ];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [{ startRef: "m00003", endRef: "b1" }], // mixed m..b
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 0, "mixed message/block range must be excluded");
+});
+
