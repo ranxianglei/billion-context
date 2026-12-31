@@ -22,7 +22,7 @@ entries:
     desc_ja: "dsh.contextTab (#4237) の環境変数ティア: 0/false で DSH トップバーの「上下文」/「Context」タブを削除 (その他はすべて動作維持); その他の値はファイルティアを上書きして強制オン; 未設定 = ファイルティアが適用 (デフォルト true)。次のページ読み込み / dsh 再起動時に有効化。"
   - key: BILI_DSH_MAX_TESTED_VERSION
     type: string
-    default: "0.2.0-rc.2 (CI e2e anchor)"
+    default: "0.3.0-rc.2 (CI e2e anchor)"
     kind: env-only
     audience: user
     group: envonly
