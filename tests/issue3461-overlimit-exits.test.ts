@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -139,7 +140,9 @@ function okSse(inputTokens: number): string {
 
 type Msg = { role: string; content: unknown };
 
-test("#3461 e2e: a payload that can never fit fails fast 413 non-retryable, cooldown replays without upstream calls", async () => {
+test("#3461 e2e: a payload that can never fit fails fast 413 non-retryable, cooldown replays without upstream calls", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     _resetSessionsForTest();
     _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});

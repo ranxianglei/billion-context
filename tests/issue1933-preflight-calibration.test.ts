@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -282,7 +283,9 @@ function proxyOptions(routes: Record<string, object>): ProxyOptions {
     } as ProxyOptions;
 }
 
-test("e2e F1: a relay billing below the local estimator teaches k̂<1 — the calibrated estimate keeps an over-raw payload under the trigger", async () => {
+test("e2e F1: a relay billing below the local estimator teaches k̂<1 — the calibrated estimate keeps an over-raw payload under the trigger", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { server: upstream, calls } = makeUpstream(0.5);
@@ -337,7 +340,9 @@ test("e2e F1: a relay billing below the local estimator teaches k̂<1 — the ca
     }
 });
 
-test("e2e F2: a route switch demotes the stale usage-baseline — the small post-switch request is not folded", async () => {
+test("e2e F2: a route switch demotes the stale usage-baseline — the small post-switch request is not folded", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const a = makeUpstream(1.4);

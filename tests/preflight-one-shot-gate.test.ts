@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 process.env.NODE_ENV = "test";
 
@@ -148,7 +149,9 @@ async function startPair(): Promise<{ proxy: http.Server; upstream: http.Server;
 // A (POSITIVE): a fresh session's first over-window payload triggers preflight,
 // spends the summary call, folds, forwards the folded payload — and marks the
 // session as spent (preflightRuns=1, committed fold).
-test("one-shot gate: fresh session's first over-window payload still folds", async () => {
+test("one-shot gate: fresh session's first over-window payload still folds", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const env = await startPair();
     try {
         const r = await post(env.proxyPort, env.upstreamPort, "oneshot-fresh", overWindowPayload());
@@ -170,7 +173,9 @@ test("one-shot gate: fresh session's first over-window payload still folds", asy
 // fold: the identical over-window payload is forwarded as-is, zero summary
 // calls. The FIRST post in this test doubles as the positive proof that the
 // exact shape triggers and folds on a fresh session (same as case A).
-test("one-shot gate: compression-managed session (committed fold) → forwarded as-is, no fold", async () => {
+test("one-shot gate: compression-managed session (committed fold) → forwarded as-is, no fold", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const env = await startPair();
     try {
         // Shot one: the fresh session's first over-window payload folds.
@@ -200,7 +205,9 @@ test("one-shot gate: compression-managed session (committed fold) → forwarded 
 // regrows the session over-window with NEW large content, so the trigger
 // genuinely fires and only the gate blocks the fold: without the gate this
 // case re-folds (a new summarization call); with the gate it forwards as-is.
-test("one-shot gate: managed session regrows over-window on new content → trigger fires, still no fold", async () => {
+test("one-shot gate: managed session regrows over-window on new content → trigger fires, still no fold", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const env = await startPair();
     try {
         // Shot one commits a fold (the session is now compression-managed).
@@ -231,7 +238,9 @@ test("one-shot gate: managed session regrows over-window on new content → trig
 // C (NEGATIVE): the log-32 livelock shape — an ABORTED first attempt (flag set,
 // nothing committed) must not re-start the multi-minute summary on the retry:
 // the identical over-window payload is forwarded as-is, zero summary calls.
-test("one-shot gate: spent flag (aborted first attempt, no commit) → retry forwarded as-is", async () => {
+test("one-shot gate: spent flag (aborted first attempt, no commit) → retry forwarded as-is", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const env = await startPair();
     try {
         const r0 = await post(env.proxyPort, env.upstreamPort, "oneshot-aborted", [{ role: "user", content: "hi" }]);
@@ -255,7 +264,9 @@ test("one-shot gate: spent flag (aborted first attempt, no commit) → retry for
 
 // D (POSITIVE): compression reset re-arms the gate — a rebuilt conversation is
 // a fresh lifecycle and gets its own first attempt.
-test("one-shot gate: compression reset re-arms the one-shot fold", async () => {
+test("one-shot gate: compression reset re-arms the one-shot fold", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const env = await startPair();
     try {
         const r0 = await post(env.proxyPort, env.upstreamPort, "oneshot-reset", [{ role: "user", content: "hi" }]);
@@ -283,7 +294,9 @@ test("one-shot gate: compression reset re-arms the one-shot fold", async () => {
 // is case B2: a managed session whose substrate was NOT replaced stays
 // blocked. The final shot proves the exception is scoped to the latch window
 // — once the new fold commits and the latch clears, the one-shot holds again.
-test("one-shot gate: epoch replacement (latched) → the new epoch's over-window turn folds again", async () => {
+test("one-shot gate: epoch replacement (latched) → the new epoch's over-window turn folds again", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const env = await startPair();
     try {
         // Old epoch: a large history folds (the session is now compression-managed).
@@ -335,7 +348,9 @@ test("one-shot gate: epoch replacement (latched) → the new epoch's over-window
 // CONTEXT_WINDOW_EXCEEDED (dsh restart-lanes R0/R1/R2). This is the exact
 // discriminating pair of case B2: B2 keeps the trusted usage (fits), so the
 // gate still holds; here the usage is lost, so the re-arm lets the fold run.
-test("one-shot gate: restart continuation — managed session, usage lost on restart, regrown over-window → re-arms the fold", async () => {
+test("one-shot gate: restart continuation — managed session, usage lost on restart, regrown over-window → re-arms the fold", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on skips preflight sizing/fold unconditionally (#9568; ledger-fold self-heal is #9103/#9579) — legacy preflight contract is eg-off-only; assertions unchanged"); return; }
+
     const env = await startPair();
     try {
         // Shot one commits a fold (the session is now compression-managed).

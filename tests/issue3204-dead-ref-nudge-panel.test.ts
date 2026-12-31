@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -191,7 +192,9 @@ async function openaiScenario(sessionId: string, decided: boolean) {
     }
 }
 
-test("#3204: the decision prompt and injected directive never name a span bracketing a DEAD ref", async () => {
+test("#3204: the decision prompt and injected directive never name a span bracketing a DEAD ref", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on egress plane refuses the anchor-less replay (#9633/#9604 identity-only) — legacy contract is eg-off-only; assertions unchanged"); return; }
+
     const { mains, sides, deadRef } = await openaiScenario("decide-dead", true);
     const dead = refNum(deadRef);
     assert.equal(sides.length, 2, "both OVER-LIMIT tier-1 arms must fire a decision side call");
@@ -210,7 +213,9 @@ test("#3204: the decision prompt and injected directive never name a span bracke
     }
 });
 
-test("#3204: the default prose nudge never lists a span bracketing a DEAD ref", async () => {
+test("#3204: the default prose nudge never lists a span bracketing a DEAD ref", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on egress plane refuses the anchor-less replay (#9633/#9604 identity-only) — legacy contract is eg-off-only; assertions unchanged"); return; }
+
     const { mains, deadRef } = await openaiScenario("prose-dead", false);
     const dead = refNum(deadRef);
     const nudgeOf = (ms: Record<string, unknown>[] | undefined) =>
@@ -302,7 +307,9 @@ async function panelScenario() {
     return { status, deadRef, close };
 }
 
-test("#3204: the /acp panel never lists a compressible range bracketing a DEAD ref", async () => {
+test("#3204: the /acp panel never lists a compressible range bracketing a DEAD ref", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("eg-on egress plane refuses the anchor-less replay (#9633/#9604 identity-only) — legacy contract is eg-off-only; assertions unchanged"); return; }
+
     const h = await panelScenario();
     try {
         const st = await h.status();
