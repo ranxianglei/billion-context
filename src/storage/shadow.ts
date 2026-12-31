@@ -33,7 +33,7 @@
  */
 
 import { log as loggerLog } from "../logger.js";
-import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
+import { FullIngestPlanner, planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
 import { EgressFullTableLoadError, KSTATE_NUDGE_KEY } from "./egress-state.ts";
@@ -339,6 +339,7 @@ export class UnifiedShadow {
     /** #3133: per-session ingest counters (verify sampling). Per-process
      *  only — nothing persisted, no schema change. */
     private readonly ingestCounts = new Map<string, number>();
+    private readonly fullPlanner = new FullIngestPlanner();
     /** Warn-dedup key of the last logged failure — the error message itself
      *  (#5140: one warn per distinct message, no per-turn spam). #5627 makes
      *  the message victim-specific where possible, so distinct victims still
@@ -722,7 +723,7 @@ export class UnifiedShadow {
             if (!deltaApplied) {
                 ingestPath = "full";
                 phase = "plan-ingest";
-                const plan = planIngest(legacy);
+                const plan = this.fullPlanner.plan(legacy);
                 phase = "ingest-session";
                 // #3285: only a raw-tail plan is the complete log — that is
                 // what lets the full path sweep foreign rows as stale.
@@ -1170,6 +1171,7 @@ export class UnifiedShadow {
     /** GC parity: remove the session's rows when the legacy files are deleted. */
     remove(id: string): void {
         if (this.sync === null) return;
+        this.fullPlanner.remove(id);
         this.ingestCounts.delete(id);
         this.driftStreaks.delete(id);
         this.frozenEnvelopeIds.delete(id);
@@ -1661,7 +1663,7 @@ export class UnifiedShadow {
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
                 if (!applied) {
                     phase = "plan-ingest";
-                    const plan = planIngest(legacy);
+                    const plan = this.fullPlanner.plan(legacy);
                     phase = "ingest-session";
                     await backend.ingestSession(plan, undefined, { completeLog });
                 }
@@ -1760,7 +1762,10 @@ export class UnifiedShadow {
     }
 
     removeAsync(id: string): Promise<void> {
-        return this.viaAsync(undefined, () => this.remove(id), () => this.enqueue(() => this.backend!.deleteSession(id)).then(() => undefined));
+        return this.viaAsync(undefined, () => this.remove(id), () => this.enqueue(() => {
+            this.fullPlanner.remove(id);
+            return this.backend!.deleteSession(id);
+        }).then(() => undefined));
     }
 
     listSessionIdsAsync(): Promise<string[]> {
@@ -1990,12 +1995,14 @@ export class UnifiedShadow {
         } catch {
             // queue work reports its own failures
         }
+        this.fullPlanner.clear();
         await this.backend?.close();
     }
 
     close(): void {
         if (this.sync === null) return;
         try {
+            this.fullPlanner.clear();
             this.sync.close();
         } catch (err) {
             // shutdown path — never throw, but a swallowed close failure leaves

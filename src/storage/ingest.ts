@@ -234,35 +234,80 @@ export function coreMessageIdentity(m: CoreMessage): string {
     return identityOfStoredContent(split.content);
 }
 
-/** Builds rows + pointer sequences. Pure: no database touched, so tests can
- *  assert the mapping itself. seq assignment: first-seen over the ordered
- *  union (pluginSnapshot first — frozen raw prefix — then fresh tail ids). */
-export function planIngest(session: LegacySessionLike): IngestPlan {
-    const byRawRef = session.state.messageRefs.byRaw;
+// FULL can recur on every legacy save with a retained plugin snapshot. Keep
+// at most 32,768 entries per shadow, even with many sessions or huge logs.
+const MAX_FULL_SESSIONS = 4;
+const MAX_FULL_SLOTS = 8192;
+type FullMetadata = Readonly<Pick<LogEntry, "hash" | "identity" | "role" | "kind">>;
+type FullSlots = (FullMetadata | undefined)[];
 
-    // Pass 1: ordered union of identities (msg_id + content hash).
-    // #3133: no cross-save memo — the wire entry points replace the message
-    // array with freshly parsed objects on every request, so an object-
-    // identity WeakMap never hits on the production save path. The cost cut
-    // lives in planIngestDelta + the sessions.last_ingested_seq watermark.
+// Legacy JSON can carry arbitrary strings or objects in either field. Keep
+// the original row semantics on a miss, but retain only known enum values.
+function cacheableMetadata(role: string, kind: string): boolean {
+    return (role === "user" || role === "assistant" || role === "tool" || role === "system")
+        && (kind === "text" || kind === "tool-call" || kind === "tool-result" || kind === "reasoning" || kind === "message");
+}
+
+/** Owned by one UnifiedShadow. Slots follow intern order, independent of
+ *  dedup and DB seq remapping. Neither the session key nor any entry holds
+ *  user bytes. A failed write is harmless: nothing here asserts durability. */
+export class FullIngestPlanner {
+    private readonly sessions = new Map<string, FullSlots>();
+
+    plan(session: LegacySessionLike): IngestPlan {
+        const key = sha256Hex(session.id);
+        const slots = this.sessions.get(key) ?? [];
+        this.sessions.delete(key);
+        if (this.sessions.size >= MAX_FULL_SESSIONS) this.sessions.delete(this.sessions.keys().next().value!);
+        this.sessions.set(key, slots);
+        return buildFullPlan(session, slots);
+    }
+
+    remove(id: string): void {
+        this.sessions.delete(sha256Hex(id));
+    }
+
+    clear(): void {
+        this.sessions.clear();
+    }
+}
+
+/** Standalone imports, forks and callers get a pure, uncached plan. */
+export function planIngest(session: LegacySessionLike): IngestPlan {
+    return buildFullPlan(session);
+}
+
+function buildFullPlan(session: LegacySessionLike, slots?: FullSlots): IngestPlan {
+    const byRawRef = session.state.messageRefs.byRaw;
     const log: LogEntry[] = [];
     const seqByIdentity = new Map<string, number>();
+    let position = 0;
     const intern = (m: CoreMessage): number => {
         const raw = serializeForStore(m);
         ingestSerializations.count++;
-        const parsed = JSON.parse(raw) as { role: string; contentType?: string };
         const split = splitMediaContent(raw);
-        const entry = { msgId: m.id, content: split.content, hash: split.hash, role: parsed.role, kind: parsed.contentType ?? "message", media: split.media };
-        // #4390: the cross-save JOIN key is the POSITION-INDEPENDENT identity
-        // (stored-bytes serialization minus id/wireIndex). content_hash stays
-        // the byte-faithful CAS key; only the join moves to identity.
-        const identity = identityOfStoredContent(entry.content);
+        // Fresh wire objects defeat a WeakMap. Only the exact stored hash
+        // validates a hit: #4390 identity ignores id/wireIndex/ledgerSeq.
+        // Media also needs the original payloads and raw role/kind parse.
+        const index = position++;
+        const reusable = slots && index < MAX_FULL_SLOTS && split.media.length === 0;
+        const cached = reusable ? slots[index] : undefined;
+        let identity: string, role: string, kind: string;
+        if (cached && cached.hash === split.hash) {
+            ({ identity, role, kind } = cached);
+        } else {
+            const parsed = JSON.parse(raw) as { role: string; contentType?: string };
+            role = parsed.role;
+            kind = parsed.contentType ?? "message";
+            identity = identityOfStoredContent(split.content);
+            if (reusable && cacheableMetadata(role, kind)) slots[index] = { hash: split.hash, identity, role, kind };
+        }
         const key = `${m.id}\u0000${identity}`;
         const existing = seqByIdentity.get(key);
         if (existing !== undefined) return existing;
         const seq = log.length;
         seqByIdentity.set(key, seq);
-        log.push({ seq, msgId: m.id, content: entry.content, hash: entry.hash, identity, role: entry.role, kind: entry.kind, ref: byRawRef[m.id] ?? null, ...(entry.media.length > 0 ? { media: entry.media } : {}), ...(typeof m.ts === "number" ? { ts: m.ts } : {}) });
+        log.push({ seq, msgId: m.id, content: split.content, hash: split.hash, identity, role, kind, ref: byRawRef[m.id] ?? null, ...(split.media.length > 0 ? { media: split.media } : {}), ...(typeof m.ts === "number" ? { ts: m.ts } : {}) });
         return seq;
     };
     // #3301: import payload first — its rows must sit below the snapshot/tail
@@ -270,6 +315,7 @@ export function planIngest(session: LegacySessionLike): IngestPlan {
     if (session.decompositionLog && session.decompositionLog.length > 0) session.decompositionLog.forEach(intern);
     const pluginSnapshotSeqs = session.pluginSnapshot ? session.pluginSnapshot.map(intern) : null;
     const tailSeqs = session.lastMessages ? session.lastMessages.map(intern) : null;
+    if (slots && slots.length > position) slots.length = position;
 
     return finishPlan(session, byRawRef, log, pluginSnapshotSeqs, tailSeqs);
 }
