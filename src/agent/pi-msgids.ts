@@ -171,7 +171,17 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
         if (type === "message") {
             const msg = e.message;
             if (!isObj(msg)) continue;
-            if (msg.role === "user" || msg.role === "custom") {
+            if (msg.role === "bashExecution") {
+                // pi: convertToLlm() renders a bashExecution entry as a USER
+                // message (core/messages.js → bashExecutionToText, "Ran `cmd`"
+                // + fenced output) — unless excludeFromContext (`!!` prefix),
+                // which produces no wire element at all. The candidate pool
+                // must mirror both halves: a missing candidate shifts every
+                // later id → leftover → the whole turn bails.
+                if (msg.excludeFromContext === true) continue;
+                flushSyntheticToolResults(); // pi flushes orphaned calls at every user boundary
+                out.push({ id, cls: "user" });
+            } else if (msg.role === "user" || msg.role === "custom") {
                 flushSyntheticToolResults(); // pi flushes orphaned calls at every user boundary
                 const c = msg.content;
                 if (c == null) continue; // converter drops empty user messages
