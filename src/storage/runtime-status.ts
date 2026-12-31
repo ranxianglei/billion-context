@@ -447,6 +447,11 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
     const st = getStorageRuntimeStatus();
     const env = process.env;
     const fileUnified = fileStorageUnified();
+    const fileUnifiedLabel = typeof fileUnified === "string"
+        ? fileUnified
+        : fileUnified === undefined
+            ? "(unset)"
+            : `(invalid: ${Array.isArray(fileUnified) ? "array" : fileUnified === null ? "null" : typeof fileUnified})`;
     const fileJsonWriter = fileStorageJsonWriter();
     const fileAutoDownload = fileStorageAutoDownload();
     const fileWalLimit = fileStorageWalJournalSizeLimit();
@@ -462,7 +467,7 @@ export function storageDiagnosticsLines(ctx: { sessions: number; storageLogLines
             `force immediate retry: delete ${bootstrapFailureMarkerPath()} and restart`,
         ] : []),
         `BILI_STORAGE_UNIFIED: ${env.BILI_STORAGE_UNIFIED ?? "(unset)"}`,
-        `storage.unified (config file): ${fileUnified ?? "(unset)"}`,
+        `storage.unified (config file): ${fileUnifiedLabel}`,
         `BILI_STORAGE_JSON_WRITER: ${env.BILI_STORAGE_JSON_WRITER ?? "(unset)"}`,
         `storage.jsonWriter (config file): ${fileJsonWriter ?? "(unset)"}`,
         `BILI_SQLITE_AUTO_DOWNLOAD: ${env.BILI_SQLITE_AUTO_DOWNLOAD ?? "(unset)"}`,
