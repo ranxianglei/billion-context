@@ -291,6 +291,17 @@ entries:
     desc_ja: "圧縮ノードが実行する推奨戦略（#9753）。turn（デフォルト）= TurnStrategy：連続するターンを1つのターン整列フォールド範囲にまとめ、カバー済み／デッド参照の穴で分割するため、範囲が既に圧縮されたブロックを跨がない。message-range = 従来の配列隣接ファネル。ターン整列フォールドを意味する（turnAligned が必要）。"
     site_en: "Recommendation strategy (#9753): turn (default) folds turn-aligned ranges that never straddle compressed blocks; message-range is the legacy funnel."
     site_zh: "推荐策略（#9753）：turn（默认）按轮次对齐折叠、绝不跨越已压缩块；message-range 为旧漏斗。"
+  - key: compress.passiveCompress
+    type: boolean
+    default: "off"
+    group: compress
+    id: ct.pc
+    render: compress-row
+    desc_en: "Passive compression (#9768): when ON, the system compresses proactively instead of waiting for the model to call the compress tool. On a turn-aligned recommendation it makes a side-channel summary call to the session's own model (reusing the main request's forward target, so no separate credentials), then folds and commits via applyCompression. Default OFF keeps the existing directive-based behavior, where the model calls compress itself."
+    desc_zh: "被动压缩（#9768）：开启后系统主动压缩，而不是等模型调用 compress 工具。在按轮次对齐的推荐上，向本会话自己的模型发一次侧路摘要调用（复用主请求的转发目标，无需单独凭证），然后通过 applyCompression 折叠并提交。默认关闭，保持原有的指令式行为（由模型自己调用 compress 工具）。"
+    desc_ja: "パッシブ圧縮（#9768）：オンの場合、システムが自発的に圧縮し、モデルが compress ツールを呼ぶのを待つことはない。ターン整列の推奨に基づき、セッション自身のモデルへサイドチャネル経由で要約呼び出しを行い（メインリクエストの転送先を再利用するため、別途の認証は不要）、applyCompression でフォールドしてコミットする。デフォルトはオフで、モデルが自ら compress ツールを呼ぶ従来のディレクティブベースの動作を維持する。"
+    site_en: "Off by default: the system compresses proactively (side-channel summary to the session's own model, then fold + commit) instead of waiting for the model to call the compress tool."
+    site_zh: "默认关：系统主动压缩（向本会话自己的模型发侧路摘要，然后折叠并提交），而不是等模型调用 compress 工具。"
   - key: compress.protectedTools
     type: "string[]"
     default: "none"
