@@ -7,6 +7,7 @@
 
 import type { MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -588,6 +589,145 @@ function bodyProxyVisible(ctx: Ctx, agent: string): boolean {
     return isModelApiUrl(base) || isModelApiUrl(expanded);
 }
 
+// #9770: pi's CacheWarmer snapshots a turn's `run.context` at request start and
+// replays that exact wire ~4m30s later (while idle or mid-tool-batch), AFTER the
+// assistant reply (and any completed toolResult entries) have already been
+// appended to `ctx.sessionManager.getBranch()`. Without replay awareness,
+// walkSlots' leftover-branch check bails every cache_warm turn, clearing
+// pfCaptureIds and dropping biliMsgIds. Remember only a compact digest (never
+// the payload itself) of the last strictly-resolved wire per sid so exact
+// replays can opt into `allowTrailingBranch: true` while forward turns keep the
+// strict #8098 leftover bail intact.
+interface ResolvedWireSnapshot {
+    /** Wire message count of the last strictly-resolved turn for this sid. */
+    wireLen: number;
+    /** SHA-256 hex digest of the serialized wire array from that turn. */
+    digest: string;
+}
+
+type WalkWireFormat = "anthropic" | "openai" | "responses";
+
+const LAST_RESOLVED_WIRE_MAX = 64;
+const lastResolvedWire = new Map<string, ResolvedWireSnapshot>();
+const wireSnapshotCache = new WeakMap<object, ResolvedWireSnapshot>();
+
+/**
+ * Compute (and weakly cache per array instance) a compact fingerprint for an
+ * outgoing wire array without retaining the payload across turns.
+ *
+ * @param wire - Outgoing wire elements (`messages` or `input`).
+ * @returns Length and SHA-256 hex digest, or `undefined` if serialization fails.
+ */
+function wireSnapshotOf(wire: unknown[]): ResolvedWireSnapshot | undefined {
+    const cached = wireSnapshotCache.get(wire);
+    if (cached !== undefined) return cached;
+    try {
+        const serialized = JSON.stringify(wire);
+        if (serialized === undefined) return undefined;
+        const snap: ResolvedWireSnapshot = {
+            wireLen: wire.length,
+            digest: createHash("sha256").update(serialized).digest("hex"),
+        };
+        wireSnapshotCache.set(wire, snap);
+        return snap;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Remember the last strictly-resolved wire snapshot for `sid` with bounded
+ * LRU eviction.
+ *
+ * @param sid - Host session id.
+ * @param snap - Compact wire snapshot to store.
+ */
+function rememberResolvedWire(sid: string, snap: ResolvedWireSnapshot | undefined): void {
+    if (sid.length === 0 || snap === undefined) return;
+    lastResolvedWire.delete(sid);
+    if (lastResolvedWire.size >= LAST_RESOLVED_WIRE_MAX) {
+        const oldest = lastResolvedWire.keys().next().value;
+        if (oldest !== undefined) lastResolvedWire.delete(oldest);
+    }
+    lastResolvedWire.set(sid, snap);
+}
+
+/**
+ * Test whether `wire` is a byte-identical replay of the last strictly-resolved
+ * turn for `sid` (e.g. pi's `CacheWarmer.refresh()`).
+ *
+ * @param sid - Host session id.
+ * @param wire - Outgoing wire elements (`messages` or `input`).
+ * @returns `true` iff `wire` matches the remembered length and SHA-256 digest.
+ */
+function isLastResolvedWireReplay(sid: string, wire: unknown[]): boolean {
+    if (sid.length === 0) return false;
+    const prev = lastResolvedWire.get(sid);
+    if (prev === undefined || prev.wireLen !== wire.length) return false;
+    const cur = wireSnapshotOf(wire);
+    return cur !== undefined && cur.digest === prev.digest;
+}
+
+/**
+ * Clear remembered wire state for one session or all sessions.
+ *
+ * @param sid - Optional session id; omits to clear every tracked session.
+ */
+function clearResolvedWire(sid?: string): void {
+    if (sid === undefined) lastResolvedWire.clear();
+    else lastResolvedWire.delete(sid);
+}
+
+/**
+ * Walk `wire` against `branch` strictly first; only when strict resolution fails
+ * and `wire` is a verified exact replay of `sid`'s last strictly-resolved turn,
+ * re-walk with `allowTrailingBranch: true` so `CacheWarmer` replays keep their
+ * prefix host msgids while genuine forward-turn drift still bails loudly.
+ *
+ * @param fmt - Wire protocol family (`anthropic`, `openai`, or `responses`).
+ * @param wire - Outgoing wire elements (`messages` or `input`).
+ * @param branch - Live branch entries from `ctx.sessionManager.getBranch()`.
+ * @param sid - Host session id (empty/undefined disables replay tracking).
+ * @param opts - Optional element-alignment mode for `#6525` envelope stamping.
+ * @returns Resolved host message ids, or `undefined` when pairing cannot be proven.
+ */
+// TEST:issue9770-pi-cache-warm-msgids.test.ts[cache_warm_replay]
+function resolveLaneIds(
+    fmt: WalkWireFormat,
+    wire: unknown[],
+    branch: unknown,
+    sid: string | undefined,
+    opts?: { elementAligned?: boolean },
+): string[] | undefined {
+    const walk = (allowTrailingBranch: boolean): string[] | undefined => {
+        if (fmt === "anthropic") {
+            return laneMsgIdsForWire(wire, branch, {
+                elementAligned: opts?.elementAligned,
+                allowTrailingBranch,
+            });
+        }
+        if (fmt === "responses") {
+            return laneMsgIdsForResponsesWire(wire, branch, { allowTrailingBranch });
+        }
+        return laneMsgIdsForOpenAiWire(wire, branch, { allowTrailingBranch });
+    };
+
+    const strict = walk(false);
+    if (strict !== undefined) {
+        if (sid !== undefined && sid.length > 0) {
+            rememberResolvedWire(sid, wireSnapshotOf(wire));
+        }
+        return strict;
+    }
+    if (sid !== undefined && sid.length > 0) {
+        if (isLastResolvedWireReplay(sid, wire)) {
+            return walk(true);
+        }
+        clearResolvedWire(sid);
+    }
+    return undefined;
+}
+
 // #6525 (send): full-resend turns ride the msgid envelope too — the
 // LANE-INDEPENDENT send path. The incremental lane stamps its own msgIds on
 // the delta it diverts (and early-returns before this line); this covers the
@@ -653,11 +793,14 @@ function resolveEnvelopeIdsForFullResend(parsed: Record<string, unknown>, ctx: C
             setEnvelopeBail("sessionManager.getBranch unavailable");
             return undefined;
         }
-        const wireAligned = fmt === "anthropic"
-            ? laneMsgIdsForWire(wire, branch, { elementAligned: true })
-            : fmt === "responses"
-            ? laneMsgIdsForResponsesWire(wire, branch)
-            : laneMsgIdsForOpenAiWire(wire, branch);
+        const sid = sessionIdOf(ctx);
+        const wireAligned = resolveLaneIds(
+            fmt,
+            wire,
+            branch,
+            sid,
+            fmt === "anthropic" ? { elementAligned: true } : undefined,
+        );
         if (wireAligned === undefined) {
             setEnvelopeBail(`branch/wire pairing not provable (${fmt} lane walker bail: unsupported part, drift, or leftover branch entries)`);
             return undefined; // pairing not provable — degrade
@@ -1968,7 +2111,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
             } catch {
                 branch = undefined;
             }
-            const ids = laneMsgIdsForWire(payload.messages, branch);
+            const ids = resolveLaneIds("anthropic", payload.messages, branch, sid);
             if (ids !== undefined && body.messages.every((m) => lanePinnableContent(m.content))) {
                 // DO-NOT-RELAX (review #7738): laneMsgIdsForWire is core-aligned — a
                 // merged tool_result user message pushes N ids for ONE wire message —
@@ -2039,9 +2182,7 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                     }
                     const laneIsAnthropic = Array.isArray(msgs) && msgs.length > 0 && wireMessagesLookAnthropic(msgs);
                     const ids = Array.isArray(msgs) && msgs.length > 0
-                        ? laneIsAnthropic
-                            ? laneMsgIdsForWire(msgs, branch)
-                            : laneMsgIdsForOpenAiWire(msgs, branch)
+                        ? resolveLaneIds(laneIsAnthropic ? "anthropic" : "openai", msgs, branch, pfSid)
                         : undefined;
                     // #8098 (T1 review finding 5, legacy-lane analogue of the
                     // envelope bail log): a walker bail on a REAL conversation
@@ -2263,16 +2404,27 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
         // #2185: drop our required-child-extension entry when this session's
         // extension runtime tears down (quit/reload/new/resume/fork).
         pi.on("session_shutdown", () => {
+            clearResolvedWire();
             disposeSubagentSelfReg(subagentReg);
+        });
+        // #9770: switching sessions cancels any active pi CacheWarmer run —
+        // clear remembered wire fingerprints so a later switch back never
+        // matches against a superseded branch.
+        pi.on("session_switch", () => {
+            clearResolvedWire();
         });
         // #3542: a /tree rewind resets the active loadout from the transcript —
         // re-assert ours right after the reset (see reassertLoadoutAfterTree).
-        pi.on("session_tree", () => reassertLoadoutAfterTree(pi, state, agent));
+        pi.on("session_tree", (_event, ctx) => {
+            clearResolvedWire(sessionIdOf(ctx));
+            reassertLoadoutAfterTree(pi, state, agent);
+        });
         // omp fires session_compact on in-session native compaction (sid does
         // not rotate), so the proxy reuses stale state — notify it to archive
         // the now-unreachable blocks (#395). Fire-and-forget: a failed
         // notification must never break the agent's compaction.
         pi.on("session_compact", (_event, ctx) => {
+            clearResolvedWire(sessionIdOf(ctx));
             const proxyBase = proxyBaseForCtx(ctx);
             if (proxyBase === undefined) return;
             const sid = sessionIdOf(ctx);
