@@ -2119,7 +2119,21 @@ export const RECIPES = {
           compaction: { auto: false },
         }, null, 2));
       ocFor(BIG_WINDOW);
-      ctx.env = { ...ctx.baseEnv, BILLION_CONTEXT_NODE: process.execPath };
+      // #9384: opencode v1 installs its plugin dependency (@opencode-ai/plugin)
+      // through a background npm/Arborist reify that Plugin.state JOINS (no
+      // timeout) before it loads external plugins. That reify runs npm's
+      // security audit, and the audit's MetavulnCalculator enumerates EVERY
+      // version of every advised package — @opencode-ai/plugin's packument
+      // carries thousands of nightly builds — so a cold-cache run burns 66s+
+      // of CPU and multiple GB of RAM just to audit (measured: "loading
+      // plugin" delayed +76s; host builds blow past 30GB). The audit result
+      // is cached only AFTER it completes, so every timeout-killed run starts
+      // over and never warms: the lane hangs forever. npm_config_audit=false
+      // is npm's own --no-audit switch (the gate's own npm installs already
+      // pass --no-audit): Arborist skips the audit step, the plugin itself
+      // loads and runs unchanged. Verified in bili-gate:latest: hang → full
+      // turn in ~8s against the real model.
+      ctx.env = { ...ctx.baseEnv, BILLION_CONTEXT_NODE: process.execPath, npm_config_audit: "false" };
     },
     // see runLane: absorbs the v1 CLI's one-time storage migration
     async warmup(ctx) {
