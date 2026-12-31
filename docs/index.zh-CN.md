@@ -18,17 +18,12 @@
 
 | 文档 | 说明 |
 |---|---|
-| [message-identity](message-identity.zh-CN.md) / [English](message-identity.md) / [日本語](message-identity.ja.md) | 消息身份教义：内容哈希作跨轮 join 键、顺序 > hash、msgid 层、快照渲染 |
-| [session-identity](session-identity.zh-CN.md) / [English](session-identity.md) / [日本語](session-identity.ja.md) | 匿名请求归属哪个会话 |
-| [session-identity-resolution](session-identity-resolution.zh-CN.md) / [English](session-identity-resolution.md) / [日本語](session-identity-resolution.ja.md) | 已知客户端 session id 归属哪个会话（同 id 不同会话的裁决） |
-| [identity-channels](identity-channels.zh-CN.md) / [English](identity-channels.md) / [日本語](identity-channels.ja.md) | 跨客户端稳定会话/消息 id 接线（#5825）：谁带身份进来、在哪里消费 |
-| [client-session-ids](client-session-ids.md) | 运行期 roster：谁带 session id、子代理如何表现、bili 信任/派生/盖什么戳（owner 裁定 2026-11-22；无中文版） |
-| [client-session-id-survey](client-session-id-survey.zh-CN.md) / [English](client-session-id-survey.md) | 上游 agent 行为源码调研：谁往线上发 session id、复用语义、共享 id 各路流量如何区分（矩阵 + file:line 证据） |
-| [msgid-infrastructure](msgid-infrastructure.zh-CN.md) / [English](msgid-infrastructure.md) / [日本語](msgid-infrastructure.ja.md) | sessionid+msgid 的生产、校验（六份副本）、钉住与消费 |
-| [msgid-protocol-convergence](proposals/msgid-protocol-convergence.zh-CN.md) / [English](proposals/msgid-protocol-convergence.md) | **提案（架构裁定）**：把五代消息身份协议收敛为一套信封协议 + 三种获取模式（客户端推送 / wire-native / harvest）+ 一条消费链 + 一个兜底，退役前四代客户端载体（PR #8279） |
+| [egress-identity](egress-identity.zh-CN.md) / [English](egress-identity.md) | **现行身份参考（eg 模式）**：三根支柱——`sessionid`（会话键，照单全收）· `rid`（消息编号，日志唯一地址，#9013）· `<bili-anchor>`（增量分叉点，#9036）；无状态身份（#7617）、可见性 = state 表（owner 裁定 2026-12-31） |
 | [opencode-responses-websocket](opencode-responses-websocket.zh-CN.md) / [English](opencode-responses-websocket.md) / [日本語](opencode-responses-websocket.ja.md) | OpenCode V2 Responses-over-WebSocket 集成（#1844） |
 | [plugin-protocol](plugin-protocol.md) | 协作插件协议 v2（实验性，无中文版） |
 | [wire-contracts](wire-contracts.zh-CN.md) / [English](wire-contracts.md) | WC 台账：可声明自定义 wire 端点（#1295）背后的上游 wire 约束永久账本；条目只被取代（SUPERSEDED），不删除 |
+
+> **已归档（归类，不退役）**：旧 msgid / 内容哈希身份文档——message-identity、msgid-infrastructure、session-identity、session-identity-resolution、identity-channels、client-session-ids、client-session-id-survey、msgid-protocol-convergence——现归入 [old/](./old/)（见 [old/README.md](./old/README.md)）。多数仍 GA；它们记录的是平面前模型，egress 平面上已由 `rid` 取代。
 
 ## 工程与运维
 

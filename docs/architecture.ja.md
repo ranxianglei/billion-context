@@ -36,7 +36,7 @@
 
 - **ファイルレベルのマップ**（どのファイルが何をするか、各 1 行）: [reference/architecture.md](../reference/architecture.md) — CI は `src/` のすべてのファイルをカバーしていることを強制します。
 - **構築手順**（ビルド / テスト / リリース / git の仕組み）: [reference/](../reference/README.md)。
-- **アイデンティティ教義**（アイデンティティルールの背後にある「なぜ」）: [message-identity](./message-identity.md) · [session-identity](./session-identity.md) · [identity-channels](./identity-channels.md)。
+- **アイデンティティ教義**（アイデンティティルールの背後にある「なぜ」）: [egress-identity](./egress-identity.md)（現行、eg モード）· [message-identity](./old/message-identity.md) · [session-identity](./old/session-identity.md) · [identity-channels](./old/identity-channels.md)。
 - **リーダー向け概要**（README がリンクしているもの）: [how-it-works](../how-it-works.en.svg)。
 
 ## メンテナンスルール

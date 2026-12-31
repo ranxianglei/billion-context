@@ -31,4 +31,4 @@
 
 ## 相关
 
-[MESSAGE-IDENTITY](../message-identity.zh-CN.md) · [SESSION-IDENTITY](../session-identity.zh-CN.md) · [identity-channels](../identity-channels.zh-CN.md) · [msgid-infrastructure](../msgid-infrastructure.zh-CN.md) · [session-identity-resolution](../session-identity-resolution.zh-CN.md) · [storage](./storage.zh-CN.md)
+[egress-identity](../egress-identity.zh-CN.md)（现行，eg 模式）· [MESSAGE-IDENTITY](../old/message-identity.zh-CN.md) · [SESSION-IDENTITY](../old/session-identity.zh-CN.md) · [identity-channels](../old/identity-channels.zh-CN.md) · [msgid-infrastructure](../old/msgid-infrastructure.zh-CN.md) · [session-identity-resolution](../old/session-identity-resolution.zh-CN.md) · [storage](./storage.zh-CN.md)

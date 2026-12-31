@@ -10,7 +10,7 @@
 |---|---|---|
 | **ここから始める** | [configuration](configuration.md) · [clients](clients.md) · [how-it-works](how-it-works.en.svg) | 全量設定リファレンス（生成物、ドリフトガード付き） · クライアント別統合の深掘り · フロー全体を一枚の図で |
 | **システムアーキテクチャ** | [architecture](architecture.md) / [中文](architecture.zh-CN.md) | **LIVE hub**: 全体図 + モジュール毎の一ページ（pipeline / lanes / kernel / identity / fastpaths / storage / webui / update）、各々に独自の図を掲載 — 鮮度は CI が強制（`architecture-docs` レーン） |
-| **アイデンティティとプロトコル** | [message-identity](message-identity.md) · [session-identity](session-identity.md) · [session-identity-resolution](session-identity-resolution.md) · [identity-channels](identity-channels.md) · [msgid-infrastructure](msgid-infrastructure.md) · [opencode-responses-websocket](opencode-responses-websocket.md) · [plugin-protocol](plugin-protocol.md) | アイデンティティ教義（msg id、session id、persona フォーク、#5825 のチャンネル配線）とクライアント別プロトコル注記 |
+| **アイデンティティとプロトコル** | [egress-identity](egress-identity.md)（現行、eg モード）· [message-identity](old/message-identity.md) · [session-identity](old/session-identity.md) · [session-identity-resolution](old/session-identity-resolution.md) · [identity-channels](old/identity-channels.md) · [msgid-infrastructure](old/msgid-infrastructure.md) · [opencode-responses-websocket](opencode-responses-websocket.md) · [plugin-protocol](plugin-protocol.md) | アイデンティティ教義（msg id、session id、persona フォーク、#5825 のチャンネル配線）とクライアント別プロトコル注記；レガシー identities は [old/](old/) 以下 |
 | **エンジニアリングと運用** | [technical-notes](technical-notes.md) · [lifecycle](lifecycle.md) · [auto-merge-guardrails](auto-merge-guardrails.md) | 機構の深掘り · 移行/退役台帳（CI 強制） · `AGENTS.md` §7 裏のエビデンス付録 |
 
 ## ルール（このディレクトリが読みやすい状態を保つ理由）

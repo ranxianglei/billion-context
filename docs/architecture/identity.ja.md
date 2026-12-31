@@ -31,4 +31,4 @@
 
 ## 関連
 
-[MESSAGE-IDENTITY](../message-identity.md) · [SESSION-IDENTITY](../session-identity.md) · [identity-channels](../identity-channels.md) · [msgid-infrastructure](../msgid-infrastructure.md) · [session-identity-resolution](../session-identity-resolution.md) · [storage](./storage.md)
+[egress-identity](../egress-identity.md)（現行、eg モード）· [MESSAGE-IDENTITY](../old/message-identity.md) · [SESSION-IDENTITY](../old/session-identity.md) · [identity-channels](../old/identity-channels.md) · [msgid-infrastructure](../old/msgid-infrastructure.md) · [session-identity-resolution](../old/session-identity-resolution.md) · [storage](./storage.md)

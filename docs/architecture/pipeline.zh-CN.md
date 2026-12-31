@@ -36,4 +36,4 @@
 
 ## 相关
 
-[lanes](./lanes.zh-CN.md) · [kernel](./kernel.zh-CN.md) · [fastpaths](./fastpaths.zh-CN.md) · [storage](./storage.zh-CN.md) · [MESSAGE-IDENTITY](../message-identity.zh-CN.md)
+[lanes](./lanes.zh-CN.md) · [kernel](./kernel.zh-CN.md) · [fastpaths](./fastpaths.zh-CN.md) · [storage](./storage.zh-CN.md) · [MESSAGE-IDENTITY](../old/message-identity.zh-CN.md)
