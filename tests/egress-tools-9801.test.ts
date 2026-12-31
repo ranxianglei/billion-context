@@ -182,3 +182,29 @@ test("clientToolsInput: responses stores the leading additional_tools items", ()
     assert.equal(clientToolsInput({ input: [] }, "responses", "input", decl), JSON.stringify(decl));
     assert.equal(clientToolsInput({ input: [{ type: "message", role: "user", content: "hi" }] }, "responses", "input"), undefined);
 });
+
+test("F8 regression: incremental tail-append beside a tools head row appends AFTER history, never before it", () => {
+    // prev: system + tools head rows plus two numbered messages.
+    const prev: EgressViewRow[] = [
+        systemRow("SYS"),
+        toolsRow(TOOLS_A),
+        stampedRow(1, '{"id":"r1","role":"user","content":[{"type":"text","text":"a"}]}'),
+        stampedRow(2, '{"id":"r2","role":"assistant","content":[{"type":"text","text":"b"}]}'),
+    ];
+    // incremental tail-append: next carries the unchanged tools head row and a
+    // fresh unnumbered tail (no system row, no bound seed rows). Before the fix
+    // the tools head row's rid -1 was mistaken for the message anchor, so the
+    // fresh turn was inserted BEFORE the history (I after:-1).
+    const next: EgressViewRow[] = [
+        toolsRow(TOOLS_A),
+        { msgid: "", tokens: 5, type: "text", bytes: '{"id":"","role":"user","content":[{"type":"text","text":"NEW TURN"}]}', role: "user", direction: "req" },
+    ];
+    const ops = upsertEgressRows(prev, next, 2);
+    assert.equal(countType(ops, "U"), 0, "unchanged tools head row emits no op");
+    assert.equal(countType(ops, "I"), 1);
+    const ins = ops.find((o) => o.type === "I") as InsertOp;
+    assert.equal(ins.rid, 3, "fresh message takes the next dense number, not a head sentinel");
+    assert.equal(ins.after, 2, "anchored after the last message (rid 2), NOT after the tools head row (rid -1)");
+    const view = egressReplay(prev, ops);
+    assert.deepEqual(view.map((r) => r.rid), [0, -1, 1, 2, 3], "history order preserved; new turn appended at the end");
+});
