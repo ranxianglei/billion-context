@@ -139,6 +139,19 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // rejected alongside b3 / traceparent.
     "x-opencode-client",
     "x-opencode-project",
+    // Subagent / fork lineage: opencode attaches x-opencode-parent-session-id
+    // AND x-parent-session-id together whenever the session carries a parentID
+    // (subagent / fork sessions); the main session sends neither, which is why
+    // every lane so far only proved the flat headers above. The guard 400'd
+    // every opencode subagent request under egress-on (repro 2027-01-01,
+    // opencode 2.4.3: "rejecting plugin-lane request, non-protocol header(s):
+    // x-opencode-parent-session-id, x-parent-session-id" → envelope FAULT on
+    // the child's first model call; #9822). bili does not consume them for
+    // identity (the src/session-id.ts ladder is untouched) — they are opencode
+    // client metadata the guard cannot ask opencode to drop, same reasoning as
+    // x-opencode-client / x-opencode-project above.
+    "x-opencode-parent-session-id",
+    "x-parent-session-id",
     // --- vendor client SDK auth header ---
     // The anthropic SDK authenticates with `x-api-key` (NOT `authorization`).
     // The dsh-anthropic native lane stamps it on every request; rejecting it
