@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, DefaultPlanStrategy, type CompressionCore, type CompressionState, type Config, type CompressibleRange, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, DefaultPlanStrategy, collectBlockContent, defaultCountTokens, type CompressionCore, type CompressionState, type Config, type CompressibleRange, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, type ProtectedRange, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, resolveReasoningDrop, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -92,7 +92,9 @@ import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompres
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, buildSummaryPrompt, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
 import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
-import { effectiveConfig as sessionEffectiveConfig } from "./session.js";
+import { buildCompressResultRecord, type CompressResultRecord } from "./compress-result.js";
+import { imagePlaceholdersForSummary } from "./image-note.js";
+import { effectiveConfig as sessionEffectiveConfig, cacheBlockContent, scrubTurnSeparatorIds } from "./session.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
@@ -5736,10 +5738,20 @@ export async function runPassiveCompress(args: {
     /** Candidate protected refs from the recommender (nudge.protectedRanges.refs);
      *  the plan applies #4348 to produce the effective protected set. */
     candidateProtectedRefs: Set<string>;
+    /** The recommender's ProtectedRange[] (nudge.protectedRanges) — stamped on the
+     *  birthed blocks as the fold's EFFECTIVE exclusion plan (refs filtered through
+     *  plan.protectedRefs, post-#4348), the DB counterpart of the deletion ranges
+     *  so the {compress, exclude} plan is reconstructable (M4). */
+    candidateProtectedRanges?: ProtectedRange[];
     topic?: string;
     buildSideBody: (promptText: string, maxTokens: number) => Record<string, unknown> | undefined;
 }): Promise<{ ok: boolean; detail?: string }> {
-    const { req, opts, protocol, session, log, core, config, messages, candidates, candidateProtectedRefs, topic, buildSideBody } = args;
+    const { req, opts, protocol, session, log, core, config, messages, candidates, candidateProtectedRefs, candidateProtectedRanges, topic, buildSideBody } = args;
+    // Pre-fold snapshots: block ids/summaries before the fold, for the net-benefit
+    // (#2748) and coverage-monotonicity (#3322) gates and the new-block detection
+    // (M1 content cache). Mirrors the model path (stream.ts beforeIds/beforeSummaries).
+    const beforeIds = new Set(session.state.blocks.map((b) => b.blockId));
+    const beforeSummaries = new Map(session.state.blocks.map((b) => [b.blockId, b.summary] as const));
     // 1. PLAN — DefaultPlanStrategy applies #4348 to the candidate protected refs;
     //    the plan's ranges are what the executor folds (recommend→plan→execute).
     const plan = defaultPlanStrategy.plan({
@@ -5750,24 +5762,80 @@ export async function runPassiveCompress(args: {
         config,
     });
     if (plan.ranges.length === 0) return { ok: false, detail: "plan produced no ranges" };
-    const fold = plan.ranges[0]!;
-    // 2. Summary — side-channel call to this session's own model.
-    const promptText = buildSummaryPrompt(fold.startRef, fold.endRef, topic);
-    const sideBody = buildSideBody(promptText, SUMMARY_MAX_TOKENS);
-    if (sideBody === undefined) return { ok: false, detail: "no summary side-body" };
-    const summary = await runSummaryCall({ req, opts, protocol, sideBody, session, log });
-    if (summary === undefined) return { ok: false, detail: "summary call returned nothing" };
-    // 3. EXECUTE — applyCompression is a PURE EXECUTOR: it folds the plan's ranges
+    // 2. Summary — side-channel call to this session's own model, ONE per plan range
+    //    (the executor folds all of them in a single applyCompression call; today the
+    //    pass-through plan yields exactly one because the decision resolves to a
+    //    single live range, but the loop is general — m1).
+    const foldRanges: { startRef: string; endRef: string; summary: string; topic?: string }[] = [];
+    for (const rg of plan.ranges) {
+        const promptText = buildSummaryPrompt(rg.startRef, rg.endRef, topic);
+        const sideBody = buildSideBody(promptText, SUMMARY_MAX_TOKENS);
+        if (sideBody === undefined) return { ok: false, detail: "no summary side-body" };
+        const summary = await runSummaryCall({ req, opts, protocol, sideBody, session, log });
+        if (summary === undefined) return { ok: false, detail: "summary call returned nothing" };
+        foldRanges.push({ startRef: rg.startRef, endRef: rg.endRef, summary, ...(topic !== undefined ? { topic } : {}) });
+    }
+    const fold = foldRanges[0]!;
+    // 3. Finalize hooks (M2): image footer (#2748) + turn-separator scrub (#2627).
+    //    The kernel runs `finalize` inside applyCompression ONLY for an egress fold
+    //    with blocksCreated>0; non-egress / zero-block folds finalize host-side below
+    //    (and we must NOT re-run it when the hook already did — that would double the
+    //    #2748 footer). Mirrors stream.ts finalizeFoldState.
+    const applyImageFooter = (state: CompressionState) => {
+        const byRaw = state.messageRefs?.byRaw;
+        let messagesById: Map<string, CoreMessage> | undefined;
+        for (const b of state.blocks) {
+            if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
+            if (!messagesById) {
+                messagesById = new Map();
+                for (const message of messages) {
+                    if (!messagesById.has(message.id)) messagesById.set(message.id, message);
+                }
+            }
+            const notes: string[] = [];
+            for (const id of b.directMessageIds) {
+                const m = messagesById.get(id);
+                if (!m) continue;
+                notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
+            }
+            if (notes.length > 0) {
+                b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
+            }
+        }
+    };
+    const finalizeFoldState = (state: CompressionState) => {
+        applyImageFooter(state);
+        const scrubbed = scrubTurnSeparatorIds(state.blocks);
+        if (scrubbed > 0) log("info", `[acp-passive] scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)`);
+    };
+    // 4. EXECUTE — applyCompression is a PURE EXECUTOR: it folds the plan's ranges
     //    against the plan's protectedRefs and makes no protection decisions itself.
     const foldSrc = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+    // #9176/#9235: the per-turn reasoning-blank override lives on session.metadata
+    //    (not config), so it must be threaded into the fold-declaration config
+    //    explicitly — otherwise passive egress folds book blocks that retain
+    //    reasoning the host opted to blank (M3).
+    const foldReasoningBlank = session.metadata.reasoningBlank as
+        | { enabled?: boolean; threshold?: number; tail?: boolean }
+        | undefined;
     const res = core.applyCompression({
-        ranges: [{ startRef: fold.startRef, endRef: fold.endRef, summary, ...(topic !== undefined ? { topic } : {}) }],
+        ranges: foldRanges,
         messages,
         state: session.state,
         config,
         protectedMessageIds: plan.protectedRefs,
         ...(foldSrc !== null && foldSrc.length > 0
-            ? { fold: { view: foldSrc, config: { ...sessionEffectiveConfig(session, config), egressPlaneOn: true } } }
+            ? {
+                fold: {
+                    view: foldSrc,
+                    config: {
+                        ...sessionEffectiveConfig(session, config),
+                        egressPlaneOn: true,
+                        ...(foldReasoningBlank !== undefined ? { reasoningBlank: foldReasoningBlank } : {}),
+                    },
+                    finalize: finalizeFoldState,
+                },
+            }
             : {}),
     });
     const r = res.result;
@@ -5775,14 +5843,80 @@ export async function runPassiveCompress(args: {
         log("info", `[acp-passive] session=${session.id} fold ${fold.startRef}-${fold.endRef} -> 0 blocks (${r.errors.join("; ") || r.warnings.join(" ") || "nothing left to fold"})`);
         return { ok: false, detail: "no blocks created" };
     }
-    // 4. Commit. egress-authority: bookEgressCompressFold is the sole committer
+    // Finalize host-side whenever the kernel hook did NOT run (non-egress, or an
+    // egress fold that produced no blocks). applyImageFooter is a no-op when every
+    // block predates the fold, so this only re-establishes the #2627 scrub.
+    if (foldSrc === null || foldSrc.length === 0 || r.blocksCreated === 0) finalizeFoldState(res.state);
+    // #2748 net-benefit gate: refuse a zero/negative-net fold BEFORE commit — the
+    // assignment below rewrites the prefix cache, so a summary no smaller than the
+    // range it replaces must not be committed (it would GROW the context + re-pay
+    // the cache). Mirrors stream.ts.
+    let netDelta = 0;
+    let touchedBlocks = 0;
+    for (const b of res.state.blocks) {
+        const prev = beforeSummaries.get(b.blockId);
+        if (prev === undefined) { touchedBlocks += 1; netDelta += b.compressedTokens - defaultCountTokens(b.summary); }
+        else if (prev !== b.summary) { touchedBlocks += 1; netDelta += defaultCountTokens(prev) - defaultCountTokens(b.summary); }
+    }
+    if (touchedBlocks > 0 && netDelta <= 0) {
+        log("info", `[acp-passive] session=${session.id} fold ${fold.startRef}-${fold.endRef} REFUSED — no net shrink (net delta=${netDelta} tok across ${touchedBlocks} touched block(s)); state left uncommitted, prefix cache untouched (#2748)`);
+        return { ok: false, detail: "no net shrink" };
+    }
+    // #3322 coverage-monotonicity backstop: a committed fold must never leave a
+    // previously-covered message without ANY covering block (that grows the live
+    // view). Mirrors stream.ts.
+    {
+        const coveredAfter = new Set<string>();
+        for (const b of res.state.blocks) { if (!b.active) continue; for (const id of b.effectiveMessageIds) coveredAfter.add(id); }
+        const lostCoverage = new Set<string>();
+        for (const b of session.state.blocks) { if (!b.active) continue; for (const id of b.effectiveMessageIds) { if (!coveredAfter.has(id)) lostCoverage.add(id); } }
+        if (lostCoverage.size > 0) {
+            log("info", `[acp-passive] session=${session.id} fold ${fold.startRef}-${fold.endRef} REFUSED — coverage regression: ${lostCoverage.size} previously-folded message(s) would lose all covering block(s); committing grows the live view (#3322). State left uncommitted.`);
+            return { ok: false, detail: "coverage regression" };
+        }
+    }
+    // 5. Cache original content for the newly-created blocks (M1). Collected against
+    //    the SAME view the kernel folded against (`messages`); collecting against any
+    //    other view leaves the block's originals uncached and decompress silently
+    //    incomplete (#9659/#9526). Mirrors stream.ts:1819-1831.
+    {
+        const contentSource = messages;
+        for (const b of res.state.blocks) {
+            if (beforeIds.has(b.blockId)) continue;
+            const full = collectBlockContent(res.state, b, contentSource, { full: true });
+            const one = collectBlockContent(res.state, b, contentSource, { full: false });
+            if (full.count > 0 || one.count > 0) {
+                const sameView = one.text === full.text && one.count === full.count;
+                cacheBlockContent(session, b.blockId, {
+                    one: sameView ? null : { text: one.text, count: one.count },
+                    full: { text: full.text, count: full.count },
+                });
+            }
+        }
+    }
+    // 6. Commit. egress-authority: bookEgressCompressFold is the sole committer
     //    (record-before-commit, #9725); otherwise commit the returned state.
+    //    M4: stamp the machine-readable outcome (#9570 compressResult) and the
+    //    fold's EFFECTIVE exclusion plan (excludedRanges = the recommender's
+    //    ProtectedRange[] with refs filtered through plan.protectedRefs, post-#4348)
+    //    so the DB reconstructs the full {compress, exclude} plan — the very ledger
+    //    feature #9797 built, which the passive path is its primary consumer of.
     if (session.metadata.egressAuthority === true) {
+        const foldRecord = buildCompressResultRecord({
+            code: r.errors.length > 0 ? "partial" : "applied",
+            blocksCreated: r.blocksCreated,
+            tokensCompressed: r.tokensCompressed,
+        });
+        const excludedRanges: ProtectedRange[] = (candidateProtectedRanges ?? [])
+            .map((pr) => ({ ...pr, refs: (pr.refs ?? []).filter((ref) => plan.protectedRefs.has(ref)) }))
+            .filter((pr) => (pr.refs?.length ?? 0) > 0);
         bookEgressCompressFold({
             session,
             foldSrc,
             fold: res.fold,
             receiptText: `[passive compress] folded ${fold.startRef}-${fold.endRef} into ${r.blocksCreated} block(s), ${r.tokensCompressed} token(s) reclaimed.`,
+            compressResult: foldRecord,
+            excludedRanges,
             unbookedState: res.state,
         });
     } else {

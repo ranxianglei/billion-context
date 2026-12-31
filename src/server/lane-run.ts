@@ -550,6 +550,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                                 messages: serveCore,
                                 candidates: candidate ? [candidate] : [],
                                 candidateProtectedRefs,
+                                candidateProtectedRanges: turn.nudge.protectedRanges,
                                 topic: outcome.topic,
                                 buildSideBody: (promptText, maxTokens) => outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText, maxTokens, model, strictEchoArmed, log, sessionId }),
                             });
