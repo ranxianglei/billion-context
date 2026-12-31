@@ -5661,7 +5661,7 @@ const defaultPlanStrategy = new DefaultPlanStrategy();
 /** Side-channel summary call — same transport as runNudgeDecision (reuse the
  *  main request's forward target / cached prefix / re-sign), but returns the
  *  model's text verbatim (the summary) instead of parsing a decision JSON. */
-export async function runSummaryCall(args: {
+async function runSummaryCall(args: {
     req: http.IncomingMessage;
     opts: ProxyOptions;
     protocol: "anthropic" | "openai" | "google" | "responses";
