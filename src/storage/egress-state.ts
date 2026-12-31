@@ -2,6 +2,13 @@
  * Egress state log — the canonical history (flow) and the materialized live
  * view (state) of the outbound conversation.
  *
+ * Visibility (owner ruling 2026-12-31): serving reads the materialized state
+ * view, so the state table decides what the model knows and does not know — a
+ * message that is not in the state table is invisible to the model. The flow is
+ * the append-only ledger behind that view (durable history, the only safe source
+ * of rid numbering, the source a damaged state copy is rebuilt from): the flow
+ * recording a row is history, not visibility.
+ *
  * Proposal: discussions/7398, revised design discussions/7439, and the
  * 2026-11-26 RE-ADJUDICATION discussions/7773 (owner ruling — the row
  * alphabet is I/U/D; the B base row never existed in the ruling and is
@@ -74,9 +81,11 @@
  *                  pos` DIRECT reads — no replay, no compaction, no base
  *                  concept.
  *
- * SINGLE SOURCE OF TRUTH: every turn's batch of I/U/D is appended to the
+ * ONE TRANSACTION, TWO SHAPES: every turn's batch of I/U/D is appended to the
  * flow AND applied in place to the state, in ONE transaction — the two
- * tables are the same facts in two shapes. There is no compaction and no
+ * tables are the same facts in two shapes. The state shape is the serving view
+ * (it decides what the model sees); the flow shape is the append-only ledger
+ * (history, rid numbering, rebuild source). There is no compaction and no
  * second copy of the view anywhere.
  *
  * SELF-CONTAINED BYTES (ruling 7439 裁定 1, still in force): every I/U row
@@ -1448,7 +1457,7 @@ function flowRowToOp(row: {
 
 /** #9302 fork standardization: regenerate a session's materialized egress_state
  *  by replaying its egress_flow from empty. The state table is a LIVE SNAPSHOT
- *  of the flow (single source of truth, 7773) — it is never copied or cut
+ *  of the flow (one transaction, two shapes, 7773) — it is never copied or cut
  *  independently of the flow. A fork's point-cut copies the parent's flow
  *  prefix (a contiguous op_seq range, so every I anchor resolves) and then
  *  calls this to rebuild the child's state by I/U/D replay, so the child's
@@ -1640,7 +1649,7 @@ function stampEgressWriteNonce(ops: EgressOp[]): void {
  *   4. replays the batch on the live view as it is now (refuses a broken
  *      batch),
  *   5. appends the batch to the flow AND applies it in place to the state
- *      (single source of truth, 7773 — there is no compaction step; a D
+ *      (one transaction, two shapes, 7773 — there is no compaction step; a D
  *      deletes its range physically and the flow keeps every row forever).
  * `ops` must be non-empty (the caller returns its own view for an empty
  * diff). Returns the replayed view — the stamped bytes the tables now hold

@@ -54,9 +54,11 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
     return msgs;
 }
 
-/** #9229 flow-authority READ: the flow table's system row IS the outbound
- *  system prompt — the table is the authority (owner ruling: "flow 表是啥
- *  渲染啥"). Matched on the #9013 sentinel — the system row IS rid 0 (the
+/** #9229 system-row READ: the state view's system row (rid 0) IS the
+ *  outbound system prompt — serving reads the materialized state view, so the
+ *  view decides the rendered prompt (owner ruling 2026-12-31; #9229 "flow 表是啥
+ *  渲染啥" — the booked row is the render source, the twin invariant keeps the
+ *  flow and state rows identical). Matched on the #9013 sentinel — the system row IS rid 0 (the
  *  U-gate exemptions key on the same sentinel, and op validation only lets
  *  the system row carry rid 0). The row's bytes ARE the system text
  *  (EgressViewRow.bytes);

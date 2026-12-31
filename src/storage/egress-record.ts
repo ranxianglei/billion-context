@@ -5,7 +5,7 @@
  * #9609: 增删改由上游精确下发) decides which rows are added, updated or deleted;
  * this module RECORDS + DETECTS: it validates the reported batch (the I-vs-U
  * existence verdict, the citation stamp, the armed gates) and appends it to the
- * dual tables. Outbound bytes are served from the log only behind the serve key
+ * dual tables. Outbound bytes are served from the materialized state view only behind the serve key
  * (segment 4b). Gated by rollout key `egressPlane` (DEFAULT-ON since the
  * 2026-12-09 owner ruling — see knobs.ts egressPlaneGateOn).
  *

@@ -3,6 +3,13 @@
  * compression blocks (#7577; #7439 follow-up, owner rulings
  * 2026-11-23).
  *
+ * Visibility (owner ruling 2026-12-31): the block tables never decide what the
+ * model sees — they are the fold's lifecycle ledger (birth / supersede / reap)
+ * and the store of covered originals' full text for on-demand decompress. Model
+ * visibility lives in the message state view: a compressed-away message that is
+ * no longer in the state table is invisible to the model, even though the flow
+ * records it and the block tables hold its text (recorded ≠ not lost).
+ *
  * The blocks table (shipped) is a point-in-time replica: a fork copies it, a
  * reap DELETEs from it, and its content lives in the global content table via
  * hash refs. This log is the BLOCK-side twin of the egress message log
@@ -778,7 +785,7 @@ export function diffBlockSet(
 }
 
 /** Append a batch of I/U/D ops to BOTH tables (flow + state) in ONE
- *  transaction (single source of truth, 7773). Every row gets the next
+ *  transaction (the same facts in two shapes, 7773). Every row gets the next
  *  op_seq from the block table's OWN number pool (dual clocks) plus the flow
  *  watermark pointer and the kstate sidecar; the state takes the same ops in
  *  place: I inserts at the next pos, U edits the row in place, D deletes it.

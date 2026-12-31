@@ -3352,7 +3352,7 @@ export class SessionStore {
      *  and its landing stamp. */
     ingestRowsNow(session: Session): void {
         if (!this.shadow) return; // no unified index (persistence disabled or sidecar closed) — nothing to back
-        if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
+        if (this.egressProjectionFrozen(session)) return; // #7474 P2: egress-plane session — the tables are the record
         try {
             const stamp = this.liveStorageStamp;
             const record = this.buildRecordForSave(session, stamp);
@@ -3476,7 +3476,7 @@ export class SessionStore {
                     // abandoned, jsonWriter=off accepts index-only persistence).
                     if (this.egressProjectionFrozen(session)) {
                         // #7474 P2 (ruling 7439): the build above did NOT land
-                        // in the unified store (op-log authority) — do not
+                        // in the unified store (egress-plane record) — do not
                         // stamp it as durable: the durableRevision gate is what
                         // authorizes the droppable-field discharge to
                         // reconstruct thinned fields FROM that store, and for

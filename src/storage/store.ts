@@ -2656,9 +2656,10 @@ export class UnifiedStore {
      */
     snapStage0(sid: string, incoming: string[], opts?: { resync?: boolean, seqs?: number[] | null }): Stage0Result {
         // Identity consolidation (discussions/7591): an egress-on session is
-        // STATELESS here — no l1 row is ever read or written. The op log is
-        // the authority (R1): the echo/anchor verdict is replay math against
-        // the flow's live msgids, and the "cursor" moves only in the lane's
+        // STATELESS here — no l1 row is ever read or written. The egress
+        // tables are the record (R1): the echo/anchor verdict is replay math
+        // against the live msgids (state view) and the flow frontier, and the
+        // "cursor" moves only in the lane's
         // memory (the anchorAdvanced markDirty is a no-op for these
         // sessions — their saves never land). No ledger conflict can exist
         // (v1 identity map), so FoundationRejectError is unreachable here by
@@ -3686,9 +3687,10 @@ export class UnifiedStore {
         // egressProjectionFrozen), and a 7-table install (KDD #25) has no
         // messages table at all — the legacy query below then answers [] for
         // exactly the messages the web detail page needs to hydrate, and
-        // every folded block message renders "gone from the session". The op
-        // log IS the authority for these sessions (ruling 7439): serve from
-        // egress_flow's self-contained I/U bytes instead. Fold-covered
+        // every folded block message renders "gone from the session". For
+        // these sessions the egress ledger is the record (ruling 7439): this
+        // reader serves from egress_flow's self-contained I/U bytes instead.
+        // Fold-covered
         // messages keep their I rows forever ("pruned ≠ gone", #4738); a
         // per-message D row (a real delete) still excludes, matching the
         // retired-row discipline of the legacy query.
