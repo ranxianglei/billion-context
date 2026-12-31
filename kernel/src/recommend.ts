@@ -30,8 +30,6 @@ import {
   hasUnrecoverableMediaPayload,
   isMessageLatestProtected,
   isMessageProtectedWithPairing,
-  isNeverPreserveRecent,
-  lastUserAnchor,
 } from "./protected.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
@@ -60,145 +58,39 @@ function isSyntheticOrPruned(
 // ─── 1. Protected Refs (soft protection zone) ─────────────────────────────────
 
 /**
- * Compute the set of protected message refs (mNNNNN) that form the
- * "soft-protected zone" at the tail of the conversation.
+ * computeProtectedRefs — the recent soft-protection zone.
  *
- * Combines three rules:
- *   1. Last N messages (`config.preserveRecentMessages`)
- *   2. Last N tokens expanding backward (`config.preserveRecentTokens`)
- *   3. Last visible user message (couples to Rule 1)
+ * #9768 (owner directive 2026-12-31): recent-protection is REMOVED. This
+ * function used to compute a tail "soft-protected zone" from three recency
+ * rules — (1) last-N messages (config.preserveRecentMessages), (2) last-N
+ * tokens (config.preserveRecentTokens), (3) last visible user message — plus
+ * the #2886 recency-zone tool-pair symmetry. All of it is gone: in
+ * turn-aligned mode the recent window is NOT protected. Completed turns fold
+ * and the in-progress turn is never recommended, so there is no recent tail
+ * that needs shielding — and a permanent recent-zone meant user content (e.g.
+ * a pasted log) could never be reclaimed by any fold.
  *
- * Then closes the tool-pair gap (#2886): if either half of a (tool-call,
- * tool-result) pair is protected, both are. Without this, `neverPreserveRecentTools`
- * excludes list-matching results from `visible` while their paired call stays
- * protectable, so the zone can hold the call but not its result — the advisory
- * carve keeps the call visible and folds the result, stranding an orphan
- * function_call that strict Responses validators reject (HTTP 400).
+ * What still protects content is rule-based, not recency-based, and lives
+ * elsewhere:
+ *   - protected tools (skill/task/compress/acp_rule) + the system prompt ->
+ *     buildCompressibleRanges / protected.ts (collectProtectedToolCallIds,
+ *     ALWAYS_PROTECTED_TOOLS, SKILL_MD_ANCHOR_RE).
+ *   - tool-pair / turn integrity (no orphaned function_call, no stranded
+ *     reasoning run) -> the #684 turn-integrity gate + #3953 pair map at apply
+ *     time (unit-projection.ts), which never read this zone.
  *
- * Only considers visible, non-synthetic, non-pruned messages that have refs.
+ * So computeProtectedRefs now yields the EMPTY set for every caller. The
+ * parameters are retained only for signature compatibility.
  */
 export function computeProtectedRefs(
-  messages: CoreMessage[],
-  state: CompressionState,
-  config: Config,
-  // #8434 F-4: unified on the production estimator — every entry point that
-  // classifies or budgets tokens now shares defaultCountTokens as its
-  // default, so a forgotten parameter can never reopen the Finding-A drift.
-  countTokens: (text: string) => number = defaultCountTokens,
+  _messages: CoreMessage[],
+  _state: CompressionState,
+  _config: Config,
+  // #8434 F-4: retained on the production estimator for signature
+  // compatibility; unused since #9768 removed the recent-zone this budgeted.
+  _countTokens: (text: string) => number = defaultCountTokens,
 ): Set<string> {
-  const preserveN = config.preserveRecentMessages;
-  const preserveTokens = config.preserveRecentTokens;
-  const covered = coveredMessageIds(state);
-
-  const result = new Set<string>();
-  const visible: { ref: string; tokens: number }[] = [];
-
-  for (const msg of messages) {
-    if (isSyntheticOrPruned(msg, covered)) continue;
-    // Exclude configured large-result tools from the recent-zone window.
-    // These are big inline payloads (restorations, file bodies, command
-    // output) that the model should be free to compress again immediately;
-    // counting them toward the last-N window would make them un-compressible
-    // and hide them from recommendations. The message stays fully visible —
-    // this only affects protection scope.
-    if (
-      isNeverPreserveRecent(
-        msg,
-        config.neverPreserveRecentTools,
-        config.preserveRecentTools,
-      )
-    )
-      continue;
-    const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref) continue;
-    visible.push({ ref, tokens: countMessageTokens(msg, countTokens) });
-  }
-
-  // Rule 1: last N messages
-  if (preserveN > 0) {
-    for (const m of visible.slice(-preserveN)) {
-      result.add(m.ref);
-    }
-  }
-
-  // Rule 2: last N tokens (expand backward from tail)
-  if (preserveTokens > 0) {
-    let tokenAccum = 0;
-    for (
-      let i = visible.length - 1;
-      i >= 0 && tokenAccum < preserveTokens;
-      i--
-    ) {
-      result.add(visible[i]!.ref);
-      tokenAccum += visible[i]!.tokens;
-    }
-  }
-
-  // Rule 3: last visible user message. Protected whenever recent-message
-  // protection is on (preserveRecentMessages > 0) — this couples it to the
-  // same switch as Rule 1, so setting preserveRecentMessages = 0 fully opts
-  // out (needed by tests that compress the tail). Production defaultConfig
-  // uses 5, so the last user message is always protected in practice.
-  // Note: we scan the raw messages array (not `visible`) here so the last
-  // user message is still found even when a decompress tool result was
-  // skipped above — user intent is always protected regardless of recent
-  // tool results.
-  if (preserveN > 0) {
-    const anchor = lastUserAnchor(messages, covered, config);
-    if (anchor) {
-      const ref = state.messageRefs.byRaw[anchor.id];
-      if (ref) result.add(ref);
-    }
-  }
-
-  // #9753 (owner directive 2026-12-31): Rule 4 (#8432 turn-anchor soft-zone
-  // protection) REMOVED. Turn anchors are NO LONGER blanket-protected — they
-  // fold like any other message. Turn alignment now lives ENTIRELY in the
-  // recommendation layer (TurnStrategy emits turn-aligned ranges); there is no
-  // projection-level anchor immunity. The old Rule 4 added every turn anchor to
-  // the protected zone, which made #3953 carve it at EVERY fold tier — so user
-  // messages accumulated on the wire forever and no compression could reclaim
-  // them. (The last user message is still protected by Rule 3; recent context
-  // is unaffected.)
-
-  // #2886: close the tool-pair gap. neverPreserveRecentTools drops big-result
-  // tools (read/bash/...) from `visible`, so a matching tool-result can never
-  // enter the recent zone while its paired tool-call (unmatched name) can.
-  // Rules 1/2 above may then protect the call but not the result; the advisory
-  // carve keeps the call visible and folds the result, stranding an orphan
-  // function_call that strict Responses validators reject (HTTP 400). Make the
-  // zone symmetric per pair: if either half is protected, protect both. This is
-  // monotonic (only adds refs), so it cannot shrink any previously-protected set.
-  {
-    const msgByRef = new Map<string, CoreMessage>();
-    for (const m of messages) {
-      const ref = m.id ? state.messageRefs.byRaw[m.id] : undefined;
-      if (ref) msgByRef.set(ref, m);
-    }
-    const callRefByToolCallId = new Map<string, string>();
-    const resultRefByToolCallId = new Map<string, string>();
-    for (const m of messages) {
-      if (!m.id || typeof m.toolCallId !== "string") continue;
-      if (isSyntheticOrPruned(m, covered)) continue;
-      const ref = state.messageRefs.byRaw[m.id];
-      if (!ref) continue;
-      if (m.contentType === "tool-call") callRefByToolCallId.set(m.toolCallId, ref);
-      else if (m.contentType === "tool-result") resultRefByToolCallId.set(m.toolCallId, ref);
-    }
-    for (const ref of [...result]) {
-      const m = msgByRef.get(ref);
-      if (!m || typeof m.toolCallId !== "string") continue;
-      if (m.contentType === "tool-call") {
-        const r = resultRefByToolCallId.get(m.toolCallId);
-        if (r) result.add(r);
-      } else if (m.contentType === "tool-result") {
-        const c = callRefByToolCallId.get(m.toolCallId);
-        if (c) result.add(c);
-      }
-    }
-  }
-
-  return result;
+  return new Set<string>();
 }
 
 // ─── 2. Build Compressible + Protected Ranges ────────────────────────────────
