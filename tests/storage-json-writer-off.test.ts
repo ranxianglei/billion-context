@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { SessionStore, storageStatusLabel } from "../src/persist.ts";
+import { _resetStoreForTest, _setStoreForTest, SessionStore, storageStatusLabel } from "../src/persist.ts";
+import { _resetSessionsForTest, createSession, getSession, snapshotMessages } from "../src/session.ts";
 import { UnifiedStore } from "../src/storage/store.ts";
 // Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
 // any self-generated h_ id fails the egress_flow write). This suite exercises
@@ -219,5 +220,79 @@ test("pure-sqlite DEFAULT: no envelope written when neither tier says otherwise 
     } finally {
         process.env.BILI_STORAGE_JSON_WRITER = prevWriter;
         process.env.BILI_STORAGE_UNIFIED = "full"; // restore the module-level pin
+    }
+});
+
+for (const writer of ["off", "on"]) {
+    test(`flushSessionNow preserves a newer same-epoch save (jsonWriter=${writer})`, async (t) => {
+        process.env.BILI_STORAGE_JSON_WRITER = writer;
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-flush-"));
+        t.after(() => {
+            delete process.env.BILI_STORAGE_JSON_WRITER;
+            rmBestEffort(dir);
+        });
+        const store = new SessionStore({ dir, debounceMs: 60_000, enabled: true });
+        const s = createSession("flush-stats");
+        s.inFlight = 1;
+        const update = () => {
+            s.stats.outputTokens = 23;
+            store.scheduleSave(s);
+        };
+        if (writer === "on") {
+            store.scheduleSave(s); // The replacement reuses this timer.
+            store.setSessionCommitListener(() => {
+                store.setSessionCommitListener(undefined);
+                queueMicrotask(update); // After the deferred SQLite build, during envelope I/O.
+            });
+        }
+        const flush = store.flushSessionNow(s);
+        if (writer === "off") update(); // The index-only build already ran synchronously.
+        const result = await flush;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const pending = store.hasPending(s.id);
+        if (writer === "on") await store.flushAll([]); // Drain the surviving debounce.
+        else store.closeQuietly(); // The microtask must already have persisted the update.
+        assert.deepEqual(result, { ok: true, epoch: s.revisionEpoch });
+        const db = UnifiedStore.open(path.join(dir, "index.db"));
+        try {
+            const row = db.getSessionRow(s.id);
+            assert.ok(row);
+            assert.equal(JSON.parse(row.statsJson).outputTokens, 23);
+            assert.equal(pending, writer === "on");
+        } finally {
+            db.close();
+        }
+    });
+}
+
+test("flushSessionNow retires its own debounce but leaves a newer idle tail raw", async () => {
+    process.env.BILI_STORAGE_JSON_WRITER = "on";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-flush-idle-"));
+    const store = new SessionStore({ dir, debounceMs: 60_000, enabled: true });
+    _setStoreForTest(store);
+    try {
+        const s = getSession("flush-tail");
+        snapshotMessages(s, [{ id: "old", role: "user", contentType: "text", text: "old tail" }]);
+        store.scheduleSave(s);
+        assert.ok(store.hasPending(s.id));
+        assert.ok((await store.flushSessionNow(s)).ok);
+        assert.equal(store.hasPending(s.id), false);
+        assert.equal(s.lastMessagesFolded, true);
+
+        store.setSessionCommitListener(() => {
+            store.setSessionCommitListener(undefined);
+            queueMicrotask(() => {
+                snapshotMessages(s, [{ id: "new", role: "user", contentType: "text", text: "new tail" }]);
+                store.scheduleSave(s);
+            });
+        });
+        assert.ok((await store.flushSessionNow(s)).ok);
+        assert.equal(s.lastMessagesFolded, false);
+        assert.ok(store.hasPending(s.id));
+    } finally {
+        _resetSessionsForTest();
+        _resetStoreForTest();
+        delete process.env.BILI_STORAGE_JSON_WRITER;
+        rmBestEffort(dir);
     }
 });
