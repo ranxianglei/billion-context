@@ -34,4 +34,5 @@
 | [auto-merge-guardrails](auto-merge-guardrails.md) | Evidence appendix behind §7 of `AGENTS.md` (AI auto-dev review history) |
 | [egress block flow](egress-block-flow.md) / [中文](egress-block-flow.zh-CN.md) | Block canonical history + checkpoint retirement (#7577): `egress_block_flow`/`egress_block_state` tables, kstate sidecar, point-fork, kstate trim |
 | [egress plane](egress-plane.md) / [中文](egress-plane.zh-CN.md) | The egress plane one-stop: design lineage (#7439→#7581→#7617), dual clocks, identity consolidation, switch dependency + on/off resolution order, operator runbook |
+| [incremental model](incremental-model.md) / [中文](incremental-model.zh-CN.md) | The end-to-end incremental design: inbound incremental-by-default (#8966/#9036/#9633), record-seam delta-only + freeze (#8098/#8774), the CI-frozen no-duplicate-write assertion (#9590/#9591), in-place state materialization, bounded outbound read |
 | [deprecations](deprecations.md) / [中文](deprecations.zh-CN.md) | Retirement register: l1 placeholder, conversations, D-lane trigger conditions, msgid switch removals, physical DROP batch |
