@@ -778,6 +778,11 @@ export interface ProtectedRange {
   count: number;
   tokens: number;
   tools: string[];
+  /** exact ref ids of the protected messages in this group — the
+   *  operational form of the exclude plan. apply's carve consumes these (via
+   *  protectedMessageIds); the startRef..endRef span can bridge messages that
+   *  are NOT protected, so the plan carries precise refs, never the span. */
+  refs?: string[];
   /** Messages-array index of first message (see CompressibleRange.startIndex). */
   startIndex?: number;
   /** Messages-array index of last message. */

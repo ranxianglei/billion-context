@@ -19,7 +19,7 @@
  * moved here so the booking and the plugin handler share one implementation
  * with no import cycle.
  */
-import { type FoldDeltaResult, type CoreMessage, type CompressionState, highestUsedIndex } from "acp-kernel";
+import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, highestUsedIndex } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
@@ -234,6 +234,11 @@ export function bookEgressCompressFold(args: {
      *  on callers that don't track the outcome (the record leg); blocks born
      *  without it simply carry no record. */
     compressResult?: CompressResultRecord;
+    /** the fold's exclusion plan (the recommender's ProtectedRange[]),
+     *  stamped on the blocks this fold births — persisted alongside the
+     *  deletion ranges so the DB reconstructs the fold's full {compress,
+     *  exclude} plan. Absent on callers that don't track it. */
+    excludedRanges?: ProtectedRange[];
     /** #9725: the post-fold in-memory state the caller committed (or would have
      *  committed) before calling. The no-flow skip path below commits it — the
      *  fold lives in memory, warned UNBOOKED — exactly as the old caller-side
@@ -389,7 +394,7 @@ export function bookEgressCompressFold(args: {
         inserted: foldInserted,
         systemText,
         nowMs: Date.now(),
-        blockLedger: egressBlockLedgerFor(session, args.compressResult, foldDelta.state),
+        blockLedger: egressBlockLedgerFor(session, args.compressResult, foldDelta.state, args.excludedRanges),
         // #8921: a clipped row's U is server-side rendering,
         // exempt by provenance (the latch's rids), never by
         // bytes.

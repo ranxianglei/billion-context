@@ -68,7 +68,7 @@ import { FLOW_PLACEHOLDER_RE, type BiliMessage } from "acp-kernel/wire";
 // back to its rid; CompressionState carries the kernel's emergency-truncation
 // latch. Both come from the kernel's own public entry (no cycle — the kernel
 // never imports server code).
-import { refToIndex, indexToRef, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type RenderStrategy } from "acp-kernel";
+import { refToIndex, indexToRef, type CompressionCore, type CompressionState, type Config, type CoreMessage, type ProcessTurnResult, type ProtectedRange, type RenderStrategy } from "acp-kernel";
 import { elementOfCore } from "../msgid-pin.js";
 import type { Session } from "../session.js";
 
@@ -315,9 +315,9 @@ export function egressTinyBudget(parsed: unknown): boolean {
  *  stateOverride: the fold booking passes foldDelta.state so the block ledger
  *  reflects the POST-fold blocks BEFORE session.state is committed (record-
  *  before-commit, #9689 goal ⑥). Other callers omit it and read session.state. */
-export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord, stateOverride?: CompressionState): EgressBlockLedgerInput | undefined {
+export function egressBlockLedgerFor(session: Session, compressResultStamp?: CompressResultRecord, stateOverride?: CompressionState, excludedRangesStamp?: ProtectedRange[]): EgressBlockLedgerInput | undefined {
     return session.metadata?.["egressAuthority"] === true || egressPlaneGateOn()
-        ? { state: stateOverride ?? session.state, blockContents: session.blockContents, compressResultStamp }
+        ? { state: stateOverride ?? session.state, blockContents: session.blockContents, compressResultStamp, excludedRangesStamp }
         : undefined;
 }
 

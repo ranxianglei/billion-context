@@ -532,6 +532,7 @@ export function buildCompressibleRanges(
         count: 1,
         tokens: info.tokens,
         tools: [...info.tools],
+        refs: [info.ref],
         startIndex: info.index,
         endIndex: info.index,
       };
@@ -540,6 +541,7 @@ export function buildCompressibleRanges(
       pcur.endIndex = info.index;
       pcur.count++;
       pcur.tokens += info.tokens;
+      pcur.refs!.push(info.ref);
       for (const t of info.tools) {
         if (!pcur!.tools.includes(t)) pcur!.tools.push(t);
       }

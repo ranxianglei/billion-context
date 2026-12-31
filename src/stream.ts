@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, DefaultPlanStrategy, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -150,6 +150,10 @@ export function compressibleSpanHint(ctx: RewriteCtx): string {
 }
 
 const M_REF_NUM_RE = /^m0*(\d{1,7})$/i;
+
+// recommend→plan→execute: the plan stage. Stateless, so one instance serves all
+// folds. DefaultPlanStrategy applies #4348 (aged compress exchanges are foldable).
+const defaultPlanStrategy = new DefaultPlanStrategy();
 
 // #1001: after a client history rewrite, ref numbers are no longer monotonic
 // with message position (surviving old messages keep low refs interleaved with
@@ -1648,11 +1652,29 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const foldReasoningBlank = ctx.session.metadata.reasoningBlank as
             | { enabled?: boolean; threshold?: number; tail?: boolean }
             | undefined;
+        // recommend→plan→execute: applyCompression is a PURE EXECUTOR — it makes
+        // no protection decisions of its own (the `?? computeProtectedRefs(...)`
+        // fallback is gone). The PLAN stage (DefaultPlanStrategy) turns the
+        // recommender's candidate exclusion plan (ProtectedRange[].refs, carried
+        // on the current-turn nudge) into the effective protected set — applying
+        // #4348 so aged compress exchanges (foldable machine exhaust) are stripped
+        // out — and the executor's #3953 carve truncates at exactly that set.
+        const candidateExclusionRefs = new Set<string>();
+        for (const pr of ctx.lastNudge?.protectedRanges ?? []) {
+            for (const ref of pr.refs ?? []) candidateExclusionRefs.add(ref);
+        }
+        const exclusionRefs = defaultPlanStrategy.plan({
+            messages: foldView,
+            state: ctx.session.state,
+            config: ctx.config,
+            candidateProtectedRefs: candidateExclusionRefs,
+        }).protectedRefs;
         const res = ctx.core.applyCompression({
             ranges,
             messages: foldView,
             state: ctx.session.state,
             config: ctx.config,
+            ...(exclusionRefs.size > 0 ? { protectedMessageIds: exclusionRefs } : {}),
             ...(foldSrc !== null && foldSrc.length > 0
                 ? {
                     fold: {
@@ -2264,6 +2286,11 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
+                    // persist the fold's exclusion plan (the recommender's
+                    // ProtectedRange[]) on the birthed blocks — the DB-side
+                    // counterpart of the deletion ranges, so the {compress,
+                    // exclude} plan is reconstructable from the ledger.
+                    excludedRanges: ctx.lastNudge?.protectedRanges,
                     // #9740: plugin-channel folds book no carriers — the
                     // compress pair riding the client's history carries the
                     // summary (set by the plugin tool handler); proxy-mode

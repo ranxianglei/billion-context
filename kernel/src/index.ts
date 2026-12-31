@@ -1,4 +1,6 @@
 export * from "./types.js";
+export { DefaultPlanStrategy } from "./plan-strategy.js";
+export type { PlanStrategy, PlanInput, FoldPlan } from "./plan-strategy.js";
 export { createCore } from "./compress.js";
 export type {
   Ports,
