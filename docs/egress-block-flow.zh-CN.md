@@ -9,6 +9,8 @@
 | `egress_block_flow` | 追加式块正史（I/U/D 行） | `(session_id, op_seq)` |
 | `egress_block_state` | 读副本：每块最新快照 | `(session_id, block_id)` |
 
+**块表从不决定模型看到什么**（owner 裁定 2026-12-31）。它们是折叠的生命周期流水账（诞生 / 被取代 / 收割），也是被覆盖原文全文的存放处（供按需 `decompress` 取用）。模型读的服务视图是 `egress_state`——一条被压缩掉、已不在 `egress_state` 里的消息，模型就看不到它，对模型而言就是丢了，哪怕 `egress_flow` 仍记着它的行、块表仍存着它的全文。**记载 ≠ 没丢。**
+
 **双时钟**（owner 裁定 2026-11-24——原“共享时钟”设计被否：折叠轮的块行在 SAVE 时落盘，晚于同轮的消息行，下一条消息会从“最后一条 flow 行 +2”处开始，导致每次 egress 读的 `op_seq === prevSeq + 1` 稠密校验全部报错）：
 
 - 块表**自己发号**：`egress_block_flow.op_seq` 在表内稠密，从 `MAX(egress_block_flow) + 1` 发出。块表内部怎么压缩、变换、重编号都是自成体系，不碰 flow 的号池。

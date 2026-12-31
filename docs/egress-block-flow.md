@@ -9,6 +9,8 @@
 | `egress_block_flow` | Append-only block canonical history (I/U/D rows) | `(session_id, op_seq)` |
 | `egress_block_state` | Read replica: latest snapshot per block | `(session_id, block_id)` |
 
+**The block tables never decide what the model sees** (owner ruling 2026-12-31). They are the fold's lifecycle ledger (birth / supersede / reap) and the store of the covered originals' full text for on-demand `decompress`. The serving view the model reads is `egress_state` — a compressed-away message that is no longer in `egress_state` is invisible to the model, i.e. lost to it, even though `egress_flow` still records its row and the block tables still hold its text. **Recorded ≠ not lost.**
+
 **Dual clocks** (owner ruling 2026-11-24 — the original shared-clock design was
 rejected because it broke `egress_flow`'s density invariant: a fold's block rows
 land at SAVE time, after the same turn's message rows, so the next message append

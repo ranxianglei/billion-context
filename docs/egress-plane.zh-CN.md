@@ -1,6 +1,6 @@
 # egress 平面（egressPlane）——专项文档
 
-> #7439 系列的终态：对 **egress-on** 会话，出站对话的**操作日志（op log）是唯一权威**。一站式参考：做什么、为什么、表结构、每轮机制、性能账、fork/回退、设计决策、开关家族、操作手册、PR 时间线。EN: [egress-plane.md](./egress-plane.md)。退役面登记：[deprecations.zh-CN.md](./deprecations.zh-CN.md) · 存储模块：[architecture/storage.zh-CN.md](./architecture/storage.zh-CN.md) · 块表细节：[egress-block-flow.zh-CN.md](./egress-block-flow.zh-CN.md)。
+> #7439 系列的终态：对 **egress-on** 会话，模型看到的出站对话由**物化 state 视图**（`egress_state`）提供——**模型知道什么、不知道什么由 state 表决定**；**操作日志（`egress_flow`）是它背后的追加式流水账**（持久历史、`rid` 发号、恢复重建），不是可见性裁决。一站式参考：做什么、为什么、表结构、每轮机制、性能账、fork/回退、设计决策、开关家族、操作手册、PR 时间线。EN: [egress-plane.md](./egress-plane.md)。退役面登记：[deprecations.zh-CN.md](./deprecations.zh-CN.md) · 存储模块：[architecture/storage.zh-CN.md](./architecture/storage.zh-CN.md) · 块表细节：[egress-block-flow.zh-CN.md](./egress-block-flow.zh-CN.md)。
 
 ![egress 平面：一轮的入站与出站](./architecture/assets/egress-turns.zh-CN.svg)
 ![egress 平面表关系图](./architecture/assets/egress-tables.zh-CN.svg)
@@ -11,7 +11,7 @@
 插件车道的一轮是两个相反的字节流：
 
 - **入站**（客户端 → bili）：插件宿主**每轮重发整段对话**（宿主的历史是它自己的真源，#2092 契约），并给每个元素盖 **msgid** 信封——宿主↔bili 私有，**转发上游前全部剥除**（永不出现在模型线上）。对 egress-on 会话，入站流从「权威」降级为**证据**：喂给 stage-0/pin 通道做校验；它与 op log 不一致 ⇒ 该轮降级，**入站永远不能写日志**。
-- **出站**（bili → 客户端）：回复/下一轮视图的核心消息部分**从 op log 直接提供**，按构造字节一致，不再从客户端重发字节重新推导。kernel（压缩引擎）的输入是**从 flow 重放的**（服务端权威，裁定 7439-3）——折叠决策在日志的视图上计算，宿主无法靠改写重发内容操纵压缩。
+- **出站**（bili → 客户端）：回复/下一轮视图的核心消息部分**从物化 state 视图直接提供**（`egress_state`，与 op log 保持同步），按构造字节一致，不再从客户端重发字节重新推导。kernel（压缩引擎）的输入是**state 表视图 + 新尾**（服务端权威，裁定 7439-3；#8312——已有行取自 state 表、只有新尾取自客户端）——折叠决策在表视图上计算，宿主无法靠改写重发内容操纵压缩。
 
 一句话：**客户端照旧全量发送（入站），但 bili 不再信它来产出出站视图（出站）**。旧的「从客户端字节重新推导」链路保留为降级目标——任何不可重建点把**整轮**降级为 legacy，绝不部分替换。
 
@@ -21,12 +21,12 @@
 |---|---|---|
 | 7439-1 | **自包含行**——消息字节直接挂在 `I` 行上（不 join 内容 CAS）。 | 日志必须能脱离整库单独重放（fork、恢复、审计）。 |
 | 7439-2 | **块的读/写侧落 blocks 表**——`summary_bytes` 内联块摘要；`start_msgid`/`end_msgid` 曾在折叠时一次性对齐到 flow 的 msgid 坐标——#9120 退役该车道：覆盖=内核 `coveredRanges` 多区间证明（rid 空间）；列留着给旧行，停写。 | 折叠产物写在 kernel 读取的地方；每轮不做跨表身份对账。 |
-| 7439-3/5 | **服务端权威 + 硬失败**——kernel 输入从 flow 重放；日志**没有任何健康点**时响亮地硬失败，而不是静默地拿客户端字节应答。 | 「答错但没声音」正是本平面要消灭的失败模式；响亮的 500 + 恢复日志可接受。 |
+| 7439-3/5 | **服务端权威 + 硬失败**——kernel 输入是 state 表视图 + 新尾（#8312）；日志**没有任何健康点**时响亮地硬失败，而不是静默地拿客户端字节应答。 | 「答错但没声音」正是本平面要消灭的失败模式；响亮的 500 + 恢复日志可接受。 |
 | KDD #23 | **`messages` 降级为惰性投影**——egress-on 会话停止逐轮统一 ingest；messages 表只在平面回滚 / web 读 / 恢复时一次性 O(n) 重建。 | 存储开销曾正比于 messages 账本**总行数**（~20µs/行，10w 行 2× 双账本放大）。op log 每轮写入 = O(新增消息)，serving 读与 live 上下文本身一样小（state 表即物化 live 视图，#7773）。 |
 | 双时钟（#7581） | **块表自己编号**；每个块行用 `flow_op_seq` 指向 flow 时钟（单调不减 ⇒ `<= X` 是前缀）。 | 共用一个时钟时，折叠的块行（**保存时**写）落在该轮最后一条 flow 行（**准备时**写）之后两个 op_seq 处，下一轮第一次读就击穿 flow 的密度不变量。两时钟 + 单向指针让两张表各自稠密、互不阻塞。 |
 | 无状态身份（#7617） | egress-on 的 stage-0 直接从 op log 前沿计算（`MAX(op_seq)` + flow 的 `MAX(rid)` 前沿），无 `l1_world` 游标、无 resync。 | 日志本身已经是身份账本——第二个游标就是第三个时钟。R3 故障 latch 迁到 `sessions.r3_latched_at`（与旧列双载体读/清）。 |
 
-**为什么压缩（折叠）能在 flow 上做。** 折叠就是一组操作：`D` × 被覆盖原文 + `I`（摘要消息——它是上下文，所以进 flow），同一事务。摘要的**块对象**（生命周期 active/superseded/reaped、覆盖区间、被覆盖原文的 `one`/`full` 全文）住在**块表**里——flow 记「上下文现在是什么」，块表记「折叠做了什么得到它」。按需取全文（`decompress`）读块行，不读 flow。折叠**物化**：被覆盖的行从 **state 表**（服务视图）里被物理删除，而 **flow 保留它写过的每一行**——append-only 是 #7439 裁定，任意历史点位永远可重建。**压缩（折叠）判定是表读取，不是文本匹配（#9570）。** 每次 compress 尝试都留一条机器可读记录（`CompressResultRecord`——`code: applied|partial|refused`、块/token 数、wire tool-call id、时间戳）：SUCCESS 骑**块平面**（出生块的 `compressResult` 快照字段——产出块本身就是成功信号，外加 issue 要的 code 细节）；而**每一次**模型发起的 compress 尝试——包括拒绝（拒绝不产出块，结构上无法骑块平面）——都骑**会话平面**（`session_ext["compress:last-result"]`，每次派发覆写；写在每个派发点：loop 车道与插件 handler 共同经过的核心派发咽喉，加上直接调 `applyRanges`/`applyConfiguredCompression` 的 JSON-rewriter 车道——同步+异步 Anthropic rewriter、OpenAI 非流式 rewriter、Responses 非流式 rewriter、非流式 Anthropic loop；仅 egress-authority 会话）。系统内部的 preflight 溢出折叠不是模型 compress 调用，只骑块平面。fork **不**拷 `session_ext`（fork 携带的是四张 egress 表 + usage 流）——子会话记录自己的尝试；块平面的 `compressResult` **会**随 fork 走。记录的 `toolCallId` 是派发时的 id、可能是合成的（插件车道的 `plugin_<ts>` 兜底、external-summary 车道铸造的 id）；内核块的 `compressCallId` 之后可能与客户端真实 id 对账——记录是出生事实，永不重写。（2026-11-23 起实现曾把 flow 也删到最新 base 以下，本 PR 恢复裁定——见 issue 历史。曾用来给 state 副本封顶的 base 行/压实机制已整体退役——讨论 [#7773](https://github.com/ranxianglei/billion-context/discussions/7773)。）
+**为什么压缩（折叠）能在 flow 上做。** 折叠就是一组操作：`D` × 被覆盖原文 + `I`（摘要消息——它是上下文，所以进 flow），同一事务。摘要的**块对象**（生命周期 active/superseded/reaped、覆盖区间、被覆盖原文的 `one`/`full` 全文）住在**块表**里——flow 记「上下文现在是什么」，块表记「折叠做了什么得到它」。按需取全文（`decompress`）读块行，不读 flow。折叠**物化**：被覆盖的行从 **state 表**（服务视图）里被物理删除，而 **flow 保留它写过的每一行**——append-only 是 #7439 裁定，任意历史点位永远可重建。**块表从不决定可见性。** 压缩把摘要的块对象落进块表，但块表是折叠的生命周期流水账，不是服务视图——模型只看得到 state 表里有的东西。一条被压缩掉、已不在 state 表里的消息，模型就看不到它，对模型而言就是**丢了**——哪怕 flow 仍记着它的 `I` 行、块表仍存着它的全文：**记载 ≠ 没丢**（owner 裁定 2026-12-31）。**压缩（折叠）判定是表读取，不是文本匹配（#9570）。** 每次 compress 尝试都留一条机器可读记录（`CompressResultRecord`——`code: applied|partial|refused`、块/token 数、wire tool-call id、时间戳）：SUCCESS 骑**块平面**（出生块的 `compressResult` 快照字段——产出块本身就是成功信号，外加 issue 要的 code 细节）；而**每一次**模型发起的 compress 尝试——包括拒绝（拒绝不产出块，结构上无法骑块平面）——都骑**会话平面**（`session_ext["compress:last-result"]`，每次派发覆写；写在每个派发点：loop 车道与插件 handler 共同经过的核心派发咽喉，加上直接调 `applyRanges`/`applyConfiguredCompression` 的 JSON-rewriter 车道——同步+异步 Anthropic rewriter、OpenAI 非流式 rewriter、Responses 非流式 rewriter、非流式 Anthropic loop；仅 egress-authority 会话）。系统内部的 preflight 溢出折叠不是模型 compress 调用，只骑块平面。fork **不**拷 `session_ext`（fork 携带的是四张 egress 表 + usage 流）——子会话记录自己的尝试；块平面的 `compressResult` **会**随 fork 走。记录的 `toolCallId` 是派发时的 id、可能是合成的（插件车道的 `plugin_<ts>` 兜底、external-summary 车道铸造的 id）；内核块的 `compressCallId` 之后可能与客户端真实 id 对账——记录是出生事实，永不重写。（2026-11-23 起实现曾把 flow 也删到最新 base 以下，本 PR 恢复裁定——见 issue 历史。曾用来给 state 副本封顶的 base 行/压实机制已整体退役——讨论 [#7773](https://github.com/ranxianglei/billion-context/discussions/7773)。）
 
 ## 3. 表结构（SQLite，`src/storage/schema.ts`；probe-first DDL，开发期表）
 
@@ -42,7 +42,7 @@
 | `sessions.r3_latched_at` | — | R3 身份故障 latch 载体（#7617）。NULL/0 = 未 latch。 | 双载体：读 `?? l1_world.r3_latched_at`，清**两个都清** |
 | `conversations` | — | 宿主身份认领表。egress-on 会话不再需要认领行（身份无状态）；物理 DROP 在退役登记。 | |
 
-**权威一句话（与 `src/storage/egress-state.ts` 文件头一致）：`egress_flow` 是 canonical history——正史、唯一权威、append-only、物理永不删行；`egress_state` 是 materialized live view——物化活视图，serving/内核「模型当前看到什么」的载体，由 flow 派生（state 副本损坏 ⇒ 用 flow 全史重放重建；两者冲突 ⇒ flow 赢）。「折叠后模型还能不能看到被覆盖内容」由 state 决定（被覆盖行在 state 物理删除即不可见），但「哪些行存活」的权威判定在 flow 的 op 序列。**保留规则：**flow append-only、从不裁剪**（#7439——它的增长是已推迟的优化项 #7475，另行解决，绝不用裁剪解决）；**state 表 = 物化 live 视图**——它的大小就是 live 视图的大小，被覆盖行在折叠时物理删除（base 行/压实路径 `egressStateCompact`/`egressBlockCompact` 已退役，#7773）；block_flow 与消息 flow 一样 append-only；**egress_usage** 与它的兄弟们一样 append-only（只在会话删除 / fork 拷贝时清除，§12）。
+**权威一句话（owner 裁定 2026-12-31）：权威就是实际被读的那张表。serving 与内核读的是 `egress_state`——物化活视图——所以模型知道什么、不知道什么由 state 表决定：一条消息只要不在 state 表里，模型就看不到它，对模型而言就是丢了，无论别的表记没记过它。`egress_flow` 是视图背后的追加式流水账——持久历史、`rid` 发号的唯一安全来源（`MAX(rid)`；state 的行会被 `D` 物理删除）、以及 state 副本损坏时的重建来源——但 flow 记着某行是历史，不是可见性：「flow 里还有它」绝不等于「模型还能看到它」。（state 副本损坏 ⇒ serving 读用全史重放重建；重建读的是 flow 流水账，但模型看到的始终是重建出的 state 视图。）**保留规则：**flow append-only、从不裁剪**（#7439——它的增长是已推迟的优化项 #7475，另行解决，绝不用裁剪解决）；**state 表 = 物化 live 视图**——它的大小就是 live 视图的大小，被覆盖行在折叠时物理删除（base 行/压实路径 `egressStateCompact`/`egressBlockCompact` 已退役，#7773）；block_flow 与消息 flow 一样 append-only；**egress_usage** 与它的兄弟们一样 append-only（只在会话删除 / fork 拷贝时清除，§12）。
 
 **结构不变量（7773 §6，每次写入后断言，两平面）。** ① flow 总行数只增（append-only）；② state 行数 == live 视图行数（物化，不是聚合、不是 op 镜像）；③ flow/state 里最大 value 大小 == 历史最大**单行**大小——针对退役 `B` 行全视图聚合 payload 的回归防线；④ 行字母表恰为 I/D/U（消息平面）与 I/U/D（块平面）——`B` 永不出现；⑤ **日志寻址一律用 `rid`**——稠密、永不重发的每会话行 id：`egress_flow` payload 里的 D 端点、U 目标、I 锚点都是 rid，永不 msgid（msgid 是内核身份，proxy 可能从内容 hash 映射而来、还可能合法重现；rid 是我们自己派的，不可能——owner 裁定 2026-11-27，#7773 后续）。套件：`tests/egress-invariants-7773.test.ts`。
 
@@ -67,7 +67,7 @@ fork **不需要任何 id 转换**：所有主键都是 `(session_id, rid)`，�
 3. **Kernel**——kernel 输入 = **表视图 + 新尾**（#8312：四条车道全部在 processTurn 之前跑权威缝——armed 会话上 kernel 的已有行取自表、只有新尾取自客户端；bootstrap 轮（空 flow）与降级回退保持客户端路径字节不变）。折叠决策 = flow 操作**与块表操作同一事务**（#8312）：消息批（D × 覆盖行 + I 载体）与块批（摘要块生命周期的 I/U，带 `one`/`full`，外加 kstate 残差侧车）对着同一个 stamped 视图计算、原子写入——不存在「flow 已折叠而块账本晚一轮」的中间态。
 4. **上游**——回复中继；pf 头盖章。
 5. **保存**——会话信封保存为**仅索引**（bootstrap 起冻结）；egress-on 会话上**块账本已随准备阶段的记录落盘**（#8312——`egressBlockLedgerFor` 把内核块集交给 `recordEgressTurn`，折叠进准备阶段事务）；独立的保存时块记录器是 egress-OFF/legacy 路径：它把 `state.blocks` 与 `egress_block_state` diff，追加块 I/U 行，每行盖 `flow_op_seq = flow.MAX(op_seq)`。无逐轮统一 ingest（KDD #23）。
-6. **重启**——加载时重放 flow → `egress_state`（物化）；`tsStamps`/token 统计**不持久化**——`tsStamps` 是成长集（#9332）：加载绝不从 ledger 时钟派生，内核首轮从每行自带的 `bytes.ts` 回填；kstate 只留残差清单。state 副本损坏时，serving 读**全史重放重建**后照常服务（flow 是正史）；FLOW 本身不可重放时，`recoverEgressBase` 走**一趟全史 walk**（`egressFlowWalkBack`）：最新健康前缀截掉尾部、会话从那里继续；无任何健康点 ⇒ 响亮硬失败（7439-5）。
+6. **重启**——加载时重放 flow → `egress_state`（物化）；`tsStamps`/token 统计**不持久化**——`tsStamps` 是成长集（#9332）：加载绝不从 ledger 时钟派生，内核首轮从每行自带的 `bytes.ts` 回填；kstate 只留残差清单。state 副本损坏时，serving 读**全史重放重建**后照常服务（重建读的是 flow 流水账——模型看到的仍是重建出的 state 视图）；FLOW 本身不可重放时，`recoverEgressBase` 走**一趟全史 walk**（`egressFlowWalkBack`）：最新健康前缀截掉尾部、会话从那里继续；无任何健康点 ⇒ 响亮硬失败（7439-5）。
 
 ## 5. 为什么更快
 
