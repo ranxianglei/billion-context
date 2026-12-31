@@ -1,31 +1,29 @@
-// Rule-based TIER protection in the plan (the #4348 "newest 3 compress" is only
-// a small exhaust optimization — this is the load-bearing rule the user asked
-// for): a fold that distills blocks produces a block one tier above the lowest
-// tier it consumes, and may consume ONLY blocks of a strictly lower tier. So a
-// fold producing tier T protects every existing block of tier >= T. This is the
-// fix for "a later fold removes an earlier compression block".
-//
-//   t1 fold (raw only, produces tier 1)  → consumes NO existing block
-//   t2 fold (distills tier-1, produces 2) → consumes tier-1, protects tier-2+
-//   t3 fold (distills tier-2, produces 3) → consumes tier-1/2, protects tier-3
+// #9800 measure 4 — the plan stage force-excludes candidate ranges that would
+// consume an active compression block ("t1 does not consume t1"). A raw
+// message-ref range overlapping an active block is dropped; a range over fresh
+// messages, or a block-id (distillation) range, is kept.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
-import {
-  DefaultPlanStrategy,
-  collectTierProtectedBlockMessageIds,
-} from "../src/plan-strategy.js";
-import type { CompressionBlock, CompressionState, CoreMessage } from "../src/types.js";
+import { DefaultPlanStrategy } from "../src/plan-strategy.js";
+import type {
+  CompressionBlock,
+  CompressionState,
+  CoreMessage,
+} from "../src/types.js";
 
-function textMsg(id: string, text: string, role: CoreMessage["role"] = "user"): CoreMessage {
+function textMsg(
+  id: string,
+  text: string,
+  role: CoreMessage["role"] = "user",
+): CoreMessage {
   return { id, role, contentType: "text", text };
 }
 
-/** Hand-built block: tier + ref span + the raw message ids it backs. */
 function block(
   blockId: string,
-  tier: 1 | 2 | 3,
+  tier: CompressionBlock["tier"],
   directMessageIds: string[],
   startRef: string,
   endRef: string,
@@ -48,87 +46,110 @@ function block(
   };
 }
 
-/** State with messageRefs.byRaw mapping raw ids → refs m00001.. plus blocks. */
-function stateWith(messages: CoreMessage[], blocks: CompressionBlock[]): CompressionState {
+function stateWith(
+  messages: CoreMessage[],
+  blocks: CompressionBlock[],
+): CompressionState {
   const state = createInitialState();
-  // byRaw: raw id → ref. assignRefs needs a real message list; we only need the
-  // map, so build it directly in the same mNNNNN shape the kernel uses.
   const byRaw: Record<string, string> = {};
   messages.forEach((m, i) => {
     byRaw[m.id] = "m" + String(i + 1).padStart(5, "0");
   });
-  state.messageRefs = { byRaw, byRef: Object.fromEntries(Object.entries(byRaw).map(([k, v]) => [v, k])) };
+  state.messageRefs = {
+    byRaw,
+    byRef: Object.fromEntries(
+      Object.entries(byRaw).map(([rawId, ref]) => [ref, rawId]),
+    ),
+  };
   state.blocks = blocks;
   return state;
 }
 
-test("collectTierProtectedBlockMessageIds: a fold distilling tier-1 protects a co-spanned tier-2 block", () => {
+const plan = new DefaultPlanStrategy();
+
+test("a raw message-ref range overlapping an active block is excluded (#9800 t1-no-t1)", () => {
+  // m00001 fresh, m00002..m00004 in an active tier-1 block, m00005..m00006 fresh.
   const messages = [
-    textMsg("a1", "t1 block body"),
-    textMsg("a2", "t1 block body"),
-    textMsg("b1", "t2 block body"),
-    textMsg("b2", "t2 block body"),
+    textMsg("a1", "fresh"),
+    textMsg("b1", "block"),
+    textMsg("b2", "block"),
+    textMsg("b3", "block"),
+    textMsg("c1", "fresh"),
+    textMsg("c2", "fresh"),
   ];
-  const b1 = block("b1blk", 1, ["a1", "a2"], "m00001", "m00002"); // tier-1, refs 1-2
-  const b2 = block("b2blk", 2, ["b1", "b2"], "m00003", "m00004"); // tier-2, refs 3-4
-  const state = stateWith(messages, [b1, b2]);
-
-  // One candidate spanning BOTH blocks (refs m00001..m00004). Lowest tier in
-  // span = 1 → the fold produces tier 2 → it may consume tier-1 (b1blk) but
-  // must protect tier-2 (b2blk).
-  const candidates = [{ startRef: "m00001", endRef: "m00004" }];
-  const protectedIds = collectTierProtectedBlockMessageIds(state, candidates);
-
-  assert.deepEqual(
-    [...protectedIds].sort(),
-    ["b1", "b2"],
-    "the tier-2 block's messages must be protected; the tier-1 block's are foldable",
-  );
-});
-
-test("collectTierProtectedBlockMessageIds: a raw-only fold (no blocks in span) protects nothing", () => {
-  const messages = [textMsg("r1", "raw"), textMsg("r2", "raw")];
-  const state = stateWith(messages, []);
-  const candidates = [{ startRef: "m00001", endRef: "m00002" }];
-  assert.equal(collectTierProtectedBlockMessageIds(state, candidates).size, 0);
-});
-
-test("collectTierProtectedBlockMessageIds: a fold distilling tier-2 protects a co-spanned tier-3 block", () => {
-  const messages = [
-    textMsg("c1", "t2 body"),
-    textMsg("c2", "t2 body"),
-    textMsg("d1", "t3 body"),
-    textMsg("d2", "t3 body"),
-  ];
-  const b2 = block("b2blk", 2, ["c1", "c2"], "m00001", "m00002");
-  const b3 = block("b3blk", 3, ["d1", "d2"], "m00003", "m00004");
-  const state = stateWith(messages, [b2, b3]);
-  const candidates = [{ startRef: "m00001", endRef: "m00004" }];
-  const protectedIds = collectTierProtectedBlockMessageIds(state, candidates);
-  assert.deepEqual(
-    [...protectedIds].sort(),
-    ["d1", "d2"],
-    "tier-3 block protected; tier-2 foldable (fold produces tier 3)",
-  );
-});
-
-test("DefaultPlanStrategy.plan merges tier protection into protectedRefs (as mNNNNN refs)", () => {
-  const messages = [
-    textMsg("a1", "t1 body"),
-    textMsg("b1", "t2 body"),
-  ];
-  const b1 = block("b1blk", 1, ["a1"], "m00001", "m00001");
-  const b2 = block("b2blk", 2, ["b1"], "m00002", "m00002");
-  const state = stateWith(messages, [b1, b2]);
-  const config = defaultConfig();
-  const plan = new DefaultPlanStrategy().plan({
-    candidates: [{ startRef: "m00001", endRef: "m00002" }],
-    candidateProtectedRefs: new Set(),
+  const blocks = [block("blk1", 1, ["b1", "b2", "b3"], "m00002", "m00004")];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [{ startRef: "m00002", endRef: "m00005" }], // overlaps m00002..m00004
+    candidateProtectedRefs: new Set<string>(),
     messages,
     state,
-    config,
+    config: defaultConfig(),
   });
-  // tier-2 block (b1 ref m00002) protected; tier-1 block (a1 ref m00001) foldable.
-  assert.ok(plan.protectedRefs.has("m00002"), "tier-2 block ref must be in protectedRefs");
-  assert.ok(!plan.protectedRefs.has("m00001"), "tier-1 block ref must NOT be protected");
+  assert.equal(result.ranges.length, 0, "overlapping raw range must be excluded");
+});
+
+test("a raw message-ref range over fresh messages (no block overlap) is kept", () => {
+  // m00001..m00002 in an active tier-1 block, m00003..m00004 fresh.
+  const messages = [
+    textMsg("a1", "block"),
+    textMsg("a2", "block"),
+    textMsg("c1", "fresh"),
+    textMsg("c2", "fresh"),
+  ];
+  const blocks = [block("blk1", 1, ["a1", "a2"], "m00001", "m00002")];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [{ startRef: "m00003", endRef: "m00004" }], // fresh, no overlap
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 1, "fresh range must be kept");
+  assert.equal(result.ranges[0].startRef, "m00003");
+  assert.equal(result.ranges[0].endRef, "m00004");
+});
+
+test("a block-id (distillation) range is never excluded even if it spans blocks", () => {
+  const messages = [textMsg("a1", "x"), textMsg("a2", "x")];
+  const blocks = [block("blk1", 1, ["a1", "a2"], "m00001", "m00002")];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [{ startRef: "b1", endRef: "b2" }], // block refs = distillation
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 1, "block-id distillation range is kept");
+});
+
+test("multiple candidates: only the block-overlapping one is excluded", () => {
+  const messages = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    textMsg("c1", "fresh"), // m00003
+    textMsg("c2", "fresh"), // m00004
+    textMsg("d1", "fresh"), // m00005
+    textMsg("d2", "fresh"), // m00006
+  ];
+  const blocks = [block("blk1", 1, ["a1", "a2"], "m00001", "m00002")];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [
+      { startRef: "m00001", endRef: "m00002" }, // overlaps block → excluded
+      { startRef: "m00003", endRef: "m00004" }, // fresh → kept
+      { startRef: "m00005", endRef: "m00006" }, // fresh → kept
+    ],
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 2, "only the overlapping range is excluded");
+  assert.deepEqual(
+    result.ranges.map((r) => r.startRef),
+    ["m00003", "m00005"],
+  );
 });

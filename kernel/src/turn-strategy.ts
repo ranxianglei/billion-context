@@ -37,6 +37,10 @@ import type {
   CoreMessage,
 } from "./types.js";
 import { coveredMessageIds } from "./state.js";
+import {
+  collectCompressCarrierCallIds,
+  collectCompressCarrierMessageIds,
+} from "./compress-carriers.js";
 import { classifyTurnMessages } from "./turn-anchors.js";
 import { isToolMessage } from "./message-kind.js";
 import { countMessageTokens } from "./tokenize.js";
@@ -79,6 +83,19 @@ export class TurnStrategy implements RecommendStrategy {
       countTokens,
     );
     if (anchors.size === 0) return emptyProposal();
+
+    // #9800 (measure 3): compress carrier messages hold a still-active block's
+    // summary (the pruned view renders no anchor while the call is visible, so
+    // the summary exists only in the call message). Folding one deletes the
+    // summary from the flow table. Add them to the skip+hole set AFTER
+    // classifyTurnMessages so turn classification is unaffected; buildSpanRanges
+    // then skips them and the hole pass splits spans at them.
+    for (const carrierId of collectCompressCarrierMessageIds(
+      messages,
+      collectCompressCarrierCallIds(state),
+    )) {
+      covered.add(carrierId);
+    }
 
     // Ref-map holes = covered refs (already-folded blocks) ∪ dead refs. These
     // are the barriers buildSpanRanges splits at — the same hole set

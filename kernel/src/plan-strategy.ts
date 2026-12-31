@@ -5,21 +5,20 @@
  *   - recommend (RecommendStrategy) produces the MENU: every compressible range
  *     plus the candidate protected ranges. It does NOT decide what folds now.
  *   - plan (PlanStrategy, this file) turns submitted candidate ranges into a
- *     CONCRETE execution plan { ranges, protectedRefs }. ALL protection
- *     decisions live here — the executor makes none.
+ *     CONCRETE execution plan { ranges, protectedRefs }. ALL decisions about
+ *     WHAT folds live here — the executor makes none.
  *   - execute (applyCompression / the #3953 carve) folds mechanically against
  *     the plan's ranges and protectedRefs.
  *
- * Two ways to reach the executor:
- *   - plan → execute (no model): the passive path (#9793) pressure-selects
- *     candidate ranges from the menu, plans, then folds. This is the chain that
- *     must work end-to-end now.
- *   - recommend → execute (model-driven): the model picks ranges from the menu
- *     and the compress tool folds them. The model path does NOT go through the
- *     plan stage; it applies the same #4348 fold exemptions directly (via
- *     applyFoldExemptions below) so both paths agree on compress receipts.
- *   (Future: a model-driven plan — the model submits ranges, the plan converts
- *   them into a concrete execution plan, the executor folds.)
+ * Both paths reach the executor through the plan stage:
+ *   - the model-driven path: the model picks ranges from the menu, the compress
+ *     tool submits them, and the plan converts them into the execution plan
+ *     (src/stream.ts → DefaultPlanStrategy.plan).
+ *   - the passive path (#9793): pressure selects candidate ranges from the menu,
+ *     plans, then folds (src/server.ts → DefaultPlanStrategy.plan).
+ * So one plan owns both the #4348 compress-receipt exemptions and the #9800
+ * "do not consume a compression block" exclusion — recommendation and execution
+ * never disagree about what folds.
  *
  * Why the plan owns protection (and why this dissolves the #4348 tension):
  *   The recommender classifies EVERY compress exchange as a protected gap
@@ -29,9 +28,7 @@
  *   fold like ordinary tool messages. The apply side already honors that
  *   (filterProtectedToolMessages → isExemptFold). applyFoldExemptions closes the
  *   loop: it strips aged compress exchanges out of a candidate protected set, so
- *   a fold is never truncated at an exchange #4348 considers foldable. The plan
- *   stage and the model-driven path both call it — one source of truth, so
- *   recommendation and execution never disagree about compress receipts.
+ *   a fold is never truncated at an exchange #4348 considers foldable.
  */
 import type {
   CompressibleRange,
@@ -42,60 +39,11 @@ import type {
 import { collectAgedCompressCallIds } from "./protected.js";
 
 /**
- * Rule-based TIER protection (the #4348 "protect newest 3 compress exchanges"
- * is only a small exhaust optimization — this is the load-bearing rule). A fold
- * that DISTILLS existing blocks produces a block one tier above the lowest tier
- * it consumes; it may only consume blocks of a STRICTLY LOWER tier than the one
- * it produces. So a fold producing tier T protects every existing block of
- * tier >= T and consumes only tier < T blocks:
- *   - a t1 fold (raw messages only, produces tier 1) consumes NO existing block;
- *   - a t2 fold (distills tier-1 blocks, produces tier 2) consumes tier-1 but
- *     protects tier-2+;
- *   - a t3 fold consumes tier 1/2, protects tier-3+.
- * This is the fix for the reported bug: a LATER fold consuming/removing an
- * EARLIER compression block, because nothing in the plan shielded it. The
- * protection lives in the PLAN (the single source of truth for protection), so
- * both the model-driven and passive paths agree on it.
- *
- * Returns the raw message ids (directMessageIds) of the protected blocks, which
- * the caller turns into refs. Blocks are matched to a candidate range by their
- * ref span (startRef..endRef) overlapping the range.
- */
-export function collectTierProtectedBlockMessageIds(
-  state: CompressionState,
-  candidates: ReadonlyArray<PlanRange>,
-): Set<string> {
-  const protectedIds = new Set<string>();
-  const blocks = state.blocks ?? [];
-  if (blocks.length === 0 || candidates.length === 0) return protectedIds;
-  for (const range of candidates) {
-    const overlapping = blocks.filter(
-      (b) =>
-        b.active &&
-        b.startRef !== undefined &&
-        b.endRef !== undefined &&
-        b.startRef <= range.endRef &&
-        b.endRef >= range.startRef,
-    );
-    if (overlapping.length === 0) continue; // raw-only fold: consumes nothing
-    const minTier = Math.min(...overlapping.map((b) => b.tier));
-    const producedTier = Math.min(3, minTier + 1); // tier this fold produces
-    // protect every block of tier >= the tier this fold produces
-    for (const b of overlapping) {
-      if (b.tier >= producedTier) {
-        for (const id of b.directMessageIds) protectedIds.add(id);
-      }
-    }
-  }
-  return protectedIds;
-}
-
-/**
  * #4348 fold exemptions: remove aged compress exchanges from a candidate
  * protected-ref set. Both halves of an exchange (tool-call and tool-result)
  * share a toolCallId, so both refs drop together — matching the apply side's
  * filterProtectedToolMessages exemption exactly. Single source of truth used by
- * the model-driven path (recommend→execute) and the plan stage alike.
+ * the model-driven path and the plan stage alike.
  */
 export function applyFoldExemptions(
   messages: CoreMessage[],
@@ -121,14 +69,54 @@ export function applyFoldExemptions(
 /**
  * The minimal range shape the plan stage needs. Both the model's
  * CompressRangeSpec (carries a summary) and the recommender's
- * CompressibleRange (carries count/tokens) satisfy it. The plan passes ranges
- * through UNTOUCHED — only the protection set is computed here — so it is
- * generic over the caller's range type (model path: CompressRangeSpec; passive
- * path: CompressibleRange).
+ * CompressibleRange (carries count/tokens) satisfy it. The plan is generic over
+ * the caller's range type (model path: CompressRangeSpec; passive path:
+ * CompressibleRange) and MAY drop ranges that violate a protection rule.
  */
 export interface PlanRange {
   startRef: string;
   endRef: string;
+}
+
+/**
+ * Parse a message ref ("mNNNNN") to its number, or null for anything else. A
+ * block-id ref ("bN") denotes block-boundary distillation, not a raw fold, and
+ * is never rejected by #9800 measure 4.
+ */
+function messageRefNumber(ref: string): number | null {
+  if (!ref.startsWith("m")) return null;
+  const n = Number(ref.slice(1));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * #9800 (measure 4) — would folding `range` consume an ACTIVE compression block?
+ *
+ * A raw message-ref range (startRef/endRef are mNNNNN) whose ref span overlaps
+ * an active block's recorded span (startRef..endRef) would, at execute time, be
+ * re-scanned as nested inside that block and consume it — the "t1 eats t1"
+ * straddle. The ruling is that t1 never consumes t1: a raw fold produces tier 1
+ * and may consume NO existing block; folding blocks requires block-boundary
+ * distillation (block-id refs bN..bM), a different ref space that is never
+ * rejected here.
+ *
+ * The recommender already avoids proposing such ranges (measure 3: covered +
+ * compress-carrier holes). This is the plan-stage backstop that force-excludes
+ * them even when a model submits an overlapping range directly.
+ */
+function consumesActiveBlock(state: CompressionState, range: PlanRange): boolean {
+  const rStart = messageRefNumber(range.startRef);
+  const rEnd = messageRefNumber(range.endRef);
+  if (rStart === null || rEnd === null) return false; // block-id range: distillation
+  const blocks = state.blocks ?? [];
+  for (const b of blocks) {
+    if (!b.active || b.startRef === undefined || b.endRef === undefined) continue;
+    const bStart = messageRefNumber(b.startRef);
+    const bEnd = messageRefNumber(b.endRef);
+    if (bStart === null || bEnd === null) continue;
+    if (bStart <= rEnd && bEnd >= rStart) return true; // ref-span overlap
+  }
+  return false;
 }
 
 export interface PlanInput<TRange extends PlanRange = CompressibleRange> {
@@ -165,12 +153,12 @@ export interface PlanStrategy {
 }
 
 /**
- * #4348-aware plan: passes the caller's candidate ranges through as the ranges
- * to fold, and strips aged compress exchanges from the candidate protected set
- * (older than the newest COMPRESS_EXCHANGE_KEEP_RECENT are machine exhaust and
- * foldable). Selection policy (how much to fold, e.g. pressure-driven) is the
- * caller's job (#9793); the plan owns protection. Other PlanStrategy
- * implementations can encode different protection / selection policies.
+ * #4348-aware + #9800-enforcing plan: strips aged compress exchanges from the
+ * candidate protected set, and force-excludes any candidate range that would
+ * consume an active compression block (the "t1 does not consume t1" ruling).
+ * Selection policy (how much to fold) is the caller's job (#9793); the plan owns
+ * what folds and what is protected. Other PlanStrategy implementations can
+ * encode different protection / selection policies.
  */
 export class DefaultPlanStrategy implements PlanStrategy {
   readonly name = "default";
@@ -183,17 +171,13 @@ export class DefaultPlanStrategy implements PlanStrategy {
       config,
       candidateProtectedRefs,
     );
-    // Rule-based tier protection: shield the direct messages of every existing
-    // block of tier >= the tier a candidate fold would produce, so a later fold
-    // never consumes an earlier compression block (the reported bug). Merged
-    // into the plan's protected set — the executor carves around these refs.
-    const byRaw = state.messageRefs?.byRaw;
-    if (byRaw) {
-      for (const id of collectTierProtectedBlockMessageIds(state, candidates)) {
-        const ref = byRaw[id];
-        if (ref !== undefined) protectedRefs.add(ref);
-      }
-    }
-    return { ranges: candidates, protectedRefs };
+    // #9800 (measure 4): force-exclude any candidate range that would consume an
+    // active compression block. A raw message-ref fold overlapping an active
+    // block is dropped here, so the executor never folds it and the block
+    // survives (the "t1 does not consume t1" ruling). The recommender already
+    // avoids proposing such ranges (measure 3); this is the plan-stage backstop
+    // for model-submitted ranges.
+    const ranges = candidates.filter((range) => !consumesActiveBlock(state, range));
+    return { ranges, protectedRefs };
   }
 }
