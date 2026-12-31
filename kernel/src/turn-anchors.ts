@@ -33,22 +33,12 @@
  * follows a tool-result, so it classifies as an append. The consequence is
  * only one lost fold boundary (the message stays visible either way) — never
  * a wrong fold.
- *
- * Protection cap: a user message over TURN_ANCHOR_MAX_TOKENS is neither
- * anchor nor append — it stays foldable, so a pasted log cannot pin an
- * un-reclaimable block of context forever (#8432 point 8). The cap is a
- * kernel constant, not a config knob: it is a memory guard, in the same
- * order of magnitude as absorb.minToolTokens.
  */
 
 import type { Config, CoreMessage } from "./types.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import { virtualToolPathOf } from "./protected.js";
 import { defaultCountTokens } from "./tokenize.js";
-
-/** Protection cap (#8432): user messages larger than this (estimated tokens)
- *  are neither anchors nor steers — they stay foldable like ordinary work. */
-export const TURN_ANCHOR_MAX_TOKENS = 8000;
 
 export interface TurnClassification {
   /** Raw ids of turn-anchor user messages (soft-zone members). */

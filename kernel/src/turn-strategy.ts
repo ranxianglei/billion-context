@@ -173,15 +173,19 @@ export class TurnStrategy implements RecommendStrategy {
 
     // Screen the grouped ranges. The projection #3953-carves each range's
     // leading anchor (and any interior protected message) out of the fold.
+    // #9753: screen on the array class applyCompression runs on (the host's
+    // screenSource when provided), mirroring MessageRangeStrategy. No-op when
+    // screenSource is unset — ranges are built on view.messages either way.
+    const screenArray = input.screenSource ?? messages;
     const screenProtectedRefs = computeProtectedRefs(
-      messages,
+      screenArray,
       state,
       config,
       countTokens,
     );
     const ranges = screenRecommendedUnits(
       turnRanges,
-      messages,
+      screenArray,
       state,
       config,
       screenProtectedRefs,

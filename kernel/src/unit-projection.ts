@@ -30,7 +30,6 @@ import type {
   IntegrityScope,
 } from "./turn-integrity.js";
 import { adjustBoundariesForReasoningPairs } from "./reasoning-pairs.js";
-import { classifyTurnMessages } from "./turn-anchors.js";
 import { defaultCountTokens } from "./tokenize.js";
 import {
   adjustBoundariesForToolPairs,
@@ -910,10 +909,6 @@ export interface ProjectionShared {
   toolPairExtremes: Map<string, [number, number]>;
   /** Last visible user anchor (drives the #3953 truncation warning note). */
   anchorMessage: CoreMessage | undefined;
-  /** #8432 turn-aligned: raw ids of mid-turn user appends ("steers") —
-   *  carved from fold ranges like protected exchanges. Undefined when
-   *  turnAligned is off (zero cost on the default path). Immutable. */
-  turnSteers?: ReadonlySet<string>;
   /** Per-message inputs of computeIntegrityWithdrawals (#684 gate). */
   integrityPre: IntegrityPre;
   /** #9398: visibility pointers for the scoped integrity gate, cached by
@@ -936,7 +931,10 @@ export function buildProjectionShared(
   messages: CoreMessage[],
   state: CompressionState,
   config: Config,
-  countTokens: (text: string) => number = defaultCountTokens,
+  // #9753: countTokens orphaned when the dead turnSteers computation was
+  // removed (it was the only consumer). Underscored per the codebase idiom
+  // (turn-anchors.ts / report.ts) — kept for signature stability, unused.
+  _countTokens: (text: string) => number = defaultCountTokens,
 ): ProjectionShared {
   const liveCarrierIds = new Set<string>();
   for (const message of messages) {
@@ -975,14 +973,6 @@ export function buildProjectionShared(
       IntegrityScope
     >(),
     blockSpans: buildBlockIndexSpans(state, byId),
-    // #8432: one classification per projection pass. Screen, report AND
-    // apply all build it here from the same real covered set + production
-    // estimator (#8434 Findings A/B); the ?? fallback in
-    // filterProtectedToolMessages is a defensive last resort only.
-    turnSteers:
-      config.turnAligned === true
-        ? classifyTurnMessages(messages, covered, config, countTokens).steers
-        : undefined,
   };
 }
 

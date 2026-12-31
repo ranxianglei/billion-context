@@ -665,15 +665,13 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
-  /** #8432: turn-aligned folding — fold boundaries align to user turns.
-   *  Every turn-anchor user message joins the soft-protected zone (ranges
-   *  never span it; the #3953 truncation is the apply-side backstop), and
-   *  mid-turn user appends ("steers" — messages the host injects while the
-   *  model is still working) are carved like protected exchanges: span-safe,
-   *  never folded, never a fold boundary. A user message over
-   *  TURN_ANCHOR_MAX_TOKENS stays foldable (protection cap: a pasted log
-   *  must not pin un-reclaimable context). Unset = byte-identical to the
-   *  pre-#8432 behavior. See turn-anchors.ts. */
+  /** #8432/#9753: turn-aligned folding — fold boundaries align to user turns.
+   *  Gates the turn classification (turn-anchors.ts) the "turn" strategy
+   *  (TurnStrategy) uses to group turns. Anchors and steers are NOT protected
+   *  or carved at the projection layer anymore (the old #8432 soft-zone +
+   *  steer-carve behavior was removed; turn alignment now lives entirely in
+   *  the recommendation layer). Unset = byte-identical to the pre-#8432
+   *  behavior. See turn-anchors.ts. */
   turnAligned?: boolean;
   /** #9753: which recommendation strategy the compress node runs behind the
    *  RecommendStrategy interface. "message-range" (default, unset) = the

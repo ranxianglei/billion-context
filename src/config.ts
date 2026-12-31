@@ -399,12 +399,11 @@ export type CompressSettings = {
     /** Token budget reserved for recent messages (kernel `preserveRecentTokens`). */
     preserveRecentTokens?: number;
     /** Turn-aligned folding (kernel `turnAligned`, opt-in, default off).
-     *  Fold boundaries align to user turns: every turn-anchor user message
-     *  joins the soft-protected zone (no range may span a turn boundary, and
-     *  user text stays verbatim on the wire), while mid-turn user appends
-     *  ("steers") are carved like protected exchanges. A user message larger
-     *  than the kernel cap (TURN_ANCHOR_MAX_TOKENS) stays foldable so a pasted
-     *  log cannot pin un-reclaimable context. Unset = byte-identical legacy
+     *  Fold boundaries align to user turns. Gates the turn classification the
+     *  "turn" recommendation strategy (TurnStrategy) uses to group turns;
+     *  anchors/steers are no longer soft-protected or carved at the
+     *  projection layer (the old #8432 behavior was removed — turn alignment
+     *  lives in the recommendation layer). Unset = byte-identical legacy
      *  behavior. See issue #8432. */
     turnAligned?: boolean;
     /** #9753 turn-aligned RECOMMENDATION strategy (kernel `recommendStrategy`,
