@@ -125,14 +125,30 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
     } else {
         const comp = branch[compIdx] as Record<string, unknown>;
         const firstKept = typeof comp.firstKeptEntryId === "string" ? comp.firstKeptEntryId : null;
-        let keptIdx = compIdx;
-        if (firstKept !== null) {
-            const k = branch.findIndex(
-                (e, i) => i < compIdx && isObj(e) && e.id === firstKept,
-            );
-            if (k >= 0) keptIdx = k;
+        // Mirror pi buildContextEntries: latest compaction, the kept suffix
+        // starting at firstKeptEntryId (excluding session system messages),
+        // then everything after the compaction. Older compaction entries
+        // retained inside this suffix contribute no messages below.
+        const contextEntries: unknown[] = [branch[compIdx]];
+        let foundFirstKept = false;
+        for (let i = 0; i < compIdx; i++) {
+            const e = branch[i];
+            if (firstKept !== null && isObj(e) && e.id === firstKept) foundFirstKept = true;
+            if (foundFirstKept && !(isObj(e) && e.type === "message" && isObj(e.message) && e.message.role === "system")) {
+                contextEntries.push(e);
+            }
         }
-        proj = [branch[compIdx], ...branch.slice(keptIdx, compIdx), ...branch.slice(compIdx + 1)];
+        for (let i = compIdx + 1; i < branch.length; i++) contextEntries.push(branch[i]);
+        proj = contextEntries;
+    }
+    // Mirror pi buildSessionProjection: context_edit entries are state-only,
+    // but the latest edit per target rewrites or removes that target before
+    // the wire is built. Later edits win; replacement: null omits the entry.
+    const edits = new Map<string, Record<string, unknown>>();
+    for (const e of proj) {
+        if (isObj(e) && e.type === "context_edit" && typeof e.targetId === "string") {
+            edits.set(e.targetId, e);
+        }
     }
     const out: Candidate[] = [];
     // #8452-restart (pi mid-turn kill): mirror pi's transformMessages second
@@ -164,16 +180,27 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
         pendingOwner = null;
         fulfilledToolCallIds = new Set();
     };
-    for (const e of proj) {
+    for (let projIdx = 0; projIdx < proj.length; projIdx++) {
+        const e = proj[projIdx];
         if (!isObj(e)) continue; // no wire element
         const id = entryId(e);
         const type = e.type;
+        // Older compactions retained in the kept suffix produce no messages.
+        if (type === "compaction" && projIdx > 0) continue;
+        if (type === "context_edit") continue;
+        const edit = id !== null ? edits.get(id) : undefined;
+        if (edit && edit.replacement === null) continue; // omitted by context_edit
+        const editContent = edit && isObj(edit.replacement) ? edit.replacement.content : undefined;
         if (type === "message") {
             const msg = e.message;
             if (!isObj(msg)) continue;
+            const editable = msg.role === "user" || msg.role === "assistant" || msg.role === "toolResult" || msg.role === "custom";
+            let c = edit && editable ? editContent : msg.content;
+            if (edit && editable && (msg.role === "assistant" || msg.role === "toolResult") && typeof c === "string") {
+                c = [{ type: "text", text: c }];
+            }
             if (msg.role === "user" || msg.role === "custom") {
                 flushSyntheticToolResults(); // pi flushes orphaned calls at every user boundary
-                const c = msg.content;
                 if (c == null) continue; // converter drops empty user messages
                 if (typeof c === "string" && c.length === 0) continue;
                 if (Array.isArray(c) && c.length === 0) continue;
@@ -183,7 +210,6 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
                 // pi :159-160 — errored/aborted assistants are incomplete turns
                 // the converter skips entirely: no wire element → no candidate.
                 if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
-                const c = msg.content;
                 if (c == null) continue; // no content, no tool calls → dropped
                 if (typeof c === "string" && c.length === 0) continue;
                 let calls = 0;
@@ -271,6 +297,10 @@ function branchCandidates(branch: unknown, degenerate: "skip" | "keepSigned" | "
             // any other role: no wire element
         } else if (type === "custom_message") {
             flushSyntheticToolResults();
+            const c = edit ? editContent : e.content;
+            if (c == null) continue;
+            if (typeof c === "string" && c.length === 0) continue;
+            if (Array.isArray(c) && c.length === 0) continue;
             out.push({ id, cls: "user" });
         } else if (type === "branch_summary") {
             if (typeof e.summary === "string" && e.summary.length > 0) { flushSyntheticToolResults(); out.push({ id, cls: "user" }); }
