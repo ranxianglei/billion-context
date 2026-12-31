@@ -21,6 +21,13 @@ This is what makes the whole thing cheap: binding is **rid-first** (#8774). A ro
 - **The msgid envelope.** Per-element, host↔bili private, stripped before anything goes upstream, **never on the model wire**. In steady state the bounded channel `x-bili-pf-tail-ids` carries **anchor + new** (≤2048, `?` placeholders) and the server **re-stamps from the ledger's live rows** — the full list is sent only on snapshot turns (cold ledger / post-fold / post-fork re-anchor).
 - **Inbound is evidence, not authority.** It feeds stage-0 (pin/identity) and the pin channel; anything it disagrees with the ledger about degrades that turn — **it can never write the ledger**.
 
+**Client mode vs proxy mode** — where the delta comes from differs by channel:
+
+- **Client (plugin / native) mode**: the client has a *dedicated incremental-send mechanism* — the #3248 incremental lane (native-mode clients send only the delta; `sinceSeq` is the acked canonical length, a `sinceSeq 0` seed turn carries the full history and every later turn only what followed), the bounded `x-bili-pf-tail-ids` anchor+new channel, and the per-element msgid envelope. The client cooperates and never resends what the server already has.
+- **Proxy mode** (the anonymous / idle proxy channel — no plugin headers, no envelope): the client **resends the FULL conversation every turn**, and the *server intercepts* — the egress incremental probe (#8966) walks the raw body, finds the last `dir="res"` rid anchor (the client echoing the server's latest reply), **seeds from the ledger** (the prefix is never parsed) and decodes **only the delta tail**. It works on all four wire protocols.
+
+Both channels converge on the same record seam and the same kernel contract — the only difference is *who does the incremental work*: the client sends deltas, or the server extracts them from a full resend.
+
 ## Stage 2 — the record seam: emit only the delta
 
 `recordEgressTurnDelta` ([src/storage/egress-record.ts](../src/storage/egress-record.ts):828) takes the previous and next views and emits **only the ops that changed**; unchanged rows emit nothing. Three mechanisms guarantee a row is never written twice:
@@ -30,6 +37,15 @@ This is what makes the whole thing cheap: binding is **rid-first** (#8774). A ro
 - **the U-gate (#8136).** On an armed turn, an un-authorized `U` (a non-system row) is rejected **loudly** — a hard failure, not a silent duplicate write.
 
 The op alphabet is tiny: `I` (insert — once, at birth), `U` (update — rare, system row only), `D` (delete — the fold retires rows).
+
+## The kernel's side: passthrough or delta declarations
+
+The deltas the record seam lands are produced by the kernel, which holds **two incremental guarantees** (both egress-plane):
+
+- **No compression → incremental passthrough.** `processTurnIncremental` (#9160) is the incremental entry. Its `messages` is the **fresh tail only** — the ledger seed is the ledger's business and this pass must **not reprocess it** (the #9136 seed-echo family); the full authoritative view (`ledgerView` = seed + tail) rides separately so the decision nodes can judge foldability. An unchanged turn passes straight through: no re-processing, no re-writing. (An off-plane caller has no ledger to seed from and uses `processTurn` instead.)
+- **Compression → delta rows only, never a view.** `computeFoldDelta` (#9232) is the fold booking's product: it runs the *same* pipeline the old fold re-render ran, then **diffs its output against its input in ID space**. The product is the **delta** — `deletedIds` (input rows that disappeared → `D`-runs) and `inserted` (new rows — summary carriers, absorb prompts → `I`, each anchored by an `afterId`) — and **the view itself never crosses this boundary** (owner ruling 2026-12-24: 从根源断绝全量产出, "cut full output off at the source"). The host maps the declarations onto ledger ops (`D`-runs / `I` / `U`) and lands them through the gated append chain; the armed full-duplicate assertion keeps guarding every view-producing path.
+
+So a fold never re-emits the conversation: it declares *what changed* (these rows died, these rows were born) and the seam records exactly that.
 
 ## Stage 3 — the no-duplicate-write guarantee (CI-frozen)
 
@@ -57,6 +73,7 @@ Outbound bytes are served **from the materialized state view** — the state tab
 | inbound | incremental probe + anchor + rid-first (#8966/#9036/#8774) | only the delta tail decodes; a faithful echo emits zero |
 | record | diff emits only changed ops + freeze (#8098/#8774) | unchanged → zero ops; drifted → frozen back → zero ops |
 | record | `assertNoFullDuplicateWrites` (CI-frozen, #9590/#9591) | re-writing an accepted rid is a loud fault, never a silent duplicate |
+| kernel | passthrough (#9160) / delta declarations (#9232) | a fold declares what changed — never re-emits the view |
 | storage | `INSERT OR IGNORE` + append-only flow | each `(session, seq)` written once; the flow is never re-written |
 | state | in-place materialization | no re-import |
 | outbound | bounded read of the state view | no replay / re-import on serve |
