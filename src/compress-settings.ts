@@ -399,8 +399,11 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         tiers,
         preserveRecentMessages: s.preserveRecentMessages ?? base.preserveRecentMessages,
         preserveRecentTokens: s.preserveRecentTokens ?? base.preserveRecentTokens,
-        // #8432: turn-aligned folding — top-level kernel Config field (opt-in,
-        // off unless explicitly set; an explicit false at a deeper level disables).
+        // #9753: turn-aligned recommendation defaults are inherited from `base`
+        // (the host's base kernel config sets turnAligned:true /
+        // recommendStrategy:"turn" — see config.ts kernelConfig). This layer
+        // only merges; an explicit false / "message-range" at any level still
+        // opts out to the legacy array-adjacency funnel.
         turnAligned: s.turnAligned ?? base.turnAligned,
         recommendStrategy: s.recommendStrategy ?? base.recommendStrategy,
         compress: {

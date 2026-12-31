@@ -398,18 +398,20 @@ export type CompressSettings = {
     preserveRecentMessages?: number;
     /** Token budget reserved for recent messages (kernel `preserveRecentTokens`). */
     preserveRecentTokens?: number;
-    /** Turn-aligned folding (kernel `turnAligned`, opt-in, default off).
+    /** Turn-aligned folding (kernel `turnAligned`, default ON since #9753).
      *  Fold boundaries align to user turns. Gates the turn classification the
      *  "turn" recommendation strategy (TurnStrategy) uses to group turns;
      *  anchors/steers are no longer soft-protected or carved at the
      *  projection layer (the old #8432 behavior was removed — turn alignment
-     *  lives in the recommendation layer). Unset = byte-identical legacy
-     *  behavior. See issue #8432. */
+     *  lives in the recommendation layer). An explicit `false` opts out to
+     *  byte-identical legacy behavior. See issue #8432. */
     turnAligned?: boolean;
     /** #9753 turn-aligned RECOMMENDATION strategy (kernel `recommendStrategy`,
-     *  opt-in, default "message-range"). "turn" selects the TurnStrategy:
+     *  default "turn" since #9753). "turn" selects the TurnStrategy:
      *  turn-aligned fold ranges (consecutive turns grouped by pressure) + the
-     *  TURN-MODE COMPRESSION nudge preamble. Implies turnAligned. #9753. */
+     *  TURN-MODE COMPRESSION nudge preamble. Implies turnAligned. Set
+     *  "message-range" to opt out to the traditional array-adjacency funnel.
+     *  #9753. */
     recommendStrategy?: "message-range" | "turn";
     /** Minimum compressible range size, in CHARACTERS (not tokens); smaller
      *  ranges are skipped. English/code averages ~4 chars per token, CJK
@@ -1855,7 +1857,14 @@ export function loadOptions(env: NodeJS.ProcessEnv = process.env): ProxyOptions 
         modelContextLimit,
         // #2578: host-side extension of the kernel's bare-name hard protection
         // to the MCP-prefixed forms of bili's own tools.
-        kernelConfig: { ...defaultConfig(modelContextLimit), isToolProtected: isMcpBiliHardProtected, isCompressTool: isMcpBiliCompress },
+        // #9753: turn-aligned recommendation is the DEFAULT product baseline
+        // (owner directive 2026-12-31). Set on the host's base kernel config so
+        // BOTH the fallback path (resolveRequestConfig / liveFileOverlayConfig
+        // `return base` when no compress settings are present) AND the resolution
+        // layer (applyCompressSettings `s ?? base`) inherit it — one source of
+        // truth. An explicit turnAligned:false / recommendStrategy:"message-range"
+        // at any config level still opts out to the legacy array-adjacency funnel.
+        kernelConfig: { ...defaultConfig(modelContextLimit), turnAligned: true, recommendStrategy: "turn", isToolProtected: isMcpBiliHardProtected, isCompressTool: isMcpBiliCompress },
         compress: {
             ...(fileConfig.compress ?? {}),
             injectTool: (env.ACP_COMPRESS_TOOL ?? (fileConfig.compress?.injectTool === false ? "0" : "1")) !== "0",
