@@ -130,38 +130,28 @@
   <rect x="30" y="432" width="1364" height="250" rx="8" fill="#eef2ff" stroke="#4f46e5"/>
   <text x="50" y="462" class="h">Unified SQLite · schema v12 — egress-on storage: the egress plane tables are the record; identity is stateless (#7617); legacy tables skipped at creation (KDD #25)</text>
 
-  <!-- core table chips row1 -->
+  <!-- core trio: created for every instance -->
   <g>
     <rect x="50" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="109" y="500" class="chip" text-anchor="middle">sessions</text>
-    <rect x="178" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="237" y="500" class="chip" text-anchor="middle">messages</text>
-    <rect x="306" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="365" y="500" class="chip" text-anchor="middle">content</text>
-    <rect x="434" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="493" y="500" class="chip" text-anchor="middle">blocks / dead_refs</text>
-    <rect x="562" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="621" y="500" class="chip" text-anchor="middle">refs / checkpoints</text>
-    <rect x="690" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="749" y="500" class="chip" text-anchor="middle">kv_store</text>
-    <rect x="818" y="480" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="893" y="500" class="chip" text-anchor="middle">message_media</text>
-    <rect x="978" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="1037" y="500" class="chip" text-anchor="middle">conversations</text>
-    <rect x="1106" y="480" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="1165" y="500" class="chip" text-anchor="middle">session_ext</text>
-    <rect x="1234" y="480" width="140" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="1304" y="500" class="chip" text-anchor="middle">state_fields</text>
+    <rect x="178" y="480" width="130" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="243" y="500" class="chip" text-anchor="middle">session_ext</text>
+    <rect x="318" y="480" width="110" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="373" y="500" class="chip" text-anchor="middle">kv_store</text>
+    <text x="460" y="500" class="s">core trio — created for every instance</text>
   </g>
-  <!-- core table chips row2 + l1_world -->
+  <!-- egress plane family: the record (default-on) -->
   <g>
-    <rect x="50" y="520" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="109" y="540" class="chip" text-anchor="middle">orphan_blocks</text>
-    <rect x="178" y="520" width="200" height="30" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/><text x="278" y="540" class="chip" text-anchor="middle">l1_world (legacy cursor)</text>
-    <text x="392" y="540" class="okb">← egress-on identity is stateless — the op-log IS the identity ledger (#7617); l1_world dual-carries the R3 latch</text>
+    <rect x="50" y="520" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5" stroke-width="2"/><text x="125" y="540" class="chip" text-anchor="middle">egress_flow (ledger)</text>
+    <rect x="210" y="520" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5" stroke-width="2"/><text x="285" y="540" class="chip" text-anchor="middle">egress_state (view)</text>
+    <rect x="370" y="520" width="180" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="460" y="540" class="chip" text-anchor="middle">egress_block_flow</text>
+    <rect x="560" y="520" width="180" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="650" y="540" class="chip" text-anchor="middle">egress_block_state</text>
+    <rect x="750" y="520" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="825" y="540" class="chip" text-anchor="middle">egress_usage</text>
+    <rect x="910" y="520" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="985" y="540" class="chip" text-anchor="middle">egress_debug</text>
+    <text x="1074" y="540" class="okb">← egress_flow = append-only ledger (rid numbering);</text>
+    <text x="1074" y="556" class="okb">egress_state = materialized live view the model sees.</text>
   </g>
-  <!-- egress family chips -->
-  <g>
-    <rect x="50" y="566" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5" stroke-width="2"/><text x="125" y="586" class="chip" text-anchor="middle">egress_flow (ledger)</text>
-    <rect x="210" y="566" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5" stroke-width="2"/><text x="285" y="586" class="chip" text-anchor="middle">egress_state (view)</text>
-    <rect x="370" y="566" width="180" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="460" y="586" class="chip" text-anchor="middle">egress_block_flow</text>
-    <rect x="560" y="566" width="180" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="650" y="586" class="chip" text-anchor="middle">egress_block_state</text>
-    <rect x="750" y="566" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="825" y="586" class="chip" text-anchor="middle">egress_usage</text>
-    <rect x="910" y="566" width="150" height="30" rx="5" fill="#e0e7ff" stroke="#4f46e5"/><text x="985" y="586" class="chip" text-anchor="middle">egress_debug</text>
-    <text x="1074" y="586" class="okb">← egress_flow = append-only ledger (rid numbering);</text>
-  </g>
-  <text x="1074" y="602" class="okb">egress_state = materialized live view the model sees.</text>
+  <text x="50" y="586" class="s">11 legacy tables skipped at creation (KDD #25) — messages · content · blocks · dead_refs · refs · checkpoints · conversations · message_media · orphan_blocks · state_fields · l1_world</text>
+  <text x="50" y="606" class="okb">egress-on identity is stateless — the op-log IS the identity ledger (#7617); l1_world is a legacy-mode cursor, not created here</text>
   <text x="50" y="636" class="s">Record seam writes egress_flow + egress_state + block tables in ONE transaction; serving reads egress_state (no replay). Damaged state ⇒ rebuilt by full-history replay from the flow.</text>
-  <text x="50" y="656" class="s">kstate slim-split (#6785): unbounded CompressionState fields moved out of sessions.kstate_json into the state_fields table; mergeState() in src/state-hydration.ts.</text>
+  <text x="50" y="656" class="s">kstate: the state_fields split (#6785) is legacy-mode only; in eg-on the fold-time constants ride session_ext ("kstate:constants", #9151) + a write-only kstate_json sidecar on the block tables</text>
 
   <!-- ===== resolved pain points strip ===== -->
   <rect x="30" y="702" width="1364" height="252" rx="8" fill="#f0fdf4" stroke="#16a34a"/>
