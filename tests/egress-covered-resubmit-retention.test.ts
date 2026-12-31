@@ -129,6 +129,19 @@ test("egress: re-submitting an already-covered range keeps the compressed block 
         const coveredBefore = JSON.stringify(snap1.coveredRanges);
         assert.ok(typeof summaryBefore === "string" && summaryBefore.length > 0, "block carries a summary");
 
+        // ---- the MESSAGE view (egress_state) is where over-deletion shows ----
+        // ---- up (#9800's real risk): the fold must remove EXACTLY the covered ----
+        // ---- messages (raw9..raw39) and nothing more. egress_block_state only ----
+        // ---- holds block records; a deleted block record is recoverable, a ----
+        // ---- deleted MESSAGE is the loss the user cares about. ----
+        const msgidsAfterFold = new Set(ustore()!.egressStateView(sid).map((r) => r.msgid));
+        for (let i = 9; i <= 39; i++) {
+            assert.ok(!msgidsAfterFold.has(`raw${i}`), `covered raw${i} must be folded out of egress_state`);
+        }
+        for (const keep of [0, 1, 2, 3, 4, 5, 6, 7, 8, 40, 50, 60, 70, 79]) {
+            assert.ok(msgidsAfterFold.has(`raw${keep}`), `uncovered raw${keep} must stay in egress_state`);
+        }
+
         // ---------------- turn 3: RE-SUBMIT the SAME already-covered range ---
         // The plan's measure-4 guard (#9800) refuses a range that would consume
         // an active block, so the executor never books a retirement. (If the plan
@@ -162,6 +175,16 @@ test("egress: re-submitting an already-covered range keeps the compressed block 
         // the re-submit must not have created a new active block in the kernel state
         const activeAfter = ctx.session.state.blocks.filter((b) => b.active);
         assert.equal(activeAfter.length, 1, "no new active block in kernel state after the re-submit");
+
+        // ---- the re-submit must NOT over-delete: the egress_state message set ----
+        // ---- is identical to after the fold (a no-op books no D ops). This is the ----
+        // ---- message-level guard the block-record table cannot express. ----
+        const msgidsAfterResubmit = new Set(ustore()!.egressStateView(sid).map((r) => r.msgid));
+        assert.deepEqual(
+            [...msgidsAfterResubmit].sort(),
+            [...msgidsAfterFold].sort(),
+            "the re-submit must not change the egress_state message set (no over-deletion)",
+        );
     } finally {
         await store.closeQuietly();
         dbv.close?.();
