@@ -534,14 +534,23 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                     if (span) {
                         if ((config as { passiveCompress?: boolean }).passiveCompress === true) {
                             // Passive compression (opt-in via compress.passiveCompress):
-                            // the injection timing has arrived, so the SYSTEM calls compress
-                            // itself — generate the summary via a side-channel call to this
-                            // session's own model, then applyCompression + commit — instead of
-                            // injecting a directive and waiting for the model to call the tool.
+                            // the injection timing has arrived, so the SYSTEM drives
+                            // recommend→plan→execute itself — submit the resolved live
+                            // range (candidate) + the recommender's candidate protected
+                            // refs to the PLAN stage (DefaultPlanStrategy applies #4348),
+                            // then the PURE EXECUTOR folds the plan — instead of injecting
+                            // a directive and waiting for the model to call the tool.
+                            const candidate = ranges.find((r) => r.startRef === span.startRef && r.endRef === span.endRef);
+                            const candidateProtectedRefs = new Set<string>();
+                            for (const pr of turn.nudge.protectedRanges ?? []) {
+                                for (const ref of pr.refs ?? []) candidateProtectedRefs.add(ref);
+                            }
                             const pc = await runPassiveCompress({
                                 req, opts, protocol: outbound, session, log, core, config,
                                 messages: serveCore,
-                                span: { startRef: span.startRef, endRef: span.endRef, topic: outcome.topic },
+                                candidates: candidate ? [candidate] : [],
+                                candidateProtectedRefs,
+                                topic: outcome.topic,
                                 buildSideBody: (promptText, maxTokens) => outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText, maxTokens, model, strictEchoArmed, log, sessionId }),
                             });
                             nudgeOutcome = pc.ok ? "injected" : "skipped";

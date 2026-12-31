@@ -1,4 +1,4 @@
-// #9768 passive compression — the SYSTEM calls compress itself when
+// Passive compression — the SYSTEM calls compress itself when
 // compress.passiveCompress is on: a side-channel summary call to the session's
 // own model, then applyCompression + commit. These tests pin runPassiveCompress's
 // orchestration (summary -> applyCompression -> commit) and its failure paths,
@@ -11,13 +11,17 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, type CompressibleRange } from "acp-kernel";
 import { runPassiveCompress } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import type { Session } from "../src/session.ts";
 
 type PassiveArgs = Parameters<typeof runPassiveCompress>[0];
+
+function mkRange(startRef: string, endRef: string): CompressibleRange {
+    return { startRef, endRef, count: 1, tokens: 100, toolPct: 0, textPct: 100 };
+}
 
 const SUMMARY = "## Summary\nFolded the earlier work; key facts retained.";
 
@@ -78,7 +82,9 @@ test("passive compress: system calls compress itself — summary -> applyCompres
             const res = await runPassiveCompress({
                 req: mkReq(upstream), opts: mkOpts(), protocol: "anthropic", session, log: () => {}, core,
                 config: defaultConfig(200_000), messages: [],
-                span: { startRef: "m00001", endRef: "m00010", topic: "demo" },
+                candidates: [mkRange("m00001", "m00010")],
+                candidateProtectedRefs: new Set<string>(),
+                topic: "demo",
                 buildSideBody: (promptText, maxTokens) => ({ model: "m", max_tokens: maxTokens, messages: [{ role: "user", content: promptText }] }),
             });
             assert.equal(res.ok, true, JSON.stringify(res));
@@ -112,7 +118,8 @@ test("passive compress: the side-call carries the [bili-compress-summary] prompt
             await runPassiveCompress({
                 req: mkReq(upstream), opts: mkOpts(), protocol: "anthropic", session, log: () => {}, core,
                 config: defaultConfig(200_000), messages: [],
-                span: { startRef: "m00003", endRef: "m00007" },
+                candidates: [mkRange("m00003", "m00007")],
+                candidateProtectedRefs: new Set<string>(),
                 buildSideBody: (promptText) => ({ model: "m", messages: [{ role: "user", content: promptText }] }),
             });
             assert.ok(seenPrompt.includes("[bili-compress-summary]"), "side-call prompt is the summary directive, got: " + seenPrompt.slice(0, 80));
@@ -132,7 +139,8 @@ test("passive compress: summary call fails -> ok:false, no fold applied", async 
             const res = await runPassiveCompress({
                 req: mkReq(upstream), opts: mkOpts(), protocol: "anthropic", session, log: () => {}, core,
                 config: defaultConfig(200_000), messages: [],
-                span: { startRef: "a", endRef: "b" },
+                candidates: [mkRange("a", "b")],
+                candidateProtectedRefs: new Set<string>(),
                 buildSideBody: () => ({ model: "m" }),
             });
             assert.equal(res.ok, false);
@@ -152,7 +160,8 @@ test("passive compress: fold produces 0 blocks -> ok:false", async () => {
             const res = await runPassiveCompress({
                 req: mkReq(upstream), opts: mkOpts(), protocol: "anthropic", session, log: () => {}, core,
                 config: defaultConfig(200_000), messages: [],
-                span: { startRef: "a", endRef: "b" },
+                candidates: [mkRange("a", "b")],
+                candidateProtectedRefs: new Set<string>(),
                 buildSideBody: () => ({ model: "m" }),
             });
             assert.equal(res.ok, false);
