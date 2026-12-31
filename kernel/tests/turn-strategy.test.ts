@@ -164,21 +164,21 @@ test("TurnStrategy + applyCompression: turn anchors are COVERED by the fold (Rul
 // --- pressure-driven chunking (#9753): the pressure value decides block count;
 // "group several turns" and "split one big turn" are the SAME accumulation path.
 
-test("TurnStrategy: pressure value groups small turns (target 50, five 22-char turns -> 2 ranges)", () => {
-  const messages = fiveTurns(); // each turn = anchor(12) + content(10) = 22 chars
+test("TurnStrategy: pressure value groups small turns (target 15 tokens, five 6-token turns -> 2 ranges)", () => {
+  const messages = fiveTurns(); // each turn = "question one"(12ch->3tok) + "answer one"(10ch->3tok) = 6 tokens
   const state = assignAll(messages);
   const proposal = new TurnStrategy().propose({
     view: { messages, blocks: [] },
     state,
     config: config({ turnAligned: true }),
     countTokens: defaultCountTokens,
-    pressureTarget: 50,
+    pressureTarget: 15,
   });
   const groups = proposal.contextRanges.compressible;
   assert.equal(
     groups.length,
     2,
-    "5 turns @22 chars, target 50 => 2 groups (3 turns then 2 turns), got " +
+    "5 turns @6 tokens, target 15 => 2 groups (3 turns then 2 turns), got " +
       groups.length,
   );
   assert.equal(groups[0]!.startRef, "m00001", "group 1 starts at the first anchor");
@@ -190,7 +190,7 @@ test("TurnStrategy: pressure value groups small turns (target 50, five 22-char t
 });
 
 test("TurnStrategy: an oversized turn splits into multiple blocks (same code path)", () => {
-  // One turn: anchor u1 + three 30-char assistant messages = 91 chars.
+  // One turn: anchor u1("q"->1tok) + three 30-char assistant messages (8tok each) = 25 tokens.
   const messages: CoreMessage[] = [
     msg("u1", "q"),
     msg("a1", "x".repeat(30), "assistant"),
@@ -203,18 +203,18 @@ test("TurnStrategy: an oversized turn splits into multiple blocks (same code pat
     state,
     config: config({ turnAligned: true }),
     countTokens: defaultCountTokens,
-    pressureTarget: 50,
+    pressureTarget: 12,
   });
   const groups = proposal.contextRanges.compressible;
   assert.equal(
     groups.length,
     2,
-    "91-char turn @ target 50 => 2 pieces, got " + groups.length,
+    "25-token turn @ target 12 => 2 pieces, got " + groups.length,
   );
   assert.equal(
     groups[0]!.startRef,
     "m00001",
-    "first piece starts at the turn anchor (carved by #3953)",
+    "first piece starts at the turn anchor",
   );
   assert.equal(
     groups[1]!.startRef,
@@ -236,7 +236,7 @@ test("TurnStrategy: pressure value drives an end-to-end oversized-turn fold (anc
     state,
     config: config({ turnAligned: true }),
     countTokens: defaultCountTokens,
-    pressureTarget: 50,
+    pressureTarget: 12,
   });
   assert.equal(proposal.ranges.length, 2, "need both pieces to fold");
   const core = createCore();
@@ -256,7 +256,7 @@ test("TurnStrategy: pressure value drives an end-to-end oversized-turn fold (anc
   const ids = pruned.map((m) => m.id);
   assert.ok(
     ids.includes("u1"),
-    "the turn anchor (u1) must survive — first piece starts at it, #3953 carves it; got " +
+    "the turn anchor (u1) must survive — prune first-user pin keeps it; got " +
       JSON.stringify(ids),
   );
   const carriers = ids.filter((id) => id.startsWith("acp_summary_"));

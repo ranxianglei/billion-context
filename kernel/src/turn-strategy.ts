@@ -107,14 +107,17 @@ export class TurnStrategy implements RecommendStrategy {
 
     // Compute the turns from the anchors: turn k spans [anchorIdx[k],
     // anchorIdx[k+1]-1] (the last turn runs to the end of the array).
-    const turns: { start: number; end: number; chars: number }[] = [];
+    const turns: { start: number; end: number; tokens: number }[] = [];
     for (let k = 0; k < anchorIdx.length; k++) {
       const start = anchorIdx[k]!;
       const end =
         k + 1 < anchorIdx.length ? anchorIdx[k + 1]! - 1 : messages.length - 1;
-      let chars = 0;
-      for (let i = start; i <= end; i++) chars += messages[i]?.text?.length ?? 0;
-      turns.push({ start, end, chars });
+      let tokens = 0;
+      for (let i = start; i <= end; i++) {
+        const m = messages[i];
+        if (m) tokens += countMessageTokens(m, countTokens);
+      }
+      turns.push({ start, end, tokens });
     }
     if (turns.length === 0) return emptyProposal();
 
@@ -124,7 +127,23 @@ export class TurnStrategy implements RecommendStrategy {
     // SMALL turns accumulate into one block; a turn LARGER than the pressure is
     // split into multiple blocks. "Group several turns" and "split one big turn"
     // are the same accumulation (user: the two are 融洽的, 没有矛盾和边界).
-    const target = input.pressureTarget ?? config.compress.minCompressRange;
+    // #9764 #3 (units): pressureTarget is in TOKENS (compress.ts: ctx.tokenCount
+    // - lastNudgeShownTokens), but turns were accumulated in raw chars — with
+    // defaultCountTokens = cjk + ceil(nonCJK/4), latin content flushed at ~1/4
+    // of the intended pressure (CJK happened to be ~right). Turns are now
+    // accumulated in estimated TOKENS via the same CJK-aware estimator, so the
+    // comparison is token-vs-token. The minCompressRange fallback is a CHARS
+    // gate, converted through the content's own chars-per-token ratio (derived
+    // from the estimator — CJK-aware, not a hardcoded 4x).
+    let totalChars = 0;
+    let totalTokens = 0;
+    for (const m of messages) {
+      totalChars += m.text?.length ?? 0;
+      totalTokens += countMessageTokens(m, countTokens);
+    }
+    const charsPerToken = totalTokens > 0 ? totalChars / totalTokens : 4;
+    const target =
+      input.pressureTarget ?? config.compress.minCompressRange / charsPerToken;
     const turnRanges: CompressibleRange[] = [];
 
     // Head span (#9753): any messages BEFORE the first visible anchor belong to
@@ -160,7 +179,7 @@ export class TurnStrategy implements RecommendStrategy {
     } else {
       let pendingStart: number | null = null;
       let pendingEnd = -1;
-      let pendingChars = 0;
+      let pendingTokens = 0;
       const flush = (): void => {
         if (pendingStart !== null) {
           turnRanges.push(
@@ -177,10 +196,10 @@ export class TurnStrategy implements RecommendStrategy {
         }
         pendingStart = null;
         pendingEnd = -1;
-        pendingChars = 0;
+        pendingTokens = 0;
       };
       for (const t of turns) {
-        if (t.chars > target) {
+        if (t.tokens > target) {
           // Oversized turn: emit the accumulated small turns first, then split
           // this turn into ~target-sized pieces.
           flush();
@@ -199,8 +218,8 @@ export class TurnStrategy implements RecommendStrategy {
         } else {
           if (pendingStart === null) pendingStart = t.start;
           pendingEnd = t.end;
-          pendingChars += t.chars;
-          if (pendingChars >= target) flush();
+          pendingTokens += t.tokens;
+          if (pendingTokens >= target) flush();
         }
       }
       flush();
@@ -334,7 +353,7 @@ function buildSpanRanges(
 /**
  * Split one oversized turn [start..end] into ~target-sized sub-ranges. Each
  * piece is built via buildSpanRanges (so a piece is itself cut at any hole
- * inside it). Cuts at a message boundary once the accumulated chars reach the
+ * inside it). Cuts at a message boundary once the accumulated TOKENS reach the
  * target (a single message larger than the target cannot be split further — it
  * makes its piece oversized, which is the best available). The leftover tail is
  * always emitted.
@@ -351,15 +370,16 @@ function splitTurnRange(
 ): CompressibleRange[] {
   const ranges: CompressibleRange[] = [];
   let subStart = start;
-  let subChars = 0;
+  let subTokens = 0;
   for (let i = start; i <= end; i++) {
-    subChars += messages[i]?.text?.length ?? 0;
-    if (subChars >= target) {
+    const m = messages[i];
+    subTokens += m ? countMessageTokens(m, countTokens) : 0;
+    if (subTokens >= target) {
       ranges.push(
         ...buildSpanRanges(messages, subStart, i, state, countTokens, holeRefNums, covered),
       );
       subStart = i + 1;
-      subChars = 0;
+      subTokens = 0;
     }
   }
   if (subStart <= end) {
