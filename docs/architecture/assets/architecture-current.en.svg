@@ -20,7 +20,7 @@
 
   <rect x="0" y="0" width="1560" height="984" fill="#ffffff"/>
   <text x="30" y="42" class="tt">Current architecture · bili context-compression proxy (origin/master @ 2026-12-31, storage schema v12)</text>
-  <text x="30" y="68" class="sub">Egress plane DEFAULT-ON (owner ruling 2026-12-09): inbound via the egress-plane incremental probe, outbound served from the materialized state view — the state table decides what the model sees (owner ruling 2026-12-31). The #5643 six-stage chain is BUILT; the three former structural pain points are resolved (bottom strip).</text>
+  <text x="30" y="68" class="sub">Egress plane ON is the architecture (off mode retired): inbound via the incremental probe, outbound from the materialized state view — the state table decides what the model sees (ruling 2026-12-31).</text>
 
   <!-- legend -->
   <g>
@@ -33,7 +33,7 @@
     <rect x="510" y="84" width="14" height="14" rx="3" fill="#e0e7ff" stroke="#4f46e5"/>
     <text x="530" y="95" class="leg">Egress tables / storage</text>
     <rect x="700" y="84" width="14" height="14" rx="3" fill="#fff" stroke="#334155" stroke-dasharray="4 3"/>
-    <text x="720" y="95" class="leg">Pre-plane fallback (plane off / degrade)</text>
+    <text x="720" y="95" class="leg">Legacy full-parse (probe doesn't own / degrade)</text>
     <rect x="985" y="84" width="14" height="14" rx="3" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
     <text x="1005" y="95" class="leg">Resolved pain point</text>
   </g>
@@ -123,12 +123,12 @@
 
   <!-- fallback strip -->
   <rect x="30" y="360" width="1364" height="52" rx="8" fill="#ffffff" stroke="#334155" stroke-dasharray="5 4"/>
-  <text x="46" y="382" class="h">Pre-plane fallback (plane off / degrade only):</text>
+  <text x="46" y="382" class="h">Legacy full-parse path (shapes the probe doesn't own; also the degrade target):</text>
   <text x="46" y="400" class="s">legacy full-resend · incremental plugin-turn lane · D-lane snapshot render (#3756) — any failure ⇒ wholesale fallback to legacy.  The v5 watermark fastpath is RETIRED (#9435).</text>
 
   <!-- ===== storage band ===== -->
   <rect x="30" y="432" width="1364" height="250" rx="8" fill="#eef2ff" stroke="#4f46e5"/>
-  <text x="50" y="462" class="h">Unified SQLite · schema v12 (#5539 FK sub-index, #6785 kstate slim-split) — 21 tables; the egress plane family + l1_world are first-class</text>
+  <text x="50" y="462" class="h">Unified SQLite · schema v12 — egress-on storage: the egress plane tables are the record; identity is stateless (#7617); legacy tables skipped at creation (KDD #25)</text>
 
   <!-- core table chips row1 -->
   <g>
@@ -146,8 +146,8 @@
   <!-- core table chips row2 + l1_world -->
   <g>
     <rect x="50" y="520" width="118" height="30" rx="5" fill="#e0e7ff" stroke="#6366f1"/><text x="109" y="540" class="chip" text-anchor="middle">orphan_blocks</text>
-    <rect x="178" y="520" width="200" height="30" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/><text x="278" y="540" class="chip" text-anchor="middle">l1_world (stage-0 identity)</text>
-    <text x="392" y="540" class="okb">← identity now lands on disk (sess_raw → ledger_id, #5874/#7064)</text>
+    <rect x="178" y="520" width="200" height="30" rx="5" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/><text x="278" y="540" class="chip" text-anchor="middle">l1_world (legacy cursor)</text>
+    <text x="392" y="540" class="okb">← egress-on identity is stateless — the op-log IS the identity ledger (#7617); l1_world dual-carries the R3 latch</text>
   </g>
   <!-- egress family chips -->
   <g>
@@ -176,8 +176,8 @@
   <rect x="496" y="752" width="430" height="86" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
   <text x="512" y="778" class="ok">✓ Pain 2 resolved — identity lands on disk</text>
   <text x="512" y="800" class="okb">host (sess_raw, msgid) pairs were stripped at ingest (one-turn</text>
-  <text x="512" y="816" class="okb">envelope life). Now: l1_world is the stage-0 identity ledger</text>
-  <text x="512" y="832" class="okb">(sess_raw → ledger_id); the binding is the server-issued rid.</text>
+  <text x="512" y="816" class="okb">envelope life). Now: identity is stateless — the op-log IS the</text>
+  <text x="512" y="832" class="okb">identity ledger (#7617); the binding is the server-issued rid.</text>
 
   <rect x="942" y="752" width="430" height="86" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
   <text x="958" y="778" class="ok">✓ Pain 3 resolved — egress serving unified</text>
@@ -185,7 +185,7 @@
   <text x="958" y="816" class="okb">cache stability = stacked patches. Now: the egress plane</text>
   <text x="958" y="832" class="okb">serves outbound from one state view; v5 retired (#9435).</text>
 
-  <text x="50" y="874" class="b">Mapping onto the #5643 chain: l1_world = stage 0 (L1 identity); the egress-plane probe = stages 0–1 (identity-ized inbound); acp-kernel = stage 2 (untouched);</text>
+  <text x="50" y="874" class="b">Mapping onto the #5643 chain: stage-0 identity = stateless op-log frontiers (#7617); the egress-plane probe = stages 0–1 (identity-ized inbound); acp-kernel = stage 2 (untouched);</text>
   <text x="50" y="894" class="b">the record seam + egress_flow/egress_state = stage 3 (snapshot-table apply + materialized state); egress mapping coreTo* = stages 4–5 (egress).</text>
   <text x="50" y="922" class="s">Kernel (fold judgment / summaries / prompts / ref contract) untouched · hosts with session+msgid all take this path · no msgid degrades by order&gt;hash into the same tables.</text>
   <text x="50" y="940" class="s">Details: egress-plane.md · egress-block-flow.md · architecture/storage.md · message-identity.md.</text>
