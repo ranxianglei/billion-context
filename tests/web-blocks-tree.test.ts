@@ -520,6 +520,9 @@ test("#4608: the web client bundle stays parseable JS with the master-detail pan
     assert.match(WEB_CLIENT, /function refreshTreeMap\(\)/);
     assert.match(WEB_CLIENT, /renderCollapSvg\(merged/);
     assert.ok(WEB_CLIENT.includes('"/sessions/" + encodeURIComponent(m[1]) + "/tree"'), "#4173 tree URL wiring still present");
+    // #9774: the live merge is tick-authoritative for coverage — a dropped
+    // proof must not leave the rich base's stale claim drawn.
+    assert.match(WEB_CLIENT, /else delete out\.coveredRanges;/);
     // raw-view buttons stay reversible; the clamp machinery now measures panels
     assert.match(WEB_CLIENT, /if \(!box\.hidden && box\.getAttribute\("data-view"\) === view\) \{ box\.hidden = true; return; \}/);
     assert.match(WEB_CLIENT, /blk-sum clamp/);
