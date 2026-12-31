@@ -347,6 +347,40 @@ test("allowlist keeps the hop/tunnel + tracing + opencode metadata headers", () 
     }
 });
 
+test("inspectProtocolHeaders tolerates the opencode subagent parent-session headers", () => {
+    // Positive direction of #3617 for the subagent lane: whenever the session
+    // carries a parentID (subagent / fork sessions), opencode attaches
+    // x-opencode-parent-session-id AND x-parent-session-id together — the main
+    // session sends neither, so no e2e lane had ever proven them. The guard
+    // 400'd every opencode subagent request under egress-on (repro 2027-01-01,
+    // opencode 2.4.3: the child's first model call died with "rejecting
+    // plugin-lane request, non-protocol header(s): x-opencode-parent-session-id,
+    // x-parent-session-id" → envelope FAULT; #9822). The surface below is the
+    // owner's pinned request (the main-session shape) plus the two parent
+    // stamps — exactly what the subagent request adds. They MUST pass: they are
+    // opencode client metadata the guard cannot ask opencode to drop.
+    const subagentHeaders: Record<string, string> = {
+        ...OWNER_DUMP_HEADERS,
+        "x-opencode-parent-session-id": "ses_d330b1371ffeNoFPeIvBg94JbM",
+        "x-parent-session-id": "ses_d330b1371ffeNoFPeIvBg94JbM",
+    };
+    assert.deepEqual(
+        inspectProtocolHeaders(subagentHeaders),
+        [],
+        "a real opencode subagent request's header surface is on-protocol",
+    );
+});
+
+test("allowlist keeps the opencode subagent parent-session headers", () => {
+    // Regression guard: if either is dropped, every opencode subagent / fork
+    // request 400s under egress-on. Only the subagent lane carries them, so
+    // dropping them is invisible to every other lane's tests (#9822).
+    const mustKeep = ["x-opencode-parent-session-id", "x-parent-session-id"];
+    for (const h of mustKeep) {
+        assert.ok(PROTOCOL_HEADER_ALLOWLIST.has(h), `${h} must stay allowlisted`);
+    }
+});
+
 test("inspectProtocolHeaders tolerates pf watermark + zcode memory-attribution families", () => {
     // Positive direction of #3617: two bili-native protocol families the #8551
     // strict baseline parked as "legacy" but that are live, consumed paths:
