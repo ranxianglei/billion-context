@@ -1,6 +1,6 @@
 # Module: Unified storage (`src/persist.ts` + `src/storage/`)
 
-> Part of the [architecture hub](../architecture.md) · 中文: [storage.zh-CN.md](./storage.zh-CN.md) · as of 2026-11-24, master, schema v11 (probe-first additions, no version bump)
+> Part of the [architecture hub](../architecture.md) · 中文: [storage.zh-CN.md](./storage.zh-CN.md) · as of 2026-12-31, master, schema v11 (probe-first additions, no version bump)
 
 ![Unified storage module](./assets/storage.en.svg)
 (bitmap fallback: [storage.en.png](./assets/storage.en.png))

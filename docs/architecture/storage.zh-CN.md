@@ -1,6 +1,6 @@
 # 模块：统一存储（`src/persist.ts` + `src/storage/`）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [storage.md](./storage.md) · 截至 2026-11-08，master，schema v11
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [storage.md](./storage.md) · 截至 2026-12-31，master，schema v11
 
 ![统一存储模块](./assets/storage.zh-CN.svg)
 （位图备选：[storage.zh-CN.png](./assets/storage.zh-CN.png)）
