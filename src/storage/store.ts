@@ -419,6 +419,16 @@ export interface GcPlan {
     pageSize: number;
 }
 
+/** Optional monotonic phase boundaries for the synchronous slow-ingest warning. */
+export interface IngestSqlTimings {
+    sessionStart?: number;
+    messagesStart?: number;
+    blocksStart?: number;
+    refsStart?: number;
+    commitStart?: number;
+    checkpointStart?: number;
+}
+
 export interface IngestSessionInput {
     session: SessionRow;
     messages: MessageRow[];
@@ -1668,7 +1678,7 @@ export class UnifiedStore {
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
-        opts?: { completeLog?: boolean; envelopeImport?: boolean; forkBirth?: boolean },
+        opts?: { completeLog?: boolean; envelopeImport?: boolean; forkBirth?: boolean; timings?: IngestSqlTimings },
         reanchor?: { trustedTailSeqs: number[] },
     ): boolean {
         const s = input.session;
@@ -1690,6 +1700,7 @@ export class UnifiedStore {
             // non-armed sessions have no egress op log either).
             return this.ingestCoreSessionOnly(s, input, opts);
         }
+        const timings = opts?.timings;
         const runIngest = (): boolean => this.db.transaction((): boolean => {
             let messages: MessageRow[];
             let watermark: number | null;
@@ -1895,6 +1906,7 @@ export class UnifiedStore {
                     }
                 }
             }
+            if (timings) timings.sessionStart = performance.now();
             // Lineage belongs to the first parent, including its nullable fork
             // point. Later metadata must not reparent or mix the stored pair.
             this.db
@@ -1995,6 +2007,7 @@ export class UnifiedStore {
                 )
                 .run(s.namespace ?? "proxy", s.sessionId, s.sessionId, s.updatedAt);
 
+            if (timings) timings.messagesStart = performance.now();
             // #4313: one wall-clock sample per save batch — rows without a
             //  per-message first-sight stamp all carry the same second.
             const batchTs = Date.now();
@@ -2038,6 +2051,7 @@ export class UnifiedStore {
                 }
             }
 
+            if (timings) timings.blocksStart = performance.now();
             // blocks: the incoming set is AUTHORITATIVE. Upsert alone leaves
             // rows for blocks that no longer exist (e.g. #2695 zombie reaping
             // via reapDestroyedSubstrate) — they would resurrect on every
@@ -2446,6 +2460,7 @@ export class UnifiedStore {
             }
 
 
+            if (timings) timings.refsStart = performance.now();
             // dead_refs: tombstones can be LIFTED (backing message
             // reappears) — the array is authoritative, so rows at ords the
             // incoming set no longer covers are stale and must go.
@@ -2557,6 +2572,7 @@ export class UnifiedStore {
             }
             }
 
+            if (timings) timings.commitStart = performance.now();
             return true;
         });
         let ok = false;
@@ -2569,6 +2585,7 @@ export class UnifiedStore {
             // skip writing them.
             if (!ok) this.stateFieldCache.delete(s.sessionId);
         }
+        if (timings) timings.checkpointStart = performance.now();
         if (ok) this.maybeCheckpointWal();
         return ok;
     }

@@ -15,7 +15,7 @@
  * watermark can only ever cost one redundant full write, never wrong rows.
  */
 
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -23,7 +23,8 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { UnifiedStore } from "../src/storage/store.ts";
 import { UnifiedShadow } from "../src/storage/shadow.ts";
-import { openSqliteDatabase } from "../src/storage/driver.ts";
+import { setLogCapture } from "../src/logger.ts";
+import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import { planIngest, planIngestDelta, loadLegacyView, ingestSerializations, type LegacySessionLike } from "../src/storage/ingest.ts";
 import type { CoreMessage } from "acp-kernel";
 
@@ -117,6 +118,96 @@ function assertDeltaMatchesFull(store: UnifiedStore, legacy: LegacySessionLike):
     assert.equal(store.ingestSession(planIngest(legacy)), true, "full re-ingest must apply");
     assert.deepEqual(view(store, legacy.id), before, "delta-written rows must equal a full re-ingest's");
 }
+
+function timedShadow(t: TestContext) {
+    const dir = tmpdir("bili-wm-timing-");
+    const { shadow, store } = openShadow(dir);
+    t.after(() => {
+        setLogCapture(null);
+        shadow.close();
+        store.close();
+        rmBestEffort(dir);
+    });
+    const sync = (shadow as unknown as { sync: UnifiedStore }).sync;
+    const warnings: string[] = [];
+    setLogCapture((level, line) => {
+        if (level === "warn" && line.startsWith("[storage] slow-ingest:")) warnings.push(line);
+    });
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    return { shadow, sync, warnings, advance(ms: number) { now += ms; } };
+}
+
+test("slow-ingest: attribute cold, delta and refused delta work without logging contents", (t) => {
+    const { shadow, sync, warnings, advance } = timedShadow(t);
+    const db = (sync as unknown as { db: SqliteDatabase }).db;
+    const prepare = db.prepare.bind(db);
+    t.mock.method(db, "prepare", (sql: string) => {
+        if (sql.includes("SELECT last_ingested_seq, tail_json")) advance(11);
+        if (sql.includes("SELECT 1 FROM messages WHERE session_id = ? AND msg_id")) advance(23);
+        if (sql.includes("INSERT OR IGNORE INTO messages ")) advance(600);
+        if (sql.includes("PRAGMA wal_checkpoint(PASSIVE)")) advance(750);
+        return prepare(sql);
+    });
+    const tail = [msg(0, "private-message")];
+    const save = () => {
+        const legacy = mkLegacy("wm-timing", tail);
+        // Each planner serializes the stats once, even when the transaction refuses its plan.
+        legacy.stats = { get requests() { advance(17); return 1; } };
+        shadow.record(legacy);
+    };
+    save();
+    tail.push(msg(1));
+    save();
+    tail.push(tail[0]); // duplicate identity forces a full write after the delta SQL guard
+    save();
+    assert.equal(stats(shadow).deltaIngests, 1);
+    assert.equal(warnings.length, 3);
+    assert.match(warnings[0], /\[storage\] slow-ingest: wm-timing path=full took=628ms, .* WAL/);
+    assert.match(warnings[0], /deltaProbe=11ms deltaPlan=0ms deltaSql=0ms fullPlan=17ms fullSql=600ms verify=\d+ms/);
+    assert.match(warnings[0], /sqlMessages=600ms/);
+    assert.match(warnings[1], /path=delta took=651ms/);
+    assert.match(warnings[1], /deltaProbe=11ms deltaPlan=17ms deltaSql=623ms fullPlan=0ms fullSql=0ms verify=skipped/);
+    assert.match(warnings[2], /path=full took=1268ms/);
+    assert.match(warnings[2], /deltaProbe=11ms deltaPlan=17ms deltaSql=23ms fullPlan=17ms fullSql=1200ms verify=skipped/);
+    assert.doesNotMatch(warnings.join("\n"), /private-message|h_msg/);
+
+    // Empty raw deltas until the periodic checkpoint on save 20.
+    for (let i = 3; i < 20; i++) shadow.record(mkLegacy("wm-timing", tail), { lastMessages: tail });
+    assert.equal(warnings.length, 4);
+    assert.match(warnings[3], /path=delta took=784ms, .* WAL lastCheckpoint=\(busy=\d+ log=\d+ checkpointed=\d+ took=750ms\).* sqlCheckpoint=750ms/);
+});
+
+test("slow-ingest: slow verification alone warns and fast saves skip WAL diagnostics", (t) => {
+    const { shadow, sync, warnings, advance } = timedShadow(t);
+    const wal = t.mock.method(sync, "walDiagnosticsSuffix");
+    const read = sync.getSessionRow.bind(sync);
+    let delay = 500;
+    t.mock.method(sync, "getSessionRow", (id: string) => { advance(delay); return read(id); });
+    shadow.record(mkLegacy("wm-limit", [msg(0)]));
+    assert.equal(warnings.length, 0);
+    assert.equal(wal.mock.callCount(), 0);
+    delay = 501;
+    shadow.record(mkLegacy("wm-slow-verify", [msg(0)]));
+    assert.equal(stats(shadow).verifyOk, 2);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /slow-ingest: wm-slow-verify path=full took=0ms, .* WAL .*verify=501ms/);
+    assert.equal(wal.mock.callCount(), 1);
+});
+
+test("slow-ingest: failed verification preserves the slow write warning and failure phase", (t) => {
+    const { shadow, sync, warnings, advance } = timedShadow(t);
+    const write = sync.ingestSession.bind(sync);
+    t.mock.method(sync, "ingestSession", (...args: Parameters<typeof write>) => {
+        advance(600);
+        return write(...args);
+    });
+    t.mock.method(sync, "getSessionRow", () => { throw new Error("read-back failed"); });
+    shadow.record(mkLegacy("wm-read-error", [msg(0)]));
+    assert.match(shadow.stats.lastError ?? "", /read-back failed .*phase=verify-sample/);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /path=full took=600ms.* fullSql=600ms verify=0ms/);
+});
 
 test("watermark: steady-state saves cost O(new messages), not O(full log)", () => {
     const dir = tmpdir("bili-wm-steady-");

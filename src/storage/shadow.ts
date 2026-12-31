@@ -40,7 +40,7 @@ import { EgressFullTableLoadError, KSTATE_NUDGE_KEY } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, type IngestSqlTimings, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -163,6 +163,44 @@ export const VERIFY_EVERY_INGESTS = 20;
  *  request-level warn keyed on message count, which cannot separate a fast
  *  big session from a slow small one. */
 const SLOW_INGEST_WARN_MS = 500;
+
+/** Keep phase boundaries so early returns and refused deltas retain their cost.
+ *  Only the committed transaction contributes the detailed SQL breakdown. */
+class IngestTimings {
+    readonly start = performance.now();
+    deltaPlanStart?: number;
+    deltaSqlStart?: number;
+    fullPlanStart?: number;
+    fullSqlStart?: number;
+    readonly sql: IngestSqlTimings = {};
+    ingestEnd?: number;
+    verifyStart?: number;
+
+    warnIfSlow(store: UnifiedStore, id: string): void {
+        if (this.ingestEnd === undefined) return;
+        const ingestMs = Math.round(this.ingestEnd - this.start);
+        const verifyMs = this.verifyStart === undefined ? undefined : Math.round(performance.now() - this.verifyStart);
+        if (ingestMs <= SLOW_INGEST_WARN_MS && (verifyMs ?? 0) <= SLOW_INGEST_WARN_MS) return;
+
+        const ingestPath = this.fullPlanStart === undefined ? "delta" : "full";
+        const deltaEnd = this.fullPlanStart ?? this.ingestEnd;
+        const deltaSql = this.deltaSqlStart ?? deltaEnd;
+        const deltaPlan = this.deltaPlanStart ?? deltaSql;
+        const fullSql = this.fullSqlStart ?? this.ingestEnd;
+        const phases = `deltaProbe=${Math.round(deltaPlan - this.start)}ms deltaPlan=${Math.round(deltaSql - deltaPlan)}ms deltaSql=${Math.round(deltaEnd - deltaSql)}ms`
+            + ` fullPlan=${Math.round(fullSql - deltaEnd)}ms fullSql=${Math.round(this.ingestEnd - fullSql)}ms verify=${verifyMs === undefined ? "skipped" : `${verifyMs}ms`}`;
+        const { sessionStart, messagesStart, blocksStart, refsStart, commitStart, checkpointStart } = this.sql;
+        let sql = "";
+        if (sessionStart !== undefined && messagesStart !== undefined && blocksStart !== undefined &&
+            refsStart !== undefined && commitStart !== undefined && checkpointStart !== undefined) {
+            sql = ` sqlBeginMap=${Math.round(sessionStart - (this.fullSqlStart ?? deltaSql))}ms sqlSession=${Math.round(messagesStart - sessionStart)}ms`
+                + ` sqlMessages=${Math.round(blocksStart - messagesStart)}ms sqlBlocks=${Math.round(refsStart - blocksStart)}ms sqlRefs=${Math.round(commitStart - refsStart)}ms`
+                + ` sqlCommit=${Math.round(checkpointStart - commitStart)}ms sqlCheckpoint=${Math.round(this.ingestEnd - checkpointStart)}ms`;
+        }
+        const walSuffix = store.walDiagnosticsSuffix() ?? "";
+        loggerLog("warn", `[storage] slow-ingest: ${id} path=${ingestPath} took=${ingestMs}ms${walSuffix} ${phases}${sql} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
+    }
+}
 
 /** #4323: consecutive sampled drifts required before escalating. A one-off
  *  drift is transient external churn (the watermark clear below heals it);
@@ -673,6 +711,7 @@ export class UnifiedShadow {
         // the operation that died, not just the engine's one-line verdict.
         let phase = "legacy-load";
         let sessionId: string | undefined;
+        let timings: IngestTimings | undefined;
         try {
             const loaded = this.legacyLoad(record);
             if (!loaded) return;
@@ -702,8 +741,7 @@ export class UnifiedShadow {
             // a bad proxy (one reporter session: 0.8s and 14.5s saves at the
             // SAME ~3k msgs). Names the path so a spike is attributable
             // (delta fast path vs full fallback) without a profiler.
-            const tIngestStart = performance.now();
-            let ingestPath = "delta";
+            timings = new IngestTimings();
             phase = "ingest-delta";
             // #5677: while drift-latched the sampled digest has PROVEN the
             // stored view diverges from the live one — vouching for a trusted
@@ -718,9 +756,9 @@ export class UnifiedShadow {
             // latch releases, the delta resumes. Bounded cost (full ingest per
             // save) paid only by sessions whose views are already proven
             // divergent; healthy sessions never see it.
-            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail);
+            const deltaApplied = !this.driftedSessions.has(legacy.id) && this.ingestDelta(legacy, hasRawTail, timings);
             if (!deltaApplied) {
-                ingestPath = "full";
+                timings.fullPlanStart = performance.now();
                 phase = "plan-ingest";
                 const plan = planIngest(legacy);
                 phase = "ingest-session";
@@ -735,17 +773,11 @@ export class UnifiedShadow {
                 // clear on its own (the incident behind #5408 sat frozen for
                 // 8h on exactly this shape).
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                this.sync.ingestSession(plan, undefined, { completeLog });
+                timings.fullSqlStart = performance.now();
+                this.sync.ingestSession(plan, undefined, { completeLog, timings: timings.sql });
             }
             this.stats.ingests++;
-            const ingestMs = Math.round(performance.now() - tIngestStart);
-            if (ingestMs > SLOW_INGEST_WARN_MS) {
-                // #5744: attach WAL forensics so a stall spike can be attributed
-                // to a checkpoint burst (multi-second tick inside the window)
-                // instead of per-row statement cost — read-only, warn path only.
-                const walSuffix = this.sync.walDiagnosticsSuffix() ?? "";
-                loggerLog("warn", `[storage] slow-ingest: ${legacy.id} path=${ingestPath} took=${ingestMs}ms${walSuffix} — synchronous per-save storage work is starving the event loop (#5744); path=full means the delta fast path fell back (watermark missing/cleared or tail shape changed)`);
-            }
+            timings.ingestEnd = performance.now();
             // #3133 sampled verification: ingest integrity is already guarded
             // by the SQLite write path; the read-back digest is a migration
             // parity oracle, so it runs on the first ingest of a session and
@@ -780,6 +812,7 @@ export class UnifiedShadow {
             // sampled rows) is the sole verification for egress-on sessions.
             const egressOn = legacy.metadata?.egressAuthority === true && egressPlaneGateOn();
             if (!egressOn && !this.skipViewVerification && (count - 1) % VERIFY_EVERY_INGESTS === 0) {
+                timings.verifyStart = performance.now();
                 this.stats.verifySamples++;
                 const sessionRow = this.sync.getSessionRow(legacy.id);
                 if (!sessionRow) throw new Error(`session row missing after ingest: ${legacy.id}`);
@@ -877,6 +910,13 @@ export class UnifiedShadow {
             this.consecutiveFailures = 0;
         } catch (err) {
             this.noteIngestFailure(err, phase, sessionId);
+        } finally {
+            // A failed read-back must not suppress a slow write warning.
+            try {
+                if (sessionId !== undefined) timings?.warnIfSlow(this.sync, sessionId);
+            } catch {
+                // Diagnostics must never throw out of record().
+            }
         }
     }
 
@@ -885,7 +925,7 @@ export class UnifiedShadow {
      *  routes to `false` (→ the caller's full ingest); failures here must
      *  never throw into record(), whose catch counts toward disabling the
      *  shadow — a watermark hiccup is not a storage health problem. */
-    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean): boolean {
+    private ingestDelta(legacy: LegacySessionLike, hasRawTail: boolean, timings: IngestTimings): boolean {
         if (this.sync === null) return false;
         try {
             // #3285 (2026-11-21 per-session): prime THIS session's trust
@@ -912,14 +952,16 @@ export class UnifiedShadow {
                 if (headMsgId === null) return false;
                 head = { msgId: headMsgId };
             }
+            timings.deltaPlanStart = performance.now();
             const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
             if (plan) {
+                timings.deltaSqlStart = performance.now();
                 const applied = this.sync.ingestSession(plan, {
                     trustedSeq: mark.seq,
                     boundaryMsgId: boundary.msgId,
                     boundaryHash: boundary.contentHash,
                     trustedTailSeqs: mark.tailSeqs,
-                });
+                }, { timings: timings.sql });
                 if (applied) this.stats.deltaIngests++;
                 return applied;
             }
@@ -932,7 +974,8 @@ export class UnifiedShadow {
             if (!hasRawTail) {
                 const rp = planIngestReanchor(legacy);
                 if (rp) {
-                    const applied = this.sync.ingestSession(rp, undefined, undefined, { trustedTailSeqs: mark.tailSeqs });
+                    timings.deltaSqlStart = performance.now();
+                    const applied = this.sync.ingestSession(rp, undefined, { timings: timings.sql }, { trustedTailSeqs: mark.tailSeqs });
                     if (applied) this.stats.deltaIngests++;
                     return applied;
                 }
