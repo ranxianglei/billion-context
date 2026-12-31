@@ -37,7 +37,7 @@ import type {
   CoreMessage,
 } from "./types.js";
 import { collectAgedCompressCallIds } from "./protected.js";
-import { refToIndex } from "./refs.js";
+import { refToIndex, indexToRef } from "./refs.js";
 import { isRenderedSummaryMessage } from "./prune.js";
 import {
   collectCompressCarrierCallIds,
@@ -186,7 +186,14 @@ function isSummaryEndpoint(
   messages: CoreMessage[],
   ref: string,
 ): boolean {
-  const msgId = state.messageRefs?.byRef?.[ref];
+  // #9800 (correctness review): canonicalize the ref before the byRef lookup —
+  // byRef keys are canonical lowercase padded refs, so a raw lookup misses
+  // uppercase/unpadded refs (M00003, m3) and lets them bypass the door. The
+  // refToIndex path handles case + padding (the same F1 normalization); non-message
+  // refs (bN, BLOCKED) yield null → false, unchanged behavior.
+  const idx = refToIndex(ref);
+  if (idx === null) return false;
+  const msgId = state.messageRefs?.byRef?.[indexToRef(idx)];
   if (msgId === undefined) return false;
   const msg = messages.find((m) => m.id === msgId);
   return msg !== undefined && isRenderedSummaryMessage(msg);

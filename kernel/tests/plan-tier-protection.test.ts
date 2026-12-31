@@ -281,6 +281,30 @@ test("a range starting at a rendered summary node is excluded (#9800 summary-nod
   assert.equal(result.ranges[0].endRef, "m00005");
 });
 
+// #9800 (correctness review): the summary-node door must canonicalize the ref
+// before the byRef lookup — an UPPERCASE summary ref (M00003) must not slip past
+// the door via a case-sensitive lookup miss (byRef keys are canonical lowercase).
+test("a range starting at an UPPERCASE rendered summary node is excluded (#9800 summary-node door case)", () => {
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "acp_summary_blk1", role: "system", contentType: "text", text: "summary" }, // m00003
+    textMsg("c1", "fresh"), // m00004
+    textMsg("c2", "fresh"), // m00005
+  ];
+  const blocks: CompressionBlock[] = [block("blk1", 1, ["a1", "a2"], "m00001", "m00002")];
+  const state = stateWith(messages, blocks);
+  const result = plan.plan({
+    candidates: [{ startRef: "M00003", endRef: "M00004" }], // uppercase summary ref -> reject
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 0, "uppercase summary ref must be excluded (canonicalized before the byRef lookup)");
+  assert.equal(result.rejected[0]?.reason, "summary-endpoint", "the summary-endpoint guard must fire");
+});
+
 // #9800 F1 (committed case): an UPPERCASE message ref must parse as a message ref
 // (refToIndex lowercases), not slip past the guards as a block-id distillation.
 test("an uppercase message ref covering an active carrier is excluded (#9800 F1)", () => {
