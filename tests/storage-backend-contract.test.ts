@@ -83,6 +83,36 @@ test("registry: sqlite resolves through the registry; names are advertised", asy
 });
 
 for (const lane of lanes) {
+    test(`${lane.name}: dead refs keep their original timestamps through a mid-array lift (#8637)`, async () => {
+        const dir = scratch();
+        const backend = await lane.open(dir);
+        const sid = `dead-refs-${lane.name}-${process.pid}-${Date.now()}`;
+        const save = async (refs: string[], lastSeen: number) => {
+            const session = mkSession(sid, [mkMsg("live", "hello")]);
+            session.state.deadRefs = refs;
+            session.lastSeen = lastSeen;
+            assert.ok(await backend.ingestSession(planIngest(session)));
+        };
+        try {
+            const refs = Array.from({ length: 301 }, (_, i) => `m${String(i + 1).padStart(5, "0")}`);
+            await save(refs, 2000);
+            await save(refs, 3000);
+            const rows = await backend.getDeadRefs(sid);
+            assert.equal(rows.length, refs.length);
+            assert.ok(rows.every((row) => row.recordedAt === 2000));
+            await save([refs[0], ...refs.slice(2), "m00999"], 4000);
+            assert.deepEqual(await backend.getDeadRefs(sid), [
+                rows[0],
+                ...rows.slice(2).map((row) => ({ ...row, ord: row.ord - 1 })),
+                { ord: 300, ref: "m00999", refNum: 999, recordedAt: 4000 },
+            ]);
+        } finally {
+            await backend.deleteSession(sid);
+            await backend.close();
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
     test(`${lane.name}: KV prefixes match literal keys without case or accent folding`, async () => {
         const dir = scratch();
         const backend = await lane.open(dir);
