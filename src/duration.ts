@@ -30,16 +30,31 @@ const DURATION_UNITS_MS: Record<string, number> = {
 const DURATION_SEGMENT_RE = /^(\d+(?:\.\d+)?)([smhdw])/;
 
 /** Parse a duration string into whole milliseconds, or undefined when the
- *  text is not a well-formed duration. Never throws. */
+ *  text is not a well-formed duration. Never throws. Decimal segments are
+ *  accumulated exactly: every fractional part is scaled to the longest decimal scale
+ *  with BigInt fixed-point arithmetic, then divided and floored once. */
 export function parseDurationField(text: string): number | undefined {
     let rest = text.trim().toLowerCase();
     if (rest.length === 0) return undefined;
-    let total = 0;
+    const segments: Array<{ mantissa: bigint; scale: number; unitMs: number }> = [];
     while (rest.length > 0) {
         const m = rest.match(DURATION_SEGMENT_RE);
         if (!m) return undefined;
-        total += Number(m[1]) * DURATION_UNITS_MS[m[2]];
+        const dot = m[1].indexOf(".");
+        const scale = dot === -1 ? 0 : m[1].length - dot - 1;
+        segments.push({
+            mantissa: BigInt(m[1].replace(".", "")),
+            scale,
+            unitMs: DURATION_UNITS_MS[m[2]],
+        });
         rest = rest.slice(m[0].length);
     }
-    return Number.isFinite(total) ? Math.floor(total) : undefined;
+    const maxScale = segments.reduce((max, seg) => (seg.scale > max ? seg.scale : max), 0);
+    const ten = 10n;
+    const totalScaled = segments.reduce(
+        (acc, seg) => acc + seg.mantissa * BigInt(seg.unitMs) * ten ** BigInt(maxScale - seg.scale),
+        0n,
+    );
+    const total = Number(totalScaled / ten ** BigInt(maxScale));
+    return Number.isFinite(total) ? total : undefined;
 }
