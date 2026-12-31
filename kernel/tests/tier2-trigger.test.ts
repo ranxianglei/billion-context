@@ -153,3 +153,64 @@ test("#9753: t2 fires by PRESSURE+MASS alone with the count path OFF (tier2Trigg
       turn.nudge.reason,
   );
 });
+
+// DB behavior AFTER t2 fires: the distilled tier-2 block consumes its tier-1
+// sources (active=false), exactly one active tier-2 block is created with the
+// distilled summary, untouched tier-1 blocks stay active, and NO message is
+// covered by two ACTIVE blocks (the invariant the egress turn-shape gate T5
+// checks). This is the kernel-level CompressionState behavior the egress
+// block tables mirror.
+test("#9753: t2 distillation DB behavior — sources consumed, tier-2 created, no active overlap", () => {
+  const core = createCore();
+  const cfg = config();
+  const messages = turns(6); // m00001..m00012
+  let state = assignAll(messages);
+
+  const r1 = core.applyCompression({
+    ranges: [
+      { startRef: "m00001", endRef: "m00004", summary: "batch-a", topic: "a" },
+      { startRef: "m00005", endRef: "m00008", summary: "batch-b", topic: "b" },
+      { startRef: "m00009", endRef: "m00012", summary: "batch-c", topic: "c" },
+    ],
+    messages,
+    state,
+    config: cfg,
+  });
+  assert.deepEqual(r1.result.errors, [], "seed applyCompression must not error");
+  state = r1.state;
+  assert.equal(
+    state.blocks.filter((b) => b.active && b.tier === 1).length,
+    3,
+    "three tier-1 blocks seeded (b1,b2,b3)",
+  );
+
+  // Distill b1+b2 (block-boundary range) into a tier-2 block.
+  const r2 = core.applyCompression({
+    ranges: [{ startRef: "b1", endRef: "b2", summary: "distilled a+b", topic: "ab" }],
+    messages,
+    state,
+    config: cfg,
+  });
+  assert.deepEqual(r2.result.errors, [], "t2 distillation must not error");
+  state = r2.state;
+
+  // Sources consumed.
+  assert.equal(state.blocks.find((b) => b.blockId === "b1")?.active, false, "b1 consumed by t2");
+  assert.equal(state.blocks.find((b) => b.blockId === "b2")?.active, false, "b2 consumed by t2");
+  // Exactly one active tier-2 block, carrying the distilled summary.
+  const t2 = state.blocks.filter((b) => b.active && b.tier === 2);
+  assert.equal(t2.length, 1, "exactly one active tier-2 block");
+  assert.equal(t2[0].summary, "distilled a+b", "tier-2 carries the distilled summary");
+  // Untouched tier-1 block stays active.
+  assert.equal(state.blocks.find((b) => b.blockId === "b3")?.active, true, "b3 untouched, still active");
+  // No active double-fold: no message id in two active blocks.
+  const owner = new Map<string, string[]>();
+  for (const b of state.blocks.filter((x) => x.active)) {
+    for (const id of b.effectiveMessageIds) {
+      if (!owner.has(id)) owner.set(id, []);
+      owner.get(id)!.push(b.blockId);
+    }
+  }
+  const dup = [...owner.values()].filter((ids) => new Set(ids).size > 1);
+  assert.equal(dup.length, 0, "no message covered by two ACTIVE blocks");
+});
