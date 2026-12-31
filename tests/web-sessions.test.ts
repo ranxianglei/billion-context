@@ -183,6 +183,26 @@ withSessionsDir("buildSessionList merges the live pool with the disk store", asy
     assert.equal(lv2.requests, 9);
 });
 
+withSessionsDir("cacheHitPct keeps one decimal at display precision (#9806)", async (dir) => {
+    const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
+    await store.writeNow(makeSession("frac-9806", { protocol: "openai" }, { requests: 3, inputTokens: 1000, cachedTokens: 999, contextTokens: 800 }));
+    setSavedAt(dir, "frac-9806", Date.now() - 60_000);
+
+    _setStoreForTest(new SessionStore({ enabled: true }));
+    _resetDiskCacheForTest();
+    const frac = (await buildSessionList()).find((s) => s.id === "frac-9806");
+    assert.equal(frac?.cacheHitPct, 99.9, "999/1000 must display 99.9%, not round up to 100%");
+
+    const zero = getSession("zero-9806", { protocol: "openai" });
+    zero.stats.requests = 2;
+    zero.stats.contextTokens = 100;
+    zero.stats.inputTokens = 0;
+    zero.stats.cachedTokens = 0;
+    _resetDiskCacheForTest();
+    const zeroRow = (await buildSessionList()).find((s) => s.id === "zero-9806");
+    assert.equal(zeroRow?.cacheHitPct, null, "zero input has no hit rate");
+});
+
 withSessionsDir("hostTitle round-trips through persistence and wins display precedence (#2322)", async (dir) => {
     const store = new SessionStore({ dir, debounceMs: 0, enabled: true });
     await store.writeNow(makeSession("ht-2322", { protocol: "openai", title: "derived first message", hostTitle: "Named by host" }, { requests: 2, inputTokens: 10, contextTokens: 9 }));
@@ -222,7 +242,7 @@ withSessionsDir("buildOverview aggregates totals, hit rate and per-protocol rows
     assert.equal(ov.inputTokens, 1600);
     assert.equal(ov.cachedTokens, 700);
     assert.equal(ov.tokensSaved, 88);
-    assert.equal(ov.hitPct, Math.round((700 / 1600) * 100));
+    assert.equal(ov.hitPct, Math.round((700 * 1000) / 1600) / 10);
     const openai = ov.byProtocol.find((r) => r.protocol === "openai");
     assert.ok(openai);
     assert.equal(openai.sessions, 2);
