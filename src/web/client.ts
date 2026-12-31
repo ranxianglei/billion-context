@@ -3228,8 +3228,14 @@ function changelogCatOf(rawLine) {
     // overlap neighbours and reads as "this block swallowed those".
     function refLabelOfSeq(n) {
         // Refs start at m00001; below that no ref exists — show the raw
-        // number rather than inventing an m00000 label.
-        if (typeof n !== "number" || !isFinite(n) || n < 1) return String(n);
+        // number rather than inventing an m00000 label. Non-integers can
+        // only arrive from a hand-edited payload (the kernel stamps whole
+        // ledger seqs) — never fabricate a partial ref for them.
+        // Known limit: on the egress plane a stamped message's ref IS
+        // indexToRef(ledgerSeq) by construction (assignRefs stamps or
+        // throws); legacy unaligned states (pre-restamp window, parked
+        // movers #5196) can hold counter-allocated refs that differ.
+        if (!Number.isInteger(n) || n < 1) return String(n);
         return "m" + String(n).padStart(5, "0");
     }
     function coveredRangesLabel(b) {

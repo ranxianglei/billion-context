@@ -729,3 +729,35 @@ test("#9774: tree labels draw the proven coveredRanges — disjoint truth, not t
     assert.ok(svg.includes("m00047–m00050, m00052–m00053"), "the node label shows the disjoint intervals");
     assert.ok(!svg.includes("m00047–m00053"), "the overlapping request span is gone from the drawing");
 });
+
+test("#9774: the runtime-winning refRangeOf (markdown export path) also draws coveredRanges", () => {
+    // The bundle declares refRangeOf twice in the same IIFE scope; the second
+    // declaration wins at runtime and feeds buildBlockMd (the export path).
+    // The loadPaneApi slice pins the FIRST declaration — this harness pins the
+    // survivor, so editing only one copy can no longer pass the suite green.
+    const helperStart = WEB_CLIENT.indexOf("function refLabelOfSeq(");
+    const firstDef = WEB_CLIENT.indexOf("function refRangeOf(", helperStart);
+    const secondDef = WEB_CLIENT.indexOf("function refRangeOf(", firstDef + 1);
+    const end = WEB_CLIENT.indexOf("function buildBlocksMd(");
+    assert.ok(helperStart > 0 && firstDef > helperStart && secondDef > firstDef && end > secondDef,
+        "export-path anchors present in the bundle");
+    const stubs = [
+        "var fmtW=function(n){return String(n);};",
+        "var fmtDT=function(ms){return String(ms);};",
+        "var t=function(k,v){return k;};",
+    ].join("");
+    const ctx = vm.createContext({});
+    const src = WEB_CLIENT.slice(helperStart, firstDef) + WEB_CLIENT.slice(secondDef, end)
+        + "\nthis.api={refRangeOf:refRangeOf,coveredRangesLabel:coveredRangesLabel,buildBlockMd:buildBlockMd};this.api";
+    vm.runInContext(stubs + src, ctx, { filename: "web-export-path.js" });
+    const api = (ctx as { api: PaneApi & { buildBlockMd(b: PaneBlock): string } }).api;
+    const b3: PaneBlock = { blockId: "b3", tier: 2, active: true, startRef: "m00047", endRef: "m00053", coveredRanges: [{ start: 47, end: 50 }, { start: 52, end: 53 }], compressedTokens: 100 };
+    assert.equal(api.refRangeOf(b3), "m00047–m00050, m00052–m00053", "the export-path label draws the disjoint intervals");
+    assert.equal(api.refRangeOf({ blockId: "z", active: true }), null,
+        "the survivor's no-span fallback is null (the first declaration's \"\" is dead code)");
+    const md = api.buildBlockMd(b3);
+    assert.ok(md.includes("m00047–m00050, m00052–m00053"), "the exported markdown carries the proven coverage");
+    assert.ok(!md.includes("m00047–m00053"), "the overlapping request span never reaches the export");
+    // Refs widen naturally past five digits (REF_WIDTH is a floor, #483).
+    assert.equal(api.coveredRangesLabel({ blockId: "w", active: true, coveredRanges: [{ start: 100000, end: 123456 }] }), "m100000–m123456");
+});
