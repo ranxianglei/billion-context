@@ -260,6 +260,10 @@ export type EgressTurnPlanArgs = {
      *  fast-path key (was fold-only → a plain turn's nudge delta was lost on
      *  restart). Optional: absent = this turn does not persist nudge. */
     nudgeJson?: string;
+    /** #9801: the client's RAW tool-declaration bytes for the tools head row
+     *  (egress-tools). Omitted = no tools row this turn. The proxy-injected bili
+     *  tools are NOT stored — only the client's own declaration, byte-faithful. */
+    toolsInput?: string;
     /** #8970 (deferred req booking — the issue's final rule: book the req
      *  only at res done): when present (and the turn is not a compress fold),
      *  the append does NOT run at prepare time. The fully-computed batch
@@ -304,7 +308,7 @@ export function planEgressTurn(args: EgressTurnPlanArgs): EgressRecordArgs {
     // retired with the pin mechanism — it protected the dual-identity system
     // (client msgid pinned onto rows vs server rid). Row identity is the rid
     // alone now; buildEgressViewRows demotes hash ids to the "" sentinel.
-    const next = buildEgressViewRows(conversation, systemText);
+    const next = buildEgressViewRows(conversation, systemText, args.toolsInput);
     // #9121 (owner directive 2026-12-22): the flow table stores REAL HISTORY
     // ONLY. The Responses ordering repair's turn separators (acp_turn_sep_*)
     // are OUTBOUND-ONLY markers (src/turn-separator.ts: "exclude them

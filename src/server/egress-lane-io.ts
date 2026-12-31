@@ -819,6 +819,44 @@ export function establishedSystemFor(sessionId: string): string {
     return st.egressSystemInput?.(sessionId) ?? "";
 }
 
+/**
+ * #9801: the client's RAW tool-declaration bytes for the tools head row, per
+ * protocol. The responses lane's tool declarations ride the wire-only leading
+ * input[].additional_tools run (the probe collects them on every resend,
+ * #5527×#9633); the other three lanes declare tools in the top-level `tools`
+ * parameter. Returns the canonical JSON of the declaration (deterministic for
+ * a given client declaration, so the #8908 per-row upsert writes a U only when
+ * the declaration CHANGES — owner ruling m00249), or undefined when the client
+ * declared none (no tools row; a later omission serves the stored row).
+ */
+export function clientToolsInput(
+    parsed: Record<string, unknown>,
+    protocol: string,
+    convField: string,
+    preambleToolItems?: readonly Record<string, unknown>[],
+): string | undefined {
+    if (protocol === "responses") {
+        let items = preambleToolItems;
+        if (items === undefined || items.length === 0) {
+            const arr = parsed[convField];
+            if (Array.isArray(arr)) {
+                const collected: Record<string, unknown>[] = [];
+                for (const el of arr) {
+                    if (el === null || typeof el !== "object") break;
+                    const rec = el as Record<string, unknown>;
+                    if (rec["type"] === "additional_tools") collected.push(rec);
+                    else if (rec["role"] === "system" || rec["role"] === "developer") continue;
+                    else break;
+                }
+                items = collected;
+            }
+        }
+        return items !== undefined && items.length > 0 ? JSON.stringify(items) : undefined;
+    }
+    const tools = parsed["tools"];
+    return Array.isArray(tools) && tools.length > 0 ? JSON.stringify(tools) : undefined;
+}
+
 export function recordEgressTurnSafely(
     st: EgressOpLogStore,
     sessionId: string,
@@ -834,6 +872,8 @@ export function recordEgressTurnSafely(
         /** #9275: the client's RAW system for the system row's `sys_in` (see
          *  recordEgressTurn systemInput). Omitted = legacy single-text stamp. */
         systemInput?: string;
+        /** #9801: the client's RAW tool-declaration bytes for the tools head row. */
+        toolsInput?: string;
         log: LaneLog;
         blockLedger?: EgressBlockLedgerInput;
         armed?: boolean;
@@ -890,6 +930,7 @@ export function recordEgressTurnSafely(
             conversation: args.conversation,
             systemText: args.systemText,
             systemInput: args.systemInput,
+            toolsInput: args.toolsInput,
             nowMs: Date.now(),
             blockLedger: args.blockLedger,
             armed: args.armed,

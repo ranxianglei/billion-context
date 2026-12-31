@@ -8,7 +8,7 @@
  * nothing here decides I/U/D; that is the planner's job.
  */
 
-import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, type EgressViewRow } from "./egress-state.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, EGRESS_TOOLS_MSGID, type EgressViewRow } from "./egress-state.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
 import { refToIndex } from "../../kernel/src/refs.js";
@@ -75,6 +75,7 @@ const EGRESS_WIRE_SIDECAR_KEYS = [
 export function buildEgressViewRows(
     conversation: readonly EgressSourceMsg[],
     systemText: string | undefined,
+    toolsInput: string | undefined = undefined,
 ): EgressViewRow[] {
     const rows: EgressViewRow[] = [];
     if (systemText !== undefined && systemText.length > 0) {
@@ -84,6 +85,18 @@ export function buildEgressViewRows(
             type: "system",
             role: "system",
             bytes: systemText,
+        });
+    }
+    // #9801: the client's tool declaration is the SECOND head row — verbatim
+    // bytes, sentinel rid -1 (allocated by the diff/upsert like system's 0),
+    // outside the message numbering. Written only when it changes (#8908
+    // upsert), served from the store. Absent/empty declaration = no row.
+    if (toolsInput !== undefined && toolsInput.length > 0) {
+        rows.push({
+            msgid: EGRESS_TOOLS_MSGID,
+            tokens: Math.max(1, Math.ceil(toolsInput.length / 4)),
+            type: "tools",
+            bytes: toolsInput,
         });
     }
     for (const m of conversation) {

@@ -673,6 +673,20 @@ const responsesAdapter: WireLaneAdapter = {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
         rebuiltInput = mergeAdjacentConfigurationUpdates(hoistTrappedToolItems(rebuiltInput));
+        // #9801: re-emit the client's wire-only leading additional_tools
+        // declarations from the authoritative tools head row. The idless-
+        // projection egress path renders straight from core (coreToResponses),
+        // which drops the input[].additional_tools preamble the client sent;
+        // the flow booked that declaration, so serve it back at input[0].
+        // injectResponsesDeveloperMessage skips the leading additional_tools
+        // run and inserts the developer head AFTER it, preserving the order.
+        // Gated like the developer head: a delta CONTINUE tail carries no head.
+        if (!isContinue && a.storedToolsInput !== undefined && a.storedToolsInput.length > 0) {
+            const decl = JSON.parse(a.storedToolsInput) as ResponseInputItem[];
+            if (Array.isArray(decl) && decl.length > 0) {
+                rebuiltInput = [...decl, ...(rebuiltInput as ResponseInputItem[])];
+            }
+        }
         // developer message: the system head injected at the head role.
         // #9229/#9376: the flow-table system row renders as-is when the table
         // served the turn. "" (the table's truth: no system) injects nothing.

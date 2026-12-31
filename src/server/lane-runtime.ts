@@ -113,6 +113,12 @@ export interface ToWireArgs {
     nudgeText: string | undefined;
     model: string | undefined;
     tools: unknown;
+    /** #9801: the client's tool declaration served from the authoritative egress
+     *  tools head row (readFlowTools), as the recorded bytes. The responses lane
+     *  re-emits its leading additional_tools items from here (the wire-only
+     *  declarations coreToResponses drops); the other lanes carry the client's
+     *  tools in `tools` already. Undefined = no stored declaration. */
+    storedToolsInput?: string;
     parsed: Record<string, unknown>;
     session: Session;
     stream: boolean;

@@ -45,12 +45,12 @@ import { estimateCoreMessages } from "../preflight.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./lane-config.js";
 import { resolveLaneDecisions } from "./lane-decisions.js";
 import { CONVERTERS } from "./lane-converters.js";
-import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { egressAuthorityArmed, resolveEgressAuthority, stampEgressRids, egressSwapConsume, establishedSystemFor, clientToolsInput, type EgressAuthorityOutcome } from "./egress-lane-io.js";
 import { tryAssembleIncrView, incrHitIsSeamReparsable, readLastAnchorRid, IncrementalResendError, type IncrAssembledView } from "./egress-incremental.js";
 import { clearEgressPending, findEgressPendingResend, type EgressPendingTurn } from "./egress-pending.js";
 import { makeEgressDeferHandler, recordEgressLaneTurn, serveFromLedger, detectAndRebaseNativeCompaction, runCorePipeline } from "./core-pipeline.js";
 import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantFaultError, EgressStateCorruptError, EgressStoreMissingError } from "../storage/egress-record.js";
-import { readFlowSystem } from "../storage/egress-serve.js";
+import { readFlowSystem, readFlowTools } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
 import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra, LaneRelayDecision } from "./lane-runtime.js";
@@ -469,7 +469,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
             // so st is guaranteed here — the old `if (st)` skip was dead (a silent-skip
             // shape rule 0 forbids). Record unconditionally.
             const st = getStore().egressOpLogStore()!;
-            recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, reanchor: incrView?.reconcile === true, reconcileAnchorRid: incrView?.reconcileAnchorRid, conversation: withoutTurnSeparators(egressMessages), systemText: systemToBook, systemInput: clientProvidedSystem ? clientSystem : "", deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
+            recorded = recordEgressLaneTurn({ st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend: incrView !== undefined, reanchor: incrView?.reconcile === true, reconcileAnchorRid: incrView?.reconcileAnchorRid, conversation: withoutTurnSeparators(egressMessages), systemText: systemToBook, systemInput: clientProvidedSystem ? clientSystem : "", toolsInput: clientToolsInput(parsed, inbound, convField, incrHit?.preambleToolItems), deferTo: makeEgressDeferHandler({ sessionId, egressTailKey, isReprepare, setPending: (handle, maxRid) => { preparedEgressHandle = handle; egressPendingMaxRid = maxRid; } }) });
             egressRecordOk = recorded !== null;
         }
         // #9214/#9382: a fold re-anchor forces CREATE; the adapter's
@@ -615,7 +615,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, storedToolsInput: recorded !== null ? readFlowTools(recorded) : undefined, cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {

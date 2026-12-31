@@ -157,6 +157,37 @@ export class EgressConcurrentWriteError extends Error {
  * name it without importing egress-record (which imports this module). */
 export const EGRESS_SYSTEM_MSGID = "egress-system";
 
+/** #9801 (owner ruling 2026-12-31): constant msgid of the CLIENT-TOOLS row —
+ * the second head row beside the system row. The client's tool declarations
+ * (responses input[].additional_tools; the top-level tools array on the other
+ * three protocols) are stored verbatim and served from the authoritative
+ * state, write-on-change via the system +U mechanism. Like the system row its
+ * identity is the role, not the content; it lives OUTSIDE the citation space.
+ * It takes the reserved negative sentinel rid -1 (the system row is 0; real
+ * messages are >=1) so the (session_id, rid) state PK never collides and the
+ * message-numbering frontier (rid >= 1) never counts it. */
+export const EGRESS_TOOLS_MSGID = "egress-tools";
+
+/** Reserved rid of the tools head row (#9801). Negative by construction: the
+ * state PK is (session_id, rid), so it cannot share the system row's 0; every
+ * message-numbering / frontier / D-range site keys on rid >= 1 and so skips it
+ * exactly as it skips the system row. */
+export const EGRESS_TOOLS_RID = -1;
+
+/** #9801: a HEAD row is a non-message carrier keyed by role, not by hash —
+ * the system row and the client-tools row. Both sit outside the citation
+ * space, are matched positionally by msgid (never by liveRids / message
+ * numbering), and survive re-anchor / fold untouched. Every site that used to
+ * special-case EGRESS_SYSTEM_MSGID now asks this predicate. */
+export function isEgressHeadRow(msgid: string): boolean {
+  return msgid === EGRESS_SYSTEM_MSGID || msgid === EGRESS_TOOLS_MSGID;
+}
+
+/** #9801: the reserved rid a head row occupies — system 0, tools -1. */
+export function egressHeadRowRid(msgid: string): number {
+  return msgid === EGRESS_TOOLS_MSGID ? EGRESS_TOOLS_RID : 0;
+}
+
 /** #8098 (owner ruling 2026-12-02): the kernel content-hash id shape
  * (deriveMessageId, kernel/src/wire/message-id.ts) — "h_" + 16 hex, plus the
  * ClusterCounter's optional _<N> suffix. 2026-12-09 owner ruling: with the
@@ -442,7 +473,7 @@ export function egressReplay(prev: EgressViewRow[], ops: EgressOp[], sessionId =
             // #9013 (rid authority): rid 0 IS the system sentinel — every
             // other insert needs a real number (the birth msgid stays as the
             // system-row marker; it is never an address).
-            if (!Number.isInteger(op.rid) || op.rid < 0 || (op.msgid !== EGRESS_SYSTEM_MSGID && op.rid < 1)) {
+            if (!Number.isInteger(op.rid) || (isEgressHeadRow(op.msgid) ? op.rid !== egressHeadRowRid(op.msgid) : op.rid < 1)) {
                 throw new EgressStateCorruptError(sessionId, `insert ${op.msgid} has no row id`);
             }
             if (liveRids.has(op.rid)) throw new EgressStateCorruptError(sessionId, `duplicate row id ${op.rid} (msgid ${op.msgid})`);
@@ -540,8 +571,8 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
     // from the same counter before it can anchor anything.
     let rid = Math.max(ridHighWater, 0);
     for (const r of prev) {
-        if (r.msgid === EGRESS_SYSTEM_MSGID) {
-            r.rid = 0;
+        if (isEgressHeadRow(r.msgid)) {
+            r.rid = egressHeadRowRid(r.msgid);
         } else if (typeof r.rid !== "number" || r.rid < 1) {
             rid += 1;
             r.rid = rid;
@@ -600,7 +631,7 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
     const cutPos = cut !== undefined && cut > 0 ? prevByRid.get(cut) : undefined;
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
-        if (r.msgid === EGRESS_SYSTEM_MSGID) continue;
+        if (isEgressHeadRow(r.msgid)) continue;
         const bindRid = r.declaredRid ?? r.rid;
         if (bindRid === undefined) continue;
         const i = prevByRid.get(bindRid);
@@ -643,9 +674,9 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
     // declares no rid, so the rid pass above skips it.
     for (let j = 0; j < next.length; j++) {
         const r = next[j];
-        if (r.msgid !== EGRESS_SYSTEM_MSGID || spinePrev.has(j)) continue;
+        if (!isEgressHeadRow(r.msgid) || spinePrev.has(j)) continue;
         for (let i = 0; i < prev.length; i++) {
-            if (!consumed.has(i) && prev[i].msgid === EGRESS_SYSTEM_MSGID) {
+            if (!consumed.has(i) && prev[i].msgid === r.msgid) {
                 spinePrev.set(j, i);
                 consumed.add(i);
                 break;
@@ -668,7 +699,7 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
         // #9275 / #9294: the system row (rid 0) is the carrier — NEVER retired.
         // A write-skip reanchor (next carries no system row) must not let the D-run
         // reach it; close any open run at the carrier and exempt the row itself.
-        if (r.msgid === EGRESS_SYSTEM_MSGID) {
+        if (isEgressHeadRow(r.msgid)) {
             if (runStart !== null) {
                 ops.push({ type: "D", start: runStart.rid!, end: runEnd!.rid! });
                 runStart = runEnd = null;
@@ -718,7 +749,7 @@ export function buildFoldOps(prev: EgressViewRow[], next: EgressViewRow[], ridHi
             // The system row takes the sentinel rid 0 (not an addressable
             // message — it consumes no number, 2026-11-29); everything else
             // gets the next free rid.
-            const insRid = r.msgid === EGRESS_SYSTEM_MSGID ? 0 : ++rid;
+            const insRid = isEgressHeadRow(r.msgid) ? egressHeadRowRid(r.msgid) : ++rid;
             // Stamp the fresh row itself: the match loop above promises callers
             // (the live stamp) can read EVERY row's number straight off the
             // diffed array — "new rows get theirs in the I loop below". Without
@@ -756,8 +787,8 @@ export function buildCreateReanchorOps(
     // buildFoldOps/upsertEgressRows). The system row takes the sentinel rid 0.
     let rid = Math.max(ridHighWater, 0);
     for (const r of prev) {
-        if (r.msgid === EGRESS_SYSTEM_MSGID) {
-            r.rid = 0;
+        if (isEgressHeadRow(r.msgid)) {
+            r.rid = egressHeadRowRid(r.msgid);
         } else if (typeof r.rid !== "number" || r.rid < 1) {
             rid += 1;
             r.rid = rid;
@@ -770,7 +801,7 @@ export function buildCreateReanchorOps(
     // it, so [firstNonSystem.rid, last.rid] deletes by pos span exactly the
     // non-system rows and nothing else. Retired rids interleaved in the span are
     // already gone from the table and do not widen the deletion.
-    const firstNonSystem = prev.find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    const firstNonSystem = prev.find((r) => !isEgressHeadRow(r.msgid));
     const lastRow = prev.length > 0 ? prev[prev.length - 1] : undefined;
     if (firstNonSystem !== undefined && lastRow !== undefined
         && typeof firstNonSystem.rid === "number" && typeof lastRow.rid === "number") {
@@ -780,7 +811,7 @@ export function buildCreateReanchorOps(
     // positionally (U if its bytes changed, never retired); message rows enter
     // fresh (I) chained within `next`. matchCutoffRid is undefined — a create is
     // not a client ack bind, the fork cutoff does not apply.
-    const prevSystemOnly = prev.filter((r) => r.msgid === EGRESS_SYSTEM_MSGID);
+    const prevSystemOnly = prev.filter((r) => isEgressHeadRow(r.msgid));
     // Pass the ALLOCATED frontier (rid), not the original high-water: the prior
     // round's rids were just retired by the D+range and are never re-issued, so
     // the fresh rows must start strictly above them (upsert re-walks the
@@ -814,8 +845,8 @@ export function buildReconcileOps(
     // mirroring buildCreateReanchorOps). The system row takes the sentinel rid 0.
     let rid = Math.max(ridHighWater, 0);
     for (const r of prev) {
-        if (r.msgid === EGRESS_SYSTEM_MSGID) {
-            r.rid = 0;
+        if (isEgressHeadRow(r.msgid)) {
+            r.rid = egressHeadRowRid(r.msgid);
         } else if (typeof r.rid !== "number" || r.rid < 1) {
             rid += 1;
             r.rid = rid;
@@ -836,7 +867,7 @@ export function buildReconcileOps(
     // [firstOrphan.rid, last.rid] retires exactly that span; the system row (rid 0) and
     // the prefix are outside it and survive. Retired rids interleaved in the span are
     // already gone and do not widen the deletion (mirrors buildCreateReanchorOps).
-    const firstOrphan = prev.slice(anchorPos + 1).find((r) => r.msgid !== EGRESS_SYSTEM_MSGID);
+    const firstOrphan = prev.slice(anchorPos + 1).find((r) => !isEgressHeadRow(r.msgid));
     const lastRow = prev.length > 0 ? prev[prev.length - 1] : undefined;
     if (firstOrphan !== undefined && lastRow !== undefined
         && typeof firstOrphan.rid === "number" && typeof lastRow.rid === "number") {
@@ -884,8 +915,8 @@ export function upsertEgressRows(
     // issued, so a fresh I never reuses a spent rid. System row = sentinel 0.
     let rid = Math.max(ridHighWater, 0);
     for (const r of prev) {
-        if (r.msgid === EGRESS_SYSTEM_MSGID) {
-            r.rid = 0;
+        if (isEgressHeadRow(r.msgid)) {
+            r.rid = egressHeadRowRid(r.msgid);
         } else if (typeof r.rid !== "number" || r.rid < 1) {
             rid += 1;
             r.rid = rid;
@@ -898,9 +929,10 @@ export function upsertEgressRows(
     // not yet in the DB, so the reply-row allocation below must start above
     // them too — otherwise a reply I would reuse a request row's number.
     for (const r of next) {
-        if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid > rid) rid = r.rid;
+        if (!isEgressHeadRow(r.msgid) && typeof r.rid === "number" && r.rid > rid) rid = r.rid;
     }
     let prevSystem: EgressViewRow | undefined;
+    let prevTools: EgressViewRow | undefined;
     // #9174: the ledger frontier — the last non-system prev row (prev is in pos
     // order). A tail-append records ONLY the increment (next = [system?, tail]),
     // so no bound row establishes an anchor between the system row and a fresh
@@ -909,12 +941,14 @@ export function upsertEgressRows(
     // null/0) fall back to this frontier.
     let prevFrontierRid: number | undefined;
     for (const r of prev) {
-        if (r.msgid !== EGRESS_SYSTEM_MSGID && typeof r.rid === "number" && r.rid >= 1) prevFrontierRid = r.rid;
+        if (!isEgressHeadRow(r.msgid) && typeof r.rid === "number" && r.rid >= 1) prevFrontierRid = r.rid;
     }
     const prevByRid = new Map<number, EgressViewRow>();
     for (const r of prev) {
         if (r.msgid === EGRESS_SYSTEM_MSGID) {
             if (prevSystem === undefined) prevSystem = r;
+        } else if (r.msgid === EGRESS_TOOLS_MSGID) {
+            if (prevTools === undefined) prevTools = r;
         } else if (typeof r.rid === "number" && r.rid >= 1 && !prevByRid.has(r.rid)) {
             prevByRid.set(r.rid, r);
         }
@@ -930,22 +964,24 @@ export function upsertEgressRows(
     // dirOk plus the content-confirm and armed U-gate. `opts` is retained for
     // signature compatibility; matchCutoffRid is no longer read here.
     for (const r of next) {
-        if (r.msgid === EGRESS_SYSTEM_MSGID) {
-            // System row (rid 0): the positional carrier, never retired. A
-            // changed system text emits its U — the armed gate's only allowed U.
-            r.rid = 0;
-            if (prevSystem !== undefined) {
-                if (prevSystem.bytes !== r.bytes) {
-                    const u: UpdateOp = { type: "U", rid: 0, bytes: r.bytes };
+        if (isEgressHeadRow(r.msgid)) {
+            // Head row (system rid 0 / client-tools rid -1, #9801): the
+            // positional carrier, never retired. A changed carrier emits its U
+            // — the armed gate's only allowed U (both head rows are exempt).
+            r.rid = egressHeadRowRid(r.msgid);
+            const prevHead = r.msgid === EGRESS_TOOLS_MSGID ? prevTools : prevSystem;
+            if (prevHead !== undefined) {
+                if (prevHead.bytes !== r.bytes) {
+                    const u: UpdateOp = { type: "U", rid: r.rid, bytes: r.bytes };
                     if (r.role !== undefined) u.role = r.role;
                     ops.push(u);
                 }
             } else {
-                const ins: InsertOp = { type: "I", rid: 0, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
+                const ins: InsertOp = { type: "I", rid: r.rid, msgid: r.msgid, after: last, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
                 if (r.role !== undefined) ins.role = r.role;
                 ops.push(ins);
             }
-            last = 0;
+            last = r.rid;
             continue;
         }
         // #9004: a rendered summary CARRIER (type "acp_summary") carries its own
@@ -1604,8 +1640,11 @@ const EGRESS_WRITE_NONCE_KEY = "_wn";
 
 function stampEgressWriteNonce(ops: EgressOp[]): void {
     for (const op of ops) {
-        // D carries no bytes; rid 0 is the system sentinel (raw text, never JSON).
-        if (op.type === "D" || op.rid === 0) continue;
+        // D carries no bytes; head rows are exempt — system (rid 0) is raw
+        // text, tools (rid -1, #9801) is verbatim client bytes that must never
+        // carry a write nonce (byte fidelity: the served declaration is the
+        // client's own, a nonce key would corrupt it).
+        if (op.type === "D" || op.rid <= 0) continue;
         let rec: unknown;
         try {
             rec = JSON.parse(op.bytes);
@@ -1682,7 +1721,7 @@ export function egressAppendTurnBody(
     stampEgressWriteNonce(ops);
     const frontier = egressRowHighWater(db, sessionId);
     for (const op of ops) {
-        if (op.type === "I" && op.rid !== 0 && op.rid <= frontier) {
+        if (op.type === "I" && op.rid > 0 && op.rid <= frontier) {
             throw new EgressStateCorruptError(
                 sessionId,
                 `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,

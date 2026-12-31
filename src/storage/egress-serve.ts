@@ -26,7 +26,7 @@
  */
 
 import { type BiliMessage } from "acp-kernel/wire";
-import { type EgressViewRow } from "./egress-state.js";
+import { EGRESS_TOOLS_MSGID, type EgressViewRow } from "./egress-state.js";
 
 const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const;
 
@@ -38,7 +38,10 @@ const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const
 export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[] | null {
     const msgs: BiliMessage[] = [];
     for (const r of view) {
-        if (r.type === "system") continue;
+        // #9801: the tools head row is a declaration, not a conversation
+        // message — skip it like the system row (its bytes are the tools JSON,
+        // not a BiliMessage; parsing it as one would null the whole rebuild).
+        if (r.type === "system" || r.msgid === EGRESS_TOOLS_MSGID) continue;
         if (typeof r.bytes !== "string" || r.bytes.length === 0) return null;
         let m: unknown;
         try {
@@ -70,6 +73,17 @@ export function readFlowSystem(view: readonly EgressViewRow[]): string | undefin
     return row === undefined ? undefined : row.bytes;
 }
 
+/** #9801 flow-authority READ (tools twin of readFlowSystem): the flow table's
+ *  tools head row IS the client's tool declaration — the table is the
+ *  authority. Matched on the EGRESS_TOOLS_MSGID sentinel (rid -1, the negative
+ *  head sentinel; the system row owns rid 0). The row's bytes ARE the recorded
+ *  declaration JSON. Returns undefined when the view carries no tools row
+ *  (the client declared none) — the caller then has nothing to re-emit. */
+export function readFlowTools(view: readonly EgressViewRow[]): string | undefined {
+    const row = view.find((r) => r.msgid === EGRESS_TOOLS_MSGID);
+    return row === undefined ? undefined : row.bytes;
+}
+
 /** One materialized core message for a historian reader (export/handoff):
  *  the rebuilt core JSON plus the source log row's message number (`rid`) and
  *  host/client `msgid`, so the dump keeps each message's canonical identity.
@@ -93,7 +107,7 @@ export interface EgressExportMessage {
 export function rebuildCoreForExport(view: readonly EgressViewRow[]): EgressExportMessage[] | null {
     const core = rebuildCoreFromLog(view);
     if (core === null || core.length === 0) return null;
-    const nonSystem = view.filter((r) => r.type !== "system");
+    const nonSystem = view.filter((r) => r.type !== "system" && r.msgid !== EGRESS_TOOLS_MSGID);
     if (core.length !== nonSystem.length) return null;
     return core.map((m, i) => {
         const r = nonSystem[i]!;
