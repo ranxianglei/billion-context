@@ -654,7 +654,9 @@ export class UnifiedShadow {
     // engine/engineSource introspection lives in engineInfo (sqlite-only
     // diagnostics widened for network backends); runtime-status reads that.
 
-    /** Ingest + verify one committed record. Never throws.
+    /** Ingest + verify one record. Never throws. Synchronous callers get a
+     *  commit verdict, even if a subsequent diagnostic fails. An async enqueue
+     *  has no synchronous verdict.
      *
      *  `rawTail` (#2960 ⑤): the live in-memory conversation tail when the
      *  caller has one. The envelope persists only a pruned+truncated view of
@@ -662,7 +664,7 @@ export class UnifiedShadow {
      *  message log authoritatively, so the ingest uses the raw tail whenever
      *  available; both digest legs go through the same override, so parity
      *  accounting stays honest. */
-    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }): void {
+    record(record: unknown, rawTail?: { lastMessages: CoreMessage[]; lastMessagesFolded?: boolean }): boolean | undefined {
         // #3931 step 3: network backend — the ingest runs on the serial
         // queue (fire-and-forget; failures are logged once per distinct message — never disabled).
         if (this.sync === null) {
@@ -673,9 +675,10 @@ export class UnifiedShadow {
         // the operation that died, not just the engine's one-line verdict.
         let phase = "legacy-load";
         let sessionId: string | undefined;
+        let committed = false;
         try {
             const loaded = this.legacyLoad(record);
-            if (!loaded) return;
+            if (!loaded) return false;
             sessionId = loaded.id;
             // #4216/#4242: the reap shape (blockContents without their
             // state.blocks entries) is now REPRESENTABLE — planIngest
@@ -735,8 +738,9 @@ export class UnifiedShadow {
                 // clear on its own (the incident behind #5408 sat frozen for
                 // 8h on exactly this shape).
                 const completeLog = hasRawTail || this.driftedSessions.has(legacy.id);
-                this.sync.ingestSession(plan, undefined, { completeLog });
+                if (!this.sync.ingestSession(plan, undefined, { completeLog })) return false;
             }
+            committed = true;
             this.stats.ingests++;
             const ingestMs = Math.round(performance.now() - tIngestStart);
             if (ingestMs > SLOW_INGEST_WARN_MS) {
@@ -878,6 +882,7 @@ export class UnifiedShadow {
         } catch (err) {
             this.noteIngestFailure(err, phase, sessionId);
         }
+        return committed;
     }
 
     /** #3133 delta ingest attempt for one record's legacy view — returns
