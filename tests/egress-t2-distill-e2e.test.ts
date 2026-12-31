@@ -104,8 +104,8 @@ test("#9753 e2e: t2 distillation recorded correctly in the egress block tables",
 
     // --- trigger: pressure + tier-1 mass => decideNudge routes to T2 ---
     const turn = core.processTurn({ messages, state, config: cfg, tokenCount: 92_000 });
-    console.log("[trigger] nudge.tier=" + turn.nudge.tier + " reason=\"" + (turn.nudge.reason || "") + "\"");
-    assert.equal(turn.nudge.tier, 2, "t2 must trigger under pressure+mass");
+    console.log("[trigger] nudge.tier=" + turn.nudge!.tier + " reason=\"" + (turn.nudge!.reason || "") + "\"");
+    assert.equal(turn.nudge!.tier, 2, "t2 must trigger under pressure+mass");
 
     // --- t2: distill b1+b2 (block-boundary) into a tier-2 block ---
     const r2 = core.applyCompression({
