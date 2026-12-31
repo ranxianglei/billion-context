@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, DefaultPlanStrategy, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -24,6 +24,9 @@ import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 import type { EgressPendingTurn } from "./server/egress-pending.js";
+
+// Stateless plan strategy — one instance serves every fold (model + passive paths).
+const defaultPlanStrategy = new DefaultPlanStrategy();
 
 export type RewriteCtx = {
     core: CompressionCore;
@@ -1648,11 +1651,31 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         const foldReasoningBlank = ctx.session.metadata.reasoningBlank as
             | { enabled?: boolean; threshold?: number; tail?: boolean }
             | undefined;
-        const res = ctx.core.applyCompression({
-            ranges,
+        // recommend→plan→execute (model-driven): the model picked the ranges (the
+        // compress tool call above); this path routes them through
+        // DefaultPlanStrategy.plan — the same plan stage the passive path (#9793)
+        // uses — so BOTH paths funnel through one plan owning the #4348 fold
+        // exemptions (aged compress exchanges stripped from the carve's protected
+        // set) AND the #9800 measure-4 guards (no range consumes an active block
+        // or its summary carrier). applyCompression is a PURE EXECUTOR — it makes
+        // no protection decisions of its own.
+        const candidateExclusionRefs = new Set<string>();
+        for (const pr of ctx.lastNudge?.protectedRanges ?? []) {
+            for (const ref of pr.refs ?? []) candidateExclusionRefs.add(ref);
+        }
+        const foldPlan = defaultPlanStrategy.plan({
+            candidates: ranges,
+            candidateProtectedRefs: candidateExclusionRefs,
             messages: foldView,
             state: ctx.session.state,
             config: ctx.config,
+        });
+        const res = ctx.core.applyCompression({
+            ranges: foldPlan.ranges,
+            messages: foldView,
+            state: ctx.session.state,
+            config: ctx.config,
+            protectedMessageIds: foldPlan.protectedRefs,
             ...(foldSrc !== null && foldSrc.length > 0
                 ? {
                     fold: {
@@ -2264,6 +2287,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     fold: res.fold,
                     receiptText: msg,
                     compressResult: foldRecord,
+                    // persist the fold's EFFECTIVE exclusion plan on the
+                    // birthed blocks — the PLAN's protected set (post-#4348:
+                    // aged compress stripped), NOT the recommender's raw
+                    // candidates. A candidate ref the plan stripped (aged
+                    // compress the fold folded through) must not be stamped as
+                    // excluded. `refs` on each range is the authoritative
+                    // effective set; span/count/tools describe the proposed
+                    // group. The DB-side counterpart of the deletion ranges, so
+                    // the {compress, exclude} plan is reconstructable.
+                    excludedRanges: (ctx.lastNudge?.protectedRanges ?? [])
+                        .map((pr) => ({
+                            ...pr,
+                            refs: (pr.refs ?? []).filter((ref) => foldPlan.protectedRefs.has(ref)),
+                        }))
+                        .filter((pr) => (pr.refs?.length ?? 0) > 0),
                     // #9740: plugin-channel folds book no carriers — the
                     // compress pair riding the client's history carries the
                     // summary (set by the plugin tool handler); proxy-mode

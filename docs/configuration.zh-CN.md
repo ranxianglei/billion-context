@@ -309,6 +309,7 @@
 | `compress.protectedUserPatterns` | string[] | none | — | 用户文本消息的字面子串：命中即永不折叠，即使它不是最后一条 user 消息。用于长会话里 host 标记的当前任务 prompt。 |
 | `compress.turnAligned` | boolean | on | — | 按用户轮次对齐折叠（#9753 起默认开启，issue #8432）：折叠边界对齐 user turn。每个 turn 的 user 消息会折叠进该 turn 的总结——之后总结就是该轮意图的唯一记录（只有最开头的 user 消息经 prune first-user pin 在 wire 上保持原文）。轮次进行中追加的 user 消息（steer）与普通消息一样折叠。设为 false 可回到旧的数组邻接行为。 |
 | `compress.recommendStrategy` | string | turn | — | 压缩节点运行哪种推荐策略（#9753）。turn（默认）= TurnStrategy：把连续多个 turn 并成一个按轮次对齐的折叠范围，并在已覆盖 / 死引用洞处切分，使范围绝不跨越已压缩块。message-range = 旧的数组邻接漏斗。隐含轮次对齐折叠（需 turnAligned）。 |
+| `compress.passiveCompress` | boolean | off | — | 被动压缩：开启后系统主动压缩，而不是等模型调用 compress 工具。在按轮次对齐的推荐上，向本会话自己的模型发一次侧路摘要调用（复用主请求的转发目标，无需单独凭证），然后通过 applyCompression 折叠并提交。默认关闭，保持原有的指令式行为（由模型自己调用 compress 工具）。 |
 | `compress.protectedTools` | string[] | none | — | 全历史硬排除：列出工具的结果永不折叠。路径模式（skill/<name>）可按名指定 skill（#1947）。 |
 | `compress.protectedLatestTools` | string[] | none | — | 只保护累积快照类工具「最新一次」实例（新结果覆盖旧结果的工具，如 todo 列表）。路径模式按 skill 分组各保最新（skill/*，#1947）。 |
 | `compress.neverPreserveRecentTools` | string[] ([] valid) | ["decompress", "search_context", "read", "bash"] (kernel) | — | 从近期保护区排除（立即可压）；空数组合法＝不排除任何工具（最大保护）。 |

@@ -34,7 +34,6 @@ import {
   collectFoldMediaRefs,
 } from "./media-refs.js";
 import {
-  computeProtectedRefs,
   warnScreenDrop,
   createConsoleWarnSink,
   type WarnSink,
@@ -1105,9 +1104,10 @@ export function compressPure(input: CompressPureInput): CompressPureResult {
   let allocatedRunId: string | null = null;
   const runIdOf = (): string => (allocatedRunId ??= allocateRunId(state));
 
-  const protectedMessageIds =
-    input.protectedMessageIds ??
-    computeProtectedRefs(input.messages, state, input.config, countTokens);
+  // apply is a pure executor — the exclude plan (protected refs) is
+  // produced by the recommendation strategy and handed in via input; it is
+  // never recomputed here. Absent input => empty set (the carve no-ops).
+  const protectedMessageIds = input.protectedMessageIds ?? new Set<string>();
 
   // parseRanges 1/4 — classify every requested range ONCE.
   const { classifications, classificationErrors, consumedRanges } =
@@ -1344,9 +1344,8 @@ export function createCore(ports: Ports = {}): CompressionCore {
       now: Date.now(),
       nextBlockId: view.nextBlockId,
       nextRunId: view.nextRunId,
-      protectedMessageIds:
-        input.protectedMessageIds ??
-        computeProtectedRefs(input.messages, input.state, input.config, countTokens),
+      // pure executor — exclude plan from input, never recomputed.
+      protectedMessageIds: input.protectedMessageIds,
       countTokens,
     });
     // BARRIER out (#9689): write the consumer's product back into the working state.
@@ -2777,7 +2776,14 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 
   for (const consumedId of consumedBlockIds) {
     const consumed = blockById(input.state, consumedId);
-    if (consumed) consumed.active = false;
+    // A fold retires only blocks of a STRICTLY lower tier than its output.
+    // Raw folds (message ranges, outputTier 1) therefore never retire
+    // same-tier blocks: an overlapping re-fold lets the old block stay active
+    // (coverage may coexist) instead of swallowing it — the recommender should
+    // not propose overlapping ranges, this is the executor backstop.
+    // Higher-tier distillations (outputTier = targetTier + 1) still retire the
+    // lower-tier blocks they distill from, so "t2 retires t1" is unchanged.
+    if (consumed && consumed.tier < outputTier) consumed.active = false;
   }
 
   return { tokens: compressedTokens, warnings };

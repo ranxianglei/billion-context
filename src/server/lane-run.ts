@@ -17,7 +17,7 @@ import type { BiliMessage } from "acp-kernel/wire";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD, applyMsgIdPin, applyMsgSeqStamps, applyWireMsgIdPin, validateMsgIds, validateMsgSeqs, validateWireMsgIds, wirePinGroups } from "../msgid-pin.js";
 import { featureEnabled } from "../rollout.js";
 import { pluginAgentHeader, reconcilePluginFoldCallIds } from "../plugin.js";
-import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision } from "../server.js";
+import { computeReasoningBlankConfig, effectiveTokenCount, imageReserveFor, runNudgeDecision, runPassiveCompress } from "../server.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange } from "../nudge-decide.js";
 import { emitNudgeInjected, nudgeDebugMeta } from "../nudge-debug.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
@@ -532,10 +532,38 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
                     if (span) {
-                        const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config));
-                        nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
-                        nudgeKind = "directive";
-                        nudgeOutcome = "injected";
+                        if ((config as { passiveCompress?: boolean }).passiveCompress === true) {
+                            // Passive compression (opt-in via compress.passiveCompress):
+                            // the injection timing has arrived, so the SYSTEM drives
+                            // recommend→plan→execute itself — submit the resolved live
+                            // range (candidate) + the recommender's candidate protected
+                            // refs to the PLAN stage (DefaultPlanStrategy applies #4348),
+                            // then the PURE EXECUTOR folds the plan — instead of injecting
+                            // a directive and waiting for the model to call the tool.
+                            const candidate = ranges.find((r) => r.startRef === span.startRef && r.endRef === span.endRef);
+                            const candidateProtectedRefs = new Set<string>();
+                            for (const pr of turn.nudge.protectedRanges ?? []) {
+                                for (const ref of pr.refs ?? []) candidateProtectedRefs.add(ref);
+                            }
+                            const pc = await runPassiveCompress({
+                                req, opts, protocol: outbound, session, log, core, config,
+                                messages: serveCore,
+                                candidates: candidate ? [candidate] : [],
+                                candidateProtectedRefs,
+                                candidateProtectedRanges: turn.nudge.protectedRanges,
+                                topic: outcome.topic,
+                                buildSideBody: (promptText, maxTokens) => outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText, maxTokens, model, strictEchoArmed, log, sessionId }),
+                            });
+                            nudgeOutcome = pc.ok ? "injected" : "skipped";
+                            if (!pc.ok) log("info", "[" + sessionId + "] [acp-passive] passive compress skipped: " + (pc.detail ?? "?"));
+                        } else {
+                            // Default (passiveCompress off): inject the directive and let the
+                            // model call the compress tool itself (the previous behavior).
+                            const drained = withFirstSightDrain(buildDirectiveText(span.startRef, span.endRef, outcome.topic), turn.nudge.reason, externalSummaryEnabled(config));
+                            nudgeText = withBreakerRescueSuffix(session, withMarkerIntegrityNote(drained, visibilityMarkers));
+                            nudgeKind = "directive";
+                            nudgeOutcome = "injected";
+                        }
                     } else { nudgeOutcome = "skipped"; log("info", "[" + sessionId + "] [acp-decide] yes but no live range left to target — skipping injection"); }
                 } else { nudgeOutcome = "vetoed"; log("info", "[" + sessionId + "] [acp-decide] tier-1 nudge arm not injected (" + (outcome.kind === "failed" ? "decision failed: " + outcome.detail : "model declined") + ") — nothing sent this round"); }
             } else {

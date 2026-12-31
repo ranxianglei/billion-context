@@ -22,6 +22,10 @@ import type {
 import type { CompressionState } from "./types.js";
 import { isToolMessage } from "./message-kind.js";
 import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
+import {
+  collectCompressCarrierCallIds,
+  collectCompressCarrierMessageIds,
+} from "./compress-carriers.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
   collectFailedCompressCallIds,
@@ -313,6 +317,19 @@ export function buildCompressibleRanges(
   // authoritative hole check.
   const holeRefNums = new Set<number>(deadRefNums);
   for (const n of coveredRefNums) holeRefNums.add(n);
+  // #9800 (measure 3): compress carrier messages are holes too — never foldable
+  // (folding one deletes a still-active block's summary from the flow table).
+  const carrierMsgIds = collectCompressCarrierMessageIds(
+    messages,
+    collectCompressCarrierCallIds(state),
+  );
+  for (const carrierId of carrierMsgIds) {
+    const carrierRef = state.messageRefs.byRaw[carrierId];
+    if (carrierRef) {
+      const n = refNumber(carrierRef);
+      if (n !== null) holeRefNums.add(n);
+    }
+  }
   let lastCompressibleRefNum: number | null = null;
 
   for (const msg of messages) {
@@ -342,6 +359,15 @@ export function buildCompressibleRanges(
     // SAME predicate the apply side uses, and treat it as a gap so no group
     // bridges across it. Stale carriers fold normally.
     if (isLiveCheckpointCarrier(msg, state)) {
+      skipSinceCompressible = true;
+      skipSinceProtected = true;
+      hardGapSinceCompressible = true;
+      continue;
+    }
+
+    // #9800 (measure 3): compress carrier (the tool-call holding a still-active
+    // block's summary) — never foldable, hard gap like checkpoint carriers.
+    if (carrierMsgIds.has(msg.id)) {
       skipSinceCompressible = true;
       skipSinceProtected = true;
       hardGapSinceCompressible = true;
@@ -532,6 +558,7 @@ export function buildCompressibleRanges(
         count: 1,
         tokens: info.tokens,
         tools: [...info.tools],
+        refs: [info.ref],
         startIndex: info.index,
         endIndex: info.index,
       };
@@ -540,6 +567,7 @@ export function buildCompressibleRanges(
       pcur.endIndex = info.index;
       pcur.count++;
       pcur.tokens += info.tokens;
+      pcur.refs!.push(info.ref);
       for (const t of info.tools) {
         if (!pcur!.tools.includes(t)) pcur!.tools.push(t);
       }

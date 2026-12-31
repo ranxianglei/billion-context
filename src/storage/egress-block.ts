@@ -70,7 +70,7 @@ import { EGRESS_H_ROOT_RE, EGRESS_SYSTEM_MSGID, EgressIdentityFaultError, Egress
 import { renderCoreId } from "../msgid-pin.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
 import { coveredRangesOf } from "acp-kernel";
-import type { CompressionState, CompressionBlock, CoverageRange } from "acp-kernel";
+import type { CompressionState, CompressionBlock, CoverageRange, ProtectedRange } from "acp-kernel";
 import { parseCompressResultRecord, type CompressResultRecord } from "../compress-result.js";
 
 /** #9151: the small, bounded CONSTANTS that survive an egress-on restart.
@@ -195,6 +195,12 @@ export type EgressBlockLedgerInput = {
      *  like coveredRanges (#8242): the turn-pickup rebuild never re-derives
      *  it, so it can neither drop (spurious U) nor back-fill an older block. */
     compressResultStamp?: CompressResultRecord;
+    /** the fold's exclusion plan (which messages the recommender
+     *  protected from the fold), stamped on the blocks THIS fold births — the
+     *  DB-side counterpart of the deletion ranges (coveredRanges). A birth
+     *  fact, carried forward from storage exactly like compressResultStamp /
+     *  coveredRanges (#8242): never re-derived by the turn-pickup rebuild. */
+    excludedRangesStamp?: ProtectedRange[];
 };
 
 /** #7664 (PR-A): build the block set for the ledger from the IN-MEMORY
@@ -335,6 +341,10 @@ export function buildEgressBlockSnapshots(
             // #8312) nor retro-stamps an older block. A block whose stamp is
             // absent reads undefined — pre-#9570 rows simply lack the field.
             compressResult: carried !== undefined ? carried.compressResult : ledger.compressResultStamp,
+            // the fold's exclusion plan — birthed blocks take the fold's
+            // stamp; carried blocks keep their STORED plan (same carry-forward
+            // rule as compressResult / coveredRanges #8242).
+            excludedRanges: carried !== undefined ? carried.excludedRanges : ledger.excludedRangesStamp,
         });
     }
     return out;
@@ -587,6 +597,13 @@ export interface EgressBlockSnapshot {
      *  payload read (`compressResult.code`), never a receipt-text match.
      *  Probe-first: pre-#9570 rows lack it (parseSnapshot reads null). */
     compressResult?: CompressResultRecord | null | undefined;
+    /** the fold's exclusion plan (ProtectedRange[] the recommender
+     *  protected) — stamped on the blocks the fold BIRTHED, carried forward
+     *  from storage thereafter. The DB-side counterpart of coveredRanges
+     *  (deletion ranges): together they reconstruct the fold's full
+     *  {compress, exclude} plan. Probe-first: pre-plan rows lack it
+     *  (parseSnapshot reads null). */
+    excludedRanges?: ProtectedRange[] | null | undefined;
 }
 
 interface EgressBlockInsertOp {
@@ -666,7 +683,8 @@ function snapshotEqual(a: EgressBlockSnapshot, b: EgressBlockSnapshot): boolean 
         && sameJson(a.generation, b.generation)
         && a.expanded === b.expanded
         && sameJson(a.block ?? null, b.block ?? null)
-        && sameJson(a.compressResult ?? null, b.compressResult ?? null);
+        && sameJson(a.compressResult ?? null, b.compressResult ?? null)
+        && sameJson(a.excludedRanges ?? null, b.excludedRanges ?? null);
 }
 
 /** #8312: parse a stored JSON-string payload. The carry-forward path reads
@@ -745,6 +763,10 @@ function parseSnapshot(sessionId: string, opSeq: number, payload: string): Egres
         // every optional snapshot field; malformed reads as null (the writer
         // side is typed + loud, so a corrupt read degrades to "no record").
         compressResult: parseCompressResultRecord(p.compressResult),
+        // the birth-stamped exclusion plan. Probe-first like every
+        // optional snapshot field; non-array reads as null (the writer side is
+        // typed + loud, so a corrupt read degrades to "no plan").
+        excludedRanges: Array.isArray(p.excludedRanges) ? (p.excludedRanges as ProtectedRange[]) : null,
     };
 }
 
