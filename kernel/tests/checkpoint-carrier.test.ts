@@ -227,7 +227,7 @@ test("stale carriers (block inactive or unknown) fold like ordinary messages", (
   );
 });
 
-test("dsh shape: plain range with tool-pair growth consumes the old block yet skips its carrier (#335 exact scenario)", () => {
+test("dsh shape: plain range with tool-pair growth keeps the old block active (re-fold) yet skips its carrier (#335 scenario, #9800 ruling)", () => {
   const core = createCore();
   let state = createInitialState();
   const messages: CoreMessage[] = [
@@ -343,8 +343,8 @@ test("dsh shape: plain range with tool-pair growth consumes the old block yet sk
   )!;
   assert.equal(
     blockACopy.active,
-    false,
-    "tool-pair growth re-scan consumes the nested block (dsh ledger shape)",
+    true,
+    "re-fold keeps the nested block active — overlapping coexistence (#9800 ruling: a raw fold never retires a same-tier block)",
   );
   assert.ok(
     blockB.directBlockIds.includes(blockA.blockId),

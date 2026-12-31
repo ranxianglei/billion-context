@@ -2776,7 +2776,14 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
 
   for (const consumedId of consumedBlockIds) {
     const consumed = blockById(input.state, consumedId);
-    if (consumed) consumed.active = false;
+    // A fold retires only blocks of a STRICTLY lower tier than its output.
+    // Raw folds (message ranges, outputTier 1) therefore never retire
+    // same-tier blocks: an overlapping re-fold lets the old block stay active
+    // (coverage may coexist) instead of swallowing it — the recommender should
+    // not propose overlapping ranges, this is the executor backstop.
+    // Higher-tier distillations (outputTier = targetTier + 1) still retire the
+    // lower-tier blocks they distill from, so "t2 retires t1" is unchanged.
+    if (consumed && consumed.tier < outputTier) consumed.active = false;
   }
 
   return { tokens: compressedTokens, warnings };
