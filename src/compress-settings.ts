@@ -103,6 +103,7 @@ export function mergeCompress(
         blockOps: blockOpsLevels.length > 0 ? Object.assign({}, ...blockOpsLevels) : undefined,
         search: searchLevels.length > 0 ? Object.assign({}, ...searchLevels) : undefined,
         rules: pick("rules"),
+        passiveCompress: pick("passiveCompress"),
 
         visibilityMarkers: pick("visibilityMarkers"),
         // #4313 (PR #5236): display gate — global level only; provider/model
@@ -300,7 +301,7 @@ export function hasCompressSettings(s: CompressSettings): boolean {
 // clone-safe DATA half of the isMessageProtected predicate: the stamp
 // (storeEffectiveConfig) strips function fields, and effectiveConfig rebuilds
 // the predicate from this list on the session-stamp read path.
-export type ResolvedKernelConfig = Config & { preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[] };
+export type ResolvedKernelConfig = Config & { preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[]; passiveCompress?: boolean };
 
 /** User-text half of the host predicate: literal substring match on
  *  user-role text messages only. Both the resolve-time builder
@@ -435,6 +436,10 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // (off); a present block normalizes enabled (absent/false = off).
         ...(s.blockOps !== undefined ? { blockOps: { enabled: s.blockOps.enabled === true } } : {}),
         ...(s.rules !== undefined ? { rules: { enabled: s.rules === true } } : {}),
+        // Host-only boolean, same inheritance pattern as preserveRecentTools:
+        // never present on a raw kernel Config. Default undefined = OFF (the
+        // directive path); only an explicit true turns on host-side compress.
+        passiveCompress: s.passiveCompress ?? (base as ResolvedKernelConfig).passiveCompress,
     };
     return resolved;
 }

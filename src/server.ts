@@ -90,7 +90,9 @@ import { setProxyStateSink } from "./proxy-state.js";
 import { PROXY_STATE_KEY } from "./storage/proxy-state.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
+import { buildDecisionPrompt, buildDirectiveText, buildSummaryPrompt, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
+import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
+import { effectiveConfig as sessionEffectiveConfig } from "./session.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
@@ -5634,3 +5636,127 @@ export { getUnrecognizedPathStats, logDumpFailure, logUnrecognizedPath } from ".
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+
+// ---------------------------------------------------------------------------
+// #9768 passive compression — the system calls compress ITSELF.
+//
+// Previously the tier-1 nudge injected a directive into the main request and
+// waited for the model to call the compress tool (which ran applyCompression in
+// stream.ts). Now that the recommendation is correct and the injection timing
+// has arrived, the proxy generates the summary with a side-channel call to THIS
+// session's own model (reusing the main request's forward target + cached
+// prefix — no credentials, no external-summary) and commits the fold directly.
+// Zero dependency on external-summary.
+// ---------------------------------------------------------------------------
+
+const SUMMARY_TIMEOUT_MS = 60_000;
+const SUMMARY_MAX_TOKENS = 8_000;
+
+/** Side-channel summary call — same transport as runNudgeDecision (reuse the
+ *  main request's forward target / cached prefix / re-sign), but returns the
+ *  model's text verbatim (the summary) instead of parsing a decision JSON. */
+export async function runSummaryCall(args: {
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    protocol: "anthropic" | "openai" | "google" | "responses";
+    sideBody: Record<string, unknown>;
+    session: Session;
+    log: (level: string, msg: string) => void;
+}): Promise<string | undefined> {
+    const { req, opts, protocol, sideBody, session, log } = args;
+    try {
+        const route = resolveUpstream(opts, req.url ?? "", req);
+        const target = buildForwardTarget(req, opts, route);
+        let url = target.upstreamUrl;
+        if (protocol === "google" && url.includes(":streamGenerateContent")) {
+            url = url.replace(":streamGenerateContent", ":generateContent");
+        }
+        const bodyStr = JSON.stringify(sideBody);
+        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers };
+        const resignCtx = inboundResignCredential(req.headers, opts, target.upstreamUrl);
+        if (resignCtx !== undefined) {
+            try {
+                resignApig(headers, resignCtx, "POST", target.upstreamUrl, bodyStr, findRoute(opts.routes, target.upstreamUrl));
+            } catch (err) {
+                log("warn", `[acp-passive] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
+            }
+        }
+        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, SUMMARY_TIMEOUT_MS);
+        try {
+            if (!response.ok) {
+                log("warn", `[acp-passive] session=${session.id} summary call HTTP ${response.status}`);
+                return undefined;
+            }
+            const text = await response.text();
+            let json: Record<string, unknown> | null = null;
+            try {
+                json = JSON.parse(text) as Record<string, unknown>;
+            } catch {
+                json = null;
+            }
+            const content = json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text);
+            return content.trim() === "" ? undefined : content;
+        } finally {
+            clearTimer();
+        }
+    } catch (e) {
+        log("warn", `[acp-passive] session=${session.id} summary call failed: ${String(e)}`);
+        return undefined;
+    }
+}
+
+/** Generate the summary for one span, then applyCompression + commit. The fold
+ *  declaration mirrors the model-driven call in stream.ts (egress fold view +
+ *  effectiveConfig when the session is egress-authority). */
+export async function runPassiveCompress(args: {
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    protocol: "anthropic" | "openai" | "google" | "responses";
+    session: Session;
+    log: (level: string, msg: string) => void;
+    core: CompressionCore;
+    config: Config;
+    messages: CoreMessage[];
+    span: { startRef: string; endRef: string; topic?: string };
+    buildSideBody: (promptText: string, maxTokens: number) => Record<string, unknown> | undefined;
+}): Promise<{ ok: boolean; detail?: string }> {
+    const { req, opts, protocol, session, log, core, config, messages, span, buildSideBody } = args;
+    // 1. Summary — side-channel call to this session's own model.
+    const promptText = buildSummaryPrompt(span.startRef, span.endRef, span.topic);
+    const sideBody = buildSideBody(promptText, SUMMARY_MAX_TOKENS);
+    if (sideBody === undefined) return { ok: false, detail: "no summary side-body" };
+    const summary = await runSummaryCall({ req, opts, protocol, sideBody, session, log });
+    if (summary === undefined) return { ok: false, detail: "summary call returned nothing" };
+    // 2. applyCompression — mirror the model-driven call (stream.ts).
+    const foldSrc = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+    const res = core.applyCompression({
+        ranges: [{ startRef: span.startRef, endRef: span.endRef, summary, ...(span.topic !== undefined ? { topic: span.topic } : {}) }],
+        messages,
+        state: session.state,
+        config,
+        ...(foldSrc !== null && foldSrc.length > 0
+            ? { fold: { view: foldSrc, config: { ...sessionEffectiveConfig(session, config), egressPlaneOn: true } } }
+            : {}),
+    });
+    const r = res.result;
+    if (r.blocksCreated === 0) {
+        log("info", `[acp-passive] session=${session.id} fold ${span.startRef}-${span.endRef} -> 0 blocks (${r.errors.join("; ") || r.warnings.join(" ") || "nothing left to fold"})`);
+        return { ok: false, detail: "no blocks created" };
+    }
+    // 3. Commit. egress-authority: bookEgressCompressFold is the sole committer
+    //    (record-before-commit, #9725); otherwise commit the returned state.
+    if (session.metadata.egressAuthority === true) {
+        bookEgressCompressFold({
+            session,
+            foldSrc,
+            fold: res.fold,
+            receiptText: `[passive compress] folded ${span.startRef}-${span.endRef} into ${r.blocksCreated} block(s), ${r.tokensCompressed} token(s) reclaimed.`,
+            unbookedState: res.state,
+        });
+    } else {
+        session.state = res.state;
+    }
+    markDirty(session);
+    log("info", `[acp-passive] session=${session.id} folded ${span.startRef}-${span.endRef} -> ${r.blocksCreated} block(s), ${r.tokensCompressed} token(s) reclaimed`);
+    return { ok: true };
+}

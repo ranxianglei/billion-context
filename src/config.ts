@@ -674,6 +674,13 @@ export type CompressSettings = {
      *  enabled at some level. Deepest-wins like every other scalar field. */
     rules?: boolean;
 
+    /** Passive compression (#9768): when enabled, the host compresses on the
+     *  model's behalf once a nudge fires — the system calls `compress` itself
+     *  (the same model generates the summary via a side request) instead of
+     *  injecting a directive and waiting for the model to call the tool. Off
+     *  unless explicitly enabled. Deepest-wins like every other scalar field. */
+    passiveCompress?: boolean;
+
     /** [#651] Drop oversized reasoning (thinking) from closed-turn `compress`
      *  tool calls at request time (src/reasoning-drop.ts, aligned with
      *  billion-context-pi #336/#339 and opencode-acp #377). Compress turns
@@ -2672,7 +2679,7 @@ const COMPRESS_SETTING_FIELDS = new Set([
     "cacheLedgerLinesMax", "foldMaxOrder", "foldFastResendDelta",
     "outputHeadroomMaxPct", "tiers", "protectedLatestTools", "protectedTools",
     "neverPreserveRecentTools", "preserveRecentTools",
-    "visibilityMarkers", "messageTimestamps", "rules", "injectTool", "injectNudge",
+    "visibilityMarkers", "messageTimestamps", "rules", "passiveCompress", "injectTool", "injectNudge",
     "acknowledgePromptsRisk", "absorb", "blockOps", "search",
     "prompts", "promptPack", "reasoningGuard", "outputSteering", "priceProfile",
     "reconcile", "streamSummary", "externalSummary",
@@ -3625,6 +3632,10 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     if ("rules" in obj) {
         if (typeof obj.rules !== "boolean") ok = false;
         else out.rules = obj.rules;
+    }
+    if ("passiveCompress" in obj) {
+        if (typeof obj.passiveCompress !== "boolean") ok = false;
+        else out.passiveCompress = obj.passiveCompress;
     }
     // Injection toggles are file-level fields (FileConfig.compress) honored by
     // loadOptions via `=== false`; the web UI shows them from the raw file
