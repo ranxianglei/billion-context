@@ -1,6 +1,6 @@
 # 模块：自更新与安装车道（`src/update.ts` + 车道模块）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [update.md](./update.md) · 截至 2026-11-08，master
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [update.md](./update.md) · 截至 2026-12-31，master
 
 ![自更新模块](./assets/update.zh-CN.svg)
 （位图备选：[update.zh-CN.png](./assets/update.zh-CN.png)）

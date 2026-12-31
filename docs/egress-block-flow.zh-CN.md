@@ -9,6 +9,8 @@
 | `egress_block_flow` | 追加式块正史（I/U/D 行） | `(session_id, op_seq)` |
 | `egress_block_state` | 读副本：每块最新快照 | `(session_id, block_id)` |
 
+**块表从不决定模型看到什么**（owner 裁定 2026-12-31）。它们是折叠的生命周期流水账（诞生 / 被取代 / 收割），也是被覆盖原文全文的存放处（供按需 `decompress` 取用）。模型读的服务视图是 `egress_state`——一条被压缩掉、已不在 `egress_state` 里的消息，模型就看不到它，对模型而言就是丢了，哪怕 `egress_flow` 仍记着它的行、块表仍存着它的全文。**记载 ≠ 没丢。**
+
 **双时钟**（owner 裁定 2026-11-24——原“共享时钟”设计被否：折叠轮的块行在 SAVE 时落盘，晚于同轮的消息行，下一条消息会从“最后一条 flow 行 +2”处开始，导致每次 egress 读的 `op_seq === prevSeq + 1` 稠密校验全部报错）：
 
 - 块表**自己发号**：`egress_block_flow.op_seq` 在表内稠密，从 `MAX(egress_block_flow) + 1` 发出。块表内部怎么压缩、变换、重编号都是自成体系，不碰 flow 的号池。
@@ -33,11 +35,14 @@
   "active": true,
   "reaped": false,
   "one": "{\"text\":\"...\",\"count\":3}",
-  "full": "{\"text\":\"...\",\"count\":5}"
+  "full": "{\"text\":\"...\",\"count\":5}",
+  "compressResult": { "code": "applied", "blocksCreated": 1, "tokensCompressed": 120, "toolCallId": "call_abc", "reason": null, "at": 1735286400000 }
 }
 ```
 
 自包含字节（D2）：两表中零 content-CAS 引用。
+
+`compressResult`（#9570）是该次折叠的机器可读判定——`{code: applied|partial|refused, blocksCreated, tokensCompressed, toolCallId?, reason?, at}`——**只在出生块**上携带；作为出生事实跨 turn pickup 结转、永不重盖。成功/失败是**表读取**，绝非收据文本匹配。
 
 覆盖是内核的多区间 rid 证明（#9120）：`coveredRanges` 每段连续覆盖携带一个 `{start, end}` rid 区间——折叠范围内的保护消息或被宿主删除的段落保持为「洞」，绝不被吞并。`[]` = 折叠无法证明其覆盖（内核的诚实缺口）。携带已退役 `startMsgid`/`startSeq`/`endMsgid`/`endSeq` 形态的 pre-#9120 行在读取时升为单元素数组；`0/0` 行读作 `[]`。
 
@@ -52,7 +57,7 @@
 对 egress-on 会话：
 - `maybeCutForkBaseAsync` / `createReplica` 跳过（不建 fork_base/replica/auto 行）。
 - Admin `POST /__bili/replicas` 对 egress-on 父会话走点 fork：`201 {ok, pointFork, sessionId, opSeq, restoredFrom}` —— 生成一个全新的独立子会话（父会话永不被改，子会话是快照而非活别名）。egress-off 父保留 checkpoint 行为；低于高水位的 `opSeq` 被拒绝（400），因为它需要点位重构物化器（后续项）。
-- `persistForkSession` / `cloneSessionRows` 使用 `egressPointFork`（四张表 `egress_state`、`egress_flow`、`egress_block_state`、`egress_block_flow`）。fork-to-now 直接拷贝全部四表（SQL `INSERT…SELECT`）。真点位 fork（#9302）按**前缀 rid 成员**切断消息账本——子会话的 `egress_flow` 按视图顺序重建（每个前缀行一个新 I op，经 `LAG` 重锚，`op_seq` 经 `ROW_NUMBER` 致密），`egress_state` 由重放该 flow 重新生成；块行按 `flow_op_seq <= <前缀 I 行的 op_seq>` 切断（指向 flow 时钟的指针，**而非**块表自己的 `op_seq`——按块表时钟过滤会把两个无关时钟对齐），随后 `egress_block_state` 由已拷块 flow 重放。
+- `persistForkSession` / `cloneSessionRows` 使用 `egressPointFork`（四张表 `egress_state`、`egress_flow`、`egress_block_state`、`egress_block_flow`）。fork-to-now 直接拷贝全部四表（SQL `INSERT…SELECT`）。真点位 fork（#9355）在单一 **op_seq 水位线**处切断消息账本：客户端 `forkPoint{rid,time}` 锚点由服务端解析成单一 op_seq `W`（`egressResolveForkOpSeq`），子会话的 `egress_flow` 是父会话自己的 `I`/`U`/`D` op 在 `op_seq <= W` 处的**逐字**拷贝（保留父 op_seq、不重发号），`egress_state` 由重放该 flow 重新生成，块行按 `flow_op_seq <= W` 切断（指向 flow 时钟的指针，**而非**块表自己的 `op_seq`——按块表时钟过滤会把两个无关的时钟对齐），随后 `egress_block_state` 由已拷块 flow 重放——无 `LAG` 重锚、无 `ROW_NUMBER` 致密、无二代块重映射。
 
 ## kstate 裁剪（D4）
 

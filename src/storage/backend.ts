@@ -78,10 +78,10 @@ export interface StorageBackend {
      *  by default; historian callers (export/diagnostics) opt in via
      *  `includeRetired`. Every row carries `retiredAt` (null = live). */
     getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]>;
-    /** #8453: egress-only sessions keep their conversation in the op log
-     *  (egress_flow), not the legacy `messages` table — KDD #25 leaves the
+    /** #8453: egress-only sessions keep their conversation in the egress
+     *  tables (the flow ledger + the state view), not the legacy `messages` table — KDD #25 leaves the
      *  table absent, so getMessages returns [] for them. This materializes the
-     *  core messages from the op log (the same rebuild the wire lanes serve)
+     *  core messages from the materialized state view (the same rebuild the wire lanes serve)
      *  for historian readers (export). null when the session has no egress log
      *  or it cannot rebuild. sqlite-only — mysql never carries egress tables,
      *  so it leaves this unset and callers fall through to empty. */

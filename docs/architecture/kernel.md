@@ -1,6 +1,6 @@
 # Module: compression kernel (`kernel/` — acp-kernel, in-repo)
 
-> Part of the [architecture hub](../architecture.md) · 中文: [kernel.zh-CN.md](./kernel.zh-CN.md) · as of 2026-11-08, master, kernel v0.0.184
+> Part of the [architecture hub](../architecture.md) · 中文: [kernel.zh-CN.md](./kernel.zh-CN.md) · as of 2026-12-31, master, kernel v0.0.254
 
 ![Compression kernel module](./assets/kernel.en.svg)
 (bitmap fallback: [kernel.en.png](./assets/kernel.en.png))

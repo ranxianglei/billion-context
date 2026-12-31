@@ -292,5 +292,4 @@ ACP_TEST_EG_BENCH=1 node --import tsx --test tests/egress-bench.test.ts
   a deliberate storage-path change, with justification in the PR (same discipline as the
   wire-contract goldens).
 - A regression back to a full-table ingest path (the pre-#7474 shape: O(total ledger) reads)
-  goes red well before a real 100k session would. The deep-dive 100k growing matrix lives in
-  the PR #6785 doc §6 (docs/pr-6785-unified-storage-and-flows.md).
+  goes red well before a real 100k session would. The deep-dive 100k growing matrix was documented in the (now-retired) PR #6785 walkthrough.

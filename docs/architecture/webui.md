@@ -1,6 +1,6 @@
 # Module: web panel & admin surface (`src/web` + `src/server/admin.ts`)
 
-> Part of the [architecture hub](../architecture.md) · 中文: [webui.zh-CN.md](./webui.zh-CN.md) · as of 2026-11-08, master
+> Part of the [architecture hub](../architecture.md) · 中文: [webui.zh-CN.md](./webui.zh-CN.md) · as of 2026-12-31, master
 
 ![Web panel module](./assets/webui.en.svg)
 (bitmap fallback: [webui.en.png](./assets/webui.en.png))

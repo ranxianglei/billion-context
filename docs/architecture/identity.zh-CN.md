@@ -1,6 +1,6 @@
 # 模块：会话与消息身份
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [identity.md](./identity.md) · 截至 2026-11-08，master
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [identity.md](./identity.md) · 截至 2026-12-31，master
 
 ![会话与消息身份模块](./assets/identity.zh-CN.svg)
 （位图备选：[identity.zh-CN.png](./assets/identity.zh-CN.png)）
@@ -23,10 +23,12 @@
 
 **服务端渲染（D-lane，#3756）。** 对绑定了可读统一存储的会话，出站**前缀**由服务端正史行渲染——行 `seq` 就是消息身份，签名/hash 只做链回溯兜底；尾巴保持客户端逐字以稳住前缀缓存。观察（`reconcileFoldCoverage`）与渲染刻意分离。
 
+**egress 平面身份（默认开，2026-12-09）。** 对 egress-on 会话，消息身份是 `egress_flow` 账本的服务端签发 `rid`（`MAX(rid)+1`、append-only）——宿主 msgid 已从绑定退役（#9013），绑定只按 rid。匿名 / stage-0 身份账本是 `l1_world`（sess_raw → ledger_id，#5874/#7064）。而模型看到的出站视图是物化的 `egress_state`——state 表决定模型知道什么、不知道什么（owner 裁定 2026-12-31）；flow 是它背后的 append-only 账本（历史、rid 发号、重建来源），所以「flow 还记着某行」绝不等于「模型还能看到它」。
+
 ## 关键入口
 
 `src/session-id.ts`（会话键 + persona 分叉） · `src/prefix-affinity.ts`（匿名解析） · `src/server/snapshot-render.ts`（D-lane） · `src/fold-reconcile.ts`（reconcile 阶梯） · `src/agent/incremental-client.ts`（msgid 信封）
 
 ## 相关
 
-[MESSAGE-IDENTITY](../message-identity.zh-CN.md) · [SESSION-IDENTITY](../session-identity.zh-CN.md) · [identity-channels](../identity-channels.zh-CN.md) · [msgid-infrastructure](../msgid-infrastructure.zh-CN.md) · [session-identity-resolution](../session-identity-resolution.zh-CN.md) · [storage](./storage.zh-CN.md)
+[egress-identity](../egress-identity.zh-CN.md)（现行，eg 模式）· [MESSAGE-IDENTITY](../old/message-identity.zh-CN.md) · [SESSION-IDENTITY](../old/session-identity.zh-CN.md) · [identity-channels](../old/identity-channels.zh-CN.md) · [msgid-infrastructure](../old/msgid-infrastructure.zh-CN.md) · [session-identity-resolution](../old/session-identity-resolution.zh-CN.md) · [storage](./storage.zh-CN.md)

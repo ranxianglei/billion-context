@@ -7,7 +7,7 @@
 > `append`), every attach path (envelope / legacy stamp / plain proxy), every
 > wired client, and the failure / recovery / fold / proxy scenarios. The wire
 > contract itself is normative in [`envelope-client-spec.md`](./envelope-client-spec.md)
-> and [`egress-plane.md`](./egress-plane.md); this page is the **test surface** —
+> and [`egress-plane.md`](../egress-plane.md); this page is the **test surface** —
 > what must be proven, by which test, on which lane, for which client.
 >
 > Anchored to the rid-anchor work: issue #8716, PR #8718 (`Closes #8716`),

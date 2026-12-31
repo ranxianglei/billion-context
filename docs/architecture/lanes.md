@@ -1,6 +1,6 @@
 # Module: host lanes (`src/agent` + `src/server/lane-decisions.ts`)
 
-> Part of the [architecture hub](../architecture.md) · 中文: [lanes.zh-CN.md](./lanes.zh-CN.md) · as of 2026-11-08, master
+> Part of the [architecture hub](../architecture.md) · 中文: [lanes.zh-CN.md](./lanes.zh-CN.md) · as of 2026-12-31, master
 
 ![Host lanes module](./assets/lanes.en.svg)
 (bitmap fallback: [lanes.en.png](./assets/lanes.en.png))
@@ -23,9 +23,9 @@ This module answers three questions per request: who carried it in (which host, 
 
 **Identity & attribution.** The session id comes from the request header verbatim (native stable ids preferred, #280). Anonymous traffic resolves via prefix affinity (`pfa-*`, first-writer provenance #2879, simhash chain #2265). The dsh persona fingerprint is an EVIDENCE PERMITLIST (#1104/#2156): only hosts proven to reuse one id across personas fork onto `|sub:<fp>` sessions; the first system seen under an id anchors the raw key, side requests never claim it (#2156/#2160). Broken-injection state is visible via `/__bili/status` `attribution` (#3581).
 
-**The resolver.** `lane-decisions.ts` matches request shape × session sticky binding (+ one planned row for the #5643 foundation lane, negative+positive pair) and picks: incremental plugin-turn lane / v5 watermark / D-lane snapshot render / legacy full-resend.
+**The resolver.** `lane-decisions.ts` matches request shape × session sticky binding and resolves the per-lane compress / nudge / billing decisions (egress-aware, #5527×#9633). With the egress plane **default-on** (owner ruling 2026-12-09), inbound is handled by the egress-plane incremental probe (#8966) — the prefix seeds from the ledger and only the delta tail decodes, with the legacy full-parse retired on the plane (#9633) — and outbound is served from the egress state view. The pre-plane lanes (legacy full-resend, incremental plugin-turn, D-lane snapshot render) remain as the fallback for plane-off / degrade; the v5 watermark fastpath is retired (#9435).
 
-**Processing lanes.** See the [fastpaths module](./fastpaths.md) for the three fast lanes; legacy full-resend is the default for every shape and the fallback safety net for all of them.
+**Processing lanes.** See the [fastpaths module](./fastpaths.md) for the fast lanes and degrade fallbacks. With the egress plane default-on, every turn is recorded through the egress seam (`recordEgressLaneTurn`) and served from the egress state view — the state table decides what the model sees (owner ruling 2026-12-31).
 
 ## Key entries
 
@@ -33,4 +33,4 @@ This module answers three questions per request: who carried it in (which host, 
 
 ## Related
 
-[fastpaths](./fastpaths.md) · [identity](./identity.md) · [pipeline](./pipeline.md) · [identity-channels](../identity-channels.md) · [msgid-infrastructure](../msgid-infrastructure.md)
+[fastpaths](./fastpaths.md) · [identity](./identity.md) · [pipeline](./pipeline.md) · [identity-channels](../old/identity-channels.md) · [msgid-infrastructure](../old/msgid-infrastructure.md)
