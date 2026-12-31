@@ -214,3 +214,38 @@ test("a raw range after an active carrier (fresh only) is kept (#9800 carrier ha
   assert.equal(result.ranges[0].startRef, "m00005");
   assert.equal(result.ranges[0].endRef, "m00006");
 });
+
+// #9800 (reversed-endpoint review): the plan guards compare ref intervals as
+// [rStart, rEnd]. A REVERSED range (startRef > endRef) makes that interval empty,
+// so a carrier slips past the guard — but the executor's resolveBoundaries swaps
+// reversed refs and folds the carrier anyway. The plan must normalize endpoint
+// order before the block-overlap / carrier-coverage checks.
+test("a reversed range covering an active carrier is excluded (#9800 reversed endpoints)", () => {
+  // Same fixture as the carrier-half test: blk1 spans m00001..m00002, its carrier
+  // exchange (tc1) is m00003/m00004, m00005..m00006 are fresh.
+  const messages: CoreMessage[] = [
+    textMsg("a1", "block"), // m00001
+    textMsg("a2", "block"), // m00002
+    { id: "carrierCall", role: "assistant", contentType: "tool-call", text: "the summary", toolCallId: "tc1" }, // m00003
+    { id: "carrierResult", role: "tool", contentType: "tool-result", text: "ok", toolCallId: "tc1" }, // m00004
+    textMsg("c1", "fresh"), // m00005
+    textMsg("c2", "fresh"), // m00006
+  ];
+  const blocks: CompressionBlock[] = [
+    { ...block("blk1", 1, ["a1", "a2"], "m00001", "m00002"), compressCallId: "tc1" },
+  ];
+  const state = stateWith(messages, blocks);
+  // Reversed range m00006..m00003 (startRef > endRef). Normalized it covers
+  // [m00003, m00006] — includes the carrier (m00003/m00004) and does NOT overlap
+  // the block span (m00001..m00002), so only the (normalized) carrier check can
+  // catch it. Pre-fix the empty [6,3] interval let it through and the executor
+  // folded the carrier (summary lost from the egress flow table).
+  const result = plan.plan({
+    candidates: [{ startRef: "m00006", endRef: "m00003" }],
+    candidateProtectedRefs: new Set<string>(),
+    messages,
+    state,
+    config: defaultConfig(),
+  });
+  assert.equal(result.ranges.length, 0, "reversed range covering an active carrier must be excluded");
+});

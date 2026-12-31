@@ -112,9 +112,14 @@ function messageRefNumber(ref: string): number | null {
  * them even when a model submits an overlapping range directly.
  */
 function consumesActiveBlock(state: CompressionState, range: PlanRange): boolean {
-  const rStart = messageRefNumber(range.startRef);
-  const rEnd = messageRefNumber(range.endRef);
-  if (rStart === null || rEnd === null) return false; // block-id range: distillation
+  const rStartRaw = messageRefNumber(range.startRef);
+  const rEndRaw = messageRefNumber(range.endRef);
+  if (rStartRaw === null || rEndRaw === null) return false; // block-id range: distillation
+  // #9800: the executor normalizes reversed refs (resolveBoundaries swaps them), so
+  // the overlap check must too — a reversed range covers the same span as its
+  // forward form, and comparing raw endpoints would make the span test vacuous.
+  const rStart = Math.min(rStartRaw, rEndRaw);
+  const rEnd = Math.max(rStartRaw, rEndRaw);
   const blocks = state.blocks ?? [];
   for (const b of blocks) {
     if (!b.active || b.startRef === undefined || b.endRef === undefined) continue;
@@ -222,17 +227,24 @@ export class DefaultPlanStrategy implements PlanStrategy {
     // this is the plan-stage backstop for model-submitted ranges.
     const carrierRefs = collectActiveCarrierRefs(state, messages);
     const ranges = candidates.filter((range) => {
-      const rStart = messageRefNumber(range.startRef);
-      const rEnd = messageRefNumber(range.endRef);
+      const rStartRaw = messageRefNumber(range.startRef);
+      const rEndRaw = messageRefNumber(range.endRef);
       // #9800 F2: classify endpoints before applying guards. Mixed message/block
       // endpoints are ambiguous — the executor resolves the block endpoint to an
       // index span that can consume an active block or cover a carrier without
       // either endpoint matching a block's recorded span — so reject rather than
       // silently exempt. Both non-message = block-boundary distillation (exempt);
       // both message = raw fold (block-overlap + carrier guards below).
-      if ((rStart === null) !== (rEnd === null)) return false; // mixed → reject
-      if (rStart === null || rEnd === null) return true; // both block refs: distillation
+      if ((rStartRaw === null) !== (rEndRaw === null)) return false; // mixed → reject
+      if (rStartRaw === null || rEndRaw === null) return true; // both block refs: distillation
       if (consumesActiveBlock(state, range)) return false;
+      // #9800: normalize reversed endpoint order. The executor's resolveBoundaries
+      // swaps reversed refs (m00010..m00002 folds the same span as m00002..m00010),
+      // so the carrier-coverage check must compare against the normalized span —
+      // otherwise a reversed range makes the [rStart,rEnd] interval empty and slips
+      // past the guard (the carrier sits inside the span the executor will fold).
+      const rStart = Math.min(rStartRaw, rEndRaw);
+      const rEnd = Math.max(rStartRaw, rEndRaw);
       for (const carrierRef of carrierRefs) {
         if (carrierRef >= rStart && carrierRef <= rEnd) return false;
       }
