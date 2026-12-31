@@ -17,6 +17,8 @@
 
 ## 工作机制
 
+**DSH 离线恢复（可选，不经过请求路由）。** 独立入口 `billion-context/dsh-compress` 取得空闲会话的维护锁，先确认原始日志已保存，再按当前上下文顺序而非日志序号组合完整的助手步骤。替换后每段至少应节省 512 个估算 token，且占用不超过原来的 65%。命令一次性追加 `compact-checkpoint` 替换记录和／或 `image/offload` 决定，再次保存并按计划核对结果。它不发起模型对话，也不写代理压缩块。下次普通请求仍可能触发现有的宿主检查点重建机制。详见[用法与取舍](../clients.zh-CN.md#dsh-offline-recovery)。
+
 **宿主插件（按宿主）。** dsh shim（divert anthropic-wire 回合；openai 形保持全量重发——#3433） · pi entry-walker（omp 复用同一批 entry） · opencode V1/V2 transform 钩子 · codex Responses-over-WebSocket · claude hook（lane token，#5095） · kimi / zcode 原生 TOML 车道 · workbuddy 配置文件车道（纯 wire，#7456）。每个宿主车道都有 `-native` 启动闸门；`native-intercept.ts` 把宿主 fetch 流量带归因头路由到代理。
 
 **Pi Anthropic 兼容。** 对经 bili 路由的 Anthropic Messages 模型，Pi 插件在会话开始、模型选择和每回合开始前（原生启动完成后）通过宿主模型 API 设置会话级 `compat.supportsMessageThreads=false`。保留其他兼容设置与当前 thinking 等级，不重写共享模型目录或用户配置。Pi 发送全量请求，bili 仍执行正常压缩与工具流水线。原生 thread 增量在此不安全：Pi 计算历史指纹后，bili 传输层才改写历史。这是兼容协商，并非压缩前移实现。OMP 保留已有独立协商；未路由模型与插件关闭状态不变。恢复原生 threads 需要在宿主计算完整请求指纹之前完成压缩。兼容覆盖保留在已选会话模型上，直到下一次选择替换它；关闭路由不会反向修改该快照。若其他监听器选择了不同模型，进行中的兼容协商不会向该模型恢复 thinking 等级。

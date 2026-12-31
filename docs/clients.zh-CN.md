@@ -7,6 +7,22 @@
 
 ## dsh(deepseek-harness)
 
+<a id="dsh-offline-recovery"></a>
+
+**可选的离线恢复命令 `/compress`。** 模型无法回复时，可在会话空闲后直接缩短 DSH 后续发送的历史，无需调用模型或代理。它不是模型侧的 `compress` 工具，也不是 `/compact`。**这会持久改变 DSH 后续回放的内容**，只适用于愿意用有损摘录代替完整上下文的情况，不保证下次请求一定能放进模型窗口。
+
+默认插件和启动器都不注册该命令。若当前 profile 已安装导出 `billion-context/dsh-compress` 的版本，在该 profile 的 `cordis.patch.yml` 列表中追加以下条目并重新加载。不要同时挂载两个 `/compress`。该入口面向 DSH 0.3.0-rc.2、会话格式 4，需要命令服务、会话存储、token 计量、维护锁和图片转存投影。
+
+```yaml
+- insert:
+    - id: bili-command-compress
+      name: billion-context/dsh-compress
+```
+
+先停止回复或等它结束，在目标会话单独输入 `/compress`。命令保留用户、系统和开发者消息、已有检查点、最近两个助手步骤及至少最后四条上下文记录。较早的完整步骤可替换为工具使用情况、报错位置和助手发言摘录，不做语义总结，也不把工具输出、参数或推理内容写进摘录。旧工具图片可从后续请求中省去，保留所有用户图片和最近十张工具图片。原事件仍在 DSH 日志中；若有 `session_event_read` 工具，可用摘录中的 DSH 事件序号查回，不是按 bili 块号查回。
+
+回执显示的是宿主估算，不是上游用量。只转存图片时估算值可能不变。日志保留附件引用，能否打开原图取决于 DSH 附件库里是否还有对应文件。若写入结果未能确认，先检查会话，不要直接重试。下次请求可能触发代理按新历史重建状态。移除该条目能停用命令，但**不会撤销**已经保存的检查点或图片转存。
+
 两条通道，同一个插件(#941):
 
 - **启动器:** `bili dsh` 经 `--patch` overlay(`~/.dsh-bili/.bili-acp.patch.yml`)注入完整原生插件 —— 每个 profile 启动即注册 bili 工具，模型请求盖 `x-bili-plugin` + dsh 会话 id(plugin 模式)，`/acp` 会话绑定。同一份 patch 同时禁用 dsh 原生自动压缩(宿主平面 `compaction-basic` → `auto: false`,web profile 的 preset 实例由 #3354 加载期 overlay 关闭);非 web profile 下手动 `/compact` 仍可用。
