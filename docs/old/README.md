@@ -15,4 +15,13 @@ On the **egress plane**, `rid` replaces msgid as the log-row address (#9013) and
 | [client-session-id-survey.md](./client-session-id-survey.md) / [中文](./client-session-id-survey.zh-CN.md) | source-verified survey of upstream agents: who sends a session id, reuse semantics, shared-id streams |
 | [msgid-protocol-convergence.md](./msgid-protocol-convergence.md) / [中文](./msgid-protocol-convergence.zh-CN.md) | the #8279 convergence ruling (steps 2/3/4 — deleting the legacy carriers — deferred) |
 
+## Retired wire protocol (superseded — do not implement against)
+
+These document the `x_bili_env` envelope wire that **#8994 retired**. The envelope field, the minimal-body swap, the create/append/base handshake and the client ack state machine are all gone. The current client contract is the stateless `<bili-anchor>` cut applied by `src/agent/envelope-attach.ts` (see [../incremental-model.md](../incremental-model.md)); the server still stamps the `x-bili-ack` header, but the ack state machine this spec describes is not.
+
+| Doc | What it covers |
+|---|---|
+| [envelope-client-spec.md](./envelope-client-spec.md) | the `x_bili_env` envelope wire contract (create/append/base handshake, client ack state machine) — **retired by #8994**; kept as a historical record, do NOT implement against it |
+| [envelope-test-plan.md](./envelope-test-plan.md) | the working test plan for the retired envelope wire (2026-12-15); the envelope half is dead with the wire, the incremental half is superseded by [../incremental-model.md](../incremental-model.md) + `tests/issue8994-incremental-client.test.ts` |
+
 **Linking:** docs here cross-reference each other by bare filename (they are siblings). Links from here to a *live* doc need `../` (e.g. `../egress-plane.md`); links from a live doc into here need `old/`.
