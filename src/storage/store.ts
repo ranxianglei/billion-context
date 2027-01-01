@@ -33,6 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
+    egressFlowFoldWitness,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3241,6 +3242,53 @@ export class UnifiedStore {
             .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
             .get(sessionId, rid) as { msgid: string | null } | undefined;
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
+    }
+
+    /** #9963 (治本): resolve a message number RETIRED by a compress fold to
+     *  the rid of the fold's LIVE summary carrier, from the append-only
+     *  egress_flow record (the rid's birth I row + the parking D op) plus the
+     *  block's declared coverage.
+     *
+     *  Why the flow and not the state view: the state view is the fold's
+     *  OUTPUT (the folded rows are physically gone from it by design), so a
+     *  client anchor naming a folded rid is "not a live row" forever. The
+     *  flow is append-only and keeps the birth — that is the record the
+     *  issue asks the serve path to reconcile against ("这里永远认识 254").
+     *
+     *  Chain walk: the carrier itself may have been retired by a LATER fold
+     *  (a re-fold consumes an earlier carrier). Then the walk continues from
+     *  the carrier's own birth rid. A visited set bounds it (a cyclic ledger
+     *  resolves to null — loud upstream, never an infinite loop).
+     *
+     *  Coverage corroboration: the flow proves the rid was ISSUED and RETIRED;
+     *  the block's coveredRanges / effectiveMessageIds prove the carrier
+     *  REPLACES it (not merely follows it). Without that second proof a
+     *  non-fold deleter (orphan sweep, emergency truncation) would be mapped
+     *  onto unrelated later content — the silent wrong-answer shape rule 0
+     *  forbids. null = unresolved; the caller keeps its hard fault. */
+    egressFoldCarrierByRetiredRid(sessionId: string, rid: number): number | null {
+        let current = rid;
+        const visited = new Set<number>();
+        while (!visited.has(current)) {
+            visited.add(current);
+            const witness = egressFlowFoldWitness(this.db, sessionId, current);
+            if (witness === null) return null;
+            const blockId = witness.carrierMsgid.slice("acp_summary_".length);
+            const block = this.egressBlockView(sessionId).get(blockId);
+            if (block === undefined) return null;
+            const coveredRanges = block.coveredRanges ?? [];
+            const covered = coveredRanges.some((r) => current >= r.start && current <= r.end)
+                || block.effectiveMessageIds?.includes(`r${current}`) === true
+                || (witness.birthMsgid !== "" && block.effectiveMessageIds?.includes(witness.birthMsgid) === true);
+            if (!covered) return null;
+            const live = this.db
+                .prepare("SELECT rid FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY pos DESC LIMIT 1")
+                .get(sessionId, witness.carrierMsgid) as { rid?: number } | undefined;
+            if (typeof live?.rid === "number" && live.rid >= 1) return live.rid;
+            // The carrier row itself is not live — a LATER fold retired it.
+            current = witness.carrierRid;
+        }
+        return null;
     }
 
     /** #7398: delete the session's egress op-log rows (state AND flow AND

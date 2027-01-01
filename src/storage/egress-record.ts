@@ -388,6 +388,18 @@ export interface EgressOpLogStore {
      *  live view only (a retired rid then re-anchors — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
+    /** #9963 (治本): resolve a message number a compress fold RETIRED to the
+     *  rid of the fold's LIVE summary carrier — walked over the append-only
+     *  egress_flow record (birth I row + retiring D op + the fold's carrier
+     *  I row), not over the live state view, which by design no longer holds
+     *  the folded row. Follows carrier chains (a later fold may retire an
+     *  earlier carrier) with a cycle guard. Returns null when the rid was
+     *  never issued, is still live, was retired without a replacement, or the
+     *  block's declared coverage does not bind the carrier to it — the caller
+     *  keeps its loud fault (rule 0: never a silent re-anchor). Optional: a
+     *  shim without it keeps the live-view-only behavior (a retired rid then
+     *  hard-fails, never a false resolution). */
+    egressFoldCarrierByRetiredRid?(sessionId: string, rid: number): number | null;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */

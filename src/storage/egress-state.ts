@@ -1525,6 +1525,69 @@ export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rid
     return out;
 }
 
+/** #9963 (治本): the FLOW-TABLE witness of one message number — the
+ *  append-only record that knows every rid the session ever issued,
+ *  including the ones a compress fold has since retired from the live
+ *  state view.
+ *
+ *  The walk stays inside the flow's OWN alphabet (never the block ledger's
+ *  declaration — #9120 coveredRanges is a kernel claim, the flow is the
+ *  physical record):
+ *    I(rid)             the birth — the rid WAS issued (#9013: the rid is
+ *                       the sole address; a retired res row may carry an
+ *                       empty msgid, so the msgid channel cannot stand in);
+ *    D{start,end}       the retirement — a fold deleted the rid's row;
+ *    I(acp_summary_*)   the replacement — buildFoldDeltaOps emits the D-runs
+ *                       FIRST and the fold's insertions (the carrier) after,
+ *                       in ONE batch, so the first carrier I row after the
+ *                       retiring D op is THAT fold's carrier.
+ *
+ *  Returns null when the rid was never issued, is still live (no D covers
+ *  it), or was retired with no replacement booked (a non-fold delete: the
+ *  caller keeps its loud fault — rule 0, no silent re-anchor onto unrelated
+ *  content). The carrier's declared coverage is corroborated by the caller
+ *  (store.egressFoldCarrierByRetiredRid), never here. */
+export function egressFlowFoldWitness(
+    db: SqliteDatabase,
+    sessionId: string,
+    rid: number,
+): { carrierMsgid: string; carrierRid: number; birthMsgid: string } | null {
+    if (!Number.isSafeInteger(rid) || rid < 1) return null;
+    const birth = db
+        .prepare("SELECT op_seq, msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' ORDER BY op_seq ASC LIMIT 1")
+        .get(sessionId, rid) as { op_seq: number; msgid: string | null } | undefined;
+    if (!birth) return null;
+    const dels = db
+        .prepare("SELECT op_seq, payload FROM egress_flow WHERE session_id = ? AND row_type = 'D' AND op_seq > ? ORDER BY op_seq ASC")
+        .all(sessionId, birth.op_seq) as unknown as Array<{ op_seq: number; payload: string }>;
+    let retireSeq = -1;
+    for (const d of dels) {
+        let range: { start?: unknown; end?: unknown };
+        try {
+            range = JSON.parse(d.payload) as { start?: unknown; end?: unknown };
+        } catch {
+            // An unparseable D payload cannot prove a retirement — skip it and
+            // keep scanning; a genuinely retired rid with no covering D falls
+            // through to null (loud upstream), never a guess.
+            continue;
+        }
+        if (typeof range.start === "number" && typeof range.end === "number" && rid >= range.start && rid <= range.end) {
+            retireSeq = d.op_seq;
+            break;
+        }
+    }
+    if (retireSeq < 0) return null;
+    const carrier = db
+        .prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND op_seq > ? AND msgid LIKE 'acp_summary_%' ORDER BY op_seq ASC LIMIT 1")
+        .get(sessionId, retireSeq) as { rid: number | null; msgid: string } | undefined;
+    if (!carrier || typeof carrier.rid !== "number" || carrier.rid < 1 || typeof carrier.msgid !== "string") return null;
+    return {
+        carrierMsgid: carrier.msgid,
+        carrierRid: carrier.rid,
+        birthMsgid: typeof birth.msgid === "string" ? birth.msgid : "",
+    };
+}
+
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).
  *  null = no such op (bad seq or unknown row). */
 export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {
