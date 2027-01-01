@@ -1093,6 +1093,25 @@ function parseTailElements(body: IncrBodySource, spans: readonly RawSpan[], arra
     }
 }
 
+/** #9929: decode the probe hit's FULL conversation array — no full-body
+ *  parse, no ledger access. Reassembles from the spans the probe already
+ *  located:
+ *  - threads hit (#9214): the delta messages verbatim (no wire spans exist);
+ *  - otherwise EVERY top-level element — elementSpans covers head + tail
+ *    (bootstrap / anchored / anchor-lost alike), i.e. the whole re-sent
+ *    conversation.
+ *  The #1197 demote veto (handle.ts) is history-scoped, but under a deferred
+ *  parse `parsed` is the synth marker with a NULL conversation array — the
+ *  veto reads nothing and silently fails, demoting a live plugin session
+ *  that re-sends its compression artifacts in HISTORY (#9929). This hands
+ *  that veto the real elements. Returns null when the spans do not decode
+ *  (malformed element, or a discarded streaming prefix — #8991): the caller
+ *  keeps the synth-based behavior rather than guessing. */
+export function incrHitConversationElements(hit: IncrProbeHit): unknown[] | null {
+    if (hit.threads !== undefined) return [...hit.threads.deltaMessages];
+    return parseTailElements(hit.body, hit.elementSpans, hit.arrayKey);
+}
+
 /** Convert a decoded tail array into core messages for the protocol. The tail
  *  must carry NO system content (the system rides the seed/ledger); a non-empty
  *  converted systemText means the anchor was mis-placed, so this returns a

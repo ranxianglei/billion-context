@@ -80,7 +80,7 @@ import { piSubagentChannelFallback } from "./pi-subagent-channel.js";
 import { FORCE_TEXT_PROTOCOL } from "./inject.js";
 import { runLane } from "./lane-run.js";
 import { MSG_IDS_BODY_FIELD, elementOfCore, incomingMsgIdsOf, incomingMsgIdsHeader } from "../msgid-pin.js";
-import { probeIncrResend, isInternalFallbackLane, type IncrProbeHit } from "./egress-incremental.js";
+import { probeIncrResend, isInternalFallbackLane, incrHitConversationElements, type IncrProbeHit } from "./egress-incremental.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareGoogleCountTokens, prepareResponsesCompact } from "./lane-converters.js";
@@ -356,6 +356,23 @@ function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
     if (typeof v === "string") return v.length > 0;
     if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
     return false;
+}
+/** #9929: the #1197 history-artifact veto over a DEFERRED body. Under the
+ *  eg-plane incremental probe `parsed` is the synth marker (conversation
+ *  array = null), so the history-scoped detectAcpArtifacts reads NOTHING and
+ *  the veto silently fails — a live plugin session that re-sends its
+ *  compression artifacts in HISTORY gets demoted as a side request and never
+ *  compressed. Reassemble the re-sent conversation from the probe's located
+ *  element spans (incrHitConversationElements — no full-body parse) and run
+ *  the SAME detector over it. Undecodable spans degrade to "no artifacts":
+ *  the unparseable-body behavior the full-parse path had. */
+function detectAcpArtifactsDeferred(incrHit: IncrProbeHit, bodyBuffer: Buffer): "tags" | "tool-history" | null {
+    const elements = incrHitConversationElements(incrHit);
+    if (elements === null) return null;
+    // The synth-shaped object keeps detectAcpArtifacts on its parsed branch —
+    // the whole-buffer fallback fires only for a non-object `parsed`, so
+    // `bodyBuffer` is inert here.
+    return detectAcpArtifacts(bodyBuffer, { [incrHit.arrayKey]: elements });
 }
 async function handleRequest(
     req: http.IncomingMessage,
@@ -3096,11 +3113,19 @@ async function handleRequest(
         const requestAgent = pluginRequestAgentHeader(req.headers);
         // #2170 measure 1: the gate conjuncts live in side-request.ts as the
         // pure, truth-table-tested demoteGate(); the two request-body effects
-        // stay here and stay lazy — detectAcpArtifacts only runs when the cheap
+        // stay here and stay lazy — the artifact scan only runs when the cheap
         // gate holds, the strip only when the artifact scan came back clean.
         // Explicit main intent and a verified public-fork prefix each veto heuristic demotion.
+        // #9929: under the eg-plane deferred parse `parsed` is the synth marker
+        // (conversation array = null) — the history-scoped artifact scan would
+        // read NOTHING and the #1197 veto would silently fail, demoting the very
+        // live session it protects. Scan the probe's located element spans
+        // instead: detectAcpArtifactsDeferred reassembles the re-sent
+        // conversation from the spans without a full-body parse.
         const demotedSide = demoteGate({ countTokens, responsesCompact, protocol, pluginMode, requestAgent, wsLaneEnvelope, publicForkPrefix })
-            && detectAcpArtifacts(bodyBuffer, parsed) === null
+            && (bodyParseDeferred && incrHit !== undefined
+                ? detectAcpArtifactsDeferred(incrHit, bodyBuffer) === null
+                : detectAcpArtifacts(bodyBuffer, parsed) === null)
             && stripLeakedBiliTools(parsed);
         // #2500: Claude Code's WebSearch sub-request is a host-internal utility
         // call under the MAIN session id (single message, every tool a
