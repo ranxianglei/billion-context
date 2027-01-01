@@ -97,7 +97,7 @@ test("default: the #2383 emergency digest regime is OFF — unconvergent extreme
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -204,7 +204,7 @@ test("e2e: extreme-overflow fresh session folds with zero summarization calls; m
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -435,7 +435,7 @@ test("fresh-parallel fold: a new session folds two ranges concurrently, then com
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

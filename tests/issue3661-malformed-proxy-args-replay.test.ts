@@ -128,7 +128,6 @@ async function drain(stream: ReadableStream<Uint8Array>, ctx: ReturnType<typeof 
         { model: "gpt", stream: true },
         { url: "http://mock", headers: {} },
         createOpenaiAdapter({ model: "gpt" }),
-        buildCompressSystemPrompt(),
     )) { /* client-bound chunks not under test */ }
 }
 

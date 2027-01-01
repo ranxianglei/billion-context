@@ -11,7 +11,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { preflightCompress, type PreflightDeps } from "../src/preflight.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "summary ".repeat(20);
 

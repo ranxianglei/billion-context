@@ -151,18 +151,27 @@ test("#8949 kernel refs: unstamped \"\" rows carry no ref; legacy placeholder id
     // The #8797 tripwire on the plane keeps ONLY the h_ arm. An unstamped ""
     // row (the codec's no-identity marker — reachable only when the stamp leg
     // could not run) simply carries no ref this turn instead of being a
-    // violation; a legacy acp_flow id (pre-#8949 stored bytes) is an ordinary
-    // id now — the placeholder arm is retired, not re-armed.
-    const msgs: CoreMessage[] = [
-        { id: "", role: "user", contentType: "text", text: "no identity" },
-        { id: "acp_flow", role: "assistant", contentType: "text", text: "legacy placeholder" },
-    ];
+    // violation. A legacy acp_flow id (pre-#8949 stored bytes) WITHOUT a
+    // ledgerSeq stamp is a hard fault on the plane since #9029 — the kernel no
+    // longer counter-mints its own ref number (in production such a row is
+    // migrated upstream to r<rid> + ledgerSeq before it can reach the kernel;
+    // see egress-record.ts MIGRATION_PLACEHOLDER_ID_RE / isServerIdMigrationU).
     assert.doesNotThrow(() => {
-        const res = assignRefs(msgs, { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true });
-        // The "" row gets no ref (assignRefs skips id-less messages); the
-        // legacy row gets a positional ref — the old failure mode is gone.
-        assert.equal(res.newlyAssigned, 1);
+        const res = assignRefs(
+            [{ id: "", role: "user", contentType: "text", text: "no identity" }] as CoreMessage[],
+            { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true },
+        );
+        // The "" row gets no ref (assignRefs skips id-less messages).
+        assert.equal(res.newlyAssigned, 0);
     });
+    // #9029: the retired legacy placeholder, unstamped, faults on the plane.
+    assert.throws(
+        () => assignRefs(
+            [{ id: "acp_flow", role: "assistant", contentType: "text", text: "legacy placeholder" }] as CoreMessage[],
+            { existing: emptyRefMap(), nextIndex: 1, egressPlaneOn: true },
+        ),
+        /rid-channel identity violation.*without a usable ledgerSeq.*#9029/,
+    );
 
     // The h_ arm stands: a content hash on the plane is still a hard violation.
     assert.throws(

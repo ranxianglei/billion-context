@@ -228,11 +228,10 @@ KEEP VERBATIM — never paraphrase or abbreviate:
 - Report details: comparison numbers plus mechanism, not "X is worse" ("1.76× PPL gap because KV store is static").
 - Decisions with rationale ("chose X over Y because Z"); discovered constraints ("must support Node 22").
 - Exact values: versions, config keys, thresholds, magic numbers.
-- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): "ship it tonight"); without a ref, paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.
 - Overall goal and its evolution, including pivots ("initially: fix X → pivoted to: refactor Y").
 - Purpose behind significant actions (hypothesis, question, goal — not just what was done).
 - Open questions and unresolved TODOs.
-- Open objectives: user-requested work neither completed nor superseded gets a one-line "Open objectives:" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed.
+- Open objectives: user-requested work neither completed nor superseded gets a one-line "Open objectives:" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed. Open-objective STATUS is current (still-open vs completed/superseded) and must be tracked — losing it changes the task itself.
 - Message refs of key anchors (m00420, m00510–m00520) for decompress.
 
 DROP — keep the signal, discard the vessel: verbose logs once the error/result is captured; duplicate reads; consumed exploration (search hits, agent returns, successful outputs); dead ends (one lesson line: "tried X, failed because Y"); back-and-forth once the final position is kept; repeated status checks. For each dropped item add one line of CONTENT: what it covers ("probe.py: tests n-gram baseline..."), not where it lives.

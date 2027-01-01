@@ -1,6 +1,6 @@
 # モジュール: セッションとメッセージのアイデンティティ
 
-> [アーキテクチャハブ](../architecture.ja.md) の一部 · 中国語版: [identity.zh-CN.md](./identity.zh-CN.md) · 2026-11-08 時点、master
+> [アーキテクチャハブ](../architecture.ja.md) の一部 · 中国語版: [identity.zh-CN.md](./identity.zh-CN.md) · 2026-12-31 時点、master
 
 ![セッションとメッセージのアイデンティティモジュール](./assets/identity.en.svg)
 (ビットマップフォールバック: [identity.en.png](./assets/identity.en.png))
@@ -23,10 +23,12 @@
 
 **サーバーサイドレンダリング（D レーン、#3756）。** 読み取り可能な統合ストレージにバインドされたセッションでは、送信 PREFIX はサーバートランスクリプトからレンダリングされる — 行の `seq` がメッセージアイデンティティであり、署名/ハッシュはチェーンのバックトレースのみである。末尾はプレフィックスキャッシュの安定性のためにクライアント由来のまま保持される。観察（`reconcileFoldCoverage`）とレンダリングは意図的に分離されている。
 
+**egress プレーンアイデンティティ（デフォルトオン、2026-12-09）。** egress-on セッションでは、メッセージアイデンティティは `egress_flow` 台帳から発行されるサーバー発の `rid`（`MAX(rid)+1`、append-only）である — ホスト msgid はバインディングから廃止済み（#9013）、バインディングは rid のみ。匿名 / stage-0 のアイデンティティ台帳は `l1_world`（sess_raw → ledger_id、#5874/#7064）。そしてモデルが見るアウトバウンドビューはマテリアライズされた `egress_state` である — state テーブルがモデルが知っているか知らないかを決定する（オーナー裁定 2026-12-31）。flow はその背後の append-only 台帳（履歴、rid 採番、再構築ソース）であり、「flow にまだ行がある」ことは決して「モデルがまだ見られる」ことを意味しない。
+
 ## 主要エントリ
 
 `src/session-id.ts`（セッションキー + ペルソナフォーク） · `src/prefix-affinity.ts`（匿名解決） · `src/server/snapshot-render.ts`（D レーン） · `src/fold-reconcile.ts`（調整ラダー） · `src/agent/incremental-client.ts`（msgid エンベロープ）
 
 ## 関連
 
-[MESSAGE-IDENTITY](../message-identity.md) · [SESSION-IDENTITY](../session-identity.md) · [identity-channels](../identity-channels.md) · [msgid-infrastructure](../msgid-infrastructure.md) · [session-identity-resolution](../session-identity-resolution.md) · [storage](./storage.md)
+[egress-identity](../egress-identity.md)（現行、eg モード）· [MESSAGE-IDENTITY](../old/message-identity.md) · [SESSION-IDENTITY](../old/session-identity.md) · [identity-channels](../old/identity-channels.md) · [msgid-infrastructure](../old/msgid-infrastructure.md) · [session-identity-resolution](../old/session-identity-resolution.md) · [storage](./storage.md)

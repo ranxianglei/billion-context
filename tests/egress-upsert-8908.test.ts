@@ -10,9 +10,9 @@
  *   - a prev row the client trimmed is NEVER traversed and emits NO D — D is
  *     produced only by the compress fold (#8896), so the D-gate's "client
  *     deleted history it was told to keep" fault is retired (issue #8908 pt 5);
- *   - the three binding guards mirror buildFoldOps exactly (msgid agreement,
- *     #8841 direction, #8841 fork cutoff) — a rejected bind enters fresh, it
- *     does not corrupt the state;
+ *   - the binding guard (#8841 direction) mirrors buildFoldOps — a rejected
+ *     bind enters fresh, it does not corrupt the state. (#9013 retired msgid
+ *     agreement; #9350 retired the #8841 fork cutoff.)
  *   - reply rows allocated after the kernel start above the request-row rids
  *     the ingress leg already stamped (those are above the store frontier but
  *     not yet in the DB), so a reply I never reuses a request row's number.
@@ -33,7 +33,6 @@ import {
     type UpdateOp,
     type DeleteOp,
 } from "../src/storage/egress-state.ts";
-import { isTagOnlyU } from "../src/storage/egress-record.ts";
 import { createSession, syncCarrierRidsFromLedger } from "../src/session.ts";
 import type { CompressionBlock } from "acp-kernel";
 
@@ -152,24 +151,30 @@ test("system row: unchanged → no op; changed → U at rid 0", () => {
     // #9013: the U carries no msgid — rid 0 IS the system sentinel address.
 });
 
-test("#8841 direction guard: a req rid does not bind a res row → fresh I", () => {
+test("#8841 direction guard (tag-declared row): a req declaredRid does not bind a res row → fresh I", () => {
+    // #9276: a row stamped with a server-issued r<rid> binds by that rid and the
+    // direction guard yields to the rid claim — so this exercises the guard on a
+    // TAG-DECLARED row (declaredRid, no stamped rid), where the direction decides.
     const bytes = '{"id":"r5","role":"user","text":"x"}';
     const prev = [stampedRow(5, bytes, { direction: "req" })];
-    const next = [stampedRow(5, bytes, { direction: "res", declaredRid: 5 })];
+    const next = [freshRow(bytes, { direction: "res", declaredRid: 5 })];
     const ops = upsertEgressRows(prev, next, 5);
     assert.equal(countType(ops, "U"), 0, "direction mismatch must not bind");
     assert.equal(countType(ops, "I"), 1, "the rejected bind enters fresh");
     assert.equal((ops[0] as InsertOp).rid, 6);
 });
 
-test("#8841 fork cutoff: a rid past the fork point does not bind → fresh I", () => {
+test("#9350: the bind-time fork cutoff is GONE — a declaredRid row binds by its booked rid, a stale matchCutoffRid no longer rejects it", () => {
     const bytes = '{"id":"r7","role":"user","text":"x"}';
     const prev = [stampedRow(7, bytes)];
     const next = [stampedRow(7, bytes, { declaredRid: 7 })];
-    // Fork point at rid 5: rid 7 is a post-fork occurrence, not the child's lineage.
+    // #9302 made forks membership-based (a child's egress_base_rid is NULL), so the
+    // bind-time cutoff was already inert for forks; its only live effect was rejecting
+    // a booked echo's re-entry (#9350 — the assistant-res echo of an anchor-less resend).
+    // Removed: rid 7 binds to its booked row (identical bytes → no-op), NOT a fresh I.
     const ops = upsertEgressRows(prev, next, 7, { matchCutoffRid: 5 });
-    assert.equal(countType(ops, "U"), 0);
-    assert.equal(countType(ops, "I"), 1);
+    assert.equal(countType(ops, "U"), 0, "identical bytes → no-op");
+    assert.equal(countType(ops, "I"), 0, "the row binds to rid 7 — no fresh I (#9350)");
 });
 
 test("#9013 rid-only bind: a re-rendered slot with a different (or no) msgid binds by its rid tag — one +U, never a fresh I", () => {
@@ -517,11 +522,11 @@ test("the cutoff falls back to the NUMERIC compare when the cutoff row is retire
     assert.equal(ledger.find(r => r.type === "acp_summary")!.rid, 5, "carrier kept its booked rid");
 });
 
-test("a row genuinely AFTER the fork point (view position > cutPos) is still rejected by the position guard (#8841/#9014) — the position guard does not loosen post-fork rejection", () => {
-    // Two rows share a rid pattern; the one at a view position AFTER the tail is
-    // post-fork and must not bind. Here: prev = [u3@3 (pos0), u4@4 (pos1=tail),
-    // u6@6 (pos2, after tail)]. next re-renders u6 (declaredRid6) — its prev row
-    // is at position 2 > cutPos 1 → rejected → fresh I.
+test("#9350: the bind-time position guard is GONE — a re-rendered row binds by its booked rid regardless of view position", () => {
+    // prev = [u3@3 (pos0), u4@4 (pos1=tail), u6@6 (pos2)]. next re-renders all three
+    // with declaredRid. The old position guard rejected u6 (pos2 > cutPos 1) → fresh I.
+    // #9350 removed the bind-time cutoff: u6 binds to its booked rid 6 (identical bytes
+    // → no-op), no fresh I.
     const prev: EgressViewRow[] = [
         stampedRow(3, '{"id":"r3","role":"user","text":"c"}'),            // position 0
         stampedRow(4, '{"id":"r4","role":"user","text":"d"}'),            // position 1 = tail
@@ -533,24 +538,22 @@ test("a row genuinely AFTER the fork point (view position > cutPos) is still rej
         stampedRow(6, '{"id":"r6","role":"user","text":"f"}', { declaredRid: 6 }),
     ];
     const ops = upsertEgressRows(prev, next, 6, { matchCutoffRid: 4 });
-    // u3 (pos0<=1) and u4 (pos1<=1) bind; u6 (pos2>1) is rejected → fresh I.
-    assert.equal(countType(ops, "U"), 0, "u3/u4 bind with unchanged bytes (no U)");
-    const iOps = ops.filter(o => o.type === "I") as InsertOp[];
-    assert.equal(iOps.length, 1, `only the post-fork u6 re-enters fresh, got ${JSON.stringify(ops)}`);
-    assert.ok(iOps[0].rid > 6, `the post-fork row takes a number above the frontier, got ${iOps[0].rid}`);
+    // #9350: no position guard — u3/u4/u6 all bind to their booked rids; identical
+    // bytes → no-ops. No fresh I.
+    assert.equal(countType(ops, "U"), 0, "all bind with unchanged bytes (no U)");
+    assert.equal(countType(ops, "I"), 0, "u6 binds to its booked rid 6 — no fresh I (#9350)");
 });
 
 // ── #9004: the carrier binds by its booked rid in the PRODUCTION stamped path ──
 // In production the fold's carrier I op is citation-stamped (stampEgressOpCitations,
-// #8856): the ledger row's bytes carry a leading `<acp …>m<rid></acp>` tag. The
-// kernel re-renders the carrier UNTAGGED every turn, so the record-leg upsert sees
-// a stamped-prev vs untagged-next byte difference and emits a U. That U is TAG-ONLY
-// (content-identical once the leading tag is stripped), so isTagOnlyU (#8856) drops
-// it before the write — the ledger row never churns. This test pins BOTH halves at
-// the upsert level: the carrier BINDS by its booked rid (it does not re-enter), and
-// the emitted U is tag-only (so #8856's filter retires it, no ledger churn).
+// #8856): the ledger row's bytes carry a leading `<acp …>m<rid></acp>` tag. A
+// stamped-prev vs untagged-next byte difference makes the record-leg upsert emit a
+// U. #9689 goal ⑥ removed the isTagOnlyU (#8856) drop that used to retire this
+// tag-only U before the write; the upsert-level rid-binding behavior this test
+// pins is unchanged — the carrier BINDS by its booked rid (it does not re-enter as
+// a fresh I), and the stamped→untagged diff emits exactly one U on the carrier's rid.
 
-test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→untagged diff is a TAG-ONLY U that isTagOnlyU (#8856) drops (#9004) — no ledger churn across turns", () => {
+test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→untagged diff emits exactly one U on the carrier's booked rid (#9004)", () => {
     const carrierBody = "[Compressed conversation section] kept";
     const carrierBytes = JSON.stringify({ id: "acp_summary_b1", role: "system", text: carrierBody });
     // The fold booked the carrier at rid 5 AND stampEgressOpCitations tagged its
@@ -582,12 +585,6 @@ test("a STAMPED ledger carrier still binds by its booked rid, and the stamped→
     assert.equal(uOps.length, 1, `the stamped→untagged carrier diff emits exactly one U, got ${JSON.stringify(ops)}`);
     assert.equal(uOps[0].rid, 5, "the U is on the carrier's booked rid");
     assert.equal(uOps[0].bytes, carrierBytes, "the U carries the untagged re-render bytes");
-    // Drive the REAL production isTagOnlyU (#8856) — not a local re-implementation
-    // of the strip regex — so this test catches production stripper / content-equality
-    // drift, not just the single-tag case it hand-rolls (#9004 review). The stamped
-    // ledger row and the untagged re-render differ ONLY by the leading citation tag,
-    // so isTagOnlyU returns true and the U is dropped before the write — no churn.
-    assert.equal(isTagOnlyU(uOps[0], prev), true, "the REAL isTagOnlyU (#8856) classifies the stamped→untagged carrier U as tag-only and drops it before the write — no ledger churn");
 });
 
 // ── #9004 / review P1: a REJECTED carrier bind must NOT re-mint (accumulation) ──
@@ -759,14 +756,16 @@ test("#9021 rid-first bind: a divergent declared tag on a server-stamped row bin
     assert.equal(ledger[0].rid, 2);
 });
 
-test("#9021 fresh-I collision guard: a stamped rid that is already live is reallocated above the frontier, never re-stood", () => {
-    // Force the fresh-I path with a live stamped rid: the bind is rejected by the
-    // #8841 direction guard, so the row must NOT stand its live number (rid 2);
-    // fix A reallocates it above the frontier. (Under fix B this branch is only
-    // reachable via a rejected bind; the guard is the belt-and-suspenders that
-    // keeps egressReplay from ever seeing a duplicate row id.)
+test("#9021 fresh-I collision guard: a tag-declared rid that is already live is reallocated above the frontier, never re-stood", () => {
+    // Force the fresh-I path with a live declared rid. #9276 made rid-STAMPED rows
+    // bind by their rid (the direction guard yields to the rid claim), so the
+    // rejected-bind path is now exercised on a TAG-DECLARED row (declaredRid, no
+    // stamped rid): the bind is rejected by the #8841 direction guard, so the row
+    // must NOT stand its live number (rid 2); the guard reallocates it above the
+    // frontier. (The guard is the belt-and-suspenders that keeps egressReplay from
+    // ever seeing a duplicate row id.)
     const prev = [stampedRow(2, '{"id":"r2","role":"user","text":"x"}', { direction: "res" })];
-    const next = [stampedRow(2, '{"id":"r2","role":"user","text":"y"}', { direction: "req" })];
+    const next = [freshRow('{"id":"r2","role":"user","text":"y"}', { direction: "req", declaredRid: 2 })];
     const ops = upsertEgressRows(prev, next, 2);
     assert.equal(countType(ops, "U"), 0, "direction mismatch must not bind");
     const i = ops.find((o) => o.type === "I") as InsertOp | undefined;

@@ -252,35 +252,26 @@ test("a non-candidate (unknown-ref) range neither counts toward nor poisons the 
   assert.match(result.result.errors.join("\n"), /m00099/);
 });
 
-test("a short REFOLD summary lands alongside a long fresh sibling (flag threads through applyRefolds)", () => {
+test("a short summary lands alongside a long sibling when the BATCH meets the floor", () => {
   const core = createCore();
   const { state, messages } = fourMsgState();
 
-  const first = core.applyCompression({
-    ranges: [{ startRef: "m00001", endRef: "m00002", summary: "f".repeat(60), topic: "t" }],
+  // Short (5-char) + long (60) in ONE fresh batch: combined 65 >= 50. The
+  // floor must be judged at the batch level — a per-range min re-checked at
+  // apply time would reject the whole batch after the pre-check passed.
+  const result = core.applyCompression({
+    ranges: [
+      { startRef: "m00001", endRef: "m00002", summary: "x".repeat(5), topic: "short" },
+      { startRef: "m00003", endRef: "m00004", summary: "y".repeat(60), topic: "long" },
+    ],
     messages,
     state,
     config: config(),
   });
-  assert.equal(first.result.blocksCreated, 1);
-  first.state.blocks.find((b) => b.blockId === first.state.blocks[0]!.blockId)!.restoredInline = true;
 
-  // Refold (5-char summary) + fresh sibling (60): combined 65 >= 50. Without
-  // the flag threading, applyRefolds' own per-range min would re-fire at
-  // apply time and reject the whole batch after the pre-check passed.
-  const second = core.applyCompression({
-    ranges: [
-      { startRef: "m00001", endRef: "m00002", summary: "x".repeat(5), topic: "refolded" },
-      { startRef: "m00003", endRef: "m00004", summary: "y".repeat(60), topic: "sib" },
-    ],
-    messages,
-    state: first.state,
-    config: config(),
-  });
-
-  assert.equal(second.result.blocksCreated, 2, "refold (1 updated) + fresh (1 new)");
-  assert.equal(second.state.blocks.length, 2);
-  assert.equal(second.result.errors.length, 0);
-  const refolded = second.state.blocks.find((b) => b.topic === "refolded")!;
-  assert.equal(refolded.summary, "x".repeat(5));
+  assert.equal(result.result.blocksCreated, 2, "both ranges fold");
+  assert.equal(result.state.blocks.length, 2);
+  assert.equal(result.result.errors.length, 0);
+  const short = result.state.blocks.find((b) => b.topic === "short")!;
+  assert.equal(short.summary, "x".repeat(5));
 });

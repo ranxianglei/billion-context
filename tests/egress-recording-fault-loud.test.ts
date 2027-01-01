@@ -39,13 +39,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
-import {
-    recordEgressTurn,
-    markEgressRecordingFault,
-    isEgressRecordingFault,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, markEgressRecordingFault, isEgressRecordingFault, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import {
     registerEgressPending,
@@ -82,7 +77,7 @@ function prepareTurn(
     nowMs: number,
 ): { handle: EgressPendingTurn; projected: ReturnType<typeof recordEgressTurn> } {
     let handle: EgressPendingTurn | undefined;
-    const projected = recordEgressTurn({
+    const projected = recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: undefined,
@@ -92,7 +87,7 @@ function prepareTurn(
         deferTo: (batch) => {
             handle = registerEgressPending(sid, batch, tailKey);
         },
-    });
+    }));
     assert.ok(handle !== undefined, "deferTo fired — the batch is buffered as pending");
     return { handle: handle!, projected };
 }
@@ -181,7 +176,7 @@ test("rule 0 / re-review N2: a GENERIC fault on the NON-deferred booking path is
     const sid = "sess-nit3-nondeferred";
     let threw: unknown = undefined;
     try {
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: genericAppendStore(),
             sessionId: sid,
             prev: undefined,
@@ -189,7 +184,7 @@ test("rule 0 / re-review N2: a GENERIC fault on the NON-deferred booking path is
             conversation: [M("m1", "alpha")],
             systemText: "SYS",
             nowMs: 1000,
-        });
+        }));
     } catch (e) {
         threw = e;
     }
@@ -213,7 +208,7 @@ test("rule 0 / re-review N1: the non-deferred mark is eg-gated — NON-eg does N
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     let threw: unknown = undefined;
     try {
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: genericAppendStore(),
             sessionId: sid,
             prev: undefined,
@@ -221,7 +216,7 @@ test("rule 0 / re-review N1: the non-deferred mark is eg-gated — NON-eg does N
             conversation: [M("m1", "alpha")],
             systemText: "SYS",
             nowMs: 1000,
-        });
+        }));
     } catch (e) {
         threw = e;
     } finally {

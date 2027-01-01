@@ -26,7 +26,7 @@ import { parseCompressInput } from "../src/compress-tool.ts";
  * This file pins the grant's unit semantics end-to-end through the real
  * failure loop (gate-rejected `applyRanges`), mirroring the #8193 scaffold.
  */
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "summary ".repeat(20);
 

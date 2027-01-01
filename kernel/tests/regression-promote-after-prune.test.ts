@@ -466,7 +466,8 @@ test("promote-after-prune: m-ref range spanning a pruned region consumes the blo
   }
   assert.equal(
     applied.state.blocks.find((b) => b.blockId === "b2")!.active,
-    false,
+    true,
+    "b2 is referenced (directBlockIds + inherited coverage) but stays ACTIVE — a raw fold never retires a same-tier block (#9800 re-fold ruling)",
   );
 });
 
@@ -647,6 +648,7 @@ test("promote-after-prune: m-ref range consumes a block that covers the first us
   }
   assert.equal(
     applied.state.blocks.find((b) => b.blockId === "b1")!.active,
-    false,
+    true,
+    "b1 is referenced (directBlockIds + inherited coverage) but stays ACTIVE — a raw fold never retires a same-tier block (#9800 re-fold ruling)",
   );
 });

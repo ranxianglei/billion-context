@@ -26,6 +26,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 
 function openStore(dir: string): InstanceType<typeof SessionStore> {
     const s = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
@@ -50,11 +51,11 @@ test("B4: a 7-table egress session appears in the web list (absent blocks table)
             createdAt: now, updatedAt: now, metaJson: "{}", metadataJson: "{}",
         });
         // one turn → egress_state rows (the non-system rows count as egressRecords).
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: st, sessionId: sid, prev: undefined,
             conversation: [core("u0", "user", "hello", 0), core("a0", "assistant", "hi", 1)],
             systemText: "sys", nowMs: now,
-        });
+        }));
 
         const rows = store.unifiedWebSummaries();
         assert.ok(Array.isArray(rows), "the list is non-null (pre-fix: 'no such table: blocks' → the whole query throws → null → disk walk)");

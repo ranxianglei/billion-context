@@ -70,7 +70,6 @@ async function drainSig(
         { model: "gpt-4o", input: [], stream: true },
         { url: "http://mock", headers: {} },
         createResponsesAdapter(),
-        buildCompressSystemPrompt(),
         signal,
     )) {
         chunks.push(chunk);

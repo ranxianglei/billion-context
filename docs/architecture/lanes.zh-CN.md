@@ -1,6 +1,6 @@
 # 模块：宿主车道（`src/agent` + `src/server/lane-decisions.ts`）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [lanes.md](./lanes.md) · 截至 2026-11-08，master
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [lanes.md](./lanes.md) · 截至 2026-12-31，master
 
 ![宿主车道模块](./assets/lanes.zh-CN.svg)
 （位图备选：[lanes.zh-CN.png](./assets/lanes.zh-CN.png)）
@@ -23,9 +23,9 @@
 
 **身份与归因。** session id 逐字取自请求头（优先原生稳定 id，#280）。匿名流量走前缀亲和（`pfa-*`，首写者出处 #2879、simhash 链 #2265）。dsh persona 指纹是**证据白名单**（#1104/#2156）：只有被证明「一个 id 复用给多个 persona」的宿主才分叉到 `|sub:<fp>` 会话；某 id 下首个 system 锚定原始键，side 请求永不锚定（#2156/#2160）。注入坏状态经 `/__bili/status` 的 `attribution` 字段可见（#3581）。
 
-**裁决器。** `lane-decisions.ts` 匹配请求形状 × 会话粘滞绑定（外加 #5643 底座车道的一行，正负成对），逐请求选出：增量 plugin-turn / v5 水位 / D-lane 快照渲染 / legacy 全量重发。
+**裁决器。** `lane-decisions.ts` 匹配请求形状 × 会话粘滞绑定，逐请求裁决各车道的 compress / nudge / 计费决策（egress 感知，#5527×#9633）。egress 平面**默认开**（owner 裁定 2026-12-09）后，入站由 egress 平面增量探针（#8966）处理——前缀从账本取种子、只解码增量尾，平面上的 legacy 全量解析已退役（#9633）；出站从 egress state 视图提供。平面前的车道（legacy 全量重发 / 增量 plugin-turn / D-lane 快照渲染）保留为平面关 / 降级时的兜底；v5 水位快路径已退役（#9435）。
 
-**处理车道。** 三条快车道见 [fastpaths 模块](./fastpaths.zh-CN.md)；legacy 全量重发是所有形状的默认、也是所有快车道的兜底安全网。
+**处理车道。** 快车道与降级兜底见 [fastpaths 模块](./fastpaths.zh-CN.md)。egress 平面默认开后，每一轮都经 egress 记录接缝（`recordEgressLaneTurn`）落账、并从 egress state 视图提供——state 表决定模型看到什么（owner 裁定 2026-12-31）。
 
 ## 关键入口
 
@@ -33,4 +33,4 @@
 
 ## 相关
 
-[fastpaths](./fastpaths.zh-CN.md) · [identity](./identity.zh-CN.md) · [pipeline](./pipeline.zh-CN.md) · [identity-channels](../identity-channels.zh-CN.md) · [msgid-infrastructure](../msgid-infrastructure.zh-CN.md)
+[fastpaths](./fastpaths.zh-CN.md) · [identity](./identity.zh-CN.md) · [pipeline](./pipeline.zh-CN.md) · [identity-channels](../old/identity-channels.zh-CN.md) · [msgid-infrastructure](../old/msgid-infrastructure.zh-CN.md)

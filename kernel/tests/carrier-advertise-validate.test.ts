@@ -272,13 +272,12 @@ test("archivable and ref-based media fold like text; only refless payloads stay 
   state.messageRefs = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
-    isProtected: (m) => hasUnrecoverableMediaPayload(m),
   }).map;
   assert.equal(state.messageRefs.byRaw["MA"], "m00002");
   assert.equal(state.messageRefs.byRaw["RB"], "m00003", "#5620: ref-based media is citable");
-  assert.equal(state.messageRefs.byRaw["MU"], "BLOCKED");
+  assert.equal(state.messageRefs.byRaw["MU"], "m00004", "refless media gets a ref (#9575); the pinning is fold-time");
   const folded = core.applyCompression({
-    ranges: [{ startRef: "m00001", endRef: "m00004", summary: "with media" }],
+    ranges: [{ startRef: "m00001", endRef: "m00005", summary: "with media" }],
     messages,
     state,
     config: cfg,

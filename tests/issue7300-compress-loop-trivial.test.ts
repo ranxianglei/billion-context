@@ -8,7 +8,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 // #7300: the breaker streak used to reset on ANY successful compress, so the
 // incident's "fail×N → trivial-success×1 → fail×N" loop (398 calls, 289

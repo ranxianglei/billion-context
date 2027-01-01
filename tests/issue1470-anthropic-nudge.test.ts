@@ -107,7 +107,6 @@ async function drainAnthropic(
             ANTHROPIC_BODY,
             { url: "http://mock", headers: {} },
             createAnthropicAdapter(ANTHROPIC_BODY),
-            buildCompressSystemPrompt(),
         )) chunks.push(chunk);
         return { out: Buffer.concat(chunks).toString("utf8"), calls: n, bodies };
     } finally {

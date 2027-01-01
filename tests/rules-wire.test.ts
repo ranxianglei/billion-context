@@ -66,7 +66,7 @@ function startUpstream(): Promise<{ server: http.Server; port: number; bodies: (
 }
 
 function startProxy(upstreamPort: number, modelCompress?: Record<string, unknown>): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     return startServer({
         port: 0,

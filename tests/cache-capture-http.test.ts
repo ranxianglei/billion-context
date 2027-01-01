@@ -20,7 +20,7 @@ const priorData = process.env.XDG_DATA_HOME;
 const priorStorage = process.env.BILI_STORAGE_UNIFIED;
 process.env.XDG_DATA_HOME = testData;
 process.env.BILI_STORAGE_UNIFIED = "full";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 after(() => {
     if (priorData === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = priorData;
@@ -41,7 +41,7 @@ async function close(server: http.Server): Promise<void> {
 
 for (const plugin of [false, true]) for (const stream of [false, true]) for (const reverse of [false, true]) {
     test(`real proxy pairs overlapping same-session forwards; plugin=${plugin}, stream=${stream}, reverse=${reverse}`, { timeout: 30_000 }, async () => {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const ready = [gate(), gate()], release = [gate(), gate()];
         const sent: string[] = [];
@@ -113,7 +113,7 @@ for (const plugin of [false, true]) for (const stream of [false, true]) for (con
             for (const pending of release) pending.open();
             await close(proxy);
             await close(upstream);
-            _setStoreForTest(new SessionStore({ enabled: false }));
+            _setStoreForTest(new SessionStore({ enabled: true }));
             setRegistryForTest({});
         }
     });

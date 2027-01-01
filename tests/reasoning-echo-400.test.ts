@@ -48,7 +48,7 @@ const CLIENT_MESSAGES = [
 
 async function startHarness(captured: Captured[], onUpstreamRequest: (bodyText: string, res: http.ServerResponse) => void): Promise<{ proxy: http.Server; upstream: http.Server; proxyPort: number; upstreamPort: number }> {
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer((req, res) => {
         let data = "";

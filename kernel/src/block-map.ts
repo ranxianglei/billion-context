@@ -14,7 +14,8 @@ function refNum(ref: string): number {
 const M_REF = /^m\d+$/;
 
 /** Resolve a block's current ref span. Prefers the stored startRef/endRef
- *  (assigned at creation from the requested range); falls back to the
+ *  (the actual covered frontier for raw folds, #9883; block-ID specs for
+ *  tier-distilled blocks); falls back to the
  *  min/max of effectiveMessageIds' refs for blocks persisted before those
  *  fields existed. Stored refs are only trusted when both are message refs —
  *  block-boundary specs (startId "bN") are stored verbatim on tier-distilled
@@ -36,6 +37,10 @@ export function resolveBlockSpan(
   }
   const refs = block.effectiveMessageIds
     .map((id) => byRaw[id])
+    // #9575: keep the legacy BLOCKED exclusion — a pre-#6709 block can carry
+    // content-free BLOCKED ids in effectiveMessageIds, and refNum("BLOCKED")
+    // sorts them first, which would put the sentinel into a model-facing
+    // block-span label (#6936 class). Fresh blocks never contain BLOCKED.
     .filter((r): r is string => typeof r === "string" && r !== "BLOCKED");
   if (refs.length === 0) return null;
   const sorted = [...refs].sort((a, b) => refNum(a) - refNum(b));

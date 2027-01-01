@@ -38,7 +38,7 @@ function resetState(): void {
     setRegistryForTest({}, { "somehost/claude-bill": { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 } });
     setBillingOverrides(undefined);
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
 }
 

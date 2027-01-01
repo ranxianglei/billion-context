@@ -128,7 +128,7 @@ function bashPair(id: number, resultRepeat: number): Record<string, unknown>[] {
 }
 
 async function boot(recentTokens = 2000, extraKernel: Record<string, unknown> = {}, wire: MockWire = "openai"): Promise<{ proxyPort: number; upstreamPort: number; cleanup: () => Promise<void> }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = mockUpstream(wire);
     upstream.listen(0, "127.0.0.1");

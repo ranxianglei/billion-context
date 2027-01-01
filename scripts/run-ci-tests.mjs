@@ -2,8 +2,9 @@
 // #2816: CI test scheduling. Baseline logs prove the old runner default
 // (availableParallelism()-1) was ALREADY concurrent: the sum of per-test
 // durations (~630s ubuntu / ~1110s windows) fits inside the step wall
-// (373s / 688s) only if several files ran at once. This pins concurrency=4
-// explicitly. A two-phase prototype (serial "live" phase + concurrent pool)
+// (373s / 688s) only if several files ran at once. This pinned concurrency=4
+// explicitly (raised to 6 on 2026-12-27 — see below). A two-phase prototype
+// (serial "live" phase + concurrent pool)
 // was measured first: the serial phase idled the other cores for 3-4 min
 // without buying stability — live/process suites have run mixed with the rest
 // on dedicated runners for months without #1248-class flakes (#1248 gates
@@ -12,9 +13,24 @@
 // c=3). Same tests, assertions and env as `npm test` — only the scheduler
 // changes. Local `npm test` is untouched (this script is CI-only).
 //
+// 2026-12-27: default concurrency 4 -> 6 (CI_TEST_CONCURRENCY knob). The
+// suite tripled (~613 -> ~1608 files) since #2816 pinned c=4, and the
+// scheduled FULL matrix (run 52062948562) measured legs at 7-10min ubuntu /
+// 16-29min windows. A/B on a 4-core sandbox (same 5-preload chain): a
+// 60-file non-LIVE subset ran c=6 at 1.42x c=4 (167s -> 118s), and the full
+// LIVE_FILES set (82 process-spawning files) ran c=6 at 1.45x c=4 (133s ->
+// 92s) with an IDENTICAL failure set at both concurrencies — no live-live
+// contention regression. The pairing probability this comment guarded rises
+// C(4,2)->C(6,2) at the SAME ~5% live share (32/613 -> 82/1608): ~1.6% ->
+// ~3.9% — the arithmetic moved against us, so the A/B identical-failure-set
+// result and #3182's per-file zone-port bands are the actual guard, not the
+// pairing math. The shard re-split (ci.yml ubuntu /6, windows /10) plus this
+// knob put the slowest leg back at ~5min.
+//
 // LIVE_FILES is a tripwire, not a gate: every process-spawning suite must be
 // registered there so adding a new one fails the job until someone reviews
-// its concurrency assumptions (#1248) instead of silently riding c=4.
+// its concurrency assumptions (#1248) instead of silently riding the default
+// concurrency (c=4 when this tripwire was written; c=6 since 2026-12-27).
 //
 // #3029: attribution + bounded flake recovery for "swallowed" file-level
 // failures. When a test child dies SILENTLY (non-zero exit, no stderr — OOM
@@ -28,9 +44,11 @@
 // their inner tests to top level by test name and never emit a file-level
 // entry); re-runs each such file in ISOLATION for attribution; then retries
 // the whole phase ONCE and exits 0 only if that retry is green (a confirmed
-// transient). Concrete assertion failures (subtests ran and reported a real
-// message) are NOT the swallowed shape → they fail hard immediately, no retry,
-// so a real regression is never masked.
+// transient) — unless EVERY isolated re-run reproduced (or re-hung), in which
+// case the break is deterministic and the retry is skipped entirely: a second
+// full shard window could only re-prove it. Concrete assertion failures
+// (subtests ran and reported a real message) are NOT the swallowed shape →
+// they fail hard immediately, no retry, so a real regression is never masked.
 //
 // #3665: a SECOND recoverable shape rides the same bounded-retry guarantee: TAP
 // tail `fail 0` with `cancelled > 0` — every loss is an event-loop-drain
@@ -82,7 +100,7 @@
 // suspenders, not alternatives.
 import { execFileSync, spawn } from "node:child_process";
 import { LIVE_FILES } from "./live-files.mjs";
-import { classifyPhaseFailure, describeDrainPass, describeRetryOutcome, extractDrainCancelledTests, shouldDrainPass } from "./ci-failure-shapes.mjs";
+import { allIsolatedRunsDeterministic, classifyPhaseFailure, describeDrainPass, describeRetryOutcome, extractDrainCancelledTests, shouldDrainPass } from "./ci-failure-shapes.mjs";
 import {
     DEFAULT_SILENCE_MS,
     DEFAULT_TEST_TIMEOUT_MS,
@@ -208,6 +226,21 @@ const MAX_CAPTURE = 32 * 1024 * 1024; // bound in-memory capture; real runs are 
 // snapshot the process tree, name the stuck shard file(s) from the live
 // worker cmdlines, kill, hard-fail WITHOUT retry (the hang reproduces).
 const TEST_TIMEOUT_MS = parseMsEnv(process.env.CI_TEST_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, "CI_TEST_TIMEOUT_MS");
+// #2816 pinned c=4; 2026-12-27 raised the default to 6 — 4-core sandbox A/B on a
+// 60-file non-LIVE subset measured c=6 at 1.42x c=4 (167s -> 118s), the same
+// inflection the shard re-split (ci.yml ubuntu /6, windows /10) is priced on.
+// Env-overridable with the same loud-fallback discipline as parseMsEnv (a typo
+// must not silently halve throughput or spawn a thread bomb).
+function parseConcurrencyEnv(raw, fallback, name) {
+    if (raw === undefined || String(raw).trim() === "") return fallback;
+    const s = String(raw).trim();
+    if (!/^\d+$/.test(s) || Number(s) < 1) {
+        console.error(`[ci-tests] ${name}="${raw}" is not a positive integer — using ${fallback}`);
+        return fallback;
+    }
+    return Number(s);
+}
+const TEST_CONCURRENCY = parseConcurrencyEnv(process.env.CI_TEST_CONCURRENCY, 6, "CI_TEST_CONCURRENCY");
 const WATCHDOG_SILENCE_MS = parseMsEnv(
     process.env.CI_TEST_WATCHDOG_MS,
     DEFAULT_SILENCE_MS,
@@ -330,7 +363,7 @@ function runIsolated(fileRel) {
 }
 
 (async () => {
-    const first = await runNodeTest(selectedFiles, 4, "all");
+    const first = await runNodeTest(selectedFiles, TEST_CONCURRENCY, "all");
     // #7819: the silence watchdog killed a HUNG shard (zero output for the
     // whole window; the diagnosis above names the stuck shard file(s)). A hang
     // is deterministic (#7819: same files, same shards, days apart, both
@@ -391,8 +424,10 @@ function runIsolated(fileRel) {
             `[ci-tests] swallowed file-level failure(s) — zero subtests, payload only 'test failed': ` +
                 `${verdict.files.join(", ")} (#3029)`,
         );
+        const isolatedResults = [];
         for (const rel of verdict.files) {
             const r = await runIsolated(rel);
+            isolatedResults.push(r);
             console.error(
                 `[ci-tests] isolated re-run ${rel}: exit=${r.code} signal=${r.signal} (${(r.ms / 1000).toFixed(1)}s) -> ` +
                     (r.watchdog?.stalled === true
@@ -401,6 +436,19 @@ function runIsolated(fileRel) {
                           ? "PASSED in isolation (transient / concurrency flake likely)"
                           : "REPRODUCED in isolation (deterministic break)"),
             );
+        }
+        // The isolated re-runs already proved every failure deterministic: the
+        // bounded full-phase retry below could only reproduce the same failures
+        // while burning another full shard window. Fail hard WITHOUT it; mixed
+        // results (a PASSED flake candidate, spawn error, signal kill) fall
+        // through and keep the one bounded retry (allIsolatedRunsDeterministic).
+        if (allIsolatedRunsDeterministic(isolatedResults)) {
+            console.error(
+                "[ci-tests] every swallowed file REPRODUCED (or re-hung) in isolation -> deterministic break; " +
+                    "failing WITHOUT the full-phase retry — it could only reproduce the same failures " +
+                    "(the #3029 isolated re-runs above already proved determinism).",
+            );
+            process.exit(1);
         }
     } else if (verdict.kind === "cancelled-drain") {
         const c = verdict.counts;
@@ -427,7 +475,7 @@ function runIsolated(fileRel) {
     }
     const retryIssue = { swallowed: "#3029", "cancelled-drain": "#3665", "cleanup-lock": "#4347", "timing-window": "#4161" }[verdict.kind];
     console.error(`[ci-tests] retrying full phase once to confirm flake (${retryIssue})`);
-    const retry = await runNodeTest(selectedFiles, 4, "all (retry)");
+    const retry = await runNodeTest(selectedFiles, TEST_CONCURRENCY, "all (retry)");
     // #7819: same hard-fail as the first phase — a watchdog-killed retry is a
     // reproduced hang, not a flake.
     if (retry.watchdog?.stalled === true) {
@@ -450,7 +498,7 @@ function runIsolated(fileRel) {
             `[ci-tests] FLAKE CONFIRMED: first run ${firstSummary}, full retry green in ${(retry.ms / 1000).toFixed(1)}s ` +
                 `-> treating as transient (#3029/#3665/#4347/#4161). If it recurs, check ` +
                 `node${process.version.replace(/^v/, "").split(".")[0]}-${process.platform} + tsx load ` +
-                `+ concurrency=4 (see snapshot above).`,
+                `+ concurrency=${TEST_CONCURRENCY} (see snapshot above).`,
         );
         process.exit(0);
     }

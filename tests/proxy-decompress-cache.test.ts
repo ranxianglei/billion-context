@@ -63,14 +63,14 @@ test("resolveDecompress: full:true returns all original messages", () => {
     assert.match(fullOut, /full/);
 });
 
-test("resolveDecompress: cache kept, block stays active, repeat is idempotent (inline restore marks restoredInline)", () => {
+test("resolveDecompress: cache kept, block stays active, repeat is idempotent (inline restore changes no state)", () => {
     const { ctx, session } = compressARange();
     const blockId = [...session.state.blocks].slice(-1)[0]?.blockId!;
     assert.ok(session.blockContents.has(blockId), "cache populated at compress time");
     const out1 = resolveDecompress({ blockId }, ctx).text;
     assert.ok(session.blockContents.has(blockId), "cache retained after decompress");
     const block = session.state.blocks.find((b) => b.blockId === blockId);
-    assert.equal(block?.active, true, "block NOT deactivated — the only state change on the inline path is the restoredInline flag (see tests/refold-wiring.test.ts)");
+    assert.equal(block?.active, true, "block NOT deactivated — the inline path makes no state change at all (#9726)");
     const out2 = resolveDecompress({ blockId }, ctx).text;
     assert.equal(out1, out2, "repeat decompress returns identical content");
 });

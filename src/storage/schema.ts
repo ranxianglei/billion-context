@@ -87,7 +87,7 @@ import { parseLegacyEnvelopeToWindow } from "../snapshot/identity.js";
 //      - v12: snapshot foundation v2 (#5874 P0, pure-incremental redesign
 //        after the owner ruling) — ONE additive table (l1_world, the
 //        stage-0 identity ledger; the original four-table plane was retired
-//        before merge — superseded by docs/pr-6785-unified-storage-and-flows.md).
+//        before merge — superseded by the egress op-log below (docs/egress-plane.md)).
 //        No backfill. Additive-only: an older build opening a v12 file
 //        ignores the extra tables. (The fold-journal / egress-snapshot /
 //        scope-rev tables that once lived here were retired before merge —
@@ -550,6 +550,14 @@ CREATE TABLE IF NOT EXISTS egress_flow (
     direction TEXT,
     payload TEXT NOT NULL,
     bytes TEXT,
+    -- #9689 phase A (nudge persistence): the session's nudge
+    -- (pressure-state NudgeState) JSON snapshot at the moment this op was
+    -- written. The nudge changes every turn, so it rides EVERY flow row — an
+    -- append-only history of the pressure ledger. Cold rebuild reads the fast
+    -- key session_ext "kstate:nudge"; this column is the authoritative
+    -- per-turn history and survives a fork verbatim. Nullable: rows written
+    -- without a nudge carry NULL.
+    nudge TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (session_id, op_seq)
 );
@@ -750,16 +758,10 @@ export function migrateSchema(db: {
     const hasEgressFlow = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'egress_flow'")
         .get();
-    if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
-    // egress_debug: fresh evidence table — no legacy shapes (created
-    // 2026-11-29, never shipped before this build). Created ONLY under
-    // the egress-plane gate (owner ruling 2026-11-30): the table exists
-    // purely to record the egress plane's wire evidence, so a gate-off
-    // install must not grow schema for a plane it never runs. Idempotent
-    // CREATE; the writer (UnifiedStore.egDebugInsert) already no-ops on
-    // any SQL failure, so a missing table can never hurt the request
-    // path.
-    if (egressPlaneGateOn()) db.exec(EG_DEBUG_DDL);
+    // #9439: the old-shape detection below runs BEFORE the pair-DDL — the DDL's
+    // pos index (#9127) fails outright on an old-shape egress_state (no pos
+    // column), so the drop + recreate must converge the tables first; the DDL is
+    // then an idempotent no-op for the recreated pair.
     // 7439 ruling (canonical message number): a dev DB created with the
     // pre-numbering row shape (log_seq primary key, no op_seq column) is
     // replaced in place — the two tables NEVER shipped in any release, so
@@ -819,7 +821,7 @@ export function migrateSchema(db: {
     // (the birth-I op metadata — the snapshot drops nothing). A state table
     // without it is old shape — same never-shipped drop + recreate.
     const egressOldShape = (egressCols.length > 0 && (!egressCols.includes("op_seq") || !egressCols.includes("pos") || !egressCols.includes("rid") || !egressCols.includes("part_num") || !egressCols.includes("direction") || !egressCols.includes("payload") || egressCols.includes("part_id") || egressCols.includes("log_seq") || egressCols.includes("num") || egressCols.includes("ref")))
-        || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction")))
+        || (egressFlowCols.length > 0 && (!egressFlowCols.includes("type") || !egressFlowCols.includes("direction") || !egressFlowCols.includes("nudge")))  // #9689 phase A: the nudge column (cb7e7507c) — a dev egress_flow predating it is old shape; same never-shipped one-step drop+recreate (the column has no ALTER path, and CREATE TABLE IF NOT EXISTS cannot add it to an existing table)
         || egressFlowSql.includes("('B','I','D','U')");
     if (egressOldShape) {
         // #7574 item 10: drop + recreate is one step (same transaction rule).
@@ -830,6 +832,16 @@ export function migrateSchema(db: {
             db.exec(EGRESS_STATE_DDL);
         });
     }
+    if (!hasEgressState || !hasEgressFlow) db.transaction(() => db.exec(EGRESS_STATE_DDL));
+    // egress_debug: fresh evidence table — no legacy shapes (created
+    // 2026-11-29, never shipped before this build). Created ONLY under
+    // the egress-plane gate (owner ruling 2026-11-30): the table exists
+    // purely to record the egress plane's wire evidence, so a gate-off
+    // install must not grow schema for a plane it never runs. Idempotent
+    // CREATE; the writer (UnifiedStore.egDebugInsert) already no-ops on
+    // any SQL failure, so a missing table can never hurt the request
+    // path.
+    if (egressPlaneGateOn()) db.exec(EG_DEBUG_DDL);
     // #9127 (streaming rewrite): the paged serving read walks egress_state in
     // pos order (keyset: WHERE session_id = ? AND pos > ? ORDER BY pos LIMIT
     // ?) — the pos index turns each page into an index range scan. PROBE-

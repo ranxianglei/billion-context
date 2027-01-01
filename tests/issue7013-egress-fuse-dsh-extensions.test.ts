@@ -104,7 +104,7 @@ function proxyOptions(routes: Record<string, object>): ProxyOptions {
 type Ctx = { url: string; headers: Record<string, string> };
 
 async function setup(): Promise<{ ctx: Ctx; calls: Call[]; close: () => void }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { server: upstream, calls } = makeUpstream();
     upstream.listen(0, "127.0.0.1");
@@ -169,6 +169,11 @@ test("e2e #7013: an 8 MiB top-level dsh_session_log does NOT trip the relay egre
 test("e2e #7189: same shape WITH model present — preflight's measured gate (the second consumer of the same meter, armMeasuredBar) must not 413 either", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bili-7189-"));
     const { ctx, calls, close } = await setup();
+    // Fresh session id (#9732): the egress ledger persists on disk across the
+    // file's tests, and the #7013 twin above booked rows under "s-7013" — this
+    // first-turn body must probe a legitimate bootstrap against an empty
+    // ledger, not a retired full-history resend.
+    ctx.headers["x-acp-session"] = "s-7189";
     try {
         const r = await fetch(ctx.url, {
             method: "POST",

@@ -94,6 +94,65 @@ function opensSystemReminderFrame(text: string): boolean {
     return text.trimStart().startsWith(SYSTEM_REMINDER_FRAME);
 }
 
+/** #9335: strip well-formed LEADING render-citation tags (ACP
+ *  `\x3cacp …\x3eref\x3c/acp\x3e` and `\x3cdcp-message-id\x3e…\x3c/dcp-message-id\x3e`)
+ *  plus surrounding whitespace from
+ *  the front of a message body. The fold/compress replay paths (rebuildCoreFromLog
+ *  raw JSON.parse, the plugin mem window) hand the kernel the RECORDED text, and
+ *  on the egress plane the recorder stamps the citation tag at the FRONT of every
+ *  addressable flow row (#8856 "flow 表是啥渲染啥", no durable/BLOCKED exemption —
+ *  src/storage/egress-record.ts stampEgressOpCitations) — so a carrier that opens
+ *  the system-reminder frame (or the time-context marker) arrives here prefixed
+ *  by its own citation and every PREFIX-gated detector below misses it,
+ *  de-blocking the carrier mid-history (#9335: the AGENTS.md hard-constraint
+ *  baseline loses its BLOCKED stamp and the next fold retires it). The strip
+ *  fires whenever the text arrives pre-tagged — the egress plane's replay
+ *  paths (the recorder-stamped recorded bytes, the case above) and, off the
+ *  plane, a stateless client resending history the kernel itself tagged
+ *  (kernel/src/render-refs.ts tags every non-BLOCKED row): the same bug
+ *  class, strictly beneficial; on clean input it is a no-op. Only a
+ *  WELL-FORMED leading tag whose body carries no `<` is skipped — a quote of
+ *  the frame mid-text still fails the frame gate (#7153 discipline intact).
+ *  Residual (#7153 surface, acknowledged): a message LITERALLY beginning with
+ *  a well-formed citation tag followed by a complete frame (wire/flow-table
+ *  output pasted back) classifies as durable and, under latest-per-identity,
+ *  can take the identity over from the real baseline — deliberate/log-derived
+ *  construction only; assistant echoes stay blocked by the #2766 role gate;
+ *  this layer has no provenance to tell a paste from an injection. */
+function stripLeadingCitationTags(text: string): string {
+    const ACP_OPEN = "\x3cacp ";
+    const ACP_CLOSE = "\x3c/acp\x3e";
+    const DCP_OPEN = "\x3cdcp-message-id";
+    const DCP_CLOSE = "\x3c/dcp-message-id\x3e";
+    let rest = text.replace(/^\s+/, "");
+    for (;;) {
+        let open: string | undefined;
+        let close: string;
+        if (rest.startsWith(ACP_OPEN)) {
+            open = ACP_OPEN;
+            close = ACP_CLOSE;
+        } else if (rest.startsWith(DCP_OPEN)) {
+            open = DCP_OPEN;
+            close = DCP_CLOSE;
+        } else {
+            break;
+        }
+        const end = rest.indexOf(close);
+        if (end < 0) break;
+        const body = rest.slice(open.length, end);
+        if (body.includes("<")) break; // not a well-formed citation tag — leave untouched
+        rest = rest.slice(end + close.length).replace(/^\s+/, "");
+    }
+    return rest;
+}
+
+/** #9335: classify on the SEMANTIC body. The recorded/replayed text carries the
+ *  recorder's leading citation tag; the detectors below key on the frame/marker
+ *  that FOLLOWS it, so present them the citation-free body. */
+function semanticText(msg: CoreMessage): CoreMessage {
+    return typeof msg.text === "string" ? { ...msg, text: stripLeadingCitationTags(msg.text) } : msg;
+}
+
 /** dsh skill-catalog identity (#2419): the durable catalog message injected
  *  by dsh-tool-skill (a \x3csystem-reminder\x3e carrying the
  *  \x3cavailable_skills\x3e block; source: asar dsh-tool-skill/lib/index.js,
@@ -459,19 +518,23 @@ function startsWithAsciiCI(hay: string, needle: string): boolean {
  *  the oneshot/ families ride here purely so an injection can never displace
  *  the newest human request from the protected zone. */
 function dshDurableToolPath(msg: CoreMessage): string | undefined {
+    // #9335: classify on the citation-free semantic body (on the egress plane the
+    // recorded/replayed text carries the recorder's leading \x3cacp\x3e citation tag in
+    // front of the frame/marker every prefix-gated detector below keys on).
+    const view = semanticText(msg);
     return (
-        dshSkillCatalogPath(msg) ??
-        dshWorkspaceInstructionsPath(msg) ??
-        dshRuntimeContextPath(msg) ??
-        dshMcpCatalogPath(msg) ??
-        dshTimeContextPath(msg) ??
-        dshPastedImagePath(msg) ??
-        dshToolJobNoticePath(msg) ??
-        dshMnemonPath(msg) ??
-        dshSubagentSettledPath(msg) ??
-        dshAgentRelayPath(msg) ??
-        dshImageHandlePath(msg) ??
-        dshImageOffloadPlaceholderPath(msg)
+        dshSkillCatalogPath(view) ??
+        dshWorkspaceInstructionsPath(view) ??
+        dshRuntimeContextPath(view) ??
+        dshMcpCatalogPath(view) ??
+        dshTimeContextPath(view) ??
+        dshPastedImagePath(view) ??
+        dshToolJobNoticePath(view) ??
+        dshMnemonPath(view) ??
+        dshSubagentSettledPath(view) ??
+        dshAgentRelayPath(view) ??
+        dshImageHandlePath(view) ??
+        dshImageOffloadPlaceholderPath(view)
     );
 }
 
@@ -518,19 +581,27 @@ export function withDurableProtection(config: Config, classifier: DurableMessage
  *  later resends is expected host behavior, accounted out of drift, NEVER
  *  pinned. Same KDD #9 discipline: per-host entries with traffic evidence. */
 export const oneShotCarrierPaths: Record<string, DurableMessageClassifier> = {
-    dsh: (msg) =>
-        dshSkillCatalogPath(msg) ??
-        dshWorkspaceInstructionsPath(msg) ??
-        dshRuntimeContextPath(msg) ??
-        dshMcpCatalogPath(msg) ??
-        dshTimeContextPath(msg) ??
-        dshPastedImagePath(msg) ??
-        dshToolJobNoticePath(msg) ??
-        dshMnemonPath(msg) ??
-        dshSubagentSettledPath(msg) ??
-        dshAgentRelayPath(msg) ??
-        dshImageHandlePath(msg) ??
-        dshImageOffloadPlaceholderPath(msg),
+    // #9335: classify on the citation-free semantic body — symmetry with
+    // dshDurableToolPath. A carrier reaching fold-reconcile's drift accounting
+    // with the recorder's leading \x3cacp\x3e tag must still be recognized (else it
+    // lands in "missing" and drags an O(full-history) alignment tax, #5139 class).
+    dsh: (msg) => {
+        const view = semanticText(msg);
+        return (
+            dshSkillCatalogPath(view) ??
+            dshWorkspaceInstructionsPath(view) ??
+            dshRuntimeContextPath(view) ??
+            dshMcpCatalogPath(view) ??
+            dshTimeContextPath(view) ??
+            dshPastedImagePath(view) ??
+            dshToolJobNoticePath(view) ??
+            dshMnemonPath(view) ??
+            dshSubagentSettledPath(view) ??
+            dshAgentRelayPath(view) ??
+            dshImageHandlePath(view) ??
+            dshImageOffloadPlaceholderPath(view)
+        );
+    },
 };
 
 /** #5142: raw-content pre-filter markers for the stored-row backfill — the

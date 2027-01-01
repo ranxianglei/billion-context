@@ -1,10 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, assignRefs, emptyRefMap, defaultConfig, summaryMessageId } from "acp-kernel";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { attachSubagentSessions, captureSubagentSessionIds, subagentSessionNote, subagentSessionsOf, syncSubagentSessions } from "../src/subagent-sessions.ts";
+import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 
 // #1702 (redesign of #1704 per review): the sub-agent session id is captured
 // from the dispatch pair's STRUCTURED field into a metadata sidecar at fold
@@ -210,6 +214,49 @@ test("#1702 integration: fold records the sidecar entry, keeps the summary byte-
     const carrier = { id: summaryMessageId(block.blockId), role: "system", contentType: "text" as const, text: block.summary };
     const attached = attachSubagentSessions([carrier], ctx.session as never);
     assert.ok(attached[0].text!.includes(`[acp-subagent-sessions: ${SES}]`));
+});
+
+test("#9725 integration: an egress-authority fold keeps the sidecar entry — the mirror's live set is the post-fold blocks, not the still-PRE-fold session.state", async () => {
+    // Hermetic store so the gate's egressOpLogSource never falls back to the
+    // default store; this session has no booked flow → foldSrc null → the
+    // booking's no-flow skip path commits the fold (the ONE commit-without-
+    // booking path, #9725). The mirror runs BEFORE the booking, while
+    // session.state is still PRE-fold.
+    const dir = mkdtempSync(join(tmpdir(), "bili-9725-sub-"));
+    const store = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    assert.ok(await store.waitForReplicas(5000), "store ready");
+    try {
+        const dispatch = seedDispatch("raw_2", "raw_3", SES);
+        const msgs = [
+            textMsg("raw_1", "user", "x".repeat(3000)),
+            ...dispatch,
+            textMsg("raw_4", "assistant", "y".repeat(3000)),
+            textMsg("raw_5", "user", "recent"),
+            textMsg("raw_6", "assistant", "recent"),
+            textMsg("raw_7", "user", "recent"),
+            textMsg("raw_8", "assistant", "recent"),
+            textMsg("raw_9", "user", "recent"),
+        ];
+        const ctx = opencode(withRefs(makeCtx(msgs, { preserveRecentMessages: 0, preserveRecentTokens: 0, compress: { minCompressRange: 0, minSummaryLength: 0 } })));
+        ctx.session.stats.lastInputTokens = 60000;
+        // #9725: the gate that defers the in-memory commit to the fold booking.
+        ctx.session.metadata.egressAuthority = true;
+        const MODEL_SUMMARY = "The user asked for research; a task sub-agent was dispatched and returned findings.";
+        const out = runApply(ctx, { content: [{ startId: "m00001", endId: "m00004", summary: MODEL_SUMMARY }] });
+        assert.ok(out.startsWith("[Compressed"), `expected success, got: ${out.slice(0, 120)}`);
+        const block = ctx.session.state.blocks.find((b) => b.active);
+        assert.ok(block, "expected an active block");
+        // The mirror's liveness check must run against the POST-fold blocks the
+        // fold commits (passed as liveBlocks). Against the still-PRE-fold
+        // session.state the fresh entry would be pruned the moment it is
+        // written, and the id would be lost forever — the folded originals are
+        // gone, there is no second capture.
+        assert.deepEqual(subagentSessionsOf(ctx.session)[block.blockId], [SES]);
+        assert.ok(out.includes(`[acp-subagent-sessions ${block.blockId}: ${SES}]`), `receipt must name the id:\n${out}`);
+    } finally {
+        await store.closeQuietly();
+    }
 });
 
 test("#1702 integration: non-opencode sessions get no sidecar and no receipt note", () => {

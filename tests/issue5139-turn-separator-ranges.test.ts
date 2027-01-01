@@ -25,7 +25,7 @@ import { repairResponsesAssistantOrdering } from "../src/server/responses-orderi
 import { stripKernelSummaries } from "../src/server.ts";
 import { isResponsesTurnSeparatorId, withoutTurnSeparators } from "../src/turn-separator.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const LIMIT = 200000;
 const pad = (n: number) => "x".repeat(n);

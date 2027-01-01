@@ -158,7 +158,7 @@ test("#2733: consumption re-fold keeps the pin first, drops stale copies, stays 
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as { port: number }).port;
 
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts: ProxyOptions = {
             port: 0,

@@ -52,7 +52,9 @@ import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
-import { recordEgressTurn, buildEgressViewRows } from "../src/storage/egress-record.ts";
+import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { egressStateView } from "../src/storage/egress-state.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
@@ -158,7 +160,7 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         ctx.session.metadata["egressAuthority"] = true;
         const ustore = () => store.egressOpLogStore();
 
-        const row1 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
         assert.equal(row1.length, 81, "system + 80");
         await store.writeNow(persistable(ctx, ctx.messages));
 
@@ -172,12 +174,12 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
         const rebuilt = rebuildCoreFromLog(conversation);
         assert.ok(rebuilt, "the recorded view rebuilds byte-exactly");
-        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
         assert.equal(stamped[0]!.ledgerSeq, 1, "the r1 row carries structured rid 1 (the system row is sentinel 0)");
         assert.equal(stamped[9]!.ledgerSeq, 10, "the row for ref m00010 carries flow rid 10");
         assert.equal(stamped[39]!.ledgerSeq, 40);
         assert.equal(ctx.messages[0]!.ledgerSeq, undefined, "source cores are never stamped in place");
-        const twice = stampFlowNumbers(stamped, conversation) as BiliMessage[];
+        const twice = stampFlowNumbers(stamped, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
         assert.equal(twice, stamped, "a no-op re-stamp returns the same array (reference contract)");
 
         // --- (2) the REAL fold attests its interval in FLOW number space
@@ -197,13 +199,14 @@ test("A: live egress-on — kernel input carries flow numbers and a REAL fold at
         assert.deepEqual(blk.coveredRanges, [{ start: 10, end: 40 }], "the block's covered ranges = flow rids r10..r40 (m00010..m00040)");
 
         // --- (3) the flow bytes never carry a stamp
-        // #8908: recording the FOLDED view is the compress-fold booking — the
-        // ONE writer that retires rows — so it takes the diff path (fold:true);
-        // the normal per-row upsert emits no D and would leave the 31 folded-away
-        // rows live (82 rows instead of 51).
-        const row2 = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
-        assert.equal(row2.length, 51, "system + 50 folded");
+        // #9553: applyRanges (#9501 bookEgressCompressFold) is the fold booker —
+        // the D-run retiring the 31 folded rows and the summary carrier I land in
+        // the SAME ledger write. The former recordEgressTurn(fold:true) here
+        // double-booked the fold off a stale prev and died on "delete start rid
+        // 10 missing"; read the booked view instead (only the fold booker emits
+        // D — the per-row upsert would leave the 31 folded rows live).
         const view = egressStateView(vd(), sid);
+        assert.equal(view.length, 51, "system + 50 folded");
         const firstRow = view.find((r) => r.rid === 1);
         assert.ok(firstRow, "the r1 row exists in the flow view (msgid demoted to \"\" — the rid is the address)");
         assert.ok(((firstRow as { bytes?: string }).bytes ?? "").includes("\"r1\""), "the row's recorded bytes carry the r<rid> id");
@@ -228,7 +231,7 @@ test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanish
 
         // pre-arm: a plain legacy session with a folded block covering
         // b1..b2 — the table space is still the source (b1=seq 0, b2=seq 1).
-        const rowPre = recordEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: cores, systemText: "sys", nowMs: 1_000_000 });
+        const rowPre = recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: undefined, conversation: cores, systemText: "sys", nowMs: 1_000_000 }));
         ctx.session.state.blocks = [mkBlock("b-pre", 0, 1, ["c6-b1", "c6-b2"])];
         await store.writeNow(persistable(ctx, ctx.messages));
         let pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number } | undefined;
@@ -240,7 +243,7 @@ test("B: rollback re-ingest (plane OFF) - a kernel-attested block beats a vanish
         ctx.session.metadata["egressAuthority"] = true;
         const c5 = bm("c6-b5");
         ctx.messages = [...ctx.messages, c5];
-        recordEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 });
+        recordEgressTurn(planEgressTurn({ store: ustore()!, sessionId: sid, prev: rowPre, conversation: ctx.messages, systemText: "sys", nowMs: 1_005_000 }));
         await store.writeNow(persistable(ctx, ctx.messages));
         pre = vd().prepare("SELECT start_seq, end_seq FROM blocks WHERE session_id = ? AND block_id = ?").get(sid, "b-pre") as { start_seq: number; end_seq: number };
         assert.deepEqual([pre.start_seq, pre.end_seq], [0, 1], "arm marker present: the pre-arm block keeps its frozen-table numbers (b1=0, b2=1) - the flow-view bridge is retired (2026-12-21, owner ruling: egress-on does not support pre-arm/legacy sessions; off-to-on auto-migration is deferred)");

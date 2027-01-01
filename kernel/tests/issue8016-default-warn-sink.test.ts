@@ -6,62 +6,46 @@
 // was still the module-level `consoleWarnSink` singleton — one object for the
 // whole process — so every unwired core shared ONE budget: a busy core
 // exhausted the 40 and silently dropped a sibling core's diagnostics (shadow
-// core, parallel tests, multi-session host). This pins both directions:
-//   1. two unwired cores each log their own first 40 (independent budgets);
+// core, parallel tests, multi-session host). The fix wires
+// `createConsoleWarnSink()` — a FRESH sink per core — as the default. This pins
+// both directions:
+//   1. the per-core default-sink factory yields independent budgets (two cores
+//      never starve each other);
 //   2. the singleton `consoleWarnSink` keeps its historical shared budget
 //      (direct callers of screenRecommendedUnits that pass no sink — the
 //      documented legacy leg).
+//
+// #9316 note: this used to be driven end-to-end through two unwired
+// `createCore()` instances running the scan/applyView mismatch shape (LONG +
+// applyView head), which produced exactly one screen-drop per turn. #9316 made
+// the recommend node build on the applyView, so that shape now has nothing
+// compressible and emits no drops — the end-to-end driver is gone. What remains
+// pinned here is the per-core budget MECHANISM: `createConsoleWarnSink()` hands
+// back a fresh sink with its own WeakMap-keyed budget, so two cores never starve
+// each other. The one-line wiring that relies on it — `createCore` defaulting to
+// `ports.warn ?? createConsoleWarnSink()` (compress.ts:438) rather than the
+// singleton — is no longer pinned end-to-end, because no simple processTurn
+// shape drops post-#9316 to drive it; a regression to the singleton would need a
+// content-rejection drop (projection.fatal / block-consumption / the #2663
+// split) to manifest. The mismatch shape's post-#9316 silence is pinned in
+// issue7791-warn-sink.test.ts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCore, defaultConfig, createInitialState, defaultCountTokens } from "../src/index.js";
-import { consoleWarnSink, warnScreenDrop } from "../src/recommend.js";
-import type { CoreMessage } from "../src/types.js";
+import { consoleWarnSink, createConsoleWarnSink, warnScreenDrop } from "../src/recommend.js";
 
-const cjk = (n: number): string => "问".repeat(n);
-
-function mk(parts: [string, CoreMessage["role"], number][]): CoreMessage[] {
-  return parts.map(([id, role, len]) => ({ id, role, contentType: "text", text: cjk(len) }));
-}
-
-function count(messages: CoreMessage[]): number {
-  return defaultCountTokens(messages.map((m) => m.text ?? "").join(""));
-}
-
-// Same session shape as issue7791's "units clear the gate then die at the
-// screen" case: 8 long messages, fold view = head only → exactly ONE
-// funnel-zero drop per turn (pinned by issue7791-warn-sink.test.ts).
-const LONG = mk([
-  ["u0", "user", 3000], ["a1", "assistant", 3000],
-  ["u2", "user", 3000], ["a3", "assistant", 3000],
-  ["u4", "user", 3000], ["a5", "assistant", 3000],
-  ["u6", "user", 3000], ["a7", "assistant", 3000],
-]);
-const LONG_HEAD = LONG.slice(0, 4);
-
-/** Run `turns` funnel-zero turns on `core`; each produces exactly one drop. */
-function runDrops(core: ReturnType<typeof createCore>, turns: number): void {
-  for (let i = 0; i < turns; i++) {
-    core.processTurn({
-      messages: LONG,
-      state: createInitialState(),
-      config: defaultConfig(200_000),
-      tokenCount: count(LONG),
-      renderTags: "none",
-      applyView: LONG_HEAD,
-    });
-  }
-}
-
-test("#8016: two unwired cores each keep their own screen-drop budget", () => {
+test("#8016: the per-core default-sink factory keeps independent budgets", () => {
   const lines: string[] = [];
   const real = console.warn;
   console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
   try {
-    const coreA = createCore(); // no warn port → default (fresh) sink
-    const coreB = createCore(); // no warn port → default (fresh) sink, distinct from A's
-    runDrops(coreA, 45); // A's sink: 45 drops → 40 logged, 5 suppressed
+    // Exactly what two unwired cores each get: createCore wires
+    // `ports.warn ?? createConsoleWarnSink()`, so each core's default sink is a
+    // fresh object with its own WeakMap-keyed budget.
+    const sinkA = createConsoleWarnSink();
+    const sinkB = createConsoleWarnSink();
+    for (let i = 0; i < 45; i++) warnScreenDrop(sinkA, `coreA unit m00001..m00002: ${i}`);
     const afterA = lines.length;
-    runDrops(coreB, 3); // B's sink: 3 drops → all 3 logged (its own budget)
+    for (let i = 0; i < 3; i++) warnScreenDrop(sinkB, `coreB unit m00001..m00002: ${i}`);
     assert.equal(afterA, 40, `core A should log its first 40, got ${afterA}`);
     assert.equal(
       lines.length - afterA,

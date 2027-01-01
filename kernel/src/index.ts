@@ -1,4 +1,6 @@
 export * from "./types.js";
+export { DefaultPlanStrategy, applyFoldExemptions } from "./plan-strategy.js";
+export type { PlanStrategy, PlanInput, FoldPlan } from "./plan-strategy.js";
 export { createCore } from "./compress.js";
 export type {
   Ports,
@@ -8,7 +10,6 @@ export type {
   ApplyCompressionInput,
   FoldDeltaInput,
   FoldDeltaInsertion,
-  FoldDeltaUpdate,
   FoldDeltaResult,
 } from "./compress.js";
 export {
@@ -122,17 +123,14 @@ export {
   parseBlockIdArg,
   findBlocksOverlappingMessages,
   findActiveAncestor,
-  activeAncestorIds,
   deactivateBlock,
   buildRestoredContentPreview,
   collectBlockContent,
-  markBlockRestoredInline,
 } from "./decompress.js";
 export type {
   DeactivateOptions,
   CollectedContentResult,
   CollectContentOptions,
-  InlineRestoreResult,
 } from "./decompress.js";
 export {
   retireBlocks,
@@ -266,6 +264,7 @@ export {
   listSearchAlgorithms,
 } from "./search.js";
 export {
+  collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
   hasMediaPayload,
@@ -277,9 +276,7 @@ export {
   matchToolPath,
   matchToolPattern,
   toolPathOf,
-  computeProtectedSetSnapshot,
   type LatestProtected,
-  type ProtectedSetSnapshot,
 } from "./protected.js";
 export {
   runPipeline,

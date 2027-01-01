@@ -625,9 +625,9 @@ Responses/OpenAI/Anthropic の通信形式で、内容のフィンガープリ�
 
 **ヘッダーのないクライアント（pi のようなもの）：匿名のプレフィックスアフィニティ。** 会話の合図がまったくない場合、プロキシは再送された履歴そのものからセッションを決めます（`src/prefix-affinity.ts`、#309）：リクエストが保存済みのセッションにつながり直すのは、その履歴が、そのセッションのメッセージの連なりを位置 0 からバイト単位で正確に再現する場合だけです。そうでなければ、決定的な自分専用の `pfa-…` のセッションを持ちます。結果として（#1262）：**再開した**会話は自分のセッションにつながり直します（プロキシを再起動したあとでも、#499）。**最初の発言が同じ新しいタスクは、ほかの会話のブロックを引き継ぎません** — 新しい、完全に別のセッションを作ります。使える合図がまったくないリクエストには、黙って衝突させるのではなく、明示的な 400 を返します。
 
-設計の記録と脅威モデル：[docs/session-identity.md](docs/session-identity.md)。
+設計の記録と脅威モデル：[docs/old/session-identity.md](docs/old/session-identity.md)。
 メッセージの粒度での兄弟分（識別子が割り当てられた id ではなく、内容から導かれる理由）は
-[docs/message-identity.md](docs/message-identity.md) です。
+[docs/old/message-identity.md](docs/old/message-identity.md) です。
 
 上流でのスティッキーなルーティングのために、プロキシが転送するのは、クライアントが
 すでに渡した識別子の値だけです（たとえば本文の `session_id` は、上流に
@@ -637,7 +637,7 @@ Responses/OpenAI/Anthropic の通信形式で、内容のフィンガープリ�
 
 ### 派生（子）セッションは親の圧縮済みコンテキストを引き継ぐ（#1333、#1362）
 
-子のセッション（空の履歴から始まるサブエージェント／フォーク）は、生まれたときに自分の系譜を報告します — その識別子の登録が `parentConversationId` を運び、プロキシが読み取り専用の `derivedFrom` のリンクを記録します — そのため、`decompress` / `search_context` は、子が自分では見ていない内容について、親の連なりをたどってフォールバックします（循環を防ぎ、深さの上限は 8）。子に何かがコピーされることはなく、親が変更されることもありません。親がわからない場合、子は単に新しく始めます。レーンごとの親の合図（pi/omp の `parentSession` ヘッダー、OpenCode V1/V2 の `parentID`）：[docs/session-identity.md](docs/session-identity.md#derived-child-sessions-lineage-at-birth-1333-1362)。claude/codex/dsh は、ここでは何も必要ありません：サブエージェントの間で 1 つのセッション id を共有するか、子のセッションという概念をまったく持たないためです。
+子のセッション（空の履歴から始まるサブエージェント／フォーク）は、生まれたときに自分の系譜を報告します — その識別子の登録が `parentConversationId` を運び、プロキシが読み取り専用の `derivedFrom` のリンクを記録します — そのため、`decompress` / `search_context` は、子が自分では見ていない内容について、親の連なりをたどってフォールバックします（循環を防ぎ、深さの上限は 8）。子に何かがコピーされることはなく、親が変更されることもありません。親がわからない場合、子は単に新しく始めます。レーンごとの親の合図（pi/omp の `parentSession` ヘッダー、OpenCode V1/V2 の `parentID`）：[docs/old/session-identity.md](docs/old/session-identity.md#derived-child-sessions-lineage-at-birth-1333-1362)。claude/codex/dsh は、ここでは何も必要ありません：サブエージェントの間で 1 つのセッション id を共有するか、子のセッションという概念をまったく持たないためです。
 
 ### 複数のインスタンスを動かす（#3633）
 

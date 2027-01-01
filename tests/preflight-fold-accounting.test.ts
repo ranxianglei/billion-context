@@ -9,7 +9,7 @@ import { preflightCompress } from "../src/preflight.ts";
 import { createSession } from "../src/session.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 const SUMMARY = "The original task, agreed constraints, completed work and next steps are preserved in this compact fixture summary.";
 
 for (const batch of [false, true]) for (const unknownBaseline of [true, false]) test(`preflight fold accounting stays linear in covered message IDs (batch=${batch}, unknown=${unknownBaseline})`, async (t) => {

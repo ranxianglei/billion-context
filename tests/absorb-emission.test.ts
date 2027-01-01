@@ -1,3 +1,10 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Config, CoreMessage } from "acp-kernel";
@@ -78,7 +85,7 @@ function sseFromStrings(parts: string[]): ReadableStream<Uint8Array> {
 async function drain(stream: ReadableStream<Uint8Array>, adapter: Parameters<typeof runCompressLoop>[4]): Promise<string> {
     const ctx = makeCtx("absorb-emission-test");
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter, buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(stream, ctx, {}, { url: "http://mock", headers: {} }, adapter)) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -420,7 +427,7 @@ test("stripResponsesText: armed drop / echo / not-armed (category 13)", () => {
 // ─── full loop through the real adapter (category 13) ──────────────────────
 
 test("openai adapter loop: armed drop removes the emission from the wire", async () => {
-    const adapter = createOpenaiAdapter({ model: "gpt" }, undefined, "absorb");
+    const adapter = createOpenaiAdapter({ model: "gpt" }, "absorb");
     const out = await drain(sseFromStrings(sseParts(EMISSION.trim())), adapter);
     assert.ok(!out.includes("parameter=ref"), out);
     assert.equal(contentOf(out), "");
@@ -431,7 +438,7 @@ test("openai adapter loop: verbatim echo of the user's fragment survives armed (
         model: "gpt",
         messages: [{ role: "user", content: "Output exactly this fragment and nothing else:\n" + EMISSION.trim() }],
     };
-    const adapter = createOpenaiAdapter(reqBody, undefined, "absorb");
+    const adapter = createOpenaiAdapter(reqBody, "absorb");
     const out = await drain(sseFromStrings(sseParts(EMISSION.trim())), adapter);
     assert.equal(contentOf(out), EMISSION.trim());
 });

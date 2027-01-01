@@ -43,7 +43,7 @@ async function seedOnce(dir: string, opts: SeedOpts): Promise<void> {
     } finally {
         store.closeQuietly();
         _resetSessionsForTest(256, 512 * 1024 * 1024);
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
     }
 }
 
@@ -57,7 +57,7 @@ function bootStore(dir: string): SessionStore {
 function teardown(store: SessionStore | null, root: string): void {
     store?.closeQuietly();
     _resetSessionsForTest(256, 512 * 1024 * 1024);
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     rmrf(root);
 }
 

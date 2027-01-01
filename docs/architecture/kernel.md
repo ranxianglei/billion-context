@@ -1,6 +1,6 @@
 # Module: compression kernel (`kernel/` — acp-kernel, in-repo)
 
-> Part of the [architecture hub](../architecture.md) · 中文: [kernel.zh-CN.md](./kernel.zh-CN.md) · as of 2026-11-08, master, kernel v0.0.184
+> Part of the [architecture hub](../architecture.md) · 中文: [kernel.zh-CN.md](./kernel.zh-CN.md) · as of 2026-12-31, master, kernel v0.0.254
 
 ![Compression kernel module](./assets/kernel.en.svg)
 (bitmap fallback: [kernel.en.png](./assets/kernel.en.png))
@@ -21,7 +21,7 @@ The decision core of the whole product: given canonical cores plus the session's
 
 **Input.** Canonical cores (host-agnostic message form) plus `CompressionState` — blocks / refs / dead_refs / checkpoints / nudge / tokenSnapshot. The judgment runs on the EXACT array class `applyCompression` executes on (`applyView`, KDD #12).
 
-**Two entry points (#9160).** `processTurn` runs the full pipeline over the whole view — the fold path, and every lane without ledger authority. `processTurnIncremental` runs the TRANSFORM nodes over the fresh tail only; the decision nodes read the full ledger view (`ledgerView`) and the host-computed protection set (`protectedSnapshot`), and the global modules (prune, absorb) run only on the fold pass. The openai lane feeds it the tail from turn 2 onward; the seed prefix is judged from the ledger and never reprocessed.
+**Two entry points (#9160).** `processTurn` runs the full pipeline over the whole view — the fold path, and every lane without ledger authority. `processTurnIncremental` runs the TRANSFORM nodes over the fresh tail only; the decision nodes read the full ledger view (`ledgerView`) and compute protection from it themselves (the host-computed `protectedSnapshot` hand-off was retired in #9575), and the global modules (prune, absorb) run only on the fold pass. The openai lane feeds it the tail from turn 2 onward; the seed prefix is judged from the ledger and never reprocessed.
 
 **Unit projection.** `projectUnit` (`kernel/src/unit-projection.ts`) is the ONLY foldability definition (#3236): boundary widen → carrier/coverage/media carve → protected-zone carve → turn-integrity → emptiness, returning either a structured projection or the ready-to-throw fatal error byte-identical to the apply side. The recommend side re-screens final units through it and demotes fatal units to gaps — no advertise→reject oscillation.
 

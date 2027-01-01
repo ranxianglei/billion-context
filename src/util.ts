@@ -68,6 +68,20 @@ export function hashId(s: string): string {
     return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 16);
 }
 
+/** #9438: normalize away the rendered acp citation tag (and the newline the
+ *  rendering inserts after it) so the same logical message compares identically
+ *  whether or not its text carries the server's acp rendering. The consumer is
+ *  the fork-prefix TEXT matcher (matchForkTextPrefix in src/agent/fork-adopt.ts):
+ *  the egress plane persists RENDERED text in the parent's ledger rows while a
+ *  fresh child replay projects RAW body text, so a byte-exact (role, text)
+ *  compare mismatches at position 0 even when the child genuinely inherits the
+ *  parent's prefix. Both sides are stripped through this one definition so they
+ *  cannot drift (same discipline as isLoopbackAddress below). Strips every
+ *  <acp ...>...</acp> span (plus one trailing newline) and trims. */
+export function normalizeAcpText(text: string): string {
+    return text.replace(/<acp\b[^>]*>[\s\S]*?<\/acp>\n?/g, "").trim();
+}
+
 /**
  * #1954 safety signal. bili's Responses adapter replays `input` as the FULL
  * conversation and strips `previous_response_id`, so it CANNOT materialize the
@@ -519,6 +533,28 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
     return {};
 }
 
+/** #9338: the marker + count classification on its own, WITHOUT an HTTP-status
+ *  gate. The status gate exists because a 2xx body could quote the markers for
+ *  unrelated reasons; an in-band SSE error frame has no status of its own (the
+ *  response is HTTP 200), so the relay classifies the frame payload it already
+ *  knows is an explicit error with this directly. Same patterns, same counts,
+ *  same `message` truncation as {@link inspectContextOverflow}. */
+export function classifyOverflowText(bodyText: string): ContextOverflowInfo {
+    const message = (bodyText ?? "").slice(0, 300);
+    if (!bodyText) return { isOverflow: false, message };
+    const isOverflow = CONTEXT_OVERFLOW_PATTERNS.some((p) => p.test(bodyText));
+    if (!isOverflow) return { isOverflow: false, message };
+    const counts = parseOverflowCounts(bodyText);
+    return {
+        isOverflow,
+        window: parseOverflowWindow(bodyText),
+        ...(counts.total !== undefined ? { requestedTotal: counts.total } : {}),
+        ...(counts.messages !== undefined ? { requestedMessages: counts.messages } : {}),
+        ...(counts.completion !== undefined ? { requestedCompletion: counts.completion } : {}),
+        message,
+    };
+}
+
 /** Inspect an upstream response for a context-overflow error. `status` is the
  *  HTTP status; `bodyText` is the (usually small) error body. 400/413 and any
  *  5xx are checked against the recognized context-too-long markers; the marker
@@ -526,25 +562,10 @@ function parseOverflowCounts(text: string): { total?: number; messages?: number;
  *  5xx is included because some gateways relay the model provider's overflow
  *  rejection under 502/503 rather than 400 (#2484). */
 export function inspectContextOverflow(status: number, bodyText: string): ContextOverflowInfo {
-    const message = (bodyText ?? "").slice(0, 300);
     const plausible = status === 400 || status === 413 || status >= 500;
-    if (!plausible) return { isOverflow: false, message };
-    if (!bodyText) return { isOverflow: false, message };
-    const isOverflow = CONTEXT_OVERFLOW_PATTERNS.some((p) => p.test(bodyText));
-    if (!isOverflow) return { isOverflow: false, message };
-    const counts = parseOverflowCounts(bodyText);
-    return {
-        isOverflow,
-        ...(isOverflow
-            ? {
-                window: parseOverflowWindow(bodyText),
-                ...(counts.total !== undefined ? { requestedTotal: counts.total } : {}),
-                ...(counts.messages !== undefined ? { requestedMessages: counts.messages } : {}),
-                ...(counts.completion !== undefined ? { requestedCompletion: counts.completion } : {}),
-            }
-            : {}),
-        message,
-    };
+    if (!plausible) return { isOverflow: false, message: (bodyText ?? "").slice(0, 300) };
+    if (!bodyText) return { isOverflow: false, message: (bodyText ?? "").slice(0, 300) };
+    return classifyOverflowText(bodyText);
 }
 
 // #4452: an intermediate gateway that rewrites a payload-size rejection into one

@@ -51,7 +51,7 @@ async function harness(opts: { context?: number } = {}) {
   _resetPluginStateForTest();
   resetToolRingForTest();
   _setForTest({});
-  const store = new SessionStore({ dir: join(root, "sessions"), enabled: false });
+  const store = new SessionStore({ dir: join(root, "sessions"), enabled: true });
   _setStoreForTest(store);
   const captured: string[] = [];
   const upstream = http.createServer((req, res) => {

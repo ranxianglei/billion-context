@@ -117,7 +117,7 @@ test("loadOptions: ACP_HOST=localhost is normalized to 127.0.0.1; explicit hosts
 //     an in-flight slot; pool-exhausted throws instead of growing the Map. ---
 
 test("getSession: throws when pool exhausted and the only candidate is in-flight", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest(1);
     try {
         const a = getSession("a");
@@ -135,7 +135,7 @@ test("getSession: throws when pool exhausted and the only candidate is in-flight
 });
 
 test("getSession: evicts an idle session to make room when at MAX", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest(1);
     try {
         const a = getSession("a");
@@ -170,7 +170,7 @@ test("getSession: evict-then-revisit reload enforces MAX_SESSIONS (#1064)", () =
 });
 
 test("getSession: below MAX, no eviction, no throw", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest(256);
     try {
         getSession("x");
@@ -183,7 +183,7 @@ test("getSession: below MAX, no eviction, no throw", () => {
 });
 
 test("_resetSessionsForTest: clamps MAX to minimum 1 (mirrors module-load clamp)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest(-5);
     try {
         const a = getSession("a");

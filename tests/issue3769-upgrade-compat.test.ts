@@ -233,7 +233,7 @@ test("upgraded pre-fold-gate state keeps rotation-hidden orphans hidden end-to-e
         upstream.close();
         upstream.closeIdleConnections?.();
         await once(upstream, "close").catch(() => undefined);
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         void rmrf(dir);
     }
 });

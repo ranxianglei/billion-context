@@ -58,7 +58,7 @@ async function startRig(): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as AddressInfo).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -185,7 +185,7 @@ test("#1295: declaration drives classification for known families (declared → 
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as AddressInfo).port;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

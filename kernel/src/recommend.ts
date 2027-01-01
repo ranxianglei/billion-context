@@ -22,6 +22,10 @@ import type {
 import type { CompressionState } from "./types.js";
 import { isToolMessage } from "./message-kind.js";
 import { coveredMessageIds, isLiveCheckpointCarrier } from "./state.js";
+import {
+  collectCompressCarrierCallIds,
+  collectCompressCarrierMessageIds,
+} from "./compress-carriers.js";
 import { SUMMARY_HEADER } from "./prune.js";
 import {
   collectFailedCompressCallIds,
@@ -30,13 +34,9 @@ import {
   hasUnrecoverableMediaPayload,
   isMessageLatestProtected,
   isMessageProtectedWithPairing,
-  isNeverPreserveRecent,
-  lastUserAnchor,
 } from "./protected.js";
 import { countMessageTokens, defaultCountTokens } from "./tokenize.js";
-import { classifyTurnMessages } from "./turn-anchors.js";
 import { computeIntegrityWithdrawals } from "./turn-integrity.js";
-import { evaluateRefold } from "./refold.js";
 import { segmentGroups } from "./segment.js";
 import {
   projectUnit,
@@ -62,168 +62,60 @@ function isSyntheticOrPruned(
 // ─── 1. Protected Refs (soft protection zone) ─────────────────────────────────
 
 /**
- * Compute the set of protected message refs (mNNNNN) that form the
- * "soft-protected zone" at the tail of the conversation.
+ * computeProtectedRefs — the recent soft-protection zone.
  *
- * Combines three rules:
- *   1. Last N messages (`config.preserveRecentMessages`)
- *   2. Last N tokens expanding backward (`config.preserveRecentTokens`)
- *   3. Last visible user message (couples to Rule 1)
+ * Owner directive (2026-12-31): recent-protection is REMOVED. This
+ * function used to compute a tail "soft-protected zone" from three recency
+ * rules — (1) last-N messages (config.preserveRecentMessages), (2) last-N
+ * tokens (config.preserveRecentTokens), (3) last visible user message — plus
+ * the #2886 recency-zone tool-pair symmetry. All of it is gone: in
+ * turn-aligned mode the recent window is NOT protected. Completed turns fold
+ * and the in-progress turn is never recommended, so there is no recent tail
+ * that needs shielding — and a permanent recent-zone meant user content (e.g.
+ * a pasted log) could never be reclaimed by any fold.
  *
- * Then closes the tool-pair gap (#2886): if either half of a (tool-call,
- * tool-result) pair is protected, both are. Without this, `neverPreserveRecentTools`
- * excludes list-matching results from `visible` while their paired call stays
- * protectable, so the zone can hold the call but not its result — the advisory
- * carve keeps the call visible and folds the result, stranding an orphan
- * function_call that strict Responses validators reject (HTTP 400).
+ * What still protects content is rule-based, not recency-based, and lives
+ * elsewhere:
+ *   - protected tools (skill/task/compress/acp_rule) + the system prompt ->
+ *     buildCompressibleRanges / protected.ts (collectProtectedToolCallIds,
+ *     ALWAYS_PROTECTED_TOOLS, SKILL_MD_ANCHOR_RE).
+ *   - tool-pair / turn integrity (no orphaned function_call, no stranded
+ *     reasoning run) -> the #684 turn-integrity gate + #3953 pair map at apply
+ *     time (unit-projection.ts), which never read this zone.
  *
- * Only considers visible, non-synthetic, non-pruned messages that have refs.
+ * So computeProtectedRefs now yields the EMPTY set for every caller. The
+ * parameters are retained only for signature compatibility.
  */
 export function computeProtectedRefs(
-  messages: CoreMessage[],
-  state: CompressionState,
-  config: Config,
-  // #8434 F-4: unified on the production estimator — every entry point that
-  // classifies or budgets tokens now shares defaultCountTokens as its
-  // default, so a forgotten parameter can never reopen the Finding-A drift.
-  countTokens: (text: string) => number = defaultCountTokens,
+  _messages: CoreMessage[],
+  _state: CompressionState,
+  _config: Config,
+  // #8434 F-4: retained on the production estimator for signature
+  // compatibility; unused since the recent-zone this budgeted was removed.
+  _countTokens: (text: string) => number = defaultCountTokens,
 ): Set<string> {
-  const preserveN = config.preserveRecentMessages;
-  const preserveTokens = config.preserveRecentTokens;
-  const covered = coveredMessageIds(state);
-
-  const result = new Set<string>();
-  const visible: { ref: string; tokens: number }[] = [];
-
-  for (const msg of messages) {
-    if (isSyntheticOrPruned(msg, covered)) continue;
-    // Exclude configured large-result tools from the recent-zone window.
-    // These are big inline payloads (restorations, file bodies, command
-    // output) that the model should be free to compress again immediately;
-    // counting them toward the last-N window would make them un-compressible
-    // and hide them from recommendations. The message stays fully visible —
-    // this only affects protection scope.
-    if (
-      isNeverPreserveRecent(
-        msg,
-        config.neverPreserveRecentTools,
-        config.preserveRecentTools,
-      )
-    )
-      continue;
-    const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref || ref === "BLOCKED") continue;
-    visible.push({ ref, tokens: countMessageTokens(msg, countTokens) });
-  }
-
-  // Rule 1: last N messages
-  if (preserveN > 0) {
-    for (const m of visible.slice(-preserveN)) {
-      result.add(m.ref);
-    }
-  }
-
-  // Rule 2: last N tokens (expand backward from tail)
-  if (preserveTokens > 0) {
-    let tokenAccum = 0;
-    for (
-      let i = visible.length - 1;
-      i >= 0 && tokenAccum < preserveTokens;
-      i--
-    ) {
-      result.add(visible[i]!.ref);
-      tokenAccum += visible[i]!.tokens;
-    }
-  }
-
-  // Rule 3: last visible user message. Protected whenever recent-message
-  // protection is on (preserveRecentMessages > 0) — this couples it to the
-  // same switch as Rule 1, so setting preserveRecentMessages = 0 fully opts
-  // out (needed by tests that compress the tail). Production defaultConfig
-  // uses 5, so the last user message is always protected in practice.
-  // Note: we scan the raw messages array (not `visible`) here so the last
-  // user message is still found even when a decompress tool result was
-  // skipped above — user intent is always protected regardless of recent
-  // tool results.
-  if (preserveN > 0) {
-    const anchor = lastUserAnchor(messages, covered, config);
-    if (anchor) {
-      const ref = state.messageRefs.byRaw[anchor.id];
-      if (ref && ref !== "BLOCKED") result.add(ref);
-    }
-  }
-
-  // Rule 4 (#8432): turn-aligned mode — every turn-anchor user message joins
-  // the soft zone, so recommended ranges never span a turn boundary and the
-  // #3953 truncation keeps anchors out of manual ranges too. Gated by
-  // turnAligned ALONE (not by preserveN): the mode is an independent opt-in.
-  // Mid-turn appends (steers) are NOT zone members — they are span-safe
-  // carve members (buildCompressibleRanges / filterProtectedToolMessages).
-  if (config.turnAligned === true) {
-    const { anchors } = classifyTurnMessages(messages, covered, config, countTokens);
-    for (const id of anchors) {
-      const ref = state.messageRefs.byRaw[id];
-      if (ref && ref !== "BLOCKED") result.add(ref);
-    }
-  }
-
-  // #2886: close the tool-pair gap. neverPreserveRecentTools drops big-result
-  // tools (read/bash/...) from `visible`, so a matching tool-result can never
-  // enter the recent zone while its paired tool-call (unmatched name) can.
-  // Rules 1/2 above may then protect the call but not the result; the advisory
-  // carve keeps the call visible and folds the result, stranding an orphan
-  // function_call that strict Responses validators reject (HTTP 400). Make the
-  // zone symmetric per pair: if either half is protected, protect both. This is
-  // monotonic (only adds refs), so it cannot shrink any previously-protected set.
-  {
-    const msgByRef = new Map<string, CoreMessage>();
-    for (const m of messages) {
-      const ref = m.id ? state.messageRefs.byRaw[m.id] : undefined;
-      if (ref && ref !== "BLOCKED") msgByRef.set(ref, m);
-    }
-    const callRefByToolCallId = new Map<string, string>();
-    const resultRefByToolCallId = new Map<string, string>();
-    for (const m of messages) {
-      if (!m.id || typeof m.toolCallId !== "string") continue;
-      if (isSyntheticOrPruned(m, covered)) continue;
-      const ref = state.messageRefs.byRaw[m.id];
-      if (!ref || ref === "BLOCKED") continue;
-      if (m.contentType === "tool-call") callRefByToolCallId.set(m.toolCallId, ref);
-      else if (m.contentType === "tool-result") resultRefByToolCallId.set(m.toolCallId, ref);
-    }
-    for (const ref of [...result]) {
-      const m = msgByRef.get(ref);
-      if (!m || typeof m.toolCallId !== "string") continue;
-      if (m.contentType === "tool-call") {
-        const r = resultRefByToolCallId.get(m.toolCallId);
-        if (r) result.add(r);
-      } else if (m.contentType === "tool-result") {
-        const c = callRefByToolCallId.get(m.toolCallId);
-        if (c) result.add(c);
-      }
-    }
-  }
-
-  return result;
+  return new Set<string>();
 }
 
 // ─── 2. Build Compressible + Protected Ranges ────────────────────────────────
 
-/** Numeric part of a message ref ("m00005" → 5); null for non-m refs. */
-function refNumber(ref: string): number | null {
+/** Numeric part of a message ref ("m00005" → 5); null for non-m refs.
+ *  Exported for TurnStrategy (#9753) so both strategies share the hole logic. */
+export function refNumber(ref: string): number | null {
   const m = /^m(\d+)$/i.exec(ref);
   return m ? Number(m[1]) : null;
 }
 
 /** True when a recorded-dead ref sits STRICTLY between two live ref numbers —
  *  the endpoints themselves are live (a dead endpoint can't be a compressible
- *  message), so only interior holes matter (#3192/#3205). */
-function hasDeadRefBetween(
-  deadRefNums: ReadonlySet<number>,
+ *  message), so only interior holes matter (#3192/#3205). Exported for
+ *  TurnStrategy (#9753) so both strategies share the identical hole check. */
+export function hasHoleRefBetween(
+  holeNums: ReadonlySet<number>,
   lo: number,
   hi: number,
 ): boolean {
-  for (const n of deadRefNums) if (n > lo && n < hi) return true;
+  for (const n of holeNums) if (n > lo && n < hi) return true;
   return false;
 }
 
@@ -241,11 +133,11 @@ interface NoMergeTarget {
  *  gap and position adjacency alone would re-emit one doomed span bracketing the
  *  dead ref. Runs over compressible + protected together so cross-type
  *  boundaries are covered too. */
-function markNoMergeAcrossDeadHoles(
+function markNoMergeAcrossHoles(
   ranges: NoMergeTarget[],
-  deadRefNums: ReadonlySet<number>,
+  holeNums: ReadonlySet<number>,
 ): void {
-  if (deadRefNums.size === 0 || ranges.length < 2) return;
+  if (holeNums.size === 0 || ranges.length < 2) return;
   const startPos = (r: NoMergeTarget): number =>
     r.startIndex ?? refNumber(r.startRef) ?? 0;
   const order = [...ranges].sort((a, b) => startPos(a) - startPos(b));
@@ -255,10 +147,49 @@ function markNoMergeAcrossDeadHoles(
     if (prevEnd === null || curStart === null) continue;
     const lo = Math.min(prevEnd, curStart);
     const hi = Math.max(prevEnd, curStart);
-    if (hi - lo > 1 && hasDeadRefBetween(deadRefNums, lo, hi)) {
+    if (hi - lo > 1 && hasHoleRefBetween(holeNums, lo, hi)) {
       order[i]!.noMergeBefore = true;
     }
   }
+}
+
+/**
+ * #9753: single source of truth for assembling a CompressibleRange from
+ * accumulated per-message sums. buildCompressibleRanges (MessageRangeStrategy)
+ * and TurnStrategy's buildSpanRange both call this, so the two strategies can
+ * never drift apart on range metrics. (They used to: buildCompressibleRanges
+ * computed toolPct as a running rounded average while buildSpanRange computed
+ * round(toolCount/count*100) — the two diverged by up to 1 point on some tool
+ * distributions.) toolPct is the exact count-weighted percentage.
+ */
+export function buildCompressibleRange(acc: {
+  firstRef: string;
+  lastRef: string;
+  firstIndex: number;
+  lastIndex: number;
+  count: number;
+  tokens: number;
+  chars: number;
+  toolCount: number;
+  userMsgs: number;
+  bridgeableGapBefore?: boolean;
+}): CompressibleRange {
+  const toolPct =
+    acc.count > 0 ? Math.round((acc.toolCount / acc.count) * 100) : 0;
+  const range: CompressibleRange = {
+    startRef: acc.firstRef,
+    endRef: acc.lastRef,
+    startIndex: acc.firstIndex,
+    endIndex: acc.lastIndex,
+    count: acc.count,
+    tokens: acc.tokens,
+    chars: acc.chars,
+    toolPct,
+    textPct: 100 - toolPct,
+    userMsgs: acc.userMsgs,
+  };
+  if (acc.bridgeableGapBefore) range.bridgeableGapBefore = true;
+  return range;
 }
 
 /**
@@ -314,15 +245,26 @@ export function buildCompressibleRanges(
 
   const covered = coveredMessageIds(state);
 
-  // #8432 turn-aligned: mid-turn appends ("steers") are carved from fold
-  // ranges like protected exchanges — span-safe, stay visible, never a fold
-  // boundary. Turn ANCHORS are not handled here: they are zone members via
-  // computeProtectedRefs Rule 4 and hit the protectedZoneRefs hard-gap
-  // branch below.
-  const turnSteers =
-    config.turnAligned === true
-      ? classifyTurnMessages(messages, covered, config, countTokens).steers
-      : undefined;
+  // #9753: covered-region holes. A message folded into an ACTIVE block leaves
+  // the visible array (its ref stays assigned) — a ref-map hole with NO
+  // array-index gap, structurally identical to a dead-ref hole (#3192). Array-
+  // adjacency segmentation would bridge it and emit a span straddling the
+  // covered block (the "t1 eats t1" straddle: a message-range fold then absorbs
+  // the nested block at outputTier 1). Collect covered refs' numbers so the
+  // hole checks below treat covered regions exactly like dead refs. Anchors
+  // carved out of a block are NOT in effectiveMessageIds, so they stay foldable.
+  const coveredRefNums = new Set<number>();
+  for (const coveredId of covered) {
+    const coveredRef = state.messageRefs.byRaw[coveredId];
+    if (coveredRef) {
+      const n = refNumber(coveredRef);
+      if (n !== null) coveredRefNums.add(n);
+    }
+  }
+
+  // #9753 (owner directive 2026-12-31): turnSteers computation REMOVED — the
+  // steer carve is gone; mid-turn user appends fold like ordinary messages.
+  // Turn alignment lives in the recommendation layer (TurnStrategy), not here.
 
   // Pairing: a tool-result may carry only toolCallId (no toolName). Collect the
   // callIds of protected tool-calls first, then protect matching results too.
@@ -369,12 +311,31 @@ export function buildCompressibleRanges(
       .map((ref) => refNumber(ref))
       .filter((n): n is number => n !== null),
   );
+  // #9753: dead-ref holes UNION covered-region holes. Both are ref-map holes
+  // with no array-index gap; both must break segmentation (in-loop below) and
+  // block re-merging (markNoMergeAcrossHoles). One combined set keeps a single
+  // authoritative hole check.
+  const holeRefNums = new Set<number>(deadRefNums);
+  for (const n of coveredRefNums) holeRefNums.add(n);
+  // #9800 (measure 3): compress carrier messages are holes too — never foldable
+  // (folding one deletes a still-active block's summary from the flow table).
+  const carrierMsgIds = collectCompressCarrierMessageIds(
+    messages,
+    collectCompressCarrierCallIds(state),
+  );
+  for (const carrierId of carrierMsgIds) {
+    const carrierRef = state.messageRefs.byRaw[carrierId];
+    if (carrierRef) {
+      const n = refNumber(carrierRef);
+      if (n !== null) holeRefNums.add(n);
+    }
+  }
   let lastCompressibleRefNum: number | null = null;
 
   for (const msg of messages) {
     msgIndex++;
     const ref = state.messageRefs.byRaw[msg.id];
-    if (!ref || ref === "BLOCKED") {
+    if (!ref) {
       // No ref = no slot in the ref map: mergeRangesToThreshold sees an index
       // hole here even though no skip flag fires. Record it as a hard gap so
       // bridging never spans an unrefed message (its foldability is untested).
@@ -398,6 +359,15 @@ export function buildCompressibleRanges(
     // SAME predicate the apply side uses, and treat it as a gap so no group
     // bridges across it. Stale carriers fold normally.
     if (isLiveCheckpointCarrier(msg, state)) {
+      skipSinceCompressible = true;
+      skipSinceProtected = true;
+      hardGapSinceCompressible = true;
+      continue;
+    }
+
+    // #9800 (measure 3): compress carrier (the tool-call holding a still-active
+    // block's summary) — never foldable, hard gap like checkpoint carriers.
+    if (carrierMsgIds.has(msg.id)) {
       skipSinceCompressible = true;
       skipSinceProtected = true;
       hardGapSinceCompressible = true;
@@ -448,35 +418,24 @@ export function buildCompressibleRanges(
       continue;
     }
 
-    // #8432: mid-turn append (steer) — span-safe carve class: listed under
-    // protected (the nudge names it explicitly), the range may span it, and
-    // the apply-side carve keeps it visible. hardGapSinceCompressible stays
-    // untouched — same class as the protected-exchange branch above.
-    if (turnSteers?.has(msg.id)) {
-      protectedMsgs.push({
-        ref,
-        gapBefore: skipSinceProtected,
-        tokens: countMessageTokens(msg, countTokens),
-        tools: ["user (mid-turn append)"],
-        index: msgIndex,
-      });
-      skipSinceProtected = false;
-      skipSinceCompressible = true;
-      continue;
-    }
+    // #9753 (owner directive 2026-12-31): steer carve REMOVED. Mid-turn user
+    // appends are no longer a protected span-safe class — they fall through to
+    // the compressible branch below and fold like ordinary messages. Turn
+    // protection now lives only in the recommendation layer (TurnStrategy).
 
-    // #3192/#3205: break the group at a dead-ref hole between this message and
-    // the previous compressible one (a dropped message leaves no array slot, so
-    // no earlier gap flag fires). Same level as covered/pruned/carrier gaps.
+    // #3192/#3205/#9753: break the group at a ref-map hole between this message
+    // and the previous compressible one — a dead ref OR a message folded into an
+    // active block (both leave no array slot, so no earlier gap flag fires).
+    // Same level as covered/pruned/carrier gaps.
     const curRefNum = refNumber(ref);
     if (
-      deadRefNums.size > 0 &&
+      holeRefNums.size > 0 &&
       curRefNum !== null &&
       lastCompressibleRefNum !== null
     ) {
       const lo = Math.min(curRefNum, lastCompressibleRefNum);
       const hi = Math.max(curRefNum, lastCompressibleRefNum);
-      if (hi - lo > 1 && hasDeadRefBetween(deadRefNums, lo, hi)) {
+      if (hi - lo > 1 && hasHoleRefBetween(holeRefNums, lo, hi)) {
         skipSinceCompressible = true;
         hardGapSinceCompressible = true;
       }
@@ -556,41 +515,31 @@ export function buildCompressibleRanges(
   const compressible: CompressibleRange[] = [];
   for (const group of segmentGroups(compressibleMsgs)) {
     const first = group[0]!;
-    const range: CompressibleRange = {
-      startRef: first.ref,
-      endRef: first.ref,
-      startIndex: first.index,
-      endIndex: first.index,
-      count: 1,
-      tokens: first.tokens,
-      chars: first.chars,
-      toolPct: first.isTool ? 100 : 0,
-      textPct: first.isTool ? 0 : 100,
-      userMsgs: first.isUser ? 1 : 0,
-      ...(first.gapBefore && !first.gapHard
-        ? { bridgeableGapBefore: true }
-        : {}),
-    };
-    for (let i = 1; i < group.length; i++) {
-      const info = group[i]!;
-      range.endRef = info.ref;
-      range.endIndex = info.index;
-      range.count++;
-      range.tokens += info.tokens;
-      range.chars = (range.chars ?? 0) + info.chars;
-      if (info.isUser) range.userMsgs = (range.userMsgs ?? 0) + 1;
-      if (info.isTool) {
-        range.toolPct = Math.round(
-          (range.toolPct * (range.count - 1) + 100) / range.count,
-        );
-      } else {
-        range.toolPct = Math.round(
-          (range.toolPct * (range.count - 1)) / range.count,
-        );
-      }
-      range.textPct = 100 - range.toolPct;
+    const last = group[group.length - 1]!;
+    let tokens = 0;
+    let chars = 0;
+    let toolCount = 0;
+    let userMsgs = 0;
+    for (const info of group) {
+      tokens += info.tokens;
+      chars += info.chars;
+      if (info.isTool) toolCount++;
+      if (info.isUser) userMsgs++;
     }
-    compressible.push(range);
+    compressible.push(
+      buildCompressibleRange({
+        firstRef: first.ref,
+        lastRef: last.ref,
+        firstIndex: first.index,
+        lastIndex: last.index,
+        count: group.length,
+        tokens,
+        chars,
+        toolCount,
+        userMsgs,
+        bridgeableGapBefore: first.gapBefore && !first.gapHard,
+      }),
+    );
   }
 
   // Build protected groups (contiguous)
@@ -609,6 +558,7 @@ export function buildCompressibleRanges(
         count: 1,
         tokens: info.tokens,
         tools: [...info.tools],
+        refs: [info.ref],
         startIndex: info.index,
         endIndex: info.index,
       };
@@ -617,6 +567,7 @@ export function buildCompressibleRanges(
       pcur.endIndex = info.index;
       pcur.count++;
       pcur.tokens += info.tokens;
+      pcur.refs!.push(info.ref);
       for (const t of info.tools) {
         if (!pcur!.tools.includes(t)) pcur!.tools.push(t);
       }
@@ -624,7 +575,7 @@ export function buildCompressibleRanges(
   }
   if (pcur) protectedRanges.push(pcur);
 
-  markNoMergeAcrossDeadHoles([...compressible, ...protectedRanges], deadRefNums);
+  markNoMergeAcrossHoles([...compressible, ...protectedRanges], holeRefNums);
 
   return {
     compressible: compressible.filter((g) => g.tokens > 0),
@@ -856,25 +807,20 @@ export function screenRecommendedUnits(
       );
       return false;
     }
-    // #3371: the apply lane's livelock guard (compress.ts, pi#199) throws on
-    // a message-ref range that owns nothing new and only consumes active
-    // block(s) — UNLESS the shared refold verdict (evaluateRefold) classifies
-    // it a genuine in-place refold (#398: every in-span block restored-inline
-    // with a fully restored ancestor chain). Screen that exact shape through
-    // the SAME evaluateRefold (refold.ts — extracted from compress.ts for
-    // this) so an advertised unit can never be a guaranteed apply-time
-    // throw; real refolds stay advertised. Block-boundary units (bN..bM,
-    // promote/merge) take apply's explicit block route and are exempt, same
-    // as the apply-side guard.
+    // #3371: the apply lane's livelock guard (compress.ts, pi#199) returns a
+    // no-op receipt for a message-ref range that owns nothing new and only
+    // consumes active block(s) — a guaranteed fold-nothing. Screen that exact
+    // shape out so an advertised unit can never be a guaranteed apply-time
+    // no-op. Block-boundary units (bN..bM, promote/merge) take apply's
+    // explicit block route and are exempt, same as the apply-side guard.
     if (
       projection.filteredIds.length === 0 &&
       projection.consumedBlockIds.length > 0 &&
-      !projection.isBlockBoundary &&
-      evaluateRefold(state, unit).kind !== "refold"
+      !projection.isBlockBoundary
     ) {
       warnScreenDrop(
         warn,
-        `dropped unit ${unit.startRef}..${unit.endRef}: consumes only active block(s), not a refold`,
+        `dropped unit ${unit.startRef}..${unit.endRef}: consumes only active block(s)`,
       );
       return false;
     }

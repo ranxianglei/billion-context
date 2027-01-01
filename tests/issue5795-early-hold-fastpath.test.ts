@@ -317,7 +317,7 @@ function makeHarness(tag: string): Harness2 {
     _resetSessionsForTest();
     const root = mkdtempSync(path.join(os.tmpdir(), `e5795-${tag}-`));
     for (const k of ["HOME", "APPHOME", "HERMES_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[k] = root;
-    const store = new SessionStore({ dir: path.join(root, "sessions"), enabled: false });
+    const store = new SessionStore({ dir: path.join(root, "sessions"), enabled: true });
     _setStoreForTest(store);
     const captured: Capture[] = [];
     return { root, store, captured, upstream: makeScriptedUpstream(captured, null) };

@@ -21,7 +21,6 @@ import type { CoreMessage } from "acp-kernel";
 import { createCore, createInitialState, defaultConfig, assignRefs, emptyRefMap } from "acp-kernel";
 import { parseCompressInput } from "../src/compress-tool.ts";
 import { applyRanges, type RewriteCtx } from "../src/stream.ts";
-import { resolveDecompress } from "../src/decompress-shared.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void; logs: string[] };
 
@@ -92,18 +91,17 @@ test("#3859: multi-range request overlapping active blocks is refused on an empt
     assert.equal(ctx.session.state.blocks.length, blocksBefore, "existing blocks untouched");
 });
 
-test("#3859: a batch mixing a state-alone refold with an uncovered range is refused as a whole", () => {
+test("#3859: a batch mixing a state-vouchable covered span with an uncovered range is refused as a whole", () => {
     const ctx = makeCtx();
     assert.equal(fold(ctx, "m00001", "m00020", "z".repeat(60)).outcome, "applied");
     const blockId = ctx.session.state.blocks[0]!.blockId;
-    resolveDecompress({ blockId }, ctx as never); // flips restoredInline while the view still exists
     ctx.messages = [];
     ctx.compressMessages = [];
-    // First range alone would be vouchable (restoredInline refold from state);
+    // First range alone would be vouchable (fully covered by b1 in state);
     // the second has boundary refs past the last block → the WHOLE batch is
     // refused instead of half-landing while tombstoning the second half.
     const res = applyRanges(parseCompressInput({ content: [
-        { startId: "m00001", endId: "m00020", summary: "refolded" },
+        { startId: "m00001", endId: "m00020", summary: "resubmitted" },
         { startId: "m00079", endId: "m00080", summary: "y".repeat(100) },
     ] }), ctx);
     assert.equal(res.outcome, "refused");

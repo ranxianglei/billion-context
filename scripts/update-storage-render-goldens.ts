@@ -23,6 +23,16 @@ process.env.BILI_SNAPSHOT_SHADOW = "0";
 // tags plus the timestamp-aware ACP-TAGS doc variant into every per-turn
 // digest, so the freshly committed goldens would red all four wires again.
 process.env.BILI_MESSAGE_TIMESTAMPS = "0";
+// Parity #4 (#9439): the egress plane is OFF for this corpus. These goldens
+// pin RENDER/STORAGE fidelity with the kernel as the rendering authority —
+// the egress plane's ledger authority has its own suites (the plane-off
+// scoping precedent is eccdddc37 "scope legacy-wire suites off the egress
+// plane", same as tests/storage-engine-proofs.test.ts). #9295's legacy->full
+// storage switch lit the plane up as a side effect: the drive's dumb client
+// cannot survive the ledger-authority swap (the wire-lane fold never reached
+// the ledger — #9321, fix still unmerged; and 7439-5 drops dumb-client
+// edits by design), so the drive threw before it could record anything.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const GOLDEN_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "tests", "golden", "storage-render");
 fs.mkdirSync(GOLDEN_DIR, { recursive: true });

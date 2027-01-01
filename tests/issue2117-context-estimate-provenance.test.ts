@@ -230,7 +230,7 @@ test("settleUsageReport B: unknown model keeps the legacy behavior (ring continu
 });
 
 test("resetSessionCompression drops the new provenance/display fields at the boundary", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const s = getSession("i2117-reset");
     const st = s.stats;
     st.calibratedEstimate = 0.7;
@@ -289,7 +289,7 @@ function makeUpstream(factor: number): http.Server {
 }
 
 test("e2e: forward() publishes both calibers; usage wins the display after settle", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = makeUpstream(0.5);
     upstream.listen(0, "127.0.0.1");

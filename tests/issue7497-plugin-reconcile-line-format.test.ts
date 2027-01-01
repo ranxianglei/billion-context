@@ -14,7 +14,7 @@ import { reconcilePluginFoldCallIds, isPluginFoldCallId } from "../src/plugin.ts
 // plugin_ block's compressCallId was never reconciled to the real client id —
 // so the kernel judged the re-sent carrier an orphan and could sweep it.
 
-_setStoreForTest(new (await import("../src/persist.ts")).SessionStore({ enabled: false }));
+_setStoreForTest(new (await import("../src/persist.ts")).SessionStore({ enabled: true }));
 
 function makeSession(): Session {
     return {

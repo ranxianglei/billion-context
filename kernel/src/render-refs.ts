@@ -1,5 +1,5 @@
 import type { CoreMessage, CompressionState, MessageRefMap } from "./types.js";
-import { refForRaw, BLOCKED_REF } from "./refs.js";
+import { refForRaw } from "./refs.js";
 import { thinkingTokenValue } from "./tokenize.js";
 import type { PipelineNode, PipelineContext, NodeIO } from "./pipeline.js";
 
@@ -97,7 +97,7 @@ function renderMessage(
   timestamps = false,
 ): CoreMessage {
   const ref = refForRaw(map, message.id);
-  if (!ref || ref === BLOCKED_REF) return message;
+  if (!ref) return message;
 
   // #3939 ②/#3805: refs minted by the BLOCKED→numeric migration keep their
   // pre-migration UNTAGGED bytes until the next fold boundary — stamping the

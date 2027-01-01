@@ -1,6 +1,6 @@
 # Module: session & message identity
 
-> Part of the [architecture hub](../architecture.md) · 中文: [identity.zh-CN.md](./identity.zh-CN.md) · as of 2026-11-08, master
+> Part of the [architecture hub](../architecture.md) · 中文: [identity.zh-CN.md](./identity.zh-CN.md) · as of 2026-12-31, master
 
 ![Session & message identity module](./assets/identity.en.svg)
 (bitmap fallback: [identity.en.png](./assets/identity.en.png))
@@ -23,10 +23,12 @@ Decide which session a request belongs to, which of its messages are new versus 
 
 **Server-side render (D-lane, #3756).** For sessions bound to a readable unified store, the outbound PREFIX is rendered from the server transcript — row `seq` IS the message identity, signatures/hash are chain back-trace only; the tail stays client-verbatim for prefix-cache stability. Observing (`reconcileFoldCoverage`) and rendering are deliberately separate.
 
+**Egress-plane identity (default-on, 2026-12-09).** For egress-on sessions the message identity is the server-issued `rid` from the `egress_flow` ledger (`MAX(rid)+1`, append-only) — the host msgid is retired from the binding (#9013); the binding is rid-only. The anonymous / stage-0 identity ledger is `l1_world` (sess_raw → ledger_id, #5874/#7064). And the outbound view the model sees is the materialized `egress_state` — the state table decides what the model knows and does not know (owner ruling 2026-12-31); the flow is the append-only ledger behind it (history, rid numbering, rebuild source), so "the flow still has it" never means "the model can still see it."
+
 ## Key entries
 
 `src/session-id.ts` (session key + persona fork) · `src/prefix-affinity.ts` (anonymous resolution) · `src/server/snapshot-render.ts` (D-lane) · `src/fold-reconcile.ts` (reconcile ladder) · `src/agent/incremental-client.ts` (msgid envelope)
 
 ## Related
 
-[MESSAGE-IDENTITY](../message-identity.md) · [SESSION-IDENTITY](../session-identity.md) · [identity-channels](../identity-channels.md) · [msgid-infrastructure](../msgid-infrastructure.md) · [session-identity-resolution](../session-identity-resolution.md) · [storage](./storage.md)
+[egress-identity](../egress-identity.md) (current, eg mode) · [MESSAGE-IDENTITY](../old/message-identity.md) · [SESSION-IDENTITY](../old/session-identity.md) · [identity-channels](../old/identity-channels.md) · [msgid-infrastructure](../old/msgid-infrastructure.md) · [session-identity-resolution](../old/session-identity-resolution.md) · [storage](./storage.md)

@@ -2,25 +2,37 @@
 // coverage-fingerprint.mjs — bounded fingerprint of the fold-block coverage
 // state (egress-db-assert.mjs "D batch within fold target" grouping).
 //
-// The old code materialized, per flow op, one string per live block holding
-// that block's FULL sorted effectiveMessageIds joined with "," , then sorted
-// and joined the entries with "\u0000" — an unbounded diagnostic string that
-// grows with the whole id corpus of the session (the drive-by issue's
-// proposed hardening: hash instead of materialize, equality-exact).
+// #9327: the hash covers ONLY the retirement proof — a block's
+// coveredRanges (the sorted interval list; or the retired startSeq/endSeq
+// pair for legacy payloads, #9120). The old shape also
+// hashed effectiveMessageIds, which made every distill/recompress U row look
+// like a coverage change: summary references GROW as blocks get distilled
+// (carried blocks keep coveredRanges frozen at birth, #8242), so [5] part 2
+// opened a coverage group per distill and demanded a D batch that no fold
+// had created — a permanent false red on any session that distilled (the
+// wide-gate dsh/opencode/pi egress lanes). effectiveMessageIds remain the
+// fold TARGET inside egress-db-assert.mjs part 1 (what a D batch may
+// retire); only the change-detection component dropped.
 //
-// Equality semantics are preserved EXACTLY for legacy payloads (#9120:
-// payloads carrying `coveredRanges` hash the sorted interval list in the
-// coord component instead — see coverageEntryHash). The old entry string was
-//   `${id}:${p.startSeq ?? ""}:${p.endSeq ?? ""}:${ids}:${p.active !== false}`
-// with `ids = Array.isArray(p.effectiveMessageIds) ? [...ids].sort().join(",") : ""`,
-// or `${id}:invalid` when the payload did not parse. Here the SAME component
-// bytes are fed to sha256 incrementally (one update per component, same
-// order, same string conversions — including join()'s null/undefined → ""
-// rule), and the fingerprint is the sorted digests joined with "\u0000".
-// Two coverage states compare equal iff their entry-string multisets were
-// equal (sha256 collision probability ~2^-256 per pair — the tradeoff the
-// issue accepted for a bounded fingerprint), and the fingerprint string is
-// 64 chars per block regardless of how many ids a block carries.
+// #9361: the active flag is OUT too — same criterion, applied literally.
+// Host-side out-of-band ops flip active without any fold: decompress (#5765)
+// re-activates a block, syncBlocks (#3844/#3845) flips it either way. active
+// is not a retirement proof, so hashing it opened a coverage group per flip
+// and [5] part 2 demanded a D batch no fold had created — the false red of
+// issue #9361 category 1 (wide-gate 1225: opencode op 288 b1+b2 active→false
+// together, pi b1 off@45/on@88 + b2 off@76/on@106, dsh op 1766 b3+b5
+// active→false). A real fold still opens its group through coveredRanges
+// (a newborn block adds a fingerprint entry; a refold changes the coord),
+// so the assertion keeps its teeth on 换折叠不给 D.
+//
+// Bounded: sha256 per entry (64 chars per block regardless of corpus size),
+// digests sorted and joined with "\u0000" — equality-exact up to the ~2^-256
+// collision probability the hardening accepted. Entry bytes: `${id}:invalid`
+// when the payload does not parse, otherwise `${id}:${coord}` with
+// coord = the coveredRanges list sorted and joined "s-e,..." (join()'s
+// null/undefined → "" rule via joinPart) or `${startSeq}:${endSeq}` for
+// legacy payloads — the pre-#9120 entry string minus its ids component and
+// (since #9361) minus its active component.
 // ---------------------------------------------------------------------------
 import { createHash } from "node:crypto";
 
@@ -54,16 +66,13 @@ export function coverageEntryHash(id, payload) {
     h.update(":");
     h.update(String(p.endSeq ?? ""));
   }
-  h.update(":");
-  if (Array.isArray(p.effectiveMessageIds)) {
-    const ids = [...p.effectiveMessageIds].sort();
-    for (let i = 0; i < ids.length; i++) {
-      if (i > 0) h.update(",");
-      h.update(joinPart(ids[i]));
-    }
-  }
-  h.update(":");
-  h.update(String(p.active !== false));
+  // #9327: effectiveMessageIds deliberately NOT hashed — summary references
+  // grow with every distill/recompress while coveredRanges stays the birth
+  // fact (#8242 carried blocks); hashing ids opened a coverage group per
+  // distill and made [5] part 2 demand a D batch no fold had created.
+  // #9361: active deliberately NOT hashed either — decompress (#5765) and
+  // syncBlocks (#3844/#3845) flip it out-of-band with no fold and no D
+  // batch; active is not a retirement proof.
   return h.digest("hex");
 }
 

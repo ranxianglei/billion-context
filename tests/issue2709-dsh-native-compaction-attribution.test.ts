@@ -18,7 +18,7 @@ import {
 } from "../src/conflict-watch.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 function makeSession(id: string, metadata: Record<string, unknown> = {}): Session {
     return {

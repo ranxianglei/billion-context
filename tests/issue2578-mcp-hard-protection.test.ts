@@ -72,7 +72,7 @@ function mcpRuleCalls(view: CoreMessage[]): CoreMessage[] {
     return view.filter((m) => m.contentType === "tool-call" && m.toolName === "mcp__bili__acp_rule");
 }
 
-test("MCP acp_rule pair is BLOCKED and survives an explicit full-history fold", () => {
+test("MCP acp_rule pair survives an explicit full-history fold (#9575)", () => {
     const core = createCore();
     const state = createInitialState();
     const config = { ...loadOptions({}).kernelConfig, preserveRecentMessages: 0, preserveRecentTokens: 0 };
@@ -82,8 +82,8 @@ test("MCP acp_rule pair is BLOCKED and survives an explicit full-history fold", 
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
     const call = msgs.find((m) => m.contentType === "tool-call" && m.toolCallId === "rule-1")!;
     const result = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "rule-1")!;
-    assert.equal(refOf(call), "BLOCKED", "mcp__bili__acp_rule call ref is BLOCKED");
-    assert.equal(refOf(result), "BLOCKED", "mcp__bili__acp_rule result ref is BLOCKED");
+    assert.match(refOf(call) ?? "", /^m\d+$/, "mcp__bili__acp_rule call ref is a numeric ref");
+    assert.match(refOf(result) ?? "", /^m\d+$/, "mcp__bili__acp_rule result ref is a numeric ref");
 
     const spanEnd = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 20"))!;
     const res = core.applyCompression({

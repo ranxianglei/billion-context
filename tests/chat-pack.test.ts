@@ -79,7 +79,6 @@ test("buildCompressSystemPrompt substitutes both sections end-to-end (tri-state 
 test("open-objective carry-forward invariants survive in the chat wording (drift guard)", () => {
     for (const needle of [
         "Open objectives:",
-        "User said (m00132)",
         "TASK AS OF THIS BLOCK",
         "(answered)",
         "- TIMELINE",

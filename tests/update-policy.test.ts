@@ -171,6 +171,27 @@ test("parseDurationField: units, combinations, decimals, case, whitespace", () =
     for (const [text, want] of cases) assert.equal(parseDurationField(text), want, text);
 });
 
+test("parseDurationField: decimal seconds are exact — longest scale, then floor (#9805)", () => {
+    const cases: Array<[string, number]> = [
+        ["1.001s", 1_001],
+        ["1.005s", 1_005],
+        ["1.0009s", 1_000],
+        ["1.001s1.001s", 2_002],
+        ["0.0001s".repeat(10), 1],
+        ["1.0005s0.9995s", 2_000],
+        ["1.5h2.25m", 5_535_000],
+        ["0.1d0.01h0.001m0.001s", 8_676_061],
+        ["0.0004s0.00001m", 1],
+    ];
+    for (const [text, want] of cases) assert.equal(parseDurationField(text), want, text);
+});
+
+test("parseDurationField: huge magnitudes stay rejected, never Infinity", () => {
+    for (const bad of ["1" + "0".repeat(400) + "s", "9".repeat(400) + "w"]) {
+        assert.equal(parseDurationField(bad), undefined, bad.length + "-digit field");
+    }
+});
+
 test("parseDurationField: rejects everything else — callers ignore, never guess", () => {
     for (const bad of ["", "   ", "100", "ms", "15q", "1d12", "m15", "-15m", "1h 30m", "1e3s", "15 m"]) {
         assert.equal(parseDurationField(bad), undefined, JSON.stringify(bad));

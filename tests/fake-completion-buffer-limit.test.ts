@@ -65,7 +65,7 @@ async function fixture(mode: "proxy" | "plugin", replies: Reply[], cap: number, 
     await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
     const address = upstream.address();
     assert.ok(address && typeof address !== "string");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     _resetPluginStateForTest();

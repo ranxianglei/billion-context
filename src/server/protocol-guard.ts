@@ -143,6 +143,19 @@ export const PROTOCOL_HEADER_ALLOWLIST: ReadonlySet<string> = new Set([
     // rejected alongside b3 / traceparent.
     "x-opencode-client",
     "x-opencode-project",
+    // Subagent / fork lineage: opencode attaches x-opencode-parent-session-id
+    // AND x-parent-session-id together whenever the session carries a parentID
+    // (subagent / fork sessions); the main session sends neither, which is why
+    // every lane so far only proved the flat headers above. The guard 400'd
+    // every opencode subagent request under egress-on (repro 2027-01-01,
+    // opencode 2.4.3: "rejecting plugin-lane request, non-protocol header(s):
+    // x-opencode-parent-session-id, x-parent-session-id" → envelope FAULT on
+    // the child's first model call; #9822). bili does not consume them for
+    // identity (the src/session-id.ts ladder is untouched) — they are opencode
+    // client metadata the guard cannot ask opencode to drop, same reasoning as
+    // x-opencode-client / x-opencode-project above.
+    "x-opencode-parent-session-id",
+    "x-parent-session-id",
     // --- vendor client SDK auth header ---
     // The anthropic SDK authenticates with `x-api-key` (NOT `authorization`).
     // The dsh-anthropic native lane stamps it on every request; rejecting it
@@ -192,12 +205,11 @@ const PROTOCOL_HEADER_ALLOWLIST_PREFIXES: readonly string[] = [
     "anthropic-", // anthropic SDK headers: -version, -dangerous-direct-browser-access, -beta
     "x-goog-", // google SDK headers: x-goog-api-key, x-goog-api-client
     // --- bili's own protocol families (re-added: proven to belong) ---
-    // The pf full-resend watermark handshake (src/agent/pf-channel.ts +
-    // src/server/fastpath.ts): -count / -delta / -tail-ids (request) and -seq
-    // (response). The #8551 baseline parked the whole family as "legacy", but
-    // it is a live feature-gated path (rollout.features.pluginFullResendWatermark)
-    // and tests/issue7574-deferred-body-materialize.test.ts sends it on the
-    // plugin lane and expects 200 — the guard 400'd it (x-bili-pf-count rejected).
+    // The pf handshake family (src/agent/pf-channel.ts): -count / -delta /
+    // -tail-ids (request) and -seq (response). The server-side watermark
+    // engine that consumed them was retired (#9435); the allowlist entry
+    // stays so a stale client still carrying pf headers is not 400'd — with
+    // no server stamping the client loop never arms and the headers are inert.
     "x-bili-pf-",
     // Incremental-lane turn correlation id (#5658, src/agent/incremental-client.ts
     // INCREMENTAL_TURN_ID_HEADER): the native plugins (opencode-native / dsh / omp)

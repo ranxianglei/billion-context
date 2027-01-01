@@ -41,12 +41,9 @@ import {
     type EgressBlockSnapshot,
     type EgressBlockLedgerInput,
 } from "../src/storage/egress-block.ts";
-import {
-    buildEgressViewRows,
-    recordEgressTurn,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-egress-restart-hermetic-"));
@@ -126,7 +123,7 @@ function turn(
     msgs: EgressSourceMsg[],
     opts: { systemText?: string; blockLedger?: EgressBlockLedgerInput } = {},
 ): ReturnType<EgressOpLogStore["egressAppendTurn"]> {
-    return recordEgressTurn({
+    return recordEgressTurn(planEgressTurn({
         store: H.store,
         sessionId: sid,
         prev: H.store.egressStateView(sid),
@@ -136,7 +133,7 @@ function turn(
         nowMs: (now += 1_000),
         blockLedger: opts.blockLedger,
         armed: false,
-    });
+    }));
 }
 
 /** Simulate a restart: read the block load source (#9143 — materialized

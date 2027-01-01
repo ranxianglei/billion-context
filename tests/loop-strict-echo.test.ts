@@ -114,7 +114,7 @@ test("#762: loop re-request carries the blank strict-echo repair", async () => {
     setLogCapture((level, msg) => captured.push({ level, msg }));
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-reloop-"));
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const seenBodies: string[] = [];
     let n = 0;
     const { proxy, upstream, proxyPort, upstreamPort } = await startHarnessLoop((bodyText, res) => {

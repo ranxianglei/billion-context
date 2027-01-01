@@ -40,7 +40,7 @@ function resetState(): void {
     setBillingOverrides(undefined);
     _resetPluginStateForTest();
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
 }
 
 // ---------------------------------------------------------------------------

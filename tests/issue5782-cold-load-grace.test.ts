@@ -30,7 +30,7 @@ function fixture(run: () => Promise<void>): Promise<void> {
     try { return run(); } finally {
         store.closeQuietly();
         _resetSessionsForTest(256, 512 * 1024 * 1024);
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         rmSync(root, { recursive: true, force: true });
     }
 }

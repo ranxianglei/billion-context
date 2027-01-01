@@ -116,7 +116,7 @@ async function openaiScenario(sessionId: string, decided: boolean) {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -233,7 +233,7 @@ async function panelScenario() {
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: join(root, "sessions-panel"), enabled: false });
+    const store = new SessionStore({ dir: join(root, "sessions-panel"), enabled: true });
     _setStoreForTest(store);
     setRegistryForTest({});
     const usage = { input_tokens: 50_000, cache_read_input_tokens: 0, output_tokens: 10 };

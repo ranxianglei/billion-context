@@ -170,7 +170,7 @@ async function startRig(baseCompress: Record<string, unknown>, routeCompress?: R
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as AddressInfo).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const url = `http://127.0.0.1:${upstreamPort}`;
     const routes = routeCompress ? { [url]: { compress: routeCompress } } : { [url]: {} };

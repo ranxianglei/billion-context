@@ -10,18 +10,19 @@
 //
 // What stays in the lanes (deliberately):
 //   - the wire→core parse and the core→wire render (inbound/outbound),
-//   - the openai record leg, which is a DIFFERENT shape (recordEgressTurn
-//     direct + serveOpenaiOutbound + egressServedFromLog + an inner
-//     try/catch) — it reuses makeEgressDeferHandler but keeps its own body,
 //   - the fault ladder (per-lane: the typed-fault sets genuinely differ by
 //     what each lane can reach, and the F-C re-decode tail is protocol-specific).
+//
+// (The openai record leg once kept its OWN inline body — a different shape with
+// its own try/catch. That shape is retired: prepare-openai.ts is gone and all
+// four wires converge on the same runLane → this seam.)
 
 import { recordEgressTurnSafely, egressBlockLedgerFor, egressTruncationRids, egressKernelPass, type EgressAuthorityOutcome } from "./egress-lane-io.js";
+import { isFoldCarrierId } from "../turn-separator.js";
 import { registerEgressPending, migrateEgressPendingForRefold, type EgressPendingTurn } from "./egress-pending.js";
 import { syncCarrierRidsFromLedger, coveredRealHistoryIds, foldCoverage, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, snapshotMessages, restoreNudgeStamps, detectUnannouncedHistoryRewrite, applyCompactionArchive, markCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, absorbAbortedTurnGrowth, nudgeStampsOf, type NudgeStamps, type Session } from "../session.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
-import { carriesCodexLocalCompactionSummary, CODEX_LOCAL_COMPACTION_MIN_MISSING } from "../codex-compact.js";
 import { recordConflict, dshNativeCompactionWitness } from "../conflict-watch.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { type EgressViewRow } from "../storage/egress-state.js";
@@ -99,13 +100,12 @@ export function makeEgressDeferHandler(args: {
 //    in one call (onRebuilt), so "recording" secretly did outbound work too —
 //    exactly the write/read tangle #9174 untangles.
 //
-//    Form A (google/anthropic/responses) uses the pair below. openai's leg is a
-//    different shape (recordEgressTurn direct + an inner try/catch + a loud
-//    null-rebuild fault) and stays inline, but its read half now replays through
-//    the SAME rebuildCoreFromLog (see serveOpenaiOutbound in prepare-openai).
+//    All four wires (openai/anthropic/google/responses) converge on the pair
+//    below — openai's old inline record body is retired (prepare-openai.ts is
+//    gone; serveOpenaiOutbound in lane-converters has no production caller).
 // ---------------------------------------------------------------------------
 
-/** WRITE half (form A): book this turn's IUD rows into the egress op-log (the
+/** WRITE half: book this turn's IUD rows into the egress op-log (the
  *  "flow table") and backfill the carrier rids from the booked ledger (#9004:
  *  the carrier binds by rid, not msgid). Returns the booked rows, or null when
  *  the turn was NOT recorded.
@@ -150,32 +150,62 @@ export function recordEgressLaneTurn(args: {
      *  Persisted to the system row's `sys_in`; `systemText` stays in
      *  `bytes`. Required: the lane always holds the split. */
     systemInput: string;
+    /** #9801: the client's RAW tool-declaration bytes for the tools head row
+     *  (egress-tools). The proxy-injected bili tools are NOT stored. Omitted =
+     *  no tools row this turn. */
+    toolsInput?: string;
     chainDeclared?: boolean;
     deferTo: EgressDeferHandler;
 }): EgressViewRow[] | null {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, chainDeclared, deferTo } = args;
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, toolsInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
+    // #9606: PURE RESEND — the swap layer found ZERO fresh rows (tailFrom < 0
+    // with no unpaired rows; #9607: the interleaved shape — a paired row after
+    // a fresh row — throws EgressAuthorityRejectError at the pairing loop and
+    // never reaches this gate). There is nothing new
+    // to record, so the record leg is a NO-OP: return null like the #7574 gate
+    // above — the turn serves from the kernel output (serveFromLedger returns
+    // null on an unrecorded turn), no ack header rides the response, and the
+    // reply capture books the new res row on its own.
+    if (egressAuth?.pureResend === true) {
+        log("info", `[${sessionId}] egress-authority: pure resend — zero fresh rows, record leg is a no-op (nothing recorded this turn)`);
+        return null;
+    }
+    // #9556: the summary carrier (acp_summary_*) is a fold artifact booked ONCE by
+    // recordEgressFoldDelta (bookEgressCompressFold). resolveEgressAuthority
+    // re-emits it into the kernel view so sync-blocks' stillPresent signal keeps the
+    // block alive across turns, and the kernel carries it through to its output — but
+    // the per-turn record leg must NOT re-record it: the carrier's rid (its ledgerSeq,
+    // stamped by #9004 from block.carrierRid) is already in the ledger, so re-recording
+    // trips #9590's assertNoFullDuplicateWrites and bricks the session. Carve it out of
+    // the recording conversation here; the wire render (toWire) is a separate path and
+    // still sees the carrier, and the per-turn delta never emits D so the booked row is
+    // left untouched.
+    const recordConversation = conversation.filter((m) => !isFoldCarrierId(m.id));
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,
         incrementalResend,
         reanchor,
         reconcileAnchorRid,
-        conversation,
+        conversation: recordConversation,
         systemText,
         systemInput,
+        toolsInput,
         log,
         blockLedger: egressBlockLedgerFor(session),
         armed: egressArmed,
         chainDeclared,
         truncatedRids: egressTruncationRids(session.state),
         deferTo,
+        // #9689 phase A: persist the post-turn nudge every turn (was fold-only).
+        nudgeJson: JSON.stringify(session.state.nudge),
     });
     if (recorded !== null) syncCarrierRidsFromLedger(session, recorded);
     return recorded;
 }
 
-/** READ half (form A): replay the booked rows back into core and hand the lane
+/** READ half: replay the booked rows back into core and hand the lane
  *  the SOURCE OF TRUTH to render (owner ruling 2026-12-24: ④ write-table →
  *  ⑤ read-table → ③ render — the render CONSUMES the table read, it never
  *  precedes it). Returns the rebuilt core for an authoritative turn (swap
@@ -186,9 +216,8 @@ export function recordEgressLaneTurn(args: {
  *  An authoritative turn whose rebuild returns null is a LOUD fault (#9160
  *  exit-control hole): the ledger and the outbound would desync, so this throws
  *  EgressInvariantFaultError (loud 500, rule 0) rather than silently serving the
- *  kernel output beside the ledger. Gated on egressArmed && swap — the same
- *  authoritative gate the openai leg uses (prepare-openai.ts serveOpenaiOutbound
- *  null branch). */
+ *  kernel output beside the ledger. Gated on egressArmed && swap — the one
+ *  authoritative gate, on the shared seam every lane's record leg rides. */
 export function serveFromLedger(
     recorded: EgressViewRow[] | null,
     egressSwapApplied: boolean,
@@ -226,10 +255,7 @@ export function serveFromLedger(
  *    every historical quote/replay of the marker string hits an old id. openai
  *    threads it; the other lanes pass undefined (no novelty requirement) and the
  *    detector skips the novelty check (knownIds===undefined).
- *  @param checkCodex openai opts the codex detector in; the other lanes pass
- *    false (codex never transits their wire).
- *  @param codexHost isCodexHost(req.headers), computed by the caller; only read
- *    when checkCodex. */
+ */
 export function detectAndRebaseNativeCompaction(args: {
     session: Session;
     msgs: BiliMessage[];
@@ -238,10 +264,8 @@ export function detectAndRebaseNativeCompaction(args: {
     sessionId: string;
     titleGen: boolean;
     compactsClientSide: boolean;
-    checkCodex: boolean;
-    codexHost: boolean;
-}): { dshRebased: boolean; codexRebased: boolean } {
-    const { session, msgs, knownRefsBefore, log, sessionId, titleGen, compactsClientSide, checkCodex, codexHost } = args;
+}): { dshRebased: boolean } {
+    const { session, msgs, knownRefsBefore, log, sessionId, titleGen, compactsClientSide } = args;
     let dshRebased = false;
     if (!titleGen && compactsClientSide && session.state.blocks.some((b) => b.active)) {
         const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
@@ -264,26 +288,7 @@ export function detectAndRebaseNativeCompaction(args: {
             }
         }
     }
-    let codexRebased = false;
-    // #4521: codex's local auto-compaction lands on THIS wire too — a codex
-    // configured for chat completions never transits /v1/responses, so the #2372
-    // detector there cannot see it. Same signature+rebase as the responses lane
-    // (#2372). Runs after the dsh block so a profile matching both keeps the dsh
-    // precedence the responses lane has (dshHit wins there).
-    if (checkCodex && codexHost && !dshRebased && !titleGen && session.state.blocks.some((b) => b.active)) {
-        const coveredBeforeCodexCompact = coveredRealHistoryIds(session.state.blocks);
-        const codexGap = foldCoverage(coveredBeforeCodexCompact, msgs.map((m) => m.id));
-        if (codexGap && carriesCodexLocalCompactionSummary(msgs)) {
-            const missing = codexGap.expected - codexGap.matched;
-            if (missing >= CODEX_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= codexGap.expected) {
-                recordConflict(session, "native-compaction", `codex local auto-compaction: ${missing}/${codexGap.expected} covered id(s) replaced by the compacted history; rebasing ACP state (#2372)`);
-                log("warn", `[${sessionId}] codex local auto-compaction detected (${codexGap.matched}/${codexGap.expected} covered ids retained) — rebasing ACP state onto the compacted history (#2372/#4521)`);
-                markNativeCompactionBoundary(session);
-                codexRebased = reconcileNativeCompactionBoundary(session);
-            }
-        }
-    }
-    return { dshRebased, codexRebased };
+    return { dshRebased };
 }
 
 // ---------------------------------------------------------------------------

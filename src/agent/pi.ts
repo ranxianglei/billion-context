@@ -25,11 +25,11 @@ import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { validateMsgIds } from "../msgid-pin.js";
 import type { DirectSendPrep } from "./native-intercept.js";
-import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, fetchManifestHeaders, forwardTool, fetchStatus, fetchProxyVersion, manifestAdvertisesChannel, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
 import { createForkAdopter } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
-import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
+import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition, pluginCompressionProxyEnabled } from "../knobs.js";
 import { hostProfileFor } from "../host-profiles.js";
 
 export type Ctx = {
@@ -681,8 +681,8 @@ export { resolveEnvelopeIdsForFullResend as _resolveEnvelopeIdsForFullResendForT
 // ── Incremental turn client (#8994 — the x_bili_env envelope is retired) ──
 // The client sends an ORDINARY request body whose conversation is truncated
 // client-side to [anchor + delta]: the anchor is the last element carrying the
-// server's reply tag (dir="res"), re-derived from the conversation the client
-// already holds (idless — no ack, no on-disk boundary state). No anchor (first
+// server's <bili-anchor rid="N"> wire anchor (#9041), re-derived from the
+// conversation the client already holds (idless — no ack, no on-disk boundary state). No anchor (first
 // turn, or compaction rewrote history) → the full conversation goes out and the
 // server full-parses it. Both the plugin and proxy channels ride ONE server
 // path (rid de-dup + tailKey + deferred booking). The shared protocol half
@@ -727,8 +727,8 @@ export function envelopeWireEntriesOf(
 /** Shape the outbound body for the incremental turn (#8994 — the x_bili_env
  *  envelope and minimal body are retired). The shared SDK truncates the
  *  conversation client-side to [anchor + delta] (anchor = the last element
- *  carrying the server's dir="res" reply tag, re-derived from the conversation
- *  the client holds — idless, no ack / on-disk boundary); a fresh process
+ *  carrying the server's <bili-anchor rid="N"> wire anchor, re-derived from the
+ *  conversation the client holds — idless, no ack / on-disk boundary); a fresh process
  *  (e.g. `pi --continue` after a restart, #8782) holds no anchor yet, so its
  *  first turn ships the full conversation and the server full-parses it.
  *  Returns the body to send, or `undefined` = the ordinary full body goes out
@@ -953,7 +953,7 @@ function noProxyWarning(agent: string): string {
 
 const RETRY_INTERVAL_MS = 10000;
 
-type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[]; truncateOk?: boolean };
+type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[]; truncateOk?: boolean; compressionChannel?: boolean };
 
 // #2708: pi rebuilds its executable tool list per request — _refreshToolRegistry() walks
 // the live extension instances' tool maps into _toolRegistry, and setActiveToolsByName()
@@ -1053,11 +1053,36 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
                 return;
             }
         }
+        // #9882: compression-channel delegation. When the proxy advertises
+        // the channel, the wire injector serves the whole ACP toolset and
+        // the server owns the compression loop. A local registration here
+        // would be dead weight: the host's tool registry is process-global,
+        // so the copies ride the wire and the server's injectTool DROPS
+        // client entries for bili-owned names (mergeOwnedTools, #920 —
+        // bili's definitions win), so they can neither pull compression back
+        // to the client nor survive on the wire. The channel path skips
+        // registration to keep the wire and the host UI clean; the identity
+        // register below still runs (conversation/parent binding is
+        // independent of tool ownership). The probe sits AFTER the manifest
+        // fetch to keep the fetch's narrowing and failure path untouched —
+        // one extra headers GET per new session is the price. A probe
+        // failure is NOT a verdict: stay on the registration path.
+        let channel = state.compressionChannel === true;
+        if (!channel && pluginCompressionProxyEnabled()) {
+            try {
+                channel = manifestAdvertisesChannel(await fetchManifestHeaders(proxyBase));
+                if (channel) state.compressionChannel = true;
+            } catch (err) {
+                // unknown — the registration path below covers it (#2443:
+                // surface the declined probe instead of staying silent).
+                logHostEvent("warn", "[native-client]", `bili-plugin(${agent}): compression-channel probe failed (${err instanceof Error ? err.message : String(err)}) — staying on the local registration path (#9882)`);
+            }
+        }
         try {
             // toolsFor (not sid) guards the register loop: a retry after a
             // failed identity register re-fetches the manifest but must NOT
             // re-register the tools (the host may not dedupe by name).
-            if (state.toolsFor !== sid) {
+            if (!channel && state.toolsFor !== sid) {
                 for (const t of tools) pi.registerTool(manifestToTool(proxyBase, t, agent));
                 state.toolsFor = sid;
                 // #2708: remember what we put in the host registry so the
@@ -1822,6 +1847,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 }
                 if (state.toolsReady === true) {
                     headers["x-bili-plugin"] = agent;
+                    // #9882: delegation stamp — knob-gated, verdict-independent:
+                    // an older proxy ignores the unknown header (legacy lane),
+                    // a newer one executes compression server-side and injects
+                    // the toolset from the wire. In channel mode toolsReady
+                    // still flips (the manifest came FROM the proxy — #9078
+                    // evidence), so the marker rides too.
+                    if (pluginCompressionProxyEnabled()) headers["x-bili-plugin-compression"] = "proxy";
                     // #9078 (review): compaction-ownership evidence (carriedSids)
                     // requires toolsReady — reaching it means the manifest was
                     // fetched FROM the proxy, i.e. a request actually routed

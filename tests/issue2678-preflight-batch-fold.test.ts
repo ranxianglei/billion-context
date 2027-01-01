@@ -104,7 +104,7 @@ function maxOverlap(intervals: Interval[]): number {
 }
 
 async function startProxy(mainUrl: string, sumUrl: string, context: number): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     process.env.E2E_BATCH_SUM_KEY = "k";
     const proxy = await startServer({

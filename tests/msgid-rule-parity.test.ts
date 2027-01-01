@@ -17,7 +17,6 @@ import { MSG_IDS_BODY_FIELD, incomingMsgIdsOf, validateMsgIds } from "../src/msg
 import { PF_SLOT_UNKNOWN, pfCaptureIds, pfLearnStamp, pfRequestHeaders } from "../src/agent/pf-channel.js";
 import { ENVELOPE_MSG_IDS_FIELD, _hostMsgIdsOfForTest, _pfSlotIdsOfForTest } from "../src/agent/dsh-native.js";
 import { _screenMsgIdsForTest } from "../src/agent/incremental-client.js";
-import { _parseTailIdsForTest } from "../src/server/fastpath.js";
 
 const GOOD = "h_deadbeefcafe0001";
 const GOOD2 = "h_cafebabe12345678";
@@ -25,10 +24,10 @@ const RES = "acp_summary_anchor1";
 const CFC = "zero\u200bwidth"; // Cf format char: \p{C} yes, ASCII-C0 range no
 
 // Shared reject-class set (the classes the canonical validator names).
-type EntryCase = { name: string; value: unknown; /** raw wire decode can't express "non-string" post-decode */ noWire?: boolean; /** passes the LENIENT inbound collector by design */ inboundPasses?: boolean };
+type EntryCase = { name: string; value: unknown; /** passes the LENIENT inbound collector by design */ inboundPasses?: boolean };
 const REJECTS: EntryCase[] = [
-    { name: "non-string entry", value: 42, noWire: true },
-    { name: "null entry", value: null, noWire: true },
+    { name: "non-string entry", value: 42 },
+    { name: "null entry", value: null },
     { name: "empty string", value: "" },
     { name: "over-long (513)", value: "x".repeat(513) },
     { name: "reserved kernel prefix", value: RES },
@@ -54,7 +53,7 @@ test("all-or-nothing collectors reject every shared class identically (#5826 par
     // short-list shortcut anywhere.
     const cases: EntryCase[] = [];
     for (const r of [...REJECTS, CF_CASE]) {
-        const mk = (suffix: string): EntryCase => ({ name: `${r.name} / ${suffix}`, value: suffix === "alone" ? [r.value] : [GOOD, r.value], noWire: r.noWire, inboundPasses: r.inboundPasses });
+        const mk = (suffix: string): EntryCase => ({ name: `${r.name} / ${suffix}`, value: suffix === "alone" ? [r.value] : [GOOD, r.value], inboundPasses: r.inboundPasses });
         cases.push(mk("alone"), mk("mixed"));
     }
     for (const c of [...cases, DUP_ALONE, DUP_MIXED]) {
@@ -72,16 +71,12 @@ test("all-or-nothing collectors reject every shared class identically (#5826 par
         // only role: overlap with strictly-pinned stored ids is impossible for
         // such an id, so it can never mis-anchor).
         assert.equal(incomingMsgIdsOf({ [MSG_IDS_BODY_FIELD]: values }) === undefined ? undefined : "has", c.inboundPasses ? "has" : undefined, `incomingMsgIdsOf ${c.name}`);
-        // watermark wire decode (skipped where the input domain can't express
-        // the class post-decode).
-        if (!c.noWire) assert.equal(_parseTailIdsForTest(values.map((v) => encodeURIComponent(String(v))).join(",")), null, `parseTailIds ${c.name}`);
     }
     // The good shapes survive everywhere they travel.
     assert.equal(validateMsgIds([GOOD, GOOD2], 2).ok, true, "validateMsgIds good");
     assert.deepEqual(_hostMsgIdsOfForTest(objForm([GOOD, GOOD2])), [GOOD, GOOD2], "hostMsgIdsOf good");
     assert.equal(_screenMsgIdsForTest([GOOD, GOOD2]), true, "screenMsgIds good");
     assert.deepEqual(incomingMsgIdsOf({ [MSG_IDS_BODY_FIELD]: [GOOD, GOOD2] }), [GOOD, GOOD2], "incomingMsgIdsOf good");
-    assert.deepEqual(_parseTailIdsForTest(`${encodeURIComponent(GOOD)},${encodeURIComponent(GOOD2)}`), [GOOD, GOOD2], "parseTailIds good");
 });
 
 test("structural cases: non-array / empty / width mismatch / bulk cap (#5826 parity)", () => {
@@ -105,7 +100,6 @@ test("structural cases: non-array / empty / width mismatch / bulk cap (#5826 par
     assert.equal(_screenMsgIdsForTest([]), false, "screenMsgIds empty");
     assert.equal(_screenMsgIdsForTest(LONG_LIST), true, "screenMsgIds has no bulk cap");
 
-    assert.equal(_parseTailIdsForTest(""), null, "parseTailIds empty string -> no segments");
 });
 
 test("per-slot screening: bad slots ride ?, never poison neighbours (#5826 parity)", () => {
@@ -143,17 +137,4 @@ test("dsh envelope body field == server MSG_IDS_BODY_FIELD (structural mirror, r
     // envelope would silently stop being consumed. This pin makes the drift
     // a CI failure instead of a one-time "pin rejected" warn.
     assert.equal(ENVELOPE_MSG_IDS_FIELD, MSG_IDS_BODY_FIELD);
-});
-
-test("watermark wire encode/decode contract: %2C inside ids, literal commas separate (#5826 parity)", () => {
-    const withComma = "g,B";
-    // Literal separator commas stay unencoded; commas INSIDE ids travel %2C —
-    // split(",") then per-segment decode is unambiguous for arbitrary alphabets.
-    assert.deepEqual(_parseTailIdsForTest(`${GOOD},${encodeURIComponent(withComma)}`), [GOOD, withComma], "pfRequestHeaders-shaped emit decodes back");
-    assert.deepEqual(_parseTailIdsForTest(encodeURIComponent("a,b,c")), ["a,b,c"], "single id with commas survives whole");
-    assert.deepEqual(_parseTailIdsForTest("a,b"), ["a", "b"], "plain separators");
-    assert.deepEqual(_parseTailIdsForTest("%3F,%3F,%3F"), [PF_SLOT_UNKNOWN, PF_SLOT_UNKNOWN, PF_SLOT_UNKNOWN], "? repeats are EXPECTED (compressed slots)");
-    assert.equal(_parseTailIdsForTest("a,foo,a"), null, "real-id repeats void the whole list");
-    assert.equal(_parseTailIdsForTest(`${Array.from({ length: 2049 }, () => "x").join(",")}`), null, "> 2048 segments voids");
-    assert.equal(_parseTailIdsForTest("a,,b"), null, "empty segment voids");
 });

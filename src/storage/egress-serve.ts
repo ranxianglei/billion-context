@@ -26,7 +26,7 @@
  */
 
 import { type BiliMessage } from "acp-kernel/wire";
-import { type EgressViewRow } from "./egress-state.js";
+import { EGRESS_TOOLS_MSGID, type EgressViewRow } from "./egress-state.js";
 
 const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const;
 
@@ -38,7 +38,10 @@ const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const
 export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[] | null {
     const msgs: BiliMessage[] = [];
     for (const r of view) {
-        if (r.type === "system") continue;
+        // #9801: the tools head row is a declaration, not a conversation
+        // message — skip it like the system row (its bytes are the tools JSON,
+        // not a BiliMessage; parsing it as one would null the whole rebuild).
+        if (r.type === "system" || r.msgid === EGRESS_TOOLS_MSGID) continue;
         if (typeof r.bytes !== "string" || r.bytes.length === 0) return null;
         let m: unknown;
         try {
@@ -54,9 +57,11 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
     return msgs;
 }
 
-/** #9229 flow-authority READ: the flow table's system row IS the outbound
- *  system prompt — the table is the authority (owner ruling: "flow 表是啥
- *  渲染啥"). Matched on the #9013 sentinel — the system row IS rid 0 (the
+/** #9229 system-row READ: the state view's system row (rid 0) IS the
+ *  outbound system prompt — serving reads the materialized state view, so the
+ *  view decides the rendered prompt (owner ruling 2026-12-31; #9229 "flow 表是啥
+ *  渲染啥" — the booked row is the render source, the twin invariant keeps the
+ *  flow and state rows identical). Matched on the #9013 sentinel — the system row IS rid 0 (the
  *  U-gate exemptions key on the same sentinel, and op validation only lets
  *  the system row carry rid 0). The row's bytes ARE the system text
  *  (EgressViewRow.bytes);
@@ -67,6 +72,17 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
  *  then renders its legacy assembly. */
 export function readFlowSystem(view: readonly EgressViewRow[]): string | undefined {
     const row = view.find((r) => r.rid === 0);
+    return row === undefined ? undefined : row.bytes;
+}
+
+/** #9801 flow-authority READ (tools twin of readFlowSystem): the flow table's
+ *  tools head row IS the client's tool declaration — the table is the
+ *  authority. Matched on the EGRESS_TOOLS_MSGID sentinel (rid -1, the negative
+ *  head sentinel; the system row owns rid 0). The row's bytes ARE the recorded
+ *  declaration JSON. Returns undefined when the view carries no tools row
+ *  (the client declared none) — the caller then has nothing to re-emit. */
+export function readFlowTools(view: readonly EgressViewRow[]): string | undefined {
+    const row = view.find((r) => r.msgid === EGRESS_TOOLS_MSGID);
     return row === undefined ? undefined : row.bytes;
 }
 
@@ -93,7 +109,7 @@ export interface EgressExportMessage {
 export function rebuildCoreForExport(view: readonly EgressViewRow[]): EgressExportMessage[] | null {
     const core = rebuildCoreFromLog(view);
     if (core === null || core.length === 0) return null;
-    const nonSystem = view.filter((r) => r.type !== "system");
+    const nonSystem = view.filter((r) => r.type !== "system" && r.msgid !== EGRESS_TOOLS_MSGID);
     if (core.length !== nonSystem.length) return null;
     return core.map((m, i) => {
         const r = nonSystem[i]!;

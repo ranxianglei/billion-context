@@ -92,7 +92,7 @@ function proxyOptions(upstreamPort: number): ProxyOptions {
 }
 
 async function setup(): Promise<{ url: string; close: () => Promise<void> }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // opts.log must be ON for logMsg to reach the logger (and thus the
     // capture hook); mute the stderr leg so the traffic under test stays

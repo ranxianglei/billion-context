@@ -33,12 +33,14 @@ import { resolveLastAnchor } from "../src/server/body-stream.ts";
 import { stripRawStage } from "../src/marker/engine.ts";
 import {
     probeIncrResend,
+    tryAssembleIncrView,
     type IncrGate,
 } from "../src/server/egress-incremental.ts";
 import { appendAnchorToWire } from "../src/server/acp-tag-wire.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { registerEgressPending, type EgressPendingTurn } from "../src/server/egress-pending.ts";
 import { runCompressLoop, createOpenaiAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
@@ -65,7 +67,6 @@ function openaiBody(messages: unknown[], extra: Record<string, unknown> = {}): s
 }
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    hasIdentity: true,
     pfOwned: false,
     responsesCompact: false,
     ...over,
@@ -191,23 +192,35 @@ test("probe: a LATER un-anchored res tag is IGNORED — the probe forks at the a
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe: a res tag with NO anchor anywhere -> null (the res-tag fork fallback is retired, rule 0)", () => {
-    // The first-turn / interrupted case from the ruling: a partial row that
-    // booked its res tag but NEVER minted an anchor (deferred booking failed,
-    // the row is discarded, the client re-sends next request). With the res-tag
-    // fork fallback retired the probe must NOT fork at the res tag -- it returns
-    // null and the server full-parses. A conditional revival
-    // (`if (!lastAnchor && lastTag) fork at lastTag`) would pass every other
-    // test in this suite yet break here -- this is the regression guard.
+test("probe(#9496): a res tag with NO anchor anywhere -> an anchor-lost fork hit; the EMPTY ledger bootstraps (#9633 supersedes the full-parse first-booking ruling)", () => {
+    // #9496 requirement 2: a no-anchor request must NOT be read at the probe as
+    // "fresh session -> full parse". The probe forks on the last model-reply
+    // element (an anchor-lost hit) and the LEDGER decides: an issued anchor
+    // (lastAnchorRid) makes it a true anchor-loss (assemble the delta); no
+    // issued anchor + an EMPTY ledger is a bootstrap / fresh / id-reused
+    // session -> #9633: the assembler books the whole conversation as the first
+    // turn (the full-parse first-booking ruling is retired — the decision still
+    // lives in tryAssembleIncrView, which has ledger access).
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(7, "partial") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(
-        probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }),
-        null,
-        "res tag present but no anchor anywhere -> null, never fork at the res tag");
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "#9496: the probe forks on the last model reply (anchor-lost)");
+    assert.equal(r.hit.anchorLost, true);
+    assert.equal(r.hit.anchorLostRid, 7, "the fork element's res tag names its rid");
+    // The regression guard's INTENT is preserved end-to-end: with no issued
+    // anchor and an EMPTY ledger, the assembler books the whole conversation
+    // as the first turn (seed empty, tail = the conversation).
+    const v = tryAssembleIncrView({
+        incrHit: r.hit, isReprepare: false, internalFallback: false,
+        st: { egressStateView: () => [] } as unknown as EgressOpLogStore,
+        sessionId: "s", log: () => {}, lastAnchorRid: undefined,
+    });
+    assert.ok(v !== undefined && v !== null, "#9633: the empty ledger bootstraps — the conversation books as the first turn");
+    assert.equal(v.seedCount, 0);
+    assert.equal(v.tailCount, 3);
 });
 
 test("probe: anchor quotes are LOUDLY rejected by the same uniqueness + role gates as res tags (#9072-H1)", () => {
@@ -236,12 +249,14 @@ test("probe: anchor quotes are LOUDLY rejected by the same uniqueness + role gat
         "the anchored element must BE the server reply (assistant), not a user quote (#9072-H1)");
 });
 
-test("probe: no anchor AND no res tag -> null (legacy full parse, unchanged)", () => {
+test("probe: no anchor AND no res tag -> a BOOTSTRAP hit (#9633)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "no tags -> bootstrap (#9633)");
+    assert.equal(r.hit.bootstrap, true);
 });
 
 test("probe: the anchor works on every wire protocol (google model role / anthropic+responses assistant)", () => {
@@ -273,35 +288,46 @@ test("probe: the anchor works on every wire protocol (google model role / anthro
 
 // ─── D. the JSON non-streaming append ───────────────────────────────────────
 
-test("appendAnchorToWire: openai — string content appends, null content (tool-call-only) takes the anchor", () => {
+test("appendAnchorToWire: openai — the anchor rides reasoning_content (#9470), never the text content", () => {
     const anchor = renderAnchorTag(5);
     const strJson = { choices: [{ message: { role: "assistant", content: "hi" } }] };
     assert.equal(appendAnchorToWire(strJson, "openai", anchor), true);
-    assert.equal((strJson.choices[0] as any).message.content, "hi" + anchor);
+    assert.equal((strJson.choices[0] as any).message.content, "hi", "text content untouched");
+    assert.equal((strJson.choices[0] as any).message.reasoning_content, anchor);
     // A tool-call-only reply carries content:null — the anchor must still
     // ride, or the next turn's probe has no fork point and 500s on the
-    // stale-anchor guard (the exact #9036 failure).
+    // stale-anchor guard (the exact #9036 failure). #9470: it rides
+    // reasoning_content (null/absent -> string is valid on the wire).
     const nullJson = { choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] } }] };
     assert.equal(appendAnchorToWire(nullJson, "openai", anchor), true);
-    assert.equal((nullJson.choices[0] as any).message.content, anchor);
+    assert.equal((nullJson.choices[0] as any).message.content, null, "content stays null");
+    assert.equal((nullJson.choices[0] as any).message.reasoning_content, anchor);
+    // An existing reasoning_content accumulates.
+    const rcJson = { choices: [{ message: { role: "assistant", content: "hi", reasoning_content: "think" } }] };
+    assert.equal(appendAnchorToWire(rcJson, "openai", anchor), true);
+    assert.equal((rcJson.choices[0] as any).message.reasoning_content, "think" + anchor);
     const arrJson = { choices: [{ message: { role: "assistant", content: [{ type: "text", text: "hi" }] } }] };
     assert.equal(appendAnchorToWire(arrJson, "openai", anchor), true);
-    assert.deepEqual((arrJson.choices[0] as any).message.content, [{ type: "text", text: "hi" }, { type: "text", text: anchor }]);
+    assert.deepEqual((arrJson.choices[0] as any).message.content, [{ type: "text", text: "hi" }], "content array untouched");
+    assert.equal((arrJson.choices[0] as any).message.reasoning_content, anchor);
     assert.equal(appendAnchorToWire({}, "openai", anchor), false, "no choices => no-op");
 });
 
-test("appendAnchorToWire: anthropic / responses / google / unknown", () => {
+test("appendAnchorToWire: anthropic / responses / google / unknown — reasoning carriers (#9470)", () => {
     const anchor = renderAnchorTag(5);
     const anth = { content: [{ type: "text", text: "hi" }] };
     assert.equal(appendAnchorToWire(anth, "anthropic", anchor), true);
-    assert.deepEqual(anth.content, [{ type: "text", text: "hi" }, { type: "text", text: anchor }]);
+    assert.deepEqual(anth.content, [{ type: "text", text: "hi" }, { type: "thinking", thinking: anchor }], "unsigned thinking block");
     assert.equal(appendAnchorToWire({ role: "assistant" }, "anthropic", anchor), false, "no content array => no-op");
     const resp = { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "hi" }] }] };
     assert.equal(appendAnchorToWire(resp, "responses", anchor), true);
-    assert.deepEqual((resp.output as any[])[1], { type: "message", role: "assistant", content: [{ type: "output_text", text: anchor }] });
+    const item = (resp.output as any[])[1];
+    assert.equal(item.type, "reasoning");
+    assert.match(item.id, /^rs_bili-anchor_\d+$/, "provider-shaped rs_ id prefix");
+    assert.deepEqual(item.summary, [{ type: "summary_text", text: anchor }]);
     const google = { candidates: [{ content: { role: "model", parts: [{ text: "hi" }] } }] };
     assert.equal(appendAnchorToWire(google, "google", anchor), true);
-    assert.deepEqual((google.candidates[0] as any).content.parts, [{ text: "hi" }, { text: anchor }]);
+    assert.deepEqual((google.candidates[0] as any).content.parts, [{ text: "hi" }, { text: anchor, thought: true }], "unsigned thought part");
     assert.equal(appendAnchorToWire({ model: "x" }, "google", anchor), false, "no candidates => no-op");
     assert.equal(appendAnchorToWire({}, "unknown-protocol", anchor), false);
 });
@@ -334,7 +360,7 @@ function prepareTurn(
     nowMs: number,
 ): EgressPendingTurn {
     let handle: EgressPendingTurn | undefined;
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: undefined,
@@ -344,7 +370,7 @@ function prepareTurn(
         deferTo: (batch) => {
             handle = registerEgressPending(sid, batch, tailKey);
         },
-    });
+    }));
     assert.ok(handle !== undefined, "deferTo fired — the batch is buffered as pending");
     return handle!;
 }
@@ -520,7 +546,7 @@ function mockReply(anchorRid: number | null, calls: { save: number; tool: string
 
 async function drainLoop(ctx: Parameters<typeof runCompressLoop>[1], parts: string[]): Promise<string> {
     const chunks: Buffer[] = [];
-    for await (const chunk of runCompressLoop(sseFromStrings(parts), ctx, {}, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }), buildCompressSystemPrompt())) {
+    for await (const chunk of runCompressLoop(sseFromStrings(parts), ctx, {}, { url: "http://mock", headers: {} }, createOpenaiAdapter({ model: "gpt" }))) {
         chunks.push(chunk);
     }
     return Buffer.concat(chunks).toString("utf8");
@@ -578,6 +604,36 @@ test("loop wire order: a text-only round anchors before the synthesized completi
     assert.ok(anchorPos > 0);
     assert.ok(anchorPos < finishPos, "the anchor precedes the completion frame");
     assert.ok(finishPos < donePos);
+});
+
+test("loop wire channel: the anchor frame rides delta.reasoning_content — never a text delta (#9470)", async () => {
+    // #9470: the anchor moved from the text channel to the reasoning channel
+    // (OpenCode folds reasoning, so the anchor no longer interleaves with the
+    // tool-call grouping). The wire-order invariants are unchanged: after
+    // save(), before the terminal frame.
+    const calls = { save: 0, tool: [] as string[] };
+    const ctx = makeCtx("loop-anchor-9470-channel", mockReply(5, calls));
+    const out = await drainLoop(ctx, [
+        sseChunk({ role: "assistant" }, null),
+        sseChunk({ content: "hello" }, null),
+        sseChunk({}, "stop"),
+        "data: [DONE]\n\n",
+    ]);
+    assert.equal(calls.save, 1);
+    let anchorFrames = 0;
+    for (const line of out.split("\n")) {
+        if (!line.startsWith("data: ") || !line.includes("bili-anchor")) continue;
+        const parsed = JSON.parse(line.slice(6));
+        const c0 = parsed.choices?.[0];
+        assert.ok(c0, "the anchor rides a chat.completion.chunk");
+        assert.equal(c0.delta?.reasoning_content, renderAnchorTag(5), "the anchor rides delta.reasoning_content (#9470)");
+        assert.equal(c0.delta?.content, undefined, "no text delta carries the anchor");
+        anchorFrames++;
+    }
+    assert.equal(anchorFrames, 1, "exactly one anchor frame per booked round");
+    const anchorPos = out.indexOf("bili-anchor");
+    const donePos = out.indexOf("[DONE]");
+    assert.ok(anchorPos > 0 && anchorPos < donePos, "the anchor still precedes [DONE]");
 });
 
 test("loop wire order: an anchor-less reply (nothing booked) streams exactly as master", async () => {

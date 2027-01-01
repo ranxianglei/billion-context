@@ -66,6 +66,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { gateRolloutCfg } from "./rollout-cfg.mjs";
 import { logFirstMatch, logHas, logLastMatch, logMatches, logSize, logUnknownTools, readJsonl } from "./bounded-read.mjs";
+import { claudeLaneIdentity } from "./claude-identity.mjs";
 const requireSync = createRequire(import.meta.url);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -112,7 +113,7 @@ function snapbaseOn() {
   return !!snap && snap !== "0" && snap.toLowerCase() !== "off";
 }
 const MODEL_MAIN = MODEL_IDS[0];
-const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude")
+const AGENTS = (process.env.GATE_AGENTS || "dsh,pi,codex,opencode,claude,compress-health")
   .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 if (AGENTS.includes("opencode2"))
   console.log("[opencode2] NOTE env-blocked on some upstreams: transport websocket passes Responses-WS straight through (HTTP-only upstreams fail the WS handshake); transport http needs a real /v1/responses endpoint (some self-hosted servers have a Responses->chat mapping bug or 404). Lane asserts tools/claim/traffic; turn completion may fail against such upstreams — see #3461.");
@@ -132,6 +133,8 @@ if (AGENTS.includes("dsh-google"))
   console.log("[dsh-google] NOTE bili does NOT translate google->chat on egress — the recorder sees the google wire (:streamGenerateContent + contents/parts) exactly as dsh sent it. The lane is env-blocked unless the upstream exposes a /v1beta/models/<id>:generateContent door; the observed egress shape is recorded as the round-trip evidence (#3475 acceptance 2).");
 if (AGENTS.includes("dsh-proxy"))
   console.log("[dsh-proxy] NOTE proxy-mode contrast lane (#3475): same dsh host WITHOUT the billion-context bundle, driving the /bili/ prefix door (proxy mode, acp_summary carrier) — contrasts the native plugin lane in one script.");
+if (AGENTS.includes("compress-health"))
+  console.log("[compress-health] NOTE long-context compression canary: the reliable opencode v1 host with a longer marathon (default 48 chunks, GATE_COMPRESS_CHUNKS to tune) drives the session well past the window so the egress plane must keep booking folds. Verdicts are the shared ones — egress-db-assert.mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode calibration. This is the focused 'does compression work on a long context' signal for ANY host; a dsh-specific recurrence stays the dsh lane's job. Note: tuning chunks below 12 flips marathonFast (fold floor drops to 1), weakening the canary.");
 const TMO = Number(process.env.GATE_TURN_TIMEOUT_MS || 300_000);
 const DSH_VERSION = process.env.GATE_DSH_VERSION || "latest";
 const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
@@ -179,6 +182,89 @@ function must(bin, args, opts = {}) {
   const r = sh(bin, args, opts);
   if (r.status !== 0) throw new Error(`${bin} ${args.join(" ")} exited ${r.status}\n${r.stdout.slice(-2000)}\n${r.stderr.slice(-2000)}`);
   return r;
+}
+// Async counterpart of sh() for the long-running agent turns. sh() is
+// spawnSync, which BLOCKS the event loop — fine for the short setup/assert
+// helpers, fatal for turns: lanes run concurrently (main()'s Promise.all
+// laneWorkers, PAR default 4), so a hung host (e.g. opencode v1's plugin
+// subsystem deadlocking after the internal plugins load, #9384) would freeze
+// EVERY lane for the full timeout while spawnSync sits in the blocking call —
+// one stuck lane serializes the whole "parallel" gate (observed 2026-12-30
+// full-1230: compress-health warmup+t1..t4 all exit-null, each wedging the
+// run 300-600s). shAsync spawns non-blocking; detached lets the child lead its
+// own process group so the timeout SIGKILLs the whole group (the host may have
+// spawned children). Mirrors sh()'s return shape { status, pid, stdout,
+// stderr }; status is null on timeout/kill, exactly like spawnSync. stdio is
+// ["ignore","pipe","pipe"]: turns pass the prompt as argv (never stdin), and
+// NOT inheriting the parent pipes avoids the detached-child-holds-the-tee-pipe
+// wedge that bit the recorder (2026-11-14).
+//
+// Bounded resolution: a kill alone does NOT guarantee "close" fires — Node
+// defers "close" until every holder of the stdout/stderr pipes is gone, and a
+// grandchild the host spawned via setsid sits OUTSIDE the killed process group
+// yet keeps the pipe write-ends open. So after the timeout kill a GRACE timer
+// force-resolves the lane anyway; without it one pipe-holding grandchild would
+// wedge its lane (and its PAR slot) forever — strictly worse than spawnSync's
+// bounded return. The `exited` flag likewise stops the timer from signalling a
+// pid the OS may already have recycled. Output is captured as Buffers and
+// decoded once (per-chunk `string +=` would corrupt a multi-byte char split
+// across a pipe boundary). Known exposure: detached children and any setsid
+// grandchild can outlive the gate process itself on SIGKILL/Ctrl-C; the gate
+// runs in Docker where teardown reaps the container, and the timeout path
+// group-kills the host's tree, so this matches the recorder/proxy detached
+// pattern already used here.
+const SHASYNC_GRACE_MS = 5000;
+function shAsync(bin, args, opts = {}) {
+  return new Promise((resolve) => {
+    if (opts.input !== undefined) {
+      // stdin is hard-wired to "ignore" (turns pass the prompt as argv). Fail
+      // loud rather than silently drop an `input` a future caller passes.
+      resolve({ status: null, pid: -1, stdout: "", stderr: "shAsync: opts.input is not supported (stdin is ignored); pass the prompt via argv\n" });
+      return;
+    }
+    const tmo = opts.timeout ?? TMO;
+    const MAX = 64 * 1024 * 1024; // match sh()'s maxBuffer
+    let child;
+    try {
+      child = spawn(bin, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    } catch (e) {
+      resolve({ status: null, pid: -1, stdout: "", stderr: String(e) });
+      return;
+    }
+    const outBufs = [], errBufs = [];
+    let outBytes = 0, errBytes = 0, truncated = false;
+    let exited = false, killed = false, settled = false;
+    let tmoTimer = null, graceTimer = null;
+    const finish = (status, extra) => {
+      if (settled) return;
+      settled = true;
+      if (tmoTimer) clearTimeout(tmoTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      let stderr = Buffer.concat(errBufs).toString("utf8");
+      if (extra) stderr += extra;
+      if (truncated) stderr += "\n[truncated: output exceeded the 64MB cap — treat the turn as suspect]\n";
+      resolve({ status, pid: child.pid, stdout: Buffer.concat(outBufs).toString("utf8"), stderr });
+    };
+    child.stdout?.on("data", (d) => { if (outBytes < MAX) { outBufs.push(d); outBytes += d.length; } else truncated = true; });
+    child.stderr?.on("data", (d) => { if (errBytes < MAX) { errBufs.push(d); errBytes += d.length; } else truncated = true; });
+    child.on("error", (e) => { errBufs.push(Buffer.from(String(e) + "\n")); finish(null); });
+    child.on("exit", () => { exited = true; });
+    child.on("close", (code) => finish(killed ? null : code, killed ? `\n[killed: gate turn timeout after ${tmo}ms]` : ""));
+    if (tmo > 0) {
+      tmoTimer = setTimeout(() => {
+        if (exited) return; // already gone — close settles it; don't signal a possibly-recycled pid
+        killed = true;
+        try { process.kill(-child.pid, "SIGKILL"); }
+        catch { try { child.kill("SIGKILL"); } catch {} }
+        // If "close" never follows (a setsid grandchild outside the group holds
+        // the pipes), force-resolve so the lane is bounded unconditionally.
+        graceTimer = setTimeout(
+          () => finish(null, `\n[killed: gate turn timeout after ${tmo}ms; stdio held by a process outside the killed group]`),
+          SHASYNC_GRACE_MS,
+        );
+      }, tmo);
+    }
+  });
 }
 async function freePort() {
   return new Promise((resolve) => {
@@ -311,6 +397,15 @@ const NUDGE_WIRE_RE = /efficiency nudge to compress early|Context limit reached 
 // (the anchor-protection promise at the wire, not just in kernel unit tests).
 // The probe is the fixed prefix of t1Prompt; t2/t3/t4 prompts never contain it.
 const TURN_ALIGNED = String(process.env.GATE_TURN_ALIGNED || "") === "1";
+// #9753 turn-STRATEGY folding (GATE_TURN_STRATEGY=1): the NEW TurnStrategy
+// (compress.recommendStrategy:"turn") groups consecutive turns into one fold
+// range and renders the TURN-MODE COMPRESSION preamble into the nudge. It
+// implies turnAligned (TurnStrategy needs anchors). Analogous to GATE_TURN_ALIGNED
+// (#8432), which turns on anchor protection with the traditional message-range
+// strategy. Injected via writeWindow's bili.json compress block, which every
+// lane (native plugin lanes included) reads for compress config.
+const TURN_STRATEGY = String(process.env.GATE_TURN_STRATEGY || "") === "1";
+const TURN_MODE_WIRE_RE = /TURN-MODE COMPRESSION/;
 const TURN_NOTE_WIRE_RE = /Turn-aligned mode is ON/;
 const TURN_ANCHOR_WIRE_PROBE = "Read corpus.md in your cwd fully";
 // Recall must be a REAL answer: the full deterministic codeword on a TITLE line.
@@ -420,7 +515,10 @@ async function setupLane(agent, recipe) {
           ),
         },
       },
-      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED ? { turnAligned: true } : {}) },
+      // #9753: recipe.biliCompress lets ONE lane turn the strategy on without a
+      // global knob — opencode2turn carries {turnAligned,recommendStrategy:"turn"}
+      // while opencode2review (same run) stays the baseline.
+      compress: { preserveRecentTokens: 0, ...(TURN_ALIGNED || TURN_STRATEGY ? { turnAligned: true } : {}), ...(TURN_STRATEGY ? { recommendStrategy: "turn" } : {}), ...(recipe.biliCompress || {}) },
       ...gateRolloutCfg(),
     }, null, 2));
   writeWindow(BIG_WINDOW);
@@ -507,6 +605,7 @@ async function runLane(agent, recipe) {
   const marathonMinFolds = marathonFast ? 1 : MARATHON_MIN_FOLDS;
 
   try {
+    ctx.reviewTask = recipe.reviewTask;
     await recipe.setup(ctx);
     // One-time host warmup BEFORE timed turns: opencode v1 runs a one-time
     // sqlite storage migration on fresh XDG ("Performing one time database
@@ -1046,17 +1145,46 @@ async function runLane(agent, recipe) {
     const noteOnWire = reqs.some((r) => TURN_NOTE_WIRE_RE.test(JSON.stringify(r.body || {})));
     record(agent, "turn-aligned note rides the wire nudge", !wireNudge || noteOnWire,
       wireNudge ? (noteOnWire ? "wire:nudge+note" : "wire:nudge-seen-but-note-MISSING (#8432 note not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
-    // (2) Anchor protection at the wire: the t1 user message is a turn anchor
-    // — post-fold wire requests must still carry it verbatim. Every fold
-    // path makes the LAST request post-fold (preflight folds before
-    // forwarding the overshooting request; a model-side fold is followed by
-    // more requests; with no fold the anchor is trivially on the wire and
-    // the fold assertion above is the red one). Checking the last 10
-    // requests absorbs host-side request-shape quirks.
+    // (2) First-user-message (prune pin) at the wire: the t1 user message is
+    // the FIRST user message, pinned on the wire by prune's firstUserIndex
+    // (prefix-cache anchor). Post-fold wire requests must still carry it
+    // verbatim. (Owner directive 2026-12-31: turn-anchor PROTECTION was
+    // removed — non-first anchors now fold like ordinary messages — but the
+    // FIRST user message still survives via the prune pin, so this wire check
+    // stays valid, just for a different reason.) Last 10 requests absorb
+    // host-side request-shape quirks.
     const tail = reqs.slice(-10);
     const anchorSeen = tail.some((r) => JSON.stringify(r.body || {}).includes(TURN_ANCHOR_WIRE_PROBE));
-    record(agent, "turn anchor verbatim on post-fold wire", anchorSeen,
-      anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — anchor protection not visible at the wire`);
+    record(agent, "first user message (prune pin) verbatim on post-fold wire", anchorSeen,
+      anchorSeen ? `t1 prompt probe seen in the last ${tail.length} request(s)` : `t1 prompt probe MISSING from the last ${tail.length} request(s) — first-user prune pin not visible at the wire`);
+  }
+
+  // #9753 turn-STRATEGY (GATE_TURN_STRATEGY=1): the TURN-MODE COMPRESSION preamble
+  // must ride the wire nudge — the kernel renders it into the nudge when
+  // turn-aligned folding is on (renderNudgeText, gated on decision.turnAligned).
+  // Vacuous with no wire nudge; the hard nudge-delivery assertion above owns that.
+  if (TURN_STRATEGY) {
+    const preambleOnWire = reqs.some((r) => TURN_MODE_WIRE_RE.test(JSON.stringify(r.body || {})));
+    record(agent, "turn-mode preamble rides the wire nudge", !wireNudge || preambleOnWire,
+      wireNudge ? (preambleOnWire ? "wire:nudge+preamble" : "wire:nudge-seen-but-preamble-MISSING (#9753 TURN-MODE COMPRESSION not rendered into the nudge?)") : "no wire nudge this run (vacuous; hard nudge assertion covers delivery)");
+    // #9753 post-fold SHAPE at the wire: when the run folded, the turn shape
+    // must be visible — the summary carrier (acp_summary_) present AND turn
+    // anchors (user messages) still on the post-fold wire. "N anchors +
+    // 1 summary, content folded." Unit tests assert the exact counts; this is
+    // the wire-level proxy for the marathon/review lanes.
+    const foldHappened = logHas(biliLog, /Compressed m/);
+    const carrierOnWire = reqs.some((r) => /acp_summary_/.test(JSON.stringify(r.body || {})));
+    let userAnchorOnTail = false;
+    for (const r of reqs.slice(-10)) {
+      const b = r.body || {};
+      const input = b.input || b.messages || [];
+      if (Array.isArray(input) && input.some((m) => m && m.role === "user")) { userAnchorOnTail = true; break; }
+    }
+    record(agent, "post-fold wire shape: carrier + user anchors",
+      !foldHappened || (carrierOnWire && userAnchorOnTail),
+      foldHappened
+        ? (carrierOnWire && userAnchorOnTail ? "wire:carrier+user-anchors (turn shape ok)" : "BROKEN turn shape: carrier=" + carrierOnWire + " userAnchorsOnTail=" + userAnchorOnTail)
+        : "no fold this run (vacuous — carrier only appears after a fold)");
   }
 
   const noise = logUnknownTools(biliLog, 3);
@@ -1082,6 +1210,29 @@ async function runLane(agent, recipe) {
       const a = spawnSync("node", [path.join(HERE, "egress-db-assert.mjs"), dbFile, "--min-folds", String(marathonMinFolds), "--json", path.join(ctx.laneDir, "egress-assert.json")], { encoding: "utf8", timeout: 60_000 });
       const lines = (a.stdout || "").trim().split("\n").filter(Boolean);
       record(agent, `egress DB rows row-for-row (>=${marathonMinFolds} folds)`, a.status === 0, lines.slice(-2).join(" | ").slice(0, 200));
+    }
+  }
+  // ---- generic eg-mode DB calibration (any eg-on lane, not just fold marathons) ----
+  // User-enumerated eg-on invariants (eg<->state join, post-compression summary,
+  // nudge sanity, rid/op_seq density, U audit, misc reconciliation) run against ANY
+  // recorded egress session. Complements egress-db-assert.mjs (marathon rigor) and
+  // review-db-assert.mjs (review R1..R8). SKIPs (exit 2) when the plane was never
+  // recorded for this lane. Runs after the marathon verdict, before proxy teardown.
+  if (snapbaseOn()) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const egDbFile = path.join(ctx.laneDir, "xdg/data", dataDirNameFor(ctx.cand), "sessions", "index.db");
+    if (fs.existsSync(egDbFile)) {
+      const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), egDbFile, "--json", ...(recipe.marathon ? ["--fold-workload"] : [])], { encoding: "utf8", timeout: 60_000 });
+      if (egA.status !== 2) {
+        let egSummary = "unparseable verdict";
+        try {
+          const j = JSON.parse(egA.stdout);
+          const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+          const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+          egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+        } catch {}
+        record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
+      }
     }
   }
   if (ctx.proxy) { try { process.kill(-ctx.proxy.pid, "SIGKILL"); } catch {} }
@@ -1151,6 +1302,7 @@ async function runReviewLane(agent, recipe) {
   const sid = { v: null };
   const turns = task.turns;
   try {
+    ctx.reviewTask = recipe.reviewTask;
     await recipe.setup(ctx);
     if (!fs.existsSync(ocDb)) {
       const root = path.join(laneDir, "xdg/data");
@@ -1346,6 +1498,37 @@ async function runReviewLane(agent, recipe) {
         sid.v ? `review-db-assert produced no verdict (exit ${v.status}): ${String(v.stdout || v.stderr || "").slice(0, 200)}` : "no session id — verdict impossible");
     }
   }
+  // ---- #9753 turn-strategy shape gate (T1..T6) — turn-strategy lanes only ----
+  // The review R1..R8 verdict above reconciles ledger MECHANICS; this gates the
+  // turn-strategy SHAPE: first user message survives (prune pin), user messages
+  // fold like ordinary messages (Rule 4 removed 2026-12-31), a carrier per fold,
+  // no double-fold. Owner ruling 2026-12-30/31: permanent gate for any
+  // lane running recommendStrategy:"turn". SKIPs (exit 2) when the plane is absent.
+  if (recipe.biliCompress && recipe.biliCompress.recommendStrategy === "turn" && sid.v && biliDb && fs.existsSync(biliDb)) {
+    const t = spawnSync("node", [path.join(HERE, "turn-shape-assert.mjs"), "--bili-db", biliDb, "--session", sid.v], { encoding: "utf8", timeout: 60_000 });
+    if (t.status !== 2) {
+      const failLines = String(t.stdout || "").split("\n").filter((l) => l.startsWith("FAIL"));
+      record(agent, "turn-shape DB gate (T1..T6: anchors preserved, carrier present, no double-fold)", t.status === 0,
+        t.status === 0 ? "all turn-shape checks pass" : failLines.map((l) => l.slice(0, 180)).join("; ").slice(0, 400));
+    }
+  }
+  // ---- generic eg-mode DB calibration (user-enumerated eg-on invariants) ----
+  // Same generic eg<->state reconciliation as runLane: join, post-compression
+  // summary, nudge sanity, rid/op_seq density, U audit, misc. Complements the
+  // review R1..R8 verdict above. SKIPs (exit 2) when the plane never recorded.
+  if (snapbaseOn() && biliDb && fs.existsSync(biliDb)) {
+    const egA = spawnSync("node", [path.join(HERE, "eg-mode-assert.mjs"), biliDb, "--json"], { encoding: "utf8", timeout: 60_000 });
+    if (egA.status !== 2) {
+      let egSummary = "unparseable verdict";
+      try {
+        const j = JSON.parse(egA.stdout);
+        const fails = (j.checks || []).filter((c) => !c.skip && !c.pass);
+        const oks = (j.checks || []).filter((c) => !c.skip && c.pass);
+        egSummary = j.verdict + (fails.length ? " — " + fails.map((c) => c.name).join("; ") : " — all " + oks.length + " checks pass");
+      } catch {}
+      record(agent, "eg-mode DB calibration (generic eg-on assertions)", egA.status === 0, egSummary.slice(0, 300));
+    }
+  }
 }
 
 async function startManualProxy(ctx, args) {
@@ -1499,7 +1682,7 @@ const dshTurn = async (ctx, prompt, sid, tag) => {
   const args = ["--profile", "headless", "headless"];
   if (sid.v) args.push("--session-id", sid.v);
   args.push("--json", prompt);
-  const r = sh("dsh", args, { cwd: ctx.workDir, env: ctx.dshEnv, timeout: ctx.TMO });
+  const r = await shAsync("dsh", args, { cwd: ctx.workDir, env: ctx.dshEnv, timeout: ctx.TMO });
   ctx.lastHostPid = r.pid;
   fs.appendFileSync(path.join(ctx.laneDir, "turn-stderr.log"), `\n=== ${tag} exit=${r.status} ===\n${r.stderr}\n`);
   const { sid: s, final } = parseEvents(r.stdout);
@@ -1560,6 +1743,23 @@ const REVIEW_TASK_PR8728 = {
   ],
 };
 
+// #9701 review task: the compression-pipeline refactor PR (large diff, forces
+// real context growth so the nudge + turn-mode path actually fire). prCommit is
+// merged (ancestor of the candidate base), present in the read-only mirror.
+const REVIEW_TASK_PR9701 = {
+  checkpointEvery: 5,
+  prCommit: "e3c92100b96c3b3e5fba4bf626dc9fee9809abe1",
+  diffFile: "pr-9701.diff",
+  turns: [
+  "You are reviewing pull request #9701 on billion-context (commit e3c92100b96c3b3e5fba4bf626dc9fee9809abe1, a large refactor of the compression pipeline: pure-function conversion, layered nudge persistence, and a fix for forks losing nudge state). The full PR diff with its commit message is at review/pr-9701.diff relative to your current directory - read it first. If that file is absent, review the compression implementation in the repository instead. Do all of this now using your tools: (1) read the diff and its commit message; (2) read the surrounding implementation kernel/src/compress.ts, the new kernel/src/fold-pressure.ts, and kernel/src/types.ts from the repository; (3) analyze the pure-function refactor: which compression-pipeline logic became pure functions, what state is now threaded explicitly instead of mutated in place, and what fold-pressure.ts adds; (4) produce a structured review with sections Summary, Correctness, Edge cases, Test gaps, and Verdict (LGTM, comment, or request-changes) with file:line citations.",
+  "Follow-up 1: analyze the nudge layered persistence. How is nudge state now persisted per tier (for example lastNudgeShownTokens, lastShownByTier, lastT1FirePending), and where does the layered write happen? Trace the persistence path in kernel/src/compress.ts and identify any scenario where a tier stamp could be lost or written out of order. Cite exact lines.",
+  "Follow-up 2: this PR fixes forks losing nudge state (issue 9689). Find the fix in the diff, explain what the bug was (which nudge state a fork dropped), and how the refactor prevents it. Cite lines in kernel/src/compress.ts and any new tests under kernel/tests/issue9689-*.",
+  "Follow-up 3: trace the full recommend to nudge to apply path in the refactored code: how buildCompressibleRanges output feeds decideNudge, and how the nudge decision drives applyCompression. Identify any behavior changes the refactor introduces to this path, beyond pure refactoring. Cite lines in kernel/src/compress.ts.",
+  "Follow-up 4: draft the tests you would ADD for the gaps you found, in the existing style of kernel/tests/issue9689-compress-pure-stateless.test.ts and issue9689-nudge-barrier.test.ts. Write real test code (not pseudocode) covering at least: the pure-function invariants of the refactor, nudge-state survival across a fork, and turn-aligned folding with recommendStrategy set to turn.",
+  "Final turn: produce the complete PR review as a single structured comment with sections Summary, Correctness, Edge cases, Test gaps, and Verdict (LGTM, comment, or request-changes), with concrete file:line citations gathered across this session. This closes the review."
+],
+};
+
 // Dual-write the opencode2 config (XDG + cwd — some 2.x builds read
 // $XDG_CONFIG_HOME/opencode/opencode.json, the local dev build only honors
 // ./opencode.json in cwd). pluginShim: the native lane's plugin dir; proxy
@@ -1588,12 +1788,12 @@ function oc2SetWindow(ctx, w) {
   }
 }
 
-function oc2Turn(ctx, prompt, sid, tag) {
+async function oc2Turn(ctx, prompt, sid, tag) {
   const oc2 = (process.env.GATE_OC2_BIN || "npx --yes @opencode/cli@2").trim().split(/\s+/);
   const args = [...oc2.slice(1), "run", "--standalone", "--auto", "--format", "json", "-m", `openai/${MODEL_MAIN}`];
   if (sid.v) args.push("-s", sid.v);
   args.push(prompt);
-  const r = sh(oc2[0], args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+  const r = await shAsync(oc2[0], args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
   ctx.lastHostPid = r.pid;
   if (!sid.v) {
     // --format json emits event lines; capture the session id either from
@@ -1612,10 +1812,12 @@ function writeReviewFixture(ctx) {
   const fixDir = path.join(ctx.workDir, "review");
   fs.mkdirSync(fixDir, { recursive: true });
   ctx.reviewDiffWritten = false;
-  const sha = REVIEW_TASK_PR8728.prCommit;
+  const task = ctx.reviewTask || REVIEW_TASK_PR8728;
+  const sha = task.prCommit;
+  const diffName = task.diffFile || "pr-8728.diff";
   const g1 = sh("git", ["-c", "safe.directory=*", "--git-dir=/gate/src-repo", "show", sha]);
   if (g1.status === 0 && g1.stdout.includes("diff --git")) {
-    fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g1.stdout);
+    fs.writeFileSync(path.join(fixDir, diffName), g1.stdout);
     ctx.reviewDiffWritten = true;
   }
   if (!ctx.reviewDiffWritten) {
@@ -1625,7 +1827,7 @@ function writeReviewFixture(ctx) {
     // still falls through to the fetch below.
     const g2 = sh("git", ["-C", REPO, "show", sha]);
     if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-      fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
+      fs.writeFileSync(path.join(fixDir, diffName), g2.stdout);
       ctx.reviewDiffWritten = true;
     }
   }
@@ -1634,12 +1836,12 @@ function writeReviewFixture(ctx) {
     if (f.status === 0) {
       const g2 = sh("git", ["-C", REPO, "show", sha]);
       if (g2.status === 0 && g2.stdout.includes("diff --git")) {
-        fs.writeFileSync(path.join(fixDir, "pr-8728.diff"), g2.stdout);
+        fs.writeFileSync(path.join(fixDir, diffName), g2.stdout);
         ctx.reviewDiffWritten = true;
       }
     }
   }
-  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, "pr-8728.diff")).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
+  console.log(`-- lane ${ctx.agent}: review fixture pr-8728.diff ${ctx.reviewDiffWritten ? `written (${fs.statSync(path.join(fixDir, diffName)).size} bytes)` : "UNAVAILABLE — model will review the repo state"}`);
 }
 
 // ---- codex/claude host-store adapters (codexreview / claudereview) ----------
@@ -1695,6 +1897,27 @@ function codexRolloutScan(codexHome) {
     if (m) sid = m[1];
   }
   return sid ? { sid, file } : null;
+}
+
+function codexLastAgentAnswer(codexHome) {
+  // The egress plane appends the delta-lane anchor (<bili-anchor rid="N">) as a
+  // separate assistant message, so codex's --output-last-message (and
+  // task_complete.last_agent_message) is the anchor, NOT the model's answer.
+  // Recover the answer from the session transcript: the last agent_message
+  // whose text is not a bili anchor.
+  const file = newestJsonl(path.join(codexHome, "sessions"), (n) => n.startsWith("rollout-"));
+  if (!file) return null;
+  let last = null;
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o && o.type === "event_msg" && o.payload && o.payload.type === "agent_message" && typeof o.payload.message === "string") {
+        if (!/^<bili-anchor\b/.test(o.payload.message.trim())) last = o.payload.message;
+      }
+    }
+  } catch {}
+  return last;
 }
 
 function claudeTranscriptScan(cfgDir) {
@@ -1813,7 +2036,7 @@ export const RECIPES = {
       const args = ["-p", "--model", `gate/${MODEL_MAIN}`];
       if (sid.v || tag !== "t1") args.push("--continue");
       args.push(prompt);
-      const r = sh("pi", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      const r = await shAsync("pi", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       ctx.lastHostPid = r.pid;
       return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout, pid: r.pid };
     },
@@ -1857,8 +2080,14 @@ export const RECIPES = {
       const args = ["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--output-last-message", out];
       if (tag !== "t1") args.push("resume", "--last");
       args.push(prompt);
-      const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
-      const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      const r = await shAsync("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      // The egress plane's anchor rides as a separate assistant message, so
+      // --output-last-message is the anchor, not the answer. Prefer the
+      // transcript's last non-anchor agent message; fall back to the CLI's
+      // last-message file when the transcript yields nothing.
+      const answer = codexLastAgentAnswer(path.join(ctx.laneDir, "codex-home"));
+      const lastMessage = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
+      const final = answer !== null && answer.trim().length > 0 ? answer : lastMessage;
       return { ok: r.status === 0 && final.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: final };
     },
   },
@@ -1890,15 +2119,29 @@ export const RECIPES = {
           compaction: { auto: false },
         }, null, 2));
       ocFor(BIG_WINDOW);
-      ctx.env = { ...ctx.baseEnv, BILLION_CONTEXT_NODE: process.execPath };
+      // #9384: opencode v1 installs its plugin dependency (@opencode-ai/plugin)
+      // through a background npm/Arborist reify that Plugin.state JOINS (no
+      // timeout) before it loads external plugins. That reify runs npm's
+      // security audit, and the audit's MetavulnCalculator enumerates EVERY
+      // version of every advised package — @opencode-ai/plugin's packument
+      // carries thousands of nightly builds — so a cold-cache run burns 66s+
+      // of CPU and multiple GB of RAM just to audit (measured: "loading
+      // plugin" delayed +76s; host builds blow past 30GB). The audit result
+      // is cached only AFTER it completes, so every timeout-killed run starts
+      // over and never warms: the lane hangs forever. npm_config_audit=false
+      // is npm's own --no-audit switch (the gate's own npm installs already
+      // pass --no-audit): Arborist skips the audit step, the plugin itself
+      // loads and runs unchanged. Verified in bili-gate:latest: hang → full
+      // turn in ~8s against the real model.
+      ctx.env = { ...ctx.baseEnv, BILLION_CONTEXT_NODE: process.execPath, npm_config_audit: "false" };
     },
     // see runLane: absorbs the v1 CLI's one-time storage migration
     async warmup(ctx) {
       const model = MODEL1.model.split(",")[0];
-      const r = sh((process.env.GATE_OC1_BIN || "opencode").trim(),
+      const r = await shAsync((process.env.GATE_OC1_BIN || "opencode").trim(),
         ["run", "-m", `gate/${model}`, "--dangerously-skip-permissions", "Reply with the single word READY."],
         { cwd: ctx.workDir, env: ctx.env, timeout: 600_000 });
-      // sh() swallows exit codes — throw so runLane logs "warmup failed"
+      // shAsync() reports a timeout as status null (it does not throw) — throw here so runLane logs "warmup failed"
       // instead of a misleading "warmup ok" when the turn actually died.
       if (r.status !== 0) throw new Error(`opencode warmup exited ${r.status ?? "timeout"}\n${(r.stderr || "").slice(-300)}`);
     },
@@ -1913,7 +2156,7 @@ export const RECIPES = {
       const args = ["run", "-m", `gate/${model}`, "--dangerously-skip-permissions"];
       if (sid.v) args.push("-s", sid.v);
       args.push(prompt);
-      const r = sh((process.env.GATE_OC1_BIN || "opencode").trim(), args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      const r = await shAsync((process.env.GATE_OC1_BIN || "opencode").trim(), args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       ctx.lastHostPid = r.pid;
       // v1 CLI does NOT print the session id — capture it from storage:
       // newest ses_*.json under $XDG_DATA_HOME/opencode/storage (message/ &
@@ -2034,6 +2277,15 @@ export const RECIPES = {
       const port = await freePort();
       const cfgDir = path.join(ctx.laneDir, "claude-cfg");
       fs.mkdirSync(cfgDir, { recursive: true });
+      // #9353: one identity per lane run — the wire header carries it, the
+      // first turn's --session-id names the transcript with it (see
+      // claudeLaneIdentity for why both are needed). The mint flag makes the
+      // driver's bounded t1 retry RESUME the session instead of re-minting:
+      // 2.0.76 rejects a duplicate --session-id ("Session ID ... is already
+      // in use", exit 1 — verified against the pinned build), which would
+      // silently kill the retry path.
+      ctx.claudeIdentity = claudeLaneIdentity();
+      ctx.claudeSessionMinted = false;
       // plugin install bakes ANTHROPIC_BASE_URL (zone port); we override with
       // our own managed block pointing at THIS lane's manual proxy.
       fs.writeFileSync(path.join(cfgDir, "settings.json"), JSON.stringify({
@@ -2042,6 +2294,11 @@ export const RECIPES = {
           ANTHROPIC_API_KEY: "gate-local",
           ANTHROPIC_AUTH_TOKEN: "gate-local",
           DISABLE_AUTO_COMPACT: "1",
+          // #9353: the conversation identity on EVERY request (2.0.76 predates
+          // the native x-claude-code-session-id header; the egress plane is
+          // DEFAULT-ON and rejects identity-less requests — #309 identity
+          // gate — so without this the whole lane 400s before the first fold).
+          ANTHROPIC_CUSTOM_HEADERS: ctx.claudeIdentity.customHeaders,
         },
       }, null, 2));
       ctx.env = { ...ctx.baseEnv, CLAUDE_CONFIG_DIR: cfgDir, BILI_CLAUDE_NATIVE_PORT: String(port) };
@@ -2056,9 +2313,20 @@ export const RECIPES = {
     },
     async turn(ctx, prompt, sid, tag) {
       const args = ["-p"];
-      if (tag !== "t1") args.push("--continue");
+      // #9353: the FIRST t1 attempt mints the session identity (transcript
+      // <uuid>.jsonl + the same UUID on the wire); every later turn — and the
+      // driver's bounded t1 retry, which re-calls with the same tag once the
+      // transcript exists — resumes it. settings.json keeps the same UUID
+      // header on the wire, so egress_flow rows and the transcript scan stay
+      // keyed alike either way.
+      if (tag === "t1" && !ctx.claudeSessionMinted) {
+        ctx.claudeSessionMinted = true;
+        args.push("--session-id", ctx.claudeIdentity.sessionId);
+      } else {
+        args.push("--continue");
+      }
       args.push(prompt);
-      const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+      const r = await shAsync("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
       return { ok: r.status === 0 && r.stdout.trim().length > 0, why: r.stderr.slice(-300) || `exit ${r.status}`, out: r.stdout };
     },
     // claude-code's unfoldable floor sits near SMALL_WINDOW — a fixed 24576
@@ -2138,7 +2406,7 @@ RECIPES.codexreview = {
     const args = ["exec", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--output-last-message", out];
     if (!first) args.push("resume", "--last");
     args.push(prompt);
-    const r = sh("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+    const r = await shAsync("codex", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
     const final = fs.existsSync(out) ? fs.readFileSync(out, "utf8") : r.stdout;
     // Rescan until the rollout file is found: sid.v may already have been
     // recovered from egress_flow by the lane (plane fallback) while the scan
@@ -2174,9 +2442,13 @@ RECIPES.claudereview = {
     const first = !ctx.rvTurns;
     ctx.rvTurns = (ctx.rvTurns || 0) + 1;
     const args = ["-p"];
-    if (!first) args.push("--continue");
+    // #9353: rv1 runs fresh under the lane's --session-id identity (same
+    // UUID the wire header carries — see claudeLaneIdentity); later turns
+    // --continue.
+    if (first) args.push("--session-id", ctx.claudeIdentity.sessionId);
+    else args.push("--continue");
     args.push(prompt);
-    const r = sh("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
+    const r = await shAsync("claude", args, { cwd: ctx.workDir, env: ctx.env, timeout: ctx.TMO });
     // Rescan-until-found, same as codexreview (sid.v may come from the lane's
     // egress_flow recovery while the transcript scan missed earlier turns).
     if (!sid.v || !ctx.hostStorePath) {
@@ -2188,6 +2460,44 @@ RECIPES.claudereview = {
 };
 
 // ---------------------------------------------------------------------------
+// compress-health — a dedicated long-context compression canary. It reuses the
+// reliable opencode v1 host (the chat wire folds reliably on this upstream; the
+// opencode2 responses wire is env-blocked here, #3461) but runs a LONGER
+// marathon (default 48 chunks vs 36; GATE_COMPRESS_CHUNKS to tune) so the
+// session is driven well past the window and the egress plane must keep booking
+// folds under sustained pressure. Verdicts are the shared ones — egress-db-assert
+// .mjs (>= the marathon fold floor, row-for-row) plus the generic eg-mode
+// calibration — so this is the focused "does compression actually work on a long
+// context" signal for ANY host (a dsh-specific recurrence stays the dsh lane's
+// job). Chunk budget: GATE_COMPRESS_CHUNKS wins, else the gate-wide
+// GATE_MARATHON_CHUNKS, else 48. Tuning below 12 flips marathonFast (fold floor
+// drops 5->1 and the per-cycle fold assertion is skipped), weakening the canary.
+const _chRaw = process.env.GATE_COMPRESS_CHUNKS;
+const _chN = (_chRaw === undefined || _chRaw === "")
+  ? (process.env.GATE_MARATHON_CHUNKS ? Number(process.env.GATE_MARATHON_CHUNKS) : 48)
+  : Number(_chRaw);
+if (AGENTS.includes("compress-health") && _chRaw !== undefined && _chRaw !== ""
+    && (!Number.isInteger(_chN) || _chN < 1)) {
+  console.error("[compress-health] GATE_COMPRESS_CHUNKS must be a positive integer, got " + JSON.stringify(_chRaw) + " - refusing to run a canary whose compression verdicts (phase 4 + egress-db-assert + eg-mode --fold-workload) would all be skipped");
+  process.exit(2);
+}
+RECIPES["compress-health"] = {
+  ...RECIPES.opencode,
+  marathon: _chN,
+};
+
+// #9753 opencode2turn: opencode2review with the turn strategy ON, per-lane
+// (biliCompress merges into writeWindow's bili.json — no global knob needed).
+// Same 6-turn PR #8728 review; folds with recommendStrategy:"turn" + turnAligned
+// so a run of GATE_AGENTS=opencode2review,opencode2turn is a baseline-vs-turn
+// comparison under identical conditions. Review lane -> runReviewLane (R1..R8);
+// the turn-mode preamble is verified by inspecting the lane's wire nudge.
+RECIPES["opencode2turn"] = {
+  ...RECIPES.opencode2review,
+  reviewTask: REVIEW_TASK_PR9701,
+  biliCompress: { turnAligned: true, recommendStrategy: "turn" },
+};
+
 async function main() {
   if (process.env.GATE_SKIP && process.env.GATE_SKIP.split(",").map((s) => s.trim()).includes("p")) {
     console.log("plugin-lanes: skipped (GATE_SKIP=p)");

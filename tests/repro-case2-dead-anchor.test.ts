@@ -18,6 +18,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
@@ -90,7 +91,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         const ustore = () => store.egressOpLogStore()!;
 
         // ---- turn 1: record the conversation (req rows + res rows) ----
-        const row1 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
         await store.writeNow(persistable(ctx, ctx.messages));
         const view1 = ustore().egressStateView(sid);
         const resRows1 = view1.filter((r) => r.direction === "res");
@@ -116,7 +117,7 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
         const rebuilt = rebuildCoreFromLog(conversation);
         assert.ok(rebuilt, "the recorded view rebuilds byte-exactly");
-        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
         ctx.messages = stamped as unknown as CoreMessage[];
 
         const res = applyRanges(SPEC(), ctx);
@@ -124,10 +125,12 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
         console.log("[fold] folded messages =", folded.length);
 
-        // ---- record the fold (fold:true => buildFoldOps retires covered rows) ----
-        const row2 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
+        // #9553: applyRanges already booked the fold into the egress op-log (#9501's
+        // bookEgressCompressFold chokepoint). The former extra recordEgressTurn(fold:true)
+        // here double-booked it -> EgressStateCorruptError "delete start rid N missing".
+        // Book the fold once, via the production path; read the post-fold view from the ledger.
         const view2 = ustore().egressStateView(sid);
-        console.log("[fold] recorded rows =", row2.length, "view after =", view2.length);
+        console.log("[fold] view after =", view2.length);
 
         // ---- the anchor must now be DEAD (no live res row carries it) ----
         const anchorAlive = view2.filter((r) => r.direction === "res" && r.rid === anchorRid);

@@ -137,7 +137,7 @@ interface Harness {
 async function startHarness(): Promise<Harness> {
     const upstreams: MockUpstream[] = [await startMockUpstream()];
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const routes: ProxyOptions["routes"] = {};
     for (const u of upstreams) {

@@ -68,7 +68,7 @@ function absoluteRequest(port: number, method: string, targetUrl: string, hostHe
 }
 
 test("#3245: ZCode-shaped traffic through the local bili listener is served locally, not self-denied", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const received: string[] = [];

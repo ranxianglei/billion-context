@@ -143,7 +143,7 @@ function googleUpstreamArgs(args: unknown): string {
 const openaiAdapter = (): CompressLoopAdapter => createOpenaiAdapter({ model: "m", messages: [], stream: true });
 const anthropicAdapter = (): CompressLoopAdapter => createAnthropicAdapter({ model: "m", max_tokens: 64, messages: [], stream: true });
 const responsesAdapter = (): CompressLoopAdapter => createResponsesAdapter();
-const googleAdapter = (): CompressLoopAdapter => createGoogleAdapter({ contents: [] }, undefined, undefined, "gemini-test");
+const googleAdapter = (): CompressLoopAdapter => createGoogleAdapter({ contents: [] }, undefined, "gemini-test");
 
 // ---- stream plumbing (byte-preserving: chunks cross as raw bytes, never
 // re-encoded through a JS string — a byte split inside multi-byte UTF-8 must
@@ -336,26 +336,26 @@ for (const p of PAYLOADS) {
 for (const p of PAYLOADS) {
     const msgs = coreToolMsg(p.value);
     test(`C chat rebuild verbatim: ${p.name}`, () => {
-        const body = openaiAdapter().buildRequest(msgs, "sys", { model: "m", messages: [], stream: true });
+        const body = openaiAdapter().buildRequest(msgs, { model: "m", messages: [], stream: true });
         const sent = (body["messages"] as Array<Record<string, unknown>>).flatMap((m) => (m["tool_calls"] as Array<Record<string, unknown>> | undefined) ?? []);
         assert.equal(sent.length, 1);
         assert.equal(((sent[0]!["function"] as Record<string, unknown>)["arguments"]), p.value);
     });
     test(`C responses rebuild verbatim: ${p.name}`, () => {
-        const body = responsesAdapter().buildRequest(msgs, "sys", { model: "m", input: [], stream: true });
+        const body = responsesAdapter().buildRequest(msgs, { model: "m", input: [], stream: true });
         const items = (body["input"] as Array<Record<string, unknown>>).filter((i) => i["type"] === "function_call");
         assert.equal(items.length, 1);
         assert.equal(items[0]!["arguments"], p.value);
     });
     if (p.json) {
         test(`C anthropic rebuild canonical: ${p.name}`, () => {
-            const body = anthropicAdapter().buildRequest(msgs, "sys", { model: "m", max_tokens: 64, messages: [], stream: true });
+            const body = anthropicAdapter().buildRequest(msgs, { model: "m", max_tokens: 64, messages: [], stream: true });
             const uses = (body["messages"] as Array<Record<string, unknown>>).flatMap((m) => (m["content"] as Array<Record<string, unknown>> | undefined) ?? []).filter((c) => c["type"] === "tool_use");
             assert.equal(uses.length, 1);
             assert.deepEqual(uses[0]!["input"], jsonEquiv(p.value));
         });
         test(`C google rebuild canonical: ${p.name}`, () => {
-            const body = googleAdapter().buildRequest(msgs, "sys", { contents: [] });
+            const body = googleAdapter().buildRequest(msgs, { contents: [] });
             const parts = (body["contents"] as Array<Record<string, unknown>>).flatMap((c) => (c["parts"] as Array<Record<string, unknown>> | undefined) ?? []);
             const fcs = parts.filter((x) => x["functionCall"] !== undefined).map((x) => x["functionCall"] as Record<string, unknown>);
             assert.equal(fcs.length, 1);
