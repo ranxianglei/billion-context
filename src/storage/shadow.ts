@@ -40,7 +40,7 @@ import { EgressFullTableLoadError, KSTATE_NUDGE_KEY } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebListProbeRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -1509,10 +1509,25 @@ export class UnifiedShadow {
         return false;
     }
 
-    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates). */
-    webSummaryRows(): WebSummaryRow[] {
+    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates).
+     *  #sessions-list-perf: optional id narrowing forwarded to the store (the paged
+     *  list's visible-page fetch). */
+    webSummaryRows(ids?: readonly string[]): WebSummaryRow[] {
         if (this.sync === null) return [];
-        return this.sync.webSummaryRows();
+        return this.sync.webSummaryRows(ids);
+    }
+
+    /** #sessions-list-perf: filter/sort-only sessions-table projection (egress instances). */
+    webListProbes(): WebListProbeRow[] {
+        if (this.sync === null) return [];
+        return this.sync.webListProbes();
+    }
+
+    /** KDD #25: whether this store's DB carries the legacy table group. No sync
+     *  store → assume present (the conservative answer keeps callers on the
+     *  full-rebuild path). */
+    hasLegacyTables(): boolean {
+        return this.sync === null ? true : this.sync.hasLegacyTables();
     }
 
     // ------------------------------------------------------------------
