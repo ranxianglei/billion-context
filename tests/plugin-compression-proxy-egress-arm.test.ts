@@ -103,6 +103,24 @@ function compressToolScript(): string[] {
     ];
 }
 
+// The #9886 edge variant: the model emits text AND the compress tool_use in the
+// SAME response. The intermediate text streams first (mintEarly fires on it,
+// before the fold), then compress executes. The reply row must still book.
+function textThenCompressScript(): string[] {
+    const compressArgs = JSON.stringify({ startId: "m00001", endId: "m00002", topic: "plug-arm-topic", summary: SUMMARY });
+    return [
+        anthropicSse("message_start", { type: "message_start", message: { id: "msg_arm_tc", role: "assistant", usage: { input_tokens: 55 } } }),
+        anthropicSse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+        anthropicSse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "let me compress this range" } }),
+        anthropicSse("content_block_stop", { type: "content_block_stop", index: 0 }),
+        anthropicSse("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_c_1", name: "compress", input: {} } }),
+        anthropicSse("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: compressArgs } }),
+        anthropicSse("content_block_stop", { type: "content_block_stop", index: 1 }),
+        anthropicSse("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 12 } }),
+        anthropicSse("message_stop", { type: "message_stop" }),
+    ];
+}
+
 // A conversation big enough that the model's compress call (m00001–m00002)
 // folds a real range outside the preserve-recent window (default
 // minCompressRange is 5000 chars; each marker message is ~3600).
@@ -154,7 +172,7 @@ function replyElement(text: string, thinking: string): { role: string; content: 
     return { role: "assistant", content };
 }
 
-async function harness() {
+async function harness(scriptsOverride?: string[][]) {
     const dir = mkdtempSync(join(testRoot, "run-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_CONFIG_FILE = join(dir, "no-config.json");
@@ -164,7 +182,7 @@ async function harness() {
     _setStoreForTest(store);
     _setForTest({});
     const forwardedRaw: string[] = [];
-    const scripts = [textScript("first plain answer"), compressToolScript(), textScript("second plain answer")];
+    const scripts = scriptsOverride ?? [textScript("first plain answer"), compressToolScript(), textScript("second plain answer")];
     let call = 0;
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -323,6 +341,39 @@ test("the plugin compression channel is armed with the plane ON: server-side loo
         assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked by the replay");
         assert.equal(h.rowsWith("follow-up question after the fold"), 1, "the new tail booked exactly once");
         assert.ok(h.rowsWith("second plain answer") >= 1, "the fold turn's reply row booked (#9886 — was stranded before the fix)");
+    } finally {
+        await h.close();
+    }
+});
+
+test("text-before-compress edge (#9886): the fold turn's reply row books even when the model emits text before the compress call in the same response", async () => {
+    // The intermediate text streams first, so mintEarly fires on it BEFORE the
+    // fold moves the ledger. The fold's pre-flush still marks the req batch
+    // booked, and save() lands the reply on the CURRENT view — the speculative
+    // res rid the wire tag cites must stay the natural next allocation. Without
+    // the #9886 fix this turn's reply row strands and the next replay 500s.
+    const h = await harness([textScript("first plain answer"), textThenCompressScript(), textScript("second plain answer")]);
+    try {
+        const r1 = await h.post(sizedHistory());
+        assert.equal(r1.status, 200, `T1 -> ${r1.status}: ${r1.raw.slice(0, 300)}`);
+        const reply1 = collectReply(r1.raw);
+        await h.settle();
+
+        const r2 = await h.post([
+            replyElement(reply1.text, reply1.thinking),
+            { role: "user", content: "please compress the earlier history" },
+        ]);
+        assert.equal(r2.status, 200, `T2 -> ${r2.status}: ${r2.raw.slice(0, 300)}`);
+        assert.equal(h.forwardedRaw.length, 3, `the proxy re-requested after executing compress; calls=${h.forwardedRaw.length}`);
+        await h.settle();
+
+        const reply2 = collectReply(r2.raw);
+        const r3 = await h.post([
+            replyElement(reply2.text, reply2.thinking),
+            { role: "user", content: "follow-up question after the fold" },
+        ]);
+        assert.equal(r3.status, 200, `T3 -> ${r3.status}: ${r3.raw.slice(0, 300)}`);
+        assert.ok(h.rowsWith("second plain answer") >= 1, "the fold turn's reply row booked despite the intermediate text (#9886 edge)");
     } finally {
         await h.close();
     }
