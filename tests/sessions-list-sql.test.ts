@@ -62,6 +62,9 @@ const SEEDS: SeedRow[] = [
     // ("3" > 0 is true, Math.max coerces), so it counts as 3 and stays
     // visible — num() would zero it and silently flip stub hiding.
     { id: "sq-strledger", protocol: "openai", title: "string ledger", updatedAt: T0 - 10 * HOUR, stats: { requests: 1, contextTokens: 0 }, metadata: { cacheLedger: { agg: { requests: "3" } } } },
+    // label === id: summaryOf treats it as "no title" (#1426) — pins the
+    // suppression end-to-end through the SQL-paged row fetch.
+    { id: "sq-selflabel", protocol: "anthropic", label: "sq-selflabel", title: "self labeled", updatedAt: T0 - 11 * HOUR, stats: { requests: 2, contextTokens: 0 } },
 ];
 
 interface Q {
@@ -160,8 +163,8 @@ test("#sessions-list-perf: the SQL-paged list matches the full-rebuild path over
 
         // Direct edge assertions on the new path.
         const p1 = await buildSessionPage({ pageSize: 50 });
-        assert.equal(p1.unfilteredTotal, 9, "10 seeded, 1 empty stub hidden");
-        assert.equal(p1.total, 9);
+        assert.equal(p1.unfilteredTotal, 10, "11 seeded, 1 empty stub hidden");
+        assert.equal(p1.total, 10);
         assert.equal(hiddenEmptyCount(), 1);
         assert.ok(!p1.sessions.some((s) => s.id === "sq-stub"), "the empty stub stays hidden");
         assert.equal(p1.sessions[0].id, "sq-live", "the live session sorts first");
@@ -175,10 +178,12 @@ test("#sessions-list-perf: the SQL-paged list matches the full-rebuild path over
         const str = p1.sessions.find((s) => s.id === "sq-strledger");
         assert.equal(str?.requests, 3, "a JSON-string ledger count coerces like the old path (not zero)");
         assert.equal(str?.hasLedger, true);
+        const self = p1.sessions.find((s) => s.id === "sq-selflabel");
+        assert.equal(self?.label, undefined, "label === id is suppressed as no-title (#1426)");
         assert.deepEqual(p1.protocols, ["anthropic", "openai"]);
         assert.deepEqual(p1.clients, ["chrome", "cursor", "vscode"]);
-        // Ordering: live, a, b, c, egress, ledger, dup, empty-agent, strledger (updatedAt desc).
-        assert.deepEqual(p1.sessions.map((s) => s.id), ["sq-live", "sq-a", "sq-b", "sq-c", "sq-egress", "sq-ledger", "sq-dup", "sq-empty-agent", "sq-strledger"]);
+        // Ordering: live, a, b, c, egress, ledger, dup, empty-agent, strledger, selflabel (updatedAt desc).
+        assert.deepEqual(p1.sessions.map((s) => s.id), ["sq-live", "sq-a", "sq-b", "sq-c", "sq-egress", "sq-ledger", "sq-dup", "sq-empty-agent", "sq-strledger", "sq-selflabel"]);
         // The page fetch only ever asks for the visible ids.
         assert.deepEqual(store.webSummaryRowsByIds([]), [], "an empty id list short-circuits");
         const one = store.webSummaryRowsByIds(["sq-a"]);
