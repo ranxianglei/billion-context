@@ -373,6 +373,36 @@ test("performSelfRestart: handover succeeds at zero in-flight", { timeout: 30_00
     }
 });
 
+test("performSelfRestart: network-change handover skips install check and cooldown marker", { timeout: 30_000 }, async () => {
+    const { server, port } = await startServer();
+    const { log, entries } = makeLog();
+    const record: SpawnRecord = {};
+    let finished = 0;
+    await clearRestartMarker();
+    try {
+        const result = await performSelfRestart({
+            server, host: "127.0.0.1", port,
+            runningVersion: "1.0.0", diskVersion: "1.0.0",
+            log, inFlightProvider: () => 0,
+            spawnImpl: makeSpawn(makeReadyStub("stub-network-restart.mjs"), port, record),
+            settleMs: 500, readyTimeoutMs: 5000,
+            reason: "network-change restart",
+            skipInstallVerify: true,
+            skipCooldownMarker: true,
+            finish: () => { finished++; },
+        });
+        assert.equal(result.ok, true, JSON.stringify(result));
+        assert.equal(finished, 1, "finish seam called exactly once");
+        assert.equal(await readLastRestart(), undefined, "a non-update handover must not burn the update cooldown");
+        assert.equal(await requestOk(port), true, "replacement now owns the port");
+        assert.match(entries.join("\n"), /network-change restart v1\.0\.0 -> v1\.0\.0: skipping the on-disk install check/s);
+    } finally {
+        record.child?.kill();
+        server.closeAllConnections?.();
+        await new Promise<void>((r) => server.close(() => r()));
+    }
+});
+
 // #2895: CONNECT tunnels leave HTTP-parser tracking (claimed by the 'connect'
 // handler) yet still count against the net.Server connection count, so
 // closeAllConnections() alone can never fire the close callback while a tunnel

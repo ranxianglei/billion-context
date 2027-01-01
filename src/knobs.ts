@@ -157,6 +157,16 @@ export function throttle429Enabled(): boolean {
     return fileNetwork().throttle429Enabled === true;
 }
 
+/** BILI_NETWORK_CHANGE_RESTART > network.restartOnNetworkChange > false.
+ *  Opt-in #5221 workaround: a long-lived process can hold a stale system
+ *  resolver after a network change; when this is on, the CLI hands the port
+ *  to a fresh same-build process once the changed network state has settled. */
+export function networkChangeRestartEnabled(): boolean {
+    const envRaw = process.env.BILI_NETWORK_CHANGE_RESTART;
+    if (envRaw !== undefined) return !(envRaw === "0" || envRaw === "false");
+    return fileNetwork().restartOnNetworkChange === true;
+}
+
 /** BILI_THROTTLE_429_MAX_CONSECUTIVE > network.throttle429MaxConsecutive > 5.
  *  Consecutive upstream 429s before the hold turns TERMINAL (local 424 answers
  *  outside every known SDK retry set, so hosts stop re-driving). */

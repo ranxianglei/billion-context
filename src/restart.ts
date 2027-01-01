@@ -181,11 +181,19 @@ type SelfRestartDeps = {
     server: http.Server;
     host: string;
     port: number;
-    /** Install directory holding the newer version. */
-    installDir: string;
+    /** Install directory holding the newer version (required unless
+     *  skipInstallVerify is set). */
+    installDir?: string;
     runningVersion: string;
     diskVersion: string;
     log: Logger;
+    /** Label prefix for the restart log lines (defaults to "self-restart"). */
+    reason?: string;
+    /** Skip the on-disk install check: a same-build re-exec, not an update. */
+    skipInstallVerify?: boolean;
+    /** Skip the update-cooldown marker: a non-update restart must not throttle
+     *  the next self-update. */
+    skipCooldownMarker?: boolean;
     /** In-flight request counter (defaults to the session store). Injectable
      *  for tests. */
     inFlightProvider?: () => number;
@@ -234,11 +242,19 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     const settleMs = deps.settleMs ?? SETTLE_MS;
     const readyTimeoutMs = deps.readyTimeoutMs ?? READY_TIMEOUT_MS;
 
-    log("info", `[restart] self-restart v${deps.runningVersion} -> v${deps.diskVersion}: verifying the on-disk install first`);
-    const bad = await verifyInstallLoadable(deps.installDir);
-    if (bad) {
-        log("warn", `[restart] aborted: ${bad} — keeping the current process; restart bili manually`);
-        return { ok: false, error: bad };
+    const reason = deps.reason ?? "self-restart";
+    log("info", `[restart] ${reason} v${deps.runningVersion} -> v${deps.diskVersion}: ${deps.skipInstallVerify ? "skipping the on-disk install check" : "verifying the on-disk install first"}`);
+    if (!deps.skipInstallVerify) {
+        if (!deps.installDir) {
+            const missing = "no install directory";
+            log("warn", `[restart] aborted: ${missing} — keeping the current process; restart bili manually`);
+            return { ok: false, error: missing };
+        }
+        const bad = await verifyInstallLoadable(deps.installDir);
+        if (bad) {
+            log("warn", `[restart] aborted: ${bad} — keeping the current process; restart bili manually`);
+            return { ok: false, error: bad };
+        }
     }
 
     // Stop accepting NEW connections; existing ones keep draining. Requests
@@ -295,9 +311,12 @@ export async function performSelfRestart(deps: SelfRestartDeps): Promise<SelfRes
     }
 
     // Point of no return: past sanity check and drain. The marker throttles
-    // any future attempt for RESTART_COOLDOWN_MS even if the spawn below
-    // fails and we resume (a flapping install must not loop-restart).
-    await writeLastRestart(Date.now(), deps.runningVersion, deps.diskVersion);
+    // any future update attempt for RESTART_COOLDOWN_MS even if the spawn below
+    // fails and we resume (a flapping install must not loop-restart). A
+    // non-update handover (skipCooldownMarker) must not burn that cooldown.
+    if (!deps.skipCooldownMarker) {
+        await writeLastRestart(Date.now(), deps.runningVersion, deps.diskVersion);
+    }
 
     const entry = process.argv[1];
     if (!entry) {
