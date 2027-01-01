@@ -20,7 +20,7 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
-import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
+import { bookEgressCompressFold, egressOpLogSource, preFlushEgressPendingForFold, stampedIdsMissingFromFoldView } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 import type { EgressPendingTurn } from "./server/egress-pending.js";
@@ -1633,12 +1633,38 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // ledger space so every one resolves to a booked row; block creation
         // still runs on 'messages' (the protection domain is untouched).
         // Non-egress sessions get no fold view and thus no declaration.
+        // #10013: land this turn's deferred batch BEFORE the fold input view is
+        // captured — the block is built against foldView (which carries this
+        // turn's stamped rows) while the fold delta can only retire ids present
+        // in foldSrc (#9570: exclusion is NOT retirement). A stamped-but-
+        // buffered row would be claimed-by-the-block yet invisible-to-the-fold
+        // → claimed-but-never-retired → a permanent leak (the livelock guard
+        // refuses any re-fold of a covered id). The booking's own pre-flush
+        // (#9756) runs AFTER the declaration is computed — too late; flush here
+        // (handle from RewriteCtx; session-list fallback on reply-less paths —
+        // the same targets the booking's late flush uses).
+        if (ctx.session.metadata.egressAuthority === true) {
+            preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
+        }
         const foldSrc = ctx.session.metadata.egressAuthority === true
             ? egressOpLogSource(ctx.session)
             : null;
         const beforeIds = new Set(ctx.session.state.blocks.map((b) => b.blockId));
         const beforeSummaries = new Map(ctx.session.state.blocks.map((b) => [b.blockId, b.summary] as const));
         const foldView = ctx.compressMessages ?? ctx.messages;
+        // #10013 backstop: the fold's input view must contain every stamped
+        // ledger row the block will be built against. Residual exposure is the
+        // CAS-refused flush (a concurrent writer moved the seq — designed
+        // benign, #9061): folding anyway would claim coverage the fold cannot
+        // retire, so fold NOTHING this pass and let the next turn retry (the
+        // rows land by then — #9414 precedent: no silent degradation).
+        if (foldSrc !== null && foldSrc.length > 0) {
+            const missing = stampedIdsMissingFromFoldView({ messages: foldView, foldSrc });
+            if (missing.length > 0) {
+                ctx.log(`[acp-proxy: compress REFUSED — fold input view incomplete: ${missing.length} stamped ledger row(s) in the fold view are missing from the fold source (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}); the deferred batch did not land (CAS?) — folding would claim coverage the fold cannot retire (permanent leak, #10013). Nothing was compressed and NO retry is needed — the rows land by the next turn and the fold re-runs automatically. Do NOT re-send this call.]`);
+                return compressResult(`[Compression FAILED — host-side fold view race, not your span: the ledger fold source is missing ${missing.length} stamped row(s) (${missing.slice(0, 5).join(", ")}). Nothing was compressed; do NOT re-send this call — the fold re-runs automatically once the ledger catches up.]`, "refused", 0, "fold-input-incomplete");
+            }
+        }
         // #9635 review (kernel agent, CRITICAL): the #2748 image-note footer and
         // the #2627 turn-sep coverage scrub are host-side mutations of the built
         // state. The fold booking commits the declaration's state snapshot

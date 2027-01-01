@@ -552,6 +552,10 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                                 candidateProtectedRefs,
                                 candidateProtectedRanges: turn.nudge.protectedRanges,
                                 topic: outcome.topic,
+                                // #10013: this turn's deferred batch — flushed
+                                // BEFORE the foldSrc capture inside, so the fold's
+                                // input view carries the turn's stamped rows.
+                                egressPendingHandle: preparedEgressHandle,
                                 buildSideBody: (promptText, maxTokens) => outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText, maxTokens, model, strictEchoArmed, log, sessionId }),
                             });
                             nudgeOutcome = pc.ok ? "injected" : "skipped";

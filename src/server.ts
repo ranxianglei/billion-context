@@ -91,7 +91,7 @@ import { PROXY_STATE_KEY } from "./storage/proxy-state.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, buildSummaryPrompt, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
-import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
+import { bookEgressCompressFold, egressOpLogSource, preFlushEgressPendingForFold, stampedIdsMissingFromFoldView } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, type CompressResultRecord } from "./compress-result.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
 import { effectiveConfig as sessionEffectiveConfig, cacheBlockContent, scrubTurnSeparatorIds } from "./session.js";
@@ -5753,9 +5753,15 @@ export async function runPassiveCompress(args: {
      *  so the {compress, exclude} plan is reconstructable (M4). */
     candidateProtectedRanges?: ProtectedRange[];
     topic?: string;
+    /** #10013: this turn's deferred egress batch — the pending handle the
+     *  lane's defer seam registered (RewriteCtx.egressPendingHandle's passive
+     *  counterpart). Flushed BEFORE the foldSrc capture so the fold's input
+     *  view carries the turn's stamped rows; absent = session-list fallback
+     *  (the same targets the booking's late flush uses). */
+    egressPendingHandle?: EgressPendingTurn;
     buildSideBody: (promptText: string, maxTokens: number) => Record<string, unknown> | undefined;
 }): Promise<{ ok: boolean; detail?: string }> {
-    const { req, opts, protocol, session, log, core, config, messages, candidates, candidateProtectedRefs, candidateProtectedRanges, topic, buildSideBody } = args;
+    const { req, opts, protocol, session, log, core, config, messages, candidates, candidateProtectedRefs, candidateProtectedRanges, topic, egressPendingHandle, buildSideBody } = args;
     // Pre-fold snapshots: block ids/summaries before the fold, for the net-benefit
     // (#2748) and coverage-monotonicity (#3322) gates and the new-block detection
     // (M1 content cache). Mirrors the model path (stream.ts beforeIds/beforeSummaries).
@@ -5829,7 +5835,32 @@ export async function runPassiveCompress(args: {
     };
     // 4. EXECUTE — applyCompression is a PURE EXECUTOR: it folds the plan's ranges
     //    against the plan's protectedRefs and makes no protection decisions itself.
+    // #10013: land this turn's deferred batch BEFORE the fold input view is
+    //    captured. The block is built against `messages` (the served view — it
+    //    carries this turn's stamped rows), while the fold delta can only retire
+    //    ids present in `foldSrc` (#9570: exclusion is NOT retirement). A row
+    //    stamped this turn but still buffered would be claimed-by-the-block yet
+    //    invisible-to-the-fold → claimed-but-never-retired → a permanent leak
+    //    (the livelock guard refuses any re-fold of a covered id). The booking's
+    //    own pre-flush (#9756) runs AFTER the declaration is computed — too
+    //    late; flush here so foldSrc ⊇ the block view.
+    if (session.metadata.egressAuthority === true) {
+        preFlushEgressPendingForFold({ sessionId: session.id, handle: egressPendingHandle });
+    }
     const foldSrc = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+    // #10013 backstop: the fold's input view must contain every stamped ledger
+    //    row the block will be built against. Residual exposure is the CAS-
+    //    refused flush (a concurrent writer moved the seq — designed benign,
+    //    #9061): folding anyway would claim coverage the fold cannot retire, so
+    //    fold NOTHING this pass and let the next turn retry (the rows land by
+    //    then — #9414 precedent: no silent degradation).
+    if (foldSrc !== null && foldSrc.length > 0) {
+        const missing = stampedIdsMissingFromFoldView({ messages, foldSrc });
+        if (missing.length > 0) {
+            log("warn", `[acp-passive] session=${session.id} fold REFUSED — fold input view incomplete: ${missing.length} stamped ledger row(s) in the block view are missing from the fold source (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}); the deferred batch did not land (CAS?) — folding would claim coverage the fold cannot retire (permanent leak, #10013). Nothing folded; the rows land by the next turn.`);
+            return { ok: false, detail: "fold input view incomplete (#10013)" };
+        }
+    }
     // #9176/#9235: the per-turn reasoning-blank override lives on session.metadata
     //    (not config), so it must be threaded into the fold-declaration config
     //    explicitly — otherwise passive egress folds book blocks that retain
@@ -5937,6 +5968,10 @@ export async function runPassiveCompress(args: {
             compressResult: foldRecord,
             excludedRanges,
             unbookedState: res.state,
+            // #10013: the same handle the early pre-flush used — the booking's
+            //    late flush then finds it reqFlushed (no-op) instead of riding
+            //    the session-list fallback over an unrelated pending.
+            egressPendingHandle,
         });
     } else {
         session.state = res.state;

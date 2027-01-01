@@ -109,6 +109,43 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
     return stampFlowNumbers(rebuilt, conversation, byRaw, new Set(session.state.deadRefs ?? []));
 }
 
+/** #10013: the id shape of a STAMPED ledger row (r<rid>) — the ids the egress
+ *  fold retires in. Head rows (egress-system / egress-tools) and turn
+ *  separators never carry this shape, so a r\d+ id in the block view is a
+ *  stamped conversation row the fold MUST be able to retire. */
+const LEDGER_ROW_ID = /^r\d+$/;
+
+/** #10013: stamped ledger rows present in the fold's BLOCK view (`messages`)
+ *  but MISSING from the fold's INPUT view (`foldSrc`) — the divergence that
+ *  leaks messages.
+ *
+ *  The block is built against `messages` (the served view) and claims every
+ *  id in its range as covered; the fold delta can only retire ids it SAW in
+ *  `foldSrc` (#9570: exclusion is NOT retirement). A row in `messages` but
+ *  not in `foldSrc` is therefore claimed-but-never-retired: it stays live in
+ *  the ledger forever (the livelock guard refuses any re-fold of an already-
+ *  covered id), and every later request sends the summary AND the raw row —
+ *  duplicated content plus a permanent coverage-vs-retirement mismatch.
+ *
+ *  The early pre-flush (preFlushEgressPendingForFold BEFORE the foldSrc
+ *  capture — see the two booking call sites) closes the stamp race that
+ *  produces these rows; this predicate is the loud backstop for the residual
+ *  CAS-refused edge (a concurrent writer moved the seq without recording
+ *  them). Callers MUST fold NOTHING when it returns a non-empty list (rule 0:
+ *  no silent degradation — the #9414 "fold NOTHING this pass" precedent). */
+export function stampedIdsMissingFromFoldView(args: {
+    messages: readonly { id: string }[];
+    foldSrc: readonly { id: string }[];
+}): string[] {
+    const srcIds = new Set<string>();
+    for (const m of args.foldSrc) srcIds.add(m.id);
+    const missing: string[] = [];
+    for (const m of args.messages) {
+        if (LEDGER_ROW_ID.test(m.id) && !srcIds.has(m.id)) missing.push(m.id);
+    }
+    return missing;
+}
+
 /** #9756: land this turn's deferred egress batch BEFORE a fold booking advances
  *  the op-log seq — the follow-up #9501's review comment tracked.
  *
