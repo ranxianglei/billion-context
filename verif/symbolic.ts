@@ -3022,14 +3022,68 @@ const mergeBranch = (
           return { kind: "arr", elems, len: ctx.If(len.lt(num(ctx, 0)), num(ctx, 0), len) };
         }
         case "concat": {
-          const other = args.find(isArr);
-          const elems = [...recv.elems];
-          if (other) {
-            for (let k = 0; k < other.elems.length; k++) {
-              elems.push(iteVal(other.len.gt(num(ctx, k)), other.elems[k], { kind: "undef" }));
+          if (args.length === 0) return recv;
+          for (const arg of args) {
+            if (arg.kind === "any") {
+              degrade(st, at, "concat with degraded argument");
+              return { kind: "any" };
             }
           }
-          return { kind: "arr", elems, len: other ? recv.len.add(other.len) : recv.len };
+          const recvLenC = numC(recv.len);
+          if (recvLenC === undefined) {
+            degrade(st, at, "concat on array with dynamic length");
+            return { kind: "any" };
+          }
+          const elems: SymVal[] = [];
+          // Constant-length component: slots beyond the elems vector are holes
+          // (undefined); a slot vector longer than the logical length is a
+          // phantom tail and contributes nothing.
+          const appendConst = (src: Extract<SymVal, { kind: "arr" }>, lenC: number): boolean => {
+            if (lenC < 0 || elems.length + lenC > N) return false;
+            for (let k = 0; k < lenC; k++) elems.push(k < src.elems.length ? src.elems[k]! : { kind: "undef" });
+            return true;
+          };
+          if (!appendConst(recv, recvLenC)) {
+            degrade(st, at, "concat receiver exceeds modeled array length");
+            return { kind: "any" };
+          }
+          let len: Num = recv.len;
+          for (let ai = 0; ai < args.length; ai++) {
+            const arg = args[ai]!;
+            if (isArr(arg)) {
+              const argLenC = numC(arg.len);
+              if (argLenC !== undefined) {
+                if (!appendConst(arg, argLenC)) {
+                  degrade(st, at, "concat argument exceeds modeled array length");
+                  return { kind: "any" };
+                }
+                len = len.add(arg.len);
+              } else {
+                // Symbolic length: slots only exist while k < arg.len, so the
+                // argument's landing offset must not depend on it.
+                if (ai < args.length - 1) {
+                  degrade(st, at, "concat with dynamic array argument before another argument");
+                  return { kind: "any" };
+                }
+                if (elems.length + arg.elems.length > N) {
+                  degrade(st, at, "concat argument exceeds modeled array length");
+                  return { kind: "any" };
+                }
+                for (let k = 0; k < arg.elems.length; k++) {
+                  elems.push(iteVal(arg.len.gt(num(ctx, k)), arg.elems[k]!, { kind: "undef" }));
+                }
+                len = len.add(arg.len);
+              }
+            } else {
+              if (elems.length >= N) {
+                degrade(st, at, "concat result exceeds modeled array length");
+                return { kind: "any" };
+              }
+              elems.push(arg);
+              len = len.add(num(ctx, 1));
+            }
+          }
+          return { kind: "arr", elems, len };
         }
         case "join": {
           // Only when every element is a concrete/str; else degrade.
