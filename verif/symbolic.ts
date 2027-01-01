@@ -1378,7 +1378,47 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         }
         execStmt(stmt.catchClause.block, tf, ts_, depth);
       }
-      if (stmt.finallyBlock) execStmt(stmt.finallyBlock, tf, ts_, depth);
+      if (stmt.finallyBlock) {
+        const fs: RunState = { ...ts_, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: ts_.assumptions, degradations: ts_.degradations };
+        execStmt(stmt.finallyBlock, tf, fs, depth);
+        const fThrown = fs.thrown !== null && constBool(fs.thrown) !== false ? fs.thrown : null;
+        const fBreak = fs.breakCond !== null && constBool(fs.breakCond) !== false ? fs.breakCond : null;
+        const fContinue = fs.continueCond !== null && constBool(fs.continueCond) !== false ? fs.continueCond : null;
+        const fRet = fs.hardRet || fs.ret !== null;
+        const finallyNormal = !fRet && fs.pendingRets.length === 0 && fThrown === null && fBreak === null && fContinue === null;
+        if (!finallyNormal) {
+          const definitelyReturn = fRet && fThrown === null && fBreak === null && fContinue === null;
+          const definitelyThrow = !fRet && fs.pendingRets.length === 0 && fThrown !== null && constBool(fThrown) === true && fBreak === null && fContinue === null;
+          const definitelyBreak = !fRet && fs.pendingRets.length === 0 && fThrown === null && fBreak !== null && constBool(fBreak) === true && fContinue === null;
+          const definitelyContinue = !fRet && fs.pendingRets.length === 0 && fThrown === null && fBreak === null && fContinue !== null && constBool(fContinue) === true;
+          if (definitelyReturn) {
+            let fv: SymVal | null = fs.ret;
+            for (let i = fs.pendingRets.length - 1; i >= 0; i--) {
+              const pr = fs.pendingRets[i]!;
+              fv = fv === null ? iteVal(pr.cond, pr.val, { kind: "undef" }) : iteVal(pr.cond, pr.val, fv);
+            }
+            ts_.ret = fv ?? { kind: "undef" };
+            ts_.hardRet = true;
+            ts_.pendingRets = [];
+            ts_.thrown = null; ts_.breakCond = null; ts_.continueCond = null;
+          } else if (definitelyThrow) {
+            ts_.ret = null; ts_.hardRet = false; ts_.pendingRets = [];
+            ts_.thrown = bool(ctx, true); ts_.breakCond = null; ts_.continueCond = null;
+          } else if (definitelyBreak) {
+            ts_.ret = null; ts_.hardRet = false; ts_.pendingRets = [];
+            ts_.thrown = null; ts_.breakCond = bool(ctx, true); ts_.continueCond = null;
+          } else if (definitelyContinue) {
+            ts_.ret = null; ts_.hardRet = false; ts_.pendingRets = [];
+            ts_.thrown = null; ts_.breakCond = null; ts_.continueCond = bool(ctx, true);
+          } else {
+            degrade(st, stmt, "try/finally conditional abrupt completion");
+            ts_.ret = { kind: "any" };
+            ts_.hardRet = true;
+            ts_.pendingRets = [];
+            ts_.thrown = null; ts_.breakCond = null; ts_.continueCond = null;
+          }
+        }
+      }
       // merge try-path back unconditionally
       for (const [k2, v] of tf.vars) frame.vars.set(k2, v);
       const __try_ret = ts_.ret ?? st.ret; st.ret = __try_ret as SymVal | null; st.hardRet = st.hardRet || ts_.hardRet; st.thrown = ts_.thrown ?? st.thrown; 
