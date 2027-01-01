@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 process.env.NODE_ENV = "test";
@@ -140,7 +143,8 @@ async function withHarness(opts: { mode?: string; firstTurnTokens: number; stric
     if (opts.mode === undefined) delete process.env.BILI_CODEX_COMPACT;
     else process.env.BILI_CODEX_COMPACT = opts.mode;
 
-    _setStoreForTest(new SessionStore({ enabled: true }));
+    const storeDir = mkdtempSync(path.join(tmpdir(), "codex-compact-e2e-"));
+    _setStoreForTest(new SessionStore({ enabled: true, dir: storeDir }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({
@@ -180,6 +184,7 @@ async function withHarness(opts: { mode?: string; firstTurnTokens: number; stric
         upstream.closeIdleConnections?.();
         await once(upstream, "close");
         delete process.env.BILI_CODEX_COMPACT;
+        rmSync(storeDir, { recursive: true, force: true });
     }
 }
 

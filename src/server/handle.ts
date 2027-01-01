@@ -550,7 +550,16 @@ async function handleRequest(
         // wire protocol (streamProtocol===null) is NOT streamed: the incremental arm
         // could not run anyway, so the legacy full-buffer path handles it.
         if (streamCandidate && streamProtocol !== null) {
-            streamed = await streamReadBody(streamProtocol, req, { decodingSignal, admission });
+            // #10009: a codex responses request may be a native-compaction entry
+            // (compaction_trigger / compact-prompt tail). Its entry detection runs
+            // at EOF over the real input, and the streaming probe declines that
+            // tail shape; a discarded prefix would then fail-closed into a 400 on
+            // materialize. Keep the body resident (still streamed off-heap) for
+            // codex responses requests; every other request keeps #8991 sliding.
+            // Codex array-content bodies already never slid (the responses image
+            // probe latches on a `content` array), so the common path is unchanged.
+            const allowDiscard = !(streamProtocol === "responses" && isCodexHost(req.headers));
+            streamed = await streamReadBody(streamProtocol, req, { decodingSignal, admission, discard: allowDiscard });
             bodyBuffer = Buffer.alloc(0); // placeholder; materialized on demand
             inboundBytes = streamed.rawBytes;
             // Mirror the legacy decode block's header hygiene: once the body is

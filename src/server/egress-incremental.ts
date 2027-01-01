@@ -50,6 +50,7 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
 import { isServerToolUtilityCall } from "./side-request.js";
 import { isDshCompactionCallDecisive, DSH_COMPACTION_MARKER_SNIFFS } from "./dsh-compaction-guard.js";
+import { hasCompactionPrompt, hasCompactionTrigger } from "../codex-compact.js";
 import { getStore } from "../persist.js";
 import { log as loggerLog } from "../logger.js";
 import { rekeyWindowCores } from "./fastpath.js";
@@ -728,6 +729,28 @@ function isResendProbePassthroughShape(protocol: WireProtocol, view: ProbeScanVi
 }
 
 /**
+ * #10009: codex's client entry detects the compaction form (#332 trigger tail /
+ * #3008 prompt tail) off the REAL `input` array. Arming the probe synth-nulls
+ * that array, which blinds the entry: a trigger tail loses intercept/forward
+ * and a prompt tail loses its forge. Decline to the legacy full parse for
+ * those shapes so the entry sees the real input — the same gate-miss pattern
+ * as the #9758 shapes above.
+ *
+ * The tail span is always inside the streaming discard controller's retained
+ * tail window, so sliceText succeeds even under a discarded prefix. Both a
+ * discarded read and a malformed tail propagate (fail closed): swallowing
+ * them would silently re-arm the probe over an unreadable input.
+ */
+function isCodexEntryShape(protocol: WireProtocol, view: ProbeScanView, body: IncrBodySource): boolean {
+    if (protocol !== "responses") return false;
+    const spans = view.messageSpans;
+    const lastSpan = spans[spans.length - 1];
+    if (lastSpan === undefined) return false;
+    const lastElement: unknown = JSON.parse(body.sliceText(lastSpan.start, lastSpan.end));
+    return hasCompactionTrigger([lastElement]) || hasCompactionPrompt([lastElement]);
+}
+
+/**
  * Probe a raw body for a rid fork anchor from an ALREADY-CAPTURED scan +
  * anchor set. This is the shared core: the legacy path (probeIncrResend) feeds
  * it a scanMessagesSpans result + scanAnchorTags over an in-memory string; the
@@ -807,6 +830,8 @@ export function probeFromScan(opts: {
     // Responses preamble declarations are lifted out of the body here and
     // handed to the lane decision alongside it (see IncrProbeHit.preambleToolItems).
     const preambleToolItems = collectPreambleToolItems(body, view.messageSpans, gate.protocol);
+
+    if (isCodexEntryShape(gate.protocol, view, body)) return null;
 
     // Anchor choice (#9051 server mirror): the LAST server-minted
     // `<bili-anchor>` ONLY. The res-tag split fallback is RETIRED: the client

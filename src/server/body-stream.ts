@@ -758,9 +758,11 @@ class DiscardController {
     private readonly arrayKey: string;
     private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
     private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
+    private readonly allowDiscard: boolean;
 
-    constructor(protocol: WireProtocol) {
+    constructor(protocol: WireProtocol, allowDiscard = true) {
         this.arrayKey = incrArrayKey(protocol);
+        this.allowDiscard = allowDiscard;
         // responses: the `input[].type === "additional_tools"` preamble items sit
         // at the head (before the conversation's first message) and carry the
         // wire's tool declaration channel (#5527) — the egress lane decision
@@ -873,7 +875,7 @@ class DiscardController {
         // containing the last resolved anchor, resolved only once that element
         // has closed. This guarantees every byte at or above the target (anchor
         // + tail + any image marker) stays resident.
-        if (this.lastAnchorPos >= 0 && !this.stopped) {
+        if (this.lastAnchorPos >= 0 && !this.stopped && this.allowDiscard) {
             const sp = this.findElementContaining(this.lastAnchorPos, scanner);
             if (sp !== null) {
                 this.lastAnchorPos = -1;
@@ -1237,7 +1239,7 @@ export interface StreamedBody {
 export async function streamReadBody(
     protocol: WireProtocol,
     req: IncomingMessage,
-    opts: { decodingSignal: AbortSignal; admission: { observe(bytes: number): void } },
+    opts: { decodingSignal: AbortSignal; admission: { observe(bytes: number): void }; discard?: boolean },
 ): Promise<StreamedBody> {
     const rawHeader = (headerValue(req, "content-encoding") ?? "").trim().toLowerCase();
     const codings = rawHeader.split(",").map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0 && s !== "identity" && s !== "none");
@@ -1266,7 +1268,7 @@ export async function streamReadBody(
     // advance. Non-streamable codings (deflate/zstd/multi-coding) hand over ONE
     // Buffer at the end — nothing to slide — and keep whole-body retention.
     const ctl = streamable
-        ? new DiscardController(protocol)
+        ? new DiscardController(protocol, opts.discard !== false)
         : null;
 
     // Feed one decompressed chunk to the scanners + wire hash + artifact latch.
