@@ -39,12 +39,15 @@ import {
     probeFromScan,
     DiscardedBodyError,
     incrArrayKey,
+    BILI_ECHO_MARKER_CAP,
+    type BiliEchoMarkerHits,
     type IncrBodySource,
     type IncrGate,
     type IncrProbeHit,
     type IncrProbeResult,
     type ProbeScanView,
 } from "./egress-incremental.js";
+import { CODEX_COMPACT_ID_PREFIX, CODEX_COMPACT_SENTINEL } from "../codex-compact.js";
 import type { WireProtocol } from "../util.js";
 import { BILI_PLUGIN_BYPASS_HEADER, BILI_PASSTHROUGH_HEADER } from "../util.js";
 import { isAuxiliarySidecarByHeaders } from "./side-request.js";
@@ -670,6 +673,47 @@ export class StreamImageProbe {
 }
 
 // ---------------------------------------------------------------------------
+// StreamBiliEchoProbe — feed-time mirror of the #10088 bili-compaction echo
+// marker scan (egress-incremental.ts collectBiliEchoMarkerHits). Records byte
+// offsets of every `fc_bili_` / `bili:acp:` occurrence (cap + overflow latch).
+// The probe declines to arm when a marker lands inside a bili compaction item;
+// the hit latch also stops DiscardController sliding BEFORE a head echo can be
+// discarded, so the legacy full parse can still materialize the body.
+// ---------------------------------------------------------------------------
+
+class StreamBiliEchoProbe {
+    private readonly kmps: ByteKMP[];
+    private readonly lens: number[];
+    private readonly positions: number[] = [];
+    private overflowLatch = false;
+
+    constructor() {
+        const markers = [CODEX_COMPACT_ID_PREFIX, CODEX_COMPACT_SENTINEL];
+        this.kmps = markers.map((m) => new ByteKMP(m));
+        this.lens = markers.map((m) => Buffer.byteLength(m, "utf8"));
+    }
+
+    get hit(): boolean { return this.overflowLatch || this.positions.length > 0; }
+
+    result(): BiliEchoMarkerHits {
+        return { positions: this.positions, overflow: this.overflowLatch };
+    }
+
+    feed(chunk: Buffer, baseAbs: number): void {
+        if (this.overflowLatch) return;
+        for (let i = 0; i < chunk.length; i++) {
+            const pos = baseAbs + i;
+            for (let m = 0; m < this.kmps.length; m++) {
+                if (this.kmps[m].step(chunk[i])) {
+                    if (this.positions.length >= BILI_ECHO_MARKER_CAP) { this.overflowLatch = true; return; }
+                    this.positions.push(pos - (this.lens[m] - 1));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // BufferBodySource — IncrBodySource backed by the off-heap decompressed Buffer.
 // sliceText/materialize read byte ranges straight off the Buffer (external
 // memory — never the V8 heap, never a temp file); the prefix is never built into
@@ -824,7 +868,7 @@ class DiscardController {
     }
 
     /** Called after the scanners consumed a chunk (scanDec); decBytes = bytes fed so far. */
-    onProgress(chunk: Buffer, absStart: number, decBytes: number, scanner: StreamSpanScanner, tagScanner: StreamTagScanner, imageProbe: StreamImageProbe): void {
+    onProgress(chunk: Buffer, absStart: number, decBytes: number, scanner: StreamSpanScanner, tagScanner: StreamTagScanner, imageProbe: StreamImageProbe, biliEchoProbe: StreamBiliEchoProbe | null): void {
         this.chunks.push(chunk);
         this.starts.push(absStart);
         this.pinned.push(false);
@@ -833,7 +877,10 @@ class DiscardController {
         // Image latch: before activation => never activate; after => stop sliding
         // (the reserve assembler then sees every marker: slides stop the moment
         // the probe does, and the first marker is at or after the last slide).
-        if (imageProbe.hit) this.stopped = true;
+        // #10088: a bili compaction echo marker also stops sliding — the probe
+        // declines those shapes and the legacy fallback must materialize the
+        // full body, so the head echo must never be discarded.
+        if (imageProbe.hit || biliEchoProbe?.hit === true) this.stopped = true;
 
         // Completed top-level fields: pin the ones the probe reads (every field
         // but the conversation array — its bytes live in the element/run region).
@@ -1253,6 +1300,7 @@ export async function streamReadBody(
     const scanner = new StreamSpanScanner(incrArrayKey(protocol));
     const tagScanner = new StreamTagScanner();
     const imageProbe = new StreamImageProbe(protocol);
+    const biliEchoProbe = protocol === "responses" ? new StreamBiliEchoProbe() : null;
     const sha = createHash("sha256");
     const artifact = new StreamArtifactSeed();
     const decLimit = knobLimitsDecodedBytes();
@@ -1274,7 +1322,8 @@ export async function streamReadBody(
         scanner.feed(chunk);
         tagScanner.feed(chunk, absStart);
         imageProbe.feed(chunk);
-        ctl?.onProgress(chunk, absStart, absStart + chunk.length, scanner, tagScanner, imageProbe);
+        biliEchoProbe?.feed(chunk, absStart);
+        ctl?.onProgress(chunk, absStart, absStart + chunk.length, scanner, tagScanner, imageProbe, biliEchoProbe);
     };
 
     // Abort wiring: destroy the request stream so the pipeline unwinds; the
@@ -1396,7 +1445,7 @@ export async function streamReadBody(
         body = bbs;
         residentBytes = decSize;
     }
-    const scan: StreamScanResult = { view, anchors, imageProbeHit: imageProbe.hit, topLevelFields };
+    const scan: StreamScanResult = { view, anchors, imageProbeHit: imageProbe.hit, topLevelFields, biliEcho: biliEchoProbe?.result() };
     const wireHash = sha.digest("hex");
     const artifactSeed = artifact.hit;
     // Nothing to release: the decompressed bytes live in an off-heap Buffer
@@ -1431,6 +1480,8 @@ export interface StreamScanResult {
     /** #9036: the resolved LAST anchor (0 or 1 entries) — see resolveLastAnchor. */
     readonly anchors: AnchorTag[];
     readonly imageProbeHit: boolean;
+    /** #10088: bili compaction echo marker hits (responses only). */
+    readonly biliEcho?: BiliEchoMarkerHits;
     /** Top-level field spans when the object was structurally walked (model
      *  supplier reach), else null. */
     readonly topLevelFields: Map<string, { start: number; end: number }> | null;
@@ -1464,6 +1515,7 @@ export function probeStreamedBody(
         anchors: scan.anchors,
         body: streamed.body,
         imageProbeHit: scan.imageProbeHit,
+        biliEcho: scan.biliEcho,
     });
 }
 
