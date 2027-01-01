@@ -3096,7 +3096,122 @@ const mergeBranch = (
           pushAsum(st, t.le(lenR(recv.t).sub(lenR(a0))));
           return { kind: "num", t: t };
         }
-        case "slice":
+        case "slice": {
+          // JS String.prototype.slice: ToIntegerOrInfinity each bound (NaN->0,
+          // strings via ToNumber, ±Infinity clamps), negatives wrap (+len),
+          // both clamp into [0, len]; constant receiver + constant bounds fold
+          // exactly, symbolic bounds stay symbolic.
+          const constNum = (v: SymVal | undefined): number | undefined => {
+            if (v === undefined) return undefined;
+            if (v.kind === "num") return numC(v.t);
+            if (v.kind === "bool") {
+              const b = boolConst.get(v.t);
+              return b === undefined ? undefined : (b ? 1 : 0);
+            }
+            if (v.kind === "str") {
+              const s = strConst.get(v.t);
+              return s === undefined ? undefined : Number(s);
+            }
+            if (v.kind === "null") return 0;
+            if (v.kind === "undef") return Number.NaN;
+            return undefined;
+          };
+          const tii = (n: number): number => {
+            if (Number.isNaN(n)) return 0;
+            const tr = Math.trunc(n);
+            return tr === 0 ? 0 : tr;
+          };
+          type IndexArg = { kind: "const"; n: number } | { kind: "sym"; t: Num };
+          const constArg = (n: number): IndexArg => ({ kind: "const", n });
+          const indexArg = (v: SymVal | undefined): IndexArg | null => {
+            if (v === undefined || v.kind === "undef") return constArg(0);
+            if (v.kind === "num") {
+              const c = numC(v.t);
+              return c !== undefined ? constArg(tii(c)) : { kind: "sym", t: v.t };
+            }
+            const n = constNum(v);
+            return n === undefined ? null : constArg(tii(n));
+          };
+          const startArg = args.length >= 1 ? indexArg(args[0]) : constArg(0);
+          const endDefault = args.length < 2 || args[1] === undefined || args[1].kind === "undef";
+          const endArg = endDefault ? null : indexArg(args[1]);
+          if (startArg === null || (!endDefault && endArg === null)) {
+            degrade(st, at, "slice with non-numeric bound");
+            return { kind: "any" };
+          }
+          const rcFold = strConst.get(recv.t);
+          if (rcFold !== undefined && startArg.kind === "const" && (endDefault || (endArg !== null && endArg.kind === "const"))) {
+            const cut = endDefault || endArg === null || endArg.kind !== "const"
+              ? rcFold.slice(startArg.n)
+              : rcFold.slice(startArg.n, endArg.n);
+            return { kind: "str", t: ctx.String.val(cut) };
+          }
+          const L = recv.t.length() as Term;
+          const zeroI = ctx.Int.val(0);
+          const oneI = ctx.Int.val(1);
+          const zeroR = num(ctx, 0);
+          const leI = (a: Term, b: Term): Bool<"main"> => {
+            const av = typeof a.c === "number" ? a.c : undefined;
+            const bv = typeof b.c === "number" ? b.c : undefined;
+            if (av !== undefined && bv !== undefined) return bool(ctx, av <= bv);
+            return ctx.app2("<=", a, b, "Bool") as Bool<"main">;
+          };
+          const ltI = (a: Term, b: Term): Bool<"main"> => {
+            const av = typeof a.c === "number" ? a.c : undefined;
+            const bv = typeof b.c === "number" ? b.c : undefined;
+            if (av !== undefined && bv !== undefined) return bool(ctx, av < bv);
+            return ctx.app2("<", a, b, "Bool") as Bool<"main">;
+          };
+          const addI = (a: Term, b: Term): Term => {
+            const av = typeof a.c === "number" ? a.c : undefined;
+            const bv = typeof b.c === "number" ? b.c : undefined;
+            if (av !== undefined && bv !== undefined) return ctx.Int.val(av + bv);
+            if (av === 0) return b;
+            if (bv === 0) return a;
+            return ctx.app2("+", a, b, "Int");
+          };
+          const subI = (a: Term, b: Term): Term => {
+            const av = typeof a.c === "number" ? a.c : undefined;
+            const bv = typeof b.c === "number" ? b.c : undefined;
+            if (av !== undefined && bv !== undefined) return ctx.Int.val(av - bv);
+            if (bv === 0) return a;
+            if (a === b) return zeroI;
+            return ctx.app2("-", a, b, "Int");
+          };
+          const minI = (a: Term, b: Term): Term => {
+            const c = leI(a, b);
+            if (c.c === true) return a;
+            if (c.c === false) return b;
+            return ctx.If(c, a, b);
+          };
+          const maxI = (a: Term, b: Term): Term => {
+            const c = leI(a, b);
+            if (c.c === true) return b;
+            if (c.c === false) return a;
+            return ctx.If(c, b, a);
+          };
+          const boundOfConst = (n: number): Term => {
+            if (n === Infinity) return L;
+            if (n === -Infinity) return zeroI;
+            if (n < 0) return maxI(addI(L, ctx.Int.val(n)), zeroI);
+            return minI(ctx.Int.val(n), L);
+          };
+          const boundOfSym = (raw: Num): Term => {
+            const floorI = ctx.ToInt(raw) as Term;
+            const floorT = ctx.ToReal(floorI as never) as Num;
+            const ceilI = ctx.If(floorT.eq(raw), floorI, addI(floorI, oneI));
+            const truncI = ctx.If(raw.ge(zeroR), floorI, ceilI);
+            const wrappedI = ctx.If(ltI(truncI, zeroI), addI(L, truncI), truncI);
+            return minI(L, maxI(zeroI, wrappedI));
+          };
+          const startI = startArg.kind === "const" ? boundOfConst(startArg.n) : boundOfSym(startArg.t);
+          let endI: Term;
+          if (endDefault || endArg === null) endI = L;
+          else if (endArg.kind === "const") endI = boundOfConst(endArg.n);
+          else endI = boundOfSym(endArg.t);
+          const lenI = maxI(zeroI, subI(endI, startI));
+          return { kind: "str", t: recv.t.extract(startI, lenI) };
+        }
         case "substring": {
           // known string + full-range slice is the identity (keeps JSON.parse
           // of `raw.slice(raw.indexOf("{"))` concrete)
