@@ -344,7 +344,12 @@ test("the plugin compression channel is armed with the plane ON: server-side loo
         // (the one #9886 used to strand) is now in the ledger.
         assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked by the replay");
         assert.equal(h.rowsWith("follow-up question after the fold"), 1, "the new tail booked exactly once");
-        assert.ok(h.rowsWith("third plain answer") >= 1, "the fold turn's reply row booked (#9886 -- was stranded before the fix)");
+        // #9886: the fold turn's (T2) OWN reply row is the one that used to be
+        // stranded (its save() CAS-threw on the fold's pre-flush) -- pin it in
+        // the ledger, not just on the wire. "third plain answer" is T3's own
+        // reply (a different row), asserted separately below.
+        assert.ok(h.rowsWith("second plain answer") >= 1, "the fold turn's (T2) reply row booked in the ledger (#9886 -- was stranded before the fix)");
+        assert.ok(h.rowsWith("third plain answer") >= 1, "T3's own reply row booked");
     } finally {
         await h.close();
     }
@@ -382,12 +387,23 @@ test("text-before-compress edge (#9886): the fold turn's reply row books on the 
         assert.equal(r3.status, 200, `T3 -> ${r3.status}: ${r3.raw.slice(0, 300)}`);
         await h.settle();
         // The cited number resolved to a booked row in the ledger, so the
-        // [anchor+delta] replay aligned (a stranded/misplaced row 500s here).
-        // The row's bytes carry the very tag the wire cited (save() prefixes the
-        // minted earlyTag), so the cited ref appears as >m<digits>< in the ledger.
+        // [anchor+delta] replay aligned. (A stranded row does NOT 500 in this
+        // edge variant -- master returns 200 with the turn silently suppressed
+        // and the follow-up never booked; the 500 shape belongs to the main
+        // test. The discriminator is the exactly-once booking below.) The row's
+        // bytes carry the very tag the wire cited (save() prefixes the minted
+        // earlyTag), so the cited ref appears as >m<digits>< in the ledger.
         assert.ok(h.rowsWith(`>m${cited[1].padStart(5, "0")}<`) >= 1, `the cited res row m${cited[1]} is booked in the ledger`);
         assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked");
         assert.equal(h.rowsWith("follow-up question after the fold"), 1, "the new tail booked exactly once");
+        // #9886: the fold's carrier row survives the reply's explicit-rid booking.
+        // If the carrier did NOT yield to the in-flight mint (a regressed
+        // inflightRidFloor), the reply's explicit rid would BIND to the carrier
+        // row and U-overwrite its summary bytes -- the cited-row and exactly-once
+        // assertions above would still pass (false green), so pin the carrier via
+        // T3's wire view, which is rebuilt from the ledger and carries the summary.
+        const up4 = JSON.parse(h.forwardedRaw[3]!) as { messages?: Array<{ role?: string; content?: unknown }> };
+        assert.ok(JSON.stringify(up4.messages ?? []).includes(SUMMARY), "T3's wire view carries the fold summary -- the carrier survived the reply booking");
     } finally {
         await h.close();
     }

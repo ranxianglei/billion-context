@@ -144,6 +144,12 @@ export function migrateEgressPendingForRefold(sessionId: string, tailKey: string
             turn.nowMs = batch.nowMs;
             turn.prev = batch.prev;
             turn.ledger = batch.ledger;
+            // #9886 review: reqFlushed describes the CURRENT ops. A refold
+            // migration swaps in a fresh (not-yet-flushed) batch, so reset it —
+            // otherwise a save() after a same-round re-prepare would skip
+            // appending the new batch (stale reqFlushed=true from the first
+            // attempt's fold) and strand the req rows.
+            turn.reqFlushed = false;
             return turn;
         }
     }

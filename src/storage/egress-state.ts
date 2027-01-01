@@ -1977,9 +1977,16 @@ export function egressAppendTurnBody(
     // So for a rid at/below the watermark, consult the ACTUAL issued set:
     // egress_flow is append-only and holds every rid the session ever issued
     // (retired included — rids are one-shot). A reservation gap (never issued)
-    // stands; a true re-issue (already in the flow) is still refused. The query
-    // only runs when a suspicious (<= watermark) I op is present — the dense
-    // common case (new rids above the watermark) stays a single MAX lookup.
+    // stands; a true re-issue (already in the flow) is still refused. NOTE
+    // (#9886 review): if the turn that minted the reservation is INTERRUPTED
+    // before save() books the res row (foldEarly / hard stream error), the gap
+    // is PERMANENT — an interrupted turn books nothing by design (#8970). That
+    // session then trips a "dense from 0" density check (gate check4 / #9756
+    // assertFlowDense) even though it keeps working (the next turn's echo
+    // self-heals the tag). Expected for interrupted text-before-compress turns;
+    // not a corruption to chase. The query only runs when a suspicious
+    // (<= watermark) I op is present — the dense common case (new rids above the
+    // watermark) stays a single MAX lookup.
     const suspicious = ops.some((op) => op.type === "I" && op.rid > 0 && op.rid <= frontier);
     if (suspicious) {
         const issued = new Set(

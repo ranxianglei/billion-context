@@ -1298,9 +1298,14 @@ export function recordEgressGenerationOrphanEx(args: {
      *  yields to in-flight res mints (bookEgressCompressFold's inflightRidFloor),
      *  so the number is free in the flow; the stamp pass's canonical-skip
      *  (declared rid === op.rid && dir="res") then keeps the row's bytes
-     *  byte-identical to the tag already on the wire. A taken number does NOT
-     *  stand: the upsert reallocates and the citation invariant throws loudly
-     *  (declared tag rid ≠ booked rid) — never a silent tag/rid divergence. */
+     *  byte-identical to the tag already on the wire. A TAKEN number is refused
+     *  loudly before the upsert ever sees it: taken ⇒ ≤ the flow watermark ⇒
+     *  present in egress_flow's issued set ⇒ the one-shot guard
+     *  (egressAppendTurnBody) throws EgressStateCorruptError "...the flow has
+     *  already issued it" — never a silent tag/rid divergence. (For completeness:
+     *  the upsert's own taken-rid path would U-bind a LIVE row and overwrite its
+     *  bytes, but the CAS guard serializes writers so that path is unreachable
+     *  for a cited reservation — the guard fires first.) */
     rid?: number;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);

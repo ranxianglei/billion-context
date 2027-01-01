@@ -173,6 +173,11 @@ export function preFlushEgressPendingForFold(args: {
     if (!store) return;
     const targets = args.handle !== undefined ? [args.handle] : listEgressPendingForSession(args.sessionId);
     for (const pending of targets) {
+        // #9886 review: already landed by an earlier fold this turn (a turn can
+        // fold more than once) — re-appending would just CAS-refuse on the stale
+        // baseSeq and log a misleading "concurrent writer" warn. The batch landed
+        // exactly once; skip it.
+        if (pending.reqFlushed) continue;
         if (pending.ops.length === 0) continue;
         try {
             appendEgressTurnBatch({
