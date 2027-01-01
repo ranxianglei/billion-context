@@ -26,6 +26,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { clampOutgoingOutput } from "../src/server/budget.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 function runClamp(raw: number, inputTokens: number, nativeWindow: number, headroomWindow?: number): { body: Record<string, unknown>; log: string } {
     const body: Record<string, unknown> = { max_tokens: raw };
@@ -112,14 +113,17 @@ async function startHarness(): Promise<{ proxy: http.Server; upstream: http.Serv
     return { proxy, upstream, proxyPort: (proxy.address() as { port: number }).port, upstreamPort };
 }
 
-async function drive(proxyPort: number, upstreamPort: number, session: string, maxTokens: number): Promise<void> {
+async function drive(proxyPort: number, upstreamPort: number, session: string, maxTokens: number, messages: Array<Record<string, unknown>>): Promise<unknown> {
     const r = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": session },
-        body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, stream: true, messages: [{ role: "user", content: "hello" }] }),
+        body: JSON.stringify({ model: MODEL, max_tokens: maxTokens, stream: true, messages }),
     });
-    assert.equal(r.status, 200, `request must succeed, got ${r.status}: ${await r.text().catch(() => "")}`);
-    await r.body?.cancel().catch(() => { /* drained */ });
+    const raw = await r.text();
+    assert.equal(r.status, 200, `request must succeed, got ${r.status}: ${raw}`);
+    // #9732: hand back the stamped client-visible reply so the next turn echoes
+    // it as the fork point — the eg-on plane refuses an anchor-less resend (#9633).
+    return clientReplyFromProxy("openai", raw, true);
 }
 
 test("#2096 e2e: [window] reports the base, [headroom] reports the enforced effective window, deduped per model|value", async () => {
@@ -129,7 +133,8 @@ test("#2096 e2e: [window] reports the base, [headroom] reports the enforced effe
     try {
         // max_tokens 30000 > 25% of 100000 -> reserved = min(30000, 25000) = 25000
         // -> effective 75000.
-        await drive(h.proxyPort, h.upstreamPort, "s2096-e2e", 30_000);
+        const messages: Array<Record<string, unknown>> = [{ role: "user", content: "hello" }];
+        const reply1 = await drive(h.proxyPort, h.upstreamPort, "s2096-e2e", 30_000, messages);
         const windowLines = logs.filter((l) => l.includes("[window] model=gpt-basil"));
         assert.equal(windowLines.length, 1, `exactly one [window] line per model, got: ${JSON.stringify(windowLines)}`);
         assert.ok(windowLines[0].includes(`base=${WINDOW}`), `[window] must label the pre-reservation value base=, got: ${windowLines[0]}`);
@@ -140,12 +145,14 @@ test("#2096 e2e: [window] reports the base, [headroom] reports the enforced effe
         assert.ok(headroomLines[0].includes(`reserved ${25_000} for max output 30000`), `reservation math must be stated, got: ${headroomLines[0]}`);
 
         // Same model|value -> deduped (no second line).
-        await drive(h.proxyPort, h.upstreamPort, "s2096-e2e", 30_000);
+        messages.push(reply1 as Record<string, unknown>, { role: "user", content: "hello" });
+        const reply2 = await drive(h.proxyPort, h.upstreamPort, "s2096-e2e", 30_000, messages);
         headroomLines = logs.filter((l) => l.includes("[headroom] model=gpt-basil: effective window"));
         assert.equal(headroomLines.length, 1, `identical model|value must not re-log, got: ${JSON.stringify(headroomLines)}`);
 
         // Different max_tokens -> different reserved value -> new line.
-        await drive(h.proxyPort, h.upstreamPort, "s2096-e2e", 10_000);
+        messages.push(reply2 as Record<string, unknown>, { role: "user", content: "hello" });
+        await drive(h.proxyPort, h.upstreamPort, "s2096-e2e", 10_000, messages);
         headroomLines = logs.filter((l) => l.includes("[headroom] model=gpt-basil: effective window"));
         assert.equal(headroomLines.length, 2, `new model|value pair must log once, got: ${JSON.stringify(headroomLines)}`);
         assert.ok(headroomLines[1].includes(`effective window ${WINDOW} -> ${WINDOW - 10_000}`), `second reservation must surface, got: ${headroomLines[1]}`);
