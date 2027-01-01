@@ -127,11 +127,15 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
  *  turn-start one (the fold has not booked yet) → the CAS guard passes →
  *  the stamped rids land; the carrier then books above the (now-recorded)
  *  frontier with NO skipped numbers. The pending handle stays REGISTERED
- *  with its original batch: the res-done flush (save()/finalizeStream)
- *  later hits the CAS guard (the seq moved — by this pre-flush AND the fold
- *  booking) and is refused exactly like a fold turn's deferred batch was
- *  before (#9061 self-heal: the next turn's echo re-records). The CAS is
- *  therefore the double-write guard — the batch can land exactly once.
+ *  with its original batch, now marked `reqFlushed` (#9886): the res-done
+ *  flush (save()) sees the flag and SKIPS re-flushing the stale batch — the
+ *  seq moved (by this pre-flush AND the fold booking), so a re-flush would
+ *  CAS-reject and, because a res row never books without its req flush,
+ *  strand the turn's reply row (the #9886 bug: the next [anchor+delta]
+ *  replay then misaligned-rejected). Instead save() books the res on the
+ *  CURRENT ledger view. The CAS is therefore the double-write guard — the
+ *  REQ batch lands exactly once (via this pre-flush) and the res lands once
+ *  on top of it.
  *
  *  Target selection: the caller's per-request handle when it has one (the
  *  wire/loop/JSON lanes plumb RewriteCtx.egressPendingHandle); otherwise
@@ -176,6 +180,11 @@ export function preFlushEgressPendingForFold(args: {
                 ledger: pending.ledger,
                 nudgeJson: pending.nudgeJson,
             });
+            // #9886: the req batch is now in the ledger. Mark the pending so
+            // save() skips the stale re-flush (the fold that follows moves the
+            // ledger past this batch's baseSeq) and books the res on the current
+            // view instead of CAS-rejecting and stranding the reply row.
+            pending.reqFlushed = true;
         } catch (err) {
             if (err instanceof EgressConcurrentWriteError) {
                 // Symmetry note: NOT wrapped in egressPlaneGateOn() (unlike the

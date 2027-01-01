@@ -546,6 +546,23 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         const pending = deferred ? takeEgressPending(egressPendingHandle) : undefined;
                         if (deferredSuppressed) {
                             view = [];
+                        } else if (pending !== undefined && pending.reqFlushed) {
+                            // #9886: the fold booking's pre-flush (preFlushEgress-
+                            // PendingForFold) already appended this turn's req batch
+                            // and the fold that follows moves the ledger past the
+                            // batch's baseSeq. Re-flushing the stale batch here would
+                            // CAS-reject (EgressConcurrentWriteError) and — because a
+                            // res row never books without its req flush — strand the
+                            // turn's reply row, misaligning the next [anchor+delta]
+                            // replay into a hard 500. The req half is done; book the
+                            // res half on the CURRENT view. The ledger is stable since
+                            // the early mint (the fold ran before the first text
+                            // chunk), so the speculative res rid the wire tag cites is
+                            // still the natural next allocation.
+                            deferredSettled = true;
+                            if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                            if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
+                            view = egressStore.egressStateView(session.id);
                         } else if (pending !== undefined) {
                             deferredSettled = true;
                             try {

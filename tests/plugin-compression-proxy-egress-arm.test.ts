@@ -22,12 +22,13 @@
  *     the folded rids are retired (the D-run), pinned on the fold turn itself;
  *   - paired rows are not re-booked on the fold turn.
  *
- * The NEXT replay after the fold (T3) is DEFERRED to #9886: the fold turn
- * loses its own reply row because the fold advances the ledger mid-turn and
- * the deferred save() then CAS-rejects (#9886 — a pre-existing fold/deferred
- * interaction on every armed lane, not introduced here), so the next
- * [anchor+delta] replay is misaligned-rejected. T3's assertions land with the
- * #9886 fix as its regression pin.
+ * The NEXT replay after the fold (T3) is the #9886 regression pin: before
+ * #9886 the fold turn lost its own reply row (the fold advances the ledger
+ * mid-turn and the deferred save() then CAS-rejected on the stale req batch),
+ * so the next [anchor+delta] replay was misaligned-rejected with a 500. #9886
+ * marks the fold's pre-flushed req batch booked so save() lands the reply on
+ * the rid the wire tag already cites — T3 now aligns and the fold turn's reply
+ * row is in the ledger.
  *
  * Turn shape (the fold can only BOOK on turn >= 2: the first turn's rows
  * record at res-done, so a mid-first-turn fold finds an empty flow and
@@ -35,7 +36,8 @@
  *   T1 cold full body (books the history) -> plain reply.
  *   T2 [anchor + delta] replay; the model asks compress; the proxy folds
  *      server-side (flow now non-empty -> the delta books) and re-requests.
- *   T3 (post-fold replay) is deferred to #9886 — see the note above.
+ *   T3 [anchor + delta] replay after the fold: aligns (#9886), wire view is
+ *      ledger-authoritative, booking stays exactly-once.
  */
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.NODE_ENV = "test";
@@ -292,14 +294,35 @@ test("the plugin compression channel is armed with the plane ON: server-side loo
         assert.equal(h.rowsWith("turn-1-marker question"), 1, "the first-user pin keeps the opening user row (#3640)");
         assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked");
 
-        // ---- T3 (post-fold incremental replay): DEFERRED to #9886.
-        // The fold turn (T2) loses its own reply row from the ledger — the fold
-        // advances the ledger mid-turn and the deferred save() then CAS-rejects
-        // (#9886, a pre-existing fold/deferred interaction on every armed lane,
-        // not introduced here) — so the next [anchor+delta] replay is
-        // misaligned-rejected (500). T3's assertions (the wire view carries the
-        // summary, the retired row stays retired, the new tail books exactly
-        // once) land with the #9886 fix as its regression pin. See the header.
+        // ---- T3 (post-fold incremental replay): the #9886 regression pin.
+        // The fold turn (T2) must KEEP its own reply row: the fold advances the
+        // ledger mid-turn, so save() must not re-flush the stale req batch. With
+        // #9886 fixed the fold's pre-flush marks the req batch booked and save()
+        // lands the reply on the rid the wire tag already cites — so the next
+        // [anchor+delta] replay aligns instead of misaligning into a 500.
+        const reply2 = collectReply(r2.raw);
+        assert.ok(reply2.thinking.includes("bili-anchor"), `T2's reply carries the wire anchor on the think channel (got: ${reply2.thinking.slice(0, 120)}`);
+        assert.ok(reply2.text.includes('dir="res"'), "T2's reply carries the res citation tag");
+        const r3 = await h.post([
+            replyElement(reply2.text, reply2.thinking),
+            { role: "user", content: "follow-up question after the fold" },
+        ]);
+        assert.equal(r3.status, 200, `T3 -> ${r3.status}: ${r3.raw.slice(0, 300)}`);
+        // The fold turn's reply row BOOKED (#9886): the [anchor+delta] replay
+        // aligned, so T3's wire view is ledger-authoritative — the fold summary
+        // is in view and the retired row is gone.
+        assert.match(r3.header("x-bili-ack") ?? "", /^\d+$/, "T3 acks its record");
+        const up4 = JSON.parse(h.forwardedRaw[3]!) as { messages?: Array<{ role?: string; content?: unknown }> };
+        const up4Text = JSON.stringify(up4.messages ?? []);
+        assert.ok(up4Text.includes(SUMMARY), "T3's wire view carries the fold summary");
+        assert.ok(!up4Text.includes("turn-1-marker answer"), "the retired row does not come back into the wire view");
+        await h.settle();
+        // Exactly-once booking across the replay: the surviving history is not
+        // re-booked, the new tail lands once, and the fold turn's own reply row
+        // (the one #9886 used to strand) is now in the ledger.
+        assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked by the replay");
+        assert.equal(h.rowsWith("follow-up question after the fold"), 1, "the new tail booked exactly once");
+        assert.ok(h.rowsWith("second plain answer") >= 1, "the fold turn's reply row booked (#9886 — was stranded before the fix)");
     } finally {
         await h.close();
     }

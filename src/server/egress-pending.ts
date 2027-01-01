@@ -72,6 +72,14 @@ export type EgressPendingTurn = EgressPendingBatch & {
      *  fold re-anchor flag (RESPONSES_REANCHOR_KEY) after the batch is appended
      *  — a failed forward leaves the flag set so the retry re-CREATEs. */
     responsesReanchorClear?: boolean;
+    /** #9886: the fold booking's pre-flush (preFlushEgressPendingForFold)
+     *  already appended this turn's req batch into the ledger. save() must NOT
+     *  re-flush it: the fold moved the ledger past this batch's baseSeq, so the
+     *  CAS guard would reject the stale re-flush (EgressConcurrentWriteError)
+     *  and — because a res row never books without its req flush — strand the
+     *  turn's reply row, misaligning the next [anchor+delta] replay. save()
+     *  reads this flag and books the res on the CURRENT view instead. */
+    reqFlushed?: boolean;
 };
 
 /** Eviction cap per session: a registered-but-never-settled pending (mid-
