@@ -974,15 +974,65 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       return jsOr(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
     }
     if (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
-      return jsNullish(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
+      return jsNullish(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth), expr, st);
     }
     const l = evalExpr(expr.left, frame, st, depth);
     const r = evalExpr(expr.right, frame, st, depth);
     return applyBinop(expr.operatorToken.kind, l, r, expr, st);
   };
 
-  const jsNullish = (a: SymVal, b: () => SymVal): SymVal =>
-    iteVal(a.kind === "null" || a.kind === "undef" ? bool(ctx, true) : bool(ctx, false), b(), a);
+  const absenceOf = (v: SymVal): Bool<"main"> | undefined => {
+    const uu = (v as { undefUnder?: Bool<"main"> }).undefUnder;
+    const nn = (v as { nullUnder?: Bool<"main"> }).nullUnder;
+    if (!uu && !nn) return undefined;
+    return orFold(uu ?? null, nn ?? null);
+  };
+
+  const stripAbsence = (v: SymVal): SymVal => {
+    switch (v.kind) {
+      case "num": return { kind: "num", t: v.t };
+      case "bool": return { kind: "bool", t: v.t };
+      case "str": return { kind: "str", t: v.t };
+      case "obj": return { kind: "obj", fields: v.fields, ...(v.symFields ? { symFields: v.symFields } : {}), ...(v.presence ? { presence: v.presence } : {}) };
+      case "arr": return { kind: "arr", elems: v.elems, len: v.len, ...(v.aliasEntries ? { aliasEntries: v.aliasEntries } : {}) };
+      default: return v;
+    }
+  };
+
+  const jsNullish = (a: SymVal, b: () => SymVal, at: ts.Node, st: RunState): SymVal => {
+    if (a.kind === "null" || a.kind === "undef") return b();
+    if (a.kind === "any") {
+      degrade(st, at, "?? on degraded value");
+      return { kind: "any" };
+    }
+    const missing = absenceOf(a);
+    if (!missing) return a;
+    const mc = constBool(missing);
+    if (mc === true) return b();
+    if (mc === false) return a;
+    const bv = b();
+    if (bv.kind === "any") return { kind: "any" };
+    if (bv.kind === "null" || bv.kind === "undef") {
+      const base = stripAbsence(a);
+      if (base.kind === "obj" || base.kind === "arr") return { ...base, nullUnder: missing };
+      if (base.kind === "num" || base.kind === "bool" || base.kind === "str") {
+        return (bv.kind === "null"
+          ? { ...base, nullUnder: missing }
+          : { ...base, undefUnder: missing }) as SymVal;
+      }
+      return base;
+    }
+    const bUu = (bv as { undefUnder?: Bool<"main"> }).undefUnder;
+    const bNn = (bv as { nullUnder?: Bool<"main"> }).nullUnder;
+    const merged = mergeVal(missing, stripAbsence(bv), stripAbsence(a));
+    if (merged.kind === "any") return merged;
+    const outUu = bUu ? andFold(missing, bUu) : undefined;
+    const outNn = bNn ? andFold(missing, bNn) : undefined;
+    if (merged.kind === "obj" || merged.kind === "arr") {
+      return outNn ? { ...merged, nullUnder: outNn } : merged;
+    }
+    return { ...merged, ...(outUu ? { undefUnder: outUu } : {}), ...(outNn ? { nullUnder: outNn } : {}) } as SymVal;
+  };
 
   /* ---------------- statements ---------------- */
 
