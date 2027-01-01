@@ -7004,7 +7004,7 @@ function parsePort(raw: string | undefined): number {
  *  flips a `-s pi` launch onto the inline lane and the launcher proxy idles;
  *  likewise a `-c NAME` before the client name never reached the spawned proxy. */
 export function applyPosturePins(overrides: Record<string, string | undefined>): void {
-    for (const key of ["BILI_PI_INLINE", "BILI_OPENCODE_INLINE", "BILI_CONFIG_FILE"]) {
+    for (const key of ["BILI_PI_INLINE", "BILI_OPENCODE_INLINE", "BILI_DSH_INLINE", "BILI_CONFIG_FILE"]) {
         const v = overrides[key];
         if (v !== undefined) process.env[key] = v;
     }
