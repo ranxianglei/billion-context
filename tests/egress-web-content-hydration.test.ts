@@ -485,6 +485,24 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
             assert.equal(big.op.truncated, true, "oversized bytes are flagged");
             assert.equal(big.op.bytes !== null ? big.op.bytes.length : 0, 2 * 1024 * 1024, "bytes cut at the ceiling");
         }
+        // #9841 review (中): the rid-NULL guard in the deleted CASE keeps D
+        // rows — deletion RECORDS, not messages — from reading deleted;
+        // without the guard every deletion would grey out twice (the D record
+        // AND the original I row). U rows edit in place and stay alive while
+        // their message lives. Neither row type had a fixture before.
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, 9, 'D', NULL, NULL, NULL, 'text', NULL, '{\"start\":2,\"end\":2}', NULL, 1700000000300)").run(sid);
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, 10, 'U', 3, NULL, NULL, 'text', 'res', '{\"role\":\"assistant\"}', NULL, 1700000000400)").run(sid);
+        const guardPage = buildEgressFlowPage(sid, 7, 3);
+        assert.ok(guardPage.ok);
+        assert.deepEqual(guardPage.rows.map((r) => r.opSeq), [8, 9, 10], "the window after op 7 carries the D and U fixtures");
+        assert.equal(guardPage.rows[1]!.rowType, "D");
+        assert.equal(guardPage.rows[1]!.deleted, false, "a D row is a deletion record, not a message — it never reads deleted");
+        assert.equal(guardPage.rows[2]!.rowType, "U");
+        assert.equal(guardPage.rows[2]!.deleted, false, "a U row on a live rid reads alive");
+        vd().prepare("DELETE FROM egress_state WHERE session_id = ? AND rid = 3").run(sid);
+        const uGone = buildEgressFlowPage(sid, 7, 3);
+        assert.ok(uGone.ok);
+        assert.equal(uGone.rows[2]!.deleted, true, "once the message leaves the live view, its U row reads deleted too — the verdict follows the rid, not the op type");
         // A non-egress session: the flow is simply empty — not an error.
         const plainSid = "sess-plain-no-flow";
         await store.writeNow(persistable(makeSession(plainSid, msgs), msgs));

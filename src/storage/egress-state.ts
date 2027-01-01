@@ -1379,13 +1379,16 @@ export interface EgressFlowOp {
     createdAt: number;
     payload: string;
     bytes: string | null;
+    /** #9841: the live-view verdict the point read computes too — the return
+     *  spreads toEgressFlowRow, which carries it; declaring it keeps the
+     *  type and the runtime shape in agreement. */
+    deleted: boolean;
 }
 
 // #9841: bytes rides the list read too — the flow rows carry the SAME
 // message identity as the handoff rows (role / contentType / preview,
 // extracted by egressRowContent). The bytes NEVER ride the wire: the page
 // lookup strips them before the rows leave the server.
-const FLOW_LIST_COLS = "op_seq, row_type, rid, msgid, part_num, type, direction, created_at, bytes";
 // #9841 (owner ask): the page reads join the LIVE view so every row can say
 // whether its message still exists — a D physically deletes the state row and
 // rids are never re-issued, so "rid absent from egress_state" == deleted. The
@@ -1491,7 +1494,7 @@ export function egressFlowPageBefore(db: SqliteDatabase, sessionId: string, befo
 export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {
     if (!Number.isSafeInteger(opSeq) || opSeq <= 0) return null;
     const row = db
-        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + ", e.payload, e.bytes" + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq = ?")
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + ", e.payload" + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq = ?")
         .get(sessionId, opSeq) as unknown as (EgressFlowRawRow & { payload: string; bytes: string | null }) | undefined;
     if (!row) return null;
     return {
