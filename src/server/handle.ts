@@ -3026,7 +3026,8 @@ async function handleRequest(
         // #9882: the compression-proxy channel (#4855) LEFT this list — its payload IS the
         // host's echoed conversation (the host only defers the toolset server-side), so it
         // joins the armed list like the plugin lane; the old conservative stance waited on
-        // a plane-on replay-fidelity pin, which tests/plugin-protocol.test.ts now carries.
+        // a plane-on replay-fidelity pin, which tests/plugin-compression-proxy-egress-arm.test.ts
+        // now carries (plugin-protocol.test.ts pins the lane with the plane OFF).
         // The pi-subagent fallback (#2268) is deliberately NOT a lane: a child carries its
         // OWN conversation key, session and ledger and its host replays the child's own
         // accumulated history, so the #8854 pairing premise holds against the child's OWN

@@ -1055,11 +1055,13 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
         }
         // #9882: compression-channel delegation. When the proxy advertises
         // the channel, the wire injector serves the whole ACP toolset and
-        // the server owns the compression loop — a local registration would
-        // be worse than dead weight: the host's copies ride the wire and
-        // SHADOW the server's injected definitions (mergeOwnedTools keeps
-        // the client's version), pulling compression back to the client.
-        // So the channel path skips registration entirely; the identity
+        // the server owns the compression loop. A local registration here
+        // would be dead weight: the host's tool registry is process-global,
+        // so the copies ride the wire and the server's injectTool DROPS
+        // client entries for bili-owned names (mergeOwnedTools, #920 —
+        // bili's definitions win), so they can neither pull compression back
+        // to the client nor survive on the wire. The channel path skips
+        // registration to keep the wire and the host UI clean; the identity
         // register below still runs (conversation/parent binding is
         // independent of tool ownership). The probe sits AFTER the manifest
         // fetch to keep the fetch's narrowing and failure path untouched —
@@ -1070,8 +1072,10 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
             try {
                 channel = manifestAdvertisesChannel(await fetchManifestHeaders(proxyBase));
                 if (channel) state.compressionChannel = true;
-            } catch {
-                // unknown — the registration path below covers it
+            } catch (err) {
+                // unknown — the registration path below covers it (#2443:
+                // surface the declined probe instead of staying silent).
+                logHostEvent("warn", "[native-client]", `bili-plugin(${agent}): compression-channel probe failed (${err instanceof Error ? err.message : String(err)}) — staying on the local registration path (#9882)`);
             }
         }
         try {

@@ -94,7 +94,8 @@ interface InternalFallbackLane {
  *  host merely defers the toolset server-side), so the #8854 pairing premise
  *  holds and the lane now joins the armed list. The old conservative-unarmed
  *  stance existed only because no plane-on replay-fidelity test pinned the
- *  lane; tests/plugin-protocol.test.ts now carries that plane-on pin. */
+ *  lane; tests/plugin-compression-proxy-egress-arm.test.ts now carries that
+ *  plane-on pin (plugin-protocol.test.ts pins the lane with the plane OFF). */
 export function isInternalFallbackLane(lane: InternalFallbackLane): boolean {
     return isZcodeMemoryLane(lane) || isDegradedPluginLane(lane);
 }

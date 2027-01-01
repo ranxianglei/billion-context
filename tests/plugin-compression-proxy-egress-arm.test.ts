@@ -208,9 +208,7 @@ async function harness() {
                 "x-bili-plugin": "opencode",
                 "x-bili-plugin-conversation": CONV,
                 // The #9882 delegation stamp: compression moves server-side.
-                // BILI_NO_COMPRESSION_HEADER=1 isolates the plain plugin lane (no
-                // compressionProxy channel) to attribute the T2-res/T3 behavior.
-                ...(process.env.BILI_NO_COMPRESSION_HEADER ? {} : { "x-bili-plugin-compression": "proxy" }),
+                "x-bili-plugin-compression": "proxy",
             },
             body: JSON.stringify({
                 model: MODEL, max_tokens: 1024, stream: true,

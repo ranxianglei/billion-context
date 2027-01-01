@@ -1251,6 +1251,15 @@ async function registerTools(ctx: PluginContext): Promise<void> {
             if (owner !== toolsOwner || owner.closed || register.base !== base) return;
             if (manifestAdvertisesChannel(headers)) {
                 register.compressionChannel = true;
+                // #9882 known asymmetry: channel mode leaves toolsReady=false
+                // (the toolset is delegated, not locally registered), so the
+                // toolsReady-gated incremental / envelope-msgid / fork-adoption
+                // paths stay closed and a channel-mode dsh session full-resends
+                // (pi/opencode/omp keep their incremental paths). The envelope
+                // msgid pin is server-gated on pluginMode — this lane is not
+                // pluginMode — so that path is moot here; the post-fold
+                // incremental-replay interaction is tracked in #9886. Align
+                // these paths when that lands.
                 register.failStreak = 0;
                 register.lastRegistrationError = undefined;
                 persistClientEvent("bili compression channel: the proxy serves the ACP toolset server-side (#9882) — no local tool registration");
@@ -2028,7 +2037,11 @@ async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation)
     // down, so every model request rides bili WITHOUT identity headers
     // (anonymous zero-fold sessions, no compression). Say so in the panel the
     // user already looks at instead of letting it stay silent.
-    const wireNote = !register.toolsReady && !register.dead
+    // #9882: channel mode is NOT wire mode — the toolset is delegated
+    // server-side and the identity/delegation stamps ride every request
+    // (headersFor / maybeRecallBeforeSend are exempted for it), so the
+    // "no identity headers" warning must not fire there.
+    const wireNote = !register.toolsReady && !register.dead && !register.compressionChannel
         ? `⚠️ bili tools NOT registered — model requests ride bili WITHOUT identity headers (wire mode: no compression, anonymous sessions). Last error: ${register.lastRegistrationError ?? "unknown"}. Restart dsh to restore; retries continue in the background.\n\n`
         : "";
     // #1677: the command executor hands us the invoking session via the invocation —

@@ -888,11 +888,14 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                 } catch (err) {
                     // Unreachable is NOT a verdict (#2443 discipline): stay
                     // pending and let the first routed request re-probe. No
-                    // local registration — a late "channel" verdict after a
-                    // failed setup probe would leave client copies shadowing
-                    // the wire injector's definitions (mergeOwnedTools keeps
-                    // the client's version), which is exactly the dual
-                    // toolset this change removes.
+                    // local registration yet — registering on a failed probe
+                    // would either be dead weight (if the proxy is actually
+                    // new, the server's injectTool drops client entries for
+                    // bili-owned names, mergeOwnedTools #920) or needed (if
+                    // old); waiting for the verdict keeps the channel path
+                    // free of the dual toolset this change removes. The cost
+                    // is a first-request tool gap on an old proxy, which
+                    // self-heals on request 2 once the verdict latches.
                     logHostEvent("warn", "[native-client]", `bili: compression-channel probe failed (${err instanceof Error ? err.message : String(err)}) — staying pending; re-probing on the first routed request (#9882)`);
                 }
             }

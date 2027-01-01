@@ -225,6 +225,17 @@ export async function ompIncrementalBeforeSend(_url: string, init: RequestInit |
             }
             return;
         }
+        // #9882: the compression-channel stamp must ride EVERY request, not
+        // just envelope turns. A bail / full-resend / skip turn has no
+        // envelope (the branch above returned), so write the stamp back here —
+        // otherwise these turns reach the proxy anonymously and
+        // pluginCompressionProxyHeader (which requires the x-bili-plugin
+        // marker to be present) drops the compression stamp. Knob-gated like
+        // the stamp itself; the envelope branch re-writes the same values
+        // idempotently when it lands.
+        if (pluginCompressionProxyEnabled()) {
+            init.headers = headers;
+        }
         if (ompEnvelope.lastBail.length > 0) {
             const key = `${sid}\u0000${ompEnvelope.lastBail}`;
             if (!ompBailLogged.has(key)) {
