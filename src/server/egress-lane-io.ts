@@ -382,6 +382,11 @@ export function resolveEgressAuthority(args: {
     core: BiliMessage[];
     log: LaneLog;
     armed: boolean;
+    /** Client-entry fact: the request's history was rewritten in place
+     *  (compacted-history echo normalized), so the client rows no longer pair
+     *  with the pre-compaction ledger. The flow re-anchors onto this turn's
+     *  rows (the record leg retires the prior rows) instead of pairing. */
+    historyReanchor?: boolean;
 }): EgressAuthorityOutcome {
     const { session, st, sessionId, core, log, armed } = args;
     // #7574: a session latched as unreadable stays failed until an operator
@@ -471,6 +476,15 @@ export function resolveEgressAuthority(args: {
         // healthy session.
         log("info", `[${sessionId}] egress-authority: bootstrap — empty flow, client bytes recorded once (turn 1 of the op-log)`);
         return { base: base0.view, baseSeq: base0.seq, bootstrapping: true, swappedCore: null, recordCore: core };
+    }
+    if (args.historyReanchor === true) {
+        // The client history was rewritten in place by entry normalization (a
+        // compacted-history echo): the pre-compaction rows no longer describe
+        // this turn's history, so pairing against them would serve stale
+        // bytes. Re-anchor: the caller records with reanchor=true (the prior
+        // rows retire, this turn's rows enter fresh) and serves its own core.
+        log("info", `[${sessionId}] egress-authority: history re-anchor — the client history was rewritten; the flow re-anchors onto this turn's rows`);
+        return { base: base0.view, baseSeq: base0.seq, bootstrapping: false, swappedCore: null, recordCore: core };
     }
     // #9533: capture-time reply rows (direction "res") are NO LONGER filtered
     // out of the swap base. The old #8841 filter dropped them because a client

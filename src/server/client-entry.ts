@@ -59,12 +59,22 @@ interface ClientEntryArgs {
     /** publishes the detected compaction form to the caller BEFORE runPrepare
      *  runs — the pipeline reads it from LaneArgs.compactionForm. */
     onForm: (form: "trigger" | "prompt" | undefined) => void;
+    /** publishes the history-rewrite fact BEFORE any nested runPrepare — the
+     *  trigger-form path runs the pipeline inside this call and LaneArgs must
+     *  already carry historyReanchor (mirrors onForm). */
+    onHistoryReanchor: (historyReanchor: boolean) => void;
+    /** true when the incremental resend probe armed a BOOTSTRAP hit (the body
+     *  carries neither an anchor nor a genuine model reply). */
+    incrementalBootstrap?: boolean;
 }
 
 type ClientEntryOutcome =
     /** an ordinary turn (or a prompt-form compaction whose forge attaches
-     *  after the pipeline) — continue with the normal flow. */
-    | { kind: "continue"; form: "trigger" | "prompt" | undefined }
+     *  after the pipeline) — continue with the normal flow. `historyReanchor`
+     *  is set when entry normalization rewrote the client's history in place
+     *  (an echoed bili compaction item replaced or dropped): the ledger must
+     *  re-anchor onto this turn's history instead of pairing stale rows. */
+    | { kind: "continue"; form: "trigger" | "prompt" | undefined; historyReanchor?: boolean }
     /** the forge answered the client locally — serve `body`, never upstream. */
     | { kind: "answered"; prepared: Prepared; body: string }
     /** the trigger form was not intercepted — forward the (normalized) body
@@ -72,7 +82,7 @@ type ClientEntryOutcome =
     | { kind: "forward"; body: Buffer };
 
 export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntryOutcome> {
-    const { protocol, responsesCompact, parsed, bodyBuffer, req, session, config, log, runPrepare, onPrepared, onForm } = args;
+    const { protocol, responsesCompact, parsed, bodyBuffer, req, session, config, log, runPrepare, onPrepared, onForm, onHistoryReanchor, incrementalBootstrap } = args;
     if (protocol !== "responses" || responsesCompact) {
         onForm(undefined);
         return { kind: "continue", form: undefined };
@@ -103,6 +113,9 @@ export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntry
     // never receives a forged answer; it only gets the compaction-turn
     // bookkeeping, matching master's text-matched DSH-guard behaviour.
     const form = codexCompactForm((parsed as { input?: unknown }).input);
+    const historyReanchor = echo.replaced + echo.dropped > 0
+        || (incrementalBootstrap === true && session.metadata["codexForgedSummaries"] !== undefined);
+    onHistoryReanchor(historyReanchor);
     onForm(form);
     if (isCodexHost(req.headers)) {
         // The captured-summary stash the responses adapter re-injects into the
@@ -119,7 +132,7 @@ export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntry
         // prompt form: the forge attaches AFTER the pipeline (the gate needs
         // the post-transform state — see attachCodexPromptForge); undefined
         // form: ordinary turn, the stash above serves the adapter.
-        return { kind: "continue", form };
+        return { kind: "continue", form, historyReanchor };
     }
     if (!isCodexHost(req.headers)) {
         // A non-codex responses client that somehow carries codex's
@@ -130,7 +143,7 @@ export async function runClientEntry(args: ClientEntryArgs): Promise<ClientEntry
         // compactionForm still flags it a compaction turn for the #3477
         // archive skip (issue3477 test4's host-independent rule); only the
         // intercept / forge / fallback path is codex-host gated.
-        return { kind: "continue", form };
+        return { kind: "continue", form, historyReanchor };
     }
     // #332: codex's native remote-compaction request (trigger form) is
     // dispatched before prepare/preflight. When it is not intercepted, keep

@@ -60,6 +60,11 @@ export interface LaneArgs {
      *  is about to be replaced by the forge, not folded into. Undefined for
      *  every ordinary turn. */
     compactionForm?: "trigger" | "prompt";
+    /** Client-entry fact: the request's history was rewritten in place by
+     *  entry normalization (a compacted-history echo was replaced/dropped), so
+     *  the egress flow re-anchors onto this turn's rows instead of pairing the
+     *  pre-compaction ledger. Undefined for every ordinary turn. */
+    historyReanchor?: boolean;
     /** zed cloud-wire lane: tool-injection suppression is a CLIENT-ENTRY fact (the zed lane
      *  rides NDJSON byte-passthrough — its model-side compress surface is off):
      *  the client entry (handle.ts) resolves the wire family and publishes the

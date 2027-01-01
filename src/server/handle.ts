@@ -3775,6 +3775,7 @@ async function handleRequest(
                 // protocol-neutral LaneArgs.compactionForm (skip the compaction
                 // archive + plugin-fold reconcile on a compaction turn).
                 let clientCompactionForm: "trigger" | "prompt" | undefined;
+                let clientHistoryReanchor = false;
                 const runPrepareInner = async (isReprepare?: boolean): Promise<Prepared> => {
                     // #8469: capture the declared msg ids on the first prepare and
                     // re-stamp them on every re-prepare — prepare-* deletes
@@ -3934,6 +3935,7 @@ async function handleRequest(
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,
                         identity: responsesIdentity,
                         compactionForm: clientCompactionForm,
+                        historyReanchor: clientHistoryReanchor,
                         // zed cloud-wire lane: tool-injection suppression is a
                         // client-entry fact (the zed lane rides NDJSON
                         // byte-passthrough) — published here so the spine never
@@ -3986,6 +3988,8 @@ async function handleRequest(
                         memProbe(opts.debug, log, session.id, "prepared", typeof p.body === "string" ? Buffer.byteLength(p.body) : p.body.byteLength);
                     },
                     onForm: (f) => { clientCompactionForm = f; },
+                    onHistoryReanchor: (v) => { clientHistoryReanchor = v; },
+                    incrementalBootstrap: incrHit?.bootstrap === true,
                 });
                 if (clientEntry.kind === "answered") return { body: clientEntry.body, prepared: clientEntry.prepared };
                 if (clientEntry.kind === "forward") return { body: clientEntry.body, prepared: null };
