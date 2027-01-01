@@ -28,7 +28,13 @@ import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import {
     egressAppendTurn,
+    egressFlowLastPage,
+    egressFlowOp,
+    egressFlowPage,
+    egressFlowPageBefore,
+    egressFlowBytesByRids,
     egressStateRead,
+    egressStateRowByRid,
     egressStateView,
     egressRowHighWater,
     egressMessageHighWater,
@@ -37,6 +43,8 @@ import {
     EgressStateCorruptError,
     EgressFullTableLoadError,
     isEgressHeadRow,
+    type EgressFlowOp,
+    type EgressFlowPage,
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
@@ -3043,6 +3051,39 @@ export class UnifiedStore {
      *  throws EgressStateCorruptError. */
     egressStateView(sessionId: string): EgressViewRow[] {
         return egressStateRead(this.db, sessionId);
+    }
+
+    /** #9841: the point read of one state row by rid — the web UI's
+     *  best-effort display read (no twin check; the serving lane keeps the
+     *  full validation). null = the rid is not in the state. */
+    egressStateRowByRid(sessionId: string, rid: number): EgressViewRow | null {
+        return egressStateRowByRid(this.db, sessionId, rid);
+    }
+
+    /** #9841: historical (I-row) message bytes by rid — folded leaves
+     *  whose live view row is gone. */
+    egressFlowBytesByRids(sessionId: string, rids: readonly number[]): Map<number, string> {
+        return egressFlowBytesByRids(this.db, sessionId, rids);
+    }
+
+    /** #9841 flow-log tab: one forward keyset page of the append-only
+     *  egress_flow record — metadata only, payload/bytes ride the click. */
+    egressFlowPage(sessionId: string, afterSeq: number, limit: number): EgressFlowPage {
+        return egressFlowPage(this.db, sessionId, afterSeq, limit);
+    }
+
+    /** #9841 flow-log tab: the newest page (jump-to-end). */
+    egressFlowLastPage(sessionId: string, limit: number): EgressFlowPage {
+        return egressFlowLastPage(this.db, sessionId, limit);
+    }
+
+    egressFlowPageBefore(sessionId: string, beforeSeq: number, limit: number): EgressFlowPage {
+        return egressFlowPageBefore(this.db, sessionId, beforeSeq, limit);
+    }
+
+    /** #9841 flow-log tab: one op's payload + bytes (click to open). */
+    egressFlowOp(sessionId: string, opSeq: number): EgressFlowOp | null {
+        return egressFlowOp(this.db, sessionId, opSeq);
     }
 
     /** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a

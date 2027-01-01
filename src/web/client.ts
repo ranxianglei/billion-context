@@ -3445,7 +3445,9 @@ function changelogCatOf(rawLine) {
         // array (originally declared further down, inside the tree pane).
         const blocks = d.blockDetails || [];
         parts.push('<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>");
-        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>");
+        // #9841: the title copy button moved up here with the title itself — the
+        // identity card that used to host it is gone (owner ask).
+        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + (d.title ? ' <button id="title-copy" class="btn sm">' + t("common.copy") + "</button>" : "") + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>");
         parts.push('<div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap"><span class="dim small">' + t("det.report_note") + '</span><button id="sessrpt-md" class="btn sm">' + t("det.report_md") + '</button><button id="sessrpt-png" class="btn sm">' + t("det.report_png") + '</button></div>');
         // #3917: the detail page splits into panes — overview (identity, usage,
         // cache economics), the compression tree, and the handoff document. The
@@ -3453,32 +3455,40 @@ function changelogCatOf(rawLine) {
         parts.push('<div class="det-tabs" id="det-tabs">'
             + '<button class="det-tab active" data-pane="overview">' + t("det.tab_overview") + "</button>"
             + '<button class="det-tab" data-pane="blocks">' + t("det.tab_blocks") + (blocks.length ? ' <span class="hint">' + blocks.length + "</span>" : "") + "</button>"
-            + '<button class="det-tab" data-pane="handoff">' + t("det.tab_handoff") + "</button>"
+            + '<button class="det-tab" data-pane="handoff">' + t("det.live_session") + (Array.isArray(d.handoffMsgs) && d.handoffMsgs.length > 0 ? ' <span class="hint">' + d.handoffMsgs.length + "</span>" : "") + "</button>"
+            // #9841: the flow log exists only on the egress plane — egress_flow
+            // is the egress record; other layouts get no tab at all.
+            + (d.storageMode === "egress" ? '<button class="det-tab" data-pane="flow">' + t("det.tab_flow") + ' <span class="hint" id="flow-tab-count"></span></button>' : "")
             + "</div>");
         parts.push('<div class="det-pane" data-pane="overview">');
-        parts.push('<div class="card"><div class="card-h"><span>' + t("det.identity") + '</span></div><div class="card-b"><dl class="kv">');
-        // Full title wraps in place, is hoverable (title attr) and carries a copy button.
-        parts.push('<div class="k">' + t("common.title") + '</div><div class="v" title="' + escapeHtml(d.title || "") + '">' + (d.title ? escapeHtml(d.title) + ' <button id="title-copy" class="btn sm">' + t("common.copy") + "</button>" : '<span class="faint">' + t("common.none") + "</span>") + "</div>");
-        if (d.label && d.label !== d.id) kv(parts, t("common.label"), d.label);
-        kv(parts, t("common.protocol"), d.protocol || null, true);
-        kv(parts, t("det.client_hint"), d.clientHint || null, true);
+        // #9841: the identity card is gone (owner ask) — the title already lives
+        // in the page head (with its copy button); the remaining fields lay
+        // FLAT at the top of the pane, value-carrying only, dot-joined.
+        const idBits = [];
+        const idBit = (label, value, mono) => {
+            if (value == null || value === "") return;
+            idBits.push("<span" + (mono ? ' class="mono"' : "") + ">" + escapeHtml(label) + " " + escapeHtml(String(value)) + "</span>");
+        };
+        if (d.label && d.label !== d.id) idBit(t("common.label"), d.label);
+        idBit(t("common.protocol"), d.protocol, true);
+        idBit(t("det.client_hint"), d.clientHint, true);
         // #4571: engine lane — in-process (inline) vs standalone proxy process.
-        kv(parts, t("det.engine_lane"), d.engineLane === "inline" ? t("det.engine_lane_inline") : d.engineLane === "server" ? t("det.engine_lane_server") : null, true);
-        if (d.selfHeal) kv(parts, t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since), true);
+        idBit(t("det.engine_lane"), d.engineLane === "inline" ? t("det.engine_lane_inline") : d.engineLane === "server" ? t("det.engine_lane_server") : null, true);
+        if (d.selfHeal) idBit(t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since));
         // #2740: session-level notice — auto-mode verdicts here are bili-local, not model judgments.
-        if (d.autoModeForge) kv(parts, t("det.auto_mode_forge"), t("det.auto_mode_forge_local") + " · " + d.autoModeForge.count + "×" + (d.autoModeForge.lastVariant || "?") + " · " + timeAgo(d.autoModeForge.lastAt), true);
-if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + (d.keepalive.cadenceMs >= 60_000 ? Math.round(d.keepalive.cadenceMs / 60_000) + "min" : Math.round(d.keepalive.cadenceMs / 1000) + "s") + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""), true);
-        kv(parts, t("common.upstream"), hostOf(d.upstreamOrigin) || null, true);
-        kv(parts, t("det.version"), d.biliVersion || null, true);
+        if (d.autoModeForge) idBit(t("det.auto_mode_forge"), t("det.auto_mode_forge_local") + " · " + d.autoModeForge.count + "×" + (d.autoModeForge.lastVariant || "?") + " · " + timeAgo(d.autoModeForge.lastAt));
+        if (d.keepalive) idBit(t("det.keepalive"), d.keepalive.tierLabel + " · " + (d.keepalive.cadenceMs >= 60_000 ? Math.round(d.keepalive.cadenceMs / 60_000) + "min" : Math.round(d.keepalive.cadenceMs / 1000) + "s") + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""));
+        idBit(t("common.upstream"), hostOf(d.upstreamOrigin), true);
+        idBit(t("det.version"), d.biliVersion, true);
         // #2671: absent stamp = no db copy (legacy/blocked/pre-feature) — render
         // as legacy rather than a dash. Literal t() branches (not concat) keep
         // every catalog key statically referenceable for the #1024 dead-key gate.
         const sm = d.storageMode || "legacy";
         const smLabel = sm === "full" ? t("det.storage_mode_full") : sm === "shadow" ? t("det.storage_mode_shadow") : sm === "egress" ? t("det.storage_mode_egress") : t("det.storage_mode_legacy");
-        kv(parts, t("det.storage_mode"), smLabel || sm, true);
-        kv(parts, t("det.active_pack"), d.activePack || null, true);
-        parts.push('<div class="k">' + t("det.log") + '</div><div class="v"><a href="#/logs?q=' + encodeURIComponent(d.id) + '">' + t("det.log_view") + "</a></div>");
-        parts.push("</dl></div></div>");
+        idBit(t("det.storage_mode"), smLabel || sm, true);
+        idBit(t("det.active_pack"), d.activePack, true);
+        idBits.push('<a href="#/logs?q=' + encodeURIComponent(d.id) + '" title="' + escapeHtml(t("det.log")) + '">' + t("det.log_view") + "</a>");
+        parts.push('<div class="det-idstrip dim small">' + idBits.join('<span class="faint"> · </span>') + "</div>");
         parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.usage") + '</span></div><div class="card-b">');
         parts.push('<div class="grid cols-4">');
         mini(parts, t("common.requests"), d.requests ? fmtW(d.requests) : null);
@@ -3860,15 +3870,76 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         parts.push("</div>");
         parts.push('<div class="det-pane" data-pane="blocks" hidden>' + buildTreePane(blocks) + "</div>");
         parts.push('<div class="det-pane" data-pane="handoff" hidden>');
-        parts.push('<div class="card"><div class="card-h"><span>' + t("det.handoff") + '</span><span class="hint">' + t("det.handoff_hint") + '</span></div><div class="card-b">');
+        // #9841: egress-plane sessions show their LIVE conversation (实时会话)
+        // — the message-number list read from egress_state (same rows the
+        // tree's leaves draw); every other session keeps the markdown handoff.
+        const handoffMsgList = Array.isArray(d.handoffMsgs) && d.handoffMsgs.length > 0 ? d.handoffMsgs : null;
+        parts.push('<div class="card"><div class="card-h"><span>' + t("det.live_session") + '</span><span class="hint">' + (handoffMsgList ? t("det.handoff_egress_hint", { n: handoffMsgList.length }) : t("det.handoff_hint")) + '</span></div><div class="card-b">');
         // #1426: copy / download actions over the rendered handoff document
         parts.push('<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap"><button id="handoff-copy-md" class="btn sm">' + t("det.handoff_copy_md") + '</button><button id="handoff-dl" class="btn sm">' + t("det.handoff_download") + "</button></div>");
         if (d.handoffTruncated) parts.push('<div class="banner warn show" style="margin:0 0 10px">' + t("det.handoff_truncated") + "</div>");
-        if (d.handoffMd) parts.push('<div class="handoff">' + renderHandoffMd(d.handoffMd) + "</div>");
+        if (handoffMsgList) {
+            // Rows collapsed by default — the original message loads on click
+            // through the shared /message endpoint (bindBlockContentActions
+            // binds every .msg-row in the document, this pane included).
+            parts.push('<div class="fold-scroll"><ul class="blk-msgs handoff-msgs">');
+            handoffMsgList.forEach(function (m) {
+                const tags = m.toolName ? '<span class="badge">' + escapeHtml(m.toolName) + "</span>" : "";
+                // #9841: a row with no resolvable role (damaged bytes) shows
+                // no badge at all — an empty pill is noise, not information.
+                const roleBadge = m.role ? '<span class="badge">' + escapeHtml(m.role) + "</span>" : "";
+                // #9841 (owner ask): a REASONING part rides an assistant row —
+                // the role badge alone reads as "just another assistant turn".
+                // The 思考 badge says what it is (the structured handoff's own
+                // label for a thinking box).
+                const thinkBadge = m.contentType === "reasoning" ? '<span class="badge">' + t("det.thinking") + "</span>" : "";
+                parts.push('<li><button class="msg-row" data-ref="' + escapeHtml(m.ref) + '">'
+                    + '<span class="mref mono">' + escapeHtml(m.ref) + "</span>"
+                    + roleBadge + thinkBadge + tags
+                    + '<span class="mprev">' + escapeHtml(m.preview || "") + "</span></button>"
+                    + '<div class="msg-body" hidden></div></li>');
+            });
+            parts.push("</ul></div>");
+        } else if (d.handoffMd) parts.push('<div class="handoff">' + renderHandoffMd(d.handoffMd) + "</div>");
         else if (d.handoffHtml) parts.push('<div class="handoff">' + d.handoffHtml + "</div>");
         else parts.push('<div class="dim small">' + t("common.empty") + "</div>");
         parts.push("</div></div>");
         parts.push("</div>");
+        // #9841: the egress_flow record as a log viewer (流水日志) — lazy
+        // loaded on first tab activation (bindFlowActions), keyset-paged by
+        // op_seq so a log of hundreds of thousands of rows never blocks the
+        // detail render; each row's click point-reads its payload.
+        if (d.storageMode === "egress") {
+            // #9841 (owner ask): the pager toolbar — 上一页 / 下一页 / jump to
+            // start / jump to end, plus a page-number jump: op_seq is dense
+            // (#7574), so page N is exactly op_seq ((N-1)*PAGE, N*PAGE] and one
+            // keyset query lands on ANY page. Rendered above AND below the log.
+            const flowToolbar =
+                '<div class="flow-toolbar">'
+                + '<button class="btn sm" data-flownav="first" hidden>⏮ ' + t("det.flow_jump_start") + "</button>"
+                + '<button class="btn sm" data-flownav="prev" hidden>← ' + t("det.flow_prev") + "</button>"
+                + '<span class="hint small">' + t("det.flow_page_pre")
+                + '<input class="flow-page-input mono" type="number" min="1" value="1">'
+                + ' / <span class="flow-pages">1</span>' + t("det.flow_page_post") + "</span>"
+                + '<button class="btn sm" data-flownav="next" hidden>' + t("det.flow_next") + " →</button>"
+                + '<button class="btn sm" data-flownav="last" hidden>' + t("det.flow_jump_end") + " ⏭</button>"
+                + '<button class="btn sm" data-flowtoggle="hide-folded">' + t("det.flow_hide_folded") + "</button>"
+                + "</div>";
+            parts.push('<div class="det-pane" data-pane="flow" hidden>');
+            parts.push('<div class="card"><div class="card-h"><span>' + t("det.tab_flow") + '</span><span class="hint" id="flow-range">' + t("det.flow_hint") + '</span></div><div class="card-b">');
+            parts.push(flowToolbar);
+            parts.push('<div id="flow-log"><div class="empty"><span class="spin"></span> ' + t("common.loading") + "</div></div>");
+            // #9841 (owner ask): PAGE navigation, not append-only — a log of
+            // hundreds of thousands of ops must be walkable BOTH ways (上一页
+            // after 下一页), with jump-to-start/end AND a page-number jump —
+            // at hundreds of thousands of ops, walking page by page is
+            // hopeless. One window of rows is on screen at a time; the range
+            // hint shows where you are. The toolbar renders twice (owner ask:
+            // also above the log) so deep scrolls keep the controls in reach.
+            parts.push(flowToolbar);
+            parts.push("</div></div>");
+            parts.push("</div>");
+        }
         return parts.join("");
     }
     async function loadDetail(id) {
@@ -3889,7 +3960,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             bindBlocksActions(d);
             bindBlockContentActions(d);
             bindTreeModeActions();
-            bindDetTabs();
+            const ensureFlow = bindFlowActions(d);
+            bindDetTabs(ensureFlow);
             bindCacheReportActions(d);
             bindSessionReportActions(d);
             bindTrajectoryBrush(d);
@@ -4086,9 +4158,199 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             btn.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); copyText(buildBlockMd(b), btn); });
         });
     }
+    // #9841: the egress_flow log viewer (流水日志 tab) — WINDOWED pagination:
+    // one page of rows on screen at a time, walkable BOTH ways (上一页 / 下一
+    // 页 / 跳到开头 / 跳到末尾), lazy first page, per-row payload on click.
+    // Pages carry METADATA ONLY (op_seq/rid/msgid/type/...); payload + bytes
+    // ride the row's own point read, so a log of hundreds of thousands of rows
+    // stays cheap to paint and to page through.
+    const FLOW_PAGE = 200;
+    function bindFlowActions(d) {
+        const logBox = $("flow-log");
+        if (!logBox) return () => {};
+        // #9841 (owner ask): the pager toolbar renders twice (above + below
+        // the log) — every control is found by class inside the flow pane
+        // instead of by id, so both copies bind.
+        const paneRoot = logBox.closest(".det-pane") || document;
+        // No TS generics here: WEB_CLIENT is a template string shipped to the
+        // browser verbatim — a generic call like querySelectorAll followed by
+        // a type argument parses as a comparison there (the variable would
+        // become false). Plain calls only.
+        const navBtns = paneRoot.querySelectorAll("[data-flownav]");
+        const pageInputs = paneRoot.querySelectorAll(".flow-page-input");
+        const pagesSpans = paneRoot.querySelectorAll(".flow-pages");
+        const toggleBtns = paneRoot.querySelectorAll("[data-flowtoggle]");
+        const rangeHint = $("flow-range");
+        const tabCount = $("flow-tab-count");
+        const state = { loaded: false, page: 0, pages: 1, total: 0, loading: false, hideFolded: false, lastPage: null };
+        const rowHtml = (r) => {
+            // #9841 (owner ask): the flow row REUSES THE HANDOFF ROW FORMAT —
+            // role, badges, preview — with the op number (#opSeq) as its own
+            // mref and the message number (mXXXXX) as a faint tail. The op's
+            // plumbing (part, msgid, time) stays faint; type/direction live on
+            // the wire and in the payload the click opens.
+            const roleBadge = r.role ? '<span class="badge">' + escapeHtml(r.role) + "</span>" : "";
+            const thinkBadge = r.contentType === "reasoning" ? '<span class="badge">' + t("det.thinking") + "</span>" : "";
+            const toolTag = r.toolName ? '<span class="badge">' + escapeHtml(r.toolName) + "</span>" : "";
+            // #9841 (owner ask): a row whose message left the live view reads
+            // as deleted — greyed, struck-through preview, 已删除 badge.
+            const goneBadge = r.deleted ? '<span class="badge">' + t("det.flow_deleted") + "</span>" : "";
+            const ref = r.ref ? ' <span class="mono faint">' + escapeHtml(r.ref) + "</span>" : "";
+            const part = r.partNum !== null && r.partNum !== undefined ? ' <span class="faint mono">part ' + r.partNum + "</span>" : "";
+            const msgid = r.msgid ? ' <span class="faint mono">' + escapeHtml(r.msgid) + "</span>" : "";
+            const when = r.createdAt ? ' <span class="faint small">' + timeAgo(new Date(r.createdAt).toISOString()) + "</span>" : "";
+            return '<li><button class="msg-row flow-row' + (r.deleted ? " gone" : "") + '" data-opseq="' + r.opSeq + '">'
+                + '<span class="mref mono">#' + r.opSeq + "</span>"
+                + '<span class="badge">' + escapeHtml(r.rowType) + "</span>"
+                + goneBadge + roleBadge + thinkBadge + toolTag
+                + '<span class="mprev">' + escapeHtml(r.preview || "") + "</span>"
+                + ref + part + msgid + when
+                + '</button><div class="msg-body" hidden></div></li>';
+        };
+        const bindRows = () => {
+            logBox.querySelectorAll(".flow-row").forEach((btn) => {
+                if (btn.__flowBound) return;
+                btn.__flowBound = 1;
+                btn.addEventListener("click", async () => {
+                    const body = btn.parentElement ? btn.parentElement.querySelector(".msg-body") : null;
+                    if (!body) return;
+                    if (!body.hidden) { body.hidden = true; return; }
+                    if (body.dataset.loaded !== "1") {
+                        body.hidden = false;
+                        body.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+                        let res = null;
+                        try { res = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?opSeq=" + btn.getAttribute("data-opseq")); } catch (e) {}
+                        if (!res || !res.ok || !res.op) {
+                            body.innerHTML = '<div class="empty">' + t("det.flow_error") + "</div>";
+                            return;
+                        }
+                        const op = res.op;
+                        // #9841 (owner ask): the expansion shows the MESSAGE
+                        // like the handoff pane does — the core's text when
+                        // the bytes parse — with the op's birth payload
+                        // demoted to a small details block underneath.
+                        let content = op.bytes || "";
+                        try {
+                            const core = JSON.parse(content);
+                            if (core && typeof core === "object" && typeof core.text === "string") content = core.text;
+                        } catch (e) {}
+                        let html = "";
+                        if (content) html += '<pre class="blk-content-pre mono small">' + escapeHtml(content) + "</pre>";
+                        if (op.payload) html += '<details style="margin-top:8px"><summary class="small mono faint">payload</summary><pre class="blk-content-pre">' + escapeHtml(op.payload) + "</pre></details>";
+                        if (op.truncated) html += '<div class="banner warn show" style="margin-top:8px">' + t("det.flow_truncated") + "</div>";
+                        if (!html) html = '<div class="empty">' + t("common.empty") + "</div>";
+                        body.innerHTML = html;
+                        body.dataset.loaded = "1";
+                    } else {
+                        body.hidden = false;
+                    }
+                });
+            });
+        };
+        const setRange = () => {
+            // #9841: an empty log shows "no data", never an inverted range —
+            // the window's op bounds derive from the page number (op_seq is
+            // dense #7574, so page N spans op_seq ((N-1)*PAGE, N*PAGE]).
+            const a = state.page > 0 ? (state.page - 1) * FLOW_PAGE + 1 : 0;
+            const b = Math.min(state.page * FLOW_PAGE, state.total);
+            if (rangeHint) {
+                rangeHint.textContent = state.total === 0 ? t("common.empty") : t("det.flow_range", { a: a, b: b, n: state.total });
+            }
+            // #9841 (owner ask): the tab shows the count like the tree tab.
+            if (tabCount) tabCount.textContent = state.total === 0 ? "" : String(state.total);
+        };
+        // #9841 (owner ask): windowed pagination replaces append-only "load
+        // more" — after reading the next page you can walk BACK to the
+        // previous one. One window of rows is on screen at a time; the
+        // position buttons hide at the log's edges.
+        const renderPage = (page) => {
+            state.total = page.total;
+            state.pages = Math.max(1, Math.ceil(page.total / FLOW_PAGE));
+            // The page number derives from the window's first op — op_seq is
+            // dense (#7574), so the window IS the page.
+            state.page = page.rows.length > 0 ? Math.floor((page.rows[0].opSeq - 1) / FLOW_PAGE) + 1 : 0;
+            // #9841 (owner ask): 隐藏已折叠 is a VIEW-LEVEL filter over the
+            // current window — pagination stays op-window based, hiding never
+            // re-numbers pages. The page number still derives from the RAW
+            // window's first op (a fully-hidden window keeps its page).
+            state.lastPage = page;
+            const rows = state.hideFolded ? page.rows.filter((r) => !r.deleted) : page.rows;
+            logBox.innerHTML = rows.length === 0
+                ? '<div class="empty">' + t("common.empty") + "</div>"
+                : '<ul class="blk-msgs handoff-msgs flow-list">' + rows.map(rowHtml).join("") + "</ul>";
+            const atStart = state.page <= 1;
+            const atEnd = page.rows.length === 0 || state.page >= state.pages;
+            navBtns.forEach((btn) => {
+                const what = btn.getAttribute("data-flownav");
+                btn.hidden = what === "first" || what === "prev" ? atStart : atEnd;
+            });
+            pageInputs.forEach((input) => { input.value = String(Math.max(1, state.page)); });
+            pagesSpans.forEach((span) => { span.textContent = String(state.pages); });
+            setRange();
+            bindRows();
+        };
+        const loadWindow = async (query) => {
+            // #9841: one in-flight window request at a time — a double-clicked
+            // page button must not fire two windows.
+            if (state.loading) return;
+            state.loading = true;
+            let page = null;
+            try { page = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?" + query); } catch (e) {}
+            state.loading = false;
+            if (!page || !page.ok) {
+                // #9841: a failed load must not stick — the next tab
+                // activation retries instead of showing a dead pane.
+                state.loaded = false;
+                logBox.innerHTML = '<div class="empty">' + t("det.flow_error") + "</div>";
+                return;
+            }
+            state.loaded = true;
+            renderPage(page);
+        };
+        // #9841 (owner ask): jump to an arbitrary page — op_seq is dense
+        // (#7574), so page N is exactly op_seq ((N-1)*PAGE, N*PAGE]: the
+        // forward keyset walk lands on it with no new query shape. Clamped
+        // into 1..pages; a no-op when already sitting on that page.
+        const gotoPage = (n) => {
+            const target = Math.min(Math.max(1, Math.floor(n) || 1), state.pages);
+            if (target === state.page && state.loaded) return;
+            loadWindow("after=" + (target - 1) * FLOW_PAGE + "&limit=" + FLOW_PAGE);
+        };
+        navBtns.forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const what = btn.getAttribute("data-flownav");
+                if (what === "first") gotoPage(1);
+                else if (what === "prev") gotoPage(state.page - 1);
+                else if (what === "next") gotoPage(state.page + 1);
+                else if (what === "last") gotoPage(state.pages);
+            });
+        });
+        // #9841 (owner ask): the 隐藏已折叠 toggle — label flips between
+        // hide/show on BOTH toolbar copies, and the cached window re-renders
+        // through the filter (no refetch: the window's ops are already here).
+        toggleBtns.forEach((btn) => {
+            btn.addEventListener("click", () => {
+                state.hideFolded = !state.hideFolded;
+                toggleBtns.forEach((b) => {
+                    b.textContent = state.hideFolded ? t("det.flow_show_folded") : t("det.flow_hide_folded");
+                });
+                if (state.lastPage !== null) renderPage(state.lastPage);
+            });
+        });
+        // #9841 (owner ask): the page-number input — Enter (or leaving the
+        // field) jumps to the typed page, clamped into 1..pages.
+        pageInputs.forEach((input) => {
+            input.addEventListener("keydown", (e) => { if (e.key === "Enter") gotoPage(input.valueAsNumber); });
+            input.addEventListener("change", () => { gotoPage(input.valueAsNumber); });
+        });
+        return () => {
+            if (state.loaded) return;
+            loadWindow("after=0&limit=" + FLOW_PAGE);
+        };
+    }
     // #3917: pane switcher for the detail page — the last-used pane survives a
     // reload so a user who lives on the tree does not re-click every visit.
-    function bindDetTabs() {
+    function bindDetTabs(onFlow) {
         const tabs = $("det-tabs");
         if (!tabs) return;
         const panes = document.querySelectorAll("#session-detail-view .det-pane");
@@ -4100,12 +4362,21 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             btn.addEventListener("click", () => {
                 const want = btn.getAttribute("data-pane") || "overview";
                 show(want);
+                // #9841: the flow log loads on first activation — the detail
+                // payload never carries a single flow row.
+                if (want === "flow" && onFlow) onFlow();
                 try { sessionStorage.setItem("bili-det-pane", want); } catch (e) {}
             });
         });
         let saved = "overview";
         try { saved = sessionStorage.getItem("bili-det-pane") || "overview"; } catch (e) {}
-        show(saved === "blocks" || saved === "handoff" ? saved : "overview");
+        let pane = saved === "blocks" || saved === "handoff" || saved === "flow" ? saved : "overview";
+        // #9841: the flow pane only exists on egress sessions — a saved "flow"
+        // restored on a legacy session would hide every pane with no tab to
+        // bring one back. Fall back to the overview.
+        if (pane === "flow" && !tabs.querySelector('.det-tab[data-pane="flow"]')) pane = "overview";
+        show(pane);
+        if (pane === "flow" && onFlow) onFlow();
     }
     // #3917: lazy raw-content loader per block — the tree ships summary + numbers
     // only; the conversation bytes behind a block come on demand. "one" is what
@@ -4169,6 +4440,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         });
         // #3917: message leaves — first click fetches that one message's text.
         document.querySelectorAll(".msg-row").forEach((btn) => {
+            // #9841: the flow tab owns its rows (own loader, own body) —
+            // never claim them, even if this binder ever runs while flow
+            // rows exist.
+            if (btn.classList.contains("flow-row")) return;
             btn.addEventListener("click", async (ev) => {
                 ev.preventDefault();
                 ev.stopPropagation();
