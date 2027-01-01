@@ -3445,7 +3445,9 @@ function changelogCatOf(rawLine) {
         // array (originally declared further down, inside the tree pane).
         const blocks = d.blockDetails || [];
         parts.push('<a class="btn sm" href="#/sessions">' + t("common.back") + "</a>");
-        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>");
+        // #9841: the title copy button moved up here with the title itself — the
+        // identity card that used to host it is gone (owner ask).
+        parts.push('<div class="page-head"><div><h1 title="' + escapeHtml(d.title || d.label || d.id) + '">' + escapeHtml(d.title || d.label || d.id.slice(0, 16)) + (d.title ? ' <button id="title-copy" class="btn sm">' + t("common.copy") + "</button>" : "") + '</h1><div class="sub mono">' + escapeHtml(d.id) + "</div></div><div>" + detailBadges(d) + "</div></div>");
         parts.push('<div style="display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap"><span class="dim small">' + t("det.report_note") + '</span><button id="sessrpt-md" class="btn sm">' + t("det.report_md") + '</button><button id="sessrpt-png" class="btn sm">' + t("det.report_png") + '</button></div>');
         // #3917: the detail page splits into panes — overview (identity, usage,
         // cache economics), the compression tree, and the handoff document. The
@@ -3459,29 +3461,34 @@ function changelogCatOf(rawLine) {
             + (d.storageMode === "egress" ? '<button class="det-tab" data-pane="flow">' + t("det.tab_flow") + ' <span class="hint" id="flow-tab-count"></span></button>' : "")
             + "</div>");
         parts.push('<div class="det-pane" data-pane="overview">');
-        parts.push('<div class="card"><div class="card-h"><span>' + t("det.identity") + '</span></div><div class="card-b"><dl class="kv">');
-        // Full title wraps in place, is hoverable (title attr) and carries a copy button.
-        parts.push('<div class="k">' + t("common.title") + '</div><div class="v" title="' + escapeHtml(d.title || "") + '">' + (d.title ? escapeHtml(d.title) + ' <button id="title-copy" class="btn sm">' + t("common.copy") + "</button>" : '<span class="faint">' + t("common.none") + "</span>") + "</div>");
-        if (d.label && d.label !== d.id) kv(parts, t("common.label"), d.label);
-        kv(parts, t("common.protocol"), d.protocol || null, true);
-        kv(parts, t("det.client_hint"), d.clientHint || null, true);
+        // #9841: the identity card is gone (owner ask) — the title already lives
+        // in the page head (with its copy button); the remaining fields lay
+        // FLAT at the top of the pane, value-carrying only, dot-joined.
+        const idBits = [];
+        const idBit = (label, value, mono) => {
+            if (value == null || value === "") return;
+            idBits.push("<span" + (mono ? ' class="mono"' : "") + ">" + escapeHtml(label) + " " + escapeHtml(String(value)) + "</span>");
+        };
+        if (d.label && d.label !== d.id) idBit(t("common.label"), d.label);
+        idBit(t("common.protocol"), d.protocol, true);
+        idBit(t("det.client_hint"), d.clientHint, true);
         // #4571: engine lane — in-process (inline) vs standalone proxy process.
         kv(parts, t("det.engine_lane"), d.engineLane === "inline" ? t("det.engine_lane_inline") : d.engineLane === "server" ? t("det.engine_lane_server") : null, true);
-        if (d.selfHeal) kv(parts, t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since), true);
+        if (d.selfHeal) idBit(t("det.self_heal"), (d.selfHeal.action === "degrade-to-proxy" ? t("det.self_heal_degrade_to_proxy") : t("det.self_heal_suppress_nudge")) + " · " + d.selfHeal.detected + " · " + timeAgo(d.selfHeal.since));
         // #2740: session-level notice — auto-mode verdicts here are bili-local, not model judgments.
-        if (d.autoModeForge) kv(parts, t("det.auto_mode_forge"), t("det.auto_mode_forge_local") + " · " + d.autoModeForge.count + "×" + (d.autoModeForge.lastVariant || "?") + " · " + timeAgo(d.autoModeForge.lastAt), true);
-if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + (d.keepalive.cadenceMs >= 60_000 ? Math.round(d.keepalive.cadenceMs / 60_000) + "min" : Math.round(d.keepalive.cadenceMs / 1000) + "s") + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""), true);
-        kv(parts, t("common.upstream"), hostOf(d.upstreamOrigin) || null, true);
-        kv(parts, t("det.version"), d.biliVersion || null, true);
+        if (d.autoModeForge) idBit(t("det.auto_mode_forge"), t("det.auto_mode_forge_local") + " · " + d.autoModeForge.count + "×" + (d.autoModeForge.lastVariant || "?") + " · " + timeAgo(d.autoModeForge.lastAt));
+        if (d.keepalive) idBit(t("det.keepalive"), d.keepalive.tierLabel + " · " + (d.keepalive.cadenceMs >= 60_000 ? Math.round(d.keepalive.cadenceMs / 60_000) + "min" : Math.round(d.keepalive.cadenceMs / 1000) + "s") + " · " + t("det.keepalive_pings") + " " + d.keepalive.pingCount + (d.keepalive.lastHitAt ? " · " + t("det.keepalive_last_hit") + " " + timeAgo(new Date(d.keepalive.lastHitAt).toISOString()) : ""));
+        idBit(t("common.upstream"), hostOf(d.upstreamOrigin), true);
+        idBit(t("det.version"), d.biliVersion, true);
         // #2671: absent stamp = no db copy (legacy/blocked/pre-feature) — render
         // as legacy rather than a dash. Literal t() branches (not concat) keep
         // every catalog key statically referenceable for the #1024 dead-key gate.
         const sm = d.storageMode || "legacy";
         const smLabel = sm === "full" ? t("det.storage_mode_full") : sm === "shadow" ? t("det.storage_mode_shadow") : sm === "egress" ? t("det.storage_mode_egress") : t("det.storage_mode_legacy");
-        kv(parts, t("det.storage_mode"), smLabel || sm, true);
-        kv(parts, t("det.active_pack"), d.activePack || null, true);
-        parts.push('<div class="k">' + t("det.log") + '</div><div class="v"><a href="#/logs?q=' + encodeURIComponent(d.id) + '">' + t("det.log_view") + "</a></div>");
-        parts.push("</dl></div></div>");
+        idBit(t("det.storage_mode"), smLabel || sm, true);
+        idBit(t("det.active_pack"), d.activePack, true);
+        idBits.push('<a href="#/logs?q=' + encodeURIComponent(d.id) + '" title="' + escapeHtml(t("det.log")) + '">' + t("det.log_view") + "</a>");
+        parts.push('<div class="det-idstrip dim small">' + idBits.join('<span class="faint"> · </span>') + "</div>");
         parts.push('<div class="card" style="margin-top:16px"><div class="card-h"><span>' + t("det.usage") + '</span></div><div class="card-b">');
         parts.push('<div class="grid cols-4">');
         mini(parts, t("common.requests"), d.requests ? fmtW(d.requests) : null);

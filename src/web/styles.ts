@@ -390,6 +390,7 @@ details.cl-item.cl-flash { outline: 2px solid var(--accent); outline-offset: -2p
 .blk-content-meta { color: var(--text-muted); margin-bottom: 6px; }
 .blk-msgs { list-style: none; margin: 0 16px 10px 70px; padding: 0; border-left: 1px dashed var(--border-soft); }
 .handoff-msgs { margin: 0; }
+.det-idstrip { margin: 2px 0 4px; line-height: 2; }
 /* #9841: the flow-log pager toolbar (rendered above AND below the log) and
    the deleted-row treatment — greyed, struck-through preview. */
 .flow-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
