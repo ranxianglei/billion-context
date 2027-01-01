@@ -329,7 +329,7 @@
 | `compress.externalSummary` | object | opt-in (disabled) | — | プロバイダテーブルから参照される個別設定モデルに圧縮サマリーを送信する；3つの圧縮レベルすべてでチェーン全体の置換セマンティクスを持つ。 |
 | `compress.acknowledgePromptsRisk` | boolean | false | — | カスタムプロンプトが有効になる前に true である必要がある。 |
 | `compress.absorb.enabled` | boolean | false | — | 吸収蒸留ブロックを有効にする。 |
-| `compress.absorb.minToolTokens` | number | 1000 | — | 吸収の対象となるツール結果の最小推定トークンサイズ。 |
+| `compress.absorb.minToolTokens` | number | 4000 | — | 吸収の対象となるツール結果の最小推定トークンサイズ。 |
 | `compress.absorb.contextThresholdPct` | number \| % | unset | — | コンテキスト使用量がウィンドウのこの割合を超えた場合のみ吸収する。 |
 | `compress.absorb.excludeTools` | string[] | [] | — | 吸収から除外されるツール名。 |
 | `compress.absorb.toolName` | string | "absorb" | — | 吸収ツールの登録名。 |
@@ -1639,7 +1639,7 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 - **ステータス:** ACTIVE
 - **説明:** オプトインの**即時ツール結果圧縮**（issue #605、`acp-kernel` absorb API を通じて）。有効化されると、大きなツール結果は結果時に強制 `[ACP absorb]` 指示を受け、モデルは `absorb` ツールを通じて結果をコンパクトなサマリーに蒸留し、元のツール呼び出し/ツール結果ペアは次のターンからワイヤーから隠されます — フォールドラウンド間のセッション中の圧力を低く保ちます。サブフィールド（他の CompressSettings フィールドと同様に最も深いものが優先してマージ）：
   - `enabled: boolean` — メイナスイッチ；`true` 以外のものは機能を完全にオフに保ちます（ツールなし、プロンプトなし、マーカーなし）。
-  - `minToolTokens: number` — このトークン数以上の結果のみがプロンプトされます（カーネルデフォルト 1000）。
+  - `minToolTokens: number` — このトークン数以上の結果のみがプロンプトされます（カーネルデフォルト 4000）。
   - `contextThresholdPct: number|percent-string` — 使用率が `modelContextLimit` のこの分数に達したときのみプロンプトします（`0` = サイズゲートのみ；`"75%"` は受け入れられます）。
   - `excludeTools: string[]` — 決して absorb されないツール名パターン。**既知の制限:** [ranxianglei/acp-kernel#213](https://github.com/ranxianglei/acp-kernel/issues/213) がリリースされるまで、ツール*結果*に対しては何もしません（ワイヤー投影は結果に `toolName` を持たないため、カーネルの名前ガードが発火できません）。
   - `toolName: string` — 注入されたツールの名前を変更（デフォルト `"absorb"`）；宣伝/注入スキーマ、システムプロンプトセクション、セッションごとの裁定は両方のレーンで名前に従います。**レーンガバナンス (#1359):** プラグインモードは**ベース**設定によって `absorb` ブロック全体を支配するため、名前変更されたツールはその名前で宣伝され、その名前で実行されます（決して乖離しません）；プロバイダー/モデルレベルの `absorb.*` 上書きは**プロキシレーンのみ**です（プロキシはマージされた名前で注入し裁定します）。読み込み時の警告は、ベースから乖離するプロバイダー/モデル `absorb.*` フィールドを列挙します。
