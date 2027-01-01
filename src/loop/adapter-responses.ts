@@ -639,6 +639,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     type === "response.content_part.done" ||
                     type === "response.output_text.done"
                 ) {
+                    // #10022: a held tag-filter tail must settle BEFORE the done
+                    // frame is forwarded — flushing at the terminal event emits
+                    // output_text.delta AFTER output_text.done/output_item.done.
+                    if (type !== "response.content_part.added") yield* flushFilter();
                     const mapped = remapped.get(typeof obj.item_id === "string" ? obj.item_id : "");
                     if (mapped) {
                         yield { kind: "meta", chunk: rewriteRefEvent(type, stripResponsesText(obj, false, undefined, !tagEchoStripArmed()), mapped), firstRoundOnly: false } as ParsedStreamEvent;
@@ -766,6 +770,9 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             passthrough: true,
                         } as ParsedStreamEvent;
                     } else if (item?.type === "message") {
+                        // #10022: settle the held tail before the item's done frame
+                        // (gateways that emit no output_text.done frame).
+                        yield* flushFilter();
                         const origId = typeof item.id === "string" ? item.id : "";
                         const mapped = remapped.get(origId);
                         if (mapped) {
