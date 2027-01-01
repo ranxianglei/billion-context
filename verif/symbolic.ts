@@ -1263,6 +1263,11 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         const c = evalExpr(stmt.expression, frame, st, depth);
         const tb = truthy(ctx, c);
         if (tb === null) { degrade(st, stmt, "while condition degraded"); return; }
+        if (constBool(tb) === false) {
+          st.breakCond = null;
+          st.continueCond = null;
+          return;
+        }
         const prBefore = st.pendingRets.length;
         const iterFrame: Frame = { vars: new Map(frame.vars) };
         const iterState: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations };
