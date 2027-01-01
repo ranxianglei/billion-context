@@ -2,12 +2,13 @@
  * #9963: after a compress fold the client's previous incremental anchor is a
  * RETIRED ledger row — the next incremental resend hard-500s ("anchor rid N is
  * not a live ledger row") and the session deadlocks. Fix (server side, this
- * issue's 治标): bookEgressCompressFold stamps the fold RECEIPT with an acp tag
- * whose rid IS the anchor — the booked acp_summary carrier's ledger rid ("acp
- * summary rid"). The receipt is an ordinary tool result (never booked itself,
- * #9570), so the tag points at the carrier row, which IS booked and therefore a
- * LIVE ledger row: the client reads the rid off the wire and anchors its next
- * incremental resend there instead of the pre-fold rid the fold retired.
+ * issue's 治标): bookEgressCompressFold stamps the fold RECEIPT with a
+ * <bili-anchor> whose rid IS the booked acp_summary carrier's ledger rid ("acp
+ * summary rid"), followed by the acp tag carrying the SAME rid. The receipt is
+ * an ordinary tool result (never booked itself, #9570), so both point at the
+ * carrier row, which IS booked and therefore a LIVE ledger row: the client's
+ * incremental probe (scanAnchorTags) locates the receipt by the anchor and cuts
+ * at the carrier's live row instead of the pre-fold rid the fold retired.
  *
  * These pins drive the REAL fold-booking chain (the same ingress → record →
  * egressOpLogSource → applyCompression → computeFoldDelta → bookEgressCompressFold
@@ -126,9 +127,9 @@ function setup(sid: string) {
     return { st, sid, config, session, foldSrc, fold: res.fold };
 }
 
-const ACP_RES_TAG_RE = /^<acp dir="res" tokens="\d+" type="acp_summary">(m\d{5})<\/acp>\n/;
+const STAMP_RE = /^<bili-anchor rid="(\d{1,15})"><\/bili-anchor>\n<acp dir="res" tokens="\d+" type="acp_summary">(m\d{5})<\/acp>\n/;
 
-test("#9963: the default-path fold receipt is stamped with an acp res tag whose rid IS the booked carrier's LIVE ledger rid", { timeout: 60_000 }, () => {
+test("#9963: the default-path fold receipt is stamped with a <bili-anchor> + acp tag sharing the booked carrier's LIVE ledger rid", { timeout: 60_000 }, () => {
     const s = setup("s-9963-default");
     const receipt = bookEgressCompressFold({
         session: s.session,
@@ -136,11 +137,13 @@ test("#9963: the default-path fold receipt is stamped with an acp res tag whose 
         fold: s.fold,
         receiptText: "folded receipt 9963",
     });
-    const m = ACP_RES_TAG_RE.exec(receipt);
-    assert.ok(m, `the receipt must START with the acp res anchor tag (got: ${JSON.stringify(receipt.slice(0, 120))})`);
-    assert.ok(receipt.endsWith("folded receipt 9963"), "the original receipt text follows the tag unchanged");
-    const tagRid = refToIndex(m[1]!);
-    assert.ok(tagRid !== null && tagRid >= 1, `the tag ref must resolve to a ledger rid (got ${m[1]})`);
+    const m = STAMP_RE.exec(receipt);
+    assert.ok(m, `the receipt must START with <bili-anchor> + acp tag (got: ${JSON.stringify(receipt.slice(0, 160))})`);
+    assert.ok(receipt.endsWith("folded receipt 9963"), "the original receipt text follows the stamp unchanged");
+    const anchorRid = Number(m[1]);
+    const tagRid = refToIndex(m[2]!);
+    assert.ok(anchorRid >= 1, `the anchor rid must be a ledger rid (got ${m[1]})`);
+    assert.equal(anchorRid, tagRid, "the anchor's rid IS the acp tag's rid (锚点内容就是acp标签自己 → shared rid)");
 
     const view = s.st.egressStateView(s.sid);
     const carrier = view.find((r) => (r.msgid ?? "").startsWith("acp_summary_"));

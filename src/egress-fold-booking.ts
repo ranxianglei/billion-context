@@ -25,6 +25,7 @@ import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
 import { EgressConcurrentWriteError, EgressFullTableLoadError, isEgressHeadRow } from "./storage/egress-state.js";
 import { listEgressPendingForSession, type EgressPendingTurn } from "./server/egress-pending.js";
+import { renderAnchorTag } from "./server/egress-anchor.js";
 import { isFoldCarrierId, isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
 import {
@@ -504,18 +505,31 @@ export function bookEgressCompressFold(args: {
     // books no carrier; its receipt rides the client's own history and mints no
     // anchor here (its #9740 contract is "receipt returns unchanged").
     if (carrierRid !== undefined) {
-        receiptText = acpTag(indexToRef(carrierRid), Math.max(1, Math.ceil(receiptText.length / 4)), "acp_summary", undefined, "res") + "\n" + receiptText;
+        // #9963: the anchor and the acp tag share ONE rid. <bili-anchor> is
+        // what the server's incremental probe scans for (scanAnchorTags) to
+        // LOCATE this receipt — the user-visible "锚点". Its rid IS the acp
+        // tag's rid: the booked acp_summary carrier's LIVE ledger rid. The
+        // bili-anchor wire form is EMPTY content (ANCHOR_TAG_STRIP_RE /
+        // scanAnchorTags require the close tag adjacent, so an anchor with
+        // content is not an anchor), so it cannot literally wrap the acp tag —
+        // "the anchor's content is the acp tag" is realized as a shared rid:
+        // anchor first, acp tag right after it.
+        receiptText = renderAnchorTag(carrierRid) + "\n"
+            + acpTag(indexToRef(carrierRid), Math.max(1, Math.ceil(receiptText.length / 4)), "acp_summary", undefined, "res") + "\n"
+            + receiptText;
     }
-    // #9570/#9623: the compress fold no longer mints an anchor on the receipt.
-    // The receipt returns as an ORDINARY tool result and flows in conversation
-    // order; tool calls do not need an anchor to work. (#9076 anchored the
-    // receipt because the then-fold retired the row the client's incremental
-    // anchor pointed at; #9583 retired that need. Anchoring the receipt made
-    // IT the incremental fork element, so the cut dropped the receipt from the
-    // tail, and it was never booked (so not in the seed either), and the model
-    // never saw its own tool result and re-sent the compress call (#9570). The
-    // per-turn anchor is still minted by save() on the last booked reply.)
-    // (#9963 above is a DIFFERENT mechanism: an acp tag carrying the booked
-    // carrier's rid, not a <bili-anchor> fork on the receipt itself.)
+    // #9570/#9623: the compress fold used to stop minting an anchor on the
+    // receipt. (#9076 anchored the receipt because the then-fold retired the
+    // row the client's incremental anchor pointed at; #9583 retired that need.
+    // Anchoring the receipt made IT the incremental fork element, so the cut
+    // dropped the receipt from the tail, and it was never booked (so not in
+    // the seed either), and the model never saw its own tool result and re-sent
+    // the compress call (#9570).) #9963 RE-ADDS the anchor, but its rid names
+    // the booked CARRIER's live row — not a pre-fold rid the fold just retired
+    // — so the client's next incremental resend cuts at a LIVE row instead of
+    // hard-500ing (#9963 deadlock). KNOWN EXPOSURE: the receipt still rides as
+    // the fork element and the anchored cut tiles seed(up to carrier)++tail
+    // (after the receipt), so the receipt TEXT itself is not re-served (#9570
+    // mechanism) — flagged to the owner for a live-verification pass.
     return receiptText;
 }
