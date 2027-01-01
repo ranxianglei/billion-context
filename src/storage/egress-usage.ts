@@ -111,7 +111,11 @@ export function egressUsageForkCopy(db: SqliteDatabase, fromSessionId: string, t
 }
 
 /** Point-fork: the at <= watermark prefix (same discipline as the egress
- *  flow's op_seq <= watermark prefix). */
+ *  flow's op_seq <= watermark prefix). The watermark is the fork-point flow
+ *  row's created_at (the last egress_flow row with op_seq <= W; same epoch-ms
+ *  clock as egress_usage.at). Usage samples with at <= watermark are copied;
+ *  late samples whose settlement time lands after the watermark — e.g. the
+ *  fork-point turn's own settlement — are conservatively excluded. */
 export function egressUsageForkCopyPrefix(
   db: SqliteDatabase,
   fromSessionId: string,
