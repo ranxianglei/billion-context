@@ -341,6 +341,10 @@ function loadModule(file: string): { sf: ts.SourceFile; info: ModuleInfo } {
     exports: new Set(),
     reexports: new Map(),
   };
+  const isModuleScopeVar = (node: ts.VariableDeclaration): boolean =>
+    ts.isVariableDeclarationList(node.parent) &&
+    ts.isVariableStatement(node.parent.parent) &&
+    ts.isSourceFile(node.parent.parent.parent);
   const walk = (node: ts.Node): void => {
     if (ts.isFunctionDeclaration(node) && node.name) {
       info.functions.set(node.name.text, node);
@@ -349,8 +353,9 @@ function loadModule(file: string): { sf: ts.SourceFile; info: ModuleInfo } {
       const i = node.initializer;
       if (ts.isNumericLiteral(i)) info.numbers.set(node.name.text, Number(i.text));
       else if (ts.isStringLiteral(i)) info.strings.set(node.name.text, i.text);
-      else if (ts.isArrowFunction(i) || ts.isFunctionExpression(i)) info.constArrowFns.set(node.name.text, i);
-      else info.constBindings.set(node.name.text, i);
+      else if (ts.isArrowFunction(i) || ts.isFunctionExpression(i)) {
+        if (isModuleScopeVar(node)) info.constArrowFns.set(node.name.text, i);
+      } else info.constBindings.set(node.name.text, i);
     }
     ts.forEachChild(node, walk);
   };
