@@ -15,6 +15,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
 import { artifactSeedHit, detectAcpArtifacts } from "../src/server/chain-artifacts.ts";
 import { rmrf } from "./tmp-rm.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 // #1086: the v0.1.133 chain-detection content fallback judged bili's OWN
 // injected ACP artifacts (render tags re-sent by the client, ACP tool names
@@ -278,7 +279,8 @@ test("#1086 T2: fresh plugin-mode session (declarations only) is processed, not 
     }
 });
 
-test("#1086/#1357 T3: foreign artifacts without local state are ADVISORY — processed, owned, one warn", async () => {
+test("#1086/#1357 T3: foreign artifacts without local state are ADVISORY — processed, owned, one warn", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("content-fallback chain advisory-warn contract is full-history-path-only: armed/streamed incremental requests carry a placeholder bodyBuffer so detectAcpArtifacts reads nothing and the advisory verdict is intentionally not recorded (#8966, documented 'correct, not a gap to close'); eg-off exercises the real detector (#9732)"); return; }
     // #1100: "no local state ⇒ foreign" holds only when persistence proves ownership
     // across a restart, so T3 runs an ENABLED store over an empty temp dir (truly
     // foreign). Disabled-store variant is ambiguous (own session after restart) → T6.
@@ -675,7 +677,8 @@ test("#1101 T7: persisted own state survives a simulated restart — disk branch
     }
 });
 
-test("#1101 T8: warn-set FIFO evicts the oldest session once past the cap", async () => {
+test("#1101 T8: warn-set FIFO evicts the oldest session once past the cap", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("content-fallback chain advisory-warn contract is full-history-path-only: armed/streamed incremental requests carry a placeholder bodyBuffer so detectAcpArtifacts reads nothing and the advisory verdict is intentionally not recorded (#8966, documented 'correct, not a gap to close'); eg-off exercises the real detector (#9732)"); return; }
     // ENABLED store over an empty temp dir: with persistence disabled the content
     // fallback is skipped entirely (#1100), so "foreign" can only be judged here.
     const dir = mkdtempSync(join(tmpdir(), "bili-chain-fifo-"));
@@ -902,7 +905,8 @@ test("#1197 T11: plugin-announced request with history artifacts is processed, n
 // example VERBATIM and appears BOTH inlined AND inside a fenced code block — the
 // exact real-world trigger. Pre-#1357 this forced byte-identical passthrough
 // forever; now it is processed normally, the session owns itself, one advisory warn.
-test("#1357 T12: ACP tag literals in history are advisory — processed, owned, one warn (not passthrough)", async () => {
+test("#1357 T12: ACP tag literals in history are advisory — processed, owned, one warn (not passthrough)", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("content-fallback chain advisory-warn contract is full-history-path-only: armed/streamed incremental requests carry a placeholder bodyBuffer so detectAcpArtifacts reads nothing and the advisory verdict is intentionally not recorded (#8966, documented 'correct, not a gap to close'); eg-off exercises the real detector (#9732)"); return; }
     const dir = mkdtempSync(join(tmpdir(), "bili-chain-t12-"));
     const store = new SessionStore({ dir, debounceMs: 5, enabled: true });
     _setStoreForTest(store);
@@ -967,7 +971,8 @@ test("#1357 T12: ACP tag literals in history are advisory — processed, owned, 
     }
 });
 
-test("#1357 T13: Responses wire — ACP tag literal in history is advisory, processed, owned", async () => {
+test("#1357 T13: Responses wire — ACP tag literal in history is advisory, processed, owned", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("content-fallback chain advisory-warn contract is full-history-path-only: armed/streamed incremental requests carry a placeholder bodyBuffer so detectAcpArtifacts reads nothing and the advisory verdict is intentionally not recorded (#8966, documented 'correct, not a gap to close'); eg-off exercises the real detector (#9732)"); return; }
     const dir = mkdtempSync(join(tmpdir(), "bili-chain-resp-"));
     const store = new SessionStore({ dir, debounceMs: 5, enabled: true });
     _setStoreForTest(store);
@@ -1019,7 +1024,8 @@ test("#1357 T13: Responses wire — ACP tag literal in history is advisory, proc
     }
 });
 
-test("#1357 T14: Anthropic wire — ACP tag literal in history is advisory, processed, owned", async () => {
+test("#1357 T14: Anthropic wire — ACP tag literal in history is advisory, processed, owned", async (t) => {
+    if (egressPlaneGateOn()) { t.skip("content-fallback chain advisory-warn contract is full-history-path-only: armed/streamed incremental requests carry a placeholder bodyBuffer so detectAcpArtifacts reads nothing and the advisory verdict is intentionally not recorded (#8966, documented 'correct, not a gap to close'); eg-off exercises the real detector (#9732)"); return; }
     const dir = mkdtempSync(join(tmpdir(), "bili-chain-anth-"));
     const store = new SessionStore({ dir, debounceMs: 5, enabled: true });
     _setStoreForTest(store);
