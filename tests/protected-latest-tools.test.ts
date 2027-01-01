@@ -86,11 +86,10 @@ test("protectedLatestTools: explicit compress range cannot fold the latest todo 
     const spanEnd = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 20"))!;
     const endRef = refOf(spanEnd);
     assert.ok(endRef !== null && /^m\d+$/.test(endRef), `range end ref resolved, got ${endRef}`);
-    // The latest protected pair is UNADDRESSABLE: its refs render as the
-    // literal "BLOCKED" marker, so no range (model-issued or explicit) can
-    // ever cite the live snapshot into a compress range.
-    assert.equal(refOf(latestCall), "BLOCKED", "latest todo call ref is BLOCKED");
-    assert.equal(refOf(latestResult), "BLOCKED", "latest todo result ref is BLOCKED");
+    // The latest protected pair is addressable (numeric ref — #9575 retired the
+    // BLOCKED sentinel); a range spanning it must still carve it out (below).
+    assert.match(refOf(latestCall) ?? "", /^m\d+$/, "latest todo call ref is a numeric ref");
+    assert.match(refOf(latestResult) ?? "", /^m\d+$/, "latest todo result ref is a numeric ref");
 
     // An explicit range spanning everything up to AND INCLUDING the latest
     // todo pair — the hard exclusion must carve the latest instance out.

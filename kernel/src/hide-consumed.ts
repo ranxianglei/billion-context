@@ -352,22 +352,28 @@ export function hideConsumedCompressCalls(
   for (const block of state.blocks) {
     if (!block.compressCallId) continue;
     allBlockCallIds.add(block.compressCallId);
-    if (block.startRef !== undefined && block.endRef !== undefined) {
-      anyBlockRangeKeys.add(rangeKey(block.startRef, block.endRef));
+    // #9883: carrier identity keys on the range the call REQUESTED (its args),
+    // not the block's actual coverage span — startRef/endRef now record the
+    // covered frontier, which integrity withdrawal / auto-split can shrink
+    // below the request. requestedStartRef/requestedEndRef preserve the request.
+    const idStart = block.requestedStartRef ?? block.startRef;
+    const idEnd = block.requestedEndRef ?? block.endRef;
+    if (idStart !== undefined && idEnd !== undefined) {
+      anyBlockRangeKeys.add(rangeKey(idStart, idEnd));
     }
     if (!block.active) continue;
     activeCallIds.add(block.compressCallId);
-    if (block.startRef === undefined || block.endRef === undefined) {
+    if (idStart === undefined || idEnd === undefined) {
       legacyLiveByCallId.add(block.compressCallId);
       continue;
     }
-    activeRangeKeys.add(rangeKey(block.startRef, block.endRef));
+    activeRangeKeys.add(rangeKey(idStart, idEnd));
     let keys = liveRangeKeysByCallId.get(block.compressCallId);
     if (!keys) {
       keys = new Set<string>();
       liveRangeKeysByCallId.set(block.compressCallId, keys);
     }
-    keys.add(rangeKey(block.startRef, block.endRef));
+    keys.add(rangeKey(idStart, idEnd));
   }
 
   // #8312 (refined): which blocks were CONSUMED by a higher tier — i.e. appear
@@ -400,7 +406,8 @@ export function hideConsumedCompressCalls(
     if (id && activeCallIds.has(id)) return "active";
     if (id && allBlockCallIds.has(id)) return "inactive";
     // Foreign-name carriers resolve by the range they quote (their block's
-    // startRef/endRef). Bare-name is always id-matched, so this branch is
+    // requestedStartRef/requestedEndRef, falling back to startRef/endRef for
+    // legacy blocks persisted before #9883). Bare-name is always id-matched, so this branch is
     // unreachable for it — stated explicitly so it cannot drift onto that path.
     if (!id || message.toolName === COMPRESS_TOOL_NAME) return "orphan";
     const quoted = quotedRangeKeys(message.text);
@@ -525,8 +532,12 @@ export function hideConsumedCompressCalls(
       byId.push(block.blockId);
       blockIdsByCallId.set(block.compressCallId, byId);
     }
-    if (block.startRef !== undefined && block.endRef !== undefined) {
-      const k = rangeKey(block.startRef, block.endRef);
+    // #9883: key on the requested range (what a call quotes), not the covered
+    // frontier now stored in startRef/endRef.
+    const idStart = block.requestedStartRef ?? block.startRef;
+    const idEnd = block.requestedEndRef ?? block.endRef;
+    if (idStart !== undefined && idEnd !== undefined) {
+      const k = rangeKey(idStart, idEnd);
       const byRange = blockIdsByRangeKey.get(k) ?? [];
       byRange.push(block.blockId);
       blockIdsByRangeKey.set(k, byRange);

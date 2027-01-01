@@ -131,7 +131,7 @@ async function startHarness(scripts: string[][]): Promise<Harness> {
     const upstreamPort = (upstream.address() as { port: number }).port;
     const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

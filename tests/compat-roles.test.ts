@@ -112,7 +112,7 @@ interface StartOpts {
 }
 
 async function startProxy(upstream: http.Server, { compatJson, bareWire }: StartOpts): Promise<{ port: number; opts: ProxyOptions; stop: () => Promise<void>; cleanup: () => void }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-compat-roles-${process.pid}-${Date.now()}`);
     const biliConfig = path.join(root, "billion-context.json");

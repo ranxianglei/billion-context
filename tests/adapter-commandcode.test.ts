@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCommandcodeAdapter } from "../src/loop/adapter-commandcode.ts";
@@ -67,7 +73,9 @@ test("parseStream: mixed real+proxy turn replays the real call verbatim and exec
     const replayed = metas.map((m) => m.chunk.toString("utf8")).filter((s) => s.includes("tool-call"));
     assert.equal(replayed.length, 1, "only the real call's original line is replayed");
     assert.equal(replayed[0], bashLine + "\n");
-    assert.equal((events[events.length - 1] as any).suppressCompletion, true);
+    // #9036 moved the done frame BEFORE the provider's finish meta frame, so the
+    // last event is a meta; assert suppressCompletion on the done event itself.
+    assert.equal((events.find((e) => e.kind === "done") as any).suppressCompletion, true);
 });
 
 test("parseStream: proxy-only turn yields structured calls, no wire replay", async () => {

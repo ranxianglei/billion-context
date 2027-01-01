@@ -1,3 +1,9 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
 // Cache-friendliness matrix for PLUGIN mode, one subtest per wire
 // (responses / openai chat / anthropic / google). Twin of
 // tests/cache-friendly-proxy.test.ts (#1548), ordered by #1553: the two
@@ -512,7 +518,7 @@ async function driveWire(wire: Wire, steps: Step[], opts?: DriveOpts): Promise<C
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "cfp-plugin-"));
     const prevXdg = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const proxy = await startServer({

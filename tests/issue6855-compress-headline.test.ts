@@ -50,7 +50,7 @@ function seedTurn(ctx: Ctx, turns: Array<[string, string]>): void {
 const LONG_SUMMARY = "summary of a test compress call — decisions, artifacts, next steps recorded";
 
 test("#6855: clamped endId → headline names the effective range, warning keeps the requested one", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     // 8 long messages: the protected zone keeps only the last 3 visible,
     // so m00001–m00005 is foldable. Highest allocated ref is m00008.
@@ -65,7 +65,7 @@ test("#6855: clamped endId → headline names the effective range, warning keeps
 });
 
 test("#6855: in-bounds call → headline unchanged (no over-clamping)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, Array.from({ length: 8 }, (_, i) => (i % 2 ? ["assistant", "y".repeat(6000)] : ["user", "x".repeat(6000)])) as Array<[string, string]>);
     const out = applyRanges(parseCompressedInputSafe("m00001", "m00005", LONG_SUMMARY), ctx).text;

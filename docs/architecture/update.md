@@ -1,6 +1,6 @@
 # Module: self-update & install lanes (`src/update.ts` + lane modules)
 
-> Part of the [architecture hub](../architecture.md) · 中文: [update.zh-CN.md](./update.zh-CN.md) · as of 2026-11-08, master
+> Part of the [architecture hub](../architecture.md) · 中文: [update.zh-CN.md](./update.zh-CN.md) · as of 2026-12-31, master
 
 ![Self-update module](./assets/update.en.svg)
 (bitmap fallback: [update.en.png](./assets/update.en.png))

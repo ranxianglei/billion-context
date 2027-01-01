@@ -120,7 +120,11 @@ test("#8966 cache experiment: prefix cache_control across full-parse vs incremen
                 if (pathname === "/v1/messages") {
                     res.end(JSON.stringify({
                         id: "msg_test", type: "message", role: "assistant", model: MODEL,
-                        content: [{ type: "text", text: "ok" }], stop_reason: "end_turn",
+                        // Must equal the a1 fixture + echoed a1Tagged below: this is
+                        // the assistant reply the ledger stores as the res row, which
+                        // turn-2 matches the tagged echo against. A different string
+                        // (e.g. "ok") silently stops the incremental lane from firing.
+                        content: [{ type: "text", text: "A1 answer" }], stop_reason: "end_turn",
                         usage: { input_tokens: 10, output_tokens: 3 },
                     }));
                     return;
@@ -166,7 +170,9 @@ test("#8966 cache experiment: prefix cache_control across full-parse vs incremen
             let r = await post("/v1/messages", session, { model: MODEL, max_tokens: 1024, messages: [u1] });
             assert.equal(r.status, 200, `${label} turn1: ${r.status} ${r.text.slice(0, 200)}`);
             const rows = flowRows(dbPath, session);
-            // a1's res rid = the highest rid whose bytes look like the assistant reply.
+            // a1's res rid = the assistant res row's rid — the last r<rid> row on-plane,
+            // the last non-egress bytesId row off-plane (selected by bytesId shape, not
+            // by inspecting the reply bytes).
             const resRow = planeOn
                 ? [...rows].reverse().find((x) => x.bytesId.startsWith("r") && /^r\d+$/.test(x.bytesId))
                 : [...rows].reverse().find((x) => x.bytesId !== "" && !x.bytesId.startsWith("egress"));

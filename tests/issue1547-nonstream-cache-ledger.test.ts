@@ -1,3 +1,11 @@
+// #9558: the egress plane is DEFAULT-ON (2026-12-09 owner ruling) and #9434
+// refuses a turn with no op-log backend (rule 0: no silent degradation). The
+// old `SessionStore({ enabled: false })` harness therefore 500s every request
+// before the cache ledger ever settles. Migrate to the real hermetic store
+// shape used by tests/proxy-noinject-tag-strip.test.ts and the stamp-handling
+// pattern from tests/issue8932-plugin-res-acp-e2e.test.ts.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+process.env.NODE_ENV = "test";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -10,6 +18,12 @@ import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { getSession } from "../src/session.ts";
 import { buildSessionCacheReport, getCacheLedger, settleUsageReport } from "../src/cache-ledger.ts";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
+
+const harnessDir = mkdtempSync(join(tmpdir(), "bili-1547-ledger-"));
 
 function listen(server: http.Server): Promise<void> {
     if (server.listening) return Promise.resolve();
@@ -21,7 +35,7 @@ function close(server: http.Server): Promise<void> {
 }
 
 test("issue #1547: non-streaming rewriter turns settle into the cache ledger", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ dir: join(harnessDir, "sessions"), enabled: true, debounceMs: 15 }));
     setRegistryForTest({});
 
     let turn = 0;
@@ -81,18 +95,22 @@ test("issue #1547: non-streaming rewriter turns settle into the cache ledger", a
     const proxyPort = (proxy.address() as { port: number }).port;
     const sessionId = "issue-1547-nonstream";
     const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`;
-    const post = (): Promise<Response> =>
+    const post = (messages: unknown[]): Promise<Response> =>
         fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json", "x-acp-session": sessionId },
-            body: JSON.stringify({ model: "gpt-test", stream: false, messages: [{ role: "user", content: "hello" }] }),
+            body: JSON.stringify({ model: "gpt-test", stream: false, messages }),
         });
 
     try {
-        const resp1 = await post();
+        const resp1 = await post([{ role: "user", content: "hello" }]);
         assert.equal(resp1.status, 200);
         const body1 = (await resp1.json()) as { choices?: { message?: { content?: string } }[] };
-        assert.equal(body1.choices?.[0]?.message?.content, "hi 1");
+        // #9558: the egress plane prepends the res citation tag to the reply
+        // (owner ruling: it rides verbatim, the host strips it at render). The
+        // cache ledger stores token stats, not wire text, so strip the stamp
+        // before the content assertion — the ledger settle is what this test pins.
+        assert.equal((body1.choices?.[0]?.message?.content ?? "").replace(LEADING_ACP_TAG_RE, ""), "hi 1");
 
         const s = getSession(sessionId);
         assert.equal(s.stats.inputTokens, 2000);
@@ -122,7 +140,10 @@ test("issue #1547: non-streaming rewriter turns settle into the cache ledger", a
         assert.equal(repBody.reports?.length, 1);
         assert.ok((repBody.reports?.[0]?.report ?? "").length > 0);
 
-        const resp2 = await post();
+        // #9675/#9732: the full-history path is retired. Turn 2 keeps the proxy's turn-1 reply
+        // (stamps and all) and appends the new user turn, as a real host does; re-posting the
+        // same static body is a bootstrap against a non-empty ledger (500).
+        const resp2 = await post([{ role: "user", content: "hello" }, body1.choices?.[0]?.message, { role: "user", content: "hello again" }]);
         assert.equal(resp2.status, 200);
         const s2 = getSession(sessionId);
         assert.equal(s2.stats.lastInputTokens, 2000, "zero-total report must keep lastInputTokens (#793 parity)");

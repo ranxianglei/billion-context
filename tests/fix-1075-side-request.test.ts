@@ -142,7 +142,7 @@ test("#1075 e2e openai-wire: 1-message side request neither wipes ref maps nor i
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

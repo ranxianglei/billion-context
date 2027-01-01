@@ -195,7 +195,7 @@ test("pin: active call whose ranges are all dead keeps its entries verbatim (stu
   ]);
 });
 
-test("pin: assignRefs BLOCKED->numeric migration re-mints a ref for the same raw id once protection lifts", () => {
+test("pin: assignRefs migrates a legacy BLOCKED binding to a numeric ref for the same raw id (#2607/#9575)", () => {
   const media: CoreMessage = {
     id: "media-1",
     role: "user",
@@ -203,21 +203,12 @@ test("pin: assignRefs BLOCKED->numeric migration re-mints a ref for the same raw
     text: "[image]",
     imagePart: true,
   };
-  const state = createInitialState();
-
-  const pass1 = assignRefs([media], {
-    existing: state.messageRefs,
-    nextIndex: 1,
-    isProtected: () => true,
-  });
-  assert.equal(pass1.map.byRaw["media-1"], "BLOCKED");
-
-  const pass2 = assignRefs([media], {
-    existing: pass1.map,
-    nextIndex: pass1.nextIndex,
-    isProtected: () => false,
-  });
-  assert.equal(pass2.map.byRaw["media-1"], "m00001");
+  // #9575: new sessions never mint BLOCKED; a state persisted before the
+  // upgrade can hold a legacy BLOCKED binding. assignRefs re-mints it to a
+  // numeric ref for the SAME raw id the next time the message is seen.
+  const legacy = { byRaw: { "media-1": "BLOCKED" }, byRef: {} };
+  const pass = assignRefs([media], { existing: legacy, nextIndex: 1 });
+  assert.equal(pass.map.byRaw["media-1"], "m00001");
 });
 
 test("pin: emergency truncation fires at >=95% water level with the exact marker format", () => {

@@ -18,7 +18,7 @@ function close(server: http.Server): Promise<void> {
 }
 
 test("forward: absolute-URL proxy-mode request reaches the correct upstream (no URL mangling)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let capturedUrl = "";
@@ -114,7 +114,7 @@ test("forward: absolute-URL proxy-mode request reaches the correct upstream (no 
 // #562 property (no forwarding of self destinations via the tunnel path) now
 // lives in the explicit-wrapper negative test below.
 test("forward: a self-targeting absolute-URL request is served locally like a direct connection (#3245)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let capturedUrl = "";
@@ -186,7 +186,7 @@ test("forward: a self-targeting absolute-URL request is served locally like a di
 });
 
 test("forward: an explicit /bili/ wrapper naming the proxy itself is still denied (#562 self-layer)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const opts: ProxyOptions = {

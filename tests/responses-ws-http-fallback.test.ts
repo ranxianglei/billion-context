@@ -44,7 +44,7 @@ async function until(condition: () => boolean): Promise<void> {
 
 async function fixture(warmupEncoding?: (frame: Item) => string, splitWarmup = false) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-ws-httpfb-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const httpRows: Array<{ request: Item; headers: http.IncomingHttpHeaders }> = [];
     let upgradesRefused = 0;

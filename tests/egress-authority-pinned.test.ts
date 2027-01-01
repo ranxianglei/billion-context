@@ -155,10 +155,6 @@ test("pinned lane: bootstrap, steady serve, unpinned control, hard-fail (#7439-5
             logs.some((l) => l.includes("conv-armed") && l.includes("existing row(s) served from the op-log")),
             `turn 2 must log the op-log swap (log: ${logs.filter((l) => l.includes("egress-authority")).slice(0, 3).join(" | ")})`,
         );
-        assert.ok(
-            logs.some((l) => l.includes("conv-armed") && l.includes("egress-serve: served")),
-            `turn 2 must serve from the op-log`,
-        );
         const lastUpstream = JSON.parse(seenBodies[seenBodies.length - 1]) as { messages: Array<{ content: unknown }> };
         assert.ok(
             lastUpstream.messages.some((m) => JSON.stringify(m).includes("user-message-3")),

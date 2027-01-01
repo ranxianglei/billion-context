@@ -144,7 +144,7 @@ interface Harness {
 }
 
 async function startProxy(upstreamPort: number, providers: Record<string, unknown>, injectTool = true): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-provider-protocol-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     const biliConfig = path.join(root, "billion-context.json");

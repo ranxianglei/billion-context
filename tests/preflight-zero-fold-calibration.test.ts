@@ -13,7 +13,7 @@ import { CALIBRATION_PROVENANCE_TEXT_ONLY } from "../src/util.ts";
 import { _liveUpstreamTimersForTest, _resetFetchUtilForTest } from "../src/fetch-util.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 afterEach(() => {
     assert.equal(_liveUpstreamTimersForTest(), 0);
@@ -66,7 +66,7 @@ async function run(s: Scenario) {
         body: JSON.stringify({ model: "test-model", stream: true, input }),
         session, processedMessages: s.emptyProcessed ? [] : messages,
         originalMessages: messages, protocol: "responses", stream: true,
-        compressInjected: false, pluginMode: s.plugin,
+        compressInjected: false, flowSystem: "", pluginMode: s.plugin,
     };
     const opts: ProxyOptions = {
         host: "127.0.0.1", port: 0, upstream: url, routes: {},

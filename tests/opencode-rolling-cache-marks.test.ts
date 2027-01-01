@@ -33,9 +33,8 @@ const SYSTEM = [{ type: "text", text: "you are a coding agent", cache_control: M
 
 // The two A/B arms run seconds apart, and kernel time="…" attributes carry
 // each arm's first-sight wall clock (#4313, default on) — stable within one
-// session's renders but different across separately-run arms. Same sanctioned
-// normalization as tests/issue5403-watermark-fastpath.test.ts (#5471): mask
-// only that attribute before byte comparisons.
+// session's renders but different across separately-run arms. Sanctioned
+// normalization (#5471): mask only that attribute before byte comparisons.
 function canonMessages(messages: unknown): string {
     return JSON.stringify(messages).replace(/\stime=\\?"[0-9T:.Z+\- ]+\\?"/g, ' time="X"');
 }

@@ -133,7 +133,7 @@ function makeDeps(sessionId: string, port: number, extra?: Partial<PreflightDeps
     };
 }
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 let legacyBaseline: Awaited<ReturnType<typeof preflightCompress>>;
 
@@ -247,7 +247,7 @@ function mockForwardingUpstream(): http.Server {
 }
 
 async function bootE2E(): Promise<{ proxyPort: number; upstreamPort: number; cleanup: () => Promise<void> }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = mockForwardingUpstream();
     upstream.listen(0, "127.0.0.1");

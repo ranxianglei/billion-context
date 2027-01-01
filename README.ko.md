@@ -617,9 +617,9 @@ Responses/OpenAI/Anthropic 와이어에서 콘텐츠 지문 대체보다 우선 
 
 **헤더 없는 클라이언트(pi 계열): 익명 프리픽스 affinity.** 대화 신호가 전혀 없으면 프록시는 재전송된 히스토리 자체로 세션을 결정합니다(`src/prefix-affinity.ts`, #309). 요청은 그 히스토리가 저장된 세션의 메시지 체인을 위치 0부터 바이트 단위로 정확히 재현할 때만 그 세션에 다시 연결되며, 그렇지 않으면 결정적인 자체 `pfa-…` 세션을 받습니다. 결과(#1262): **재개된** 대화는 자신의 세션에 다시 연결되고(프록시 재시작 후에도, #499), **같은 첫 메시지로 시작하는 새 작업은 다른 대화의 블록을 물려받지 않습니다** — 완전히 분리된 새 세션을 만듭니다. 쓸 수 있는 신호가 전혀 없는 요청은 조용히 충돌하는 대신 명시적인 400을 받습니다.
 
-설계 기록과 위협 모델: [docs/session-identity.md](docs/session-identity.md). 메시지 단위의
+설계 기록과 위협 모델: [docs/old/session-identity.md](docs/old/session-identity.md). 메시지 단위의
 자매 문서(신원이 할당된 id가 아니라 콘텐츠에서 파생되는 이유)는
-[docs/message-identity.md](docs/message-identity.md)입니다.
+[docs/old/message-identity.md](docs/old/message-identity.md)입니다.
 
 업스트림 고정 라우팅을 위해 프록시는 클라이언트가 이미 제공한 신원 값만 전달합니다
 (예: 본문 `session_id`는 업스트림에 `x-session-id`로 전달). 직접 만들어 내지는 않습니다.
@@ -628,7 +628,7 @@ Responses/OpenAI/Anthropic 와이어에서 콘텐츠 지문 대체보다 우선 
 
 ### 파생(자식) 세션은 부모의 압축된 컨텍스트를 물려받습니다 (#1333, #1362)
 
-자식 세션(빈 히스토리로 시작하는 서브에이전트/포크)은 생성 시 계보를 보고합니다 — 신원 등록에 `parentConversationId`가 담기고 프록시는 읽기 전용 `derivedFrom` 링크를 기록합니다 — 그래서 `decompress` / `search_context`는 자식이 직접 보지 못한 내용을 찾을 때 부모 체인을 따라 거슬러 올라갑니다(순환 방지, 깊이 상한 8). 자식에게 복사되는 것은 없고 부모는 절대 수정되지 않으며, 부모를 알 수 없으면 자식은 그냥 새로 시작합니다. 레인별 부모 신호(pi/omp `parentSession` 헤더, OpenCode V1/V2 `parentID`): [docs/session-identity.md](docs/session-identity.md#derived-child-sessions-lineage-at-birth-1333-1362). claude/codex/dsh는 여기서 아무것도 필요 없습니다: 서브에이전트 간에 하나의 세션 id를 공유하거나 자식 세션 개념이 아예 없습니다.
+자식 세션(빈 히스토리로 시작하는 서브에이전트/포크)은 생성 시 계보를 보고합니다 — 신원 등록에 `parentConversationId`가 담기고 프록시는 읽기 전용 `derivedFrom` 링크를 기록합니다 — 그래서 `decompress` / `search_context`는 자식이 직접 보지 못한 내용을 찾을 때 부모 체인을 따라 거슬러 올라갑니다(순환 방지, 깊이 상한 8). 자식에게 복사되는 것은 없고 부모는 절대 수정되지 않으며, 부모를 알 수 없으면 자식은 그냥 새로 시작합니다. 레인별 부모 신호(pi/omp `parentSession` 헤더, OpenCode V1/V2 `parentID`): [docs/old/session-identity.md](docs/old/session-identity.md#derived-child-sessions-lineage-at-birth-1333-1362). claude/codex/dsh는 여기서 아무것도 필요 없습니다: 서브에이전트 간에 하나의 세션 id를 공유하거나 자식 세션 개념이 아예 없습니다.
 
 ### 여러 인스턴스 실행 (#3633)
 

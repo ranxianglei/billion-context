@@ -8,6 +8,16 @@ process.env.NODE_ENV = "test";
 // socket drop → immediate 502 → arm); pin the legacy no-retry budget so the
 // first drop still surfaces as 502 instead of being transparently replayed.
 process.env.BILI_REPLAY_RETRY_MAX = "1";
+// #9559: the #604 self-heal this suite pins is the LEGACY plane's — arm on
+// upstream 5xx, then the kernel's emergency-truncate node shrinks the retry.
+// Since the #9235 owner ruling (2026-12-24) the egress plane NEVER
+// emergency-truncates (clips rewrite mid-history bytes, breaking the prefix
+// cache; reclaim on that plane is fold's job, and true overflow surfaces
+// upstream for the host force-refold), so with the plane ON the armed retry is
+// never truncated and the hidden-tolerance relay keeps answering 5xx. Pin the
+// plane OFF — the egress overflow shape has its own net
+// (kernel/tests/issue9235-no-emergency-truncate-egress.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
@@ -155,7 +165,7 @@ function makeRelay(opts: RelayOpts) {
 }
 
 async function startProxy(upstreamPort: number, saves?: string[]): Promise<{ proxy: http.Server; port: number }> {
-    const store = new SessionStore({ enabled: false });
+    const store = new SessionStore({ enabled: true });
     if (saves) {
         const orig = store.scheduleSave.bind(store);
         store.scheduleSave = ((s: Session) => { saves.push(s.id); return orig(s); }) as typeof store.scheduleSave;

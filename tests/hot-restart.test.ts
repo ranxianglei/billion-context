@@ -180,7 +180,7 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
         t.after(() => agent.destroy());
         return agent;
     };
-    const chat = (name: string, agent = newPool()): Promise<string> =>
+    const chat = (name: string, agent = newPool(), previousReply?: string): Promise<string> =>
         new Promise((resolve, reject) => {
             const req = http.request(`http://127.0.0.1:${port}/bili/${upstream.origin}/v1/chat/completions`, { method: "POST", agent, headers: { "content-type": "application/json", "x-session-id": `hot-restart-${name}` } }, (res) => {
                 let raw = "";
@@ -190,7 +190,9 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
                 res.on("end", () => resolve(`${res.statusCode} ${replyText(raw)}`));
             });
             req.on("error", reject);
-            req.end(JSON.stringify({ model: "test-model", stream: true, messages: [{ role: "user", content: `ask-${name}` }] }));
+            const messages = [{ role: "user", content: `ask-${name}` }];
+            if (previousReply) messages.push({ role: "assistant", content: previousReply }, { role: "user", content: "continue" });
+            req.end(JSON.stringify({ model: "test-model", stream: true, messages }));
         });
     const streaming = (name: string, reply: Promise<string>) => Promise.race([
         waitUntil(`"${name}" to stream`, () => upstream.asked(name)),
@@ -242,7 +244,8 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
     assert.equal(old.child.exitCode, null, "the old proxy is still finishing its request");
     assert.equal(upstream.asked("second"), false, "nothing is served while the old proxy still writes the store");
     upstream.finish("first");
-    assert.match(await first, /^200 .*first begins, first ends/);
+    const firstResponse = await first;
+    assert.match(firstResponse, /^200 .*first begins, first ends/);
     // The same client goes on at once, on its pooled socket if that still works.
     const next = chat("next", pool);
     const left = await Promise.race([old.done, streaming("next", next)]);
@@ -270,7 +273,7 @@ test("bili restart: running requests finish, new ones wait, twice in a row", { t
     upstream.finish("third");
     assert.match(await third, /^200 .*third begins, third ends/);
 
-    const firstAgain = chat("first");
+    const firstAgain = chat("first", newPool(), firstResponse.slice("200 ".length));
     await streaming("first", firstAgain);
     upstream.finish("first");
     assert.match(await firstAgain, /^200 .*first begins, first ends/);

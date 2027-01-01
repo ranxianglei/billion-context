@@ -83,13 +83,16 @@ export function captureSubagentSessionIds(messages: SubagentMessage[], covered: 
     return [...ids];
 }
 
-// Fold-commit hook. `changed` = new blocks plus refolds (summary replaced,
-// same id). For each, capture from this round's covered view and inherit child
-// entries (a T2 refold's covered originals may no longer ride the raw history,
-// but its child blocks' entries do). A changed block whose re-capture comes up
-// empty keeps its previous entry — the conservative direction is retention.
-// Entries for blocks that no longer exist in state are pruned.
-export function syncSubagentSessions(session: SubagentSession, changed: SubagentBlock[], messages: SubagentMessage[]): void {
+// Fold-commit hook. `changed` = new blocks plus blocks whose summary was
+// rewritten in place (same id). For each, capture from this round's covered
+// view and inherit child entries (a rewritten block's covered originals may no
+// longer ride the raw history, but its child blocks' entries do). A changed
+// block whose re-capture comes up empty keeps its previous entry — the
+// conservative direction is retention. Entries for blocks that no longer exist
+// in state are pruned — the caller may pass the live set explicitly (#9725: an
+// egress fold's commit is gated until its booking runs, so the post-fold
+// blocks are the liveness truth).
+export function syncSubagentSessions(session: SubagentSession, changed: SubagentBlock[], messages: SubagentMessage[], liveBlocks?: readonly { blockId: string }[]): void {
     if (!subagentEnabled(session)) return;
     const bag = subagentSessionsOf(session);
     for (const b of changed) {
@@ -99,7 +102,7 @@ export function syncSubagentSessions(session: SubagentSession, changed: Subagent
         const ids = [...new Set([...captured, ...inherited])].slice(0, MAX_IDS_PER_BLOCK);
         if (ids.length > 0) bag[b.blockId] = ids;
     }
-    const live = new Set(session.state.blocks.map((b) => b.blockId));
+    const live = new Set((liveBlocks ?? session.state.blocks).map((b) => b.blockId));
     for (const k of Object.keys(bag)) {
         if (!live.has(k)) delete bag[k];
     }

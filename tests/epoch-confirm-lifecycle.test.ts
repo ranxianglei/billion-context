@@ -11,7 +11,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { createSession } from "../src/session.ts";
 import { applyRanges } from "../src/stream.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 for (const shape of ["one-interior-survivor", "all-missing", "small-zombie"] as const) {
     test(`#4260 epoch confirmation retains real kernel folds: ${shape}`, () => {

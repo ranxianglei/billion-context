@@ -127,7 +127,7 @@ test("real preflight: live window admits fixed overhead that the stale fallback 
     process.env.CODEX_HOME = home;
     writeModels(home, [{ slug: model, context_window: 373_000, max_context_window: 872_000 }]);
     fs.writeFileSync(path.join(home, "config.toml"), "model_context_window = 1048576\n");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     let summaryCalls = 0;
     const upstream = http.createServer((req, res) => { summaryCalls++; req.resume(); res.writeHead(500); res.end(); });
     upstream.listen(0, "127.0.0.1");

@@ -49,7 +49,7 @@ test("bili declines the threads beta for sessions it compresses, and only those"
     const { startServer } = await import("../src/server.ts");
     const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
     const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;

@@ -4,13 +4,12 @@ import { anthropicToCore, canonicalToolArgs, ClusterCounter, deriveCanonicalMess
 import { markDirty, type Session } from "../session.js";
 import { log as loggerLog } from "../logger.js";
 import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
-import { recordEgressReply } from "./egress-lane-io.js";
 import { getStore } from "../persist.js";
-import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag, markEgressRecordingFault } from "../storage/egress-record.js";
 import { EgressConcurrentWriteError, EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
 import { THREADS_REANCHOR_KEY } from "./threads-lane.js";
+import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import { egressPlaneGateOn } from "../knobs.js";
 import { renderAnchorTag } from "./egress-anchor.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
@@ -361,9 +360,18 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             const egressStore = getStore()?.egressOpLogStore?.();
             if (egressStore == null) { deferredSuppressed = true; return; }
             try {
-                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger });
-                // #9214: the threads fold re-anchor landed — clear the flag.
-                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                // #9886: reqFlushed = the fold's pre-flush already landed this
+                // batch (block batch included) — re-appending would double-ride
+                // it (and re-ride the stale baseSeq CAS). Book nothing here; the
+                // hooked lanes' save() books the res rows on the current view.
+                if (!pending.reqFlushed) {
+                    appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger, nudgeJson: pending.nudgeJson });
+                }
+                // #9214: the threads fold re-anchor landed — clear the flag. #9886
+                // review: skipped when this turn's own fold re-stamped it (reqFlushed) —
+                // see the save() site above for the full rationale.
+                if (pending.threadsReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                if (pending.responsesReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
             } catch (err) {
                 // #9021 (rule 0): a corrupt ledger point at finalize time is
                 // critical req-row history — propagate it (mirrors the save()
@@ -492,7 +500,10 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             foldEarlyIntoRow();
         },
         save() {
-            if (discarded || !messages.size || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
+            // #9320: an empty reply must not skip a deferred turn's pending req-batch
+            // flush — the request was sent and must be recorded even when the model
+            // returned no output. Res-row booking is a no-op on empty messages.
+            if (discarded || (!messages.size && !deferred) || session.stats.requests !== request || session.lastMessages !== snapshot || !canSave()) return;
             // #8936 (review fix): skip ONLY a no-change re-save (see `dirty`
             // above). A re-save after further deltas must still run — it
             // refreshes metadata.handoffResponse/handoffReply and folds or
@@ -546,17 +557,43 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         } else if (pending !== undefined) {
                             deferredSettled = true;
                             try {
-                                view = appendEgressTurnBatch({
-                                    store: egressStore,
-                                    sessionId: session.id,
-                                    ops: pending.ops,
-                                    baseSeq: pending.baseSeq,
-                                    nowMs: pending.nowMs,
-                                    prev: pending.prev,
-                                    ledger: pending.ledger,
-                                });
+                                if (!pending.reqFlushed) {
+                                    view = appendEgressTurnBatch({
+                                        store: egressStore,
+                                        sessionId: session.id,
+                                        ops: pending.ops,
+                                        baseSeq: pending.baseSeq,
+                                        nowMs: pending.nowMs,
+                                        prev: pending.prev,
+                                        ledger: pending.ledger,
+                                        nudgeJson: pending.nudgeJson,
+                                    });
+                                } else {
+                                    // #9886: the fold's pre-flush already landed this
+                                    // turn's req batch (preFlushEgressPendingForFold
+                                    // flagged reqFlushed right after appending it —
+                                    // block batch included). Nothing to re-append: a
+                                    // flush would re-ride the stale baseSeq CAS
+                                    // (refused → the whole turn suppressed → the reply
+                                    // row lost — the #9886 failure) and re-ride the
+                                    // block batch. Book the res rows on the CURRENT
+                                    // view instead. The ops stay on the pending (NOT
+                                    // drained) so #9756's CAS double-write guard is
+                                    // untouched.
+                                    view = egressStore.egressStateView(session.id);
+                                }
                                 // #9214: the threads fold re-anchor landed — clear the flag.
-                                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                                // #9886 review: skip the clear when THIS turn's own fold
+                                // re-stamped the flag (reqFlushed = the fold pre-flushed this
+                                // turn's batch). The fold stamps THREADS/RESPONSES_REANCHOR_KEY
+                                // mid-turn; clearing it here (after the stamp) would eat the
+                                // flag the NEXT turn needs to re-anchor after this fold — a
+                                // #9214 regression. The clear belongs to the next turn's
+                                // re-anchored CREATE (threads-lane.ts lifecycle); a failed
+                                // forward leaves the flag set either way (lane-run.ts arms the
+                                // clear via commitReanchor).
+                                if (pending.threadsReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                                if (pending.responsesReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
                             } catch (flushErr) {
                                 // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode
                                 // failure=failure): a failed deferred REQ flush is a real
@@ -584,10 +621,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         if (view.length > 0) {
                             const nowMs = Date.now();
                             // #8970 deferred first-save ordering: the cited (early)
-                            // row lands FIRST -- it must take the speculative res
-                            // rid (the flush just appended the req batch and the
-                            // CAS guard proved nothing moved, so the diff's natural
-                            // allocation equals the pending frontier plus one).
+                            // row lands FIRST. #9886: it is booked on the EXACT rid
+                            // the wire tag cites (the explicit rid param below) — not
+                            // a "natural allocation = frontier+1": under a mid-stream
+                            // fold the natural allocation sits above the fold's carrier,
+                            // which is why the cited rid must be passed explicitly.
                             // Parts streamed BEFORE the first text chunk re-insert
                             // before it; parts after it append in order -- the
                             // original streaming order is preserved.
@@ -662,6 +700,16 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     nowMs,
                                     distinctGeneration: true,
                                     beforeRid,
+                                    // #9886: the early row lands on the rid the wire tag
+                                    // ALREADY cites (the speculative mint) instead of the
+                                    // natural next allocation — with a mid-stream fold the
+                                    // natural allocation has moved (the carrier booked
+                                    // above the mint), and a tag/rid divergence would fail
+                                    // the citation invariant. The fold's carrier yields to
+                                    // in-flight res mints (bookEgressCompressFold's
+                                    // inflightRidFloor), so the number is free; the stamp
+                                    // pass's canonical-skip keeps the row byte-identical.
+                                    rid: deferredFirst && key === earlyKey && earlyRid !== null ? earlyRid : undefined,
                                 });
                                 // Remember the rid the reply body is recorded
                                 // with. The first text part wins over later text
@@ -849,92 +897,6 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // bounded by the HANDOFF_REPLY_MAX_BYTES cap) — accepted to
                 // close the idle-persistence gap without touching the view.
                 if (rows.length > 0) session.metadata["handoffReply"] = { request, rows };
-            }
-            // 2026-12-10 (server-issued identity): record the reply into the
-            // egress op log so it carries a server-issued rid and survives a
-            // restart. The metadata stash above is stripped for egress sessions,
-            // so without this the reply would be lost on restart (the #6947
-            // idle-persistence gap, egress flavour). Kernel ids are derived
-            // EXACTLY as the stash does (ClusterCounter pre-seeded from the
-            // conversation) and the same case the stash skips is skipped here.
-            // Best-effort — never breaks the response.
-            //
-            // m7 (review): a folded re-render snapshot is a PRUNED view, so
-            // seeding the cluster counter from it under-counts occurrences and
-            // mints reply ids that won't join the re-send (churn). The egress
-            // ledger is the full, unpruned history — seed from it when the
-            // snapshot is folded so the reply is STILL recorded (fold state must
-            // not block reply persistence; a restart in this window used to lose
-            // it, and chain-continuation clients never re-send to self-heal).
-            // When the ledger is unavailable the snapshot fallback degrades to
-            // the pre-m7 best effort — recordEgressReply self-guards on the same
-            // ledger, so a wrong-seed recording is rejected before it lands.
-            //
-            // #8751 (review MAJOR-1): the capture pass above already records the
-            // reply for EVERY mode, so this return-time path is now only a
-            // FALLBACK for when the capture pass did not record (egress plane off
-            // / no store / empty view → captureRid === null). Running it anyway
-            // double-records: on a folded re-render the ledger seed below already
-            // contains the capture orphan, so the reply is counted twice and
-            // appended a second time as an identical row. (PRE-#9271 this note
-            // claimed the duplicate "slips past recordEgressReply's idempotency
-            // guard (it compares bytes.id, and `base_1` !== `base`)" — the guard
-            // now compares CONTENT via egressEchoContentEq (#9271), so an
-            // identical re-render WOULD be caught there; the gate stays because
-            // the capture pass already owns the row.) Gate on captureRid === null.
-            // #8970: a deferred turn whose flush failed (or whose pending was
-            // lost) must NOT fall through to recordEgressReply -- a res row
-            // never books without its req batch.
-            if (Array.isArray(snapshot) && captureRid === null && recordedParts.size === 0 && !deferredSuppressed) {
-                try {
-                    let ledgerCore: BiliMessage[] | null = null;
-                    if (session.lastMessagesFolded === true) {
-                        const st = getStore()?.egressOpLogStore();
-                        const view = st?.egressStateView(session.id) ?? [];
-                        if (view.length > 0) ledgerCore = rebuildCoreFromLog(view);
-                    }
-                    const egressClusters = new ClusterCounter();
-                    const seed: readonly BiliMessage[] = ledgerCore ?? snapshot;
-                    for (const m of seed) {
-                        const b = baseIdOfCore(m);
-                        if (b !== null) egressClusters.next(b);
-                    }
-                    const derived: BiliMessage[] = [];
-                    for (const entry of messages.values()) {
-                        const m = restampForJoin(protocol, entry.message);
-                        const b = baseIdOfCore(m);
-                        if (b === null) continue; // image-part core — skip (same rule as the stash)
-                        derived.push({ ...m, id: egressClusters.next(b) });
-                    }
-                    if (derived.length > 0) recordEgressReply(session.id, derived, loggerLog);
-                } catch (err) {
-                    // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
-                    if (err instanceof EgressFullTableLoadError) throw err;
-                    // #8856 (review P1-1/P2-2): the owner's citation-tag assertion
-                    // is a hard fault in ALL modes — same rethrow rule as the
-                    // capture path above.
-                    if (err instanceof EgressInvariantFaultError) throw err;
-                    // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode failure=failure):
-                    // in eg mode a reply-recording failure is loud (no best-effort
-                    // swallow). Non-eg keeps the legacy best-effort path — logged,
-                    // not silent (#9072-L8).
-                    // Marked so the landing sites (relay/plugin) attribute it to
-                    // egress recording, never to an upstream error (#9061 batch-3).
-                    // Log BEFORE rethrowing: once the reply stream is flushed the
-                    // funnel just ends the response, so without this line the fault
-                    // would be silent end to end (same rule as the capture path).
-                    if (egressPlaneGateOn()) {
-                        markEgressRecordingFault(err);
-                        loggerLog("error", `[egress] reply record fallback FAILED (session=${session.id}) — surfacing, NOT degrading: ${err instanceof Error ? err.message : String(err)}`);
-                        throw err;
-                    }
-                    // #9072-L8: best-effort, but NOT silent — this return-time
-                    // fallback only runs when the capture pass recorded nothing,
-                    // so a failure here loses this reply from the ledger on the
-                    // next restart. Log it like the capture path's degraded warn
-                    // and egress-lane-io.ts:617 do.
-                    loggerLog("warn", `[egress] return-time reply recording skipped (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
-                }
             }
             session.metadata.handoffResponse = { request, messages: [...messages.values()].map((entry) => entry.message) };
             markDirty(session);

@@ -143,7 +143,7 @@ test("mode-upgrade proof (chat wire): proxy->plugin flip keeps one session, one 
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "mode-upgrade-"));
     const prevXdg = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const proxy = await startServer({

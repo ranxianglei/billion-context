@@ -18,6 +18,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
 import type { BiliMessage } from "acp-kernel/wire";
 import { recordEgressTurn } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
@@ -80,7 +81,7 @@ test("compress tool-call: does the receipt anchor leave a dangling tool_use?", a
         ctx.session.metadata["egressAuthority"] = true;
         const ustore = () => store.egressOpLogStore()!;
 
-        const row1 = recordEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 });
+        const row1 = recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
         await store.writeNow(persistable(ctx, ctx.messages));
         const view1 = ustore().egressStateView(sid);
         const tcRow = view1.find((r) => r.rid === 80);
@@ -92,14 +93,16 @@ test("compress tool-call: does the receipt anchor leave a dangling tool_use?", a
         const conversation = view0.filter((r) => r.type !== "system" && (byRaw[`r${r.rid}`] !== undefined || r.type === "acp_summary"));
         const rebuilt = rebuildCoreFromLog(conversation);
         assert.ok(rebuilt, "rebuild OK");
-        const stamped = stampFlowNumbers(rebuilt, conversation) as BiliMessage[];
+        const stamped = stampFlowNumbers(rebuilt, conversation, byRaw, new Set(ctx.session.state.deadRefs ?? [])) as BiliMessage[];
         ctx.messages = stamped as unknown as CoreMessage[];
         const res = applyRanges(SPEC(), ctx);
         assert.equal(res.outcome, "applied", "fold applied: " + ((res as { text?: string }).text ?? "").slice(0, 200));
         const folded = ctx.core.processTurn({ messages: ctx.messages, state: ctx.session.state, config: ctx.config, tokenCount: 6000, tokenCountSource: "usage" }).messages;
         console.log("[fold] folded messages =", folded.length, "last msg contentType:", folded[folded.length - 1]?.contentType, "toolCallId:", (folded[folded.length - 1] as { toolCallId?: string })?.toolCallId);
 
-        recordEgressTurn({ store: ustore(), sessionId: sid, prev: row1, conversation: folded, systemText: "sys", nowMs: 1_005_000, fold: true });
+        // #9553: applyRanges already booked the fold into the egress op-log (#9501's
+        // bookEgressCompressFold chokepoint). The former extra recordEgressTurn(fold:true)
+        // double-booked it -> EgressStateCorruptError "delete start rid N missing".
         const view2 = ustore().egressStateView(sid);
 
         // ---- what plugin.ts names as the receipt anchor: last live res row ----

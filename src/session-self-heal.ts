@@ -74,7 +74,24 @@ type SelfHealCounters = {
 
 const counters = new WeakMap<Session, SelfHealCounters>();
 
-function selfHealOf(session: Session): SelfHealStateView | undefined {
+// #9413: the previous response ended with ZERO visible output (the
+// degenerate-turn shape: the output budget burned on thinking, no prose, no
+// tool calls — the plugin pipes stamp this when the degenerate warning
+// fires). A zero-output round never got the chance to act on the injected
+// nudge, so the next evaluation must not book it as an "ignored nudge"
+// (idle credit) — the streak HOLDS (no credit, no reset). WeakMap:
+// process-local, per session object, same lifetime discipline as counters.
+const zeroOutputRounds = new WeakMap<Session, boolean>();
+
+export function noteZeroOutputTurn(session: Session): void {
+    zeroOutputRounds.set(session, true);
+}
+
+export function clearZeroOutputTurn(session: Session): void {
+    zeroOutputRounds.delete(session);
+}
+
+export function selfHealOf(session: Session): SelfHealStateView | undefined {
     const raw = session.metadata["selfHeal"];
     if (raw === null || typeof raw !== "object") return undefined;
     const rec = raw as Record<string, unknown>;
@@ -113,6 +130,13 @@ export function pluginLaneRestore(session: Session, headerPresent: boolean, log:
 }
 
 function clearSelfHeal(session: Session): void {
+    // #9413: the clear lives in memory; the derived bili:state row catches
+    // up at the next settlement — rewritten without the record when the
+    // snapshot is non-empty, deleted when it empties (emitProxyState). A
+    // process death between the clear and the next settle leaves the record
+    // in the row for one generation; that is bounded: the restored `since`
+    // is the original one, so the #3004 wall-clock cap clears it on the
+    // first evaluation of the next generation.
     delete session.metadata["selfHeal"];
 }
 
@@ -253,7 +277,19 @@ export function evaluateSelfHealRound(session: Session, inputs: SelfHealRoundInp
         st.idleStreak = 0;
         if (inputs.nudgeActive) st.zombieStreak = 0;
     } else if (inputs.nudgeActive) {
-        st.idleStreak += 1;
+        // #9413: a zero-output previous response means the model never got
+        // the chance to act on the nudge channel — "ignored" credit
+        // requires a chance to act. The streak holds (no credit, no reset):
+        // one consumed mark per stamp, the next zero-output round re-stamps.
+        // Zombie credit is marker-based (lane liveness), which output
+        // quality cannot inform — it stays nudge-gated as before.
+        // A stamp set while the nudge was gated off survives to the next
+        // nudge-active round (this branch is the only consumption site):
+        // the residual delays the arm by exactly one round and never
+        // fabricates one (pinned by tests/issue9413-state-persist.test.ts E6).
+        const zeroOutput = zeroOutputRounds.get(session) === true;
+        if (zeroOutput) zeroOutputRounds.delete(session);
+        if (!zeroOutput) st.idleStreak += 1;
         st.zombieStreak = zombieSignal ? st.zombieStreak + 1 : 0;
     }
 
@@ -320,13 +356,23 @@ export function declaredToolEntries(parsed: unknown, protocol: string): Array<Re
  * design: unknown shapes answer false and the header signal still carries
  * the healthy-plugin case. Declarations are read from EVERY wire location
  * (#5527: declaredToolEntries), not only the top-level `tools` array. */
-export function biliToolsDeclaredOnWire(parsed: unknown, protocol: string, named?: string): boolean {
+export function biliToolsDeclaredOnWire(parsed: unknown, protocol: string, named?: string, deferredPreambleItems?: readonly unknown[]): boolean {
     // #3417: with `named`, reachability is judged for the SPECIFIC tool the
     // caller is about to advertise (e.g. the nudge names "compress") — a lane
     // that only exposes acp_status must not arm the compress surface
     // (#3403 review follow-up). Without it, any bili tool counts (legacy use).
     const wanted = (name: string): boolean => named === undefined ? isBiliToolName(name) : name === named;
-    for (const rec of declaredToolEntries(parsed, protocol)) {
+    const entries = declaredToolEntries(parsed, protocol);
+    // #5527 × #9633: on the egress plane `parsed` is the probe synth whose
+    // conversation array is null-marked, so the Responses preamble items are
+    // not in it — the probe lifts them out and the caller passes them here.
+    // Same bridge as observeDeclaredTools (lane-decisions), same reason: the
+    // self-heal zombie signal must not read a lane as unbound just because a
+    // codex-shaped host declares its tools in the preamble.
+    if (deferredPreambleItems !== undefined && deferredPreambleItems.length > 0) {
+        entries.push(...declaredToolEntries({ input: deferredPreambleItems }, protocol));
+    }
+    for (const rec of entries) {
         // anthropic / responses: flat { name }.
         const flat = typeof rec["name"] === "string" ? (rec["name"] as string) : undefined;
         if (flat !== undefined && wanted(flat)) return true;

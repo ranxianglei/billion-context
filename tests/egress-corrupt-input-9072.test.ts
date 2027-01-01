@@ -27,9 +27,14 @@ assert.deepEqual(extractKstateConstants("   \n\t "), {});
 });
 
 test("A7: valid object -> constants extracted, non-constant fields dropped", () => {
-    const out = extractKstateConstants(JSON.stringify({ nudge: "x", stats: { a: 1 }, notConstant: 999 }));
-    assert.equal(out.nudge, "x");
+    // #9689 phase A: nudge moved OUT of the constants set (it now persists every
+    // turn via egress_flow.nudge + the session_ext kstate:nudge fast-path key),
+    // so extractKstateConstants drops it like any non-constant field. terminalStreak
+    // and stats remain bounded constants and are still extracted.
+    const out = extractKstateConstants(JSON.stringify({ terminalStreak: 5, stats: { a: 1 }, nudge: "x", notConstant: 999 }));
+    assert.equal(out.terminalStreak, 5);
     assert.deepEqual(out.stats, { a: 1 });
+    assert.equal(out.nudge, undefined);
     assert.equal(out.notConstant, undefined);
 });
 

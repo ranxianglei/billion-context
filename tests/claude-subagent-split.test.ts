@@ -275,7 +275,7 @@ test("claudeSubagentSplit: stable namespace, main untouched", () => {
 });
 
 test("#970 split: subagent lands on its own session; main identity is stable", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const upstream = startMockAnthropicUpstream(0).server;
@@ -303,7 +303,7 @@ test("#970 split: subagent lands on its own session; main identity is stable", a
 });
 
 test("#970 no-stall: a subagent is not head-of-line-blocked by the main turn's slow stream", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     // First upstream connection (= the main request, fired first) is gated
@@ -332,7 +332,7 @@ test("#970 no-stall: a subagent is not head-of-line-blocked by the main turn's s
 });
 
 test("#970 gate: subagentSplit:false restores the single-session behavior", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const upstream = startMockAnthropicUpstream(0).server;

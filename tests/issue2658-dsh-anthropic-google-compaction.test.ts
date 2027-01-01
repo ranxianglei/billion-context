@@ -61,7 +61,7 @@ function checkpointText(): string {
 }
 
 async function startProxy(upstreamPort: number, model: string): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     _resetPluginStateForTest();

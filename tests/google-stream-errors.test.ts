@@ -101,7 +101,7 @@ async function loop(responses: string[], id: string): Promise<{ output: string; 
         const output: Buffer[] = [];
         for await (const chunk of runCompressLoop(
             first.body, context(id, logs), body, { url, headers },
-            createGoogleAdapter(body, undefined, undefined, "fixture"), "", signal,
+            createGoogleAdapter(body, undefined, "fixture"), signal,
         )) output.push(chunk);
         return { output: Buffer.concat(output).toString("utf8"), requests, logs };
     } finally {

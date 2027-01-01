@@ -5,7 +5,7 @@ import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createCore, type CompressionCore, type CompressionState, type Config, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, defaultPrompts, deactivateBlock } from "acp-kernel";
+import { createCore, DefaultPlanStrategy, collectBlockContent, defaultCountTokens, type CompressionCore, type CompressionState, type Config, type CompressibleRange, type CoreMessage, type NudgeDecision, type Prompts, type PackSurface, type RenderStrategy, type ProtectedRange, defaultPrompts, deactivateBlock } from "acp-kernel";
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type ResolvedKernelConfig } from "./compress-settings.js";
 import { dropCompressReasoningIds, resolveReasoningDrop, type CompressReasoningConfig } from "./reasoning-drop.js";
 import type { ProxyOptions, ResignSettings } from "./config.js";
@@ -86,9 +86,15 @@ import { auditStartupSummaryCredentials } from "./external-summary-credentials.j
 import { applyRanges } from "./stream.js";
 import { attachSubagentSessions } from "./subagent-sessions.js";
 import { buildSessionCacheReport, handleAcpCache, learnedImageReserve, noteClientAbort, readKeySwitchStats, readModelSwitchStats, setEgressUsageSink, setEgressUsageStatsSink, settleUsageReport } from "./cache-ledger.js";
+import { setProxyStateSink } from "./proxy-state.js";
+import { PROXY_STATE_KEY } from "./storage/proxy-state.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
-import { buildDecisionPrompt, buildDirectiveText, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
+import { buildDecisionPrompt, buildDirectiveText, buildSummaryPrompt, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
+import { bookEgressCompressFold, egressOpLogSource } from "./egress-fold-booking.js";
+import { buildCompressResultRecord, type CompressResultRecord } from "./compress-result.js";
+import { imagePlaceholdersForSummary } from "./image-note.js";
+import { effectiveConfig as sessionEffectiveConfig, cacheBlockContent, scrubTurnSeparatorIds } from "./session.js";
 import { gcConfigFromEnv, gcSessionFiles } from "./session-gc.js";
 import { countImagesInParsedBody, countImagesInRawBody, imageTokensInRawBody, imageTokensInParsedBody, resolveImageBilling, upstreamHost, type ResolvedImageBilling } from "./image-tokens.js";
 import { APIG_RESIGN_HEADER, APIG_RESIGN_CREDENTIAL_HEADER, APIG_RESIGN_SCHEME, KNOWN_SIGNATURE_SCHEMES, clearSignedRefusal, decodeApigCredential, flushResignPending, inboundSignedScheme, readPendingRefusals, recordSignedRefusal, resignApig, signedRefusal, unresolvedRefusals, type ApigCredential } from "./apig-resign.js";
@@ -114,7 +120,7 @@ export { isStrictReasoningEcho, normalizeStrictEchoReasoning, normalizeStrictEch
 import { sanitizeResponsesInputIds, dropWhitespaceResponsesMessages, normalizeResponsesMessageItems } from "./loop/adapter-responses.js";
 import type { CommandcodeEnvelopeMeta } from "./commandcode-wire.js";
 import type { ZedEnvelopeMeta } from "./zed-wire.js";
-import { CODEX_COMPACT_HEALTH_RATIO, codexCompactMode, codexHealthBarApplies, hasCompactionTrigger, stripBiliCompactionItems, replaceBiliCompactionItems, codexCompactGate, codexCompactGatePre, buildTriggerForgeBody, mergeForgedSummaries } from "./codex-compact.js";
+import { CODEX_COMPACT_HEALTH_RATIO, codexHealthBarApplies } from "./codex-compact.js";
 import { emitPreflightError } from "./stream-error.js";
 import { agentProviderRecipes } from "./agent-providers.js";
 import { affinityToken, clientConversationHeader, codexTurnIdentity, conversationHeaderSource, dshPersonaFingerprintApplies, openaiSystemTextForPersona, preferPromptCacheKeyIdentity, type ConversationIdentity } from "./session-id.js";
@@ -160,7 +166,6 @@ import { connectionNamedHeaders, NO_IDENTITY_MESSAGE, stripRemoteCompactionBetaF
 import { installWebSocketBridge } from "./ws-bridge.js";
 import { codexResponsesCodec, responsesCodec } from "./responses-ws.js";
 import { demoteGate, hasLeakedBiliToolsOnly, isSideRequest, outputBudgetField, resolveSideLane, restoreOutputBudget, SIDE_REQUEST_MAX_TOKENS, sideRequestGuard, stripLeakedBiliTools } from "./server/side-request.js";
-import { DSH_COMPACTION_SHAPE_MSGS, dshCompactionRefusal, isDshCompactionCall } from "./server/dsh-compaction-guard.js";
 import { clampOutgoingOutput, countSystemAndToolsTokens, emergencyNudge, estimateInputTokens, estimateWireOverhead, projectThinkingMass, readOutputBudget } from "./server/budget.js";
 import { pipeThrough } from "./server/stream-io.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./server/chain-artifacts.js";
@@ -169,7 +174,7 @@ import { BP_MAX, ROLLOUT_FEATURES, rolloutDecisions, rolloutInstallId, warnRollo
 import { SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { FoundationRejectError } from "./snapshot/plane.js";
 import { ENV_FAULT_HEADER, EnvelopeRejectError } from "./server/envelope.js";
-import { EgressAuthorityRejectError, EgressInvariantFaultError, isEgressRecordingFault } from "./storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressInvariantFaultError, egressStoreMissingMessage, EgressStoreMissingError, isEgressRecordingFault } from "./storage/egress-record.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
 import { DiscardedBodyError, IncrementalResendError } from "./server/egress-incremental.js";
 export { forward } from "./server/relay.js";
@@ -620,6 +625,22 @@ export async function createEngineContext(opts: ProxyOptions): Promise<EngineCon
         const st = getStore().egressOpLogStore();
         st?.writeUsageStatsBestEffort(sessionId, json, (m) => log("warn", m));
     });
+    // #9413: the proxy-state snapshot (usage anchor + self-heal record) —
+    // the eg plane freezes the sessions row, so this session_ext row is the
+    // only restart-survival path for the proxy-owned state. Same injection
+    // pattern, same degradation class: the live session is truth.
+    setProxyStateSink((sessionId, value) => {
+        const st = getStore().egressOpLogStore();
+        if (!st) return;
+        if (value === null) {
+            // Empty snapshot: delete the row (a cleared self-heal record
+            // must not outlive the live state — #9413 review). No-op when
+            // no row exists.
+            st.deleteSessionExt(sessionId, PROXY_STATE_KEY);
+        } else {
+            st.writeProxyStateBestEffort(sessionId, value, (m) => log("warn", m));
+        }
+    });
     // #2807: restore fork lineage that a restart orphaned. Every fork writes
     // metadata.derivedFromSessionId, but both adoption paths read process-local
     // state (prefixAffinity.trackedChains for the byte-prefix path, the plugin
@@ -840,10 +861,11 @@ export async function startServer(opts: ProxyOptions, heldListener?: net.Server)
             // Both lanes rethrow FoundationRejectError into this funnel; it
             // throws before processTurn, so the session is untouched.
             // #7574 item 5: the answer also carries x-bili-msgid-mode: full —
-            // the same contract as the msgid delta re-anchor 400 in handle.ts:
-            // a rejected identity envelope means "no pin this turn, resend in
-            // full form". Clients recover from the status alone today; the
-            // header keeps the two refusals one protocol.
+            // the same contract the msgid delta re-anchor 400 in handle.ts used
+            // to carry (that refusal was retired with the watermark fastpath,
+            // #9435): a rejected identity envelope means "no pin this turn,
+            // resend in full form". Clients recover from the status alone
+            // today; the header keeps refusals one protocol.
             if (err instanceof FoundationRejectError) {
                 if (!res.headersSent) {
                     res.writeHead(400, { "content-type": "application/json", "x-bili-snapshot": "identity", [MSGID_MODE_HEADER]: "full" });
@@ -886,6 +908,23 @@ export async function startServer(opts: ProxyOptions, heldListener?: net.Server)
                 if (!res.headersSent) {
                     res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "unreadable" });
                     res.end(JSON.stringify({ error: { message: err.message, type: "egress_flow_unreadable" } }));
+                } else {
+                    res.end();
+                }
+                return;
+            }
+            // #9434 (rule 0 / #8991): the egress plane is gated ON but no op-log
+            // store is available — a deterministic server-side config fault
+            // (persistence disabled, sqlite sidecar missing, or a network
+            // backend), NOT a transient upstream/transport problem. Loud 500 with
+            // egress attribution and a non-retryable class; never the generic 502
+            // "acp-proxy failure" below, which would misattribute it and imply a
+            // retryable outage (clients would retry-loop a permanent fault).
+            if (err instanceof EgressStoreMissingError) {
+                loggerLog("error", `[egress] store-missing refusal: ${err.message}${err.stack ? `\n${err.stack}` : ""}`);
+                if (!res.headersSent) {
+                    res.writeHead(500, { "content-type": "application/json", "x-bili-egress": "store-missing" });
+                    res.end(JSON.stringify({ error: { message: err.message, type: "egress_store_missing" } }));
                 } else {
                     res.end();
                 }
@@ -949,8 +988,10 @@ export async function startServer(opts: ProxyOptions, heldListener?: net.Server)
             // (marked at its throw site via markEgressRecordingFault) is a hard
             // fault — a loud 500 with egress attribution, never the generic 502
             // "acp-proxy failure" below that misattributes it to upstream/transport.
-            // The marker is only ever set inside eg-mode catches, so this branch is
-            // eg-gated by construction. Mirrors the EgressInvariantFaultError branch.
+            // The marker is set inside eg-mode catches and at the applyRanges fold-booking
+            // site (stream.ts, #9501; egress-authority sessions only). The relay re-throws
+            // marked faults only under egressPlaneGateOn(), so this branch is reached only
+            // with the egress gate ON. Mirrors the EgressInvariantFaultError branch.
             if (isEgressRecordingFault(err)) {
                 loggerLog("error", `[egress] reply recording fault: ${err instanceof Error ? err.message : String(err)}${err instanceof Error && err.stack ? `\n${err.stack}` : ""}`);
                 if (!res.headersSent) {
@@ -2274,29 +2315,24 @@ export type Prepared = {
      *  must re-stamp its own breakpoint on the trigger turn or the post-fold
      *  prefix is never written to the prefix cache. */
     anthropicClientCacheControls?: Map<string, unknown>;
-    /** Original leading system/developer prefix text captured by the kernel's
-     *  openai hoist (0.0.37). The fold space no longer carries it, so every
-     *  rebuilt payload and compress-loop round must re-inject it. */
-    openaiSystemText?: string;
-    /** #9229: the flow table's system row text booked for this turn — the
-     *  assembled outbound system, rendered AS-IS to the wire. When defined,
-     *  the compress-loop round-2 rebuild renders THIS text instead of
-     *  re-assembling the head, so the main request and every fold round emit
-     *  byte-identical system elements (#6922 seam parity). Undefined = no
-     *  booked row (egress off / title-gen / record gate) => round-2 keeps the
-     *  legacy assembly. */
-    flowSystem?: string;
+    /** #9229/#9376: the ONE system head for this turn, rendered AS-IS to the
+     *  wire — the flow table's system row when the table served the turn,
+     *  else this turn's own assembled head (egress off / title-gen / record
+     *  gate). ALWAYS defined (#9376): the compress-loop round-2 rebuild
+     *  renders THIS text, so the main request and every fold round emit
+     *  byte-identical system elements (#6922 seam parity) with no dynamic
+     *  fallback. "" = the table's truth: this session has no system. */
+    flowSystem: string;
     /** The route's resolved model — read off the body on most wires, off the
      *  URL path where the body carries none (Gemini, and Anthropic-on-Vertex
      *  whose `publishers/anthropic/models/<model>:rawPredict` path is the only
      *  source). The relay's compress-loop rebuild keys its system prompt on it,
      *  so a wire without this field would rebuild against `undefined`. */
     model?: string;
-    /** Google wire: the client's own `systemInstruction` text (the kernel hoists
-     *  it out of the fold space) and the path-derived model. Both are needed to
-     *  rebuild `systemInstruction` and to synthesize chunks on every compress
-     *  loop round. */
-    google?: { system?: string; model?: string };
+    /** Google wire: the path-derived model — needed to synthesize chunks on
+     *  every compress loop round. (#9376: the system head rides flowSystem,
+     *  not this field.) */
+    google?: { model?: string };
     nudge?: NudgeDecision;
     /** #3004: post-gate delivery fact for this round's armed nudge — what
      * ACTUALLY reached the payload, not the pre-gate intent. The model-decided
@@ -2350,6 +2386,10 @@ export type Prepared = {
      *  success response was forged locally (BILI_CODEX_COMPACT=intercept +
      *  gate passed). forward() serves `body` without contacting upstream. */
     codexForge?: { kind: "endpoint" | "trigger" | "prompt"; body: string; contentType: string };
+    /** #9389: forged summary sections rendered INTO the head developer item this
+     *  turn (absent when the echo already carried them). The compress-loop
+     *  round-2 rebuild re-renders the same head, so it must receive them too. */
+    codexDeveloperSections?: string[];
     /** #1295: the request came from a declared `commandcode` endpoint — an
      *  openai-completions-shaped conversation inside the nested CLI envelope.
      *  The pipeline above ran on the UNWRAPPED flat body; forward() rewraps it
@@ -3069,8 +3109,14 @@ export function stripKernelSummaries(messages: BiliMessage[], state: Compression
         // (zero carriers).
         // Preflight blocks (no compressCallId) keep skipping above: no tool
         // call exists for them, so their anchor is the only carrier.
+        // #9883: match the re-sent carrier by the range it REQUESTED (its args),
+        // not the covered frontier — startRef/endRef now record actual coverage,
+        // which withdrawal can shrink below the request. Fall back to startRef/
+        // endRef for legacy blocks persisted before requestedStartRef existed.
+        const reqStart = b.requestedStartRef ?? b.startRef;
+        const reqEnd = b.requestedEndRef ?? b.endRef;
         const present = isPluginFoldCallId(b.compressCallId)
-            ? (!b.startRef || !b.endRef ? compressCalls.length > 0 : ensureRangePairs().get(b.startRef)?.has(b.endRef) ?? false)
+            ? (!reqStart || !reqEnd ? compressCalls.length > 0 : ensureRangePairs().get(reqStart)?.has(reqEnd) ?? false)
             : callIds.has(b.compressCallId);
         if (present) {
             carried.add(`acp_summary_${b.blockId}`);
@@ -3430,6 +3476,13 @@ export function prepareCountTokens(
 ): Prepared {
     const sessionId = session.id;
     try {
+        // #9434 MINOR-1: a read-only preview must not answer over a broken identity
+        // model while the main lane refuses the same session. Gate ON + no store →
+        // refuse loudly, consistent with the lane (this guard makes the
+        // egressPlaneGateOn() reads below equivalent to the lane's plane-active).
+        if (egressPlaneGateOn() && getStore().egressOpLogStore() === null) {
+            throw new EgressStoreMissingError(egressStoreMissingMessage(sessionId, "count_tokens preview", getStore().sidecarDownReason()));
+        }
         // #8949: thread the egress-plane flag so an idless body mints NO id
         // ("" = no identity yet, the retired acp_flow placeholder's role)
         // instead of an h_ content hash; stampEgressRids below stamps it to
@@ -3465,10 +3518,14 @@ export function prepareCountTokens(
             protocol: "anthropic",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     } catch (err) {
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #9434 MINOR-1: the store-missing refusal is a hard fault too — propagate,
+        // never forward a preview computed over a broken identity model.
+        if (err instanceof EgressStoreMissingError) throw err;
         log("warn", `[${sessionId}] count_tokens prune failed, forwarding unchanged: ${String(err)}`);
         const fallback: AnthropicRequestBody = { ...parsed };
         delete (fallback as Record<string, unknown>).prompt_cache_key;
@@ -3482,6 +3539,7 @@ export function prepareCountTokens(
             protocol: "anthropic",
             stream: false,
             compressInjected: false,
+            flowSystem: "",
         };
     }
 }
@@ -3678,7 +3736,7 @@ export async function runNudgeDecision(args: {
  *  preflight could not fix it, so the proxy answers with a structured error
  *  instead of forwarding a guaranteed-400 payload (wasted quota + retry
  *  storms). */
-interface PreflightFailFast {
+export interface PreflightFailFast {
     failFast: true;
     status: number;
     message: string;
@@ -4229,6 +4287,10 @@ export async function preflightCompressIfNeeded(
     log: (level: string, msg: string) => void,
     instanceId: string,
     v1Meta?: Record<string, unknown>,
+    // #9338: this pass IS the same-request overflow refold (a server-side
+    // re-prepare driving a re-send after the upstream proved the payload does
+    // not fit). It may fold even when the one-shot gate below is spent.
+    isOverflowRefold = false,
 ): Promise<Prepared | PreflightFailFast> {
     const session = prepared.session;
     // #9103: an egress-ledger session skips the preflight fold gate entirely.
@@ -4247,6 +4309,14 @@ export async function preflightCompressIfNeeded(
     // fallback lanes, legacy installs) keep preflight unchanged. The latch is
     // session-level: a fallback-lane turn on an ALREADY-latched session still
     // skips (egress-lane-io), which is correct — the session is egress-on.
+    // #9568 ruling (2026-12-27): eg-mode over-window does NOT self-rescue.
+    // The skip stays UNCONDITIONAL — no bootstrap/overflow carve-out. An
+    // egress session that hits an upstream overflow gets the 400 passed
+    // through to the client (which owns its context); the refold hook's fold
+    // gate (handle.ts: compressionCount must grow) keeps that decline honest
+    // by blocking a nudge-only body change from re-sending. An eg-mode
+    // over-window self-heal would need a LEDGER-SUBSTRATE fold — the tracked
+    // #9103 follow-up above (filed as #9579), not this fix.
     if (session.metadata?.["egressAuthority"] === true && egressPlaneGateOn()) {
         if (!egressPreflightSkippedLogged.has(session.id)) {
             egressPreflightSkippedLogged.add(session.id);
@@ -4543,7 +4613,19 @@ export async function preflightCompressIfNeeded(
     const epochReplaced = epochConfirmPending(session);
     const compressionCommitted = !epochReplaced && (session.state.stats?.compressionCount ?? 0) > 0;
     const preflightSpent = (session.stats.preflightRuns ?? 0) > 0;
-    if (compressionCommitted || preflightSpent) {
+    // #9338: the same-request overflow refold may fold again despite the spent
+    // one-shot shot — the UPSTREAM just proved this payload does not fit (an
+    // in-band context-overflow frame on a 200 SSE stream, or the #1195 400/413
+    // refold), so forwarding it unchanged only re-burns the identical rejection.
+    // Bounded twice: the relay runs at most ONE refold per request, and a refold
+    // whose fold cannot shrink the body returns an unchanged Prepared (handle.ts
+    // → no re-send). Gated on proven upstream overflow evidence so an ordinary
+    // growth trigger can never use it.
+    const overflowRefoldBypass = isOverflowRefold && (statedWall > 0 || session.stats.lastInputTokensSource === "overflow-arm");
+    if (overflowRefoldBypass) {
+        log("warn", `[${session.id}] preflight one-shot fold gate bypassed for the in-request overflow refold (#9338): the upstream proved the wall (${statedWall > 0 ? `stated ${statedWall} tok` : `armed baseline ~${session.stats.lastInputTokens} tok`}) — folding below it before the refolded re-send`);
+    }
+    if ((compressionCommitted || preflightSpent) && !overflowRefoldBypass) {
         // dsh restart continuation (kill→respawn): the one-shot gate must not strand a
         // session whose payload provably overflows the effective window. A
         // kill→respawn restart can leave compressionCount>0 (the fold shot
@@ -5576,3 +5658,304 @@ export { getUnrecognizedPathStats, logDumpFailure, logUnrecognizedPath } from ".
 export { BILI_HOP_HEADER, parseLauncherModelWindows, anthropicBetaContextWindow, anthropicBetaMessageThreads, capRegistryWindowByStandard, expandedContextSuffixWindow } from "./server/context-window.js";
 export { BILI_TOOL_NAMES, isAudioOutputCall, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR, type OutputBudgetField } from "./server/side-request.js";
 export { countSystemAndToolsTokens, estimateInputTokens, estimateWireOverhead, clampOutputBudget, emergencyNudge, projectThinkingMass, type ThinkingMassInput } from "./server/budget.js";
+
+// ---------------------------------------------------------------------------
+// Passive compression — the system calls compress ITSELF.
+//
+// Previously the tier-1 nudge injected a directive into the main request and
+// waited for the model to call the compress tool (which ran applyCompression in
+// stream.ts). Now that the recommendation is correct and the injection timing
+// has arrived, the proxy generates the summary with a side-channel call to THIS
+// session's own model (reusing the main request's forward target + cached
+// prefix — no credentials, no external-summary) and commits the fold directly.
+// Zero dependency on external-summary.
+// ---------------------------------------------------------------------------
+
+const SUMMARY_MAX_TOKENS = 8_000;
+
+// recommend→plan→execute (passive): the plan stage. Stateless, so one instance
+// serves all folds. DefaultPlanStrategy applies #4348 to the candidate protected
+// refs and hands the executor the {ranges, protectedRefs} plan.
+const defaultPlanStrategy = new DefaultPlanStrategy();
+
+/** Side-channel summary call — same transport as runNudgeDecision (reuse the
+ *  main request's forward target / cached prefix / re-sign), but returns the
+ *  model's text verbatim (the summary) instead of parsing a decision JSON. */
+async function runSummaryCall(args: {
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    protocol: "anthropic" | "openai" | "google" | "responses";
+    sideBody: Record<string, unknown>;
+    session: Session;
+    log: (level: string, msg: string) => void;
+}): Promise<string | undefined> {
+    const { req, opts, protocol, sideBody, session, log } = args;
+    try {
+        const route = resolveUpstream(opts, req.url ?? "", req);
+        const target = buildForwardTarget(req, opts, route);
+        let url = target.upstreamUrl;
+        if (protocol === "google" && url.includes(":streamGenerateContent")) {
+            url = url.replace(":streamGenerateContent", ":generateContent");
+        }
+        const bodyStr = JSON.stringify(sideBody);
+        const headers: Record<string, string> = { "content-type": "application/json", ...target.headers };
+        const resignCtx = inboundResignCredential(req.headers, opts, target.upstreamUrl);
+        if (resignCtx !== undefined) {
+            try {
+                resignApig(headers, resignCtx, "POST", target.upstreamUrl, bodyStr, findRoute(opts.routes, target.upstreamUrl));
+            } catch (err) {
+                log("warn", `[acp-passive] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
+            }
+        }
+        // No artificial timeout cap: the summary is a side call to this session's
+        // own model — its latency IS the model's generation time, so a tight wall-clock
+        // cap would only truncate legitimately slow summaries. fetchWithTimeout still
+        // arms its standard idle watchdog (stuck-stream protection) via the default budget.
+        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) });
+        try {
+            if (!response.ok) {
+                log("warn", `[acp-passive] session=${session.id} summary call HTTP ${response.status}`);
+                return undefined;
+            }
+            const text = await response.text();
+            let json: Record<string, unknown> | null = null;
+            try {
+                json = JSON.parse(text) as Record<string, unknown>;
+            } catch {
+                json = null;
+            }
+            const content = json !== null ? extractDecisionText(protocol, json) : extractSummaryFromSse(protocol, text);
+            return content.trim() === "" ? undefined : content;
+        } finally {
+            clearTimer();
+        }
+    } catch (e) {
+        log("warn", `[acp-passive] session=${session.id} summary call failed: ${String(e)}`);
+        return undefined;
+    }
+}
+
+/** recommend→plan→execute (passive): the SYSTEM decides and folds itself when
+ *  compress.passiveCompress is on. The selected span(s) — the live compressible
+ *  range(s) the decision resolved to — go through the PLAN stage
+ *  (DefaultPlanStrategy, which applies #4348 to the candidate protected refs),
+ *  then the PURE EXECUTOR (applyCompression) folds the plan's ranges against the
+ *  plan's protectedRefs and makes no protection decisions of its own. The summary
+ *  is generated by a side-channel call to THIS session's own model (reusing the
+ *  main request's forward target + cached prefix — no credentials, no
+ *  external-summary). The fold declaration mirrors the model-driven call in
+ *  stream.ts (egress fold view + effectiveConfig when egress-authority). */
+export async function runPassiveCompress(args: {
+    req: http.IncomingMessage;
+    opts: ProxyOptions;
+    protocol: "anthropic" | "openai" | "google" | "responses";
+    session: Session;
+    log: (level: string, msg: string) => void;
+    core: CompressionCore;
+    config: Config;
+    messages: CoreMessage[];
+    /** The selected span(s) to fold — the live compressible range(s) the decision
+     *  resolved to (recommend menu → decision). The plan converts these into the
+     *  concrete execution plan. */
+    candidates: CompressibleRange[];
+    /** Candidate protected refs from the recommender (nudge.protectedRanges.refs);
+     *  the plan applies #4348 to produce the effective protected set. */
+    candidateProtectedRefs: Set<string>;
+    /** The recommender's ProtectedRange[] (nudge.protectedRanges) — stamped on the
+     *  birthed blocks as the fold's EFFECTIVE exclusion plan (refs filtered through
+     *  plan.protectedRefs, post-#4348), the DB counterpart of the deletion ranges
+     *  so the {compress, exclude} plan is reconstructable (M4). */
+    candidateProtectedRanges?: ProtectedRange[];
+    topic?: string;
+    buildSideBody: (promptText: string, maxTokens: number) => Record<string, unknown> | undefined;
+}): Promise<{ ok: boolean; detail?: string }> {
+    const { req, opts, protocol, session, log, core, config, messages, candidates, candidateProtectedRefs, candidateProtectedRanges, topic, buildSideBody } = args;
+    // Pre-fold snapshots: block ids/summaries before the fold, for the net-benefit
+    // (#2748) and coverage-monotonicity (#3322) gates and the new-block detection
+    // (M1 content cache). Mirrors the model path (stream.ts beforeIds/beforeSummaries).
+    const beforeIds = new Set(session.state.blocks.map((b) => b.blockId));
+    const beforeSummaries = new Map(session.state.blocks.map((b) => [b.blockId, b.summary] as const));
+    // 1. PLAN — DefaultPlanStrategy applies #4348 to the candidate protected refs;
+    //    the plan's ranges are what the executor folds (recommend→plan→execute).
+    const plan = defaultPlanStrategy.plan({
+        candidates,
+        candidateProtectedRefs,
+        messages,
+        state: session.state,
+        config,
+    });
+    // #9800 F4: surface plan refusals — the passive path had no way to see that
+    // candidate ranges were dropped (harvest-stall shape, #5698): a stall with
+    // rejections is a pressure problem worth logging, not a mystery.
+    for (const { range, reason } of plan.rejected) {
+        log("info", [
+            "[acp-passive] plan refused range",
+            range.startRef + ".." + range.endRef,
+            "(" + reason + ")",
+        ].join(" "));
+    }
+    if (plan.ranges.length === 0) return { ok: false, detail: "plan produced no ranges" };
+    // 2. Summary — side-channel call to this session's own model, ONE per plan range
+    //    (the executor folds all of them in a single applyCompression call; today the
+    //    pass-through plan yields exactly one because the decision resolves to a
+    //    single live range, but the loop is general — m1).
+    const foldRanges: { startRef: string; endRef: string; summary: string; topic?: string }[] = [];
+    for (const rg of plan.ranges) {
+        const promptText = buildSummaryPrompt(rg.startRef, rg.endRef, topic);
+        const sideBody = buildSideBody(promptText, SUMMARY_MAX_TOKENS);
+        if (sideBody === undefined) return { ok: false, detail: "no summary side-body" };
+        const summary = await runSummaryCall({ req, opts, protocol, sideBody, session, log });
+        if (summary === undefined) return { ok: false, detail: "summary call returned nothing" };
+        foldRanges.push({ startRef: rg.startRef, endRef: rg.endRef, summary, ...(topic !== undefined ? { topic } : {}) });
+    }
+    const fold = foldRanges[0]!;
+    // 3. Finalize hooks (M2): image footer (#2748) + turn-separator scrub (#2627).
+    //    The kernel runs `finalize` inside applyCompression ONLY for an egress fold
+    //    with blocksCreated>0; non-egress / zero-block folds finalize host-side below
+    //    (and we must NOT re-run it when the hook already did — that would double the
+    //    #2748 footer). Mirrors stream.ts finalizeFoldState.
+    const applyImageFooter = (state: CompressionState) => {
+        const byRaw = state.messageRefs?.byRaw;
+        let messagesById: Map<string, CoreMessage> | undefined;
+        for (const b of state.blocks) {
+            if (beforeIds.has(b.blockId) || b.directMessageIds.length === 0) continue;
+            if (!messagesById) {
+                messagesById = new Map();
+                for (const message of messages) {
+                    if (!messagesById.has(message.id)) messagesById.set(message.id, message);
+                }
+            }
+            const notes: string[] = [];
+            for (const id of b.directMessageIds) {
+                const m = messagesById.get(id);
+                if (!m) continue;
+                notes.push(...imagePlaceholdersForSummary(m, byRaw?.[id]));
+            }
+            if (notes.length > 0) {
+                b.summary = `${b.summary}\n\n[folded images: ${notes.join(" ")} — decompress({ imageRef }) restores pixels]`;
+            }
+        }
+    };
+    const finalizeFoldState = (state: CompressionState) => {
+        applyImageFooter(state);
+        const scrubbed = scrubTurnSeparatorIds(state.blocks);
+        if (scrubbed > 0) log("info", `[acp-passive] scrubbed ${scrubbed} turn-separator id(s) from fold coverage (#2627)`);
+    };
+    // 4. EXECUTE — applyCompression is a PURE EXECUTOR: it folds the plan's ranges
+    //    against the plan's protectedRefs and makes no protection decisions itself.
+    const foldSrc = session.metadata.egressAuthority === true ? egressOpLogSource(session) : null;
+    // #9176/#9235: the per-turn reasoning-blank override lives on session.metadata
+    //    (not config), so it must be threaded into the fold-declaration config
+    //    explicitly — otherwise passive egress folds book blocks that retain
+    //    reasoning the host opted to blank (M3).
+    const foldReasoningBlank = session.metadata.reasoningBlank as
+        | { enabled?: boolean; threshold?: number; tail?: boolean }
+        | undefined;
+    const res = core.applyCompression({
+        ranges: foldRanges,
+        messages,
+        state: session.state,
+        config,
+        protectedMessageIds: plan.protectedRefs,
+        ...(foldSrc !== null && foldSrc.length > 0
+            ? {
+                fold: {
+                    view: foldSrc,
+                    config: {
+                        ...sessionEffectiveConfig(session, config),
+                        egressPlaneOn: true,
+                        ...(foldReasoningBlank !== undefined ? { reasoningBlank: foldReasoningBlank } : {}),
+                    },
+                    finalize: finalizeFoldState,
+                },
+            }
+            : {}),
+    });
+    const r = res.result;
+    if (r.blocksCreated === 0) {
+        log("info", `[acp-passive] session=${session.id} fold ${fold.startRef}-${fold.endRef} -> 0 blocks (${r.errors.join("; ") || r.warnings.join(" ") || "nothing left to fold"})`);
+        return { ok: false, detail: "no blocks created" };
+    }
+    // Finalize host-side whenever the kernel hook did NOT run (non-egress, or an
+    // egress fold that produced no blocks). applyImageFooter is a no-op when every
+    // block predates the fold, so this only re-establishes the #2627 scrub.
+    if (foldSrc === null || foldSrc.length === 0 || r.blocksCreated === 0) finalizeFoldState(res.state);
+    // #2748 net-benefit gate: refuse a zero/negative-net fold BEFORE commit — the
+    // assignment below rewrites the prefix cache, so a summary no smaller than the
+    // range it replaces must not be committed (it would GROW the context + re-pay
+    // the cache). Mirrors stream.ts.
+    let netDelta = 0;
+    let touchedBlocks = 0;
+    for (const b of res.state.blocks) {
+        const prev = beforeSummaries.get(b.blockId);
+        if (prev === undefined) { touchedBlocks += 1; netDelta += b.compressedTokens - defaultCountTokens(b.summary); }
+        else if (prev !== b.summary) { touchedBlocks += 1; netDelta += defaultCountTokens(prev) - defaultCountTokens(b.summary); }
+    }
+    if (touchedBlocks > 0 && netDelta <= 0) {
+        log("info", `[acp-passive] session=${session.id} fold ${fold.startRef}-${fold.endRef} REFUSED — no net shrink (net delta=${netDelta} tok across ${touchedBlocks} touched block(s)); state left uncommitted, prefix cache untouched (#2748)`);
+        return { ok: false, detail: "no net shrink" };
+    }
+    // #3322 coverage-monotonicity backstop: a committed fold must never leave a
+    // previously-covered message without ANY covering block (that grows the live
+    // view). Mirrors stream.ts.
+    {
+        const coveredAfter = new Set<string>();
+        for (const b of res.state.blocks) { if (!b.active) continue; for (const id of b.effectiveMessageIds) coveredAfter.add(id); }
+        const lostCoverage = new Set<string>();
+        for (const b of session.state.blocks) { if (!b.active) continue; for (const id of b.effectiveMessageIds) { if (!coveredAfter.has(id)) lostCoverage.add(id); } }
+        if (lostCoverage.size > 0) {
+            log("info", `[acp-passive] session=${session.id} fold ${fold.startRef}-${fold.endRef} REFUSED — coverage regression: ${lostCoverage.size} previously-folded message(s) would lose all covering block(s); committing grows the live view (#3322). State left uncommitted.`);
+            return { ok: false, detail: "coverage regression" };
+        }
+    }
+    // 5. Cache original content for the newly-created blocks (M1). Collected against
+    //    the SAME view the kernel folded against (`messages`); collecting against any
+    //    other view leaves the block's originals uncached and decompress silently
+    //    incomplete (#9659/#9526). Mirrors stream.ts:1819-1831.
+    {
+        const contentSource = messages;
+        for (const b of res.state.blocks) {
+            if (beforeIds.has(b.blockId)) continue;
+            const full = collectBlockContent(res.state, b, contentSource, { full: true });
+            const one = collectBlockContent(res.state, b, contentSource, { full: false });
+            if (full.count > 0 || one.count > 0) {
+                const sameView = one.text === full.text && one.count === full.count;
+                cacheBlockContent(session, b.blockId, {
+                    one: sameView ? null : { text: one.text, count: one.count },
+                    full: { text: full.text, count: full.count },
+                });
+            }
+        }
+    }
+    // 6. Commit. egress-authority: bookEgressCompressFold is the sole committer
+    //    (record-before-commit, #9725); otherwise commit the returned state.
+    //    M4: stamp the machine-readable outcome (#9570 compressResult) and the
+    //    fold's EFFECTIVE exclusion plan (excludedRanges = the recommender's
+    //    ProtectedRange[] with refs filtered through plan.protectedRefs, post-#4348)
+    //    so the DB reconstructs the full {compress, exclude} plan — the very ledger
+    //    feature #9797 built, which the passive path is its primary consumer of.
+    if (session.metadata.egressAuthority === true) {
+        const foldRecord = buildCompressResultRecord({
+            code: r.errors.length > 0 ? "partial" : "applied",
+            blocksCreated: r.blocksCreated,
+            tokensCompressed: r.tokensCompressed,
+        });
+        const excludedRanges: ProtectedRange[] = (candidateProtectedRanges ?? [])
+            .map((pr) => ({ ...pr, refs: (pr.refs ?? []).filter((ref) => plan.protectedRefs.has(ref)) }))
+            .filter((pr) => (pr.refs?.length ?? 0) > 0);
+        bookEgressCompressFold({
+            session,
+            foldSrc,
+            fold: res.fold,
+            receiptText: `[passive compress] folded ${fold.startRef}-${fold.endRef} into ${r.blocksCreated} block(s), ${r.tokensCompressed} token(s) reclaimed.`,
+            compressResult: foldRecord,
+            excludedRanges,
+            unbookedState: res.state,
+        });
+    } else {
+        session.state = res.state;
+    }
+    markDirty(session);
+    log("info", `[acp-passive] session=${session.id} folded ${fold.startRef}-${fold.endRef} -> ${r.blocksCreated} block(s), ${r.tokensCompressed} token(s) reclaimed`);
+    return { ok: true };
+}

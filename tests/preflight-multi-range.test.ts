@@ -94,7 +94,7 @@ function makeUpstream(usable: (idx: number) => boolean): { server: http.Server; 
 }
 
 function startProxy(upstreamPort: number, models: Record<string, { context: number }>): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     return startServer({
         port: 0,

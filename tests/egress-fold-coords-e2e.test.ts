@@ -2,7 +2,8 @@
  *
  *  The unit test (c6-egress-seq-authority) drives the seam directly; this file
  *  drives a live proxy the way a real pinned plugin host does: plane ON,
- *  wire-aligned host ids, and a REAL fold through the production plugin
+ *  server-issued rid identities (#8804 — host msgids no longer pin to rows),
+ *  and a REAL fold through the production plugin
  *  channel — the model answers turn 2 with a `compress` tool call, the host
  *  relays it to POST /__bili/plugin/tool, and the proxy (the single
  *  compression authority) executes it on the stamped cores. Then it checks
@@ -12,7 +13,7 @@
  *      space (system row = 0, first real message = 1) — the same space
  *      ledgerSeq always uses;
  *   2. the committed fold block carries the EXACT flow-space interval of
- *      what it covered (startSeq/endSeq = the covered messages' flow
+ *      what it covered (coveredRanges = the covered messages' flow-space rid
  *      numbers — pre-fix the covered ids never existed in the frozen
  *      unified-index table, so the coordinates degraded to [-1,-1]);
  *   3. when the plane flips OFF (rollback), unified ingest runs again and
@@ -136,10 +137,11 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         const r1 = await post({ model: MODEL, stream: false, max_tokens: 1024, messages: t1, biliMsgIds: ["c0", "c1", "c2", "c3"] });
         assert.equal(r1.status, 200, `turn 1 -> ${r1.status}: ${r1.body.slice(0, 200)}`);
         await settle();
-        // #8751: "" rows are server-side capture replies (recorded at generation
-        // time in every mode), not client conversation — exclude from the pinned-id set.
-        const v1 = live().filter((v) => v.msgid !== "egress-system" && v.msgid !== "");
-        assert.deepEqual(v1.map((v) => v.msgid), ["c0", "c1", "c2", "c3"], `the pinned ids are the flow (${v1.map((v) => v.msgid).join(",")})`);
+        // #8804: with the plane ON, rows are identified by their server rid, not a
+        // pinned host msgid (client rows now carry msgid=""). The client flow is the
+        // direction="req" non-system rows (server capture replies are direction="res");
+        // their identity — and the thing this test pins — is the rid, asserted below.
+        const v1 = live().filter((v) => v.direction === "req" && v.type !== "system");
         const sys = live().find((v) => v.msgid === "egress-system");
         assert.equal(sys?.rid, 0, `the system row is sentinel rid 0 (2026-11-29 re-cut: live and cold rebuild share one space) (got ${sys?.rid})`);
         assert.deepEqual(v1.map((v) => v.rid), [1, 2, 3, 4], `messages take rids dense from 1 (the system row is sentinel 0) (got ${v1.map((v) => v.rid).join(",")})`);
@@ -174,30 +176,38 @@ test("egress flow: a fold carries its EXACT flow-space coordinates through the r
         assert.equal(fold.status, 200, `plugin tool channel fold -> ${fold.status}: ${foldText.slice(0, 300)}`);
         await settle();
 
-        // The fold covered d0..d14 — whose rids are 5..19
-        // (system=1, c0..c3 = 2..5, d0 = m00006 = 6). The kernel attested exactly
-        // that interval onto the block when it executed the call on the
-        // stamped cores. Pre-fix the same fold landed [-1,-1] because
-        // those ids never existed in the frozen unified-index table.
-        // #8751: exclude server-side capture reply rows (msgid="") from the client-id set.
-        const v3 = live().filter((v) => v.msgid !== "egress-system" && v.msgid !== "");
-        const numOf = new Map(v3.map((v) => [v.msgid, v.rid]));
-        assert.equal(numOf.get("d0"), 6, `d0 holds rid 6 (got ${numOf.get("d0")})`);
-        assert.equal(numOf.get("d14"), 20, `d14 holds rid 20 (got ${numOf.get("d14")})`);
+        // The fold covered d0..d14 — whose rids are 6..20 (system=0, c0..c3 = 1..4,
+        // d0 = m00006 = 6). The kernel attested exactly that interval onto the block
+        // when it executed the call on the stamped cores. Pre-fix the same fold landed
+        // [-1,-1] because those ids never existed in the frozen unified-index table.
+        // #8804: client rows carry direction="req" (server capture replies are "res").
+        // The fold retires its covered span immediately, so after the fold the live
+        // client set is exactly c0..c3 (rids 1-4) + d15..d29 (rids 21-35): d0..d14
+        // (rids 6-20) are gone. This is the rid-space proof the fold retired exactly
+        // the d0..d14 interval the kernel attests below.
+        const v3 = live().filter((v) => v.direction === "req" && v.type !== "system");
+        assert.deepEqual(
+            v3.map((v) => v.rid),
+            [1, 2, 3, 4, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
+            `the fold retired exactly d0..d14 (rids 6-20), leaving c0..c3 (1-4) + d15..d29 (21-35) (got ${v3.map((v) => v.rid).join(",")})`,
+        );
 
-        // While the plane is ON the session's live authority is the kernel
-        // state itself (the unified-index projection is FROZEN — #7474 P2):
-        // the fold's block lives there, and the flow-space stamp is what the
-        // kernel used to attest its interval. Pre-fix the covered ids never
-        // existed in the frozen unified-index table, so no seq space was left
-        // on the block (startSeq/endSeq unset).
-        const kernelBlocks = (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; startSeq?: number; endSeq?: number; active: boolean; directMessageIds: string[] }>;
-        if (kernelBlocks.length === 0 || (kernelBlocks[0]?.startSeq ?? -1) < 1) {
-            console.log("FOLD-COORDS-DEBUG kernel blocks:", JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq, b.active, b.directMessageIds?.length])));
+        // While the plane is ON the session's live authority is the kernel state
+        // itself (the unified-index projection is FROZEN — #7474 P2): the fold's
+        // block lives there, and its coveredRanges are the flow-space (rid) interval
+        // the kernel attested. (startSeq/endSeq were retired 2026-12-22 in favor of
+        // coveredRanges; old persisted states read through the coveredRangesOf shim.)
+        const envelopeOf = (b: { coveredRanges?: Array<{ start: number; end: number }> }): [number, number] | null => {
+            const cr = b.coveredRanges ?? [];
+            return cr.length === 0 ? null : [Math.min(...cr.map((r) => r.start)), Math.max(...cr.map((r) => r.end))];
+        };
+        const kernelBlocks = (peekSession(SID)?.state?.blocks ?? []) as Array<{ blockId: string; coveredRanges?: Array<{ start: number; end: number }>; active: boolean; directMessageIds: string[] }>;
+        if (kernelBlocks.length === 0 || (envelopeOf(kernelBlocks[0] ?? {}) ?? [-1, -1])[0] < 1) {
+            console.log("FOLD-COORDS-DEBUG kernel blocks:", JSON.stringify(kernelBlocks.map((b) => [b.blockId, envelopeOf(b), b.active, b.directMessageIds?.length])));
         }
-        const kblk = kernelBlocks.find((b) => b.startSeq === 6 && b.endSeq === 20);
-        assert.ok(kblk, `the fold attested the EXACT flow-space interval of d0..d14 — [6,20] (kernel blocks: ${JSON.stringify(kernelBlocks.map((b) => [b.blockId, b.startSeq, b.endSeq]))})`);
-        console.log(`  ✓ plugin-channel fold attested flow-space interval [${kblk.startSeq},${kblk.endSeq}] over ${kblk.directMessageIds.length} direct messages`);
+        const kblk = kernelBlocks.find((b) => { const e = envelopeOf(b); return e !== null && e[0] === 6 && e[1] === 20; });
+        assert.ok(kblk, `the fold attested the EXACT flow-space interval of d0..d14 — [6,20] (kernel blocks: ${JSON.stringify(kernelBlocks.map((b) => [b.blockId, envelopeOf(b)]))})`);
+        console.log(`  ✓ plugin-channel fold attested flow-space interval [6,20] over ${kblk.directMessageIds.length} direct messages`);
 
         // ---- turn 3: the host resends the post-fold view (summary + tail) -
         // (the production interleave: the NEXT egress turn is what lands the

@@ -1,3 +1,5 @@
+import type { FoldDeltaResult } from "./compress.js";
+
 export type MessageRole = "user" | "assistant" | "system" | "tool";
 
 export type MessageContentType =
@@ -91,13 +93,6 @@ export interface CompressionBlock {
    *  distillation, consumed-by-parent) — those keep the legacy resurrection
    *  behavior. */
   expanded?: boolean;
-  /** Refold-in-place marker (#398): the block's content was restored into the
-   *  live context by an inline decompress, so its folded state is temporary.
-   *  compress() updates such a block IN PLACE (same id, replaced summary, flag
-   *  cleared) when a request spans its full content and every active ancestor
-   *  is likewise restored — instead of rejecting it as "already compressed".
-   *  Optional: old persisted states lack the field, which reads as false. */
-  restoredInline?: boolean;
   /** #5765 retire: the user marked this block retired — its summary is no
    *  longer injected into the resident view (prune skips its anchor) while its
    *  folded messages stay covered and decompress/search keep working. The
@@ -117,6 +112,15 @@ export interface CompressionBlock {
   compressCallId?: string;
   startRef?: string;
   endRef?: string;
+  /** #9883: the range the compress call REQUESTED (its args), preserved for
+   *  foreign-carrier identity matching (#2970) which keys on the requested
+   *  range. startRef/endRef record the ACTUAL covered frontier (integrity
+   *  withdrawal / auto-split can shrink it below the request); the requested
+   *  span stays here so a host-native carrier quoting its args still resolves
+   *  to this block. Optional: old persisted states lack it and fall back to
+   *  startRef/endRef (which for them still hold the requested range). */
+  requestedStartRef?: string;
+  requestedEndRef?: string;
   /** #9120: the block's coverage as MULTIPLE rid(seq) intervals (issue
    *  #9120: one compression call can cover several disjoint segments — the
    *  protected messages inside a fold range are holes, and a single span
@@ -287,9 +291,49 @@ export interface RulesConfig {
   maxRuleChars?: number;
 }
 
-export interface CompressionState {
+/**
+ * BARRIER — the CONSUMER side of compression state. Exactly the data the
+ * compression mechanism reads or writes; nothing else may cross into the pure
+ * core. Owner: the compression core (via compressPure). The producer side lives
+ * in CompressionProducerState; CompressionState is the union of both, and
+ * enterCompression/exitCompression (compress.ts) are the only sanctioned way
+ * across the barrier.
+ */
+export interface CompressionCoreView
+{
   blocks: CompressionBlock[];
   messageRefs: MessageRefMap;
+  /** Padded refs (mNNNNN) of HIDDEN orphan compress call/result messages — the
+   *  orphans beyond the keep-last-N window that hide-consumed removed from the
+   *  visible view this turn. Written every processTurn by the hide-compress-calls
+   *  node so boundary resolution can snap a range endpoint that lands on such a
+   *  hidden-but-intact artifact to its adjacent visible message instead of
+   *  dead-ending the whole range (#396). A drifted/dangling ref (#387) is NOT in
+   *  this set and keeps the clear "cannot be anchored" error. Optional for
+   *  pre-feature persisted states. */
+  hiddenOrphanRefs?: string[];
+  /** Padded refs (mNNNNN) proven UNREACHABLE (#2362): known in messageRefs but
+   *  backing no visible or folded message — the client rewrote or dropped those
+   *  messages (an edit reissues a new ref; a host-native compaction or bulk
+   *  history rewrite drops them outright), so no range citing them can ever
+   *  compress. Marked by applyCompression when a requested endpoint dangles;
+   *  a tombstone lifts automatically once the ref's message reappears in an
+   *  inbound view (processTurn / applyCompression). The refs themselves are
+   *  NEVER removed from messageRefs (Kernel Contract: ids are never re-issued).
+   *  Optional: pre-feature persisted states lack it. */
+  deadRefs?: string[];
+  nextBlockId: number;
+  nextRunId: number;
+}
+
+/**
+ * The PRODUCER side of compression state — everything compression never reads
+ * or writes: pressure accounting (nudge/stats), render latches, rules, ledger
+ * alignment, timestamps, turn-pass continuity. Lives OUTSIDE the barrier and may
+ * evolve freely; the compression core is blind to it by construction.
+ */
+export interface CompressionProducerState
+{
   /** First-render token count per message ref (mNNNNN). Written once when a
    *  message is first rendered, then read forever — stable across density
    *  recalibration so rendered <acp tokens> tags do not churn and bust the
@@ -313,15 +357,6 @@ export interface CompressionState {
    *  issued id is never re-issued with different content. Optional: defaults
    *  to 1 when absent on older persisted states. */
   nextRuleId?: number;
-  /** Padded refs (mNNNNN) of HIDDEN orphan compress call/result messages — the
-   *  orphans beyond the keep-last-N window that hide-consumed removed from the
-   *  visible view this turn. Written every processTurn by the hide-compress-calls
-   *  node so boundary resolution can snap a range endpoint that lands on such a
-   *  hidden-but-intact artifact to its adjacent visible message instead of
-   *  dead-ending the whole range (#396). A drifted/dangling ref (#387) is NOT in
-   *  this set and keeps the clear "cannot be anchored" error. Optional for
-   *  pre-feature persisted states. */
-  hiddenOrphanRefs?: string[];
   /** Persistent, MONOTONIC set of orphan compress-call ids permanently swept
    *  (#3769). An orphan (a failed compress call/result with no matching block)
    *  is only removed from the visible view when a REAL fold gives a cache-safe
@@ -407,20 +442,10 @@ export interface CompressionState {
   viewLatches?: Record<string, ViewLatchEntry>;
   /** #3939 ⑤: digest of the transform-relevant config slices (absorb/
    *  message-filters). A config edit is a user action boundary — matching
-   *  ①'s fold/refold/user-action rule, the latch releases when the digest
+   *  ①'s fold/user-action rule, the latch releases when the digest
    *  changes so enabling a transform applies on the next turn (one rewrite
    *  riding the config change), never on a quiet turn. */
   viewLatchConfigDigest?: string;
-  /** Padded refs (mNNNNN) proven UNREACHABLE (#2362): known in messageRefs but
-   *  backing no visible or folded message — the client rewrote or dropped those
-   *  messages (an edit reissues a new ref; a host-native compaction or bulk
-   *  history rewrite drops them outright), so no range citing them can ever
-   *  compress. Marked by applyCompression when a requested endpoint dangles;
-   *  a tombstone lifts automatically once the ref's message reappears in an
-   *  inbound view (processTurn / applyCompression). The refs themselves are
-   *  NEVER removed from messageRefs (Kernel Contract: ids are never re-issued).
-   *  Optional: pre-feature persisted states lack it. */
-  deadRefs?: string[];
   /** #4313: first-sight wall-clock stamps per RAW message id (epoch ms).
    *  Written by the stamp-timestamps pipeline node on the turn each id is
    *  first seen (Date.now() once per id; hydrated/carrying ids record their
@@ -440,9 +465,15 @@ export interface CompressionState {
    * 0.0.95 semantics (renumber nothing), self-heals once written. Written
    * every processTurn. */
   lastPassIds?: string[];
-  nextBlockId: number;
-  nextRunId: number;
 }
+
+/**
+ * Full session compression state = consumer view (inside the barrier) +
+ * producer state (outside it). The split is structural, not behavioral: the
+ * runtime shape is identical to the pre-split interface. Compression consumes
+ * only CompressionCoreView; see compressPure / enterCompression / exitCompression.
+ */
+export interface CompressionState extends CompressionCoreView, CompressionProducerState {}
 
 export interface TierConfig {
   enabled: boolean;
@@ -643,16 +674,27 @@ export interface Config {
   preserveRecentMessages: number;
   preserveRecentTokens: number;
   modelContextLimit: number;
-  /** #8432: turn-aligned folding — fold boundaries align to user turns.
-   *  Every turn-anchor user message joins the soft-protected zone (ranges
-   *  never span it; the #3953 truncation is the apply-side backstop), and
-   *  mid-turn user appends ("steers" — messages the host injects while the
-   *  model is still working) are carved like protected exchanges: span-safe,
-   *  never folded, never a fold boundary. A user message over
-   *  TURN_ANCHOR_MAX_TOKENS stays foldable (protection cap: a pasted log
-   *  must not pin un-reclaimable context). Unset = byte-identical to the
-   *  pre-#8432 behavior. See turn-anchors.ts. */
+  /** #8432/#9753: turn-aligned folding — fold boundaries align to user turns.
+   *  Gates the turn classification (turn-anchors.ts) the "turn" strategy
+   *  (TurnStrategy) uses to group turns. Anchors and steers are NOT protected
+   *  or carved at the projection layer anymore (the old #8432 soft-zone +
+   *  steer-carve behavior was removed; turn alignment now lives entirely in
+   *  the recommendation layer). Unset = byte-identical to the pre-#8432
+   *  behavior. See turn-anchors.ts. */
   turnAligned?: boolean;
+  /** #9753: which recommendation strategy the compress node runs behind the
+   *  RecommendStrategy interface. "message-range" = the traditional
+   *  array-adjacency funnel (MessageRangeStrategy). "turn" = turn-aligned
+   *  folding (TurnStrategy): recommended spans are grouped by turn. Turn
+   *  anchors are NOT protected — each turn's user message FOLDS into that
+   *  turn's summary, so the summary is the only record of the turn's user
+   *  intent (only the FIRST user message stays on the wire, via the prune
+   *  first-user pin — not anchor protection). Spans are split at covered /
+   *  dead refs, so a range never straddles an already-compressed block. The
+   *  host turns this ON by default (src/config.ts kernelConfig); an explicit
+   *  `turnAligned: false` (or "message-range") falls back to
+   *  MessageRangeStrategy. Kernel default (unset) = MessageRangeStrategy. */
+  recommendStrategy?: "message-range" | "turn";
   /** #8153: denominator for the nudge percentage bands (usage, pressure,
    *  escalation) — the UNRESERVED window the host declares, while
    *  `modelContextLimit` may carry the output-headroom-reserved judging
@@ -745,6 +787,11 @@ export interface ProtectedRange {
   count: number;
   tokens: number;
   tools: string[];
+  /** exact ref ids of the protected messages in this group — the
+   *  operational form of the exclude plan. apply's carve consumes these (via
+   *  protectedMessageIds); the startRef..endRef span can bridge messages that
+   *  are NOT protected, so the plan carries precise refs, never the span. */
+  refs?: string[];
   /** Messages-array index of first message (see CompressibleRange.startIndex). */
   startIndex?: number;
   /** Messages-array index of last message. */
@@ -861,6 +908,13 @@ export interface ApplyCompressionResult {
      *  the exchange away like other zero-applied compress results (#4289). */
     noop?: true;
   };
+  /** #9635: the fold declaration — present when a fold was committed AND the
+   *  caller supplied the `fold` input (ledger view + fold config). The host's
+   *  fold booking consumes this instead of re-running the fold pipeline. The
+   *  kernel computes it over the ledger view; `state`/`result` above are
+   *  unaffected (block-creating state). Absent for no-op/rejected batches and
+   *  for callers that did not request a declaration. */
+  fold?: FoldDeltaResult;
 }
 
 export interface ProcessTurnResult {

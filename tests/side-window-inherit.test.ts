@@ -34,16 +34,23 @@ const MODEL = "claude-opus-5-5"; // 200K standard; models.dev advertises 1M
 const ONE_M = 1_000_000;
 const PARENT = "01a16993-6110-7152-a930-ed7e8b180820";
 
-function okSse(): string {
+function okSse(callId: string): string {
     return (
         `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "m1", role: "assistant", usage: { input_tokens: 1000 } } })}\n\n` +
         `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n` +
         `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } })}\n\n` +
         `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n` +
-        `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } })}\n\n` +
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: callId, name: "lookup", input: {} } })}\n\n` +
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 1 })}\n\n` +
+        `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 3 } })}\n\n` +
         `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`
     );
 }
+
+// The client outlives a proxy: the ledger keeps a session across tests, so each
+// later request under it must replay what that session already heard (#9633).
+const history = new Map<string, { role: string; content: unknown }[]>();
+let calls = 0;
 
 interface Rig {
     proxyPort: number;
@@ -57,14 +64,14 @@ async function startRig(modelContextLimit?: string): Promise<Rig> {
         req.resume();
         req.on("end", () => {
             res.writeHead(200, { "content-type": "text/event-stream" });
-            res.end(okSse());
+            res.end(okSse(`lookup-${++calls}`));
         });
     });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     _resetPluginStateForTest();
     // models.dev advertises the MAX tier — the same shape that gets capped at
@@ -114,13 +121,21 @@ async function closeRig(rig: Rig): Promise<void> {
 /** Sends one request under `sessionId` and returns the effective window the
  *  proxy budgeted for that session. */
 async function effectiveWindow(rig: Rig, sessionId: string, model = MODEL, headers: Record<string, string> = {}): Promise<number | undefined> {
+    const messages = history.get(sessionId) ?? [{ role: "user", content: "hi" }];
     const r = await fetch(url(rig), {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": sessionId, ...headers },
-        body: JSON.stringify({ model, max_tokens: 1024, stream: true, messages: [{ role: "user", content: "hi" }] }),
+        body: JSON.stringify({ model, max_tokens: 1024, stream: true, messages, tools: [{ name: "lookup", input_schema: { type: "object" } }] }),
     });
-    assert.equal(r.status, 200);
-    await r.text();
+    const stream = await r.text();
+    assert.equal(r.status, 200, stream);
+    const events = Array.from(stream.matchAll(/^data: (\{.*\})$/gm), ([, json]) => JSON.parse(json!));
+    const call = events.find((event) => event.content_block?.type === "tool_use")?.content_block;
+    assert.ok(call?.id, stream);
+    const text = events.map((event) => event.content_block?.text ?? event.delta?.text ?? "").join("");
+    messages.push({ role: "assistant", content: [{ type: "text", text }, call] });
+    messages.push({ role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "result" }] });
+    history.set(sessionId, messages);
     const limit = listSessions()[0]?.metadata.effectiveContextLimit;
     return typeof limit === "number" ? limit : undefined;
 }
@@ -164,7 +179,13 @@ test("e2e: the model gate holds at the parent — a child on another model is no
     const rig = await startRig();
     try {
         reportParent(PARENT, "claude-sonnet-4-5");
-        assert.equal(await effectiveWindow(rig, `${PARENT}:side:15b3f37086a59857`), 200_000, "stale window from a different model must not be inherited");
+        // Fresh client-minted child id (#9732): the egress ledger persists on
+        // disk across the file's tests and the inheritance test above booked
+        // rows under its snowflake — this first-turn child must probe a
+        // legitimate bootstrap against an empty ledger, not a retired
+        // full-history resend. The gate under test (model inequality) is
+        // unchanged; snowflake values are arbitrary per client convention.
+        assert.equal(await effectiveWindow(rig, `${PARENT}:side:0d2c4b6a8e1f7395`), 200_000, "stale window from a different model must not be inherited");
     } finally {
         await closeRig(rig);
     }

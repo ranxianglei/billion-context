@@ -52,7 +52,7 @@ async function summaryUpstream(): Promise<{ url: string; calls: () => number; cl
 }
 
 function latchedSession(name: string): Session {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     registry._resetForTest();
     const session = getSession(`issue6069-${name}-${Math.random().toString(36).slice(2)}`);
     session.metadata.foldEpochConfirmPending = true;
@@ -169,7 +169,7 @@ test("e2e #6069: history replaced under the same session id, then grown past the
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     registry._setForTest({});
     const proxy = await startServer({
         port: 0,

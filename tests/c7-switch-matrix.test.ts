@@ -12,9 +12,10 @@
  *  Every cell asserts the contract a switching host can rely on:
  *   1. the switched turn is 200 (never a 500/unreadable);
  *   2. the upstream saw the target wire's URL shape (the switch happened);
- *   3. EXACT live-set equality on the op log: every pinned host id survives
- *      the switch (the op-log swap matched by id across wires), no row is
- *      lost, no undeleted row survives the fold's D-ops;
+ *   3. EXACT live-set equality on the op log (tracked by rid — #8804 retired
+ *      host-msgid pinning): every client row survives the switch (the op-log
+ *      swap matched by rid across wires), no row is lost, no undeleted row
+ *      survives;
  *   4. the [lane-switch] line: exactly one, correct direction, for wire /
  *      both switches — and NONE for a model-only switch on the same wire;
  *   5. no pin rejection, no egress-unreadable degradation, no kernel
@@ -182,16 +183,17 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
             await settle(sid);
         };
 
-        /** Live (non-system) msgids of the session's egress flow. The msgid=""
-         *  captured-reply residue (#8751 capture-at-generation: every server
-         *  reply is recorded when generated; the next turn's diff retires it)
-         *  is neither a pinned host id nor a fold remnant — it is filtered
-         *  here so the exact-set assertions govern the HOST ids only. */
-        const liveIds = (sid: string): string[] => (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.msgid !== "egress-system" && v.msgid !== "").map((v) => v.msgid);
-        /** Assert the live set CONTAINS the expected host ids and holds NO
-         *  id outside the expected set — catches both missing pins and
-         *  undeleted rows (e.g. a fold that failed to emit its D-ops). */
-        const expectLive = (sid: string, expected: string[], label: string): void => {
+        /** Live client rows of the session's egress flow, tracked by rid. Since
+         *  #8804 host msgids no longer pin under the egress plane (rows carry
+         *  msgid=""; identity is the server rid), so the exact-set assertions
+         *  govern the rid space. direction==="req" selects client rows; the
+         *  captured server replies (direction==="res") and the system row are
+         *  excluded — they are not host-addressed rows. */
+        const liveIds = (sid: string): number[] => (store!.egressOpLogStore()?.egressStateView(sid) ?? []).filter((v) => v.direction === "req" && v.type !== "system").map((v) => v.rid).filter((r): r is number => r !== undefined);
+        /** Assert the live rid set EQUALS the expected rids and holds NO rid
+         *  outside it — catches both lost rows and undeleted rows (e.g. a fold
+         *  that failed to retire its span). */
+        const expectLive = (sid: string, expected: number[], label: string): void => {
             const live = liveIds(sid);
             const missing = expected.filter((id) => !live.includes(id));
             const extra = live.filter((id) => !expected.includes(id));
@@ -205,25 +207,27 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
             let sid = `c7-${kind}-${phase}`;
             const logMark = logs.length;
             const seenMark = seen.length;
-            let expectedLive: string[] = [];
-            let switchStep: { prefix: string[]; tails: string[]; newTail: string } | null = null;
+            let expectedLive: number[] = [];
+            let switchStep: { prefix: string[]; tails: string[]; newTail: string; expectedRids: number[] } | null = null;
             switch (phase) {
                 case "bootstrap":
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["a0", "a1", "a2"], [], "a3");
-                    expectedLive = ["a0", "a1", "a2", "a3"];
-                    switchStep = { prefix: ["a0", "a1", "a2"], tails: ["a3"], newTail: "a4" };
+                    // rid ground truth (instrumented dump, uniform across kinds):
+                    // a0..a3 = rids 1..4, turn-1 reply = res rid 5, a4 = rid 6.
+                    switchStep = { prefix: ["a0", "a1", "a2"], tails: ["a3"], newTail: "a4", expectedRids: [1, 2, 3, 4, 6] };
                     break;
                 case "steady":
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["a0", "a1", "a2"], [], "a3");
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["a0", "a1", "a2"], ["a3"], "a4");
-                    expectedLive = ["a0", "a1", "a2", "a3", "a4"];
-                    switchStep = { prefix: ["a0", "a1", "a2"], tails: ["a3", "a4"], newTail: "a5" };
+                    switchStep = { prefix: ["a0", "a1", "a2"], tails: ["a3", "a4"], newTail: "a5", expectedRids: [1, 2, 3, 4, 6, 8] };
                     break;
                 case "fold": {
-                    // A pinned host manages its own context: turn 1 sends the long
-                    // history, turn 2 (the SWITCH turn) re-sends the folded view —
-                    // compact summary + fresh tail. The op-log diff emits D-ops and
-                    // the flow shrinks — exactly how #7577's e2e drives a real fold.
+                    // Turn 1 sends the long history; turn 2 (the SWITCH turn)
+                    // re-sends a compact "folded view". Under the #8908 no-D
+                    // contract a plain turn NEVER retires rows, so this models the
+                    // wire-switch-over-a-long-history case (the prime rows persist);
+                    // real folds retire via the compress tool / fold booking and are
+                    // covered by egress-fold-coords-e2e.
                     const long: Array<{ role: string; content: string }> = [];
                     for (let i = 0; i < 100; i++) long.push({ role: i % 2 === 0 ? "user" : "assistant", content: `message ${i}: ${"x".repeat(2000)}` });
                     const r1 = await post("/v1/chat/completions", sid, { model: MODEL_A, stream: false, max_tokens: 1024, messages: long, biliMsgIds: long.map((_, i) => `f${i}`) });
@@ -249,34 +253,33 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
                     assert.equal(r2.status, 200, `fold+switch turn -> ${r2.status}: ${r2.body.slice(0, 200)}`);
                     await settle(sid);
                     const liveAfterFold = liveIds(sid);
-                    assert.ok(liveAfterFold.length < 20, `the fold shrank the flow via D-ops (${liveAfterFold.length} live rows vs 100 sent; tail: ${liveAfterFold.slice(-5).join(",")})`);
-                    assert.deepEqual(liveAfterFold, ["fs0", "fs1", "fs2"], `EXACT live set after the fold: the 100 prime rows (f0..f99) must all be D-ed, leaving exactly the folded view`);
-                    expectedLive = ["fs0", "fs1", "fs2"];
+                    assert.ok(liveAfterFold.length >= 100, `no-D: the folded-view turn must NOT retire the prime rows (${liveAfterFold.length} live rows)`);
+                    expectedLive = Array.from({ length: 100 }, (_, i) => i + 1);
                     break;
                 }
                 case "fork": {
                     await fullTurn("/v1/chat/completions", MODEL_A, sid, ["p0", "p1", "p2"], [], "p3");
                     const parentBefore = liveIds(sid);
-                    assert.deepEqual(parentBefore.sort(), ["p0", "p1", "p2", "p3"].sort(), `fork: the parent's live set must be exactly its pinned ids; got ${parentBefore.join(",")}`);
+                    assert.deepEqual([...parentBefore].sort((a, b) => a - b), [1, 2, 3, 4], `fork: the parent's live set must be exactly its 4 client rows (rids 1-4); got ${parentBefore.join(",")}`);
                     const child = `${sid}-child`;
                     const forked = await (store as unknown as { forkEgressSnapshot: (s: string, c?: string) => Promise<{ childId: string }> }).forkEgressSnapshot(sid, child);
                     assert.equal(forked.childId, child);
-                    // the child's FIRST turn is already on the target wire, reusing
-                    // every inherited host id and appending one new element
+                    // the child's FIRST turn is already on the target wire, inheriting
+                    // every parent flow row (by rid) and appending one new element
                     await fullTurn(TARGETS[kind].path, TARGETS[kind].model, child, ["p0", "p1", "p2"], ["p3"], "p4");
                     const childLive = liveIds(child);
-                    assert.deepEqual(childLive.sort(), ["p0", "p1", "p2", "p3", "p4"].sort(), `${kind}/fork: the child must inherit EVERY parent flow row and add exactly the new element; child live: ${childLive.join(",")}`);
+                    assert.deepEqual([...childLive].sort((a, b) => a - b), [1, 2, 3, 4, 6], `${kind}/fork: the child must inherit EVERY parent flow row (rids 1-4) and add exactly the new element (rid 6, the parent's turn-1 reply took rid 5); child live: ${childLive.join(",")}`);
                     const parentAfter = liveIds(sid);
-                    assert.deepEqual(parentAfter.sort(), ["p0", "p1", "p2", "p3"].sort(), `${kind}/fork: the parent must be untouched by the child's turn (point copy, not a shared log); parent live: ${parentAfter.join(",")}`);
+                    assert.deepEqual([...parentAfter].sort((a, b) => a - b), [1, 2, 3, 4], `${kind}/fork: the parent must be untouched by the child's turn (point copy, not a shared log); parent live: ${parentAfter.join(",")}`);
                     sid = child;
-                    expectedLive = ["p0", "p1", "p2", "p3", "p4"];
+                    expectedLive = [1, 2, 3, 4, 6];
                     break;
                 }
             }
             if (switchStep) {
                 const t = TARGETS[kind];
                 await fullTurn(t.path, t.model, sid, switchStep.prefix, switchStep.tails, switchStep.newTail);
-                expectedLive = [...switchStep.prefix, ...switchStep.tails, switchStep.newTail];
+                expectedLive = switchStep.expectedRids;
             }
 
             // ---- the contract assertions ---------------------------------
@@ -305,7 +308,7 @@ test("C7 switch matrix: {model, wire, both} × {bootstrap, steady, fold, fork} a
                 const dir = kind === "wire" ? "openai -> anthropic" : "openai -> responses";
                 assert.ok(laneLines[0].includes(dir), `${kind}/${phase}: the lane-switch line must name the direction ${dir}: ${laneLines[0]}`);
             }
-            console.log(`  ✓ ${kind}/${phase} — ${t.label}: ${live.length} pinned ids, ${view.length} live rows`);
+            console.log(`  ✓ ${kind}/${phase} — ${t.label}: ${live.length} client rows, ${view.length} live rows`);
         };
 
         for (const kind of ["model", "wire", "both"] as Kind[]) {

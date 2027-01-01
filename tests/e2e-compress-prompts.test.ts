@@ -30,7 +30,7 @@ function close(server: http.Server): Promise<void> {
 const DEFAULT_MARKER = "Compress by need, not by percentage";
 
 async function runProxyWithPrompts(routeCompress: ProxyOptions["routes"][string]): Promise<{ system: string | undefined; messages: { role: string }[] }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const captured: Captured[] = [];

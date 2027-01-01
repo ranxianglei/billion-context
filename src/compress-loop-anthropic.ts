@@ -49,6 +49,7 @@ import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
 import { COMPRESS_TOOL_NAME } from "./compress-tool.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
+import { recordCompressAttempt } from "./compress-result.js";
 import { executeAnthropicProxyTool, type RewriteCtx } from "./stream.js";
 
 interface Block {
@@ -125,6 +126,10 @@ export async function compressLoopAnthropicJson(
             const res = await withSessionLock(session, () => call.name === COMPRESS_TOOL_NAME
                 ? applyConfiguredCompression(call.input, ctx, call.id, options.signal)
                 : Promise.resolve(executeAnthropicProxyTool(call.name, call.input, ctx)));
+            // #9570: non-stream Anthropic loop lane — records here (bypasses
+            // the core dispatch chokepoint). Gated on the tool name: only the
+            // compress branch produces a compress verdict.
+            if (call.name === COMPRESS_TOOL_NAME) recordCompressAttempt(ctx.session, call.id, res);
             results.push(res.text);
         }
         const userTurn: Array<Record<string, unknown>> = proxyCalls.map((call, i) => ({ type: "tool_result", tool_use_id: call.id ?? "", content: results[i] }));

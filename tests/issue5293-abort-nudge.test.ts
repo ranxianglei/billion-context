@@ -156,7 +156,7 @@ test("#5293: esc-interrupted output is absorbed, not nudged, on the resume turn"
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
     const absorbCount = () => logLines.filter((l) => l.includes("aborted-turn growth absorbed")).length;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;

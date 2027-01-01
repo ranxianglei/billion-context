@@ -557,7 +557,7 @@ test("hasUnrecoverableMediaPayload pins only control-plane state and refless med
   );
 });
 
-test("assignRefs folds archivable and ref-based media like text; only refless media gets BLOCKED (#5620)", () => {
+test("assignRefs gives every message a numeric ref, including refless media; pinning is fold-time (#9575/#5620)", () => {
   const messages = [
     textMsg("a", "user", "alpha"),
     mediaUserMsg("img", "", { imageBase64: IMG_DATA }),
@@ -579,14 +579,13 @@ test("assignRefs folds archivable and ref-based media like text; only refless me
   const res = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 1,
-    isProtected: hasUnrecoverableMediaPayload,
   });
   assert.equal(res.map.byRaw["a"], "m00001");
   assert.equal(res.map.byRaw["img"], "m00002");
   assert.equal(res.map.byRaw["refimg"], "m00003", "#5620: citable");
   assert.equal(res.map.byRaw["file"], "m00004", "#5620: citable");
-  assert.equal(res.map.byRaw["mystery"], BLOCKED_REF);
-  assert.equal(res.map.byRaw["b"], "m00005");
+  assert.equal(res.map.byRaw["mystery"], "m00005", "refless media gets a ref (#9575); the never-fold pinning is enforced at fold time, not by a withheld ref");
+  assert.equal(res.map.byRaw["b"], "m00006");
 });
 
 test("assignRefs migrates a legacy BLOCKED ref to a fresh number when protection lifts", () => {
@@ -604,7 +603,6 @@ test("assignRefs migrates a legacy BLOCKED ref to a fresh number when protection
   const res = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 3,
-    isProtected: hasUnrecoverableMediaPayload,
   });
   assert.equal(res.map.byRaw["a"], "m00001");
   assert.equal(res.map.byRaw["img"], "m00003", "fresh number — never a reuse");

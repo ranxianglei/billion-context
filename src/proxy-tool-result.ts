@@ -46,6 +46,12 @@ export interface ProxyToolResult {
     // rides them as an ephemeral carrier message; plugin-lane hosts open the
     // local path named in the receipt text instead (string protocol).
     image?: { base64: string; mediaType: string };
+    // #9570: tokens the fold actually saved (the kernel's r.tokensCompressed)
+    // — the DB-side compress records (block-plane snapshot payload + the
+    // session_ext last-attempt record) read it off the result so the stored
+    // record matches the receipt's "~N tokens saved" without a text parse.
+    // Absent on refused results (a refused fold saves nothing).
+    tokensCompressed?: number;
 }
 
 export function toolOk(text: string): ProxyToolResult {
@@ -56,6 +62,8 @@ export function toolFail(text: string): ProxyToolResult {
     return { text, outcome: "failure" };
 }
 
-export function compressResult(text: string, outcome: CompressOutcomeKind, blocksCreated: number, reason?: string): ProxyToolResult {
-    return reason !== undefined ? { text, outcome, blocksCreated, reason } : { text, outcome, blocksCreated };
+export function compressResult(text: string, outcome: CompressOutcomeKind, blocksCreated: number, reason?: string, tokensCompressed?: number): ProxyToolResult {
+    const result: ProxyToolResult = reason !== undefined ? { text, outcome, blocksCreated, reason } : { text, outcome, blocksCreated };
+    if (tokensCompressed !== undefined) result.tokensCompressed = tokensCompressed;
+    return result;
 }

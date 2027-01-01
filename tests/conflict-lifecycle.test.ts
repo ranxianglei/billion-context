@@ -10,7 +10,7 @@ import type { Session } from "../src/session.ts";
 import { CONFLICT_ACTIVE_WINDOW_MS, clearConflictEvents, conflictEventsOf, formatConflictSection, recordConflict, splitConflictEvents, summarizeConflicts, type ConflictEvent } from "../src/conflict-watch.js";
 import { SessionStore, _setStoreForTest } from "../src/persist.js";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const DAY = 24 * 60 * 60 * 1000;
 

@@ -59,7 +59,7 @@ async function startHarness(head: string[], opts: { hold?: boolean; doneAfterMs?
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     const proxy = await startServer({

@@ -199,19 +199,20 @@ test("#5683: requireRecommendation ON + offered span BELOW the minCompressRange 
     assert.equal(ctx.session.state.blocks.length, 0, "nothing folded");
 });
 
-test("#5683: requireRecommendation ON + pure refold of an active block — NOT refused by the scope gate", () => {
+test("#5683: requireRecommendation ON + covered-span resubmit of an active block — NOT refused by the scope gate", () => {
     // Fold m1-m4 first (gates off), then re-point the offer away and re-submit
     // the SAME span: the covered messages never sit in fresh recommendation
     // lists, so the carve-out must let the call through to the kernel's own
-    // refold handling (whatever verdict THAT gives, it is not our receipt).
+    // covered-range handling (the idempotent no-op receipt — whatever verdict
+    // THAT gives, it is not our receipt).
     const ctx = freshCtx();
     const first = runApply(ctx, { content: [{ startId: "m00001", endId: "m00004", summary: SUM }] });
     assert.ok(first.startsWith("[Compressed"), `setup fold failed: ${first.slice(0, 160)}`);
     assert.ok(ctx.session.state.blocks.length > 0, "block exists after setup fold");
     setOffer(ctx, [offerRange("m00005", "m00007", 3)]);
     storeUnpromptedGate(ctx.session, { nudgeInjected: false, requireNudge: false, requireRecommendation: true });
-    const out = runApply(ctx, { content: [{ startId: "m00001", endId: "m00004", summary: SUM + "-REFOLD-UPDATE" }] });
-    assert.ok(!out.includes("out-of-bounds compression is disabled"), "scope gate must not fire on a refold:\n" + out);
+    const out = runApply(ctx, { content: [{ startId: "m00001", endId: "m00004", summary: SUM + "-RESUBMIT" }] });
+    assert.ok(!out.includes("out-of-bounds compression is disabled"), "scope gate must not fire on a covered resubmit:\n" + out);
     assert.ok(!ctx.logs.some((l) => l.includes("refused out-of-recommendation")), "no scope-gate refusal logged");
 });
 

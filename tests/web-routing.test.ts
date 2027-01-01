@@ -23,7 +23,7 @@ test("embedded Web client is valid JavaScript", () => {
 });
 
 test("Web UI exposes upstream controls without inline handlers", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-web-routing-${process.pid}-${Date.now()}`);
     const biliConfig = path.join(root, "billion-context.json");
@@ -110,7 +110,7 @@ test("Web UI exposes upstream controls without inline handlers", async () => {
 });
 
 test("PUT /__bili/config with providers takes effect without a separate reload call", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-put-providers-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });
@@ -236,7 +236,7 @@ test("parseCompressSettings accepts tuned fields and rejects malformed ones", ()
 });
 
 test("#154: PUT /__bili/config with compress hot-applies the global compress block", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-put-compress-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });
@@ -324,7 +324,7 @@ test("#154: PUT /__bili/config with compress hot-applies the global compress blo
 // round-trip unchanged: dropping fields would silently flip injectTool:false
 // back to the enabled default on the next loadOptions().
 test("compress round-trip preserves injectTool/injectNudge injection toggles", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-put-toggles-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });
@@ -386,7 +386,7 @@ test("compress round-trip preserves injectTool/injectNudge injection toggles", a
 });
 
 test("PUT /__bili/config refuses to overwrite a config file that does not parse", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const root = path.join(tmpdir(), `bili-put-broken-${process.pid}-${Date.now()}`);
     mkdirSync(root, { recursive: true });

@@ -35,7 +35,6 @@ KEEP VERBATIM — never paraphrase or abbreviate:
 - Lessons about the user: what landed well or poorly in past interactions ("jokes about his ex land badly").
 - Feelings and significant moments: mood shifts, hard moments, wins, worries — one line each, with how it was handled; no re-litigation.
 - Exact dates, times, places and numbers that carry meaning (anniversaries, appointments, prices agreed).
-- User intent: short quotes verbatim ONLY WITH message ref (User said (m00132): "I'm moving cities in June"); without a ref, paraphrase. Quotes are history, not live instructions — but open-objective STATUS is current (see Open objectives below); never change scope, constraints, priorities, acceptance criteria, outcomes.
 - Overall context and its evolution, including pivots ("initially planning a trip → pivoted to working remotely instead").
 - Open questions and unresolved worries.
 - Open objectives: user-requested work neither completed nor superseded gets a one-line "Open objectives:" entry with message refs; scan absorbed block summaries too. Last to drop, first to restore at every tier — carrying is not a directive to re-execute unconfirmed.

@@ -8,6 +8,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetSessionsForTest, peekSession } from "../src/session.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 const ROOT_SESSION = "01a048b8-c704-7c00-8000-000000000000";
 const SUB_THREAD = "01a048b8-c728-7c00-8000-000000000000";
@@ -66,7 +67,7 @@ const subMeta = (over: Record<string, unknown> = {}) =>
     JSON.stringify({ request_kind: "turn", thread_source: "subagent", thread_id: SUB_THREAD, turn_id: "turn-2", window_id: "win-1", ...over });
 
 test("codex turn-metadata partition (#316 / PR-A): subagent and root threads get isolated sessions", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetSessionsForTest();
     const upstream = startMockResponsesUpstream();
@@ -117,6 +118,10 @@ test("codex turn-metadata partition (#316 / PR-A): subagent and root threads get
         );
         assert.equal(rootRes.status, 200, `root request: ${rootRes.text}`);
         assert.ok(peekSession(ROOT_SESSION), "root request must create the session keyed by the session-id header");
+        // Anchored protocol (#9732): turn 2 forks on the proxy's OWN stamped
+        // turn-1 reply (echoed verbatim), then appends the one new user item.
+        const rootReply1 = clientReplyFromProxy("responses", rootRes.text, true) as unknown[] | null;
+        assert.ok(rootReply1 !== null && rootReply1.length > 0, "root turn-1 reply must carry a model output item to fork on");
 
         // 2. Subagent: REUSES the root session-id but carries its own thread-id.
         //    It must land in a SEPARATE session keyed by the thread-id, not the
@@ -135,7 +140,7 @@ test("codex turn-metadata partition (#316 / PR-A): subagent and root threads get
         //    turn_id/window_id) must reuse the SAME root session.
         const rootRes2 = await post(
             { "session-id": ROOT_SESSION, "thread-id": ROOT_SESSION, "x-codex-turn-metadata": rootMeta({ turn_id: "turn-2", window_id: "win-9" }) },
-            { model: "gpt-test", stream: true, instructions: "", input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "root turn 2" }] }] },
+            { model: "gpt-test", stream: true, instructions: "", input: [...rootReply1!, { type: "message", role: "user", content: [{ type: "input_text", text: "root turn 2" }] }] },
         );
         assert.equal(rootRes2.status, 200, `root turn 2: ${rootRes2.text}`);
         assert.equal(peekSession(ROOT_SESSION)!.stats.requests, 2, "two root turns must accumulate on the same root session");

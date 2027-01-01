@@ -102,7 +102,7 @@ type Harness = {
 };
 
 async function boot(): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     resetToolRingForTest();
     _resetPluginStateForTest();

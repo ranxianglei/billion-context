@@ -50,7 +50,7 @@ interface F4601 {
  *  rejects every real turn with close 1009 BEFORE any event — the gateway size verdict. */
 async function fixture(passthrough: boolean): Promise<F4601> {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bili-4601-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const turnFrames: string[] = [];
     const upstream = http.createServer((req, res) => { res.writeHead(404).end(); });

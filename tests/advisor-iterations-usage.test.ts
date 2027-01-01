@@ -57,7 +57,7 @@ function sinkRes(): import("node:http").ServerResponse {
     return { write: () => true, end() {}, once() {}, destroyed: false, writableEnded: false } as unknown as import("node:http").ServerResponse;
 }
 
-beforeEach(() => _setStoreForTest(new SessionStore({ enabled: false })));
+beforeEach(() => _setStoreForTest(new SessionStore({ enabled: true })));
 
 test("plugin lane: an advisor reply sets the context to the last executor call, and bills the sum", async () => {
     const s = makeSession("advisor-plugin");
@@ -78,7 +78,7 @@ test("plugin lane: a one-call reply is unchanged", async () => {
 test("proxy loop: an advisor reply sets the context to the last executor call", async () => {
     const body = { model: "claude", messages: [], stream: true, max_tokens: 10 };
     const ctx = { core: createCore(), config: { modelContextLimit: 400000 } as Config, messages: [] as CoreMessage[], session: makeSession("advisor-loop"), log: () => {} };
-    for await (const _ of runCompressLoop(streamOf([start, delta(ADVISOR_USAGE), stop]), ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body), buildCompressSystemPrompt())) { /* drain */ }
+    for await (const _ of runCompressLoop(streamOf([start, delta(ADVISOR_USAGE), stop]), ctx, body, { url: "http://mock", headers: {} }, createAnthropicAdapter(body))) { /* drain */ }
     assert.equal(ctx.session.stats.lastInputTokens, LAST_CALL_CONTEXT);
     assert.equal(ctx.session.stats.inputTokens, BILLED);
 });

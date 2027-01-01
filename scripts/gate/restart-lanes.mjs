@@ -64,7 +64,8 @@
 //
 // Env: TGZ, REPO, WORKDIR, MODEL1_BASE_URL, MODEL1_MODEL, MODEL1_API_KEY,
 //      GATE_AGENTS (default "dsh,pi"), GATE_SKIP=r, GATE_TURN_TIMEOUT_MS,
-//      GATE_R_CORPUS_TOKENS (default 80000), GATE_R_WINDOW (default 16384),
+//      GATE_R_CORPUS_TOKENS (default 80000), GATE_R_WINDOW (default 16384 —
+//      the base window; dsh/claude are widened to 32768 by restart-window.mjs, #9328),
 //      GATE_R_CAP_RATIO (default 0.4)
 
 import { spawn, spawnSync } from "node:child_process";
@@ -73,6 +74,8 @@ import net from "node:net";
 import path from "node:path";
 import { buildCorpus, CODEWORDS, gateRolloutCfg } from "./plugin-lanes.mjs";
 import { logFirstMatch, logMatches, logUnknownTools, readJsonl } from "./bounded-read.mjs";
+import { claudeLaneIdentity } from "./claude-identity.mjs";
+import { smallWindowForAgent } from "./restart-window.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const WORK = process.env.RESTART_LANES_WORK || path.join(process.env.WORKDIR || process.cwd(), "restart-lanes");
@@ -101,7 +104,12 @@ const BIG_WINDOW = Number(process.env.GATE_BIG_WINDOW || 262144);
 //      saving (~6.5–11.8k tokens) below required reduction (~13.4–19.4k)”.
 //      Feasibility requires eff-window ≥ payload − maxFoldable ≈ 9.1k
 //      tokens ⇒ wall ≥ ~12.1k (4096 reserved); 16384 is the smallest
-//      safe value and matches the local gate convention (#2383 regime).
+//      safe value and matches the local gate convention (#2383 regime) —
+//      PROVIDED the agent's unfloorable payload (fixed scaffolding: system
+//      prompt + tool defs) fits under the wall. dsh and claude's do not
+//      (#9328: dsh's post-fold floor measured 17583 tok at the 16384 wall;
+//      Lane P lesson for claude), so restart-window.mjs widens those two;
+//      16384 remains the default for the rest (pi).
 //   2. TRIGGER — still far below the raw corpus fiber (~35k tokens), so
 //      every small-window turn folds before forwarding instead of
 //      overflowing upstream.
@@ -312,6 +320,7 @@ async function runLane(agent) {
 
   // -- host recipes (same shapes as plugin-lanes RECIPES dsh/pi) ------------
   let ctxEnv;
+  let claudeIdentity = null; // #9353: claude lane only — one identity per lane run (wire header + first-turn --session-id)
   let claudeSetWindow = null; // claude lane only: bili-side window flip + proxy restart
   let claudeProxyHandle = null; // runLane-scope mirror so teardown can reap it
   if (agent === "dsh") {
@@ -354,12 +363,19 @@ async function runLane(agent) {
     const proxyPort = await freePort();
     const cfgDir = path.join(laneDir, "claude-cfg");
     fs.mkdirSync(cfgDir, { recursive: true });
+    // #9353 (lane-R mirror of the lane-P claude fix): 2.0.76 predates the
+    // native x-claude-code-session-id header and the egress plane (DEFAULT-ON)
+    // rejects identity-less requests (#309) — without this every lane-R claude
+    // request 400s before the first fold. Same injection as plugin-lanes: one
+    // UUID per lane run, carried on every request via the settings.json env.
+    claudeIdentity = claudeLaneIdentity();
     fs.writeFileSync(path.join(cfgDir, "settings.json"), JSON.stringify({
       env: {
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${proxyPort}/bili/${recUrl}`,
         ANTHROPIC_API_KEY: "gate-local",
         ANTHROPIC_AUTH_TOKEN: "gate-local",
         DISABLE_AUTO_COMPACT: "1", // bili does the folding, not the client
+        ANTHROPIC_CUSTOM_HEADERS: claudeIdentity.customHeaders,
       },
     }, null, 2));
     ctxEnv = { ...baseEnv, CLAUDE_CONFIG_DIR: cfgDir };
@@ -437,7 +453,12 @@ async function runLane(agent) {
     } else if (agent === "claude") {
       bin = "claude";
       args = ["-p"];
-      if (claudeTurns > 0) args.push("--continue"); // first turn starts the session
+      // #9353: the first turn mints the session identity (--session-id names
+      // the transcript with the same UUID the wire header carries); later
+      // turns resume. 2.0.76 rejects a duplicate --session-id ("Session ID
+      // ... is already in use", exit 1), so only the first turn ever passes it.
+      if (claudeTurns === 0) args.push("--session-id", claudeIdentity.sessionId);
+      else args.push("--continue");
       args.push(prompt);
       claudeTurns++;
       // claude small-window preflight runs a multi-stage distillation
@@ -467,7 +488,15 @@ async function runLane(agent) {
     const wantsContent = opts.expectContent !== false;
     if (r.status === 0 && wantsContent && !String(parsed.final || "").trim()) {
       console.log(`EVIDENCE [${agent}] ${tag}: empty reply despite exit 0 — retrying once`);
-      r = sh(bin, args, { cwd: path.join(laneDir, "work"), env: ctxEnv, timeout: opts.timeout ?? TMO });
+      // #9353: claude's first turn mints the identity via --session-id, and
+      // 2.0.76 exits 1 on a duplicate ("Session ID ... is already in use") —
+      // re-passing the same args would silently break this safety net for
+      // exactly the failure mode it exists for. Attempt 1 exited 0, so the
+      // transcript exists: resume with --continue instead.
+      const retryArgs = agent === "claude" && args.includes("--session-id")
+        ? ["-p", "--continue", args[args.length - 1]]
+        : args;
+      r = sh(bin, retryArgs, { cwd: path.join(laneDir, "work"), env: ctxEnv, timeout: opts.timeout ?? TMO });
       parsed = agent === "dsh" ? parseEvents(r.stdout) : { sid: null, final: r.stdout };
     }
     if (parsed.sid) sid.v = parsed.sid;
@@ -526,11 +555,15 @@ async function runLane(agent) {
     fs.writeFileSync(path.join(laneDir, "turn-t2.txt"), t2.out || "");
     record(agent, "S07 recalled pre-fold (fixture alive)", MARK_RE(6).test(t2.out), `"${t2.out.trim().slice(0, 80)}"`);
 
-    await setHostWindow(agent === "claude" ? 32768 : R_WINDOW);
-    // claude uses a wider small window: its unfoldable floor sits near the
-    // wall (Lane P lesson — a knife-edge window deterministically hits
-    // “maximum possible saving below required reduction”); 32768 still
-    // forces the fold on the ~35k-token raw fiber.
+    await setHostWindow(smallWindowForAgent(agent, R_WINDOW));
+    // dsh + claude use the wide small window (policy: restart-window.mjs):
+    // their unfoldable floors sit at/above the 16384 wall — dsh's post-fold
+    // floor measured 17583 tok while every upstream response was a 200
+    // (#9328: the dsh client then classified the restart-continuation turn
+    // CONTEXT_WINDOW_EXCEEDED on a healthy restart), and claude's
+    // knife-edge window deterministically hits “maximum possible saving
+    // below required reduction” (Lane P lesson). 32768 still forces the
+    // fold on the ~35k-token raw fiber.
     let mark3 = lineCount();
     let t3 = await turn("Reply with the single word DONE.", "t3", { expectContent: false });
     // The client's proactive overflow fold is estimated-tokens based and can

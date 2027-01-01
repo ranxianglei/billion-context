@@ -524,7 +524,7 @@ type NameCall = { conversationId: string; name: string };
 
 type MockAttributionCall = { agent: string; state: string; refusals: number; since: number; error?: string; endpoint?: string };
 
-function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): (req: http.IncomingMessage, res: http.ServerResponse) => void {
+function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void, manifestHeaders?: Record<string, unknown>): (req: http.IncomingMessage, res: http.ServerResponse) => void {
     const manifestTools: MockTool[] = [
         {
             name: "compress",
@@ -553,13 +553,13 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
             // across the boundary where another world takes ownership.
             if (holdManifest === undefined) {
                 res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ version: "0.1.119", tools: { anthropic: manifestTools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) } }));
+                res.end(JSON.stringify({ version: "0.1.119", tools: { anthropic: manifestTools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) }, ...(manifestHeaders !== undefined ? { headers: manifestHeaders } : {}) }));
                 return;
             }
             void (async () => {
                 await holdManifest();
                 res.writeHead(200, { "content-type": "application/json" });
-                res.end(JSON.stringify({ version: "0.1.119", tools: { anthropic: manifestTools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) } }));
+                res.end(JSON.stringify({ version: "0.1.119", tools: { anthropic: manifestTools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) }, ...(manifestHeaders !== undefined ? { headers: manifestHeaders } : {}) }));
             })();
             return;
         }
@@ -619,8 +619,8 @@ function mockBiliHandler(toolCalls: Array<{ conversationId: string; tool: string
     };
 }
 
-function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void): Promise<{ origin: string; close: () => void }> {
-    const server = http.createServer(mockBiliHandler(toolCalls, statusResponder, nameCalls, nameStatus, turnEnabled, attributionCalls, holdManifest));
+function startMockProxy(toolCalls: Array<{ conversationId: string; tool: string; args: unknown; nativeCaller?: boolean; toolCallId?: string }>, statusResponder?: (url: string) => unknown | undefined, nameCalls?: NameCall[], nameStatus?: number, turnEnabled?: boolean, attributionCalls?: MockAttributionCall[], holdManifest?: () => Promise<void> | void, manifestHeaders?: Record<string, unknown>): Promise<{ origin: string; close: () => void }> {
+    const server = http.createServer(mockBiliHandler(toolCalls, statusResponder, nameCalls, nameStatus, turnEnabled, attributionCalls, holdManifest, manifestHeaders));
     return new Promise((resolve) => {
         server.listen(0, "127.0.0.1", () => {
             const addr = server.address() as { port: number };
@@ -1445,6 +1445,60 @@ test("apply() runtime-info (#955): model services stamp model/window/max-output 
             assert.equal(headers?.["x-bili-plugin-model"], "qwen-ri");
             assert.equal(headers?.["x-bili-plugin-context-window"], "262144");
             assert.equal(headers?.["x-bili-plugin-max-output"], "32768");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("#9882: channel mode — the proxy advertises the compression channel: no local registration, identity + delegation stamp ride every request", async () => {
+    const proxy = await startMockProxy([], undefined, undefined, undefined, undefined, undefined, undefined, { compression: "x-bili-plugin-compression" });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-chan-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, BILI_PLUGIN_COMPRESSION_PROXY: "1" }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            apply(ctx);
+            ctx.setInitiator({ session: { id: "session-chan" } });
+            // The probe is async — poll until the identity stamp lands. The
+            // headersFor gate only opens once the verdict flips
+            // compressionChannel true, so this wait IS the probe-landing signal
+            // (and pins the High fix: gating on toolsReady alone stranded the
+            // session in the anonymous hermes wire lane).
+            await waitFor(() => _stateHeadersForTest()?.("http://example.test/v1/chat/completions")?.["x-bili-plugin"] === "dsh", "channel identity stamped");
+            assert.equal(ctx.registeredTools.length, 0, "channel mode registers no local tools — the wire injector serves them");
+            const headers = _stateHeadersForTest()?.("http://example.test/v1/chat/completions");
+            assert.equal(headers?.["x-bili-plugin"], "dsh");
+            assert.equal(headers?.["x-bili-plugin-conversation"], "session-chan");
+            assert.equal(headers?.["x-bili-plugin-compression"], "proxy");
+            assert.equal(_registerStateForTest().toolsReady, false, "channel mode never sets toolsReady (no local definitions)");
+            assert.equal(_registerStateForTest().compressionChannel, true, "channel verdict latched");
+        });
+    } finally {
+        proxy.close();
+        rmrf(home);
+        _resetRegisterForTest(undefined);
+    }
+});
+
+test("#9882: knob OFF — the escape hatch: the local toolset registers, identity rides, no delegation stamp, no probe", async () => {
+    const proxy = await startMockProxy([], undefined, undefined, undefined, undefined, undefined, undefined, { compression: "x-bili-plugin-compression" });
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-knoboff-"));
+    try {
+        await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: proxy.origin, BILI_PLUGIN_COMPRESSION_PROXY: "0" }, async () => {
+            _resetRegisterForTest(proxy.origin);
+            const ctx = mockCtx();
+            apply(ctx);
+            ctx.setInitiator({ session: { id: "session-knoboff" } });
+            await waitFor(() => ctx.registeredTools.length === 1, "legacy toolset registers");
+            await waitFor(() => _stateHeadersForTest()?.("http://example.test/v1/chat/completions")?.["x-bili-plugin-conversation"] === "session-knoboff", "legacy identity stamped");
+            const headers = _stateHeadersForTest()?.("http://example.test/v1/chat/completions");
+            assert.equal(headers?.["x-bili-plugin"], "dsh");
+            assert.equal(headers?.["x-bili-plugin-conversation"], "session-knoboff");
+            assert.equal(headers?.["x-bili-plugin-compression"], undefined, "knob OFF stamps no delegation header");
+            assert.equal(_registerStateForTest().compressionChannel, false, "knob OFF never probes the channel");
         });
     } finally {
         proxy.close();
@@ -2988,7 +3042,10 @@ test("#3578 transition contract: disposed-scope refusal lands on the REAL /__bil
             await once(srv, "listening");
             const port = (srv.address() as { port: number }).port;
             const origin = `http://127.0.0.1:${port}`;
-            await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: origin, XDG_STATE_HOME: stateHome }, async () => {
+            await withEnv({ DSH_HOME: home, BILLION_CONTEXT_PROXY: origin, XDG_STATE_HOME: stateHome, BILI_PLUGIN_COMPRESSION_PROXY: "0" }, async () => {
+                // #9882: knob OFF — this test pins the #3578 attribution seam
+                // via the legacy registration path; the channel default is
+                // pinned by the dedicated #9882 cases.
                 _resetRoutedForTest();
                 _resetRegisterForTest(origin);
                 _resetAttributionHealthForTest();

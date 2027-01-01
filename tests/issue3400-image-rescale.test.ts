@@ -337,7 +337,7 @@ test("executeReadOriginalImage: invalid / unknown / evicted refs fail cleanly", 
 // byte-exact and contains no synthetic note messages.
 test("persistence invariant: remembered session view keeps ORIGINAL image bytes while egress sends shrunken (#3400)", async () => {
     const fake = await startFakeUpstream("anthropic");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

@@ -57,7 +57,7 @@ async function withProxy(
     fs.writeFileSync(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: MODEL, context_window: CODEX_CONTEXT, max_context_window: 872_000 }] }));
     const previous = process.env.CODEX_HOME;
     process.env.CODEX_HOME = home;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = makeUpstream();
     upstream.listen(0, "127.0.0.1");
@@ -91,16 +91,19 @@ async function withProxy(
     return { proxyPort: (proxy.address() as { port: number }).port, upstreamPort };
 }
 
-async function drive(proxyPort: number, upstreamPort: number, session: string): Promise<void> {
+async function drive(proxyPort: number, upstreamPort: number, session: string, previousReply?: string): Promise<string> {
+    const messages = [{ role: "user", content: "hello" }];
+    if (previousReply) messages.push({ role: "assistant", content: previousReply }, { role: "user", content: "continue" });
     // No output-budget field, like codex's native Responses traffic: the
     // reservation falls back to the declared max output (128000).
     const r = await fetch(`http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": session, "user-agent": CODEX_UA },
-        body: JSON.stringify({ model: MODEL, stream: true, messages: [{ role: "user", content: "hello" }] }),
+        body: JSON.stringify({ model: MODEL, stream: true, messages }),
     });
-    assert.equal(r.status, 200, `request must succeed, got ${r.status}: ${await r.text().catch(() => "")}`);
-    await r.body?.cancel().catch(() => { /* drained */ });
+    const stream = await r.text();
+    assert.equal(r.status, 200, `request must succeed, got ${r.status}: ${stream}`);
+    return Array.from(stream.matchAll(/^data: (\{.*\})$/gm), ([, json]) => JSON.parse(json!).choices?.[0]?.delta?.content ?? "").join("");
 }
 
 test("codex live-table window is not reserved a second time: the wall stays at codex's own effective window", async (t) => {
@@ -124,11 +127,11 @@ test("a host with a codex-shaped UA is judged on its reported window, with the r
         return { window: metadata?.effectiveContextLimit, reserved: metadata?.reservedContextLimit };
     };
     recordPluginRuntimeInfo({ agent: "pi", model: MODEL, contextWindow: 600_000, conversationId: chat, source: "client-config", ts: 1 });
-    await drive(h.proxyPort, h.upstreamPort, chat);
+    const reply = await drive(h.proxyPort, h.upstreamPort, chat);
     const before = judged();
     assert.deepEqual(before, { window: 600_000, reserved: 472_000 }, "neither the configured 1M nor codex's own table outranks the report");
     _resetPluginStateForTest(); // a restarted proxy has no report, so its first pass clamps to codex's table
-    await drive(h.proxyPort, h.upstreamPort, chat);
+    await drive(h.proxyPort, h.upstreamPort, chat, reply);
     assert.deepEqual(judged(), before);
 });
 

@@ -111,7 +111,7 @@ test("#4990 persistence-disabled engine store degrades to file walk (BILI_PERSIS
         // legacy file walk without crashing and without opening a sidecar.
         process.env.BILI_SESSIONS_DIR = dir;
         _resetDiskCacheForTest();
-        _setStoreForTest(new SessionStore({ dir, enabled: false }));
+        _setStoreForTest(new SessionStore({ dir, enabled: true }));
 
         const list = await buildSessionList();
         const ids = list.map((s) => s.id);

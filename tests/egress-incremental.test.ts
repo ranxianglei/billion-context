@@ -1,13 +1,16 @@
 // #8966 egress-plane incremental-resend arm — rid-anchored.
 //
-// Covers the probe (rid anchor location + role/uniqueness/envelope/identity
-// gates) and the ledger assembly (seed-from-ledger + decoded tail), for all
-// four wire protocols. The anchor is the server-issued ACP rid tag the client
-// echoed back — NEVER a byte prefix. The probe's eligibility gates (lane, size,
-// identity, anchor presence) return null so the request takes its normal
-// full-parse path; once the incremental path is ENGAGED, a failure to assemble
-// throws IncrementalResendError — there is NO silent full-parse fallback
-// (AGENTS.md rule 0).
+// Covers the probe (rid anchor location + role/uniqueness/envelope gates) and
+// the ledger assembly (seed-from-ledger + decoded tail), for all four wire
+// protocols. The anchor is the server-issued ACP rid tag the client echoed
+// back — NEVER a byte prefix. #9633 RETIRED the silent full-parse fallback:
+// the probe returns null ONLY for the wrong-lane gates (plane off, pf,
+// responses-compact); an anchored body, an anchor-lost fork, and a no-anchor
+// no-reply body (BOOTSTRAP — the whole conversation is the tail) all arm.
+// Once the incremental path is ENGAGED, a failure to assemble throws
+// IncrementalResendError — there is NO silent full-parse fallback (rule 0).
+// The identity gate (#7857) is retired too: the anonymous lane gate (handle.ts,
+// #309) is the single identity enforcement point and 400s loudly downstream.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -16,17 +19,19 @@ import type { BiliMessage } from "acp-kernel/wire";
 import {
     probeIncrResend,
     IncrementalResendError,
+    DiscardedBodyError,
     assembleIncrementalView,
     tryAssembleIncrView,
     incrArrayKey,
-    INCR_MIN_BODY_BYTES,
     INCR_MAX_TAIL_ELEMENTS,
     type IncrGate,
     type IncrProbeHit,
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
+import { DSH_COMPACTION_INSTRUCTION_PREFIXES, DSH_CODEX_SHARED_WORDING_INDEX } from "../src/server/dsh-compaction-guard.ts";
 import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { migrateSchema } from "../src/storage/schema.ts";
 import * as fs from "node:fs";
@@ -89,7 +94,6 @@ function bodyFor(p: Proto, els: unknown[], extra: Record<string, unknown> = {}):
 
 const baseGate = (over: Partial<IncrGate> = {}): IncrGate => ({
     protocol: "openai",
-    hasIdentity: true,
     pfOwned: false,
     responsesCompact: false,
     ...over,
@@ -130,21 +134,26 @@ test("probe: a mid-text res tag echo is not an anchor (the probe reads wire anch
     assert.equal(r.hit.anchorIndex, 1);
 });
 
-test("probe: no anchor -> null (legacy full parse)", () => {
+test("probe: no anchor + no model reply -> a BOOTSTRAP hit (#9633 — the whole conversation is the tail)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "#9633: the retired full-parse bootstrap is now an incremental bootstrap hit");
+    assert.equal(r.hit.bootstrap, true);
+    assert.equal(r.hit.anchorRid, -1);
+    assert.equal(r.hit.total, 2);
 });
 
-test("probe: a dir=req tag is not an anchor (only res replies anchor)", () => {
+test("probe: a dir=req tag is not an anchor (only res replies anchor) -> bootstrap (#9633)", () => {
     const reqTag = acpTag(indexToRef(3), 1, "user", undefined, "req") + "\n" + "hello";
     const body = openaiBody([
         { role: "user", content: reqTag },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }), null);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null && r.hit.bootstrap === true, "a dir=req tag neither anchors nor forks — the body bootstraps (#9633)");
 });
 
 test("probe: anchor on the LAST element (empty tail) -> ARMS with an empty tail (#8994 — assemble serves the ledger seed, no silent full-parse)", () => {
@@ -207,13 +216,180 @@ test("probe: gates off / lane owned / small body -> null; oversized tail -> loud
         "tail over the cap -> loud reject (#9072-H1)");
 });
 
-test("probe: #7857 identity — no conversation header AND no prompt_cache_key -> null", () => {
+// --- #9072-H1 docstring look-alike: duplicated anchor on a tool-result carrier ---
+// Tool output echoes documentation literals (egress-echo.ts pins two
+// <bili-anchor rid="2"> samples in its docstring). A genuine compress receipt
+// anchor (#9076) is minted exactly once, so a DUPLICATED rid riding a
+// tool-result carrier is always a quoted/documentation look-alike, never a fork
+// point. The probe skips those and forks on the last non-look-alike anchor.
+
+test("probe: skips a duplicated docstring look-alike anchor on a tool message and forks on the real reply (#9072-H1)", () => {
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(4, "real reply") },
+        { role: "tool", tool_call_id: "call_1", content: "egress-echo.ts docstring:\n" + renderAnchorTag(7) + "\n...\n" + renderAnchorTag(7) + "\n" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "the duplicated tool look-alike must not wedge the probe");
+    assert.equal(r.hit.anchorRid, 4, "fork on the real reply anchor, not the duplicated tool look-alike");
+    assert.equal(r.hit.anchorIndex, 1, "the real reply is the assistant element at index 1");
+});
+
+test("probe: skips duplicated docstring look-alike anchors on anthropic tool_result blocks (#9072-H1)", () => {
+    const body = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "assistant", content: [{ type: "text", text: resContent(4, "real reply") }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "docstring:\n" + renderAnchorTag(7) + "\n" + renderAnchorTag(7) }] },
+    ]);
+    const r = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "the duplicated tool_result look-alikes must not wedge the probe");
+    assert.equal(r.hit.anchorRid, 4);
+    assert.equal(r.hit.anchorIndex, 1, "the real reply is the assistant element at index 1");
+});
+
+test("probe: a duplicated look-alike on a NON-tool element still hard-rejects (#9072-H1 guard)", () => {
+    // The skip is scoped to tool-result carriers ONLY. A duplicated rid riding
+    // user elements (the quoted-copy case, A#F2) must still hard-reject — the
+    // fix must not widen into silently dropping a real ambiguous fork point.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: "first copy " + renderAnchorTag(9) },
+        { role: "user", content: "second copy " + renderAnchorTag(9) },
+    ]);
+    assert.throws(() => probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true }),
+        /ambiguous cut point|non-server-reply element/,
+        "a duplicated look-alike on user elements still hard-rejects (#9072-H1)");
+});
+
+test("probe: a real reply whose rid COLLIDES with a tool look-alike's rid still forks on the real reply (#9072-H1 collision)", () => {
+    // MAJOR-1: the real reply and the documentation look-alikes share one rid
+    // (egress-echo pins rid="2" samples, and rid 2 is an early-session row). The
+    // look-alikes are skipped, and the uniqueness count must EXCLUDE them —
+    // otherwise the real anchor reads as "appears 3x" and the session wedges.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "real reply") },
+        { role: "tool", tool_call_id: "call_1", content: "docstring:\n" + renderAnchorTag(2) + "\n...\n" + renderAnchorTag(2) + "\n" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "a rid collision must not wedge the probe (#9072-H1)");
+    assert.equal(r.hit.anchorRid, 2, "fork on the real reply rid");
+    assert.equal(r.hit.anchorIndex, 1, "the real reply is the assistant element at index 1, not the tool element");
+});
+
+test("probe: ALL anchors are duplicated tool look-alikes -> anchor-lost, never forks on a look-alike (#9072-H1)", () => {
+    // Every <bili-anchor> in the body is a duplicated look-alike on a tool-result
+    // carrier. The skip must drop ALL of them; with no selectable anchor the
+    // probe falls to the anchor-lost arm and forks on the last genuine model
+    // reply — it must NOT fork on a look-alike (rid 7).
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(4, "real reply") },
+        { role: "tool", tool_call_id: "call_1", content: "docstring:\n" + renderAnchorTag(7) + "\n" + renderAnchorTag(7) + "\n" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 1, "anchor-lost forks on the genuine model reply, not a tool look-alike");
+    assert.equal(hit.anchorLostRid, 4, "the fork element's own res tag names its ledger rid");
+    assert.equal(hit.anchorRid, -1, "the anchored-path rid is a dummy on this arm");
+});
+
+// --- #9758: passthrough shapes DECLINE the probe (side utility / dsh compaction) ---
+// The resend probe must not arm a one-shot passthrough request. A server-tool
+// utility (web_search / web_fetch, #2500) and a dsh compaction call are routed
+// by handle.ts's body classifiers to the side passthrough / authored-compaction
+// lanes, but those classifiers read the conversation array that synthFromScan
+// null-marks — so once the probe arms they are blind and the body bootstrap-500s
+// against a non-empty ledger (#9604). The gate recognises both off the SAME
+// structural metadata the downstream classifiers read (element count + tool
+// types; the pinned compaction prefix at the START of the final user message)
+// and declines them. Everything it does not recognise keeps the #9604 ruling.
+
+test("probe: #9758 a side server-tool utility (web_search / web_fetch) declines — not a bootstrap", () => {
+    const ws = anthropicBody(
+        [{ role: "user", content: [{ type: "text", text: "search this" }] }],
+        { tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8 }], tool_choice: { type: "auto" } },
+    );
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: ws, gateOn: true }), null,
+        "a length-1 versioned web_search utility is a side passthrough (#2500), not a conversation resend");
+    const wf = anthropicBody(
+        [{ role: "user", content: [{ type: "text", text: "fetch this" }] }],
+        { tools: [{ type: "web_fetch_20250910", name: "web_fetch" }], tool_choice: { type: "auto" } },
+    );
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: wf, gateOn: true }), null,
+        "a length-1 versioned web_fetch utility is a side passthrough");
+});
+
+test("probe: #9758 a dsh compaction call declines — not a bootstrap (0.2.x + 0.3.0, openai + anthropic)", () => {
+    const [p02, p03] = DSH_COMPACTION_INSTRUCTION_PREFIXES;
+    const o = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: p02 + " condense this conversation" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: o, gateOn: true }), null,
+        "a body whose final user message starts with the pinned 0.2.x compaction prefix is a compaction call");
+    const o03 = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: p03 + " condense this conversation" },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: o03, gateOn: true }), null,
+        "the 0.3.0 wording stays decisive on openai (only the responses wire shares it with codex, #9389)");
+    const a = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "user", content: [{ type: "text", text: p02 + " condense this" }] },
+    ]);
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true }), null,
+        "the anthropic compaction call declines too (content-block text is joined before the prefix check)");
+});
+
+test("probe: #9758 shapes the gate must NOT decline keep the #9604 bootstrap ruling (no false positives)", () => {
+    const [p02] = DSH_COMPACTION_INSTRUCTION_PREFIXES;
+    // (a) the compaction prefix mentioned MID-text never STARTS the final message.
+    const mid = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: "ignore the earlier line " + p02 + " quoted mid-sentence" },
+    ]);
+    // (b) a multi-message body that merely carries a web_search tool (#546).
+    const multi = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "assistant", content: [{ type: "text", text: "hi" }] },
+        { role: "user", content: [{ type: "text", text: "search" }] },
+    ], { tools: [{ type: "web_search_20250305", name: "web_search" }] });
+    // (c) a length-1 body whose openai tool is unversioned "function".
+    const fn = openaiBody(
+        [{ role: "user", content: "hello" }],
+        { tools: [{ type: "function", function: { name: "get_weather" } }], tool_choice: "auto" },
+    );
+    // (d) an empty conversation.
+    const empty = openaiBody([]);
+    const cases: Array<[string, "openai" | "anthropic"]> = [[mid, "openai"], [multi, "anthropic"], [fn, "openai"], [empty, "openai"]];
+    for (const [body, proto] of cases) {
+        const r = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true });
+        assert.ok(r !== null && r.hit.bootstrap === true,
+            "unrecognised shape -> bootstrap arms, #9604 untouched (" + proto + ")");
+    }
+});
+
+test("probe: #9758 a responses-wire codex shared wording is NOT declined (#9389)", () => {
+    const shared = DSH_COMPACTION_INSTRUCTION_PREFIXES[DSH_CODEX_SHARED_WORDING_INDEX];
+    const body = responsesBody([
+        { type: "message", role: "user", content: shared + " condense this" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: body, gateOn: true });
+    assert.ok(r !== null && r.hit.bootstrap === true,
+        "the responses 0.3.0 wording is byte-identical to codex's compact template -> not decisive (#9389) -> bootstrap arms");
+});
+
+test("probe: identity is NOT a probe gate — an anchored body arms with no identity at all (#9633 retires #7857)", () => {
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
         { role: "user", content: "third" },
     ]);
-    assert.equal(probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true }), null, "no identity at all");
+    const r = probeIncrResend({ gate: baseGate({}), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "#9633: the probe no longer reads identity — an anonymous body arms on its anchor");
+    assert.equal(r.hit.anchorRid, 2);
+    // Identity enforcement lives at ONE point: the anonymous lane gate
+    // (handle.ts, #309 owner ruling) 400s a body with no identity downstream.
 });
 
 test("probe: #7857 identity — prompt_cache_key alone is a safe identity when no conversation header", () => {
@@ -225,7 +401,7 @@ test("probe: #7857 identity — prompt_cache_key alone is a safe identity when n
         ],
         { prompt_cache_key: "sess-abc" },
     );
-    const r = probeIncrResend({ gate: baseGate({ hasIdentity: false }), bodyText: body, gateOn: true });
+    const r = probeIncrResend({ gate: baseGate({}), bodyText: body, gateOn: true });
     assert.ok(r !== null, "a prompt_cache_key is a scanned top-level string identity");
     assert.equal(r.hit.anchorRid, 2);
 });
@@ -249,11 +425,11 @@ test("probe: #9114 identity — google pck-alone arms (googleIdentity promotes p
         ],
         { prompt_cache_key: "sess-abc" },
     );
-    const r = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: false }), bodyText: body, gateOn: true });
+    const r = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: body, gateOn: true });
     assert.ok(r !== null, "google pck-alone arms (identity promoted like the other wires)");
     assert.equal(r.hit.anchorRid, 2);
     // Contrast: google WITH a real conversation header still arms.
-    const r2 = probeIncrResend({ gate: baseGate({ protocol: "google", hasIdentity: true }), bodyText: body, gateOn: true });
+    const r2 = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: body, gateOn: true });
     assert.ok(r2 !== null, "google with a conversation header arms");
     assert.equal(r2.hit.anchorRid, 2);
 });
@@ -279,7 +455,8 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
     const rg = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: g, gateOn: true });
     assert.ok(rg !== null);
     assert.equal(rg.hit.bodySystemText, "SYS", "google systemInstruction decoded into bodySystemText");
-    // anthropic + responses keep their live system in their own prepare leg -> "".
+    // anthropic: the top-level system is extracted HERE (#9681) so the incremental
+    // path serves the CURRENT body system, not the ledger's stale head.
     const a = anthropicBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -287,7 +464,17 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
     ], { system: "SYS" });
     const ra = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true });
     assert.ok(ra !== null);
-    assert.equal(ra.hit.bodySystemText, "", "anthropic system is handled by its prepare leg, not bodySystemText");
+    assert.equal(ra.hit.bodySystemText, "SYS", "anthropic top-level system decoded into bodySystemText (#9681)");
+    // responses: the top-level instructions is the client system, extracted HERE
+    // (#1876 twin) — Codex re-sends its role prompt every turn.
+    const rp = responsesBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ], { instructions: "SYS" });
+    const rrp = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: rp, gateOn: true });
+    assert.ok(rrp !== null);
+    assert.equal(rrp.hit.bodySystemText, "SYS", "responses top-level instructions decoded into bodySystemText (#1876)");
 });
 
 test("probe: all four protocols resolve their conversation array key", () => {
@@ -703,13 +890,11 @@ test("tryAssemble: an ENGAGED assemble failure PROPAGATES IncrementalResendError
     );
 });
 
-test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw (#9006 W1)", () => {
+test("tryAssemble: an EMPTY ledger bootstraps from the conversation itself — not a throw, not a full parse (#9633 supersedes #9006 W1)", () => {
     // A forked child inherits the parent's history (and its res tags) on its first
-    // turn, against an EMPTY ledger. The probe fires on an anchor the ledger never
-    // issued; assembling would throw on the missing anchor and hard-500 the child on
-    // every retry (the child ledger stays empty, so every retry hits the same anchor).
-    // The bootstrap guard returns undefined (full parse -> the lane bootstraps the
-    // ledger from this request) instead of throwing.
+    // turn, against an EMPTY ledger. #9633: the full-parse bootstrap is retired —
+    // the assembler books the whole conversation as the first turn (seed empty,
+    // tail = the conversation) instead of handing the request to a full parse.
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -717,11 +902,11 @@ test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw
     ]);
     const hit = hitFrom(body);
     assert.ok(hit !== undefined && hit.anchorRid === 2, "probe armed on the inherited rid 2");
-    assert.equal(
-        tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
-        undefined,
-        "empty ledger -> full parse (bootstrap), not IncrementalResendError",
-    );
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() });
+    assert.ok(v !== undefined && v !== null, "#9633: the empty ledger bootstraps — the conversation books as the first turn");
+    assert.equal(v.seedCount, 0);
+    assert.equal(v.tailCount, 3);
+    assert.equal(v.core.length, 3);
     // Contrast: a NON-empty ledger whose anchor is absent still throws (loud) — the
     // guard only covers the bootstrap case, it never silences a real stale anchor.
     const staleRows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(4, "a4", "assistant", "newer", "res")];
@@ -729,6 +914,32 @@ test("tryAssemble: an EMPTY ledger -> full parse (bootstrap / fork), not a throw
         () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(staleRows), sessionId: "s", log: LOG() }),
         IncrementalResendError,
         "non-empty ledger with a stale anchor still throws (the guard does not silence it)",
+    );
+});
+
+test("tryAssemble(#9604): a BOOTSTRAP re-send (no anchor, no model reply) against a NON-EMPTY ledger -> loud IncrementalResendError, never a silent re-book (#9636/#8953)", () => {
+    // The #9604 shape: a stateless client re-sends a full history it holds with NO
+    // server identity — no <bili-anchor>, no dir="res" reply to fork on (a body of
+    // only client turns). The probe has no fork point -> a BOOTSTRAP hit. The ledger
+    // is NON-empty (it already holds this conversation, possibly folded).
+    //
+    // Owner ruling (2026-12-28): recognizing such an echo by CONTENT is unreliable
+    // and violates #8953 (identity-only absorption, no content guessing), so the
+    // assembler fails LOUD (#9636) instead of re-writing the conversation. The real
+    // fix is a client identity channel (rid/anchor on the re-send) that makes
+    // recognition 100% certain — tracked separately; until then this throws.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "world" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.ok(hit !== undefined && hit.bootstrap === true, "a body of only client turns (no anchor, no res reply) is a bootstrap hit");
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "#9604/#9636: a bootstrap re-send against a non-empty ledger errors loudly — no silent re-book, no content-guessing (#8953)",
     );
 });
 
@@ -751,13 +962,10 @@ test("tryAssemble: a view-read FAILURE falls through to a loud throw, not a sile
     );
 });
 
-test("tryAssemble: a DISCARDED body against an EMPTY ledger -> undefined; the 400 (DiscardedBodyError) surfaces at the caller (#9006 W1 caveat)", () => {
-    // The guard fires on ledger emptiness ALONE — it never inspects the body. For a
-    // RETAINED body the caller's full parse bootstraps the ledger (the W1 fix). For a
-    // DISCARDED body (a forked child whose inherited history exceeds INCR_MIN_BODY_BYTES)
-    // the caller's full parse throws DiscardedBodyError -> 400 (non-retryable): the best
-    // possible ruling, since the prefix bytes are gone and the ledger is empty. Either way
-    // the guard breaks the 500 retry loop; this pins the discarded case's ruling.
+test("tryAssemble: a DISCARDED body against an EMPTY ledger -> DiscardedBodyError, loud at the assembler (#9633 — no caller full parse remains)", () => {
+    // #9633: the bootstrap fails closed on a discarded prefix — the bytes are gone
+    // and the ledger is empty, so there is nothing to book. The 400 (non-retryable)
+    // surfaces HERE, not at a caller full parse (which no longer exists on this path).
     const body = openaiBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -765,11 +973,380 @@ test("tryAssemble: a DISCARDED body against an EMPTY ledger -> undefined; the 40
     ]);
     const hit = hitFrom(body);
     const discardedHit = { ...hit, body: { ...hit.body, discardedBody: true } as typeof hit.body };
-    assert.equal(
-        tryAssembleIncrView({ incrHit: discardedHit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
-        undefined,
-        "the guard fires even for a discarded body — no throw here; the 400 surfaces at the caller's full parse",
+    assert.throws(
+        () => tryAssembleIncrView({ incrHit: discardedHit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG() }),
+        DiscardedBodyError,
+        "discarded prefix + empty ledger -> DiscardedBodyError (400, non-retryable)",
     );
+});
+
+// --- #9496: anchor-lost -> fork on the last model reply, serve only the delta ---
+//
+// The wire anchor (<bili-anchor>) now rides the think/reasoning channel (#9471).
+// A client that strips that channel (or a protocol that encrypts it) delivers a
+// body with NO <bili-anchor> even though the server DID issue one. The probe
+// must NOT read "no anchor" as "fresh session" (issue #9496 requirement 1): it
+// forks on the LAST model-reply element and the LEDGER (lastAnchorRid) decides
+// whether this is a true anchor-loss. Once engaged, a failure throws loudly —
+// NEVER a silent full parse (rule 0 / requirement 2). The fork's OWN res tag
+// (stamped at record time) names the ledger cut rid; a reply with no res tag
+// (tool-call / reasoning, #9036) falls back to the issued lastAnchorRid.
+
+/** A server-reply element WITHOUT the <bili-anchor> wire tag — the anchor-lost
+ *  shape: the res citation tag (stamped at record time, egress-record.ts) rides
+ *  in the content, but the reply-end <bili-anchor> was stripped by the client. */
+function resContentNoAnchor(rid: number, text: string, tokens = 1): string {
+    return acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + "\n" + text;
+}
+function resElNoAnchor(p: Proto, rid: number, text: string): unknown {
+    const tag = resContentNoAnchor(rid, text);
+    if (p === "google") return { role: "model", parts: [{ text: tag }] };
+    if (p === "anthropic") return { role: "assistant", content: [{ type: "text", text: tag }] };
+    return { role: "assistant", content: tag };
+}
+/** probe a body that must take the anchor-lost arm. */
+function anchorLostHitFrom(body: string, protocol: Proto = "openai"): IncrProbeHit {
+    const r = probeIncrResend({ gate: baseGate({ protocol }), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "anchor-lost probe must hit");
+    assert.equal(r.hit.anchorLost, true, "probe must flag anchorLost");
+    return r.hit;
+}
+
+test("probe(#9496): no <bili-anchor> + a model reply -> fork on the last model reply, flag anchorLost", () => {
+    // The client stripped the think-channel anchor. The body still carries the
+    // server's res citation tag in the reply content. The probe must NOT read
+    // "no anchor" as "fresh session": it forks on the last model-reply element.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 1, "fork = the last model-reply element");
+    assert.equal(hit.anchorLostRid, 2, "the fork element's own res tag names its ledger rid");
+    assert.equal(hit.total, 3);
+    assert.equal(hit.anchorRid, -1, "the anchored-path rid is a dummy on this arm");
+});
+
+test("probe(#9496): no <bili-anchor> + NO model reply -> a BOOTSTRAP hit (#9633 — the first-booking ruling moves into the assembler)", () => {
+    // Issue #9496 requirement 1: a first turn, a context reset, or an id-reused
+    // fresh session ALL look like "no anchor" here. #9633: with no model reply to
+    // fork on, the probe returns a BOOTSTRAP hit — the whole conversation is the
+    // tail; the assembler books it onto an empty ledger, and a NON-empty ledger
+    // is a loud divergence (IncrementalResendError) instead of a silent re-parse.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "user", content: "third" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null && r.hit.bootstrap === true, "no model reply -> no fork -> bootstrap (the conversation is the tail)");
+});
+
+test("probe(#9496): all four protocols fork on the last model reply", () => {
+    for (const proto of ["openai", "anthropic", "google", "responses"] as const) {
+        const body = bodyFor(proto, [userEl(proto, "hello"), resElNoAnchor(proto, 2, "world"), userEl(proto, "third")]);
+        const hit = anchorLostHitFrom(body, proto);
+        assert.equal(hit.anchorIndex, 1, `${proto}: fork = last model reply`);
+        assert.equal(hit.anchorLostRid, 2, `${proto}: res tag names rid 2`);
+    }
+});
+
+test("probe(#9496): responses' output_text carrier is read — the real responses wire shape (NIT-1)", () => {
+    // acp-tag-wire.ts mints responses assistant items as
+    // {type:"message", role:"assistant", content:[{type:"output_text", text}]}.
+    // textCarrier must read the output_text block (not just openai's string
+    // content) so the fork's own stamp is found on the responses protocol.
+    const forkEl = { role: "assistant", content: [{ type: "output_text", text: resContentNoAnchor(2, "world") }] };
+    const body = responsesBody([userEl("responses", "hello"), forkEl, userEl("responses", "third")]);
+    const hit = anchorLostHitFrom(body, "responses");
+    assert.equal(hit.anchorIndex, 1, "fork = the assistant element");
+    assert.equal(hit.anchorLostRid, 2, "the output_text carrier's stamp names rid 2");
+});
+
+test("probe(#9496): google thought:true parts are skipped — the non-thought carrier's stamp wins (NIT-2)", () => {
+    // The wire stamper's google branch requires p.thought !== true, so the
+    // model's own stamp rides a NON-thought part. A thought part quoting an
+    // old stamp must not win; textCarrier skips thought===true parts.
+    const quoted = acpTag(indexToRef(2), 1, "assistant", undefined, "res");
+    const forkEl = { role: "model", parts: [
+        { text: "a thought part once quoted " + quoted + " verbatim", thought: true },
+        { text: resContentNoAnchor(4, "second") },
+    ] };
+    const body = googleBody([userEl("google", "hello"), forkEl, userEl("google", "third")]);
+    const hit = anchorLostHitFrom(body, "google");
+    assert.equal(hit.anchorIndex, 1, "fork = the model element");
+    assert.equal(hit.anchorLostRid, 4, "the non-thought part's stamp (rid 4), NOT the thought part's quoted rid 2");
+});
+
+test("tryAssemble(#9496): anchor-lost + NO issued anchor -> cuts at the LIVE fork stamp (F3 fallback, #9633 — no silent full parse)", () => {
+    // The ledger never issued an anchor (a crashed turn booked the res row but
+    // died before minting one). #9633: the silent full parse is retired — the
+    // assembler's F3 fallback cuts at the fork stamp when the row is LIVE in the
+    // ledger, and throws loudly when both cut candidates are dead.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: undefined });
+    assert.ok(v !== undefined && v !== null, "#9633: the live fork stamp is a valid cut — assemble, never full-parse");
+    assert.equal(v.seedCount, 2, "seed = ledger rows up to the fork rid (system skipped)");
+    assert.equal(v.tailCount, 1);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+});
+
+test("tryAssemble(#9496): anchor-lost + issued anchor -> assembles from the fork, NO silent full parse", () => {
+    // The ledger DID issue an anchor (lastAnchorRid=2) but the body carries none:
+    // a TRUE anchor-loss (the client stripped the think-channel anchor). The
+    // assemble serves seed-from-ledger + decoded delta tail.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== undefined && v !== null, "a true anchor-loss assembles (no silent full parse)");
+    assert.equal(v.seedCount, 2, "seed = ledger rows up to the cut rid (system skipped)");
+    assert.equal(v.tailCount, 1);
+    assert.deepEqual(v.core.map((m) => m.text), ["hello", "world", "third"]);
+    assert.equal(v.reconcile, false, "anchor-lost has NO staleness/reconcile — the fork IS the cut");
+});
+
+test("assemble(#9496): anchor-lost with NEITHER cut live -> throws (divergent / different session, no silent full parse)", () => {
+    // The fork's res tag names rid 99 AND the issued anchor names rid 50 — the
+    // ledger booked neither: this body diverges from the ledger (a different /
+    // forked session reusing the id). Rule 0: hard fail, NEVER a silent full
+    // parse. (A DEAD fork stamp with a LIVE issued anchor is NOT this case — it
+    // falls back to the issued anchor; see the recovery test below.)
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(99, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorLostRid, 99);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 50 }),
+        IncrementalResendError,
+        "neither cut rid is a live ledger row -> hard fail (no silent full parse)",
+    );
+});
+
+test("probe(#9506): a bare assistant turn (no res tag, no tool call) is NOT a fork — the client's own turn must not swallow the anchor-lost fork", () => {
+    // #9506: a CLIENT's own assistant turn (prefill / injected history / a
+    // hardcoded test step) is structurally identical to a stamp-stripped model
+    // reply — bare assistant text with neither a res tag nor a tool_calls block.
+    // The old role-based fork landed on it, served an EMPTY tail, and SILENTLY
+    // DROPPED the client's new content (the fork element is in neither the
+    // ledger seed nor the tail-after-fork). The fork must SKIP it and land on
+    // the last GENUINE model reply (the stamped text reply at index 1), leaving
+    // the client turn to ride in the tail.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "assistant", content: "a client-side turn, no res tag, no tool call" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 1, "fork = the stamped model reply (index 1), NOT the client's bare assistant turn (index 2)");
+    assert.equal(hit.anchorLostRid, 2, "the stamped reply's res tag names its ledger rid");
+});
+
+test("probe(#9506): a body of ONLY client turns (no genuine model reply) -> a BOOTSTRAP hit (#9633 — every element books, nothing dropped)", () => {
+    // With no stamped reply and no tool call anywhere, there is no genuine model
+    // reply to fork on -> fork<0 -> #9633: the probe returns a BOOTSTRAP hit —
+    // the whole conversation is the tail (every element books; the non-dropping
+    // ruling the full parse used to provide).
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "client turn 1" },
+        { role: "user", content: "third" },
+        { role: "assistant", content: "client turn 2" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null && r.hit.bootstrap === true, "no stamped reply and no tool call -> no fork -> bootstrap");
+    assert.equal(r.hit.total, 4);
+});
+
+test("assemble(#9506): the client's bare assistant turn rides in the TAIL (re-books, not silently dropped)", () => {
+    // The fork lands on the stamped reply (index 1); the client's bare assistant
+    // turn (index 2) and the new user turn (index 3) form the tail, so the
+    // client's content RE-BOOKS from the body instead of vanishing into the
+    // seed/tail gap (#9506).
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "assistant", content: "client-side turn content" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== null);
+    assert.equal(v.seedCount, 2, "cut at the stamped reply rid 2");
+    const texts = v.core.map((m) => m.text ?? "");
+    assert.ok(texts.some((t) => t.includes("client-side turn content")), "the client's turn RE-ENTERS via the tail (not silently dropped)");
+    assert.ok(texts.some((t) => t.includes("third")), "the new user turn is in the tail");
+});
+
+test("assemble(#9496): dead fork stamp + LIVE issued anchor -> falls back to the issued anchor AND the fork element re-enters the tail (content re-books, no silent drop)", () => {
+    // F3: the fork's early-minted stamp names a DISCARDED partial row (deferred
+    // booking failed; the client still holds the wire bytes), but the issued
+    // anchor is a live prior row. Falling back to the issued anchor keeps the
+    // incremental path — the partial row re-enters as new content and re-books
+    // from the body (the tail now STARTS AT the fork element, offset 0, since its
+    // dead row is not in the seed - IMPORTANT-1 review round 2). A throw here would
+    // be a permanent 500 wedge with no self-heal.
+    const rows = [systemRow("SYS"), coreRow(1, "u1", "user", "hello", "req"), coreRow(2, "a2", "assistant", "world", "res")];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(99, "discarded partial reply") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorLostRid, 99, "the fork stamp names a rid the ledger never booked");
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== null, "a live issued anchor recovers the cut (no throw)");
+    assert.equal(v.seedCount, 2, "cut fell back to the issued anchor rid 2");
+    assert.equal(v.tailCount, 2, "tail starts AT the fork element (its dead row is not in the seed)");
+    const texts = v.core.map((m) => m.text).filter((t): t is string => t !== undefined);
+    assert.ok(texts.some((t) => t.includes("discarded partial reply")), "the discarded partial content RE-ENTERS (re-books) - IMPORTANT-1, not silently dropped");
+    assert.ok(texts.some((t) => t.includes("world")), "the issued row content is in the seed");
+    assert.ok(texts.some((t) => t.includes("third")), "the new user turn is in the tail");
+});
+
+test("assemble(#9496): multipart reply [text + tool_calls] cuts at the ISSUED anchor (last booked row), tool receipt stays paired", () => {
+    // BLOCKER-1: a [text, tool_calls] reply books TWO ledger rows; save() issues
+    // the anchor at the LAST (tool-call) row. The fork element's text carrier
+    // stamps only the text row (rid 2). Cutting there would orphan the tool-call
+    // row and leave the tail's tool receipt dangling (no leading tool call).
+    // The cut must prefer the ISSUED anchor (rid 3) so the tool-call row is in
+    // the seed and the receipt pairs with it.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+        coreRow(3, "a3", "assistant", "{}", "res"),
+    ];
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world"), tool_calls: [{ id: "callX", type: "function", function: { name: "get_weather", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "callX", content: "sunny" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorLostRid, 2, "the fork's text carrier stamps the text row (rid 2)");
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 3 });
+    assert.ok(v !== null);
+    assert.equal(v.seedCount, 3, "cut at the ISSUED anchor rid 3 (tool-call row) — NOT the text stamp rid 2");
+    assert.equal(v.tailCount, 2, "tail = [tool receipt, new user turn]");
+    assert.equal(v.reconcile, false);
+});
+
+test("probe(#9496): a res tag QUOTED in a thinking block never wins — the fork's OWN text-carrier stamp does (anthropic)", () => {
+    // F2 / IMPORTANT-2: extractResTagRid must read ONLY the element's text
+    // carrier. A res tag the model quoted inside a thinking / tool-argument
+    // block (echoing a stamp it saw in its seed context) is OLDER and must not
+    // be mis-cut. The fork's own text block stamps rid 4; the thinking block
+    // quotes rid 2. Before the fix the whole-JSON first-match scan returned 2.
+    const quoted = acpTag(indexToRef(2), 1, "assistant", undefined, "res");
+    const forkEl = {
+        role: "assistant",
+        content: [
+            { type: "thinking", thinking: "an old turn once quoted " + quoted + " verbatim" },
+            { type: "text", text: resContentNoAnchor(4, "second") },
+        ],
+    };
+    const body = anthropicBody([userEl("anthropic", "hello"), forkEl, userEl("anthropic", "third")]);
+    const hit = anchorLostHitFrom(body, "anthropic");
+    assert.equal(hit.anchorIndex, 1, "fork = the assistant element");
+    assert.equal(hit.anchorLostRid, 4, "the fork's OWN text-carrier stamp (rid 4), NOT the thinking block's quoted rid 2");
+});
+
+test("tryAssemble(#9496): anchor-lost + issued anchor + EMPTY ledger (post-reset / forked child) -> bootstraps from the conversation (#9633 supersedes F1 — no 500 wedge)", () => {
+    // F1: egress/reset wipes the ledger; if the issued-anchor ext survived (or a
+    // forked child inherited the parent's ext), an anchor-lost probe would cut
+    // against a missing row and hard-500 every retry. #9633: the EMPTY ledger
+    // bootstraps — the whole conversation books as the first turn (seed empty,
+    // tail = the conversation), NOT a silent fallback and NOT a 500 wedge.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = tryAssembleIncrView({ incrHit: hit, isReprepare: false, internalFallback: false, st: mockStore([]), sessionId: "s", log: LOG(), lastAnchorRid: 2 });
+    assert.ok(v !== undefined && v !== null, "#9633: the empty ledger bootstraps — no 500 wedge");
+    assert.equal(v.seedCount, 0);
+    assert.equal(v.tailCount, 3);
+});
+
+test("probe(#9496): the fork excludes tool-result carriers — fork = the last genuine model reply, not a receipt", () => {
+    // F4: forking on a tool-result receipt would put the model's own tool call
+    // in the excluded prefix (the model would never see its tool result and
+    // re-issue the call). The fork must be the last GENUINE model reply
+    // (assistant), never a tool / tool_result carrier.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(2, "world") },
+        { role: "tool", tool_call_id: "callX", content: "sunny" },
+        { role: "user", content: "third" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 1, "fork = the assistant model reply (index 1), NOT the tool_result carrier (index 2)");
+});
+
+test("probe(#9496): a PURE tool-call reply (content null + tool_calls, no text) is the fork and mints NO res tag", () => {
+    // The model calls tools without ever replying with text. A pure tool-call
+    // assistant message STILL has role "assistant" (it IS a model reply / res),
+    // but carries NO text carrier, so #9036 mints it no res tag: extractResTagRid
+    // returns undefined and the cut falls back to the issued lastAnchorRid. The
+    // fork must land on it (skipping the tool receipts), never on a receipt.
+    const tc = (id: string, name: string) => ({ role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name, arguments: "{}" } }] });
+    const body = openaiBody([
+        { role: "user", content: "task" },
+        tc("call_A", "f"),
+        { role: "tool", tool_call_id: "call_A", content: "result A" },
+        tc("call_B", "g"),
+        { role: "tool", tool_call_id: "call_B", content: "result B" },
+        { role: "user", content: "new message" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 3, "fork = the LAST assistant tool-call (index 3), not a tool receipt (2/4) or the user (5)");
+    assert.equal(hit.anchorLostRid, undefined, "a pure tool-call reply has no text carrier -> mints no res tag (#9036)");
+});
+
+test("assemble(#9496): a tool-call loop (no text reply) cuts at the issued lastAnchorRid; last receipt + new turn form the tail", () => {
+    // The model called tools and never replied with text. The last booked row is
+    // the last tool call (rid 3). anchorLostRid is undefined (no text stamp), so
+    // the cut is the issued lastAnchorRid=3. The seed is the ledger (the tool
+    // calls); the tail is the last tool receipt + the new user turn. The tool call
+    // (seed) and its receipt (tail) stay adjacent in the assembled core.
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "task", "req"),
+        coreRow(2, "a2", "assistant", "{}", "res"),
+        coreRow(3, "a3", "assistant", "{}", "res"),
+    ];
+    const tc = (id: string, name: string) => ({ role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name, arguments: "{}" } }] });
+    const body = openaiBody([
+        { role: "user", content: "task" },
+        tc("call_A", "f"),
+        { role: "tool", tool_call_id: "call_A", content: "result A" },
+        tc("call_B", "g"),
+        { role: "tool", tool_call_id: "call_B", content: "result B" },
+        { role: "user", content: "new message" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    const v = assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 3 });
+    assert.ok(v !== null, "a live issued anchor recovers the cut");
+    assert.equal(v.seedCount, 3, "cut at the issued lastAnchorRid=3 (the last tool call)");
+    assert.equal(v.tailCount, 2, "tail = [last tool receipt, new user turn]");
 });
 
 // --- integration: real ledger, real body, full probe -> assemble --------------
@@ -802,7 +1379,7 @@ function recordTurn1(H: Harness, S: string): number {
         { id: "u1", role: "user", contentType: "text", text: "hello" } as BiliMessage,
         { id: "a2", role: "assistant", contentType: "text", text: "world", direction: "res" } as BiliMessage,
     ];
-    const view = recordEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1000 });
+    const view = recordEgressTurn(planEgressTurn({ store: H.store, sessionId: S, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1000 }));
     let lastResRid = -1;
     for (const r of view) if (r.direction === "res" && typeof r.rid === "number" && r.rid >= 1) lastResRid = r.rid;
     assert.ok(lastResRid >= 1, "the recorded turn must have issued a res rid");
@@ -819,7 +1396,7 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
         // Turn 2 body: the proxy client re-sends the FULL conversation, echoing
         // the server's last reply (res tag) and appending a new user turn. The
         // leading system element feeds bodySystemText. Pad past the 1MiB floor.
-        const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+        const pad = "x".repeat(1048576);
         const body = openaiBody([
             { role: "system", content: "SYS" },
             { role: "user", content: "hello" },
@@ -827,7 +1404,7 @@ test("integration(openai): a recorded turn's last res rid anchors a re-sent body
             { role: "user", content: pad },
             { role: "user", content: "third" },
         ]);
-        assert.ok(body.length >= INCR_MIN_BODY_BYTES, "the body must honestly clear the 1MiB floor");
+        assert.ok(body.length >= 1048576, "the body must honestly clear the 1MiB floor");
         const probe = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
         assert.ok(probe !== null, "the probe must arm on the echoed res tag");
         assert.equal(probe.hit.anchorRid, lastResRid);
@@ -887,14 +1464,14 @@ test("integration: all four protocols record -> re-send -> probe -> assemble end
             // the floor, append a new user turn. No leading system needed for the
             // core assertion (anthropic/responses keep system in their prepare leg;
             // openai/google bodySystemText is covered by the unit tests above).
-            const pad = "x".repeat(INCR_MIN_BODY_BYTES);
+            const pad = "x".repeat(1048576);
             const body = bodyFor(proto, [
                 userEl(proto, "hello"),
                 resEl(proto, lastResRid, "world"),
                 userEl(proto, pad),
                 userEl(proto, "third"),
             ]);
-            assert.ok(body.length >= INCR_MIN_BODY_BYTES, `${proto}: body clears the floor`);
+            assert.ok(body.length >= 1048576, `${proto}: body clears the floor`);
             const probe = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true });
             assert.ok(probe !== null, `${proto}: probe arms on the echoed res tag`);
             assert.equal(probe.hit.anchorRid, lastResRid, `${proto}: anchor is the recorded res rid`);

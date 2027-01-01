@@ -46,7 +46,7 @@ test("health + stats expose blindTunnels counts with real hosts (#897)", async (
     // MITM-enabled startup calls ensureRootCA(); isolate the CA dir so parallel
     // test files can't race on the shared real-profile dir on Windows.
     process.env.XDG_DATA_HOME = path.join(tmpRoot, "data");
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetBlindTunnelStatsForTest();
     const opts: ProxyOptions = {

@@ -211,7 +211,7 @@ async function runResumeScenario(flags: { forkAdoption: boolean; resumeInheritan
     const parentId = `${run}-A`;
     const childId = `${run}-B`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "resume-inh-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: false };
     const relay = startMockUpstream(state);
@@ -344,7 +344,7 @@ test("unrelated history under a new id does not inherit anything (#1486)", async
     const run = nextRunTag();
     const otherId = `${run}-C`;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "resume-inh-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const state: RelayState = { upstreamReqs: [], compressed: true };
     const relay = startMockUpstream(state);

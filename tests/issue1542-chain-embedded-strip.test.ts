@@ -201,7 +201,7 @@ function makeUpstream(captured: Captured[]): http.Server {
 }
 
 async function runPollutedRequest(pluginMode: boolean, overrides?: Partial<ProxyOptions>): Promise<{ atLlm: Captured; logs: { level: string; msg: string }[] }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const logs: { level: string; msg: string }[] = [];
     setLogCapture((level, msg) => logs.push({ level, msg }));

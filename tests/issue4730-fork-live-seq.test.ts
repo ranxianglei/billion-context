@@ -88,11 +88,12 @@ test("#4730: fork clone keeps the newest live rows when a middle row is tombston
         const retiredInChild = childAll.find((m) => m.msgId === "f_c")!;
         assert.notEqual(retiredInChild.retiredAt, null, "the tombstoned row stays retired in the child");
 
-        // Control reproducing the OLD bug's arithmetic: cloning through
-        // count-1 (4) drops f_f — the exact data loss #4730 reported.
+        // Control: even a deliberately low throughSeq (count-1) no longer drops
+        // the newest live row — #9302 made the clone a FULL copy, so the count
+        // bound that caused the original #4730 data loss is gone for good.
         store.cloneSessionRows(parent, "sess-4730-oldmath", store.liveRowCount(parent) - 1);
         const oldMathIds = store.getMessages("sess-4730-oldmath").map((m) => m.msgId).sort();
-        assert.deepEqual(oldMathIds, ["f_a", "f_b", "f_d", "f_e"], "control: the old count-1 bound loses the newest live row");
+        assert.deepEqual(oldMathIds, ["f_a", "f_b", "f_d", "f_e", "f_f"], "control: #9302 full copy keeps every live row regardless of throughSeq");
     } finally {
         cleanup(dir);
     }

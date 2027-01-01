@@ -39,7 +39,7 @@ function listen(server: http.Server): Promise<void> {
 }
 
 async function startHarness(globalCompress: GlobalCompress, routeCompress?: CompressSettings): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer((_req, res) => {
         res.writeHead(200, { "content-type": "application/json" });

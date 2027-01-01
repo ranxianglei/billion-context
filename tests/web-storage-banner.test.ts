@@ -209,7 +209,7 @@ test("#3040 healthy sidecar and explicit legacy: no degraded flag (banner stays 
             process.env.BILI_STORAGE_UNIFIED = "full";
             const legacyDir = path.join(base, "sessions-legacy");
             mkdirSync(legacyDir, { recursive: true });
-            legacyStore = new SessionStore({ dir: legacyDir, enabled: false });
+            legacyStore = new SessionStore({ dir: legacyDir, enabled: true });
             _setStoreForTest(legacyStore);
             o = await fetchJson<{ storage: StorageWire }>(port, "/__bili/overview");
             assert.equal(o.storage.requested, "full");

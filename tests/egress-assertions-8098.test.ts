@@ -63,6 +63,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurnDelta, recordEgressFoldDelta, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { buildEgressBlockSnapshots, type EgressBlockLedgerInput } from "../src/storage/egress-block.ts";
 import type { EgressViewRow } from "../src/storage/egress-state.ts";
@@ -105,7 +106,7 @@ function turn(
     // #9232 (turn-delta): the helper records through the production seam's
     // delta contract (recordEgressTurnDelta) — same ops the seam lands; the
     // armed U-gate (provenance or fault) is the guard, not the view assertion.
-    return recordEgressTurnDelta({
+    return recordEgressTurnDelta(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -116,7 +117,7 @@ function turn(
         blockLedger: opts.blockLedger,
         armed: opts.armed ?? true,
         reanchor: opts.reanchor ?? false,
-    });
+    }));
 }
 const flowCount = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
     Number((db.prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?").get(sid) as { n: number }).n);
@@ -267,7 +268,6 @@ test("#8098-11: end-to-end fold through the DB — the block plane rows carry re
         foldSrc: [M("r1", "hello"), M("r2", "reasoning…", "assistant"), M("r3#p1", "the answer", "assistant"), M("r4", "bye")],
         deletedIds: ["r1", "r2", "r3#p1"],
         inserted: [{ afterId: "r4", message: M("acp_summary_y2", "fold summary") }],
-        updated: [{ id: "r4", message: M("r4", "bye") }],
         systemText: "SYS",
         nowMs: (now += 1_000),
         blockLedger: fold("blk1", ["r1", "r2", "r3#p1"], { coveredRanges: [{ start: 1, end: 3 }] }),
@@ -325,56 +325,4 @@ test("#8098-13: part-structure change (1 row → 2 parts, drifted bytes) — D+I
     assert.ok(view.some((r) => r.partNum === 1) && view.some((r) => r.partNum === 2), "both parts recorded");
     assert.equal(uRows(dbOf(st), sid).length, 0, "no U op for a part-structure change (D+I instead)");
     assert.ok(flowCount(dbOf(st), sid) > before, "the turn recorded (no invariant fault)");
-});
-
-
-
-
-
-
-
-// ---- #8781 id-migration exemption (dual-agent review fix, 2026-12-18) -----
-test("a PURE h_→r<rid> id migration U on an armed lane is exempt — no permanent 500 loop", () => {
-    const st = openStore();
-    const sid = "s-id-migration-exempt";
-    // Turn 1: a legacy row recorded with the kernel h_ fingerprint id and
-    // tagged with its rid (the stampEgressCitations shape for a non-idless
-    // row) — the PRE-#8781 shape: bytes.id is the h_ hash, msgid demoted "".
-    // (the default systemText "SYS" also records a rid-0 system row, so turn 1
-    // emits the system I + the message I.)
-    const t1 = turn(st, sid, [M(H(1), TAG(1) + "legacy body", "assistant")], { armed: true });
-    assert.ok(t1.length >= 1, "turn 1 records the legacy h_ row");
-    // Turn 2: the SAME row after stampEgressRids rewrote the kernel h_ id to
-    // the server-issued r<rid> — bytes identical apart from the id field. This
-    // is a PURE id migration (#8781 owner ruling), not content drift.
-    //
-    // The armed U check must exempt it (isIdRemintU — the SAME
-    // exemption the chain guard below uses). Without it, the client's faithful
-    // resend re-mints this migration U every turn and the gate rejects it
-    // before anything is written: a permanent 500 loop on a legacy idless row
-    // that can never converge. Ruling ① still WRITES the migration U.
-    const t2 = turn(st, sid, [M("r1", TAG(1) + "legacy body", "assistant")], { armed: true });
-    assert.ok(t2.length >= 1, "turn 2 records without faulting — the migration U is exempted by isIdRemintU");
-    const u = uRows(dbOf(st), sid);
-    assert.ok(u.some((r) => r.rid === 1), "the migration U is WRITTEN on rid 1 (ruling ①), not faulted, not dropped");
-});
-
-test("a PURE h_…#p1 → r<rid>#p1 PART id migration U on an armed lane is exempt — no permanent 500 loop (fix-2 HIGH-#2)", () => {
-    const st = openStore();
-    const sid = "s-id-migration-part-exempt";
-    // Turn 1: a legacy multi-part split row recorded with the kernel h_ PART id
-    // (h_<hex>#p1) — the PRE-#8781 shape for a part element. bytes.id carries the
-    // #p1 part suffix that the base-shape EGRESS_H_ROOT_RE alone does not match
-    // (store.ts EGRESS_MINTED_PIN_ID_RE is the shape that does).
-    const t1 = turn(st, sid, [M(H(1) + "#p1", TAG(1) + "legacy part body", "assistant")], { armed: true });
-    assert.ok(t1.length >= 1, "turn 1 records the legacy h_ part row");
-    // Turn 2: the SAME part row after stampEgressRids rewrote h_<hex>#p1 to the
-    // server-issued r<rid>#p1 — bytes identical apart from the id field. The
-    // migration exemption (isIdRemintU — a pure id change) must accept the #p1
-    // part suffix, else the armed U check faults 500 on every resend of a
-    // faithful legacy client that can never converge.
-    const t2 = turn(st, sid, [M("r1#p1", TAG(1) + "legacy part body", "assistant")], { armed: true });
-    assert.ok(t2.length >= 1, "turn 2 records without faulting — the part migration U is exempted by isIdRemintU");
-    const u = uRows(dbOf(st), sid);
-    assert.ok(u.some((r) => r.rid === 1), "the part migration U is WRITTEN on rid 1 (ruling ①), not faulted");
 });

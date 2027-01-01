@@ -389,6 +389,14 @@ details.cl-item.cl-flash { outline: 2px solid var(--accent); outline-offset: -2p
 .blk-sum-toggle { margin-top: 6px; }
 .blk-content-meta { color: var(--text-muted); margin-bottom: 6px; }
 .blk-msgs { list-style: none; margin: 0 16px 10px 70px; padding: 0; border-left: 1px dashed var(--border-soft); }
+.handoff-msgs { margin: 0; }
+.det-idstrip { margin: 2px 0 4px; line-height: 2; }
+/* #9841: the flow-log pager toolbar (rendered above AND below the log) and
+   the deleted-row treatment — greyed, struck-through preview. */
+.flow-toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+.flow-page-input { width: 64px; }
+.flow-row.gone { opacity: .55; }
+.flow-row.gone .mprev { text-decoration: line-through; }
 .blk-msgs li { margin: 0; }
 .msg-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; border-radius: 6px; padding: 4px 6px; cursor: pointer; color: var(--text-muted); font: inherit; }
 .msg-row:hover { background: var(--bg-muted); color: var(--text); }
@@ -647,6 +655,10 @@ table.data.fold-table th, table.data.fold-table td { display: table-cell; }
 /* Log view rows (filtered mode): actual hits vs context / time-window lines. */
 .lm-ctx { opacity: 0.55; }
 .lm-hit { background: rgba(94, 164, 255, 0.14); border-radius: 3px; }
+.lm-err { color: var(--red); background: var(--red-soft); border-radius: 3px; }
+/* Explicit combined rule: errors-only rows carry lm-hit AND lm-err — the
+   red must not depend on stylesheet source order. */
+.lm-hit.lm-err { color: var(--red); background: var(--red-soft); }
 #summary-settings { margin-top: 16px; }
 .summary-target { min-width: 0; margin: 14px 0; padding: 12px; border: 1px solid var(--border); border-radius: 4px; }
 .summary-target legend { max-width: 100%; overflow-wrap: anywhere; font-size: 13px; }

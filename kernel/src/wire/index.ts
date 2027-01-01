@@ -10,3 +10,4 @@ export * from "./mirror.js";
 export * from "./util.js";
 export * from "./compress-detect.js";
 export * from "./identity.js";
+export * from "./wire-group.js";

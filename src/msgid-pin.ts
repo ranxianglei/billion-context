@@ -388,12 +388,21 @@ export const MSGID_MODE_HEADER = "x-bili-msgid-mode";
  *  ACCEPTED on purpose — the branch pointers pick arbitrary row subsets
  *  (rewind/fork views), and the kernel's interval math only ever reasons
  *  about the values themselves, never their density. */
-function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidation {
+export function validateMsgSeqs(raw: unknown, expectedLen: number): SeqValidation {
     if (!Array.isArray(raw)) return { ok: false, reason: "not-an-array" };
     if (raw.length !== expectedLen) return { ok: false, reason: "length-mismatch" };
     for (const v of raw) {
         if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) return { ok: false, reason: "bad-entry" };
     }
     return { ok: true, seqs: raw as number[] };
+}
+
+/** Stamp ledger-seq values onto messages (#4316): the kernel's coverage
+ *  intervals key on these, so a fold block stays churn-immune (a rewritten
+ *  message still maps to the same interval by its stamped seq). Restored by
+ *  #9444 — deleted as an unused export by the CI cleanup after the lane-spine
+ *  refactor (1578d3fa8) dropped its only callers; re-wired into the lane spine. */
+export function applyMsgSeqStamps(msgs: BiliMessage[], seqs: number[]): BiliMessage[] {
+    return msgs.map((m, i) => ({ ...m, ledgerSeq: seqs[i] }));
 }
 

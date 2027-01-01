@@ -717,7 +717,7 @@ test("request path adopts orphaned legacy lane on cold-load over HTTP without re
         await new Promise<void>((resolve) => proxy.close(() => resolve()));
         await new Promise<void>((resolve) => upstream.close(() => resolve()));
         store.closeQuietly();
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

@@ -4,6 +4,7 @@ import { featureEnabled } from "../rollout.js";
 import { listSessions, type Session } from "../session.js";
 import { loadConfigFile } from "../config.js";
 import { resolveSnapshotShadow } from "../knobs.js";
+import type * as http from "node:http";
 import { createHash } from "node:crypto";
 
 /**
@@ -122,6 +123,15 @@ interface SnapshotRenderDeps {
      *  channel). This bypass only means the D-lane render below never runs;
      *  the egress plane is a different surface. */
     pluginMode?: boolean;
+    /** #9605: when the egress plane is authoritative for this session the
+     *  D-lane render stands down. The op-log/ledger is the single content
+     *  authority (7439 ruling 5, as the pluginMode note above) and the unified
+     *  transcript projection is frozen (#7474), so a rendered prefix would be a
+     *  second content authority; its synthetic anchor (snapshotRenderTailStart)
+     *  would force the egress kernel pass into a full rewrite
+     *  (egressIncrementalPassEligible). Standing down keeps the egress swap's
+     *  clean tail boundary intact. */
+    egressPlaneActive?: boolean;
     log?: (level: string, msg: string) => void;
 }
 
@@ -468,6 +478,26 @@ export class SnapshotAnchorFallbackError extends Error {
  *  Same-process handoff only — never serialized, never seen by other lanes. */
 export const WS_ANCHORED_REQ_PROP = Symbol.for("bili.wsAnchored");
 
+interface WsAnchoredPayload {
+    /** identitySig of the last converted message of the dispatched body —
+     *  must equal the sig of the transcript's last row (buildAnchoredView). */
+    tailSig: string;
+}
+
+export function wsAnchoredPayload(req: http.IncomingMessage): WsAnchoredPayload | undefined {
+    const v = (req as unknown as Record<symbol, unknown>)[WS_ANCHORED_REQ_PROP];
+    if (!v || typeof v !== "object") return undefined;
+    const p = v as WsAnchoredPayload;
+    return typeof p.tailSig === "string" && p.tailSig.length > 0 ? p : undefined;
+}
+
+/** #4804 observability latch: counts anchored renders per session; logs once. */
+export function noteAnchoredRender(session: Session, log?: (level: string, msg: string) => void): void {
+    const prior = typeof session.metadata["wsDeltaTurns"] === "number" ? (session.metadata["wsDeltaTurns"] as number) : 0;
+    session.metadata["wsDeltaTurns"] = prior + 1;
+    if (prior === 0) log?.("info", "[ws-delta] active: outbound prefix rendered from the unified transcript, delta continuations verified against it (issue #4804)");
+}
+
 /**
  * #4804 anchored snapshot render. The client vouched the transcript up to its
  * LAST row by protocol assertion: the checkpoint recorded the identitySig of
@@ -506,6 +536,24 @@ export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], d
     // which is exactly when the outbound is raw client bytes (legacy I1/I2 applies).
     delete session.metadata["snapshotRenderTailStart"];
     if (deps.pluginMode) return clientMsgs; // plugin lane: D-lane render stays off (see 7439 ruling 5 note above)
+    // #9605: egress-plane stand-down. The egress swap already yields a clean
+    // incremental boundary (egTailFrom); a rendered prefix here would be a
+    // second content authority over a FROZEN transcript projection (#7474), and
+    // its synthetic anchor would force the egress kernel pass into a full
+    // rewrite. The marker was cleared above, so standing down leaves the
+    // incremental gate's clean-boundary conjunct true (clean cut point). This
+    // also stands the SHADOW lane down on purpose: a shadow diff compares the
+    // rendered view against the outbound, but under the egress plane the
+    // outbound is served from the ledger (a different authority), so the
+    // comparison would be meaningless — and shadow never changes outbound bytes
+    // anyway.
+    if (deps.egressPlaneActive) {
+        // Clear any stale degrade marker from a pre-egress turn, exactly as the
+        // live-render success path does below: stand-down is a deliberate
+        // bypass, not a render failure, so no degrade reason may linger.
+        delete session.metadata["snapshotRenderDegradeReason"];
+        return clientMsgs;
+    }
     const live = featureEnabled("snapshotRender");
     const shadow = !live && shadowLaneEnabled();
     if (!live && !shadow) return clientMsgs;

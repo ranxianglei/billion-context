@@ -92,7 +92,7 @@ function longResponsesInput() {
 }
 
 function startProxy(upstreamPort: number): Promise<http.Server> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     return startServer({
         port: 0,
@@ -256,7 +256,7 @@ test("e2e #626 (Anthropic): stream-only upstream → learn on 400, text_delta SS
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

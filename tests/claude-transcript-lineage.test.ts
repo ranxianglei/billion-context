@@ -114,7 +114,7 @@ test("lineage walk: skips ancestors the proxy never saw, stops on cycles and the
 // ------------------------------------------------- unit: rewrite detection (C)
 
 test("rewrite detection: appending far more new messages than were known is NOT a rewrite", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const s = getSession(`rw-append-${randomUUID()}`);
     s.state.blocks.push({ blockId: "b1" } as never);
     const known = new Set(Array.from({ length: 900 }, (_, i) => `k${i}`));
@@ -125,7 +125,7 @@ test("rewrite detection: appending far more new messages than were known is NOT 
 });
 
 test("rewrite detection: a genuine rewrite (most old history gone) still fires", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const s = getSession(`rw-real-${randomUUID()}`);
     s.state.blocks.push({ blockId: "b1" } as never);
     const known = new Set(Array.from({ length: 200 }, (_, i) => `k${i}`));
@@ -134,7 +134,7 @@ test("rewrite detection: a genuine rewrite (most old history gone) still fires",
 });
 
 test("ref floor: reserveRefsThrough pins the cursor and is ignored by the rewrite ratio", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const s = getSession(`floor-${randomUUID()}`);
     s.state.messageRefs.byRaw.r1 = "m00003";
     s.state.messageRefs.byRef.m00003 = "r1";
@@ -186,7 +186,7 @@ async function startRig(): Promise<Rig> {
 
     const prevXdg = process.env.XDG_STATE_HOME;
     process.env.XDG_STATE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "bili-claude-lineage-"));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
 

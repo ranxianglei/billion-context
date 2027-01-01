@@ -407,7 +407,7 @@ function googleDriver(): WireDriver<GoogleContent> {
  *  follow-up reconcile → parent untouched. */
 async function runForkScenario<M>(driver: WireDriver<M>): Promise<{ parentBlockIds: string[]; childBlockIds: string[]; childBlocks: number; childContents: number; lineage: string | undefined }> {
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const rig = await driver.setup();
     const preExisting = new Set(listSessions().map((s) => s.id));
@@ -497,7 +497,7 @@ test("anonymous fork adopts the parent's compression blocks on the google wire (
  *  mirrors fork-adoption.test.ts's off test. */
 test("forkAdoption disabled leaves the responses fork at zero compression state", { timeout: 120_000 }, async () => {
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     // Sibling scenarios above leave adopted forked children in the process-wide
     // session table (#2806 review): the assertion below scans EVERY forked

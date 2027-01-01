@@ -44,6 +44,11 @@ type EgressPendingBatch = {
     prev: EgressViewRow[];
     /** The block ledger input when the turn carries one (fold write path). */
     ledger: EgressBlockLedgerInput | undefined;
+    /** #9689 phase A: the turn's post-turn nudge JSON (session.state.nudge),
+     *  carried through the deferred batch so the res-done flush persists it
+     *  (egress_flow.nudge + session_ext kstate:nudge) exactly like the direct
+     *  path. Optional: absent = this turn does not persist nudge. */
+    nudgeJson?: string;
 };
 
 export type EgressPendingTurn = EgressPendingBatch & {
@@ -53,16 +58,34 @@ export type EgressPendingTurn = EgressPendingBatch & {
      *  resend and is rejected while the res is not done (#8970 「不收」). */
     tailKey: string;
     /** The speculative res rid minted by mintEarly (null until the first text
-     *  chunk). The res row lands on exactly this rid at save(): the flush
-     *  appends the req batch first, and nothing moved in between (the CAS
-     *  guard proved it), so the diff's natural allocation equals the pending
-     *  frontier plus one — this rid. */
+     *  chunk). #9886: the res row lands on exactly this rid at save() via an
+     *  EXPLICIT rid (recordEgressGenerationOrphanEx's rid arg), NOT the diff's
+     *  natural allocation — a mid-turn compress fold can pre-flush this turn's
+     *  req batch and book its carrier ABOVE this rid (bookEgressCompressFold's
+     *  inflightRidFloor yields to every in-flight resRid), so the natural
+     *  allocation would overshoot. The fold's carrier yields to this in-flight
+     *  number; this rid was RESERVED (the wire tag cites it) but never issued,
+     *  so the one-shot guard's issued-set check (egress-state.ts) admits it. */
     resRid: number | null;
     createdAtMs: number;
+    /** #9886: set by the fold's pre-flush (preFlushEgressPendingForFold) once it
+     *  has appended this turn's req batch (block batch included). save() /
+     *  finalizeStream() then SKIP the req re-append — a re-append would re-ride
+     *  the stale baseSeq CAS (refused → the whole turn suppressed → the reply
+     *  row lost, the #9886 failure) and re-ride the block batch — and book the
+     *  res rows on the CURRENT view instead. The ops stay on the pending (NOT
+     *  drained) so a concurrent re-append is still CAS-guarded (#9756's
+     *  double-write protection is untouched); this flag is the "already
+     *  flushed" signal only. */
+    reqFlushed?: boolean;
     /** #9214: when set, the res-done commit clears the threads fold re-anchor
      *  flag (THREADS_REANCHOR_KEY) after the batch is appended — a failed
      *  forward leaves the flag set so the retry re-CREATEs the thread. */
     threadsReanchorClear?: boolean;
+    /** #9382: when set, the res-done commit clears the responses delta-lane
+     *  fold re-anchor flag (RESPONSES_REANCHOR_KEY) after the batch is appended
+     *  — a failed forward leaves the flag set so the retry re-CREATEs. */
+    responsesReanchorClear?: boolean;
 };
 
 /** Eviction cap per session: a registered-but-never-settled pending (mid-
@@ -121,6 +144,12 @@ export function migrateEgressPendingForRefold(sessionId: string, tailKey: string
             turn.nowMs = batch.nowMs;
             turn.prev = batch.prev;
             turn.ledger = batch.ledger;
+            // #9886 review: reqFlushed describes the CURRENT ops. A refold
+            // migration swaps in a fresh (not-yet-flushed) batch, so reset it —
+            // otherwise a save() after a same-round re-prepare would skip
+            // appending the new batch (stale reqFlushed=true from the first
+            // attempt's fold) and strand the req rows.
+            turn.reqFlushed = false;
             return turn;
         }
     }
@@ -145,6 +174,21 @@ export function takeEgressPending(handle: EgressPendingTurn | undefined): Egress
         if (list.length === 0) pendingBySession.delete(p.sessionId);
     }
     return p;
+}
+
+/** #9756: this session's registered pending turns, newest first (a COPY —
+ *  mutation goes through the handles). The fold booking's pre-flush uses this
+ *  as its fallback target set when the caller has no per-request handle
+ *  (the tool-API / preflight compress paths build no reply and register no
+ *  pending themselves — but a concurrent in-flight model request's pending
+ *  may still be buffered, and folding past it is what would strand its rid
+ *  numbers). Registered order is oldest-first, so the list is reversed:
+ *  newest first — the freshest batch's baseSeq is the one most likely to
+ *  still pass the CAS guard. */
+export function listEgressPendingForSession(sessionId: string): EgressPendingTurn[] {
+    const list = pendingBySession.get(sessionId);
+    if (list === undefined) return [];
+    return [...list].reverse();
 }
 
 /** foldEarly()/discard() (interrupted turns): drop this turn's pending — the

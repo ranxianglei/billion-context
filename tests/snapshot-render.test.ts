@@ -126,7 +126,7 @@ async function withHarness(fn: (h: Harness) => Promise<void>, storeEnabled: bool
     const upstreamPort = (upstream.address() as { port: number }).port;
 
     const dir = mkdtempSync(path.join(tmpdir(), "bili-snap-store-"));
-    const store = storeEnabled ? new SessionStore({ enabled: true, dir, debounceMs: 0 }) : new SessionStore({ enabled: false });
+    const store = storeEnabled ? new SessionStore({ enabled: true, dir, debounceMs: 0 }) : new SessionStore({ enabled: true });
     _setStoreForTest(store);
     _resetSessionsForTest();
     setRegistryForTest({});

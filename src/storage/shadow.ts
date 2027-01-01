@@ -36,11 +36,11 @@ import { log as loggerLog } from "../logger.js";
 import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, parseKstateConstants, KSTATE_CONSTANTS_KEY } from "./egress-block.ts";
-import { EgressFullTableLoadError } from "./egress-state.ts";
+import { EgressFullTableLoadError, KSTATE_NUDGE_KEY } from "./egress-state.ts";
 import type { BlockView } from "../session.js";
 import { effectiveJsonWriterOff, egressPlaneGateOn, resolveStorageMode, resolveStorageWalJournalSizeLimit, unifiedSelectionIsSqlite, type StorageMode } from "../knobs.js";
 import { dataDirName } from "../paths.js";
-import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebSummaryRow } from "./store.ts";
+import { UnifiedStore, StorageIntegrityError, type CheckpointRow, type SessionSummaryRow, type WebListProbeRow, type WebSummaryRow } from "./store.ts";
 import path from "node:path";
 import { resolveBackendName, backendSelectionNotice, selectedBackendRaw, openBackend, type StorageBackend } from "./backend.ts";
 import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
@@ -968,12 +968,16 @@ export class UnifiedShadow {
                 // The builder preserves every MERGE_STATE_FIELDS key; its
                 // generic state declaration only needs widening here.
                 const view = builder.finish();
-                // #7577 (b): egress-on sessions do not persist tsStamps (it is
-                // trimmed on write — see ingest.ts KSTATE_TRIM_FIELDS); re-derive
-                // it from the live egress view (row.msgid IS the kernel raw id,
-                // row.ts the first-observed wall clock) so the kernel's <acp
-                // time=> stamps survive restarts. The async (MySQL) leg has no
-                // egress tables — the egress plane is the SQLite lane only.
+                // #9332: egress-on sessions restore their runtime state
+                // DIRECTLY from the frozen tables (egress_state rows,
+                // egress_block_state snapshots, session_ext constants) — the
+                // load IS the rebuild point, no incremental re-derivation.
+                // tsStamps is deliberately NOT rebuilt from the ledger clock
+                // (row.ts): the kernel's stamp node re-fills every stamp from
+                // the message's own frozen bytes.ts on the first compress
+                // pass (carried branch — byte-identical), so live rows keep
+                // their exact bytes across restarts. The async (MySQL) leg has
+                // no egress tables — the egress plane is the SQLite lane only.
                 const egressOn =
                     view.metadata["egressAuthority"] === true
                     // The skeleton row a fork materializes for an egress-on
@@ -1014,14 +1018,22 @@ export class UnifiedShadow {
                         // continues on the builder-loaded column / defaults.
                         const constants = parseKstateConstants(store.getSessionExt(id, KSTATE_CONSTANTS_KEY));
                         if (Object.keys(constants).length > 0) Object.assign(view.state, constants);
+                        // #9689 phase A: nudge rides its OWN session_ext key
+                        // (kstate:nudge), written EVERY turn (not fold-only) on
+                        // egress_flow's append. getSessionExt already JSON.parses;
+                        // a present non-object is corruption (fail loud, same
+                        // ladder as the constants — the catch below warns).
+                        const nudge = store.getSessionExt(id, KSTATE_NUDGE_KEY);
+                        if (nudge !== undefined && nudge !== null) {
+                            if (typeof nudge !== "object" || Array.isArray(nudge)) {
+                                throw new Error("[storage] corrupt session_ext " + KSTATE_NUDGE_KEY + ": not a JSON object (#9689)");
+                            }
+                            (view.state as unknown as Record<string, unknown>).nudge = nudge;
+                        }
                     } catch (err) {
                         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
                         if (err instanceof EgressFullTableLoadError) throw err;
                         loggerLog("warn", `[storage] egress kstate rebuild failed for ${id} (${String(err)}) — stored kstate kept`);
-                    }
-                    if (view.state.tsStamps === undefined) {
-                        const derived = store.egressTsStamps(id);
-                        if (derived !== null) view.state.tsStamps = derived;
                     }
                     // #8378: the block CONTENTS ride the block ledger
                     // (egress_block_state payload one/full — #8312 carries the
@@ -1497,10 +1509,25 @@ export class UnifiedShadow {
         return false;
     }
 
-    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates). */
-    webSummaryRows(): WebSummaryRow[] {
+    /** #2960 R2.2: web list rows (stats/metadata JSON + block aggregates).
+     *  #sessions-list-perf: optional id narrowing forwarded to the store (the paged
+     *  list's visible-page fetch). */
+    webSummaryRows(ids?: readonly string[]): WebSummaryRow[] {
         if (this.sync === null) return [];
-        return this.sync.webSummaryRows();
+        return this.sync.webSummaryRows(ids);
+    }
+
+    /** #sessions-list-perf: filter/sort-only sessions-table projection (egress instances). */
+    webListProbes(): WebListProbeRow[] {
+        if (this.sync === null) return [];
+        return this.sync.webListProbes();
+    }
+
+    /** KDD #25: whether this store's DB carries the legacy table group. No sync
+     *  store → assume present (the conservative answer keeps callers on the
+     *  full-rebuild path). */
+    hasLegacyTables(): boolean {
+        return this.sync === null ? true : this.sync.hasLegacyTables();
     }
 
     // ------------------------------------------------------------------
@@ -1907,16 +1934,32 @@ export class UnifiedShadow {
 
     /** Fork publication is strict: clone and initial state land together, or
      * nothing lands. Unlike shadow mirrors, an error cannot mean success. */
-    createForkAsync(parentId: string, child: LegacySessionLike): Promise<boolean> {
+    createForkAsync(parentId: string, child: LegacySessionLike, forkOpSeq?: number | null): Promise<boolean> {
         const initial = planIngest(child);
         if (this.sync !== null) {
             const throughSeq = this.sync.lastLiveSeq(parentId);
-            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial));
+            return Promise.resolve(this.sync.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial, forkOpSeq));
         }
         return this.enqueue(async () => {
             const throughSeq = await this.backend!.lastLiveSeq(parentId);
-            return this.backend!.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial);
+            return this.backend!.cloneSessionRows(parentId, child.id, throughSeq ?? -1, initial, forkOpSeq);
         });
+    }
+
+    /** #9658: write a session's metadata_json verbatim. Fork publication
+     * writes the birth-ingest row (metadata_json) BEFORE adoption derives the
+     * fork receipt, and the retry/idempotency path reads metadata_json — not
+     * the kernel envelope (resolveForkConversation goes through the lazy
+     * metadata proxy; recoverCompletedFork reads viewForAsync). So the receipt
+     * derived in postClone must be written back here, or a retried fork 409s
+     * with CHILD_CONFLICT instead of replaying. Fork publication runs on the
+     * sync (UnifiedStore) shadow SessionStore opens; a backend-mode shadow
+     * does not publish forks, so the write is a no-op there. */
+    setSessionMetadata(sessionId: string, metadata: Record<string, unknown>): boolean {
+        // #9676: false when no sync row exists (backend-mode shadow, or the
+        // !cloned degenerate fork) — the receipt re-drive falls back to the
+        // kernel envelope flush in that case.
+        return this.sync?.setSessionMetadata(sessionId, metadata) ?? false;
     }
 
     setSessionExtAsync(sessionId: string, key: string, value: unknown): Promise<void> {

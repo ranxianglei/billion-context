@@ -1,6 +1,6 @@
 # モジュール: ホストレーン (`src/agent` + `src/server/lane-decisions.ts`)
 
-> [アーキテクチャハブ](../architecture.ja.md) の一部 · 中国語: [lanes.zh-CN.md](./lanes.zh-CN.md) · 2026-11-08 時点、master
+> [アーキテクチャハブ](../architecture.ja.md) の一部 · 中国語: [lanes.zh-CN.md](./lanes.zh-CN.md) · 2026-12-31 時点、master
 
 ![Host lanes module](./assets/lanes.en.svg)
 (ビットマップフォールバック: [lanes.en.png](./assets/lanes.en.png))
@@ -21,9 +21,9 @@
 
 **アイデンティティと帰属。** セッション ID はリクエストヘッダーからそのまま取得される（ネイティブ安定 ID が優先、#280）。匿名トラフィックはプレフィックスアフィニティ（`pfa-*`、ファーストライター由来 #2879、simhash チェーン #2265）によって解決される。dsh のペルソナフィンガープリントは証拠パーミットリスト（#1104/#2156）である：1つの ID を複数のペルソナ間で再利用することが証明されたホストのみが `|sub:<fp>` セッションにフォークする。ID 下で最初に見られたシステムが生のキーをアンカーし、サイドリクエストはそれを主張できない（#2156/#2160）。注入破損状態は `/__bili/status` の `attribution` 経由で可視化される（#3581）。
 
-**解決器。** `lane-decisions.ts` はリクエスト形状 × セッションスティッキーバインディング（#5643 基盤レーン用の計画行1つ、負+正のペア）をマッチングし、以下を選択する：増分プラグインターンレーン / v5 ウォーターマーク / Dレーンスナップショットレンダリング / レガシー完全再送。
+**解決器。** `lane-decisions.ts` はリクエスト形状 × セッションスティッキーバインディングをマッチングし、レーンごとの compress / nudge / 課金判断を解決する（egress 対応、#5527×#9633）。egress プレーンが**デフォルトオン**（オーナー裁定 2026-12-09）になったため、インバウンドは egress プレーン増分プローブ（#8966）が処理する — プレフィックスは台帳からシードされ、増分テールのみをデコードし、プレーン上のレガシー全量パースは廃止（#9633） — アウトバウンドは egress state ビューから提供される。プレーン前のレーン（レガシー完全再送、増分プラグインターンレーン、Dレーンスナップショットレンダリング）は、プレーンオフ / デグレード時のフォールバックとして残る。v5 ウォーターマークのファストパスは廃止（#9435）。
 
-**処理レーン。** 3つのファストレーンについては [fastpaths モジュール](./fastpaths.md) を参照。レガシー完全再送はすべての形状のデフォルトであり、それらすべてのフォールバックセーフティネットである。
+**処理レーン。** ファストレーンとデグレードフォールバックについては [fastpaths モジュール](./fastpaths.md) を参照。egress プレーンがデフォルトオンのため、すべてのターンは egress 記録シーム（`recordEgressLaneTurn`）を通じて記録され、egress state ビューから提供される — state テーブルがモデルが見るものを決定する（オーナー裁定 2026-12-31）。
 
 ## 主要エントリ
 
@@ -31,4 +31,4 @@
 
 ## 関連
 
-[fastpaths](./fastpaths.md) · [identity](./identity.md) · [pipeline](./pipeline.md) · [identity-channels](../identity-channels.md) · [msgid-infrastructure](../msgid-infrastructure.md)
+[fastpaths](./fastpaths.md) · [identity](./identity.md) · [pipeline](./pipeline.md) · [identity-channels](../old/identity-channels.md) · [msgid-infrastructure](../old/msgid-infrastructure.md)

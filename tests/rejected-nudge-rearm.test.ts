@@ -16,6 +16,8 @@
  * still holds the cadence (negative direction).
  */
 import assert from "node:assert/strict";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
+import { _resetSessionsForTest } from "../src/session.ts";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -53,7 +55,7 @@ const TOOLS = [
 
 type Msg = { role: "user" | "assistant"; content: Array<{ type: "text"; text: string }> };
 const um = (n: number, len: number): Msg => ({ role: "user", content: [{ type: "text", text: `Task ${n}:\n${filler(n, len)}` }] });
-const am = (n: number, len: number): Msg => ({ role: "assistant", content: [{ type: "text", text: `Step ${n} done.\n${filler(n + 20, len)}` }] });
+const am = (n: number, len: number, anchor?: string | null): Msg => ({ role: "assistant", content: [{ type: "text", text: `Step ${n} done.\n${filler(n + 20, len)}${anchor ? " " + anchor : ""}` }] });
 
 const estTok = (s: string) => Math.ceil(s.length / 4);
 const msgChars = (m: { content: unknown }): number => {
@@ -75,7 +77,8 @@ test("a nudge the upstream rejected is re-armed after the next success; a delive
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;
@@ -161,19 +164,25 @@ test("a nudge the upstream rejected is re-armed after the next success; a delive
         const runSession = async (sid: string): Promise<{ statuses: number[]; nudged: boolean[] }> => {
             const headers = { "content-type": "application/json", "user-agent": "claude-cli/2.1.322 (external, cli)", "x-claude-code-session-id": sid };
             const statuses: number[] = [];
-            const post = async (msgs: Msg[]): Promise<void> => {
+            const post = async (msgs: Msg[]): Promise<string | null> => {
                 const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 4096, stream: true, system: SYSTEM, messages: msgs, tools: TOOLS }) });
                 statuses.push(res.status);
-                await res.text();
+                const raw = await res.text();
+                const reply = clientReplyFromProxy("anthropic", raw, true) as { content?: Array<{ thinking?: string; text?: string }> } | null;
+                for (const c of reply?.content ?? []) {
+                    const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(c.thinking ?? c.text ?? "");
+                    if (m) return `<bili-anchor rid="${m[1]}"></bili-anchor>`;
+                }
+                return null;
             };
             // Grow one turn at a time until bili injects its nudge (request k).
             let H: Msg[] = [um(1, 800)];
             let Hprev: Msg[] = H;
             let k = -1;
             for (let n = 1; n <= 8 && k < 0; n++) {
-                await post(H);
+                const anchor = await post(H);
                 if ((bodies[sid] ?? []).at(-1)?.includes(NUDGE_MARK)) k = n - 1;
-                else { Hprev = H; H = [...H, am(n, 6000), um(n + 1, 700)]; }
+                else { Hprev = H; H = [...H, am(n, 6000, anchor), um(n + 1, 700)]; }
             }
             assert.ok(k >= 0, `the nudge fires within 8 turns: ${JSON.stringify({ statuses, n: (bodies[sid] ?? []).map((b) => b.includes(NUDGE_MARK)), keys: Object.keys(bodies) })}`);
             // The client's next request is smaller than the rejected one, then it takes a short turn.
@@ -216,7 +225,8 @@ test("consecutive 4xxs after a rejected nudge neither re-restore the stamps nor 
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;
@@ -294,10 +304,16 @@ test("consecutive 4xxs after a rejected nudge neither re-restore the stamps nor 
         const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`;
         const headers = { "content-type": "application/json", "user-agent": "claude-cli/2.1.322 (external, cli)", "x-claude-code-session-id": SID };
         const statuses: number[] = [];
-        const post = async (msgs: Msg[]): Promise<void> => {
+        const post = async (msgs: Msg[]): Promise<string | null> => {
             const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 4096, stream: true, system: SYSTEM, messages: msgs, tools: TOOLS }) });
             statuses.push(res.status);
-            await res.text();
+            const raw = await res.text();
+            const reply = clientReplyFromProxy("anthropic", raw, true) as { content?: Array<{ thinking?: string; text?: string }> } | null;
+            for (const c of reply?.content ?? []) {
+                const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(c.thinking ?? c.text ?? "");
+                if (m) return `<bili-anchor rid="${m[1]}"></bili-anchor>`;
+            }
+            return null;
         };
 
         // Grow until the nudge fires (request k); it and the next request both 400.
@@ -305,16 +321,16 @@ test("consecutive 4xxs after a rejected nudge neither re-restore the stamps nor 
         let Hprev: Msg[] = H;
         let k = -1;
         for (let n = 1; n <= 8 && k < 0; n++) {
-            await post(H);
+            const anchor = await post(H);
             if (bodies.at(-1)?.includes(NUDGE_MARK)) k = n - 1;
-            else { Hprev = H; H = [...H, am(n, 6000), um(n + 1, 700)]; }
+            else { Hprev = H; H = [...H, am(n, 6000, anchor), um(n + 1, 700)]; }
         }
         assert.ok(k >= 0, `the nudge fires within 8 turns: ${JSON.stringify(statuses)}`);
         assert.equal(statuses[k], 400, "the nudged request is rejected");
-        const G: Msg[] = [...Hprev, um(50, 700)];
-        await post(G);                                     // k+1: rejected again, MUST be nudge-free
-        await post([...G, am(99, 2400), um(100, 700)]);     // k+2: 200, hold still set at prepare time
-        await post([...G, am(99, 2400), um(100, 700), am(101, 2400), um(102, 700)]); // k+3: 200, re-armed
+        const G: Msg[] = [...H.slice(0, -1), um(50, 700)];
+        const aG = await post(G);                          // k+1: rejected again, MUST be nudge-free
+        const a99 = await post([...G, am(99, 2400, aG), um(100, 700)]);     // k+2: 200, hold still set at prepare time
+        await post([...G, am(99, 2400, aG), um(100, 700), am(101, 2400, a99), um(102, 700)]); // k+3: 200, re-armed
 
         assert.deepEqual(statuses.slice(k), [400, 400, 200, 200]);
         assert.equal(bodies[k].includes(NUDGE_MARK), true, "the rejected request carried the nudge");
@@ -339,10 +355,10 @@ test("consecutive 4xxs after a rejected nudge neither re-restore the stamps nor 
  * usage-settled success re-arms the nudge — the same three-step contract as
  * the anthropic test above.
  */
-type GPart = { text: string };
+type GPart = { text: string; thought?: boolean };
 type GMsg = { role: "user" | "model"; parts: GPart[] };
 const gu = (n: number, len: number): GMsg => ({ role: "user", parts: [{ text: `Task ${n}:\n${filler(n, len)}` }] });
-const gm = (n: number, len: number): GMsg => ({ role: "model", parts: [{ text: `Step ${n} done.\n${filler(n + 20, len)}` }] });
+const gm = (n: number, len: number, anchor?: string | null): GMsg => ({ role: "model", parts: [{ text: `Step ${n} done.\n${filler(n + 20, len)}` }, ...(anchor ? [{ text: anchor, thought: true }] : [])] });
 const gChars = (m: { parts: unknown }): number => (m.parts as Array<{ text?: unknown }>).reduce((n, p) => n + (typeof p.text === "string" ? p.text.length : 0), 0);
 
 test("the google lane re-arms a rejected nudge the same way the anthropic lane does", { timeout: 120_000 }, async () => {
@@ -354,7 +370,8 @@ test("the google lane re-arms a rejected nudge the same way the anthropic lane d
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;
@@ -428,19 +445,25 @@ test("the google lane re-arms a rejected nudge the same way the anthropic lane d
         const proxyPort = (proxy.address() as { port: number }).port;
         const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`;
         const statuses: number[] = [];
-        const post = async (contents: GMsg[]): Promise<void> => {
+        const post = async (contents: GMsg[]): Promise<string | null> => {
             const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-acp-session": SID }, body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: SYSTEM }] }, generationConfig: { maxOutputTokens: 4096 } }) });
             statuses.push(res.status);
-            await res.text();
+            const raw = await res.text();
+            const parts = clientReplyFromProxy("google", raw, true) as Array<{ text?: string; thought?: boolean }> | null;
+            for (const pt of parts ?? []) {
+                const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(pt.text ?? "");
+                if (m) return `<bili-anchor rid="${m[1]}"></bili-anchor>`;
+            }
+            return null;
         };
 
         let H: GMsg[] = [gu(1, 800)];
         let Hprev: GMsg[] = H;
         let k = -1;
         for (let n = 1; n <= 8 && k < 0; n++) {
-            await post(H);
+            const anchor = await post(H);
             if (bodies.at(-1)?.includes(NUDGE_MARK)) k = n - 1;
-            else { Hprev = H; H = [...H, gm(n, 6000), gu(n + 1, 700)]; }
+            else { Hprev = H; H = [...H, gm(n, 6000, anchor), gu(n + 1, 700)]; }
         }
         assert.ok(k >= 0, `the nudge fires within 8 turns on the google lane: ${JSON.stringify(statuses)}`);
         assert.equal(statuses[k], 400, "the upstream rejects the nudged request");
@@ -478,7 +501,8 @@ test("a rejected nudge re-arms after a no-usage success on the #1595 route", { t
     const logLines: string[] = [];
     setLogCapture((_level: string, msg: string) => { logLines.push(msg); });
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _resetSessionsForTest();
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     let proxy: http.Server | undefined;
@@ -488,7 +512,7 @@ test("a rejected nudge re-arms after a no-usage success on the #1595 route", { t
         s.close((e) => (e ? reject(e) : resolve()));
     }) : Promise.resolve();
 
-    const SID = "44444444-4444-4444-8444-444444444444";
+    const SID = `55555555-5555-4555-8555-${Date.now().toString(16).padStart(12, "0").slice(-12)}`;
     try {
         const bodies: string[] = [];
         let rejectArmed = false;
@@ -555,10 +579,16 @@ test("a rejected nudge re-arms after a no-usage success on the #1595 route", { t
         const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1/messages`;
         const headers = { "content-type": "application/json", "user-agent": "claude-cli/2.1.322 (external, cli)", "x-claude-code-session-id": SID };
         const statuses: number[] = [];
-        const post = async (msgs: Msg[]): Promise<void> => {
+        const post = async (msgs: Msg[]): Promise<string | null> => {
             const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model: MODEL, max_tokens: 4096, stream: true, system: SYSTEM, messages: msgs, tools: TOOLS }) });
             statuses.push(res.status);
-            await res.text();
+            const raw = await res.text();
+            const reply = clientReplyFromProxy("anthropic", raw, true) as { content?: Array<{ thinking?: string; text?: string }> } | null;
+            for (const c of reply?.content ?? []) {
+                const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(c.thinking ?? c.text ?? "");
+                if (m) return `<bili-anchor rid="${m[1]}"></bili-anchor>`;
+            }
+            return null;
         };
 
         // Grow until the nudge fires (request k) — on local estimates, since the
@@ -567,15 +597,15 @@ test("a rejected nudge re-arms after a no-usage success on the #1595 route", { t
         let Hprev: Msg[] = H;
         let k = -1;
         for (let n = 1; n <= 8 && k < 0; n++) {
-            await post(H);
+            const anchor = await post(H);
             if (bodies.at(-1)?.includes(NUDGE_MARK)) k = n - 1;
-            else { Hprev = H; H = [...H, am(n, 6000), um(n + 1, 700)]; }
+            else { Hprev = H; H = [...H, am(n, 6000, anchor), um(n + 1, 700)]; }
         }
         assert.ok(k >= 0, `the nudge fires within 8 turns on the no-usage route: ${JSON.stringify(statuses)}`);
         assert.equal(statuses[k], 400, "the nudged request is rejected");
-        const G: Msg[] = [...Hprev, um(50, 700)];
-        await post(G);                                    // k+1: 200, no usage reported — the hold must end here
-        await post([...G, am(99, 2400), um(100, 700)]);   // k+2: re-armed
+        const G: Msg[] = [...H.slice(0, -1), um(50, 700)];
+        const aG = await post(G);                         // k+1: 200, no usage reported — the hold must end here
+        await post([...G, am(99, 2400, aG), um(100, 700)]);   // k+2: re-armed
 
         assert.deepEqual(statuses.slice(k), [400, 200, 200]);
         assert.equal(bodies[k].includes(NUDGE_MARK), true, "the rejected request carried the nudge");

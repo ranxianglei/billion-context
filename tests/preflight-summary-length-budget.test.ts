@@ -11,7 +11,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _resetForTest as resetRegistryForTest } from "../src/registry.ts";
 
 process.env.NODE_ENV = "test";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 // #1775: the summarization prompt never mentioned compress.maxSummaryLength,
 // so verbose models produced over-cap assemblies that were discarded whole —

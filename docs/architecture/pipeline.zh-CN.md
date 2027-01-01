@@ -1,6 +1,6 @@
 # 模块：请求管道（`src/server` + `src/loop`）
 
-> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [pipeline.md](./pipeline.md) · 截至 2026-11-10，master
+> [架构总览](../architecture.zh-CN.md) 的一个模块 · English: [pipeline.md](./pipeline.md) · 截至 2026-12-31，master
 
 ![请求管道模块](./assets/pipeline.zh-CN.svg)
 （位图备选：[pipeline.zh-CN.png](./assets/pipeline.zh-CN.png)）
@@ -36,4 +36,4 @@
 
 ## 相关
 
-[lanes](./lanes.zh-CN.md) · [kernel](./kernel.zh-CN.md) · [fastpaths](./fastpaths.zh-CN.md) · [storage](./storage.zh-CN.md) · [MESSAGE-IDENTITY](../message-identity.zh-CN.md)
+[lanes](./lanes.zh-CN.md) · [kernel](./kernel.zh-CN.md) · [fastpaths](./fastpaths.zh-CN.md) · [storage](./storage.zh-CN.md) · [MESSAGE-IDENTITY](../old/message-identity.zh-CN.md)
