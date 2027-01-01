@@ -260,19 +260,25 @@ test("#9841: the handoff tab lists egress_state messages by m-number — origina
         await store.writeNow(persistable(session, []));
         const u = store.egressOpLogStore();
         assert.ok(u, "the egress op-log store exists on the unified sidecar");
-        // The plane records the turn — system sentinel rid 0, u1..u5 rids 1..5.
-        recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
+        // The plane records the turn — system sentinel rid 0, the tools head
+        // row (rid -1, #9801) and u1..u5 rids 1..5. The head rows are
+        // declarations, not conversation messages: the handoff list must skip
+        // them exactly like the serving rebuild (rebuildCoreFromLog) does.
+        recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", toolsInput: '[{"name":"shell","description":"run a shell command"}]', nowMs: 1_000_000 }));
 
         const detail = await buildSessionDetail(sid);
         assert.ok(detail !== null, "the web detail renders for the egress session");
         const rows = detail!.handoffMsgs;
         assert.ok(Array.isArray(rows), "the egress session hands off through the message list");
-        assert.equal(rows!.length, 5, "the system sentinel (rid 0) is not a conversation message");
+        assert.equal(rows!.length, 5, "the head rows (system rid 0, tools rid -1) are not conversation messages");
         assert.deepEqual(rows!.map((r) => r.ref), ["m00001", "m00002", "m00003", "m00004", "m00005"], "refs in pos order");
         for (let i = 0; i < 5; i++) {
             assert.equal(rows![i]!.role, "user", `row ${i + 1} carries its role`);
             const prev = rows![i]!.preview;
             assert.ok(prev !== undefined && prev.includes("u" + (i + 1)), `row ${i + 1} previews its own message text`);
+            // The recorded bytes carry the leading acp citation tag; the
+            // preview must be tag-stripped (the tree leaves show clean text).
+            assert.ok(prev !== undefined && !prev.startsWith("\x3cacp"), `row ${i + 1} preview is tag-stripped`);
         }
 
         // Click-to-open: the shared /message endpoint serves the row's bytes.
@@ -295,6 +301,51 @@ test("#9841: the handoff tab lists egress_state messages by m-number — origina
     } finally {
         _resetStoreForTest();
         store.closeQuietly();
+        try {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch {
+            // transient OS tmpdir — a cleanup failure must not fail the test.
+        }
+    }
+});
+
+test("#9841: an unparseable egress_state row stays in the handoff list — the number is not silently dropped", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-eg-web-handoff-corrupt-"));
+    let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    let db: Db | null = null;
+    const vd = (): Db => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
+    try {
+        const sid = "sess-eg-web-handoff-corrupt";
+        const msgs = [bm("u1")];
+        await store.writeNow(persistable(makeSession(sid, msgs), []));
+        const u = store.egressOpLogStore();
+        assert.ok(u, "the egress op-log store exists on the unified sidecar");
+        recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
+        // A hand-written row whose bytes are NOT a core message. The twin
+        // invariant checks structure only (I twin + op_seq agreement), so a
+        // consistent flow/state pair IS the corruption fixture — no production
+        // path writes unparseable bytes, the row can only arrive damaged.
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'I', 2, 'u2', NULL, 'text', '{}', 'not-json', 1700000000100)").run(sid, 900);
+        vd().prepare("INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?, 2, 'u2', NULL, 2, 900, 1, 'text', 'req', 'assistant', NULL, NULL, '{}', 'not-json', 1700000000100)").run(sid);
+
+        const detail = await buildSessionDetail(sid);
+        assert.ok(detail !== null, "the web detail renders for the egress session");
+        const rows = detail!.handoffMsgs;
+        assert.ok(Array.isArray(rows), "the egress session hands off through the message list");
+        assert.deepEqual(rows!.map((r) => r.ref), ["m00001", "m00002"], "the unparseable row keeps its number");
+        assert.ok(rows![0]!.preview !== undefined, "the healthy row previews its text");
+        assert.equal(rows![1]!.role, "assistant", "the corrupt row falls back to its column role");
+        assert.equal(rows![1]!.preview, undefined, "the corrupt row has no preview to show");
+        // Click-to-open serves the stored representation itself — the honest
+        // answer when the bytes are not a core message.
+        const msg = await buildMessageContent(sid, "m00002");
+        assert.ok(msg.ok, "the corrupt row resolves through the message endpoint");
+        if (msg.ok) assert.equal(msg.text, "not-json", "the stored bytes are served verbatim");
+    } finally {
+        _resetStoreForTest();
+        store.closeQuietly();
+        try { (db as { close(): void } | null)?.close(); } catch { /* best-effort */ }
         try {
             rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         } catch {

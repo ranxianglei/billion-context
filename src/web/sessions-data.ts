@@ -6,6 +6,7 @@ import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPath
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
 import { EGRESS_TOOLS_MSGID, type EgressViewRow } from "../storage/egress-state.js";
+import { egressStripLeadingTagText } from "../storage/egress-view.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
 import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing.js";
@@ -1454,8 +1455,6 @@ interface HandoffMsgRow {
     toolName?: string;
     /** Collapsed-whitespace preview (the tree leaf's 110-char rule). */
     preview?: string;
-    tokens?: number;
-    ts?: number;
 }
 
 /** Build the handoff message list from the session's egress_state view, in
@@ -1499,16 +1498,23 @@ function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
         } catch {
             // unparseable bytes: keep the row with its column role (see above)
         }
+        // The recorded bytes carry the leading acp citation tag (record-time
+        // stamping). The PREVIEW shows the message the way the tree's leaves
+        // show it — tag-stripped; the tag itself stays in the click-to-open
+        // bytes (what the model saw, verbatim).
+        const previewSource = text.length > 0 ? egressStripLeadingTagText(text) : text;
         rows.push({
             ref: "m" + String(r.rid).padStart(5, "0"),
             rid: r.rid,
             role,
             ...(toolName !== undefined ? { toolName } : {}),
-            ...(text.length > 0 ? { preview: messagePreview(text) } : {}),
-            ...(typeof r.tokens === "number" ? { tokens: r.tokens } : {}),
-            ...(typeof r.ts === "number" ? { ts: r.ts } : {}),
+            ...(previewSource.length > 0 ? { preview: messagePreview(previewSource) } : {}),
         });
     }
+    // Only head rows (system sentinel / tools declaration) = no conversation
+    // message to hand off — the same "nothing to list" answer as an empty
+    // view, so the pane never receives an empty list.
+    if (rows.length === 0) return null;
     return rows;
 }
 
@@ -1522,17 +1528,21 @@ function egressStateMessageForRef(id: string, ref: string): MessageContentLookup
     if (!m) return null;
     const rid = Number(m[1]);
     if (!Number.isSafeInteger(rid) || rid <= 0) return null;
-    let view: readonly EgressViewRow[];
+    let row: EgressViewRow | null;
     try {
         const store = getStore();
         if (!store) return null;
         const shadow = store.egressOpLogStore();
         if (!shadow) return null;
-        view = shadow.egressStateView(id);
+        // #9841: the POINT read — one indexed lookup, not the whole table:
+        // this branch answers EVERY /message click of EVERY sqlite-lane
+        // session (the tree's leaves included), so it must not pay a full
+        // view scan + twin check per click. The serving lane keeps the full
+        // validation; this display read degrades to the legacy paths.
+        row = shadow.egressStateRowByRid(id, rid);
     } catch {
-        return null; // corrupt/unreadable view: the legacy paths stay the answer
+        return null; // unreadable state: the legacy paths stay the answer
     }
-    const row = view.find((r) => r.rid === rid);
     if (!row) return null;
     let role = typeof row.role === "string" ? row.role : "";
     let toolName: string | undefined;

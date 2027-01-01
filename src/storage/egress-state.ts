@@ -1304,6 +1304,31 @@ export function egressStateView(db: SqliteDatabase, sessionId: string): EgressVi
     return view;
 }
 
+/** #9841: the point read of ONE state row by rid — the web UI's best-effort
+ *  display read (the handoff list's click-to-open, the tree's leaves). Same
+ *  columns and row shape as egressStateView, ONE indexed lookup instead of
+ *  the whole table. Deliberately carries NO twin check: the structural
+ *  validation (assertStateTwinOfFlow) belongs to the serving lane — a UI
+ *  click must never turn a damaged state COPY into an error, and the
+ *  model-facing path keeps the full validation. null = the rid is not in
+ *  the state (folded away or never issued). */
+export function egressStateRowByRid(db: SqliteDatabase, sessionId: string, rid: number): EgressViewRow | null {
+    const r = db
+        .prepare(
+            `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, bytes
+               FROM egress_state
+              WHERE session_id = ? AND rid = ?
+              LIMIT 1`,
+        )
+        .get(sessionId, rid) as unknown as StateViewCols | undefined;
+    if (!r) return null;
+    const row: EgressViewRow = { rid: r.rid, msgid: r.msgid, tokens: r.tokens, type: r.type, bytes: r.bytes, direction: r.direction === "res" ? "res" : "req", opSeq: r.op_seq };
+    if (r.part_num !== null) row.partNum = r.part_num;
+    if (r.role !== null) row.role = r.role;
+    if (r.ts !== null) row.ts = r.ts;
+    return row;
+}
+
 /** The STRUCTURAL integrity check (7773): state and flow are no longer
  * byte twins row-for-row (a U edits the state in place), so the check is
  * (a) every state row has its I twin in the flow — same rid (rids are

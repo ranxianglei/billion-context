@@ -3875,9 +3875,12 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push('<div class="fold-scroll"><ul class="blk-msgs handoff-msgs">');
             handoffMsgList.forEach(function (m) {
                 const tags = m.toolName ? '<span class="badge">' + escapeHtml(m.toolName) + "</span>" : "";
+                // #9841: a row with no resolvable role (damaged bytes) shows
+                // no badge at all — an empty pill is noise, not information.
+                const roleBadge = m.role ? '<span class="badge">' + escapeHtml(m.role) + "</span>" : "";
                 parts.push('<li><button class="msg-row" data-ref="' + escapeHtml(m.ref) + '">'
                     + '<span class="mref mono">' + escapeHtml(m.ref) + "</span>"
-                    + '<span class="badge">' + escapeHtml(m.role || "") + "</span>" + tags
+                    + roleBadge + tags
                     + '<span class="mprev">' + escapeHtml(m.preview || "") + "</span></button>"
                     + '<div class="msg-body" hidden></div></li>');
             });

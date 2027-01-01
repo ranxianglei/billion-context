@@ -29,6 +29,7 @@ import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import {
     egressAppendTurn,
     egressStateRead,
+    egressStateRowByRid,
     egressStateView,
     egressRowHighWater,
     egressMessageHighWater,
@@ -3043,6 +3044,13 @@ export class UnifiedStore {
      *  throws EgressStateCorruptError. */
     egressStateView(sessionId: string): EgressViewRow[] {
         return egressStateRead(this.db, sessionId);
+    }
+
+    /** #9841: the point read of one state row by rid — the web UI's
+     *  best-effort display read (no twin check; the serving lane keeps the
+     *  full validation). null = the rid is not in the state. */
+    egressStateRowByRid(sessionId: string, rid: number): EgressViewRow | null {
+        return egressStateRowByRid(this.db, sessionId, rid);
     }
 
     /** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a
