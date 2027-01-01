@@ -166,8 +166,8 @@ test("decodeChildOutput: pure-trap GBK that is also valid UTF-8 still decodes as
 // — registry vs local dep specs ---------------------------------------
 
 test("isRegistryDepSpec: registry forms yes, local pins no", () => {
-    for (const s of ["^0.1.120", "~0.1.0", "0.1.120", ">=0.1.0", "latest", "dev"]) assert.equal(isRegistryDepSpec(s), true, s);
-    for (const s of ["link:/home/u/bc", "link:C:\\dev\\bc", "file:/tmp/bc.tgz", "workspace:*", "git+https://github.com/x/y.git", "github:ranxianglei/billion-context"]) assert.equal(isRegistryDepSpec(s), false, s);
+    for (const s of ["^0.1.120", "~0.1.0", "~ 1.2.3", "~v1.2.3", "0.1.120", ">=0.1.0", "latest", "dev"]) assert.equal(isRegistryDepSpec(s), true, s);
+    for (const s of ["link:/home/u/bc", "link:C:\\dev\\bc", "file:/tmp/bc.tgz", "workspace:*", "git+https://github.com/x/y.git", "github:ranxianglei/billion-context", "./local-bili", "../bili", "/abs/bili", "~/bili", "~", ".", "..", "C:\\dev\\bili"]) assert.equal(isRegistryDepSpec(s), false, s);
 });
 
 test("dshProfileDepSpec / dshProfileDependsOnBili read the manifest dependency", () => {
@@ -231,6 +231,9 @@ test("refreshDshProfileBundles: registry-pinned profiles get the exact new versi
         b: { dependencies: { "billion-context": "link:/home/u/dev/bc" } },
         c: {},
         d: { dependencies: { "billion-context": "file:/tmp/bc.tgz" } },
+        e: { dependencies: { "billion-context": "./local-bili" } },
+        f: { dependencies: { "billion-context": "/abs/bili" } },
+        g: { dependencies: { "billion-context": "~/bili" } },
     });
     const calls: string[] = [];
     const logs: string[] = [];
@@ -242,6 +245,7 @@ test("refreshDshProfileBundles: registry-pinned profiles get the exact new versi
         assert.ok(logs.some((l) => l.includes("refreshed 1 dsh profile bundle(s) to 0.1.121")));
         assert.ok(logs.some((l) => l.includes("dsh profile b") && l.includes("leaving it alone")));
         assert.ok(logs.some((l) => l.includes("dsh profile d") && l.includes("leaving it alone")));
+        for (const name of ["e", "f", "g"]) assert.ok(logs.some((l) => l.includes(`dsh profile ${name}`) && l.includes("leaving it alone")), name);
     } finally {
         _setDshRunnersForTest(undefined);
         rmrf(home);
