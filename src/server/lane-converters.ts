@@ -514,7 +514,11 @@ const openaiAdapter: WireLaneAdapter = {
     },
     buildDecideSideBody: (a: DecideSideBodyArgs) => {
         const src = a.parsed as OpenAIRequestBody;
-        const messages = coreToOpenai(a.core as BiliMessage[]);
+        // #9946: mirror the main lane's system carrier — summary carriers ride
+        // as user turns (systemToUser) and the head system is the single stable
+        // systemText part (injectOpenaiSystem; "" injects nothing).
+        let messages = coreToOpenai(systemToUser(a.core, (m) => isRenderedSummaryMessage(m)));
+        messages = injectOpenaiSystem(messages, a.systemText.length > 0 ? [a.systemText] : []);
         const sideBody: Record<string, unknown> = {
             ...src,
             messages: [...messages, { role: "user", content: a.promptText }],
@@ -807,9 +811,15 @@ const responsesAdapter: WireLaneAdapter = {
 
     buildDecideSideBody(a: DecideSideBodyArgs): Record<string, unknown> {
         const src = a.parsed as Record<string, unknown>;
-        const base = coreToResponses(a.core, new Set<string>());
+        // #9946: mirror the main lane's system carrier — summary carriers ride
+        // as user turns (systemToUser) and the head system is the single stable
+        // systemText part (developer message; "" injects nothing).
+        let base = coreToResponses(systemToUser(a.core, (m) => isRenderedSummaryMessage(m)), new Set<string>());
+        if (a.systemText.length > 0) {
+            base = injectResponsesDeveloperMessage(base, a.systemText, "developer");
+        }
         const promptItem = { type: "message", role: "user", content: a.promptText } as ResponseInputItem;
-        const input = typeof base === "string" ? [promptItem] : [...base, promptItem];
+        const input = [...base, promptItem];
         const sideBody: Record<string, unknown> = { ...src, input, tools: a.tools, stream: false, max_output_tokens: a.maxTokens };
         delete sideBody.previous_response_id;
         delete sideBody.instructions;

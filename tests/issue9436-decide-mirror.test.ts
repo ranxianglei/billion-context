@@ -148,9 +148,11 @@ test("#9436: responses buildDecideSideBody strips the host top-level reasoning k
   assert.equal(sideBody.stream, false);
   const input = sideBody.input as Array<Record<string, unknown>>;
   assert.ok(Array.isArray(input), "input is an array");
-  assert.equal(input.length, 1, "empty core + prompt -> a single prompt item");
-  assert.equal(input[0].role, "user");
-  assert.equal(input[0].content, "decide?");
+  assert.equal(input.length, 2, "#9946: head system + prompt");
+  assert.equal(input[0].role, "developer");
+  assert.equal(input[0].content, "sys");
+  assert.equal(input[1].role, "user");
+  assert.equal(input[1].content, "decide?");
 });
 
 test("#9436: openai buildDecideSideBody strips the host top-level reasoning knobs (pre-existing strip, now pinned)", () => {
@@ -180,7 +182,9 @@ test("#9436: openai buildDecideSideBody strips the host top-level reasoning knob
   assert.equal(sideBody.stream, false);
   const messages = sideBody.messages as Array<Record<string, unknown>>;
   assert.ok(Array.isArray(messages), "messages is an array");
-  assert.equal(messages.length, 1, "empty core + prompt -> a single prompt message");
-  assert.equal(messages[0].role, "user");
-  assert.equal(messages[0].content, "decide?");
+  assert.equal(messages.length, 2, "#9946: head system + prompt");
+  assert.equal(messages[0].role, "system");
+  assert.equal(messages[0].content, "sys");
+  assert.equal(messages[1].role, "user");
+  assert.equal(messages[1].content, "decide?");
 });
