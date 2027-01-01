@@ -25,7 +25,7 @@ export function siblingB(): number {
   return helper();
 }
 
-export const outerArrow = () => 5;
+const outerArrow = () => 5;
 
 export function moduleArrowWithNestedOther(): number {
   const innerArrow = () => 7;
