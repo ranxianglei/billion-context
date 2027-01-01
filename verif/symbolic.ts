@@ -2260,8 +2260,8 @@ const mergeBranch = (
         if (meth === "isFinite" && isNum(argVals[0])) return { kind: "bool", t: bool(ctx, true) };
         if (meth === "isFinite" && !isNum(argVals[0])) return { kind: "bool", t: bool(ctx, false) };
         if (meth === "isInteger" && !isNum(argVals[0])) return { kind: "bool", t: bool(ctx, false) };
-        if ((meth === "parseInt" || meth === "parseFloat") && isStr(argVals[0])) {
-          return { kind: "num", t: argVals[0].t.toInt() };
+        if (meth === "parseInt" || meth === "parseFloat") {
+          return parseIntFloatCall(meth, argVals, call, st);
         }
       }
       if (ns === "Math") return mathCall(meth, argVals, call, st);
@@ -2370,7 +2370,6 @@ const mergeBranch = (
       const a0 = argVals[0];
       return isNum(a0) ? { kind: "bool", t: bool(ctx, false) } : { kind: "any" };
     }
-
     // Local closure value call (const arrow / function expression stored in a var)
     const fnVal = frame.vars.get(name);
     if (fnVal && fnVal.kind === "fn") {
@@ -2411,6 +2410,12 @@ const mergeBranch = (
     if (fnNode) {
       if (depth >= MAXINLINE) { degrade(st, call, `inline depth cap at ${name}`); return { kind: "any" }; }
       return inlineCall(fnNode, argVals, call, st, depth, defEntry?.info, frame);
+    }
+
+    // Global parseInt/parseFloat: builtin fallback only after local/module
+    // bindings — a lexical binding shadows the global.
+    if (name === "parseInt" || name === "parseFloat") {
+      return parseIntFloatCall(name, argVals, call, st);
     }
 
     degrade(st, call, `call to ${name}`);
@@ -3599,6 +3604,52 @@ const mergeBranch = (
     return { kind: "any" };
   };
 
+  const parseIntFloatCall = (kind: "parseInt" | "parseFloat", args: SymVal[], at: ts.Node, st: RunState): SymVal => {
+    const a0 = args[0];
+    if (!isStr(a0)) {
+      degrade(st, at, `${kind} non-string argument`);
+      return { kind: "any" };
+    }
+    const sv = strConst.get(a0.t);
+    if (sv === undefined) {
+      degrade(st, at, `${kind} symbolic string`);
+      return { kind: "any" };
+    }
+    if (kind === "parseInt") {
+      const radixArg = args[1];
+      if (radixArg !== undefined && radixArg.kind !== "undef") {
+        if (!isNum(radixArg)) {
+          degrade(st, at, "parseInt non-numeric radix");
+          return { kind: "any" };
+        }
+        const rc = numC(radixArg.t);
+        if (rc !== 10) {
+          degrade(st, at, rc === undefined ? "parseInt symbolic radix" : `parseInt radix ${rc}`);
+          return { kind: "any" };
+        }
+      }
+      if (!/^[+-]?[0-9]+$/.test(sv)) {
+        degrade(st, at, "parseInt non-canonical string");
+        return { kind: "any" };
+      }
+      const n = Number(sv);
+      if (!Number.isSafeInteger(n)) {
+        degrade(st, at, "parseInt unsafe integer");
+        return { kind: "any" };
+      }
+      return { kind: "num", t: ctx.Int.val(n) };
+    }
+    if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(sv)) {
+      degrade(st, at, "parseFloat non-canonical string");
+      return { kind: "any" };
+    }
+    const n = Number(sv);
+    if (!Number.isFinite(n)) {
+      degrade(st, at, "parseFloat non-finite");
+      return { kind: "any" };
+    }
+    return { kind: "num", t: num(ctx, n) };
+  };
   const mathCall = (meth: string, args: SymVal[], at: ts.Node, st: RunState): SymVal => {
     const nums = args.map((a) => (isNum(a) ? a.t : null));
     if (nums.some((n) => n === null)) {
