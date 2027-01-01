@@ -603,9 +603,20 @@ function extractBodySystemText(
         // that surfaced once #9633 retired the full-parse fallback.
         return extractSystem(synth.system as AnthropicRequestBody["system"]);
     }
-    // responses: the system rides the full-wire instructions, kept by the prepare
-    // leg; the incremental arm serves "" here (lane-run consumes it as clientSystem).
-    return "";
+    // responses (#1876 twin of the anthropic fix above): the client's system is the
+    // top-level `instructions` field, sent on every turn (Codex re-sends its role
+    // prompt each request). The old "" assumed a "prepare leg" would keep the live
+    // head, but lane-run only consults the prepare leg (inA.toCore) when incrView is
+    // undefined; on every incremental turn the booked head came from
+    // incrView.systemText="" so the native instructions never reached the outbound
+    // developer head (codex-official.test.ts:122). Extract the CURRENT body's
+    // instructions HERE, mirroring the prepare leg's hoist (responses.ts:253). We
+    // deliberately do NOT hoist the leading sys/dev input items: on a resend those
+    // are the echoed injected developer head (already in the ledger prefix), and
+    // re-extracting them would double-inject the compression prompt.
+    return typeof synth.instructions === "string" && synth.instructions.trim()
+        ? synth.instructions
+        : "";
 }
 
 /** Binary-search the element span whose range contains `pos`. */
