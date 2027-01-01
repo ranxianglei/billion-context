@@ -261,6 +261,38 @@ test("probe: a duplicated look-alike on a NON-tool element still hard-rejects (#
         "a duplicated look-alike on user elements still hard-rejects (#9072-H1)");
 });
 
+test("probe: a real reply whose rid COLLIDES with a tool look-alike's rid still forks on the real reply (#9072-H1 collision)", () => {
+    // MAJOR-1: the real reply and the documentation look-alikes share one rid
+    // (egress-echo pins rid="2" samples, and rid 2 is an early-session row). The
+    // look-alikes are skipped, and the uniqueness count must EXCLUDE them —
+    // otherwise the real anchor reads as "appears 3x" and the session wedges.
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "real reply") },
+        { role: "tool", tool_call_id: "call_1", content: "docstring:\n" + renderAnchorTag(2) + "\n...\n" + renderAnchorTag(2) + "\n" },
+    ]);
+    const r = probeIncrResend({ gate: baseGate(), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "a rid collision must not wedge the probe (#9072-H1)");
+    assert.equal(r.hit.anchorRid, 2, "fork on the real reply rid");
+    assert.equal(r.hit.anchorIndex, 1, "the real reply is the assistant element at index 1, not the tool element");
+});
+
+test("probe: ALL anchors are duplicated tool look-alikes -> anchor-lost, never forks on a look-alike (#9072-H1)", () => {
+    // Every <bili-anchor> in the body is a duplicated look-alike on a tool-result
+    // carrier. The skip must drop ALL of them; with no selectable anchor the
+    // probe falls to the anchor-lost arm and forks on the last genuine model
+    // reply — it must NOT fork on a look-alike (rid 7).
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContentNoAnchor(4, "real reply") },
+        { role: "tool", tool_call_id: "call_1", content: "docstring:\n" + renderAnchorTag(7) + "\n" + renderAnchorTag(7) + "\n" },
+    ]);
+    const hit = anchorLostHitFrom(body);
+    assert.equal(hit.anchorIndex, 1, "anchor-lost forks on the genuine model reply, not a tool look-alike");
+    assert.equal(hit.anchorLostRid, 4, "the fork element's own res tag names its ledger rid");
+    assert.equal(hit.anchorRid, -1, "the anchored-path rid is a dummy on this arm");
+});
+
 // --- #9758: passthrough shapes DECLINE the probe (side utility / dsh compaction) ---
 // The resend probe must not arm a one-shot passthrough request. A server-tool
 // utility (web_search / web_fetch, #2500) and a dsh compaction call are routed
