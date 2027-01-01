@@ -1166,6 +1166,14 @@ export interface IncrAssembledView {
      *  boundary so buildReconcileOps retires ONLY the orphan rows booked after it
      *  and keeps the prefix the client still holds. */
     readonly reconcileAnchorRid?: number;
+    /** #9963: true when the client's anchor rid was no longer in the LIVE state
+     *  (a compress fold retired it) but the append-only egress_flow record
+     *  still names it. The turn is served from the ledger's CURRENT view (the
+     *  content authority, #9103) and the client's tail enters as new inbound
+     *  rows: the client adopts the served view this turn, so its next anchor
+     *  comes from live rows and the two views line up again. Never combined
+     *  with `reconcile` — nothing is retired, the tail only appends. */
+    readonly foldResynced?: boolean;
 }
 
 /**
@@ -1288,6 +1296,10 @@ export function assembleIncrementalView(opts: {
     // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
+    // #9963: set when the anchored rid was RETIRED by a compress fold (no live
+    // row) but the append-only flow still names it — the turn re-syncs the
+    // client onto the ledger's current view instead of hard-failing.
+    let foldResynced = false;
     // #9496 anchor-lost: the body carried NO <bili-anchor> (the client stripped
     // the think-channel anchor, #9471) yet a model-reply element exists to fork
     // on. The fork is the LAST model-reply element (hit.anchorIndex); the ledger
@@ -1371,14 +1383,32 @@ export function assembleIncrementalView(opts: {
             }
         }
         if (anchorRowIdx < 0) {
-            log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
-            throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            // #9963 (治本): the client's anchor names a rid the LIVE state no
+            // longer holds (a compress fold retired it). The append-only flow
+            // still names every rid the session ever issued, so a rid it knows
+            // is not an error: the client's view is simply behind the ledger's.
+            // Serve the ledger's CURRENT view (the content authority) and book
+            // the client's tail as NEW inbound rows at the end of it; the
+            // anchor row itself went with the fold it belonged to, and the
+            // client's next anchor comes from the rows this turn serves, so the
+            // two views line up again from here on. A rid the flow never issued
+            // was never booked: keep the loud fault (rule 0 — never guess).
+            const issued = typeof st.egressFlowRidIssued === "function"
+                ? st.egressFlowRidIssued(sessionId, hit.anchorRid)
+                : false;
+            if (!issued) {
+                log("error", `[incr] anchor rid ${hit.anchorRid} is not a live ledger row and the egress_flow record never issued it — hard fail`);
+                throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            }
+            anchorRowIdx = view.length - 1;
+            foldResynced = true;
+            log("warn", `[incr] anchor rid ${hit.anchorRid} was retired from the live state (a fold) — re-syncing the client onto the ledger's current view; the client's tail enters as new inbound rows (#9963)`);
         }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
-    // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
-    // above still requires the anchor to be a LIVE row, so a fold that retired the
-    // anchored row still fails loud here.
+    // the scanned last res rid for pre-fix sessions. A fold-resynced anchor
+    // (#9963) above is served the ledger's current view and skips these
+    // comparisons; every other comparison still requires a LIVE anchor row.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
     // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
     // message said "the ledger's last res rid", but lastAnchoredRid is now the
@@ -1401,7 +1431,16 @@ export function assembleIncrementalView(opts: {
     // client carries one the server never issued — forged / forked) still hard-fails.
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
-    if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
+    if (foldResynced) {
+        // #9963: nothing is retired and no reply is regenerated — the ledger's
+        // current view is already the content authority and the client adopts it
+        // this turn. The seed is that whole view; the client's rows after the
+        // dead anchor are the only new content (parsed as the tail above) and
+        // the record leg appends them to the existing view. The next turn's
+        // anchor comes from the served rows, so no dead rid survives past this
+        // turn, and there is no second re-sync to mis-pair on.
+        log("warn", `[incr] anchor rid ${hit.anchorRid} was retired by a fold — serving the ledger's current view; the client's tail enters as new inbound rows (#9963)`);
+    } else if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
         // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
@@ -1492,6 +1531,7 @@ export function assembleIncrementalView(opts: {
         // through buildReconcileOps so the orphans are D-retired.
         reconcile,
         reconcileAnchorRid,
+        foldResynced,
     };
 }
 

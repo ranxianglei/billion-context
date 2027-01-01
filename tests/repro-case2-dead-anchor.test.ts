@@ -80,7 +80,7 @@ function closeStore(store: SessionStoreType, dir: string, db: Db | null): void {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* EBUSY */ }
 }
 
-test("case-2 repro: a compress fold retires the anchored res row, then the next incremental request hard-500s", async () => {
+test("case-2 (#9963): a compress fold retires the anchored res row — the dead anchor is replayed from egress_flow (the conversation the client holds) instead of hard-500ing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "repro-case2-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -139,24 +139,45 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         console.log("[post-fold] live res rids now:", liveResAfter.join(",") || "(none)");
         assert.equal(anchorAlive.length, 0, "PRECONDITION: the fold must have retired the anchored res row");
 
-        // ---- the 500: the next incremental request carries the dead anchor ----
+        // ---- #9963: the dead anchor NO LONGER hard-500s. The retire D carries
+        // ---- no rid, so the retired row's OWN flow rows keep naming it forever:
+        // ---- the append-only record still answers "this rid was issued". The
+        // ---- turn is served from the ledger's CURRENT view (the content
+        // ---- authority) and the client re-syncs onto it instead of wedging.
         const hit = {
             anchorRid, anchorIndex: 0, total: 1, arrayKey: "messages",
             elementSpans: [], body: {} as never, imageProbeHit: true,
             protocol: "anthropic", bodySystemText: "",
         } as never;
         let caught: unknown = null;
+        let v: ReturnType<typeof assembleIncrementalView> | null = null;
         try {
-            assembleIncrementalView({ hit, st: ustore(), sessionId: sid, log: (_l, _m) => {}, lastAnchorRid: anchorRid });
+            v = assembleIncrementalView({ hit, st: ustore(), sessionId: sid, log: (_l, _m) => {}, lastAnchorRid: anchorRid });
         } catch (e) { caught = e; }
-        console.log("[assemble] caught:", caught instanceof Error ? `${caught.name}: ${caught.message}` : String(caught));
-        assert.ok(caught instanceof IncrementalResendError, "must throw IncrementalResendError (-> HTTP 500)");
-        assert.match((caught as Error).message, /is not a live ledger row in the egress ledger/);
+        console.log("[assemble]", caught instanceof Error ? `${caught.name}: ${caught.message}` : "assembled (no throw)");
+        assert.equal(caught, null, "the fold-retired anchor must resolve, not 500 (#9963)");
+        assert.ok(v !== null, "the view assembles");
+        assert.equal(v!.foldResynced, true, "the dead anchor re-syncs the client onto the ledger's current view");
+        assert.equal(v!.reconcile, false, "the state is not rewritten — only the new tail is booked");
+        assert.equal(v!.seedCount, rebuildCoreFromLog(view2)!.length, "the seed is the ledger's current view (message rows)");
         console.log("");
-        console.log("=== REPRO SUCCESS ===");
-        console.log("fold retired the anchored res row (rid " + anchorRid + "); next incremental request hard-fails:");
-        console.log("  " + (caught as Error).message);
-        console.log("  -> server.ts maps IncrementalResendError to HTTP 500 (x-bili-egress: incremental)");
+        console.log("=== #9963 FIXED ===");
+        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead anchor now re-syncs the client onto the ledger's current view — no HTTP 500, the session continues.");
+
+        // ---- gate discipline (#3617, both directions): an anchor the flow never
+        // ---- issued (no birth I row) still hard-fails — the loud fault keeps its
+        // ---- identity; resolution is for PROVABLY fold-retired rids only.
+        const hitNever = {
+            anchorRid: 99999, anchorIndex: 0, total: 1, arrayKey: "messages",
+            elementSpans: [], body: {} as never, imageProbeHit: true,
+            protocol: "anthropic", bodySystemText: "",
+        } as never;
+        let caughtNever: unknown = null;
+        try {
+            assembleIncrementalView({ hit: hitNever, st: ustore(), sessionId: sid, log: (_l, _m) => {}, lastAnchorRid: anchorRid });
+        } catch (e) { caughtNever = e; }
+        assert.ok(caughtNever instanceof IncrementalResendError, "an unresolvable anchor still hard-fails (no silent full parse)");
+        assert.match((caughtNever as Error).message, /is not a live ledger row in the egress ledger/);
 
         // ---- CONTRAST: what save() would do — issue a FRESH anchor to a LIVE res row ----
         // In the real flow the compress fold happens mid-turn; the turn then completes and

@@ -1525,6 +1525,31 @@ export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rid
     return out;
 }
 
+/** #9963: did the session's append-only record ever issue this rid? The flow
+ *  keeps every row the session ever wrote — including rows a compress fold
+ *  later retired (a retire D carries no rid, so the retired row's own I/U
+ *  rows keep naming it). The serve path uses it to distinguish "the client
+ *  holds a row a fold retired" (re-sync the client onto the ledger's current
+ *  view) from "the client names a rid that was never issued" (a loud fault:
+ *  the caller never guesses, rule 0).
+ *
+ *  Deliberately an EXISTENCE check, not a watermark: replaying to a position
+ *  needs a "birth" row (egressResolveForkOpSeq's I-row rule), and a
+ *  MAX(op_seq) watermark would leak a U edit that landed above later tail rows
+ *  into the seed (the #9302 review-B1 shape). Nothing here replays — the live
+ *  view is the seed — so there is no position to get wrong. */
+export function egressFlowRidIssued(
+    db: SqliteDatabase,
+    sessionId: string,
+    rid: number,
+): boolean {
+    if (!Number.isSafeInteger(rid) || rid < 1) return false;
+    const row = db
+        .prepare("SELECT 1 AS one FROM egress_flow WHERE session_id = ? AND rid = ? LIMIT 1")
+        .get(sessionId, rid) as { one: number } | undefined;
+    return row !== undefined;
+}
+
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).
  *  null = no such op (bad seq or unknown row). */
 export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {

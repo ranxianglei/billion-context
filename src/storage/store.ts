@@ -33,6 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
+    egressFlowRidIssued as egressFlowRidIssuedInDb,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3241,6 +3242,14 @@ export class UnifiedStore {
             .prepare(`SELECT msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
             .get(sessionId, rid) as { msgid: string | null } | undefined;
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
+    }
+
+    /** #9963: did the flow ever issue this rid? Retired rows keep their flow
+     *  rows (a retire D carries no rid), so a folded anchor is recognized here;
+     *  a rid the flow never saw returns false and the caller keeps its loud
+     *  fault. */
+    egressFlowRidIssued(sessionId: string, rid: number): boolean {
+        return egressFlowRidIssuedInDb(this.db, sessionId, rid);
     }
 
     /** #7398: delete the session's egress op-log rows (state AND flow AND
