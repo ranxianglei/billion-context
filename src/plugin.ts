@@ -208,7 +208,12 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
     const blocks = new Map<string, typeof session.state.blocks>();
     for (const block of session.state.blocks) {
         if (!block.active || !block.startRef || !block.endRef) continue;
-        const key = JSON.stringify([block.startRef, block.endRef]);
+        // #9883: identity keys on the range the call REQUESTED (its args), not
+        // the covered frontier — startRef/endRef now record actual coverage,
+        // which integrity withdrawal / carrier protection can shrink below the
+        // request. requestedStartRef/requestedEndRef preserve the request; legacy
+        // blocks fall back to startRef/endRef (which held the request pre-#9883).
+        const key = JSON.stringify([block.requestedStartRef ?? block.startRef, block.requestedEndRef ?? block.endRef]);
         const sameRange = blocks.get(key) ?? [];
         sameRange.push(block);
         blocks.set(key, sameRange);
