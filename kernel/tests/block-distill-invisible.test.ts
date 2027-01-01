@@ -218,4 +218,37 @@ describe("block-boundary distill when block content is invisible (T2 deadlock)",
     assert.equal(blockById(res.state, "b4")?.active, true, "b4 stays active (#5789 ladder: visible call, result outside span)");
     assert.ok(activeTier2(res.state), "a tier-2 block should be created");
   });
+
+  it("retired block interior to the span is merged around, not consumed", () => {
+    const { core, state, messages } = buildFixture();
+    // #5765: a retired block keeps active=true, so it sits inside an ID span's
+    // [lo, hi]. resolveBlockSpan must skip it - consuming a retired block would
+    // re-summarize its material and break acp_restore's rollback guarantee, and
+    // the #5765 guard would reject the whole nudge-advertised merge. This pins
+    // that a retired INTERIOR block is merged around (stays active+retired)
+    // while the live siblings still distill into the tier-2 block.
+    blockById(state, "b2")!.retired = true;
+    const res = core.applyCompression({
+      messages: egressTailView(messages),
+      state,
+      config,
+      ranges: [{ startRef: "b1", endRef: "b4", summary: SUMMARY }],
+    });
+    assert.equal(
+      res.result.blocksCreated,
+      1,
+      "errors=" + JSON.stringify(res.result.errors) + " warnings=" + JSON.stringify(res.result.warnings),
+    );
+    assert.deepEqual(res.result.errors, []);
+    const retired = blockById(res.state, "b2")!;
+    assert.equal(retired.active, true, "retired b2 must stay active");
+    assert.equal(retired.retired, true, "retired b2 must stay retired (not consumed)");
+    for (const id of ["b1", "b3", "b4"]) {
+      assert.equal(blockById(res.state, id)?.active, false, id + " should be consumed");
+    }
+    const merged = activeTier2(res.state);
+    assert.ok(merged, "a tier-2 block should be created");
+    // b2's material (r1,k1,l1) is NOT re-summarized into the merge.
+    assert.deepEqual(merged!.effectiveMessageIds, ["u0", "a0", "u1", "a1", "r2", "k2"]);
+  });
 });

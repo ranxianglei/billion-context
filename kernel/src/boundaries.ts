@@ -242,6 +242,15 @@ function resolveBlockSpan(
   let minIndex = Number.POSITIVE_INFINITY;
   let maxIndex = Number.NEGATIVE_INFINITY;
   for (const block of activeBlocks(input.state)) {
+    // #5765: retired blocks keep active=true (retire is a flag, not
+    // deactivation), so they show up in activeBlocks() and inside [lo, hi].
+    // Consuming one in a distill merge would re-summarize its material into the
+    // parent's resident summary and flip it inactive, breaking acp_restore's
+    // rollback guarantee - and the #5765 guard would then reject the whole
+    // nudge-advertised span. Skip it: a retired block interior to the span is
+    // merged around, exactly as the pre-ID-span blockVisibleInRange path did
+    // (it never saw retired blocks; their summaries are out of the resident view).
+    if (block.retired) continue;
     const n = blockRefNumber(block.blockId);
     if (n === null || n < lo || n > hi) continue;
     if (!nestedSeen.has(block.blockId)) {
