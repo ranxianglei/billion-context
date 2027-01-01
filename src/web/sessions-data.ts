@@ -1738,6 +1738,22 @@ export function buildEgressFlowPage(sessionId: string, afterSeq: number, limit: 
  *  ride the list wire. */
 function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
     const content = r.bytes !== null ? egressRowContent(r.bytes, r.type, "") : null;
+    // #9841 (owner ask): a D row's preview IS its delete range — the payload
+    // carries the inclusive rid endpoints; render them in the page's m-ref
+    // language (m00003–m0196, one ref when start = end). An unparseable
+    // payload leaves the preview empty — honest, same discipline as corrupt
+    // bytes rows.
+    let dPreview: string | undefined;
+    if (r.rowType === "D" && r.dPayload !== null) {
+        try {
+            const range = JSON.parse(r.dPayload) as { start?: unknown; end?: unknown };
+            const s = typeof range.start === "number" && Number.isSafeInteger(range.start) ? range.start : null;
+            const e = typeof range.end === "number" && Number.isSafeInteger(range.end) ? range.end : null;
+            if (s !== null && e !== null && s <= e) {
+                dPreview = s === e ? egressHandoffRef(s) : egressHandoffRef(s) + "–" + egressHandoffRef(e);
+            }
+        } catch {}
+    }
     return {
         opSeq: r.opSeq,
         rowType: r.rowType,
@@ -1756,7 +1772,9 @@ function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
                   ...(content.toolName !== undefined ? { toolName: content.toolName } : {}),
                   ...(content.previewSource.length > 0 ? { preview: messagePreview(content.previewSource) } : {}),
               }
-            : {}),
+            : dPreview !== undefined
+              ? { preview: dPreview }
+              : {}),
     };
 }
 

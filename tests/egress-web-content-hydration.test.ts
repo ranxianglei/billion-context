@@ -492,6 +492,7 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
         // their message lives. Neither row type had a fixture before.
         vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, 9, 'D', NULL, NULL, NULL, 'text', NULL, '{\"start\":2,\"end\":2}', NULL, 1700000000300)").run(sid);
         vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, 10, 'U', 3, NULL, NULL, 'text', 'res', '{\"role\":\"assistant\"}', NULL, 1700000000400)").run(sid);
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, direction, payload, bytes, created_at) VALUES (?, 11, 'D', NULL, NULL, NULL, 'text', NULL, '{\"start\":4,\"end\":6}', NULL, 1700000000500)").run(sid);
         const guardPage = buildEgressFlowPage(sid, 7, 3);
         assert.ok(guardPage.ok);
         assert.deepEqual(guardPage.rows.map((r) => r.opSeq), [8, 9, 10], "the window after op 7 carries the D and U fixtures");
@@ -499,6 +500,10 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
         assert.equal(guardPage.rows[1]!.deleted, false, "a D row is a deletion record, not a message — it never reads deleted");
         assert.equal(guardPage.rows[2]!.rowType, "U");
         assert.equal(guardPage.rows[2]!.deleted, false, "a U row on a live rid reads alive");
+        assert.equal(guardPage.rows[1]!.preview, "m00002", "a D row's preview is its delete range in m-ref language (start = end → one ref)");
+        const rangePage = buildEgressFlowPage(sid, 10, 1);
+        assert.ok(rangePage.ok);
+        assert.equal(rangePage.rows[0]!.preview, "m00004–m00006", "a multi-rid D range renders start–end");
         vd().prepare("DELETE FROM egress_state WHERE session_id = ? AND rid = 3").run(sid);
         const uGone = buildEgressFlowPage(sid, 7, 3);
         assert.ok(uGone.ok);
