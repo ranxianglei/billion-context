@@ -2733,13 +2733,25 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     filteredIds.map((id) => input.messages.find((entry) => entry.id === id)),
     consumedBlockIds.map((id) => blockById(input.state, id)),
   );
-  // #8015: an auto-split stripped the kept higher-tier block's ids from the
-  // coverage but the requested refs still span them — persisting them would
-  // claim ownership the block does not have (two active blocks with overlapping
-  // recorded spans, "partially covered" on the real coverage). Record
-  // the covered frontier instead; untouched folds keep the requested refs.
+  // #8015 / #9883: the recorded span must be the block's ACTUAL coverage, not
+  // the requested range. An auto-split strips the kept higher-tier block's ids
+  // (#8015) and an integrity withdrawal / carrier exclusion strips the
+  // leading/trailing residue (#9883) — in both cases the requested refs span
+  // messages the block does not own. Persisting the request made the nudge/receipt
+  // block-map claim coverage that contradicts the compressible-ranges list: the
+  // withdrawn residue stays visible and compressible, yet the block-map said it
+  // was already inside the block, so the model saw a self-contradictory nudge and
+  // re-folded the residue in circles. Record the covered frontier for every RAW
+  // message fold (an untouched fold's frontier equals the requested refs, so it is
+  // unchanged). Block-boundary distillation (bN..bM) keeps its block-ID specs:
+  // resolveBlockSpan derives their m-ref span from effectiveMessageIds. The
+  // requested range is preserved separately (requestedStartRef/requestedEndRef)
+  // for foreign-carrier identity matching (#2970), which keys on the requested range.
+  const isRawMessageRange =
+    refToIndex(input.spec.startRef) !== null &&
+    refToIndex(input.spec.endRef) !== null;
   const coveredRefs =
-    boundaryKeptBlockIds.length > 0
+    boundaryKeptBlockIds.length > 0 || isRawMessageRange
       ? [...effectiveMessageIds]
           .map((id) => refForRaw(input.state.messageRefs, id))
           .filter((ref): ref is string => ref !== null && ref !== BLOCKED_REF)
@@ -2768,6 +2780,8 @@ function applySingleRange(input: SingleRangeInput): SingleRangeOutcome {
     compressCallId: input.spec.compressCallId,
     startRef: ledgerStartRef,
     endRef: ledgerEndRef,
+    requestedStartRef: input.spec.startRef,
+    requestedEndRef: input.spec.endRef,
     ...(coveredRanges && coveredRanges.length > 0
       ? { coveredRanges }
       : {}),
