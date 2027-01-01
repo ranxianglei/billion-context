@@ -89,7 +89,19 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         if (blocks.length === 0) continue;
         hasProbeChanges = true;
         const content = blocks.map((block) => {
-            const collected = collectBlockContent(state, block, source, { full: false }).text;
+            // A re-fold that overlaps an ACTIVE block must not re-expand that
+            // block's raw messages from the wire view — the model already
+            // consumed them into a summary.
+            // One tier up means showing the overlapping block's summary in
+            // place of its messages, exactly what collectBlockContent does for
+            // declared direct children. Widen directBlockIds to every active
+            // block whose effective coverage intersects this block's; nested
+            // children are a subset, so the declared set is preserved.
+            const sourceIds = new Set(block.effectiveMessageIds);
+            const overlappingBlockIds = state.blocks
+                .filter((candidate) => candidate.active && candidate.effectiveMessageIds.some((id) => sourceIds.has(id)))
+                .map((candidate) => candidate.blockId);
+            const collected = collectBlockContent(state, { ...block, directBlockIds: overlappingBlockIds }, source, { full: false }).text;
             if (collected.trim()) return collected;
             // An inline-restored block may no longer have originals in the wire view.
             const cached = blockContentSnapshot(ctx.session.blockContents, block);
