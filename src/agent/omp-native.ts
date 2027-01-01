@@ -32,6 +32,7 @@ import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
+import { pluginCompressionProxyEnabled } from "../knobs.js";
 import { BILI_HOST_RECOVERY_OWNER_HEADER, BILI_HOST_RECOVERY_OWNER_OMP } from "../util.js";
 
 /** Decides whether the native bootstrap should run in this process. */
@@ -162,6 +163,17 @@ export async function ompIncrementalBeforeSend(_url: string, init: RequestInit |
         // so there is no conversation header to read here).
         const sid = typeof b.prompt_cache_key === "string" ? b.prompt_cache_key.trim() : "";
         if (sid.length === 0) { return; }
+        // #9882: delegation stamp at the fetch chokepoint — omp never emits
+        // header events, so the envelope path below was the ONLY place the
+        // marker rode; the compression channel needs it on EVERY request
+        // (knob-gated, verdict-independent — an older proxy ignores the
+        // unknown header). The envelope path re-sets the same values
+        // idempotently when it lands.
+        if (pluginCompressionProxyEnabled()) {
+            headers.set("x-bili-plugin", "omp");
+            headers.set("x-bili-plugin-conversation", sid);
+            headers.set("x-bili-plugin-compression", "proxy");
+        }
         // #5403/#5418: feed the SAME proven id list into the shared watermark
         // channel (the fetch chokepoint emits x-bili-pf-count + tail-ids; core
         // = pf-channel.ts) on EVERY parsed ANTHROPIC-WIRE model request —

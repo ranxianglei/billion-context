@@ -25,11 +25,11 @@ import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { validateMsgIds } from "../msgid-pin.js";
 import type { DirectSendPrep } from "./native-intercept.js";
-import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, forwardTool, fetchStatus, fetchProxyVersion, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, detectProxyBase, destinationRoutedThroughProxy, fetchManifest, fetchManifestHeaders, forwardTool, fetchStatus, fetchProxyVersion, manifestAdvertisesChannel, postIdentityRegister, reportRuntimeInfoOnChange, armedIdleNotice, noSessionWarning, nonHttpProvidersFromEnv, type ForwardedToolResult, type ManifestTool } from "./shared.js";
 import { createForkAdopter } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { plainHttpTrusted } from "../private-host.js";
-import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition } from "../knobs.js";
+import { allowPrivateHttpProviders, debugEnabled, guardrailBashTimeout, guardrailMaxOutputBytes, guardrailRepetition, pluginCompressionProxyEnabled } from "../knobs.js";
 import { hostProfileFor } from "../host-profiles.js";
 
 export type Ctx = {
@@ -953,7 +953,7 @@ function noProxyWarning(agent: string): string {
 
 const RETRY_INTERVAL_MS = 10000;
 
-type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[]; truncateOk?: boolean };
+type RegisterState = { sid?: string; toolsFor?: string; toolsReady?: boolean; pending?: Promise<void>; retryAt?: number; identityAt?: string; carriedSids?: Set<string>; retryIntervalMs: number; manifestPrime?: { base: string; tools: Promise<ManifestTool[] | undefined> }; registeredTools?: ManifestTool[]; truncateOk?: boolean; compressionChannel?: boolean };
 
 // #2708: pi rebuilds its executable tool list per request — _refreshToolRegistry() walks
 // the live extension instances' tool maps into _toolRegistry, and setActiveToolsByName()
@@ -1053,11 +1053,32 @@ async function registerTools(pi: ExtensionAPI, ctx: Ctx, state: RegisterState, a
                 return;
             }
         }
+        // #9882: compression-channel delegation. When the proxy advertises
+        // the channel, the wire injector serves the whole ACP toolset and
+        // the server owns the compression loop — a local registration would
+        // be worse than dead weight: the host's copies ride the wire and
+        // SHADOW the server's injected definitions (mergeOwnedTools keeps
+        // the client's version), pulling compression back to the client.
+        // So the channel path skips registration entirely; the identity
+        // register below still runs (conversation/parent binding is
+        // independent of tool ownership). The probe sits AFTER the manifest
+        // fetch to keep the fetch's narrowing and failure path untouched —
+        // one extra headers GET per new session is the price. A probe
+        // failure is NOT a verdict: stay on the registration path.
+        let channel = state.compressionChannel === true;
+        if (!channel && pluginCompressionProxyEnabled()) {
+            try {
+                channel = manifestAdvertisesChannel(await fetchManifestHeaders(proxyBase));
+                if (channel) state.compressionChannel = true;
+            } catch {
+                // unknown — the registration path below covers it
+            }
+        }
         try {
             // toolsFor (not sid) guards the register loop: a retry after a
             // failed identity register re-fetches the manifest but must NOT
             // re-register the tools (the host may not dedupe by name).
-            if (state.toolsFor !== sid) {
+            if (!channel && state.toolsFor !== sid) {
                 for (const t of tools) pi.registerTool(manifestToTool(proxyBase, t, agent));
                 state.toolsFor = sid;
                 // #2708: remember what we put in the host registry so the
@@ -1822,6 +1843,13 @@ export function createBiliPlugin(agentOverride?: string, opts?: { retryIntervalM
                 }
                 if (state.toolsReady === true) {
                     headers["x-bili-plugin"] = agent;
+                    // #9882: delegation stamp — knob-gated, verdict-independent:
+                    // an older proxy ignores the unknown header (legacy lane),
+                    // a newer one executes compression server-side and injects
+                    // the toolset from the wire. In channel mode toolsReady
+                    // still flips (the manifest came FROM the proxy — #9078
+                    // evidence), so the marker rides too.
+                    if (pluginCompressionProxyEnabled()) headers["x-bili-plugin-compression"] = "proxy";
                     // #9078 (review): compaction-ownership evidence (carriedSids)
                     // requires toolsReady — reaching it means the manifest was
                     // fetched FROM the proxy, i.e. a request actually routed

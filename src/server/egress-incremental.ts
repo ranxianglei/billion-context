@@ -83,14 +83,20 @@ interface InternalFallbackLane {
     readonly zcodeMemory: boolean;
     /** The plugin lane degraded to a zombie mid-demotion (#2155 self-heal). */
     readonly degraded: boolean;
-    /** Hermes proxy-compression channel (#4855). */
-    readonly compressionProxy: boolean;
 }
 
 /** The single entry point: any one lane carrying a non-session payload keeps
- *  the full-parse skip. */
+ *  the full-parse skip.
+ *
+ *  #9882 re-adjudication: the proxy-compression channel (#4855 — `x-bili-plugin-
+ *  compression: proxy`) is NO LONGER a fallback lane here. Its payload IS the
+ *  host's echoed conversation (shape-wise identical to the plugin lane — the
+ *  host merely defers the toolset server-side), so the #8854 pairing premise
+ *  holds and the lane now joins the armed list. The old conservative-unarmed
+ *  stance existed only because no plane-on replay-fidelity test pinned the
+ *  lane; tests/plugin-protocol.test.ts now carries that plane-on pin. */
 export function isInternalFallbackLane(lane: InternalFallbackLane): boolean {
-    return isZcodeMemoryLane(lane) || isDegradedPluginLane(lane) || isCompressionProxyLane(lane);
+    return isZcodeMemoryLane(lane) || isDegradedPluginLane(lane);
 }
 
 /**
@@ -114,18 +120,6 @@ function isZcodeMemoryLane(lane: InternalFallbackLane): boolean {
  */
 function isDegradedPluginLane(lane: InternalFallbackLane): boolean {
     return lane.degraded;
-}
-
-/**
- * Hermes proxy-compression channel (#4855): the host defers its toolset
- * server-side. The payload is shape-wise the host's echoed conversation, but
- * no test pins its replay fidelity under a plane-on install (the plugin-
- * protocol suite runs this lane with the plane OFF), so it stays conservative
- * and unarmed. Re-adjudicate (move to the armed list) once a plane-on Hermes
- * e2e pins that the host faithfully replays the server-executed tool turns.
- */
-function isCompressionProxyLane(lane: InternalFallbackLane): boolean {
-    return lane.compressionProxy;
 }
 
 /**
