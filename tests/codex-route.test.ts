@@ -153,3 +153,27 @@ test("CC Switch Direct routes only its active provider base_url with reversible 
         "a CC Switch rewrite after install must not be fought or adopted as a new backup",
     );
 });
+
+test("a quoted top-level openai_base_url blocks install; one inside a sub-table does not", () => {
+    const quotedTop =
+        'model = "gpt-test"\n"openai_base_url" = "https://other.example/v1"\n';
+    const blocked = planCodexRoute(quotedTop, { origin });
+    assert.equal(blocked.action, "conflict");
+    assert.equal(blocked.conflict?.kind, "foreign-openai-base-url");
+    const singleQuoted = planCodexRoute(
+        'model = "x"\n\'openai_base_url\' = "https://other.example/v1"\n',
+        { origin },
+    );
+    assert.equal(
+        singleQuoted.action,
+        "conflict",
+        "single-quoted form must not slip past the guard",
+    );
+    const nested =
+        'model = "x"\n[model_providers.custom]\n"openai_base_url" = "https://nested.example/v1"\n';
+    assert.equal(
+        planCodexRoute(nested, { origin }).action,
+        "install",
+        "a quoted key inside a sub-table is not a top-level duplicate",
+    );
+});
