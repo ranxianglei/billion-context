@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, DefaultPlanStrategy, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex } from "acp-kernel";
+import { collectBlockContent, countMessageTokens, defaultCountTokens, formatRanges, formatTagTime, hideConsumedCompressCalls, indexToRef, parseBoundary, viableRanges, DefaultPlanStrategy, type CompressionCore, type Config, type CompressionBlock, type CompressibleRange, type CoreMessage, type CompressionState, type NudgeDecision, type CompressParseDiagnostics, refToIndex, resolveBlockSpan } from "acp-kernel";
 import { loadConfigFile, resolveMessageTimestamps } from "./config.js";
 import { excludeDeadRefRanges, handleAcpStatus, liveCompressionRanges } from "./acp-status.js";
 import { handleAcpCache, prefixTokensBeforeRef, recordCacheFoldsFromBlocks } from "./cache-ledger.js";
@@ -641,6 +641,7 @@ export function effectiveCompressedDetail(
     ranges: Array<{ startRef: string; endRef: string }>,
     highest: number,
     warnings: string[],
+    foldedSpans?: Array<{ requestedStartRef: string; requestedEndRef: string; startRef: string; endRef: string }>,
 ): string {
     if (ranges.length === 0) return "";
     const hi = `m${String(highest).padStart(5, "0")}`;
@@ -648,6 +649,30 @@ export function effectiveCompressedDetail(
         .map((rg) => {
             const s = M_REF_NUM_RE.exec(rg.startRef.trim());
             const e = M_REF_NUM_RE.exec(rg.endRef.trim());
+            // #9885: an IN-BOUNDS raw fold whose coverage was shrunk by an
+            // integrity withdrawal / carrier exclusion must headline the
+            // ACTUAL folded span, not the request (#9883's receipt-side
+            // residual). The created blocks carry the requested range
+            // (requestedStartRef/EndRef) and the actual covered frontier
+            // (resolveBlockSpan). Override only when an in-bounds m-ref range
+            // maps to created block(s) whose actual span is a strict shrinkage
+            // of the request. Above-frontier ranges keep the #6855 clamp path
+            // below; bN/block-ref, unmatched, and non-shrunk ranges keep the
+            // requested display (worst case = the pre-fix receipt, never wrong).
+            // The requested number stays in `warnings` for correlation.
+            if (foldedSpans && s && e && highest > 0 && Number(e[1]) <= highest) {
+                const matching = foldedSpans.filter(
+                    (f) => f.requestedStartRef === rg.startRef.trim() && f.requestedEndRef === rg.endRef.trim(),
+                );
+                const parsed = matching.map((f) => ({ f, fs: M_REF_NUM_RE.exec(f.startRef), fe: M_REF_NUM_RE.exec(f.endRef) }));
+                if (matching.length > 0 && parsed.every((x) => x.fs && x.fe)) {
+                    const loEntry = parsed.reduce((a, b) => (Number(a.fs![1]) <= Number(b.fs![1]) ? a : b));
+                    const hiEntry = parsed.reduce((a, b) => (Number(a.fe![1]) >= Number(b.fe![1]) ? a : b));
+                    if (Number(loEntry.fs![1]) > Number(s[1]) || Number(hiEntry.fe![1]) < Number(e[1])) {
+                        return `${loEntry.f.startRef}–${hiEntry.f.endRef}`;
+                    }
+                }
+            }
             const clamped =
                 highest > 0 &&
                 !!s && !!e &&
@@ -2093,9 +2118,24 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // the success line too, not only on total failure.
         // #6855: headline echoes the EFFECTIVE (kernel-clamped) range, not the
         // requested one — the requested number stays in `warn` for correlation.
+        // #9885: also hand it the created blocks' ACTUAL covered spans (keyed by
+        // the requested range they were minted from) so an integrity-withdrawal /
+        // carrier-exclusion shrinkage is reported as the real fold, not the request.
         // #9725: res.state — the state the (gated-off) commit above would have
         // installed; for an egress fold ctx.session.state may still be PRE-fold.
-        const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(res.state), r.warnings);
+        const foldedSpans = newFoldBlocks
+            .map((b) => {
+                const span = resolveBlockSpan(b, res.state.messageRefs.byRaw);
+                if (!span) return null;
+                return {
+                    requestedStartRef: b.requestedStartRef ?? b.startRef ?? "",
+                    requestedEndRef: b.requestedEndRef ?? b.endRef ?? "",
+                    startRef: span.startRef,
+                    endRef: span.endRef,
+                };
+            })
+            .filter((f): f is { requestedStartRef: string; requestedEndRef: string; startRef: string; endRef: string } => f !== null);
+        const effectiveDetail = effectiveCompressedDetail(ranges, highestMappedRef(res.state), r.warnings, foldedSpans);
         let msg = `[Compressed ${effectiveDetail} → ${r.blocksCreated} block(s), ~${r.tokensCompressed} tokens saved.${warn}${applyErrorNote(r)}]`;
         // 2026-11-18 (owner): receipts are the only system lines that quote
         // user speech (Last-user anchor / summary content) yet carry NO <acp>
