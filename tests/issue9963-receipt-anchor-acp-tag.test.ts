@@ -142,6 +142,7 @@ test("#9963: the default-path fold receipt is stamped with a <bili-anchor> + acp
     assert.ok(receipt.endsWith("folded receipt 9963"), "the original receipt text follows the stamp unchanged");
     const anchorRid = Number(m[1]);
     const tagRid = refToIndex(m[2]!);
+    assert.ok(tagRid !== null, `the acp tag ref ${m[2]} must parse to a ledger rid`);
     assert.ok(anchorRid >= 1, `the anchor rid must be a ledger rid (got ${m[1]})`);
     assert.equal(anchorRid, tagRid, "the anchor's rid IS the acp tag's rid (锚点内容就是acp标签自己 → shared rid)");
 
