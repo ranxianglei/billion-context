@@ -13,6 +13,7 @@ import { setLogCapture } from "../src/logger.ts";
 import { strippedResponseIdWarning } from "../src/util.ts";
 import { createResponsesAdapter } from "../src/loop/index.ts";
 import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 // #1954: bili's Responses adapter replays `input` as the FULL conversation and
 // strips `previous_response_id`, so it cannot materialize the history a native-
@@ -188,7 +189,11 @@ async function driveDeltaContinuation(url: string, bodies: string[], keepEnv: st
     }
 }
 
-test("#1954 HTTP path: delta continuation strips the id, does NOT rebuild history, and warns", async () => {
+test("#1954 HTTP path: delta continuation strips the id, does NOT rebuild history, and warns", async (t) => {
+    // #9732: the #1954 delta-continuation gap (turn-1 history NOT rebuilt into
+    // the delta forward) is a legacy eg-off contract. The egress plane rebuilds
+    // history from the rid-anchored ledger, so this pin is eg-off-only.
+    if (egressPlaneGateOn()) { t.skip("#1954 delta-continuation gap is eg-off-only; eg-on rebuilds history from the ledger"); return; }
     _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
@@ -209,7 +214,11 @@ test("#1954 HTTP path: delta continuation strips the id, does NOT rebuild histor
     }
 });
 
-test("#1954 HTTP path: ACP_KEEP_RESPONSE_ID=1 keeps the id forwarded and stays silent", async () => {
+test("#1954 HTTP path: ACP_KEEP_RESPONSE_ID=1 keeps the id forwarded and stays silent", async (t) => {
+    // #9732: the #1954 delta-continuation gap (turn-1 history NOT rebuilt into
+    // the delta forward) is a legacy eg-off contract. The egress plane rebuilds
+    // history from the rid-anchored ledger, so this pin is eg-off-only.
+    if (egressPlaneGateOn()) { t.skip("#1954 delta-continuation gap is eg-off-only; eg-on rebuilds history from the ledger"); return; }
     _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});

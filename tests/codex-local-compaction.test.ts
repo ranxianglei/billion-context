@@ -16,6 +16,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest } from "../src/session.ts";
 import { CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX, CODEX_COMPACT_ID_PREFIX, CODEX_COMPACT_SENTINEL, nativeCompactionKey } from "../src/codex-compact.ts";
 import { egressPlaneGateOn } from "../src/knobs.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.js";
 
 // Issue #2372 / #9403 regression: codex's LOCAL auto-compaction (rollout
 // event type:"compacted") never transits the proxy — no compaction_trigger
@@ -61,6 +62,20 @@ function fcEvents(callId: string, args: string): string {
     ].join("");
 }
 
+// A genuine assistant MESSAGE reply. Under eg-on the proxy consumes the compress
+// function_call (it drives the fold) and emits only an unstamped compression
+// marker, which is NOT a model-reply anchor — a turn-2 forking on it bootstraps
+// against the non-empty ledger (#9633). A real message gets the res stamp + a
+// reasoning anchor, giving the next turn a genuine fork point.
+function msgEvents(id: string, text: string): string {
+    return [
+        sse("response.output_item.added", { item: { type: "message", id, role: "assistant", status: "in_progress", content: [] }, output_index: 0 }),
+        sse("response.output_text.delta", { item_id: id, output_index: 0, content_index: 0, delta: text }),
+        sse("response.output_text.done", { item_id: id, output_index: 0, content_index: 0, text }),
+        sse("response.output_item.done", { item: { type: "message", id, role: "assistant", status: "completed", content: [{ type: "output_text", text }] }, output_index: 0 }),
+    ].join("");
+}
+
 // 14 messages at ~1100 tokens each (~15.4K total, under the 30K window —
 // preflight stays off for the seed turn). The kernel protects the last 5
 // messages and a 5K-token tail, so with the first 9 at ~9.9K tokens they sit
@@ -95,6 +110,11 @@ type Harness = {
 
 async function startHarness(dir?: string): Promise<Harness> {
     const bodies: string[] = [];
+    // Each harness gets its OWN store dir: the no-dir default is a single shared
+    // per-process test dir, so the eg-on egress ledger (keyed by session_id) would
+    // leak across tests and a later seed would bootstrap against a NON-EMPTY
+    // ledger (#9633). Isolation keeps every test's first turn a fresh bootstrap.
+    const ownedDir = dir === undefined ? mkdtempSync(join(tmpdir(), "bili-local-compaction-")) : undefined;
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c: Buffer) => chunks.push(c));
@@ -114,9 +134,11 @@ async function startHarness(dir?: string): Promise<Harness> {
                 });
                 res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
                 res.write(fcEvents("call_p", compressArgs));
+                res.write(msgEvents("msg_seed", "Seed reply."));
                 res.write(completed(3000));
             } else {
                 res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+                res.write(msgEvents(`msg_turn_${bodies.length}`, "Continued reply."));
                 res.write(completed(800));
             }
             res.end();
@@ -126,7 +148,7 @@ async function startHarness(dir?: string): Promise<Harness> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    const store = new SessionStore({ dir, enabled: true });
+    const store = new SessionStore({ dir: dir ?? ownedDir, enabled: true });
     _setStoreForTest(store);
     setRegistryForTest({});
     _resetSessionsForTest();
@@ -167,21 +189,46 @@ async function startHarness(dir?: string): Promise<Harness> {
             upstream.closeIdleConnections?.();
             await once(upstream, "close");
             store.closeQuietly();
+            if (ownedDir !== undefined) rmrf(ownedDir);
         },
     };
 }
 
-async function seedFoldedSession(h: Harness): Promise<void> {
+async function seedFoldedSession(h: Harness): Promise<unknown[]> {
     const r = await fetch(h.url, {
         method: "POST",
         headers: { "content-type": "application/json", "user-agent": CODEX_UA },
         body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "codex-sess-a", instructions: "You are the test coding agent.", input: seedInput() }),
     });
     assert.equal(r.status, 200);
-    await r.text();
+    const seedText = await r.text();
     const s = listSessions().find((x) => x.meta.label === "codex-sess-a");
     assert.ok(s, "seed session exists");
     assert.ok((s!.state.blocks ?? []).some((b) => b.active), "seed session has an active fold");
+    // The stamped seed reply is the fork point: eg-on needs the turn-1 assistant
+    // echo (with its reasoning anchor) before any turn-2 user item, exactly as
+    // codex-turn-isolation.test.ts does.
+    const echo = clientReplyFromProxy("responses", seedText, true);
+    assert.ok(Array.isArray(echo) && echo.length > 0, "seed reply echoes output items");
+    // Booking turn: fork on the stamped seed reply so the ledger books it, and
+    // receive a genuine assistant MESSAGE reply (the mock's turn-2+ message). A
+    // message reply is booked as a messageRef immediately, so the echo we return
+    // is an ALREADY-BOOKED, latest-issued anchor: a test turn-2 forking on it
+    // re-uses existing refs (no drift / no re-seed) instead of booking the echoed
+    // reply as a brand-new ref. Without this, the first turn-2 books the seed
+    // reply as a new ref and the refs-stability assertions drift by one.
+    const r2 = await fetch(h.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": CODEX_UA },
+        body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "codex-sess-a", instructions: "You are the test coding agent.", input: [...seedInput(), ...echo] }),
+    });
+    assert.equal(r2.status, 200, "booking turn succeeds");
+    await r2.text();
+    // Return the SEED reply echo (now booked as a ref by the booking turn), not
+    // the booking reply: a test turn-2 forking on this already-booked anchor
+    // re-uses its ref (no drift). The booking reply is an orphan the eg-on
+    // reconcile path retires when the client forks on the older received anchor.
+    return echo;
 }
 
 test("drift pin: codex local-compaction summary template header is versioned (#2372)", () => {
@@ -252,13 +299,13 @@ test("native checkpoint identity excludes bili carriers and malformed input, and
 test("a non-Codex opaque item does not reset active folds", async () => {
     const h = await startHarness();
     try {
-        await seedFoldedSession(h);
+        const seedEcho = await seedFoldedSession(h);
         const session = listSessions().find(s => s.meta.label === "codex-sess-a")!;
         const ids = session.state.blocks.map(block => block.blockId);
         const response = await fetch(h.url, {
             method: "POST", headers: { "content-type": "application/json", "user-agent": "ordinary-responses-client" },
             body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "codex-sess-a", input: [
-                { type: "compaction", encrypted_content: "opaque-client-data" }, ...seedInput(),
+                { type: "compaction", encrypted_content: "opaque-client-data" }, ...seedInput(), ...seedEcho,
             ] }),
         });
         assert.equal(response.status, 200, await response.text());
@@ -270,14 +317,14 @@ test("a non-Codex opaque item does not reset active folds", async () => {
 test("first observing an older native checkpoint preserves fully covered folds", async () => {
     const h = await startHarness();
     try {
-        await seedFoldedSession(h);
+        const seedEcho = await seedFoldedSession(h);
         const session = listSessions().find(s => s.meta.label === "codex-sess-a")!;
         const ids = session.state.blocks.map(block => block.blockId);
         const refsBefore = { ...session.state.messageRefs.byRaw };
         const response = await fetch(h.url, {
             method: "POST", headers: { "content-type": "application/json", "user-agent": CODEX_UA },
             body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "codex-sess-a", input: [
-                { type: "compaction", encrypted_content: "older-native-checkpoint" }, ...seedInput(),
+                { type: "compaction", encrypted_content: "older-native-checkpoint" }, ...seedInput(), ...seedEcho,
             ] }),
         });
         assert.equal(response.status, 200, await response.text());
@@ -354,11 +401,11 @@ test("e2e #2372: codex replaying [summary, retained tail] is handled transparent
 test("negative #2372: non-codex UA with the same compacted shape does NOT rebase", async () => {
     const h = await startHarness();
     try {
-        await seedFoldedSession(h);
+        const seedEcho = await seedFoldedSession(h);
         const r = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": "TraeCode/2.4.3 (Linux; x86_64)" },
-            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "codex-sess-a", instructions: "You are the test coding agent.", input: compactedInput() }),
+            body: JSON.stringify({ model: "gpt-resp", stream: true, session_id: "codex-sess-a", instructions: "You are the test coding agent.", input: [...compactedInput(), ...seedEcho] }),
         });
         assert.equal(r.status, 200);
         await r.text();
@@ -377,7 +424,7 @@ test("negative #2372: non-codex UA with the same compacted shape does NOT rebase
 test("negative #2372: codex UA + decimated coverage but no summary template does NOT rebase (#1195 churn path stays on fold-reconcile)", async () => {
     const h = await startHarness();
     try {
-        await seedFoldedSession(h);
+        const seedEcho = await seedFoldedSession(h);
         const r = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA },
@@ -390,6 +437,7 @@ test("negative #2372: codex UA + decimated coverage but no summary template does
                     { type: "message", role: "user", content: "A different rewritten head — no codex template here. " + "HEAD_.repeat".repeat(40) },
                     seedInput()[12],
                     seedInput()[13],
+                    ...seedEcho,
                 ],
             }),
         });
@@ -405,7 +453,7 @@ test("negative #2372: codex UA + decimated coverage but no summary template does
 test("negative #2372: user pasting the template text while history is intact does NOT rebase", async () => {
     const h = await startHarness();
     try {
-        await seedFoldedSession(h);
+        const seedEcho = await seedFoldedSession(h);
         const r = await fetch(h.url, {
             method: "POST",
             headers: { "content-type": "application/json", "user-agent": CODEX_UA },
@@ -414,7 +462,7 @@ test("negative #2372: user pasting the template text while history is intact doe
                 stream: true,
                 session_id: "codex-sess-a",
                 instructions: "You are the test coding agent.",
-                input: [...seedInput(), { type: "message", role: "user", content: `${CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX} that a colleague pasted into the chat for reference — not a compaction boundary.` }],
+                input: [...seedInput(), ...seedEcho, { type: "message", role: "user", content: `${CODEX_LOCAL_COMPACTION_SUMMARY_PREFIX} that a colleague pasted into the chat for reference — not a compaction boundary.` }],
             }),
         });
         assert.equal(r.status, 200);
