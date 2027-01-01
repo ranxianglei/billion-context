@@ -33,7 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
-    egressFlowCarriersAfter,
+    egressFlowFoldCarriers,
     egressFlowFoldWitness,
     egressStateRead,
     egressStateRowByRid,
@@ -3261,52 +3261,28 @@ export class UnifiedStore {
      *  the carrier's own birth rid. A visited set bounds it (a cyclic ledger
      *  resolves to null — loud upstream, never an infinite loop).
      *
-     *  Coverage corroboration: the flow proves the rid was ISSUED and RETIRED;
-     *  the block's coveredRanges / effectiveMessageIds prove the carrier
-     *  REPLACES it (not merely follows it). Without that second proof a
-     *  non-fold deleter (orphan sweep, emergency truncation) would be mapped
-     *  onto unrelated later content — the silent wrong-answer shape rule 0
-     *  forbids. null = unresolved; the caller keeps its hard fault. */
+     *  Flow order is the binding: one booking books one D op per folded range,
+     *  in range order, and then one carrier per block, in the SAME order, so
+     *  the position of the retiring D op (witness.runIndex) names its carrier.
+     *  Nothing outside the flow is consulted — no block declaration, no msgid
+     *  match. A retirement that booked no carrier after it (a non-fold delete:
+     *  orphan sweep, emergency truncation, the tool-side fold that deliberately
+     *  books none) resolves to null and the caller keeps its hard fault
+     *  (rule 0: never a silent re-anchor onto unrelated content). */
     egressFoldCarrierByRetiredRid(sessionId: string, rid: number): number | null {
         let current = rid;
         const visited = new Set<number>();
-        // The block ledger is one read for the whole walk (this runs on the
-        // wedge-retry hot path — never reload it per chain step).
-        const blocks = this.egressBlockView(sessionId);
         while (!visited.has(current)) {
             visited.add(current);
             const witness = egressFlowFoldWitness(this.db, sessionId, current);
             if (witness === null) return null;
-            // A single fold turn can create several blocks (multi-range fold):
-            // the carriers after the D run are a short RUN. Pick the carrier
-            // whose block DECLARES coverage of the rid — the only authoritative
-            // binding; "the first carrier after the D op" would mis-pair a
-            // multi-block fold.
-            const carriers = egressFlowCarriersAfter(this.db, sessionId, witness.retireSeq);
-            let next: number | null = null;
-            for (const c of carriers) {
-                const block = blocks.get(c.carrierMsgid.slice("acp_summary_".length));
-                if (block === undefined) continue;
-                const coveredRanges = block.coveredRanges ?? [];
-                // Identity is the RID form only. The msgid-form branch that
-                // used to corroborate here is dropped: a msgid can recur (a
-                // client message re-sent after a reconcile and re-booked under a
-                // fresh rid), so matching on it could bind the dead rid to an
-                // UNRELATED later fold's carrier — a silent re-anchor (rule 0).
-                const covered = coveredRanges.some((r) => current >= r.start && current <= r.end)
-                    || block.effectiveMessageIds?.includes(`r${current}`) === true;
-                if (!covered) continue;
-                const live = this.db
-                    .prepare("SELECT rid FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY pos DESC LIMIT 1")
-                    .get(sessionId, c.carrierMsgid) as { rid?: number } | undefined;
-                if (typeof live?.rid === "number" && live.rid >= 1) return live.rid;
-                // The carrier row itself is not live — a LATER fold retired it:
-                // continue the walk from the carrier's own birth rid.
-                next = c.carrierRid;
-                break;
-            }
-            if (next === null) return null;
-            current = next;
+            const carriers = egressFlowFoldCarriers(this.db, sessionId, witness.retireSeq);
+            const next = carriers[witness.runIndex];
+            if (next === undefined) return null;
+            // Is the carrier itself still live? A later fold retires it, and
+            // then the walk continues from the carrier's own birth rid.
+            if (egressFlowFoldWitness(this.db, sessionId, next.carrierRid) === null) return next.carrierRid;
+            current = next.carrierRid;
         }
         return null;
     }

@@ -103,6 +103,7 @@ function doFold(
     session: Session,
     config: unknown,
     ranges: Array<{ startRef: string; endRef: string; summary: string }>,
+    opts: { skipCarrier?: boolean } = {},
 ): void {
     const foldSrc = egressOpLogSource(session);
     assert.ok(foldSrc && foldSrc.length > 0, "foldSrc extracted through the real egressOpLogSource");
@@ -115,7 +116,10 @@ function doFold(
     });
     assert.ok((res.result.blocksCreated ?? 0) > 0, "the fold created a block");
     session.state = res.state;
-    bookEgressCompressFold({ session, foldSrc, fold: res.fold, receiptText: "folded receipt " });
+    bookEgressCompressFold({
+        session, foldSrc, fold: res.fold, receiptText: "folded receipt ",
+        ...(opts.skipCarrier === true ? { skipCarrierBooking: true } : {}),
+    });
 }
 
 function setupFolded(): { st: EgressOpLogStore; sid: string; session: Session; config: unknown } {
@@ -226,7 +230,7 @@ test("#9963 multi-block fold: a later block's carrier is never mis-paired with a
     }
 });
 
-test("#9963 re-fold: a next fold that does NOT declare the retired carrier is never guessed — the loud fault stands", { timeout: 60_000 }, () => {
+test("#9963 re-fold: a second fold over the carrier walks the chain to the NEXT carrier (flow order is the binding)", { timeout: 60_000 }, () => {
     const { st, sid, session, config } = setupFolded();
     const b1 = st.egressStateView(sid).find((r) => r.msgid === "acp_summary_b1");
     assert.ok(b1 && typeof b1.rid === "number");
@@ -243,29 +247,34 @@ test("#9963 re-fold: a next fold that does NOT declare the retired carrier is ne
     assert.ok(!view.some((r) => r.rid === b1Rid), "the first carrier was retired by the third fold");
     const b2 = view.find((r) => r.msgid === "acp_summary_b2");
     assert.ok(b2 && typeof b2.rid === "number", "the third fold booked its carrier");
-    // The next fold's block declares its OWN coverage (the record's block rows
-    // are the authority on what a fold consumed). If that declaration does not
-    // bind the retired carrier, there is no successor identity to serve — the
-    // resolution must return null and the caller keep its hard fault, never
-    // reconcile at an unproven carrier (rule 0: no silent wrong answer).
-    const b2DeclaresCarrier = (() => {
-        const snap = st.egressBlockView?.(sid)?.get("b2");
-        const cov = (snap?.coveredRanges ?? []) as Array<{ start: number; end: number }>;
-        const eff = (snap?.effectiveMessageIds ?? []) as string[];
-        return cov.some((r) => b1Rid >= r.start && b1Rid <= r.end) || eff.includes(`r${b1Rid}`);
-    })();
-    assert.equal(
-        resolve(2),
-        b2DeclaresCarrier ? b2.rid : null,
-        b2DeclaresCarrier ? "a declared successor resolves the chain" : "an undeclared successor is not guessed",
+    // The third fold booked its carrier in the SAME booking that retired the
+    // old one, so the flow order gives the successor: rid 2 -> b1 -> b2.
+    assert.equal(resolve(2), b2.rid, "the chain walks the re-fold to the next carrier");
+    assert.equal(resolve(b1Rid), b2.rid, "the carrier's own rid resolves the same way");
+    // End to end: the anchor still names rid 2 and the view is cut at b2.
+    const v = assembleIncrementalView({ hit: deadAnchorHit(2), st, sessionId: sid, log: () => {} });
+    assert.equal(v.reconcile, true, "the chain resolution also reconciles");
+    assert.equal(v.reconcileAnchorRid, b2.rid, "the cut is scoped to the newest carrier");
+    assert.ok(v.seed.some((m) => m.id === "acp_summary_b2"), "the seed carries the surviving summary");
+    assert.ok(!v.seed.some((m) => m.id === "acp_summary_b1"), "the retired carrier is not re-entered");
+});
+
+test("#9963 tool-side fold books no carrier: the retirement stays unresolved and the loud fault stands", { timeout: 60_000 }, () => {
+    const { st, sid, session, config } = setupFolded();
+    // The #9740 plugin-channel shape: D ops retired the rows, no carrier was
+    // booked (the summary rides the tool result instead). There is no
+    // successor identity in the flow to serve — resolving must return null and
+    // the caller keep its hard fault (rule 0: never a silent re-anchor).
+    doFold(st, sid, session, config, [
+        { startRef: "m00006", endRef: "m00007", summary: "tool-side fold with no carrier " + "W".repeat(120) },
+    ], { skipCarrier: true });
+    assert.ok(!st.egressStateView(sid).some((r) => r.rid === 6), "rid 6 was retired by the carrier-less fold");
+    assert.equal(st.egressFoldCarrierByRetiredRid?.(sid, 6), null, "no replacement booked -> no resolution");
+    assert.throws(
+        () => assembleIncrementalView({ hit: deadAnchorHit(6), st, sessionId: sid, log: () => {} }),
+        /not a live ledger row/,
+        "the wedge stays a loud fault rather than a silently wrong tail",
     );
-    if (!b2DeclaresCarrier) {
-        assert.throws(
-            () => assembleIncrementalView({ hit: deadAnchorHit(2), st, sessionId: sid, log: () => {} }),
-            /not a live ledger row/,
-            "the wedge stays a loud fault rather than a silently wrong tail",
-        );
-    }
 });
 
 test("#9963 flow witness: the retired rid resolves to the live carrier through egress_flow; live/unissued rids do not", { timeout: 60_000 }, () => {

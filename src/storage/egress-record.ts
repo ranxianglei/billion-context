@@ -390,13 +390,14 @@ export interface EgressOpLogStore {
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
     /** #9963 (治本): resolve a message number a compress fold RETIRED to the
      *  rid of the fold's LIVE summary carrier — walked over the append-only
-     *  egress_flow record (birth I row + retiring D op + the fold's carrier
-     *  I row), not over the live state view, which by design no longer holds
-     *  the folded row. Follows carrier chains (a later fold may retire an
-     *  earlier carrier) with a cycle guard. Returns null when the rid was
-     *  never issued, is still live, was retired without a replacement, or the
-     *  block's declared coverage does not bind the carrier to it — the caller
-     *  keeps its loud fault (rule 0: never a silent re-anchor). Optional: a
+     *  egress_flow record (the rid's first flow row + the retiring D op + the
+     *  booking's carrier I rows), not over the live state view, which by design
+     *  no longer holds the folded row. The carrier is paired by flow position
+     *  (one D op per range, then one carrier per block, same order, one
+     *  booking); a later fold that retires an earlier carrier is followed as a
+     *  chain with a cycle guard. Returns null when the rid was never issued, is
+     *  still live, or was retired with no replacement booked — the caller keeps
+     *  its loud fault (rule 0: never a silent re-anchor). Optional: a
      *  shim without it keeps the live-view-only behavior (a retired rid then
      *  hard-fails, never a false resolution). */
     egressFoldCarrierByRetiredRid?(sessionId: string, rid: number): number | null;

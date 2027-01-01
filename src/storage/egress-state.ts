@@ -1533,29 +1533,35 @@ export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rid
  *  The walk stays inside the flow's OWN alphabet (never the block ledger's
  *  declaration — #9120 coveredRanges is a kernel claim, the flow is the
  *  physical record):
- *    I(rid)             the birth — the rid WAS issued (#9013: the rid is
- *                       the sole address; a retired res row may carry an
- *                       empty msgid, so the msgid channel cannot stand in);
+ *    any row with the rid  the birth — the FIRST flow row carrying this rid,
+ *                       of ANY row type (a U row can only follow the I row
+ *                       it edits, so no type filter is needed or wanted);
+ *                       #9013: the rid is the sole address, and a retired res
+ *                       row may carry an empty msgid, so the msgid channel
+ *                       cannot stand in;
  *    D{start,end}       the retirement — a fold deleted the rid's row;
  *    I(acp_summary_*)   the replacement — buildFoldDeltaOps emits the D-runs
- *                       FIRST and the fold's insertions (the carrier) after,
- *                       in ONE batch, so the first carrier I row after the
- *                       retiring D op is THAT fold's carrier.
+ *                       FIRST (one D op per range, in range order) and the
+ *                       fold's insertions (one carrier per block) after, in
+ *                       the SAME order, inside ONE batch.
+ *
+ *  `runIndex` is the position of the retiring D op among the batch's
+ *  contiguous D ops; the caller pairs it with the SAME-INDEXED carrier (a
+ *  multi-range fold books several of each — flow order is the only binding).
  *
  *  Returns null when the rid was never issued, is still live (no D covers
- *  it), or was retired with no replacement booked (a non-fold delete: the
- *  caller keeps its loud fault — rule 0, no silent re-anchor onto unrelated
- *  content). The carrier's declared coverage is corroborated by the caller
- *  (store.egressFoldCarrierByRetiredRid), never here. */
+ *  it), or was retired with no replacement booked AFTER it (a non-fold
+ *  delete: the caller keeps its loud fault — rule 0, no silent re-anchor
+ *  onto unrelated content). */
 export function egressFlowFoldWitness(
     db: SqliteDatabase,
     sessionId: string,
     rid: number,
-): { retireSeq: number; birthMsgid: string } | null {
+): { retireSeq: number; runIndex: number } | null {
     if (!Number.isSafeInteger(rid) || rid < 1) return null;
     const birth = db
-        .prepare("SELECT op_seq, msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' ORDER BY op_seq ASC LIMIT 1")
-        .get(sessionId, rid) as { op_seq: number; msgid: string | null } | undefined;
+        .prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? AND rid = ? ORDER BY op_seq ASC LIMIT 1")
+        .get(sessionId, rid) as { op_seq: number } | undefined;
     if (!birth) return null;
     const dels = db
         .prepare("SELECT op_seq, payload FROM egress_flow WHERE session_id = ? AND row_type = 'D' AND op_seq > ? ORDER BY op_seq ASC")
@@ -1582,30 +1588,45 @@ export function egressFlowFoldWitness(
         }
     }
     if (retireSeq < 0) return null;
-    return {
-        retireSeq,
-        birthMsgid: typeof birth.msgid === "string" ? birth.msgid : "",
-    };
+    // Position of this D op inside its booking's contiguous D run. A session's
+    // flow numbers its ops consecutively, so a gap means another booking (or
+    // another turn) sits in between and this run is a batch of its own.
+    const prior = db
+        .prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? AND row_type = 'D' AND op_seq <= ? ORDER BY op_seq DESC")
+        .all(sessionId, retireSeq) as unknown as Array<{ op_seq: number }>;
+    let runIndex = 0;
+    let expected = retireSeq;
+    for (const row of prior) {
+        if (row.op_seq !== expected) break;
+        expected -= 1;
+        runIndex += 1;
+    }
+    return { retireSeq, runIndex: runIndex - 1 };
 }
 
-/** #9963 (治本): the carrier I rows booked after a flow position, in op order.
- *  ONE turn can create MORE than one block (a multi-range fold), so the
- *  replacements for one retirement are a short run, not a single row — the
- *  caller picks the one whose block DECLARES coverage of the rid (the only
- *  authoritative binding), never "the first carrier after the D op". */
-export function egressFlowCarriersAfter(
+/** #9963 (治本): the carrier I rows of ONE fold booking, in op order —
+ *  positions correspond to the booking's D ops (see egressFlowFoldWitness
+ *  `runIndex`). The booking is contiguous in the flow, so the scan stops at
+ *  the first op that is not part of it: never read another booking's (or a
+ *  later turn's) carrier, and never guess a replacement for a retirement that
+ *  booked none. */
+export function egressFlowFoldCarriers(
     db: SqliteDatabase,
     sessionId: string,
-    afterOpSeq: number,
+    retireSeq: number,
 ): Array<{ carrierRid: number; carrierMsgid: string }> {
     const rows = db
-        .prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND op_seq > ? AND msgid LIKE 'acp_summary_%' ORDER BY op_seq ASC")
-        .all(sessionId, afterOpSeq) as unknown as Array<{ rid: number | null; msgid: string }>;
+        .prepare("SELECT op_seq, row_type, rid, msgid FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC")
+        .all(sessionId, retireSeq) as unknown as Array<{ op_seq: number; row_type: string; rid: number | null; msgid: string | null }>;
     const out: Array<{ carrierRid: number; carrierMsgid: string }> = [];
-    for (const r of rows) {
-        if (typeof r.rid === "number" && r.rid >= 1 && typeof r.msgid === "string") {
-            out.push({ carrierRid: r.rid, carrierMsgid: r.msgid });
-        }
+    let expected = retireSeq + 1;
+    for (const row of rows) {
+        if (row.op_seq !== expected) break;
+        expected += 1;
+        if (row.row_type === "D") continue; // the booking's other D runs
+        if (row.row_type !== "I" || typeof row.msgid !== "string" || !row.msgid.startsWith("acp_summary_")) break;
+        if (typeof row.rid !== "number" || row.rid < 1) break;
+        out.push({ carrierRid: row.rid, carrierMsgid: row.msgid });
     }
     return out;
 }
