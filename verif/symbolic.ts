@@ -2844,7 +2844,11 @@ const mergeBranch = (
             elems.push(iteVal(iT.gt(num(ctx, j)), recv.elems[j]!, iteVal(recv.len.gt(num(ctx, j + 1)), recv.elems[j + 1]!, { kind: "undef" })));
           }
           const newLen = ctx.If(recv.len.gt(iT), recv.len.sub(num(ctx, 1)), recv.len);
-          const removed: SymVal = { kind: "arr", elems: [guardedNeutral(recv.len.gt(iT), recv.elems[0] ?? { kind: "undef" })], len: ctx.If(recv.len.gt(iT), num(ctx, 1), num(ctx, 0)) };
+          let pick: SymVal = { kind: "undef" };
+          for (let k = recv.elems.length - 1; k >= 0; k--) {
+            pick = iteVal(numEq(ctx, iT, num(ctx, k)), recv.elems[k]!, pick);
+          }
+          const removed: SymVal = { kind: "arr", elems: [guardedNeutral(recv.len.gt(iT), pick)], len: ctx.If(recv.len.gt(iT), num(ctx, 1), num(ctx, 0)) };
           const shrunk: SymVal = { kind: "arr", elems, len: newLen };
           writeArrayAlias(recv, shrunk, rebindArray(recv, shrunk, at, st, frame));
           return removed;
