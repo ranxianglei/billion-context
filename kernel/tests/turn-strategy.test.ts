@@ -550,11 +550,14 @@ test("TurnStrategy: empty-anchor scenario emits an explicit diagnostic instead o
 test("TurnStrategy: empty-anchor diagnostic is budgeted (first 5 verbatim, then every 50th)", () => {
   // propose runs every compression pass; a session whose only user turn was folded
   // stays anchor-less for many turns, so the diagnostic must not flood. Budget:
-  // hits 1..5 verbatim, 6..49 silent, hit 50 fires => 6 total across 55 calls.
-  const sink = (m: string) => {
+  // hits 1..5 verbatim, 6..49 silent, hit 50 fires. Assert the EXACT placement,
+  // not just the aggregate count, so a wrong boundary that fires on hits 1..6
+  // (and would also total 6) is caught — the 5/50 boundary is the substance here.
+  const diagSink: string[] = [];
+  const warn = (m: string) => {
     diagSink.push(m);
   };
-  const diagSink: string[] = [];
+  const firedAt: number[] = [];
   for (let i = 0; i < 55; i++) {
     const msgs: CoreMessage[] = [
       msg("a1", "x".repeat(30), "assistant"),
@@ -562,20 +565,56 @@ test("TurnStrategy: empty-anchor diagnostic is budgeted (first 5 verbatim, then 
       msg("a3", "z".repeat(30), "assistant"),
     ];
     const st = assignAll(msgs);
+    const before = diagSink.length;
     new TurnStrategy().propose({
       view: { messages: msgs, blocks: [] },
       state: st,
       config: config({ turnAligned: true }),
       countTokens: defaultCountTokens,
-      warn: sink,
+      warn,
     });
+    if (diagSink.length > before) firedAt.push(i);
   }
-  const fired = diagSink.filter((w) => w.includes("no visible turn anchor")).length;
-  assert.equal(
-    fired,
-    6,
-    "budget: 5 verbatim + hit#50 = 6 diagnostics across 55 calls, got " + fired,
+  assert.deepEqual(
+    firedAt,
+    [0, 1, 2, 3, 4, 49],
+    "budget must fire at hits 1..5 and hit 50 (0-based call idx 0..4,49), got " +
+      JSON.stringify(firedAt),
   );
+});
+
+test("TurnStrategy: empty-anchor diagnostic budget is per-sink, not shared (#8016)", () => {
+  // The budget counter is keyed by sink (WeakMap) precisely so two cores in one
+  // process do not share — and starve each other's — budget (the #8016 regression:
+  // a module-global counter made a busy core exhaust the budget and silence a
+  // sibling core). Two INDEPENDENT sinks each run 55 calls; each must get its own
+  // full budget of 6. A shared/global counter would starve the second sink.
+  const runOnce = (): number => {
+    const sink: string[] = [];
+    const warn = (m: string) => {
+      sink.push(m);
+    };
+    for (let i = 0; i < 55; i++) {
+      const msgs: CoreMessage[] = [
+        msg("a1", "x".repeat(30), "assistant"),
+        msg("a2", "y".repeat(30), "assistant"),
+        msg("a3", "z".repeat(30), "assistant"),
+      ];
+      const st = assignAll(msgs);
+      new TurnStrategy().propose({
+        view: { messages: msgs, blocks: [] },
+        state: st,
+        config: config({ turnAligned: true }),
+        countTokens: defaultCountTokens,
+        warn,
+      });
+    }
+    return sink.filter((w) => w.includes("no visible turn anchor")).length;
+  };
+  const a = runOnce();
+  const b = runOnce();
+  assert.equal(a, 6, "first sink must get its own full budget, got " + a);
+  assert.equal(b, 6, "second sink must NOT be starved by the first, got " + b);
 });
 
 test("TurnStrategy: empty-anchor diagnostic does NOT fire when a turn anchor is visible", () => {
