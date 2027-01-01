@@ -5,6 +5,7 @@ import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "../thirdpa
 import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPathFor } from "../persist.js";
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
+import { EGRESS_TOOLS_MSGID, type EgressViewRow } from "../storage/egress-state.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
 import { resolveBillingPrice, savedUsdFromFolds, validCostUsd } from "../billing.js";
@@ -293,6 +294,12 @@ interface WebSessionDetail extends WebSessionSummary {
     handoffMd: string;
     handoffHtml: string;
     handoffTruncated: boolean;
+    /** #9841: egress-plane handoff — the conversation as the egress_state
+     *  table lists it: m-numbered rows in pos order, previews only, the
+     *  original message loads one click at a time through the same /message
+     *  endpoint the tree's leaves use. Absent for non-egress sessions (the
+     *  pane falls back to handoffMd/handoffHtml). */
+    handoffMsgs?: HandoffMsgRow[];
     /** #2102: this session's compression-conflict ledger (#1206) — the detail
      *  surface the global banner points users to; absent when empty. */
     conflicts?: Array<{ at: number; kind: string; detail: string }>;
@@ -1428,6 +1435,132 @@ export async function buildSessionTree(id: string): Promise<{ blocks: WebSession
     return { blocks };
 }
 
+// ---------------------------------------------------------------------------
+// #9841: the egress-plane handoff — the handoff tab reads the egress_state
+// table (the same view the egress plane serves from) and lists the
+// conversation as m-numbered rows, exactly like the tree's message leaves:
+// collapsed by default, the original message loads one click at a time.
+// ---------------------------------------------------------------------------
+
+/** One handoff row — an egress_state message addressed by its rid. */
+interface HandoffMsgRow {
+    /** The citation ref — "m" + the row's rid, zero-padded (m00001…): the
+     *  rid IS the message number (2026-11-28 owner ruling), the same ref
+     *  space the tree's leaves and the kernel's ledger stamp. */
+    ref: string;
+    /** The egress_state rid — the message number. */
+    rid: number;
+    role: string;
+    toolName?: string;
+    /** Collapsed-whitespace preview (the tree leaf's 110-char rule). */
+    preview?: string;
+    tokens?: number;
+    ts?: number;
+}
+
+/** Build the handoff message list from the session's egress_state view, in
+ *  pos order. null = NOT an egress session (no rows) or the view cannot be
+ *  read — the caller keeps the markdown handoff document. The system
+ *  sentinel row (rid 0) and the tools head row (#9801) are declarations,
+ *  not conversation messages — skipped exactly like the serving rebuild
+ *  (rebuildCoreFromLog) skips them. A row whose bytes do not parse stays in
+ *  the list with its column role and no preview: it IS a message; hiding it
+ *  would silently drop a number from the handoff. */
+function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
+    const store = getStore();
+    if (!store) return null;
+    // The egress_state view lives on the sqlite lane's UnifiedStore (the
+    // persist store's shadow) — null on legacy/network layouts, which are
+    // simply not egress sessions for this list.
+    const shadow = store.egressOpLogStore();
+    if (!shadow) return null;
+    let view: readonly EgressViewRow[];
+    try {
+        view = shadow.egressStateView(sessionId);
+    } catch (error) {
+        // Corrupt/unreadable view (EgressStateCorruptError, missing table on
+        // a legacy layout): degrade to the markdown handoff, never 500.
+        log("warn", `[acp-web] egress_state handoff read failed for ${sessionId}: ${String(error)}`);
+        return null;
+    }
+    if (view.length === 0) return null;
+    const rows: HandoffMsgRow[] = [];
+    for (const r of view) {
+        if (r.type === "system" || r.msgid === EGRESS_TOOLS_MSGID) continue;
+        if (typeof r.rid !== "number" || !Number.isInteger(r.rid) || r.rid <= 0) continue;
+        let role = typeof r.role === "string" ? r.role : "";
+        let toolName: string | undefined;
+        let text = "";
+        try {
+            const core = JSON.parse(r.bytes) as { role?: unknown; toolName?: unknown; text?: unknown };
+            if (typeof core.role === "string" && core.role.length > 0) role = core.role;
+            if (typeof core.toolName === "string" && core.toolName.length > 0) toolName = core.toolName;
+            if (typeof core.text === "string") text = core.text;
+        } catch {
+            // unparseable bytes: keep the row with its column role (see above)
+        }
+        rows.push({
+            ref: "m" + String(r.rid).padStart(5, "0"),
+            rid: r.rid,
+            role,
+            ...(toolName !== undefined ? { toolName } : {}),
+            ...(text.length > 0 ? { preview: messagePreview(text) } : {}),
+            ...(typeof r.tokens === "number" ? { tokens: r.tokens } : {}),
+            ...(typeof r.ts === "number" ? { ts: r.ts } : {}),
+        });
+    }
+    return rows;
+}
+
+/** #9841: resolve an mNNNNN ref against the session's egress_state view and
+ *  serve that row's stored bytes — the click-to-open path of the handoff
+ *  list, the very endpoint the tree's leaves use. null = the ref is not an
+ *  egress row (not an m-ref, no egress view, rid absent — folded away or
+ *  never issued): the caller falls through to the legacy paths. */
+function egressStateMessageForRef(id: string, ref: string): MessageContentLookup | null {
+    const m = /^m(\d+)$/.exec(ref);
+    if (!m) return null;
+    const rid = Number(m[1]);
+    if (!Number.isSafeInteger(rid) || rid <= 0) return null;
+    let view: readonly EgressViewRow[];
+    try {
+        const store = getStore();
+        if (!store) return null;
+        const shadow = store.egressOpLogStore();
+        if (!shadow) return null;
+        view = shadow.egressStateView(id);
+    } catch {
+        return null; // corrupt/unreadable view: the legacy paths stay the answer
+    }
+    const row = view.find((r) => r.rid === rid);
+    if (!row) return null;
+    let role = typeof row.role === "string" ? row.role : "";
+    let toolName: string | undefined;
+    let text: string | null = null;
+    try {
+        const core = JSON.parse(row.bytes) as { role?: unknown; toolName?: unknown; text?: unknown };
+        if (typeof core.role === "string" && core.role.length > 0) role = core.role;
+        if (typeof core.toolName === "string" && core.toolName.length > 0) toolName = core.toolName;
+        if (typeof core.text === "string") text = core.text;
+    } catch {
+        // bytes that do not parse as a core message: the stored representation
+        // itself is the honest answer.
+    }
+    const body = text ?? row.bytes;
+    const totalBytes = utf8Bytes(body);
+    const truncated = totalBytes > BLOCK_CONTENT_MAX_BYTES;
+    return {
+        ok: true,
+        ref,
+        role,
+        ...(toolName !== undefined ? { toolName } : {}),
+        bytes: truncated ? BLOCK_CONTENT_MAX_BYTES : totalBytes,
+        totalBytes,
+        truncated,
+        text: truncated ? sliceUtf8(body, BLOCK_CONTENT_MAX_BYTES) : body,
+    };
+}
+
 function renderDetail(session: Session, live: boolean): WebSessionDetail {
     // renderHandoff reads lastMessages (a bounded snapshot) — safe for disk
     // sessions; the v2 fallback path renders header + block summaries.
@@ -1442,6 +1575,10 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         handoffMd = handoffMd.slice(0, 1_500_000) + "\n\n…（内容过长已截断，使用 `bili export` 查看完整会话）\n";
         handoffTruncated = true;
     }
+    // #9841: egress-plane sessions hand off through the egress_state table —
+    // the ordered m-numbered message list replaces the markdown doc in the
+    // pane; null (non-egress / unreadable view) keeps the markdown fallback.
+    const handoffMsgs = buildEgressHandoffRows(session.id);
 
     // #1426 web UI: which client produced this session + its measured system-prompt size.
     // Plugin agents are stamped as metadata.pluginAgent at request time; non-plugin
@@ -1625,6 +1762,7 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         handoffMd,
         handoffHtml: markdownToHtml(handoffMd),
         handoffTruncated,
+        ...(handoffMsgs ? { handoffMsgs } : {}),
         ...(conflicts.length > 0 ? { conflicts } : {}),
         ...(conflictClient ? { conflictClient } : {}),
         ...(() => {
@@ -1982,6 +2120,13 @@ export type MessageContentLookup =
 export async function buildMessageContent(id: string, ref: string): Promise<MessageContentLookup> {
     const session = await sessionForContent(id);
     if (!session) return { ok: false, reason: "unknown-session" };
+    // #9841: the egress_state row IS the message — its rid IS the ref's
+    // number (the rid is the message number, 2026-11-28 owner ruling), so an
+    // egress row answers straight from the table the egress plane serves
+    // from. A rid the view does not carry (folded away, never issued) falls
+    // through to the legacy window/store/snapshot paths below.
+    const egressRow = egressStateMessageForRef(id, ref);
+    if (egressRow) return egressRow;
     const raw = session.state.messageRefs.byRef[ref];
     const msg = typeof raw === "string" ? (session.lastMessages || []).find((m) => m.id === raw) : undefined;
     if (!msg) {

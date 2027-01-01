@@ -245,3 +245,60 @@ test("#9013: a U flow row (NULL msgid) resolves web content by RID — and a rem
         }
     }
 });
+
+test("#9841: the handoff tab lists egress_state messages by m-number — originals load on click", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-eg-web-handoff-"));
+    let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    try {
+        const sid = "sess-eg-web-handoff";
+        const ids = ["u1", "u2", "u3", "u4", "u5"];
+        const msgs = ids.map(bm);
+        const session = makeSession(sid, msgs);
+        // The owner's restart shape: NO resident window — the handoff list can
+        // only come from the egress_state table, never from lastMessages.
+        await store.writeNow(persistable(session, []));
+        const u = store.egressOpLogStore();
+        assert.ok(u, "the egress op-log store exists on the unified sidecar");
+        // The plane records the turn — system sentinel rid 0, u1..u5 rids 1..5.
+        recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
+
+        const detail = await buildSessionDetail(sid);
+        assert.ok(detail !== null, "the web detail renders for the egress session");
+        const rows = detail!.handoffMsgs;
+        assert.ok(Array.isArray(rows), "the egress session hands off through the message list");
+        assert.equal(rows!.length, 5, "the system sentinel (rid 0) is not a conversation message");
+        assert.deepEqual(rows!.map((r) => r.ref), ["m00001", "m00002", "m00003", "m00004", "m00005"], "refs in pos order");
+        for (let i = 0; i < 5; i++) {
+            assert.equal(rows![i]!.role, "user", `row ${i + 1} carries its role`);
+            const prev = rows![i]!.preview;
+            assert.ok(prev !== undefined && prev.includes("u" + (i + 1)), `row ${i + 1} previews its own message text`);
+        }
+
+        // Click-to-open: the shared /message endpoint serves the row's bytes.
+        const msg = await buildMessageContent(sid, "m00003");
+        assert.ok(msg.ok, "the handoff row resolves through the message endpoint");
+        if (msg.ok) assert.ok(msg.text.includes("u3"), "the served text is the row's own message");
+        // A rid the view does not carry stays an honest miss (no invention).
+        const gone = await buildMessageContent(sid, "m00006");
+        assert.equal(gone.ok, false, "a rid outside the view is not fabricated");
+
+        // The markdown handoff document still ships alongside (copy/download).
+        assert.equal(typeof detail!.handoffMd, "string");
+
+        // A NON-egress session keeps the markdown handoff — no list.
+        const plainSid = "sess-plain-no-egress";
+        await store.writeNow(persistable(makeSession(plainSid, msgs), msgs));
+        const plain = await buildSessionDetail(plainSid);
+        assert.ok(plain !== null);
+        assert.equal(plain!.handoffMsgs, undefined, "a session without egress_state rows has no message list");
+    } finally {
+        _resetStoreForTest();
+        store.closeQuietly();
+        try {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch {
+            // transient OS tmpdir — a cleanup failure must not fail the test.
+        }
+    }
+});

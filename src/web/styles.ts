@@ -389,6 +389,7 @@ details.cl-item.cl-flash { outline: 2px solid var(--accent); outline-offset: -2p
 .blk-sum-toggle { margin-top: 6px; }
 .blk-content-meta { color: var(--text-muted); margin-bottom: 6px; }
 .blk-msgs { list-style: none; margin: 0 16px 10px 70px; padding: 0; border-left: 1px dashed var(--border-soft); }
+.handoff-msgs { margin: 0; }
 .blk-msgs li { margin: 0; }
 .msg-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: none; border: 0; border-radius: 6px; padding: 4px 6px; cursor: pointer; color: var(--text-muted); font: inherit; }
 .msg-row:hover { background: var(--bg-muted); color: var(--text); }

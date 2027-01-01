@@ -3860,11 +3860,29 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         parts.push("</div>");
         parts.push('<div class="det-pane" data-pane="blocks" hidden>' + buildTreePane(blocks) + "</div>");
         parts.push('<div class="det-pane" data-pane="handoff" hidden>');
-        parts.push('<div class="card"><div class="card-h"><span>' + t("det.handoff") + '</span><span class="hint">' + t("det.handoff_hint") + '</span></div><div class="card-b">');
+        // #9841: egress-plane sessions hand off through the message-number
+        // list read from egress_state (same rows the tree's leaves draw);
+        // every other session keeps the markdown handoff document.
+        const handoffMsgList = Array.isArray(d.handoffMsgs) && d.handoffMsgs.length > 0 ? d.handoffMsgs : null;
+        parts.push('<div class="card"><div class="card-h"><span>' + t("det.handoff") + '</span><span class="hint">' + (handoffMsgList ? t("det.handoff_egress_hint", { n: handoffMsgList.length }) : t("det.handoff_hint")) + '</span></div><div class="card-b">');
         // #1426: copy / download actions over the rendered handoff document
         parts.push('<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap"><button id="handoff-copy-md" class="btn sm">' + t("det.handoff_copy_md") + '</button><button id="handoff-dl" class="btn sm">' + t("det.handoff_download") + "</button></div>");
         if (d.handoffTruncated) parts.push('<div class="banner warn show" style="margin:0 0 10px">' + t("det.handoff_truncated") + "</div>");
-        if (d.handoffMd) parts.push('<div class="handoff">' + renderHandoffMd(d.handoffMd) + "</div>");
+        if (handoffMsgList) {
+            // Rows collapsed by default — the original message loads on click
+            // through the shared /message endpoint (bindBlockContentActions
+            // binds every .msg-row in the document, this pane included).
+            parts.push('<div class="fold-scroll"><ul class="blk-msgs handoff-msgs">');
+            handoffMsgList.forEach(function (m) {
+                const tags = m.toolName ? '<span class="badge">' + escapeHtml(m.toolName) + "</span>" : "";
+                parts.push('<li><button class="msg-row" data-ref="' + escapeHtml(m.ref) + '">'
+                    + '<span class="mref mono">' + escapeHtml(m.ref) + "</span>"
+                    + '<span class="badge">' + escapeHtml(m.role || "") + "</span>" + tags
+                    + '<span class="mprev">' + escapeHtml(m.preview || "") + "</span></button>"
+                    + '<div class="msg-body" hidden></div></li>');
+            });
+            parts.push("</ul></div>");
+        } else if (d.handoffMd) parts.push('<div class="handoff">' + renderHandoffMd(d.handoffMd) + "</div>");
         else if (d.handoffHtml) parts.push('<div class="handoff">' + d.handoffHtml + "</div>");
         else parts.push('<div class="dim small">' + t("common.empty") + "</div>");
         parts.push("</div></div>");
