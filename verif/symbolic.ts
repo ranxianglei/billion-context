@@ -604,19 +604,20 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     fields.set("text", mk(pieces[7]!));
     return { kind: "obj", fields };
   };
-  const jsonToSymVal = (v: unknown, depth: number): SymVal => {
+  const jsonToSymVal = (v: unknown, depth: number, onOverflow: (what: string) => void): SymVal => {
     if (v === null) return { kind: "null" };
     if (typeof v === "string") return { kind: "str", t: strc(ctx, v) };
     if (typeof v === "number") return { kind: "num", t: num(ctx, v) };
     if (typeof v === "boolean") return { kind: "bool", t: bool(ctx, v) };
     if (Array.isArray(v)) {
-      if (v.length > (input.options?.maxArrayLength ?? 8)) return { kind: "any" };
-      return arrOf(v.map((x) => jsonToSymVal(x, depth + 1)));
+      const cap = input.options?.maxArrayLength ?? 8;
+      if (v.length > cap) { onOverflow(`JSON.parse array length ${v.length} exceeds maxArrayLength ${cap}`); return { kind: "any" }; }
+      return arrOf(v.map((x) => jsonToSymVal(x, depth + 1, onOverflow)));
     }
     if (typeof v === "object") {
       const fields = new Map<string, SymVal>();
       for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-        fields.set(k, jsonToSymVal(val, depth + 1));
+        fields.set(k, jsonToSymVal(val, depth + 1, onOverflow));
       }
       return { kind: "obj", fields };
     }
@@ -2281,7 +2282,12 @@ const mergeBranch = (
           if (isStr(a0)) {
             const lit = strConst.get(a0.t);
             if (lit !== undefined) {
-              try { return jsonToSymVal(JSON.parse(lit), depth); } catch { return { kind: "null" }; }
+              let parsed: unknown;
+              try { parsed = JSON.parse(lit); } catch {
+                degrade(st, call, "JSON.parse invalid constant");
+                return { kind: "any" };
+              }
+              return jsonToSymVal(parsed, depth, (what) => degrade(st, call, what));
             }
             // symbolic template: content built as literal-skeleton ++ free
             // holes (the transcript-row input model). The skeleton must be
