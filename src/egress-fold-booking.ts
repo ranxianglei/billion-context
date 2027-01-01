@@ -19,11 +19,11 @@
  * moved here so the booking and the plugin handler share one implementation
  * with no import cycle.
  */
-import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, highestUsedIndex } from "acp-kernel";
+import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, highestUsedIndex, summaryBlockIdOf } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
-import { EgressConcurrentWriteError, EgressFullTableLoadError, isEgressHeadRow } from "./storage/egress-state.js";
+import { EgressConcurrentWriteError, EgressFullTableLoadError, isEgressHeadRow, type EgressViewRow } from "./storage/egress-state.js";
 import { listEgressPendingForSession, type EgressPendingTurn } from "./server/egress-pending.js";
 import { isFoldCarrierId, isResponsesTurnSeparatorId, scrubTurnSeparatorIds } from "./turn-separator.js";
 import type { CompressResultRecord } from "./compress-result.js";
@@ -484,6 +484,31 @@ export function bookEgressCompressFold(args: {
     } catch (reanchorErr) {
         loggerLog("error", `[${session.id}] [egress-fold] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
     }
+    // #9963 (治标): record the fold's booked acp_summary carrier so the loop —
+    // the ONLY client-facing response channel — can deliver the carrier body
+    // WITH its self-anchor to the client as res text. The fold retires the
+    // ledger row the client's incremental anchor pointed at; with no live
+    // anchor minted at fold time (auto-fold/passive never投递 a new position
+    // marker) the client keeps the dead rid and every resend hard-500s
+    // ("anchor rid … is not a live ledger row", assembleIncrementalView) — the
+    // session wedges forever. The carrier is a booked ledger row (a REQ row),
+    // so #9076's any-direction match accepts its rid as a fork point: the
+    // client's next resend forks at the carrier with an empty tail and the
+    // server continues. STORED here, not streamed: the fold runs off-loop on
+    // the preflight/passive lanes, and the loop delivers it on the next
+    // response. Best-effort — a failed stamp must never die on the fold (the
+    // fold is already committed; only the client's anchor fallback is lost).
+    try {
+        const carrierBlockId = lastFoldCarrierBlock(foldView);
+        if (carrierBlockId !== null) {
+            const carrierRid = session.state.blocks.find((b) => b.blockId === carrierBlockId)?.carrierRid;
+            if (carrierRid !== undefined) {
+                getStore()?.setSessionExt(session.id, PENDING_CARRIER_KEY, { blockId: carrierBlockId, rid: carrierRid });
+            }
+        }
+    } catch (carrierErr) {
+        loggerLog("warn", `[${session.id}] [egress-fold] #9963 pending-carrier stamp FAILED (${String(carrierErr)}) — fold succeeded; the client may keep a stale incremental anchor (no self-anchor fallback delivered)`);
+    }
     // #9570/#9623: the compress fold no longer mints an anchor on the receipt.
     // The receipt returns as an ORDINARY tool result and flows in conversation
     // order; tool calls do not need an anchor to work. (#9076 anchored the
@@ -494,4 +519,49 @@ export function bookEgressCompressFold(args: {
     // never saw its own tool result and re-sent the compress call (#9570). The
     // per-turn anchor is still minted by save() on the last booked reply.)
     return receiptText;
+}
+
+/** #9963: session_ext key holding the fold's booked acp_summary carrier
+ *  ({blockId, rid}) pending client delivery. The loop takes it (read + clear)
+ *  to deliver the carrier body WITH its self-anchor to the client as res text.
+ *  Written by bookEgressCompressFold, read by takePendingCarrier. */
+export const PENDING_CARRIER_KEY = "egress:pendingCarrier";
+
+/** #9963: read + clear the pending carrier delivery. Returns null when none is
+ *  pending (no fold booked a carrier this session, or it was already taken).
+ *  Best-effort: a store read/write fault yields null (no delivery), never a
+ *  throw — the carrier self-anchor is a fallback, not a hard requirement. */
+export function takePendingCarrier(sessionId: string): { blockId: string; rid: number } | null {
+    try {
+        const store = getStore();
+        if (store === undefined || store === null) return null;
+        const v = store.getSessionExt(sessionId, PENDING_CARRIER_KEY);
+        if (v === null || v === undefined) return null;
+        store.setSessionExt(sessionId, PENDING_CARRIER_KEY, null);
+        if (typeof v === "object"
+            && typeof (v as { blockId?: unknown }).blockId === "string"
+            && typeof (v as { rid?: unknown }).rid === "number") {
+            return v as { blockId: string; rid: number };
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+/** #9963: the blockId of the LAST booked acp_summary carrier in the fold's
+ *  ledger view — the carrier whose self-anchor is delivered to the client.
+ *  Null when the fold booked no carrier (e.g. the plugin channel's #9740
+ *  skipCarrierBooking), in which case NO pending carrier is stored and the
+ *  client falls back to the per-turn anchor. Mirrors syncCarrierRidsFromLedger's
+ *  row match (session.ts). */
+function lastFoldCarrierBlock(foldView: readonly EgressViewRow[]): string | null {
+    for (let i = foldView.length - 1; i >= 0; i--) {
+        const row = foldView[i];
+        if (row.type === "acp_summary" && typeof row.rid === "number" && row.rid >= 1) {
+            const blockId = summaryBlockIdOf(row.msgid);
+            if (blockId !== null) return blockId;
+        }
+    }
+    return null;
 }

@@ -3,6 +3,7 @@ import {
     type CompressionCore,
     type Config,
     type CoreMessage,
+    SUMMARY_HEADER,
 } from "acp-kernel";
 import type { HandoffReply } from "../server/handoff-response.js";
 import type { EgressPendingTurn } from "../server/egress-pending.js";
@@ -31,6 +32,8 @@ import { executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { recordResponsesWireTail } from "../server/responses-delta-lane.js";
 import { applyRanges } from "../stream.js";
+import { takePendingCarrier } from "../egress-fold-booking.js";
+import { renderAnchorTag } from "../server/egress-anchor.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { recordCompressAttempt } from "../compress-result.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
@@ -925,6 +928,28 @@ export async function* runCompressLoop(
         }
         for (let round = 1; round <= MAX_LOOP_ROUNDS; round++) {
             if (signal?.aborted) break;
+            // #9963 (治标): deliver the fold's booked acp_summary carrier to the
+            // client as res text WITH its self-anchor (carrier body +
+            // <bili-anchor rid=N>). The fold retired the ledger row the client's
+            // incremental anchor pointed at; auto-fold/passive never 投递 a new
+            // position marker, so the client keeps the dead rid and every resend
+            // hard-500s. This hands the client a LIVE anchor — the carrier's own
+            // booked rid (a REQ row, #9076 any-direction match) — so its next
+            // resend forks at the carrier with an empty tail and the server
+            // continues. EPHEMERAL: yielded, NOT recorded into the reply — the
+            // carrier is already model-facing via renderSummary, recording it here
+            // would double it in the model context. takePendingCarrier clears on
+            // read, so it is delivered at most once per fold.
+            const pendingCarrier = takePendingCarrier(ctx.session.id);
+            if (pendingCarrier !== null) {
+                const carrierBlock = ctx.session.state.blocks.find((b) => b.blockId === pendingCarrier.blockId);
+                if (carrierBlock !== undefined) {
+                    const topicLine = carrierBlock.topic ? `${SUMMARY_HEADER} — ${carrierBlock.topic}` : SUMMARY_HEADER;
+                    const carrierBody = carrierBlock.summary.trim();
+                    const carrierText = (carrierBody.length === 0 ? topicLine : `${topicLine}\n${carrierBody}`) + renderAnchorTag(pendingCarrier.rid);
+                    yield adapter.emitText(carrierText);
+                }
+            }
             let assistantText = "";
             let assistantReasoning = "";
             const roundParts: RoundPart[] = [];
