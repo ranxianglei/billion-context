@@ -56,11 +56,11 @@ import { ACP_TOOLS_OPENAI, ABSORB_TOOL_OPENAI } from "../compress-tool.js";
 import { opencodeV2MsgIdList, stampedMsgIdsHeaderFromList } from "./opencode-v2-msgids.js";
 import { alignedMsgIdsForWireAuto, harvestOpencodeMsgIds, harvestState } from "./opencode-msgids.js";
 import * as pfChannel from "./pf-channel.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchManifestHeaders, fetchProxyVersion, fetchStatus, fitNoticeDescription, forwardTool, manifestAdvertisesChannel, postIdentityRegister, proxyBaseFromEnv, proxyBaseFromUrl, reportCompactionBoundary, reportRuntimeInfoOnChange, V2_SYNTHETIC_TEXT } from "./shared.js";
 import { createForkAdopter, normalizeForkBoundary, type ForkBoundary } from "./fork-adopt.js";
 import { logHostEvent } from "./host-log.js";
 import { createEnvelopeAttach, envelopeWireEntries } from "./envelope-attach.js";
-import { egressPlaneGateOn } from "../knobs.js";
+import { egressPlaneGateOn, pluginCompressionProxyEnabled } from "../knobs.js";
 import { INCREMENTAL_TURN_MARKER_HEADER } from "./incremental-client.js";
 import { replaceRequestPayload } from "./native-intercept.js";
 
@@ -191,6 +191,12 @@ export interface V2State {
     toolDelta?: Promise<void>;
     toolDeltaReady?: boolean;
     toolDeltaRetryAt?: number;
+    /** #9882: compression-channel decision. "channel" = the proxy serves the
+     *  ACP toolset on the wire (nothing registered locally); "legacy" = local
+     *  registration (old proxy or knob off); undefined = not resolved yet. */
+    channelDecision?: "channel" | "legacy";
+    channelProbe?: Promise<void>;
+    channelRetryAt?: number;
 }
 
 function refreshWindows(ctx: V2PluginContext, state: V2State): void {
@@ -362,6 +368,12 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (!headers || typeof headers.set !== "function" || !sid || !state.proxyBase) return;
             headers.set("x-bili-plugin-conversation", sid);
             headers.set("x-bili-plugin", "opencode");
+            // #9882: delegate the compression channel to the proxy — the wire
+            // loop injects and executes the ACP toolset server-side, so the
+            // host does not register a local copy (identity/budget stay
+            // plugin-stamped). Older proxies ignore the header; the channel
+            // probe below falls them back to legacy registration.
+            if (pluginCompressionProxyEnabled()) headers.set("x-bili-plugin-compression", "proxy");
             // #1102: one session id per persona (subagents get child ids) —
             // instruction drift (AGENTS.md reconcile) must not fork the
             // compression session.
@@ -594,7 +606,11 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             if (!state.proxyBase) return;
             refreshWindows(ctx, state);
             stampHeaders(e);
-            ensureConditionalTools();
+            // #9882: the conditional (manifest-declared) tools belong to the
+            // channel decision — knob off or legacy verdict register them here;
+            // a live channel serves them from the wire injector.
+            ensureCompressionChannel();
+            if (!pluginCompressionProxyEnabled() || state.channelDecision === "legacy") ensureConditionalTools();
             // #2399 stage 3: adopt the fork child before its first request
             // reaches the proxy (see the forkAdopter comment above).
             const forkChild = typeof e.sessionID === "string" ? e.sessionID : "";
@@ -785,18 +801,105 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
                 });
         };
 
-        const toolReg = await ctx.tool?.transform?.((editor) => {
-            for (const t of V2_BILI_TOOLS) {
-                editor.add({
-                    name: t.name,
-                    description: t.description,
-                    input: t.input,
-                    options: { codemode: false, permission: "allow" },
-                    execute: makeToolExecutor(t.name),
+        // #9882: the static toolset is registered by registerStaticTools() — at
+        // setup when the compression-channel knob is off or the plugin is
+        // killed, and later (from the channel probe) when the proxy turns out
+        // to be too old for the delegated channel. When the channel IS live the
+        // wire injector serves the whole ACP toolset and NOTHING is registered
+        // locally: one compression path, no dual toolset.
+        let staticToolsRegistered = false;
+        const registerStaticTools = async (): Promise<void> => {
+            // Idempotent: the setup-time fallback and the channel probe can both
+            // reach the legacy path (probe failure at setup leaves the decision
+            // unresolved); a second registration would duplicate every tool.
+            if (staticToolsRegistered) return;
+            staticToolsRegistered = true;
+            const toolReg = await ctx.tool?.transform?.((editor) => {
+                for (const t of V2_BILI_TOOLS) {
+                    editor.add({
+                        name: t.name,
+                        description: t.description,
+                        input: t.input,
+                        options: { codemode: false, permission: "allow" },
+                        execute: makeToolExecutor(t.name),
+                    });
+                }
+            });
+            if (toolReg) registrations.push(toolReg);
+        };
+
+        // #9882: resolve the compression-channel decision from the manifest.
+        // Unreachable is NOT "unsupported" — it stays pending and the next
+        // routed request re-probes (TOOL_DELTA_RETRY_MS cadence, #2443 pattern).
+        const ensureCompressionChannel = (): void => {
+            if (pluginDisabled() || !pluginCompressionProxyEnabled()) return;
+            if (state.channelDecision !== undefined) return;
+            const base = state.proxyBase;
+            if (base === undefined) return;
+            if (state.channelProbe !== undefined) return;
+            const retryAt = state.channelRetryAt;
+            if (retryAt !== undefined && Date.now() < retryAt) return;
+            state.channelProbe = fetchManifestHeaders(base)
+                .then(async (headers) => {
+                    state.channelRetryAt = undefined;
+                    if (manifestAdvertisesChannel(headers)) {
+                        state.channelDecision = "channel";
+                        logHostEvent("info", "[native-client]", "bili: the proxy advertises the compression channel — the ACP toolset is served by the wire injector; nothing registered locally (#9882)");
+                        return;
+                    }
+                    state.channelDecision = "legacy";
+                    logHostEvent("warn", "[native-client]", "bili: the proxy manifest carries no compression advertisement — falling back to legacy local ACP tool registration (#9882); upgrade the proxy to unify the compression channel");
+                    await registerStaticTools();
+                    ensureConditionalTools();
+                })
+                .catch((err) => {
+                    state.channelRetryAt = Date.now() + TOOL_DELTA_RETRY_MS;
+                    logHostEvent("warn", "[native-client]", `bili: compression-channel probe failed (${err instanceof Error ? err.message : String(err)}) — no verdict yet, staying pending; re-probing on the next routed request (#9882)`);
+                })
+                .finally(() => {
+                    state.channelProbe = undefined;
                 });
+        };
+
+        if (pluginDisabled() || !pluginCompressionProxyEnabled()) {
+            // Kill switch or knob OFF: legacy local toolset, exactly as before.
+            await registerStaticTools();
+        } else {
+            // Knob ON: probe now when the base is already known (launcher mode /
+            // external attach — connection-refused fails fast, a live proxy
+            // answers in ms); otherwise stay pending and let the first routed
+            // request resolve it (native mode: the bootstrap sets the env base
+            // asynchronously, and the first request is routed THROUGH the proxy,
+            // so the probe can only run once the proxy is demonstrably up).
+            const setupBase = state.proxyBase ?? proxyBaseFromEnv();
+            if (setupBase === undefined) {
+                logHostEvent("info", "[native-client]", "bili: compression channel delegated (#9882) — no proxy base yet, resolving on the first routed request");
+            } else {
+                try {
+                    const headers = await fetchManifestHeaders(setupBase);
+                    if (manifestAdvertisesChannel(headers)) {
+                        state.channelDecision = "channel";
+                        logHostEvent("info", "[native-client]", "bili: the proxy advertises the compression channel — the ACP toolset is served by the wire injector; nothing registered locally (#9882)");
+                    } else {
+                        state.channelDecision = "legacy";
+                        logHostEvent("warn", "[native-client]", "bili: the proxy manifest carries no compression advertisement — falling back to legacy local ACP tool registration (#9882); upgrade the proxy to unify the compression channel");
+                        await registerStaticTools();
+                    }
+                } catch (err) {
+                    // Unreachable is NOT a verdict (#2443 discipline): stay
+                    // pending and let the first routed request re-probe. No
+                    // local registration yet — registering on a failed probe
+                    // would either be dead weight (if the proxy is actually
+                    // new, the server's injectTool drops client entries for
+                    // bili-owned names, mergeOwnedTools #920) or needed (if
+                    // old); waiting for the verdict keeps the channel path
+                    // free of the dual toolset this change removes. The cost
+                    // is a first-request tool gap on an old proxy, which
+                    // self-heals on request 2 once the verdict latches.
+                    logHostEvent("warn", "[native-client]", `bili: compression-channel probe failed (${err instanceof Error ? err.message : String(err)}) — staying pending; re-probing on the first routed request (#9882)`);
+                }
             }
-        });
-        if (toolReg) registrations.push(toolReg);
+        }
 
         let reportFiltering = false;
         try {

@@ -46,11 +46,17 @@ test("#9843: 7-table webSummaryRows excludes both egress head rows from egressRe
         const headOnly = store.webSummaryRows().find((r) => r.sessionId === sid);
         assert.ok(headOnly, "the session is listed");
         assert.equal(headOnly!.egressRecords, 0, "head rows alone must not count as egress records (#9843)");
+        const probeHeadOnly = store.webListProbes().find((r) => r.sessionId === sid);
+        assert.ok(probeHeadOnly, "the session is listed in the probe projection");
+        assert.equal(probeHeadOnly!.egressRecords, 0, "probe head rows alone must not count as egress records (#9843)");
 
         ins.run(sid, 1, "r1", 2, 3, 10, "text", "req", "user", now, null, "{}", "hello", 5);
         const withMessage = store.webSummaryRows().find((r) => r.sessionId === sid);
         assert.ok(withMessage, "the session is still listed");
         assert.equal(withMessage!.egressRecords, 1, "a real message row counts once");
+        const probeWithMessage = store.webListProbes().find((r) => r.sessionId === sid);
+        assert.ok(probeWithMessage, "the session is still listed in the probe projection");
+        assert.equal(probeWithMessage!.egressRecords, 1, "a real message row counts once in the probe projection");
     } finally {
         try { store.close(); } catch { /* shutdown */ }
         try { db.close(); } catch { /* shutdown */ }

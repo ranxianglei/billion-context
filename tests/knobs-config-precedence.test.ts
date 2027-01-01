@@ -502,6 +502,48 @@ test("#3619 stagger knobs: undefined default (caller composes), ms file tier, du
     clearConfig();
 });
 
+test("#9882 pluginCompressionProxyEnabled: default-ON, explicit-off tiers, env precedence", () => {
+    // default (env unset, no config): ON — the channel is the goal, opt-out is explicit.
+    clearConfig();
+    const savedEnv = process.env.BILI_PLUGIN_COMPRESSION_PROXY;
+    delete process.env.BILI_PLUGIN_COMPRESSION_PROXY;
+    try {
+        assert.equal(knobs.pluginCompressionProxyEnabled(), true, "unset ⇒ default ON");
+    } finally {
+        if (savedEnv === undefined) delete process.env.BILI_PLUGIN_COMPRESSION_PROXY;
+        else process.env.BILI_PLUGIN_COMPRESSION_PROXY = savedEnv;
+    }
+
+    // config tier (no env): false/off, true/on, {enabled:false}/off, {}(no enabled)/on, {enabled:true}/on.
+    setConfig({ rollout: { features: { pluginCompressionProxy: false } } });
+    assert.equal(knobs.pluginCompressionProxyEnabled(), false, "config false ⇒ OFF");
+    setConfig({ rollout: { features: { pluginCompressionProxy: true } } });
+    assert.equal(knobs.pluginCompressionProxyEnabled(), true, "config true ⇒ ON");
+    setConfig({ rollout: { features: { pluginCompressionProxy: { enabled: false } } } });
+    assert.equal(knobs.pluginCompressionProxyEnabled(), false, "config {enabled:false} ⇒ OFF");
+    setConfig({ rollout: { features: { pluginCompressionProxy: {} } } });
+    assert.equal(knobs.pluginCompressionProxyEnabled(), true, "config {} (no enabled key) ⇒ ON");
+    setConfig({ rollout: { features: { pluginCompressionProxy: { enabled: true } } } });
+    assert.equal(knobs.pluginCompressionProxyEnabled(), true, "config {enabled:true} ⇒ ON");
+
+    // env tier wins over config, both directions.
+    setConfig({ rollout: { features: { pluginCompressionProxy: false } } });
+    withEnv({ BILI_PLUGIN_COMPRESSION_PROXY: "1" }, () => {
+        assert.equal(knobs.pluginCompressionProxyEnabled(), true, "env 1 beats config false");
+    });
+    withEnv({ BILI_PLUGIN_COMPRESSION_PROXY: "false" }, () => {
+        assert.equal(knobs.pluginCompressionProxyEnabled(), false, "env false ⇒ OFF");
+    });
+    withEnv({ BILI_PLUGIN_COMPRESSION_PROXY: "0" }, () => {
+        assert.equal(knobs.pluginCompressionProxyEnabled(), false, "env 0 ⇒ OFF");
+    });
+    setConfig({ rollout: { features: { pluginCompressionProxy: true } } });
+    withEnv({ BILI_PLUGIN_COMPRESSION_PROXY: "0" }, () => {
+        assert.equal(knobs.pluginCompressionProxyEnabled(), false, "env 0 beats config true (escape hatch)");
+    });
+    clearConfig();
+});
+
 test("teardown", () => {
     if (previousConfigFile === undefined) delete process.env.BILI_CONFIG_FILE;
     else process.env.BILI_CONFIG_FILE = previousConfigFile;

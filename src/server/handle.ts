@@ -3021,9 +3021,13 @@ async function handleRequest(
         // (#9006). They stay UNARMED (#8854 review P0-2/P1-1): pairing a non-echo payload
         // against the session's ledger would feed the model wrong bytes. The verdict is
         // encapsulated in isInternalFallbackLane — each agent / lane owns its own isXXX
-        // criterion (zcode memory / degraded zombie / compression proxy), so the per-lane
-        // reasoning is reviewable and testable in isolation instead of a flat inline
-        // disjunction here.
+        // criterion (zcode memory / degraded zombie), so the per-lane reasoning is
+        // reviewable and testable in isolation instead of a flat inline disjunction here.
+        // #9882: the compression-proxy channel (#4855) LEFT this list — its payload IS the
+        // host's echoed conversation (the host only defers the toolset server-side), so it
+        // joins the armed list like the plugin lane; the old conservative stance waited on
+        // a plane-on replay-fidelity pin, which tests/plugin-compression-proxy-egress-arm.test.ts
+        // now carries (plugin-protocol.test.ts pins the lane with the plane OFF).
         // The pi-subagent fallback (#2268) is deliberately NOT a lane: a child carries its
         // OWN conversation key, session and ledger and its host replays the child's own
         // accumulated history, so the #8854 pairing premise holds against the child's OWN
@@ -3038,7 +3042,6 @@ async function handleRequest(
         const internalFallback = isInternalFallbackLane({
             zcodeMemory: zcodeMemory !== undefined,
             degraded: pluginLaneDegraded(session),
-            compressionProxy,
         });
         // #3400: structural tool-channel gate for acp_read_original_image
         // registration (the responses wire / codex host / marker protocol have no

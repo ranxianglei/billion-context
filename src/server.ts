@@ -3095,8 +3095,14 @@ export function stripKernelSummaries(messages: BiliMessage[], state: Compression
         // (zero carriers).
         // Preflight blocks (no compressCallId) keep skipping above: no tool
         // call exists for them, so their anchor is the only carrier.
+        // #9883: match the re-sent carrier by the range it REQUESTED (its args),
+        // not the covered frontier — startRef/endRef now record actual coverage,
+        // which withdrawal can shrink below the request. Fall back to startRef/
+        // endRef for legacy blocks persisted before requestedStartRef existed.
+        const reqStart = b.requestedStartRef ?? b.startRef;
+        const reqEnd = b.requestedEndRef ?? b.endRef;
         const present = isPluginFoldCallId(b.compressCallId)
-            ? (!b.startRef || !b.endRef ? compressCalls.length > 0 : ensureRangePairs().get(b.startRef)?.has(b.endRef) ?? false)
+            ? (!reqStart || !reqEnd ? compressCalls.length > 0 : ensureRangePairs().get(reqStart)?.has(reqEnd) ?? false)
             : callIds.has(b.compressCallId);
         if (present) {
             carried.add(`acp_summary_${b.blockId}`);

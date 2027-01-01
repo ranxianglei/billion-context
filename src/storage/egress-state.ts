@@ -1304,6 +1304,242 @@ export function egressStateView(db: SqliteDatabase, sessionId: string): EgressVi
     return view;
 }
 
+/** #9841: the point read of ONE state row by rid — the web UI's best-effort
+ *  display read (the handoff list's click-to-open, the tree's leaves). Same
+ *  columns and row shape as egressStateView, ONE indexed lookup instead of
+ *  the whole table. Deliberately carries NO twin check: the structural
+ *  validation (assertStateTwinOfFlow) belongs to the serving lane — a UI
+ *  click must never turn a damaged state COPY into an error, and the
+ *  model-facing path keeps the full validation. null = the rid is not in
+ *  the state (folded away or never issued). */
+export function egressStateRowByRid(db: SqliteDatabase, sessionId: string, rid: number): EgressViewRow | null {
+    const r = db
+        .prepare(
+            `SELECT rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, bytes
+               FROM egress_state
+              WHERE session_id = ? AND rid = ?
+              LIMIT 1`,
+        )
+        .get(sessionId, rid) as unknown as StateViewCols | undefined;
+    if (!r) return null;
+    const row: EgressViewRow = { rid: r.rid, msgid: r.msgid, tokens: r.tokens, type: r.type, bytes: r.bytes, direction: r.direction === "res" ? "res" : "req", opSeq: r.op_seq };
+    if (r.part_num !== null) row.partNum = r.part_num;
+    if (r.role !== null) row.role = r.role;
+    if (r.ts !== null) row.ts = r.ts;
+    return row;
+}
+
+/** #9841 (flow-log tab): ONE page of the append-only egress_flow record,
+ *  KEYSET-paginated by op_seq — the PK's second column and, per session, a
+ *  dense autoincrement (owner hint), so "op_seq > ?" is a PK-range walk with
+ *  no OFFSET cost even at hundreds of thousands of rows. METADATA COLUMNS
+ *  ONLY: payload / bytes / nudge never ride the list — nudge rides every
+ *  row (the pressure-ledger snapshot) and bytes can be megabytes; the
+ *  click-to-open point read (egressFlowOp) is where they live. */
+export interface EgressFlowPage {
+    rows: EgressFlowRow[];
+    /** every flow row the session has (COUNT over the PK prefix) */
+    total: number;
+    /** op_seq just past this page's last row — feed back as "after" */
+    nextAfter: number;
+    hasMore: boolean;
+}
+
+export interface EgressFlowRow {
+    opSeq: number;
+    rowType: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    partNum: number | null;
+    type: string | null;
+    direction: string | null;
+    createdAt: number;
+    /** The op's stored bytes (null on DELETE rows) — read for the row's
+     *  message identity, stripped before the wire. */
+    bytes: string | null;
+    /** #9841 (owner ask): true when the row's rid is no longer in the live
+     *  view — the message was deleted (a D physically removes the state row)
+     *  or folded out; rids are never re-issued, so absence is final. The UI
+     *  renders such rows greyed with a deleted badge. */
+    deleted: boolean;
+    /** #9841 (owner ask): a D row's delete-range payload ({"start":rid,
+     *  "end":rid}, inclusive) — null on every non-D row. The web layer
+     *  renders it as the row's preview in m-ref language. */
+    dPayload: string | null;
+}
+
+/** #9841: the click-to-open point read of ONE flow op — full metadata PLUS
+ *  the payload (the op's birth record) and bytes (the message's stored
+ *  representation). nudge stays out: it is the pressure-ledger snapshot, not
+ *  part of what the log shows. */
+export interface EgressFlowOp {
+    opSeq: number;
+    rowType: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    partNum: number | null;
+    type: string | null;
+    direction: string | null;
+    createdAt: number;
+    payload: string;
+    bytes: string | null;
+    /** #9841: the live-view verdict the point read computes too — the return
+     *  spreads toEgressFlowRow, which carries it; declaring it keeps the
+     *  type and the runtime shape in agreement. */
+    deleted: boolean;
+}
+
+// #9841: bytes rides the list read too — the flow rows carry the SAME
+// message identity as the handoff rows (role / contentType / preview,
+// extracted by egressRowContent). The bytes NEVER ride the wire: the page
+// lookup strips them before the rows leave the server.
+// #9841 (owner ask): the page reads join the LIVE view so every row can say
+// whether its message still exists — a D physically deletes the state row and
+// rids are never re-issued, so "rid absent from egress_state" == deleted. The
+// join is a PK probe per row (session_id, rid): only the page's rows pay it.
+const FLOW_LIST_COLS_ALIASED = "e.op_seq, e.row_type, e.rid, e.msgid, e.part_num, e.type, e.direction, e.created_at, e.bytes";
+const FLOW_DELETED_COL = ", CASE WHEN e.rid IS NOT NULL AND s.rid IS NULL THEN 1 ELSE 0 END AS deleted";
+// #9841 (owner ask): the list pages also carry a DELETE row's range — the D
+// payload {"start":rid,"end":rid} is tiny and only D rows carry it, so the
+// metadata-only discipline holds. The point read already ships the full
+// payload and does not need this column.
+const FLOW_D_PAYLOAD_COL = ", CASE WHEN e.row_type = 'D' THEN e.payload END AS d_payload";
+const FLOW_LIVE_JOIN = " FROM egress_flow e LEFT JOIN egress_state s ON s.session_id = e.session_id AND s.rid = e.rid";
+const FLOW_PAGE_CAP = 1000;
+
+function flowPageCap(limit: number): number {
+    return Math.max(1, Math.min(Math.floor(limit) || 1, FLOW_PAGE_CAP));
+}
+
+interface EgressFlowRawRow {
+    op_seq: number;
+    row_type: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    part_num: number | null;
+    type: string | null;
+    direction: string | null;
+    created_at: number;
+    bytes: string | null;
+    deleted: number;
+    /** #9841: a D row's range JSON — only the list queries select it (the
+     *  point read ships the full payload instead), hence optional. */
+    d_payload?: string | null;
+}
+
+function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
+    return {
+        opSeq: r.op_seq,
+        rowType: r.row_type,
+        rid: typeof r.rid === "number" ? r.rid : null,
+        msgid: typeof r.msgid === "string" ? r.msgid : null,
+        partNum: typeof r.part_num === "number" ? r.part_num : null,
+        type: typeof r.type === "string" ? r.type : null,
+        direction: typeof r.direction === "string" ? r.direction : null,
+        createdAt: r.created_at,
+        bytes: typeof r.bytes === "string" ? r.bytes : null,
+        deleted: r.deleted === 1,
+        dPayload: typeof r.d_payload === "string" ? r.d_payload : null,
+    };
+}
+
+function egressFlowTotal(db: SqliteDatabase, sessionId: string): number {
+    // #9841: MAX, not COUNT — op_seq is dense per session (the write txn
+    // takes MAX+1, no holes, the only DELETE is whole-session, #7574), so
+    // MAX(op_seq) IS the row count — at O(log n) on the PK instead of an
+    // O(rows) index-range scan on EVERY page. The flow log is meant to be
+    // paged at hundreds of thousands of rows.
+    const row = db
+        .prepare("SELECT MAX(op_seq) AS n FROM egress_flow WHERE session_id = ?")
+        .get(sessionId) as unknown as { n: number | null };
+    return row.n ?? 0;
+}
+
+/** #9841: forward keyset page — rows with op_seq > afterSeq, oldest first. */
+export function egressFlowPage(db: SqliteDatabase, sessionId: string, afterSeq: number, limit: number): EgressFlowPage {
+    const cap = flowPageCap(limit);
+    const after = Number.isSafeInteger(afterSeq) && afterSeq > 0 ? afterSeq : 0;
+    const raw = db
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + FLOW_D_PAYLOAD_COL + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq > ? ORDER BY e.op_seq ASC LIMIT ?")
+        .all(sessionId, after, cap) as unknown as EgressFlowRawRow[];
+    const total = egressFlowTotal(db, sessionId);
+    const last = raw.length > 0 ? raw[raw.length - 1].op_seq : after;
+    return { rows: raw.map(toEgressFlowRow), total, nextAfter: last, hasMore: last < total };
+}
+
+/** #9841: the NEWEST page (jump-to-end) — the same PK walked backwards,
+ *  returned oldest-first so the viewer keeps one list. hasMore is false:
+ *  this is the end of the log by construction. */
+export function egressFlowLastPage(db: SqliteDatabase, sessionId: string, limit: number): EgressFlowPage {
+    const cap = flowPageCap(limit);
+    const raw = db
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + FLOW_D_PAYLOAD_COL + FLOW_LIVE_JOIN + " WHERE e.session_id = ? ORDER BY e.op_seq DESC LIMIT ?")
+        .all(sessionId, cap) as unknown as EgressFlowRawRow[];
+    raw.reverse();
+    const total = egressFlowTotal(db, sessionId);
+    const last = raw.length > 0 ? raw[raw.length - 1].op_seq : 0;
+    return { rows: raw.map(toEgressFlowRow), total, nextAfter: last, hasMore: false };
+}
+
+/** #9841 (owner ask): the page BEFORE a given op — keyset backwards. Forward
+ *  keyset can only walk one way, but the windows are aligned to the page
+ *  size, so the PAGE rows immediately preceding a window are exactly
+ *  `op_seq < windowStart DESC LIMIT cap`. hasMore here means "there are more
+ *  rows BEFORE this window" — op_seq is dense per session (#7574), so "first
+ *  returned row > 1" is the whole question. */
+export function egressFlowPageBefore(db: SqliteDatabase, sessionId: string, beforeSeq: number, limit: number): EgressFlowPage {
+    const cap = flowPageCap(limit);
+    const before = Number.isSafeInteger(beforeSeq) && beforeSeq > 0 ? beforeSeq : 0;
+    if (before === 0) return { rows: [], total: egressFlowTotal(db, sessionId), nextAfter: 0, hasMore: false };
+    const raw = db
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + FLOW_D_PAYLOAD_COL + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq < ? ORDER BY e.op_seq DESC LIMIT ?")
+        .all(sessionId, before, cap) as unknown as EgressFlowRawRow[];
+    raw.reverse();
+    const total = egressFlowTotal(db, sessionId);
+    const rows = raw.map(toEgressFlowRow);
+    const first = rows.length > 0 ? rows[0].opSeq : 0;
+    const last = rows.length > 0 ? rows[rows.length - 1].opSeq : before;
+    return { rows, total, nextAfter: last, hasMore: first > 1 };
+}
+
+/** #9841: historical message bytes by rid — the flow log's I rows.
+ *  A fold PHYSICALLY deletes the message from the live view, so the
+ *  cold-load ref ledger (rebuilt from the live rows only) can't name
+ *  folded leaves; the I rows are the only remaining source for their
+ *  identity. Chunked IN query (bun sqlite variable limit), first I row
+ *  per rid wins (rids are never re-issued). */
+export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rids: readonly number[]): Map<number, string> {
+    const out = new Map<number, string>();
+    const CHUNK = 400;
+    for (let i = 0; i < rids.length; i += CHUNK) {
+        const chunk = rids.slice(i, i + CHUNK);
+        if (chunk.length === 0) continue;
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = db
+            .prepare("SELECT rid, bytes FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND bytes IS NOT NULL AND rid IN (" + placeholders + ")")
+            .all(sessionId, ...chunk) as unknown as Array<{ rid: number | null; bytes: string | null }>;
+        for (const r of rows) {
+            if (r.rid !== null && typeof r.bytes === "string" && !out.has(r.rid)) out.set(r.rid, r.bytes);
+        }
+    }
+    return out;
+}
+
+/** #9841: the point read of ONE flow op (session_id, op_seq is the PK).
+ *  null = no such op (bad seq or unknown row). */
+export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {
+    if (!Number.isSafeInteger(opSeq) || opSeq <= 0) return null;
+    const row = db
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + ", e.payload" + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq = ?")
+        .get(sessionId, opSeq) as unknown as (EgressFlowRawRow & { payload: string; bytes: string | null }) | undefined;
+    if (!row) return null;
+    return {
+        ...toEgressFlowRow(row),
+        payload: typeof row.payload === "string" ? row.payload : "",
+        bytes: typeof row.bytes === "string" ? row.bytes : null,
+    };
+}
+
 /** The STRUCTURAL integrity check (7773): state and flow are no longer
  * byte twins row-for-row (a U edits the state in place), so the check is
  * (a) every state row has its I twin in the flow — same rid (rids are
@@ -1730,12 +1966,43 @@ export function egressAppendTurnBody(
     // and no booked nonce can ride in on an incoming op.
     stampEgressWriteNonce(ops);
     const frontier = egressRowHighWater(db, sessionId);
-    for (const op of ops) {
-        if (op.type === "I" && op.rid > 0 && op.rid <= frontier) {
-            throw new EgressStateCorruptError(
-                sessionId,
-                `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
-            );
+    // #9886: the watermark is a CONSERVATIVE proxy for "already issued" that
+    // only holds while rids are issued densely (no gaps). A mid-stream compress
+    // fold breaks that: a turn that streamed its first text chunk before the
+    // fold fired minted a speculative res rid onto the wire
+    // (mintEarlyDeferred -> EgressPendingTurn.resRid); the fold's carrier then
+    // YIELDS to that in-flight number (bookEgressCompressFold's inflightRidFloor)
+    // and books ABOVE it. The res row must still land ON the cited rid at
+    // save() — a number below the watermark that was RESERVED but NEVER ISSUED.
+    // So for a rid at/below the watermark, consult the ACTUAL issued set:
+    // egress_flow is append-only and holds every rid the session ever issued
+    // (retired included — rids are one-shot). A reservation gap (never issued)
+    // stands; a true re-issue (already in the flow) is still refused. NOTE
+    // (#9886 review): if the turn that minted the reservation is INTERRUPTED
+    // before save() books the res row (foldEarly / hard stream error), the gap
+    // is PERMANENT — an interrupted turn books nothing by design (#8970). That
+    // session then trips the TEST-ONLY "dense from 0" density assertion (#9756
+    // assertFlowDense, tests/issue9756-rid-density.test.ts — no production gate
+    // reads the flow's rid density) even though it keeps working (the next
+    // turn's echo self-heals the tag). Expected for interrupted text-before-
+    // compress turns; not a corruption to chase. The query only runs when a suspicious
+    // (<= watermark) I op is present — the dense common case (new rids above the
+    // watermark) stays a single MAX lookup.
+    const suspicious = ops.some((op) => op.type === "I" && op.rid > 0 && op.rid <= frontier);
+    if (suspicious) {
+        const issued = new Set(
+            (db
+                .prepare("SELECT DISTINCT rid FROM egress_flow WHERE session_id = ? AND rid > 0")
+                .all(sessionId) as { rid: number }[])
+                .map((r) => Number(r.rid)),
+        );
+        for (const op of ops) {
+            if (op.type === "I" && op.rid > 0 && op.rid <= frontier && issued.has(op.rid)) {
+                throw new EgressStateCorruptError(
+                    sessionId,
+                    `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued it`,
+                );
+            }
         }
     }
     const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);

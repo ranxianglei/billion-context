@@ -28,7 +28,13 @@ import { migrateSchema, storagePragmas, WAL_JOURNAL_SIZE_LIMIT } from "./schema.
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import {
     egressAppendTurn,
+    egressFlowLastPage,
+    egressFlowOp,
+    egressFlowPage,
+    egressFlowPageBefore,
+    egressFlowBytesByRids,
     egressStateRead,
+    egressStateRowByRid,
     egressStateView,
     egressRowHighWater,
     egressMessageHighWater,
@@ -37,6 +43,8 @@ import {
     EgressStateCorruptError,
     EgressFullTableLoadError,
     isEgressHeadRow,
+    type EgressFlowOp,
+    type EgressFlowPage,
     type EgressOp,
     type EgressViewRow,
 } from "./egress-state.js";
@@ -361,6 +369,28 @@ export interface CheckpointRow {
      *  so isEmptyStub doesn't mistake a single-turn egress session for an
      *  empty stub. Always 0 on legacy instances (their block/ledger signals
      *  already cover it). */
+    egressRecords: number;
+}
+
+/** #sessions-list-perf: filter/sort-only projection of the sessions table for the
+ *  egress-instance SQL-paged web list. Deliberately carries NO stats/metadata
+ *  JSON blobs: the scalars the list filters need are pulled in SQL (json_extract
+ *  behind json_valid guards, #7156 precedent), so a page request never decodes
+ *  N sessions' metadata in JS. */
+export interface WebListProbeRow {
+    sessionId: string;
+    hostTitle: string | null;
+    title: string | null;
+    label: string | null;
+    protocol: string | null;
+    updatedAt: number;
+    statsRequests: unknown;
+    statsContextTokens: unknown;
+    ledgerRequests: unknown;
+    pluginAgent: unknown;
+    metaClientHint: unknown;
+    derivedFromSessionId: unknown;
+    derivedFromLegacy: unknown;
     egressRecords: number;
 }
 
@@ -3045,6 +3075,39 @@ export class UnifiedStore {
         return egressStateRead(this.db, sessionId);
     }
 
+    /** #9841: the point read of one state row by rid — the web UI's
+     *  best-effort display read (no twin check; the serving lane keeps the
+     *  full validation). null = the rid is not in the state. */
+    egressStateRowByRid(sessionId: string, rid: number): EgressViewRow | null {
+        return egressStateRowByRid(this.db, sessionId, rid);
+    }
+
+    /** #9841: historical (I-row) message bytes by rid — folded leaves
+     *  whose live view row is gone. */
+    egressFlowBytesByRids(sessionId: string, rids: readonly number[]): Map<number, string> {
+        return egressFlowBytesByRids(this.db, sessionId, rids);
+    }
+
+    /** #9841 flow-log tab: one forward keyset page of the append-only
+     *  egress_flow record — metadata only, payload/bytes ride the click. */
+    egressFlowPage(sessionId: string, afterSeq: number, limit: number): EgressFlowPage {
+        return egressFlowPage(this.db, sessionId, afterSeq, limit);
+    }
+
+    /** #9841 flow-log tab: the newest page (jump-to-end). */
+    egressFlowLastPage(sessionId: string, limit: number): EgressFlowPage {
+        return egressFlowLastPage(this.db, sessionId, limit);
+    }
+
+    egressFlowPageBefore(sessionId: string, beforeSeq: number, limit: number): EgressFlowPage {
+        return egressFlowPageBefore(this.db, sessionId, beforeSeq, limit);
+    }
+
+    /** #9841 flow-log tab: one op's payload + bytes (click to open). */
+    egressFlowOp(sessionId: string, opSeq: number): EgressFlowOp | null {
+        return egressFlowOp(this.db, sessionId, opSeq);
+    }
+
     /** #9355 op_seq fork: resolve the fork-point watermark (op_seq) from a
      *  client anchor {rid?, time?} (rid wins when both). null = stale anchor
      *  (the fork route fails loud, never silently repositions). */
@@ -5061,7 +5124,10 @@ export class UnifiedStore {
      *  SQL (payload json_extract for the first-block lead and active-block
      *  compressed-token sum). Replaces the bounded envelope-file decode the
      *  disk index performs per refresh. */
-    webSummaryRows(): WebSummaryRow[] {
+    webSummaryRows(ids?: readonly string[]): WebSummaryRow[] {
+        // #sessions-list-perf: an explicit empty id list means "no page rows" — IN ()
+        // is invalid SQL, so short-circuit before any statement is built.
+        if (ids !== undefined && ids.length === 0) return [];
         // #B4 (KDD#25): a 7-table (egress) instance does NOT create the legacy
         // CAS projection tables — the `blocks` CTE below would throw "no such
         // table: blocks" and the whole list would crash to the disk walk, where
@@ -5071,6 +5137,10 @@ export class UnifiedStore {
         // a single-turn egress session isn't mistaken for an empty stub
         // (isEmptyStub checks egressRecords).
         if (!this.legacyTablesPresent) {
+            // #sessions-list-perf: optional id narrowing for the paged list's page fetch.
+            const idClause = ids !== undefined
+                ? " WHERE s.session_id IN (" + ids.map(() => "?").join(",") + ")"
+                : "";
             const rows = this.db
                 .prepare(
                     `SELECT s.session_id AS sessionId, s.title AS title, s.host_title AS hostTitle, s.label AS label,
@@ -5078,9 +5148,9 @@ export class UnifiedStore {
                             s.stats_json AS statsJson, s.metadata_json AS metadataJson,
                             (SELECT COUNT(*) FROM egress_state es
                               WHERE es.session_id = s.session_id AND es.msgid NOT IN ('egress-system', 'egress-tools')) AS egressRecords
-                     FROM sessions s`,
+                     FROM sessions s` + idClause,
                 )
-                .all() as Array<{
+                .all(...(ids ?? [])) as Array<{
                     sessionId: string; title: string | null; hostTitle: string | null; label: string | null;
                     protocol: string | null; origin: string | null; status: string; updatedAt: number;
                     statsJson: string; metadataJson: string; egressRecords: number;
@@ -5108,6 +5178,10 @@ export class UnifiedStore {
         // .all() — the panel then silently fell back to 0 historical sessions.
         // Guard each extract with json_valid so a bad row degrades to NULL
         // (skipped by the filters, ignored by SUM) instead of killing the list.
+        // #sessions-list-perf: optional id narrowing (the paged list's page fetch).
+        const idClause = ids !== undefined
+            ? " WHERE s.session_id IN (" + ids.map(() => "?").join(",") + ")"
+            : "";
         const rows = this.db
             .prepare(
                 `WITH bl AS (
@@ -5131,9 +5205,9 @@ export class UnifiedStore {
                           ORDER BY bl.ord LIMIT 1) AS firstSummary,
                         (SELECT COALESCE(SUM(json_extract(bl.payload, '$.compressedTokens')), 0)
                           FROM bl WHERE bl.session_id = s.session_id AND bl.active = 1) AS activeCompressed
-                  FROM sessions s`,
+                  FROM sessions s` + idClause,
             )
-            .all() as Array<{
+            .all(...(ids ?? [])) as Array<{
                 sessionId: string;
                 title: string | null;
                 hostTitle: string | null;
@@ -5166,6 +5240,30 @@ export class UnifiedStore {
             activeCompressedTokens: r.activeCompressed ?? 0,
             egressRecords: 0,
         }));
+    }
+
+    /** #sessions-list-perf: filter/sort-only projection for the SQL-paged web list —
+     *  ONE sessions-table scan, json_extract scalars behind json_valid guards,
+     *  zero JSON blobs on the wire, zero per-row JS decoding. The caller's
+     *  dispatch gate (persist.webListProbes) keeps this egress-instance only. */
+    webListProbes(): WebListProbeRow[] {
+        const rows = this.db
+            .prepare(
+                "SELECT s.session_id AS sessionId, s.host_title AS hostTitle, s.title AS title," +
+                " s.label AS label, s.protocol AS protocol, s.updated_at AS updatedAt," +
+                " CASE WHEN json_valid(s.stats_json) THEN json_extract(s.stats_json, '$.requests') END AS statsRequests," +
+                " CASE WHEN json_valid(s.stats_json) THEN json_extract(s.stats_json, '$.contextTokens') END AS statsContextTokens," +
+                " CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json, '$.cacheLedger.agg.requests') END AS ledgerRequests," +
+                " CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json, '$.pluginAgent') END AS pluginAgent," +
+                " CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json, '$.clientHint') END AS metaClientHint," +
+                " CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json, '$.derivedFromSessionId') END AS derivedFromSessionId," +
+                " CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json, '$.derivedFrom') END AS derivedFromLegacy," +
+                " (SELECT COUNT(*) FROM egress_state es" +
+                "   WHERE es.session_id = s.session_id AND es.msgid NOT IN ('egress-system', 'egress-tools')) AS egressRecords" +
+                " FROM sessions s",
+            )
+            .all() as WebListProbeRow[];
+        return rows;
     }
 
     private getContent(hash: string): string | null {

@@ -360,10 +360,18 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
             const egressStore = getStore()?.egressOpLogStore?.();
             if (egressStore == null) { deferredSuppressed = true; return; }
             try {
-                appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger, nudgeJson: pending.nudgeJson });
-                // #9214: the threads fold re-anchor landed — clear the flag.
-                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
-                if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
+                // #9886: reqFlushed = the fold's pre-flush already landed this
+                // batch (block batch included) — re-appending would double-ride
+                // it (and re-ride the stale baseSeq CAS). Book nothing here; the
+                // hooked lanes' save() books the res rows on the current view.
+                if (!pending.reqFlushed) {
+                    appendEgressTurnBatch({ store: egressStore, sessionId: session.id, ops: pending.ops, baseSeq: pending.baseSeq, nowMs: pending.nowMs, prev: pending.prev, ledger: pending.ledger, nudgeJson: pending.nudgeJson });
+                }
+                // #9214: the threads fold re-anchor landed — clear the flag. #9886
+                // review: skipped when this turn's own fold re-stamped it (reqFlushed) —
+                // see the save() site above for the full rationale.
+                if (pending.threadsReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                if (pending.responsesReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
             } catch (err) {
                 // #9021 (rule 0): a corrupt ledger point at finalize time is
                 // critical req-row history — propagate it (mirrors the save()
@@ -549,19 +557,43 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         } else if (pending !== undefined) {
                             deferredSettled = true;
                             try {
-                                view = appendEgressTurnBatch({
-                                    store: egressStore,
-                                    sessionId: session.id,
-                                    ops: pending.ops,
-                                    baseSeq: pending.baseSeq,
-                                    nowMs: pending.nowMs,
-                                    prev: pending.prev,
-                                    ledger: pending.ledger,
-                                    nudgeJson: pending.nudgeJson,
-                                });
+                                if (!pending.reqFlushed) {
+                                    view = appendEgressTurnBatch({
+                                        store: egressStore,
+                                        sessionId: session.id,
+                                        ops: pending.ops,
+                                        baseSeq: pending.baseSeq,
+                                        nowMs: pending.nowMs,
+                                        prev: pending.prev,
+                                        ledger: pending.ledger,
+                                        nudgeJson: pending.nudgeJson,
+                                    });
+                                } else {
+                                    // #9886: the fold's pre-flush already landed this
+                                    // turn's req batch (preFlushEgressPendingForFold
+                                    // flagged reqFlushed right after appending it —
+                                    // block batch included). Nothing to re-append: a
+                                    // flush would re-ride the stale baseSeq CAS
+                                    // (refused → the whole turn suppressed → the reply
+                                    // row lost — the #9886 failure) and re-ride the
+                                    // block batch. Book the res rows on the CURRENT
+                                    // view instead. The ops stay on the pending (NOT
+                                    // drained) so #9756's CAS double-write guard is
+                                    // untouched.
+                                    view = egressStore.egressStateView(session.id);
+                                }
                                 // #9214: the threads fold re-anchor landed — clear the flag.
-                                if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
-                                if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
+                                // #9886 review: skip the clear when THIS turn's own fold
+                                // re-stamped the flag (reqFlushed = the fold pre-flushed this
+                                // turn's batch). The fold stamps THREADS/RESPONSES_REANCHOR_KEY
+                                // mid-turn; clearing it here (after the stamp) would eat the
+                                // flag the NEXT turn needs to re-anchor after this fold — a
+                                // #9214 regression. The clear belongs to the next turn's
+                                // re-anchored CREATE (threads-lane.ts lifecycle); a failed
+                                // forward leaves the flag set either way (lane-run.ts arms the
+                                // clear via commitReanchor).
+                                if (pending.threadsReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
+                                if (pending.responsesReanchorClear && !pending.reqFlushed) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
                             } catch (flushErr) {
                                 // 2026-12-22 (rule 0 — 兜底移除, owner ruling: eg mode
                                 // failure=failure): a failed deferred REQ flush is a real
@@ -589,10 +621,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                         if (view.length > 0) {
                             const nowMs = Date.now();
                             // #8970 deferred first-save ordering: the cited (early)
-                            // row lands FIRST -- it must take the speculative res
-                            // rid (the flush just appended the req batch and the
-                            // CAS guard proved nothing moved, so the diff's natural
-                            // allocation equals the pending frontier plus one).
+                            // row lands FIRST. #9886: it is booked on the EXACT rid
+                            // the wire tag cites (the explicit rid param below) — not
+                            // a "natural allocation = frontier+1": under a mid-stream
+                            // fold the natural allocation sits above the fold's carrier,
+                            // which is why the cited rid must be passed explicitly.
                             // Parts streamed BEFORE the first text chunk re-insert
                             // before it; parts after it append in order -- the
                             // original streaming order is preserved.
@@ -667,6 +700,16 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     nowMs,
                                     distinctGeneration: true,
                                     beforeRid,
+                                    // #9886: the early row lands on the rid the wire tag
+                                    // ALREADY cites (the speculative mint) instead of the
+                                    // natural next allocation — with a mid-stream fold the
+                                    // natural allocation has moved (the carrier booked
+                                    // above the mint), and a tag/rid divergence would fail
+                                    // the citation invariant. The fold's carrier yields to
+                                    // in-flight res mints (bookEgressCompressFold's
+                                    // inflightRidFloor), so the number is free; the stamp
+                                    // pass's canonical-skip keeps the row byte-identical.
+                                    rid: deferredFirst && key === earlyKey && earlyRid !== null ? earlyRid : undefined,
                                 });
                                 // Remember the rid the reply body is recorded
                                 // with. The first text part wins over later text

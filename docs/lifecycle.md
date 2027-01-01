@@ -60,6 +60,7 @@
 | `BILI_PF_RENDER_WINDOW` / `BILI_PF_RENDER_AUDIT_EVERY` | #5664 v6 render-snapshot plane | 实验性渲染快照车道可调项（默认 OFF，嵌套于 watermarkV6MsgId cohort）：W = 稳态轮回放的冻结核数（默认 8）；N = 计划全量审计节奏（默认 8）；读点 src/server/fastpath-v6-render.ts:50-60 | render 平面转正（rollout 100% 且审计计数归稳）后移 §2 常设面，或随车道退役删除 | opt-in（默认 OFF；仅由显式 rollout 开启） |
 | `BILI_PREFLIGHT_EMERGENCY_DIGEST` | PR #7549 | #2383 emergency digest regime（超窗 >19.2× 的确定性摘要折叠 = 模型可见的硬截断）默认关（owner decision 2026-11-22）；`=1` 或 file `network.emergencyDigest: true` 恢复旧行为（读点 src/knobs.ts preflightEmergencyDigestEnabled） | default-off dogfood 站稳后随 regime 一起退役（或转 §2 常设） | 默认 off（opt-in 恢复） |
 | `BILI_IDENTITY_HARVEST` | #5825 / PR #5842 | 身份信道采集 kill/scope 开关（src/identity-harvest.ts）：缺省=OFF（接线以惰性状态出厂）；`1`/`all`=全部已登记来源；逗号列表=按 roster 名圈定；须与 rollout `pluginLaneServerHistory` 及仅回环来源同时放行才生效 | harvest 车道（claude-code/codebuddy/mcode）站稳后按 #2028 模式退役 env（转 file 键）或移 §2 | opt-in（默认 off；rollout 0% 起灰度） |
+| `BILI_PLUGIN_COMPRESSION_PROXY` | #9882 | 插件宿主（opencode/dsh/pi/omp）压缩通道统一：默认 ON——每请求盖 `x-bili-plugin-compression: proxy`，compress/decompress/search 由代理服务端（wire loop）执行，宿主停止本地注册工具集（一套工具，不再双套）；env > config `rollout.features.pluginCompressionProxy` > 默认 ON（读点 src/knobs.ts pluginCompressionProxyEnabled）；manifest 仅在 `compress.injectTool` 开启时宣告通道（review F1），关闭时宿主自动回本地注册 | 通道经真实流量验证稳定后转 §2 常设面；eg-on 轮内压缩 fold/deferred-save CAS 缺陷另立 #9886 跟踪（其修复前通道在 eg-on 轮内压缩会触发重放 500） | 默认 ON（`=0`/`false` 回退 legacy 本地注册） |
 
 ## 2. 常设面全量登记表（src/ 实际读取的其余 BILI_* 环境变量）
 
