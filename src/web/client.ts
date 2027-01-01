@@ -3916,6 +3916,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 + ' / <span class="flow-pages">1</span>' + t("det.flow_page_post") + "</span>"
                 + '<button class="btn sm" data-flownav="next" hidden>' + t("det.flow_next") + " →</button>"
                 + '<button class="btn sm" data-flownav="last" hidden>' + t("det.flow_jump_end") + " ⏭</button>"
+                + '<button class="btn sm" data-flowtoggle="hide-folded">' + t("det.flow_hide_folded") + "</button>"
                 + "</div>";
             parts.push('<div class="det-pane" data-pane="flow" hidden>');
             parts.push('<div class="card"><div class="card-h"><span>' + t("det.tab_flow") + '</span><span class="hint" id="flow-range">' + t("det.flow_hint") + '</span></div><div class="card-b">');
@@ -4171,9 +4172,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const navBtns = paneRoot.querySelectorAll("[data-flownav]");
         const pageInputs = paneRoot.querySelectorAll(".flow-page-input");
         const pagesSpans = paneRoot.querySelectorAll(".flow-pages");
+        const toggleBtns = paneRoot.querySelectorAll("[data-flowtoggle]");
         const rangeHint = $("flow-range");
         const tabCount = $("flow-tab-count");
-        const state = { loaded: false, page: 0, pages: 1, total: 0, loading: false };
+        const state = { loaded: false, page: 0, pages: 1, total: 0, loading: false, hideFolded: false, lastPage: null };
         const rowHtml = (r) => {
             // #9841 (owner ask): the flow row REUSES THE HANDOFF ROW FORMAT —
             // role, badges, preview — with the op number (#opSeq) as its own
@@ -4260,9 +4262,15 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             // The page number derives from the window's first op — op_seq is
             // dense (#7574), so the window IS the page.
             state.page = page.rows.length > 0 ? Math.floor((page.rows[0].opSeq - 1) / FLOW_PAGE) + 1 : 0;
-            logBox.innerHTML = page.rows.length === 0
+            // #9841 (owner ask): 隐藏已折叠 is a VIEW-LEVEL filter over the
+            // current window — pagination stays op-window based, hiding never
+            // re-numbers pages. The page number still derives from the RAW
+            // window's first op (a fully-hidden window keeps its page).
+            state.lastPage = page;
+            const rows = state.hideFolded ? page.rows.filter((r) => !r.deleted) : page.rows;
+            logBox.innerHTML = rows.length === 0
                 ? '<div class="empty">' + t("common.empty") + "</div>"
-                : '<ul class="blk-msgs handoff-msgs flow-list">' + page.rows.map(rowHtml).join("") + "</ul>";
+                : '<ul class="blk-msgs handoff-msgs flow-list">' + rows.map(rowHtml).join("") + "</ul>";
             const atStart = state.page <= 1;
             const atEnd = page.rows.length === 0 || state.page >= state.pages;
             navBtns.forEach((btn) => {
@@ -4308,6 +4316,18 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 else if (what === "prev") gotoPage(state.page - 1);
                 else if (what === "next") gotoPage(state.page + 1);
                 else if (what === "last") gotoPage(state.pages);
+            });
+        });
+        // #9841 (owner ask): the 隐藏已折叠 toggle — label flips between
+        // hide/show on BOTH toolbar copies, and the cached window re-renders
+        // through the filter (no refetch: the window's ops are already here).
+        toggleBtns.forEach((btn) => {
+            btn.addEventListener("click", () => {
+                state.hideFolded = !state.hideFolded;
+                toggleBtns.forEach((b) => {
+                    b.textContent = state.hideFolded ? t("det.flow_show_folded") : t("det.flow_hide_folded");
+                });
+                if (state.lastPage !== null) renderPage(state.lastPage);
             });
         });
         // #9841 (owner ask): the page-number input — Enter (or leaving the
