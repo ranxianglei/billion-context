@@ -3005,21 +3005,53 @@ const mergeBranch = (
           return { kind: "undef" };
         }
         case "slice": {
-          const a0 = isNum(args[0]) ? args[0].t : num(ctx, 0);
-          const rawEnd = isNum(args[1]) ? args[1].t : recv.len;
-          const start = ctx.If(a0.lt(num(ctx, 0)), ctx.If(a0.add(recv.len).ge(num(ctx, 0)), a0.add(recv.len), num(ctx, 0)), a0);
-          const end = ctx.If(rawEnd.lt(num(ctx, 0)), ctx.If(rawEnd.add(recv.len).ge(num(ctx, 0)), rawEnd.add(recv.len), num(ctx, 0)), rawEnd);
+          // JS Array.prototype.slice: ToIntegerOrInfinity each bound (NaN->0,
+          // ±Infinity clamps), negative wraps (+len), BOTH clamp into [0, len];
+          // result length = max(0, end - start), slot j copies source slot
+          // start+j only while it is a live slot (len > k).
+          const boundOf = (v: SymVal | undefined, fallback: Num): Num | null =>
+            v === undefined || v.kind === "undef" || v.kind === "null" ? fallback : isNum(v) ? v.t : null;
+          const startRaw = boundOf(args[0], num(ctx, 0));
+          const endRaw = boundOf(args[1], recv.len);
+          if (startRaw === null || endRaw === null) {
+            degrade(st, at, "slice with non-numeric bound");
+            return { kind: "any" };
+          }
+          const zero = num(ctx, 0);
+          const clampIdx = (raw: Num): Num => {
+            let t: Num;
+            const c = numC(raw);
+            if (c !== undefined) {
+              if (Number.isNaN(c)) t = zero;
+              else {
+                const tr = Math.trunc(c);
+                if (tr === -Infinity) return zero;
+                if (tr === Infinity) return recv.len;
+                t = num(ctx, tr);
+              }
+            } else {
+              const floorT = ctx.ToReal(ctx.ToInt(raw) as never) as Num;
+              const ceilT = ctx.If(floorT.eq(raw), floorT, floorT.add(num(ctx, 1)));
+              t = ctx.If(raw.ge(zero), floorT, ceilT);
+            }
+            const rel = ctx.If(t.lt(zero), t.add(recv.len), t);
+            return ctx.If(rel.lt(zero), zero, ctx.If(rel.gt(recv.len), recv.len, rel));
+          };
+          const start = clampIdx(startRaw);
+          const end = clampIdx(endRaw);
+          const diff = end.sub(start);
+          const outLen = ctx.If(diff.lt(zero), zero, diff);
           const elems: SymVal[] = [];
           for (let j = 0; j < recv.elems.length; j++) {
+            const liveJ = outLen.gt(num(ctx, j));
             const srcIdx = start.add(num(ctx, j));
             let pick: SymVal = { kind: "undef" };
             for (let k = recv.elems.length - 1; k >= 0; k--) {
-              pick = iteVal(numEq(ctx, srcIdx, num(ctx, k)).and(end.gt(num(ctx, j))), recv.elems[k], pick);
+              pick = iteVal(numEq(ctx, srcIdx, num(ctx, k)).and(recv.len.gt(num(ctx, k))).and(liveJ), recv.elems[k], pick);
             }
             elems.push(pick);
           }
-          const len = end.sub(start);
-          return { kind: "arr", elems, len: ctx.If(len.lt(num(ctx, 0)), num(ctx, 0), len) };
+          return { kind: "arr", elems, len: outLen };
         }
         case "concat": {
           const other = args.find(isArr);
