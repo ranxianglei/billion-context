@@ -5,7 +5,7 @@ import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "../thirdpa
 import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPathFor } from "../persist.js";
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
-import { EGRESS_TOOLS_MSGID, type EgressViewRow } from "../storage/egress-state.js";
+import { type EgressViewRow } from "../storage/egress-state.js";
 import { egressStripLeadingTagText } from "../storage/egress-view.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
@@ -1457,14 +1457,21 @@ interface HandoffMsgRow {
     preview?: string;
 }
 
+/** The handoff list's ref for a state row: rid >= 0 → m00000-style; the two
+ *  head rows below zero keep their reserved numbers visible — m-00001 is the
+ *  tools declaration (rid -1), m00000 the system prompt (rid 0). */
+function egressHandoffRef(rid: number): string {
+    return rid < 0 ? "m-" + String(-rid).padStart(5, "0") : "m" + String(rid).padStart(5, "0");
+}
+
 /** Build the handoff message list from the session's egress_state view, in
- *  pos order. null = NOT an egress session (no rows) or the view cannot be
- *  read — the caller keeps the markdown handoff document. The system
- *  sentinel row (rid 0) and the tools head row (#9801) are declarations,
- *  not conversation messages — skipped exactly like the serving rebuild
- *  (rebuildCoreFromLog) skips them. A row whose bytes do not parse stays in
- *  the list with its column role and no preview: it IS a message; hiding it
- *  would silently drop a number from the handoff. */
+ *  pos order — HEAD ROWS INCLUDED (owner ask, 2027-01-01): the system prompt
+ *  (rid 0) and the tools declaration (rid -1) are the handoff's base
+ *  messages too, listed as m00000 / m-00001. null = NOT an egress session
+ *  (no rows) or the view cannot be read — the caller keeps the markdown
+ *  handoff document. A row whose bytes do not parse stays in the list with
+ *  its column role and a RAW-bytes preview: it IS a message; hiding it would
+ *  silently drop a number from the handoff. */
 function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
     const store = getStore();
     if (!store) return null;
@@ -1485,35 +1492,55 @@ function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
     if (view.length === 0) return null;
     const rows: HandoffMsgRow[] = [];
     for (const r of view) {
-        if (r.type === "system" || r.msgid === EGRESS_TOOLS_MSGID) continue;
-        if (typeof r.rid !== "number" || !Number.isInteger(r.rid) || r.rid <= 0) continue;
+        if (typeof r.rid !== "number" || !Number.isInteger(r.rid)) continue;
         let role = typeof r.role === "string" ? r.role : "";
         let toolName: string | undefined;
         let text = "";
+        let toolsPreview: string | null = null;
         try {
-            const core = JSON.parse(r.bytes) as { role?: unknown; toolName?: unknown; text?: unknown };
-            if (typeof core.role === "string" && core.role.length > 0) role = core.role;
-            if (typeof core.toolName === "string" && core.toolName.length > 0) toolName = core.toolName;
-            if (typeof core.text === "string") text = core.text;
+            const core: unknown = JSON.parse(r.bytes);
+            if (Array.isArray(core)) {
+                // The tools declaration row (#9801): bytes = the tool-def
+                // array — preview the NAMES; the click opens the full defs.
+                const names: string[] = [];
+                for (const t of core) {
+                    const fn = (t as { function?: { name?: unknown } } | null)?.function;
+                    const direct = (t as { name?: unknown } | null)?.name;
+                    const n = typeof fn?.name === "string" ? fn.name : typeof direct === "string" ? direct : "";
+                    if (n.length > 0) names.push(n);
+                }
+                toolsPreview = names.join(", ");
+            } else if (core && typeof core === "object") {
+                const c = core as { role?: unknown; toolName?: unknown; text?: unknown };
+                if (typeof c.role === "string" && c.role.length > 0) role = c.role;
+                if (typeof c.toolName === "string" && c.toolName.length > 0) toolName = c.toolName;
+                if (typeof c.text === "string") text = c.text;
+            }
         } catch {
-            // unparseable bytes: keep the row with its column role (see above)
+            // unparseable bytes (the system row's raw prompt, or damage):
+            // keep the row — column role, raw-bytes preview below.
         }
-        // The recorded bytes carry the leading acp citation tag (record-time
-        // stamping). The PREVIEW shows the message the way the tree's leaves
-        // show it — tag-stripped; the tag itself stays in the click-to-open
-        // bytes (what the model saw, verbatim).
-        const previewSource = text.length > 0 ? egressStripLeadingTagText(text) : text;
+        // No role column and no parsed role (the tools row): the CONTENT TYPE
+        // is the honest badge.
+        if (role.length === 0 && r.type === "tools") role = "tools";
+        // The PREVIEW shows the message the way the tree's leaves show it —
+        // tag-stripped; for unparseable bytes the raw stored text (the system
+        // prompt is raw text, not a JSON core message). The click keeps the
+        // bytes verbatim (what the model saw).
+        const previewSource =
+            toolsPreview !== null
+                ? toolsPreview
+                : text.length > 0
+                  ? egressStripLeadingTagText(text)
+                  : egressStripLeadingTagText(r.bytes);
         rows.push({
-            ref: "m" + String(r.rid).padStart(5, "0"),
+            ref: egressHandoffRef(r.rid),
             rid: r.rid,
             role,
             ...(toolName !== undefined ? { toolName } : {}),
             ...(previewSource.length > 0 ? { preview: messagePreview(previewSource) } : {}),
         });
     }
-    // Only head rows (system sentinel / tools declaration) = no conversation
-    // message to hand off — the same "nothing to list" answer as an empty
-    // view, so the pane never receives an empty list.
     if (rows.length === 0) return null;
     return rows;
 }
@@ -1524,10 +1551,12 @@ function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
  *  egress row (not an m-ref, no egress view, rid absent — folded away or
  *  never issued): the caller falls through to the legacy paths. */
 function egressStateMessageForRef(id: string, ref: string): MessageContentLookup | null {
-    const m = /^m(\d+)$/.exec(ref);
+    // #9841: head-row refs carry a negative number (m-00001 = the tools
+    // declaration, rid -1); legacy refs are always positive.
+    const m = /^m(-?)(\d+)$/.exec(ref);
     if (!m) return null;
-    const rid = Number(m[1]);
-    if (!Number.isSafeInteger(rid) || rid <= 0) return null;
+    const rid = m[1] === "-" ? -Number(m[2]) : Number(m[2]);
+    if (!Number.isSafeInteger(rid) || rid < -1) return null;
     let row: EgressViewRow | null;
     try {
         const store = getStore();
@@ -1556,6 +1585,8 @@ function egressStateMessageForRef(id: string, ref: string): MessageContentLookup
         // bytes that do not parse as a core message: the stored representation
         // itself is the honest answer.
     }
+    // The tools row's content type is the honest badge (no role of its own).
+    if (role.length === 0 && row.type === "tools") role = "tools";
     const body = text ?? row.bytes;
     const totalBytes = utf8Bytes(body);
     const truncated = totalBytes > BLOCK_CONTENT_MAX_BYTES;
@@ -1568,6 +1599,112 @@ function egressStateMessageForRef(id: string, ref: string): MessageContentLookup
         totalBytes,
         truncated,
         text: truncated ? sliceUtf8(body, BLOCK_CONTENT_MAX_BYTES) : body,
+    };
+}
+
+// #9841: the egress_flow record's log view (the 流水日志 tab) — keyset pages
+// by op_seq (metadata only), one op's payload/bytes on click. The list NEVER
+// carries payload/bytes/nudge: a session's flow log can run to hundreds of
+// thousands of rows, and the viewer's first paint must not parse them.
+
+interface EgressFlowRowView {
+    opSeq: number;
+    rowType: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    type: string | null;
+    direction: string | null;
+    createdAt: number;
+}
+
+interface EgressFlowPageLookup {
+    ok: boolean;
+    reason?: string;
+    rows: EgressFlowRowView[];
+    total: number;
+    nextAfter: number;
+    hasMore: boolean;
+}
+
+interface EgressFlowOpView {
+    opSeq: number;
+    rowType: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    partNum: number | null;
+    type: string | null;
+    direction: string | null;
+    createdAt: number;
+    payload: string;
+    bytes: string | null;
+    truncated: boolean;
+}
+
+interface EgressFlowOpLookup {
+    ok: boolean;
+    reason?: string;
+    op?: EgressFlowOpView;
+}
+
+function egressFlowPageFailure(reason: string): EgressFlowPageLookup {
+    return { ok: false, reason, rows: [], total: 0, nextAfter: 0, hasMore: false };
+}
+
+/** #9841: one keyset page of the session's egress_flow record — "toEnd"
+ *  jumps to the newest page instead of paging forward from afterSeq. */
+export function buildEgressFlowPage(sessionId: string, afterSeq: number, limit: number, toEnd = false): EgressFlowPageLookup {
+    const store = getStore();
+    if (!store) return egressFlowPageFailure("no-store");
+    const shadow = store.egressOpLogStore();
+    if (!shadow) return egressFlowPageFailure("no-store");
+    let page;
+    try {
+        page = toEnd ? shadow.egressFlowLastPage(sessionId, limit) : shadow.egressFlowPage(sessionId, afterSeq, limit);
+    } catch (error) {
+        log("warn", "[acp-web] egress_flow page read failed for " + sessionId + ": " + String(error));
+        return egressFlowPageFailure("unreadable");
+    }
+    return {
+        ok: true,
+        rows: page.rows.map((r) => ({ opSeq: r.opSeq, rowType: r.rowType, rid: r.rid, msgid: r.msgid, type: r.type, direction: r.direction, createdAt: r.createdAt })),
+        total: page.total,
+        nextAfter: page.nextAfter,
+        hasMore: page.hasMore,
+    };
+}
+
+/** #9841: ONE flow op's payload + bytes (the row's click-to-open), each
+ *  capped at the block-content ceiling. Missing → "unknown-op". */
+export function buildEgressFlowOp(sessionId: string, opSeq: number): EgressFlowOpLookup {
+    const store = getStore();
+    if (!store) return { ok: false, reason: "no-store" };
+    const shadow = store.egressOpLogStore();
+    if (!shadow) return { ok: false, reason: "no-store" };
+    let op;
+    try {
+        op = shadow.egressFlowOp(sessionId, opSeq);
+    } catch (error) {
+        log("warn", "[acp-web] egress_flow op read failed for " + sessionId + " op " + opSeq + ": " + String(error));
+        return { ok: false, reason: "unreadable" };
+    }
+    if (!op) return { ok: false, reason: "unknown-op" };
+    const payloadTruncated = utf8Bytes(op.payload) > BLOCK_CONTENT_MAX_BYTES;
+    const bytesTruncated = op.bytes !== null && utf8Bytes(op.bytes) > BLOCK_CONTENT_MAX_BYTES;
+    return {
+        ok: true,
+        op: {
+            opSeq: op.opSeq,
+            rowType: op.rowType,
+            rid: op.rid,
+            msgid: op.msgid,
+            partNum: op.partNum,
+            type: op.type,
+            direction: op.direction,
+            createdAt: op.createdAt,
+            payload: payloadTruncated ? sliceUtf8(op.payload, BLOCK_CONTENT_MAX_BYTES) : op.payload,
+            bytes: op.bytes === null ? null : bytesTruncated ? sliceUtf8(op.bytes, BLOCK_CONTENT_MAX_BYTES) : op.bytes,
+            truncated: payloadTruncated || bytesTruncated,
+        },
     };
 }
 

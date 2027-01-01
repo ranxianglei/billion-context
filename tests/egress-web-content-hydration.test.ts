@@ -36,7 +36,7 @@ import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import type { EgressBlockOp, EgressBlockSnapshot } from "../src/storage/egress-block.ts";
-import { buildBlockContent, buildMessageContent, buildSessionDetail } from "../src/web/sessions-data.ts";
+import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildMessageContent, buildSessionDetail } from "../src/web/sessions-data.ts";
 
 type Db = SqliteDatabase;
 
@@ -261,30 +261,45 @@ test("#9841: the handoff tab lists egress_state messages by m-number — origina
         const u = store.egressOpLogStore();
         assert.ok(u, "the egress op-log store exists on the unified sidecar");
         // The plane records the turn — system sentinel rid 0, the tools head
-        // row (rid -1, #9801) and u1..u5 rids 1..5. The head rows are
-        // declarations, not conversation messages: the handoff list must skip
-        // them exactly like the serving rebuild (rebuildCoreFromLog) does.
+        // row (rid -1, #9801) and u1..u5 rids 1..5. Owner ask (2027-01-01):
+        // the head rows are the handoff's BASE messages too — they list with
+        // the m00000 / m-00001 refs instead of being skipped.
         recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", toolsInput: '[{"name":"shell","description":"run a shell command"}]', nowMs: 1_000_000 }));
 
         const detail = await buildSessionDetail(sid);
         assert.ok(detail !== null, "the web detail renders for the egress session");
         const rows = detail!.handoffMsgs;
         assert.ok(Array.isArray(rows), "the egress session hands off through the message list");
-        assert.equal(rows!.length, 5, "the head rows (system rid 0, tools rid -1) are not conversation messages");
-        assert.deepEqual(rows!.map((r) => r.ref), ["m00001", "m00002", "m00003", "m00004", "m00005"], "refs in pos order");
+        assert.equal(rows!.length, 7, "the head rows (system rid 0, tools rid -1) are base messages too");
+        assert.deepEqual(rows!.map((r) => r.ref), ["m00000", "m-00001", "m00001", "m00002", "m00003", "m00004", "m00005"], "refs in pos order — the head rows keep their reserved numbers");
+        assert.equal(rows![0]!.role, "system", "the system prompt row carries its role");
+        const sysPrev = rows![0]!.preview;
+        assert.ok(sysPrev !== undefined && sysPrev.includes("sys"), "the system prompt previews its text");
+        assert.equal(rows![1]!.ref, "m-00001", "the tools declaration keeps its negative number");
+        assert.equal(rows![1]!.role, "tools", "the tools row's content type is its badge");
+        const toolsPrev = rows![1]!.preview;
+        assert.ok(toolsPrev !== undefined && toolsPrev.includes("shell"), "the tools row previews its tool names");
         for (let i = 0; i < 5; i++) {
-            assert.equal(rows![i]!.role, "user", `row ${i + 1} carries its role`);
-            const prev = rows![i]!.preview;
-            assert.ok(prev !== undefined && prev.includes("u" + (i + 1)), `row ${i + 1} previews its own message text`);
+            assert.equal(rows![i + 2]!.role, "user", `row ${i + 3} carries its role`);
+            const prev = rows![i + 2]!.preview;
+            assert.ok(prev !== undefined && prev.includes("u" + (i + 1)), `row ${i + 3} previews its own message text`);
             // The recorded bytes carry the leading acp citation tag; the
             // preview must be tag-stripped (the tree leaves show clean text).
-            assert.ok(prev !== undefined && !prev.startsWith("\x3cacp"), `row ${i + 1} preview is tag-stripped`);
+            assert.ok(prev !== undefined && !prev.startsWith("\x3cacp"), `row ${i + 3} preview is tag-stripped`);
         }
 
         // Click-to-open: the shared /message endpoint serves the row's bytes.
         const msg = await buildMessageContent(sid, "m00003");
         assert.ok(msg.ok, "the handoff row resolves through the message endpoint");
         if (msg.ok) assert.ok(msg.text.includes("u3"), "the served text is the row's own message");
+        // The head rows resolve too — the system prompt and the tools
+        // declaration are openable like any message.
+        const sysMsg = await buildMessageContent(sid, "m00000");
+        assert.ok(sysMsg.ok, "the system row resolves through the message endpoint");
+        if (sysMsg.ok) assert.ok(sysMsg.text.includes("sys") && sysMsg.role === "system", "the served system text is the prompt itself");
+        const toolsMsg = await buildMessageContent(sid, "m-00001");
+        assert.ok(toolsMsg.ok, "the tools row resolves through its negative ref");
+        if (toolsMsg.ok) assert.ok(toolsMsg.text.includes("shell"), "the served tools bytes are the declaration itself");
         // A rid the view does not carry stays an honest miss (no invention).
         const gone = await buildMessageContent(sid, "m00006");
         assert.equal(gone.ok, false, "a rid outside the view is not fabricated");
@@ -333,10 +348,10 @@ test("#9841: an unparseable egress_state row stays in the handoff list — the n
         assert.ok(detail !== null, "the web detail renders for the egress session");
         const rows = detail!.handoffMsgs;
         assert.ok(Array.isArray(rows), "the egress session hands off through the message list");
-        assert.deepEqual(rows!.map((r) => r.ref), ["m00001", "m00002"], "the unparseable row keeps its number");
-        assert.ok(rows![0]!.preview !== undefined, "the healthy row previews its text");
-        assert.equal(rows![1]!.role, "assistant", "the corrupt row falls back to its column role");
-        assert.equal(rows![1]!.preview, undefined, "the corrupt row has no preview to show");
+        assert.deepEqual(rows!.map((r) => r.ref), ["m00000", "m00001", "m00002"], "the unparseable row keeps its number — and so does the system head row");
+        assert.ok(rows![1]!.preview !== undefined, "the healthy row previews its text");
+        assert.equal(rows![2]!.role, "assistant", "the corrupt row falls back to its column role");
+        assert.equal(rows![2]!.preview, "not-json", "the corrupt row previews its raw stored bytes");
         // Click-to-open serves the stored representation itself — the honest
         // answer when the bytes are not a core message.
         const msg = await buildMessageContent(sid, "m00002");
@@ -346,6 +361,74 @@ test("#9841: an unparseable egress_state row stays in the handoff list — the n
         _resetStoreForTest();
         store.closeQuietly();
         try { (db as { close(): void } | null)?.close(); } catch { /* best-effort */ }
+        try {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch {
+            // transient OS tmpdir — a cleanup failure must not fail the test.
+        }
+    }
+});
+
+test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset, metadata only, payload on click", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-eg-web-flow-"));
+    let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    try {
+        const sid = "sess-eg-web-flow";
+        const ids = ["u1", "u2", "u3", "u4", "u5"];
+        const msgs = ids.map(bm);
+        const session = makeSession(sid, msgs);
+        // The owner's restart shape: NO resident window — the flow log is the
+        // only record of the turn.
+        await store.writeNow(persistable(session, []));
+        const u = store.egressOpLogStore();
+        assert.ok(u, "the egress op-log store exists on the unified sidecar");
+        recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", toolsInput: '[{"name":"shell","description":"run a shell command"}]', nowMs: 1_000_000 }));
+
+        // op_seq 1 = the system head op, 2 = the tools head op, 3..7 = u1..u5.
+        const page1 = buildEgressFlowPage(sid, 0, 2);
+        assert.ok(page1.ok, "the first page reads");
+        assert.deepEqual(page1.rows.map((r) => r.opSeq), [1, 2], "the keyset walk starts at the head ops");
+        assert.equal(page1.rows[0]!.rowType, "I");
+        assert.equal(page1.rows[0]!.rid, 0, "the system head op carries rid 0");
+        assert.equal(page1.rows[0]!.type, "system");
+        assert.equal(page1.rows[1]!.rid, -1, "the tools head op carries the reserved rid -1");
+        assert.equal(page1.total, 7, "COUNT over the session's flow rows");
+        assert.equal(page1.nextAfter, 2);
+        assert.equal(page1.hasMore, true);
+        const page2 = buildEgressFlowPage(sid, 2, 3);
+        assert.ok(page2.ok);
+        assert.deepEqual(page2.rows.map((r) => r.opSeq), [3, 4, 5], "the walk continues exactly where the last page ended");
+        assert.equal(page2.rows[0]!.rid, 1, "u1's insert op");
+        const lastPage = buildEgressFlowPage(sid, 0, 200, true);
+        assert.ok(lastPage.ok);
+        assert.deepEqual(lastPage.rows.map((r) => r.opSeq), [1, 2, 3, 4, 5, 6, 7], "jump-to-end returns the whole (small) log oldest-first");
+        assert.equal(lastPage.hasMore, false);
+        // The click-to-open point read: payload + bytes — none of the list's
+        // metadata-only restriction.
+        const op = buildEgressFlowOp(sid, 1);
+        assert.ok(op.ok && op.op, "the head op resolves");
+        if (op.ok && op.op) {
+            assert.equal(op.op.rowType, "I");
+            const payload = JSON.parse(op.op.payload) as { type?: string };
+            assert.equal(payload.type, "system", "the payload is the op's birth record");
+            assert.ok(op.op.bytes !== null && op.op.bytes.includes("sys"), "the bytes are the stored system prompt");
+        }
+        const userOp = buildEgressFlowOp(sid, 3);
+        assert.ok(userOp.ok && userOp.op);
+        if (userOp.ok && userOp.op) assert.ok(userOp.op.bytes !== null && userOp.op.bytes.includes("u1"), "u1's op carries its own bytes");
+        const missing = buildEgressFlowOp(sid, 999);
+        assert.equal(missing.ok, false, "an unknown op is not fabricated");
+        // A non-egress session: the flow is simply empty — not an error.
+        const plainSid = "sess-plain-no-flow";
+        await store.writeNow(persistable(makeSession(plainSid, msgs), msgs));
+        const plain = buildEgressFlowPage(plainSid, 0, 10);
+        assert.ok(plain.ok);
+        assert.equal(plain.total, 0);
+        assert.equal(plain.rows.length, 0);
+    } finally {
+        _resetStoreForTest();
+        store.closeQuietly();
         try {
             rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         } catch {

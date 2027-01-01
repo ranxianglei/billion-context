@@ -3454,6 +3454,9 @@ function changelogCatOf(rawLine) {
             + '<button class="det-tab active" data-pane="overview">' + t("det.tab_overview") + "</button>"
             + '<button class="det-tab" data-pane="blocks">' + t("det.tab_blocks") + (blocks.length ? ' <span class="hint">' + blocks.length + "</span>" : "") + "</button>"
             + '<button class="det-tab" data-pane="handoff">' + t("det.tab_handoff") + "</button>"
+            // #9841: the flow log exists only on the egress plane — egress_flow
+            // is the egress record; other layouts get no tab at all.
+            + (d.storageMode === "egress" ? '<button class="det-tab" data-pane="flow">' + t("det.tab_flow") + "</button>" : "")
             + "</div>");
         parts.push('<div class="det-pane" data-pane="overview">');
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.identity") + '</span></div><div class="card-b"><dl class="kv">');
@@ -3890,6 +3893,18 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         else parts.push('<div class="dim small">' + t("common.empty") + "</div>");
         parts.push("</div></div>");
         parts.push("</div>");
+        // #9841: the egress_flow record as a log viewer (流水日志) — lazy
+        // loaded on first tab activation (bindFlowActions), keyset-paged by
+        // op_seq so a log of hundreds of thousands of rows never blocks the
+        // detail render; each row's click point-reads its payload.
+        if (d.storageMode === "egress") {
+            parts.push('<div class="det-pane" data-pane="flow" hidden>');
+            parts.push('<div class="card"><div class="card-h"><span>' + t("det.tab_flow") + '</span><span class="hint" id="flow-range">' + t("det.flow_hint") + '</span></div><div class="card-b">');
+            parts.push('<div id="flow-log"><div class="empty"><span class="spin"></span> ' + t("common.loading") + "</div></div>");
+            parts.push('<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button id="flow-more" class="btn sm" hidden>' + t("det.flow_load_more") + '</button><button id="flow-end" class="btn sm">' + t("det.flow_jump_end") + "</button></div>");
+            parts.push("</div></div>");
+            parts.push("</div>");
+        }
         return parts.join("");
     }
     async function loadDetail(id) {
@@ -3910,7 +3925,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             bindBlocksActions(d);
             bindBlockContentActions(d);
             bindTreeModeActions();
-            bindDetTabs();
+            const ensureFlow = bindFlowActions(d);
+            bindDetTabs(ensureFlow);
             bindCacheReportActions(d);
             bindSessionReportActions(d);
             bindTrajectoryBrush(d);
@@ -4107,9 +4123,107 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             btn.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); copyText(buildBlockMd(b), btn); });
         });
     }
+    // #9841: the egress_flow log viewer (流水日志 tab) — lazy first page,
+    // keyset "load more", jump-to-end, per-row payload on click. Pages carry
+    // METADATA ONLY (op_seq/rid/msgid/type/...); payload + bytes ride the
+    // row's own point read, so a log of hundreds of thousands of rows stays
+    // cheap to paint and to page through.
+    const FLOW_PAGE = 200;
+    function bindFlowActions(d) {
+        const logBox = $("flow-log");
+        if (!logBox) return () => {};
+        const moreBtn = $("flow-more");
+        const endBtn = $("flow-end");
+        const rangeHint = $("flow-range");
+        const state = { loaded: false, firstSeq: 0, after: 0 };
+        const rowHtml = (r) => {
+            const rid = r.rid === null || r.rid === undefined ? "—" : String(r.rid);
+            const msgid = r.msgid ? ' <span class="faint mono">' + escapeHtml(r.msgid) + "</span>" : "";
+            const type = r.type ? '<span class="badge">' + escapeHtml(r.type) + "</span>" : "";
+            const dir = r.direction ? '<span class="badge faint">' + escapeHtml(r.direction) + "</span>" : "";
+            const when = r.createdAt ? ' <span class="faint small">' + timeAgo(new Date(r.createdAt).toISOString()) + "</span>" : "";
+            return '<li><button class="msg-row flow-row" data-opseq="' + r.opSeq + '">'
+                + '<span class="mref mono">#' + r.opSeq + "</span>"
+                + '<span class="badge">' + escapeHtml(r.rowType) + "</span>"
+                + '<span class="mono faint">rid ' + escapeHtml(rid) + "</span>"
+                + type + dir + msgid + when
+                + '</button><div class="msg-body" hidden></div></li>';
+        };
+        const bindRows = () => {
+            logBox.querySelectorAll(".flow-row").forEach((btn) => {
+                if (btn.__flowBound) return;
+                btn.__flowBound = 1;
+                btn.addEventListener("click", async () => {
+                    const body = btn.parentElement ? btn.parentElement.querySelector(".msg-body") : null;
+                    if (!body) return;
+                    if (!body.hidden) { body.hidden = true; return; }
+                    if (body.dataset.loaded !== "1") {
+                        body.hidden = false;
+                        body.innerHTML = '<div class="empty"><span class="spin"></span></div>';
+                        let res = null;
+                        try { res = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?opSeq=" + btn.getAttribute("data-opseq")); } catch (e) {}
+                        if (!res || !res.ok || !res.op) {
+                            body.innerHTML = '<div class="empty">' + t("det.flow_error") + "</div>";
+                            return;
+                        }
+                        const op = res.op;
+                        let html = '<div class="small mono faint" style="margin:0 0 6px">payload</div><pre class="blk-content-pre">' + escapeHtml(op.payload || "") + "</pre>";
+                        if (op.bytes) html += '<div class="small mono faint" style="margin:10px 0 6px">bytes</div><pre class="blk-content-pre">' + escapeHtml(op.bytes) + "</pre>";
+                        if (op.truncated) html += '<div class="banner warn show" style="margin-top:8px">' + t("det.flow_truncated") + "</div>";
+                        body.innerHTML = html;
+                        body.dataset.loaded = "1";
+                    } else {
+                        body.hidden = false;
+                    }
+                });
+            });
+        };
+        const setRange = (a, b, n) => {
+            if (rangeHint) rangeHint.textContent = t("det.flow_range", { a: a, b: b, n: n });
+        };
+        const loadPage = async (after, replace) => {
+            let page = null;
+            try { page = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?after=" + after + "&limit=" + FLOW_PAGE); } catch (e) {}
+            if (!page || !page.ok) {
+                if (replace) logBox.innerHTML = '<div class="empty">' + t("det.flow_error") + "</div>";
+                return;
+            }
+            const html = page.rows.map(rowHtml).join("");
+            if (replace) {
+                logBox.innerHTML = '<ul class="blk-msgs handoff-msgs flow-list">' + html + "</ul>";
+                state.firstSeq = page.rows.length > 0 ? page.rows[0].opSeq : after + 1;
+            } else {
+                const ul = logBox.querySelector("ul");
+                if (ul) ul.insertAdjacentHTML("beforeend", html);
+                else logBox.innerHTML = '<ul class="blk-msgs handoff-msgs flow-list">' + html + "</ul>";
+            }
+            state.after = page.nextAfter;
+            if (moreBtn) moreBtn.hidden = !page.hasMore;
+            setRange(state.firstSeq, page.rows.length > 0 ? page.rows[page.rows.length - 1].opSeq : state.after, page.total);
+            bindRows();
+        };
+        const loadEnd = async () => {
+            let page = null;
+            try { page = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?end=1&limit=" + FLOW_PAGE); } catch (e) {}
+            if (!page || !page.ok) return;
+            state.firstSeq = page.rows.length > 0 ? page.rows[0].opSeq : 0;
+            state.after = page.nextAfter;
+            if (moreBtn) moreBtn.hidden = true;
+            logBox.innerHTML = '<ul class="blk-msgs handoff-msgs flow-list">' + page.rows.map(rowHtml).join("") + "</ul>";
+            setRange(state.firstSeq, page.rows.length > 0 ? page.rows[page.rows.length - 1].opSeq : state.after, page.total);
+            bindRows();
+        };
+        if (moreBtn) moreBtn.addEventListener("click", () => { loadPage(state.after, false); });
+        if (endBtn) endBtn.addEventListener("click", () => { loadEnd(); });
+        return () => {
+            if (state.loaded) return;
+            state.loaded = true;
+            loadPage(0, true);
+        };
+    }
     // #3917: pane switcher for the detail page — the last-used pane survives a
     // reload so a user who lives on the tree does not re-click every visit.
-    function bindDetTabs() {
+    function bindDetTabs(onFlow) {
         const tabs = $("det-tabs");
         if (!tabs) return;
         const panes = document.querySelectorAll("#session-detail-view .det-pane");
@@ -4121,12 +4235,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             btn.addEventListener("click", () => {
                 const want = btn.getAttribute("data-pane") || "overview";
                 show(want);
+                // #9841: the flow log loads on first activation — the detail
+                // payload never carries a single flow row.
+                if (want === "flow" && onFlow) onFlow();
                 try { sessionStorage.setItem("bili-det-pane", want); } catch (e) {}
             });
         });
         let saved = "overview";
         try { saved = sessionStorage.getItem("bili-det-pane") || "overview"; } catch (e) {}
-        show(saved === "blocks" || saved === "handoff" ? saved : "overview");
+        const pane = saved === "blocks" || saved === "handoff" || saved === "flow" ? saved : "overview";
+        show(pane);
+        if (pane === "flow" && onFlow) onFlow();
     }
     // #3917: lazy raw-content loader per block — the tree ships summary + numbers
     // only; the conversation bytes behind a block come on demand. "one" is what

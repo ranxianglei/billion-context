@@ -1329,6 +1329,129 @@ export function egressStateRowByRid(db: SqliteDatabase, sessionId: string, rid: 
     return row;
 }
 
+/** #9841 (flow-log tab): ONE page of the append-only egress_flow record,
+ *  KEYSET-paginated by op_seq — the PK's second column and, per session, a
+ *  dense autoincrement (owner hint), so "op_seq > ?" is a PK-range walk with
+ *  no OFFSET cost even at hundreds of thousands of rows. METADATA COLUMNS
+ *  ONLY: payload / bytes / nudge never ride the list — nudge rides every
+ *  row (the pressure-ledger snapshot) and bytes can be megabytes; the
+ *  click-to-open point read (egressFlowOp) is where they live. */
+export interface EgressFlowPage {
+    rows: EgressFlowRow[];
+    /** every flow row the session has (COUNT over the PK prefix) */
+    total: number;
+    /** op_seq just past this page's last row — feed back as "after" */
+    nextAfter: number;
+    hasMore: boolean;
+}
+
+interface EgressFlowRow {
+    opSeq: number;
+    rowType: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    partNum: number | null;
+    type: string | null;
+    direction: string | null;
+    createdAt: number;
+}
+
+/** #9841: the click-to-open point read of ONE flow op — full metadata PLUS
+ *  the payload (the op's birth record) and bytes (the message's stored
+ *  representation). nudge stays out: it is the pressure-ledger snapshot, not
+ *  part of what the log shows. */
+export interface EgressFlowOp {
+    opSeq: number;
+    rowType: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    partNum: number | null;
+    type: string | null;
+    direction: string | null;
+    createdAt: number;
+    payload: string;
+    bytes: string | null;
+}
+
+const FLOW_LIST_COLS = "op_seq, row_type, rid, msgid, part_num, type, direction, created_at";
+const FLOW_PAGE_CAP = 1000;
+
+function flowPageCap(limit: number): number {
+    return Math.max(1, Math.min(Math.floor(limit) || 1, FLOW_PAGE_CAP));
+}
+
+interface EgressFlowRawRow {
+    op_seq: number;
+    row_type: "I" | "D" | "U";
+    rid: number | null;
+    msgid: string | null;
+    part_num: number | null;
+    type: string | null;
+    direction: string | null;
+    created_at: number;
+}
+
+function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
+    return {
+        opSeq: r.op_seq,
+        rowType: r.row_type,
+        rid: typeof r.rid === "number" ? r.rid : null,
+        msgid: typeof r.msgid === "string" ? r.msgid : null,
+        partNum: typeof r.part_num === "number" ? r.part_num : null,
+        type: typeof r.type === "string" ? r.type : null,
+        direction: typeof r.direction === "string" ? r.direction : null,
+        createdAt: r.created_at,
+    };
+}
+
+function egressFlowTotal(db: SqliteDatabase, sessionId: string): number {
+    const row = db
+        .prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?")
+        .get(sessionId) as unknown as { n: number };
+    return row.n;
+}
+
+/** #9841: forward keyset page — rows with op_seq > afterSeq, oldest first. */
+export function egressFlowPage(db: SqliteDatabase, sessionId: string, afterSeq: number, limit: number): EgressFlowPage {
+    const cap = flowPageCap(limit);
+    const after = Number.isSafeInteger(afterSeq) && afterSeq > 0 ? afterSeq : 0;
+    const raw = db
+        .prepare("SELECT " + FLOW_LIST_COLS + " FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC LIMIT ?")
+        .all(sessionId, after, cap) as unknown as EgressFlowRawRow[];
+    const total = egressFlowTotal(db, sessionId);
+    const last = raw.length > 0 ? raw[raw.length - 1].op_seq : after;
+    return { rows: raw.map(toEgressFlowRow), total, nextAfter: last, hasMore: last < total };
+}
+
+/** #9841: the NEWEST page (jump-to-end) — the same PK walked backwards,
+ *  returned oldest-first so the viewer keeps one list. hasMore is false:
+ *  this is the end of the log by construction. */
+export function egressFlowLastPage(db: SqliteDatabase, sessionId: string, limit: number): EgressFlowPage {
+    const cap = flowPageCap(limit);
+    const raw = db
+        .prepare("SELECT " + FLOW_LIST_COLS + " FROM egress_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT ?")
+        .all(sessionId, cap) as unknown as EgressFlowRawRow[];
+    raw.reverse();
+    const total = egressFlowTotal(db, sessionId);
+    const last = raw.length > 0 ? raw[raw.length - 1].op_seq : 0;
+    return { rows: raw.map(toEgressFlowRow), total, nextAfter: last, hasMore: false };
+}
+
+/** #9841: the point read of ONE flow op (session_id, op_seq is the PK).
+ *  null = no such op (bad seq or unknown row). */
+export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {
+    if (!Number.isSafeInteger(opSeq) || opSeq <= 0) return null;
+    const row = db
+        .prepare("SELECT " + FLOW_LIST_COLS + ", payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq = ?")
+        .get(sessionId, opSeq) as unknown as (EgressFlowRawRow & { payload: string; bytes: string | null }) | undefined;
+    if (!row) return null;
+    return {
+        ...toEgressFlowRow(row),
+        payload: typeof row.payload === "string" ? row.payload : "",
+        bytes: typeof row.bytes === "string" ? row.bytes : null,
+    };
+}
+
 /** The STRUCTURAL integrity check (7773): state and flow are no longer
  * byte twins row-for-row (a U edits the state in place), so the check is
  * (a) every state row has its I twin in the flow — same rid (rids are
