@@ -378,7 +378,8 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
     const rg = probeIncrResend({ gate: baseGate({ protocol: "google" }), bodyText: g, gateOn: true });
     assert.ok(rg !== null);
     assert.equal(rg.hit.bodySystemText, "SYS", "google systemInstruction decoded into bodySystemText");
-    // anthropic + responses keep their live system in their own prepare leg -> "".
+    // anthropic: the top-level system is extracted HERE (#9681) so the incremental
+    // path serves the CURRENT body system, not the ledger's stale head.
     const a = anthropicBody([
         { role: "user", content: "hello" },
         { role: "assistant", content: resContent(2, "world") },
@@ -386,7 +387,17 @@ test("probe: A#F1/B#3 — bodySystemText is the CURRENT body system, not the led
     ], { system: "SYS" });
     const ra = probeIncrResend({ gate: baseGate({ protocol: "anthropic" }), bodyText: a, gateOn: true });
     assert.ok(ra !== null);
-    assert.equal(ra.hit.bodySystemText, "", "anthropic system is handled by its prepare leg, not bodySystemText");
+    assert.equal(ra.hit.bodySystemText, "SYS", "anthropic top-level system decoded into bodySystemText (#9681)");
+    // responses: the top-level instructions is the client system, extracted HERE
+    // (#1876 twin) — Codex re-sends its role prompt every turn.
+    const rp = responsesBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ], { instructions: "SYS" });
+    const rrp = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: rp, gateOn: true });
+    assert.ok(rrp !== null);
+    assert.equal(rrp.hit.bodySystemText, "SYS", "responses top-level instructions decoded into bodySystemText (#1876)");
 });
 
 test("probe: all four protocols resolve their conversation array key", () => {
