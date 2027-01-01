@@ -800,3 +800,50 @@ test("(Q) egress identity gate exempts the side lane: anonymous side traffic rid
         await h.close();
     }
 });
+
+test("(R) #9929: eg-plane deferred parse — a plugin conversation re-sending its own acp tool history is PROCESSED, an artifact-free title-gen is still demoted", async () => {
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+    const h = await harness();
+    try {
+        const biliTool = (name: string) => ({ name, description: "acp tool", input_schema: { type: "object", properties: {} } });
+        // A live plugin session whose history re-sends its OWN acp tool calls
+        // (compression artifacts of an earlier turn). Under the eg-plane
+        // deferred parse the #1197 veto used to read the synth marker's null
+        // conversation array, fail silently, and demote the request as a side
+        // request — the session never got compressed. The veto must see the
+        // history and process the request instead (#9929).
+        const conv = "deferred-plugin-history";
+        await h.dshSend(conv, [
+            mainMsg(0),
+            { role: "assistant", content: [
+                { type: "tool_use", id: "call_1", name: "acp_status", input: {} },
+                { type: "tool_use", id: "call_2", name: "search_context", input: {} },
+            ] },
+            { role: "user", content: [
+                { type: "tool_result", tool_use_id: "call_1", content: "ok" },
+                { type: "tool_result", tool_use_id: "call_2", content: "ok" },
+            ] },
+            { role: "user", content: "continue with the next step" },
+        ], undefined, "MAIN OPERATING SYSTEM", 256, [biliTool("acp_status"), biliTool("search_context")]);
+        const session = resolveConversation(conv).session!;
+        assert.equal(session.stats.requests, 1, "the plugin conversation re-sending its acp history must be processed, not demoted (#9929)");
+        const fwd = h.forwarded.at(-1)! as { tools?: { name?: string }[] };
+        assert.ok(fwd.tools?.some((t) => t.name === "acp_status"), "the processed request keeps its tool declarations (no side strip)");
+
+        // Contrast (#1897 preserved): an artifact-free title-gen with the same
+        // leaked tool declarations is STILL demoted — the veto fires only on
+        // actual history artifacts, never on the declarations alone.
+        const conv2 = "deferred-title-gen";
+        const hits0 = h.forwarded.length;
+        await h.dshSend(conv2, [mainMsg(0), { role: "user", content: "Generate a title." }], "title", "You generate short titles.", 1024, [biliTool("acp_status"), biliTool("search_context")]);
+        assert.equal(h.forwarded.length, hits0 + 1, "the title request still reaches upstream");
+        const s2 = resolveConversation(conv2).session;
+        assert.ok(s2 === undefined || s2 === null || s2.stats.requests === 0,
+            "the artifact-free title-gen must stay a side request (#1897), got requests=" + String(s2 ? s2.stats.requests : "no-session"));
+        const fwd2 = h.forwarded.at(-1)! as { tools?: { name?: string }[] };
+        assert.ok(!(fwd2.tools ?? []).some((t) => t.name === "acp_status"), "the leaked bili tool declaration is stripped from the demoted side wire");
+    } finally {
+        delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        await h.close();
+    }
+});

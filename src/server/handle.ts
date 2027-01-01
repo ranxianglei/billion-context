@@ -364,14 +364,14 @@ function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
  *  compression artifacts in HISTORY gets demoted as a side request and never
  *  compressed. Reassemble the re-sent conversation from the probe's located
  *  element spans (incrHitConversationElements — no full-body parse) and run
- *  the SAME detector over it. Undecodable spans degrade to "no artifacts":
- *  the unparseable-body behavior the full-parse path had. */
+ *  the SAME detector over it. Undecodable spans fall back to the whole-buffer
+ *  tag scan (`parsed` = null) — the degraded read the full-parse path had for
+ *  an unparseable body. */
 function detectAcpArtifactsDeferred(incrHit: IncrProbeHit, bodyBuffer: Buffer): "tags" | "tool-history" | null {
     const elements = incrHitConversationElements(incrHit);
-    if (elements === null) return null;
+    if (elements === null) return detectAcpArtifacts(bodyBuffer, null);
     // The synth-shaped object keeps detectAcpArtifacts on its parsed branch —
-    // the whole-buffer fallback fires only for a non-object `parsed`, so
-    // `bodyBuffer` is inert here.
+    // the whole-buffer fallback fires only for a non-object `parsed`.
     return detectAcpArtifacts(bodyBuffer, { [incrHit.arrayKey]: elements });
 }
 async function handleRequest(
