@@ -177,7 +177,6 @@
 | `network.streamKeepAliveMs` | number | 15000 (0 disables) | BILI_STREAM_KEEPALIVE_MS | モデルチャンク間の下流ストリームキープアライブピン間隔；0 でピンを無効化。 |
 | `network.preflightHoldMs` | number | 30000 | BILI_PREFLIGHT_HOLD_MS | 失敗したプリフライトが、リクエストが未調整のまま許可されるまで保持される時間。 |
 | `network.emergencyDigest` | boolean | false (env BILI_PREFLIGHT_EMERGENCY_DIGEST=1 overrides) | BILI_PREFLIGHT_EMERGENCY_DIGEST | #2383 の緊急ダイジェスト regime（ペイロードがウィンドウの19.2倍超えで決定的ダイジェスト折畳み）を復帰させる。PR #7549 以降デフォルト OFF：収束しない極端なオーバーフローは、履歴をモデル可視のダイジェストブロックに置き換える代わりにリクエストを失敗させる。true で旧動作を復帰。 |
-| `network.preflightDeadEndCooldownMs` | number | 300000 | BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS | 行き止まりのプリフライト後、同じセッションの調整を再試行するまでのクールダウン。 |
 | `network.replayRetryMax` | number | 3 (1 disables replays) | BILI_REPLAY_RETRY_MAX | エラーを表面化させる前に、同一リクエストの最大トランスポート失敗リプレイ回数。 |
 | `network.replayRetryBaseMs` | number | 1500 (0 disables the delay) | BILI_REPLAY_RETRY_BASE_MS | リプレイ間のベースバックオフ遅延（指数関数的）。 |
 | `network.throttle429Enabled` | boolean | false | BILI_THROTTLE_429 | エグレス側の 429 ガバナナ（#4204）、#6639/#5853 以降既定でオフ：上流の 429 は変更なしにクライアントへ転送され、bili は 1 件あたり [429-passthrough] warn ログを記録する。true（または BILI_THROTTLE_429=1）にするとエスケープハッチとして再有効化：繰り返される上流 429 が転送されずローカルで応答される。アカウント制限および未認識/不正なレスポンスは origin+credential を保持；KeyRing の正確な keyring_model_temporarily_unavailable コードと一致するリクエストモデルのみが origin+credential+model を保持し、他のモデルを適格とする。モデルの不一致または欠落はアカウント全体に適用される。 |
@@ -973,7 +972,6 @@
     "exposureLogIntervalMs": 3600000,     // [exposure] telemetry interval; 0 disables
     "streamKeepAliveMs": 15000,           // SSE keepalive during upstream silence; 0 disables
     "preflightHoldMs": 30000,             // grace before a long preflight hold starts
-    "preflightDeadEndCooldownMs": 300000, // cooldown after a dead-end preflight verdict
     "proxyKeepAliveMaxMs": 55000,         // upstream-proxy connection reuse cap; 0 uncapped
     "postResponseLingerMs": 5000,         // post-response close linger budget (#1982)
     "allowPrivateHttpProviders": false    // opt-in: private-network plain-HTTP providers (#2984)
@@ -1033,10 +1031,10 @@
 ```
 ### `network`
 
-- **Type:** `{ upstreamTimeoutMs?: number; requestWatchdogMs?: number; replayRetryMax?: number; replayRetryBaseMs?: number; maxShrinkPerCompress?: number; keepAliveTimeoutMs?: number; clientErrorBackstopMs?: number; exposureLogIntervalMs?: number; streamKeepAliveMs?: number; preflightHoldMs?: number; preflightDeadEndCooldownMs?: number; proxyKeepAliveMaxMs?: number; postResponseLingerMs?: number; allowPrivateHttpProviders?: boolean }`
-- **Default:** `{}` (組み込み値: `720000`, `2× upstream timeout`, `3`, `1500`, 未設定, `5000`, `30000`, `3600000`, `15000`, `30000`, `300000`, `55000`, `5000`, `false`)
+- **Type:** `{ upstreamTimeoutMs?: number; requestWatchdogMs?: number; replayRetryMax?: number; replayRetryBaseMs?: number; maxShrinkPerCompress?: number; keepAliveTimeoutMs?: number; clientErrorBackstopMs?: number; exposureLogIntervalMs?: number; streamKeepAliveMs?: number; preflightHoldMs?: number; proxyKeepAliveMaxMs?: number; postResponseLingerMs?: number; allowPrivateHttpProviders?: boolean }`
+- **Default:** `{}` (組み込み値: `720000`, `2× upstream timeout`, `3`, `1500`, 未設定, `5000`, `30000`, `3600000`, `15000`, `30000`, `55000`, `5000`, `false`)
 - **Status:** ACTIVE
-- **Description:** プロセス全体のトランスポートおよびリトライのタイミング（ミリ秒）。各キーは、対応する環境変数（`BILI_UPSTREAM_TIMEOUT_MS`, `BILI_REQUEST_WATCHDOG_MS`, `BILI_REPLAY_RETRY_MAX`, `BILI_REPLAY_RETRY_BASE_MS`, `BILI_MAX_SHRINK_PER_COMPRESS`, `BILI_KEEP_ALIVE_TIMEOUT_MS`, `BILI_CLIENT_ERROR_BACKSTOP_MS`, `BILI_EXPOSURE_LOG_INTERVAL_MS`, `BILI_STREAM_KEEPALIVE_MS`, `BILI_PREFLIGHT_HOLD_MS`, `BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS`, `BILI_PROXY_KEEPALIVE_MAX_MS`, `BILI_POST_RESPONSE_LINGER_MS`, `BILI_ALLOW_PRIVATE_HTTP_PROVIDERS`, `BILI_CA_FILE`）を通じて、環境変数 > ファイル > デフォルトの優先順位で解決される。セマンティクス: `upstreamTimeoutMs` は、エンドツーエンドでのファーストバイトまでの時間とチャンク間の沈黙時間を制限する（#551）；`requestWatchdogMs` はリクエスト全体の予算であり（負の値を設定すると無効化される）；`replayRetryMax` は、一時的なアップストリーム拒否後の試行回数を数える（#189/#1688）；`maxShrinkPerCompress` は、bili がより小さい範囲へ向かうよう誘導する前に、1回の圧縮でリクエストを縮小できる上限を定める（#189）；`streamKeepAliveMs` は、レスポンスがその間ゼロバイトしか書き込まれていない場合に SSE コメントを発行する（#1647）；`proxyKeepAliveMaxMs` は、アップストリームプロキシの再サイクル頻度未満での接続再利用を制限し（#1263）、`0` で無制限にする；`postResponseLingerMs` は、プロキシ起因のレスポンス後のクローズにおけるグレースフルクローズの予算であり、ソケットはピアの FIN/TLS close_notify を待って保持され、期限が来ると破棄される（`reason=linger-backstop`）（#1982）；`allowPrivateHttpProviders` はオプトイン機能（#2984）であり、true の場合、プライベートネットワーク（RFC1918, 127/8, リンクローカル, IPv6 ULA/リンクローカル, `*.local`/`.lan`/`.internal`）上のプレーン HTTP プロバイダーの baseUrl が、通常はループバックのプレーンテキストのみを信頼するエージェントレジストリのインテークおよびサマリーエンドポイントのガードによって許可される — パブリック IP/ドメインおよび CGNAT (100.64/10) は常に拒否され、デフォルトの `false` は #2984 以前の動作をバイト単位で維持する；`caFile` (#3776) は、bili 自身のアップストリームフェッチを追加のルート CA PEM に向ける — 組み込みルートおよび `NODE_EXTRA_CA_CERTS` とマージされ、決して置き換えられない — セキュリティスキャナー/企業 MITM による再署名されたアップストリーム用。詳細は [env table](#config-file-keys-for-environment-knobs-2030) を参照。
+- **Description:** プロセス全体のトランスポートおよびリトライのタイミング（ミリ秒）。各キーは、対応する環境変数（`BILI_UPSTREAM_TIMEOUT_MS`, `BILI_REQUEST_WATCHDOG_MS`, `BILI_REPLAY_RETRY_MAX`, `BILI_REPLAY_RETRY_BASE_MS`, `BILI_MAX_SHRINK_PER_COMPRESS`, `BILI_KEEP_ALIVE_TIMEOUT_MS`, `BILI_CLIENT_ERROR_BACKSTOP_MS`, `BILI_EXPOSURE_LOG_INTERVAL_MS`, `BILI_STREAM_KEEPALIVE_MS`, `BILI_PREFLIGHT_HOLD_MS`, `BILI_PROXY_KEEPALIVE_MAX_MS`, `BILI_POST_RESPONSE_LINGER_MS`, `BILI_ALLOW_PRIVATE_HTTP_PROVIDERS`, `BILI_CA_FILE`）を通じて、環境変数 > ファイル > デフォルトの優先順位で解決される。セマンティクス: `upstreamTimeoutMs` は、エンドツーエンドでのファーストバイトまでの時間とチャンク間の沈黙時間を制限する（#551）；`requestWatchdogMs` はリクエスト全体の予算であり（負の値を設定すると無効化される）；`replayRetryMax` は、一時的なアップストリーム拒否後の試行回数を数える（#189/#1688）；`maxShrinkPerCompress` は、bili がより小さい範囲へ向かうよう誘導する前に、1回の圧縮でリクエストを縮小できる上限を定める（#189）；`streamKeepAliveMs` は、レスポンスがその間ゼロバイトしか書き込まれていない場合に SSE コメントを発行する（#1647）；`proxyKeepAliveMaxMs` は、アップストリームプロキシの再サイクル頻度未満での接続再利用を制限し（#1263）、`0` で無制限にする；`postResponseLingerMs` は、プロキシ起因のレスポンス後のクローズにおけるグレースフルクローズの予算であり、ソケットはピアの FIN/TLS close_notify を待って保持され、期限が来ると破棄される（`reason=linger-backstop`）（#1982）；`allowPrivateHttpProviders` はオプトイン機能（#2984）であり、true の場合、プライベートネットワーク（RFC1918, 127/8, リンクローカル, IPv6 ULA/リンクローカル, `*.local`/`.lan`/`.internal`）上のプレーン HTTP プロバイダーの baseUrl が、通常はループバックのプレーンテキストのみを信頼するエージェントレジストリのインテークおよびサマリーエンドポイントのガードによって許可される — パブリック IP/ドメインおよび CGNAT (100.64/10) は常に拒否され、デフォルトの `false` は #2984 以前の動作をバイト単位で維持する；`caFile` (#3776) は、bili 自身のアップストリームフェッチを追加のルート CA PEM に向ける — 組み込みルートおよび `NODE_EXTRA_CA_CERTS` とマージされ、決して置き換えられない — セキュリティスキャナー/企業 MITM による再署名されたアップストリーム用。詳細は [env table](#config-file-keys-for-environment-knobs-2030) を参照。
 
 ### `persist`
 
@@ -2022,7 +2020,6 @@ ACP ネイティブエージェント（現在は `pi` 拡張機能）は、プ�
 | `BILI_PI_INLINE` | `pi.inline` | true (unset env+file runs inline) |
 | `BILI_PLUGIN_COMPRESSION_PROXY` | `rollout.features.pluginCompressionProxy` | 1 (on, DEFAULT-ON) |
 | `BILI_POST_RESPONSE_LINGER_MS` | `network.postResponseLingerMs` | 5000 |
-| `BILI_PREFLIGHT_DEAD_END_COOLDOWN_MS` | `network.preflightDeadEndCooldownMs` | 300000 |
 | `BILI_PREFLIGHT_EMERGENCY_DIGEST` | `network.emergencyDigest` | false (env BILI_PREFLIGHT_EMERGENCY_DIGEST=1 overrides) |
 | `BILI_PREFLIGHT_HOLD_MS` | `network.preflightHoldMs` | 30000 |
 | `BILI_PROXY_KEEPALIVE_MAX_MS` | `network.proxyKeepAliveMaxMs` | 55000 (0 = one-shot connections) |
