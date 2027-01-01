@@ -56,6 +56,7 @@ import { rekeyWindowCores } from "./fastpath.js";
 import { stripRawStage } from "../marker/engine.js";
 import type { WireProtocol } from "../util.js";
 import { EgressFullTableLoadError, EgressStateCorruptError, type EgressViewRow } from "../storage/egress-state.js";
+import type { EgressBlockSnapshot } from "../storage/egress-block.js";
 
 /** A delta tail larger than this is not a "tail" — it is a full resend whose
  *  anchor went stale. Reject the resend loudly rather than build a huge
@@ -1246,6 +1247,110 @@ export function readLastAnchorRid(sessionId: string): number | undefined {
     }
 }
 
+/** #9963: resolve an anchor rid that a compress fold RETIRED to the view index
+ *  of the fold's LIVE summary carrier row (`acp_summary_<blockId>`).
+ *
+ *  The wedge (#9963): a fold retires the row the client's last
+ *  <bili-anchor rid="N"> tag names (N was a booked res row — the last reply
+ *  the client received). If no reply carrying a fresher anchor tag ever
+ *  reached the client after the fold (the fold turn failed upstream, or its
+ *  delivery was lost before save()), every retry re-sends the dead anchor and
+ *  the assembler hard-fails on it forever — the session is permanently
+ *  stuck. The fold's block ledger declares EXACTLY which rids it consumed
+ *  (#9120 coveredRanges — the kernel's own identity declaration, not content
+ *  guessing, #8953-compliant), and the carrier row is the fold's replacement
+ *  for them, so the dead rid's content is addressable again through it.
+ *
+ *  Identity channels, in order of authority:
+ *   1. coveredRanges — the block's declared rid(seq) intervals (#9120);
+ *   2. effectiveMessageIds carrying `r<rid>` — the kernel message id the
+ *      booked row was stamped with (the issue's own evidence: the wedge
+ *      session's block held "r254");
+ *   3. the flow log's rid→msgid mapping (#8716 channel) when the row's msgid
+ *      is one of the block's effectiveMessageIds.
+ *
+ *  Carrier chain: the carrier row itself may have been retired by a LATER
+ *  fold (a re-fold can consume an earlier carrier). Then the walk continues
+ *  through the block whose coverage names the dead carrier (by its rid or by
+ *  its `acp_summary_<blockId>` handle) until a live carrier is found. A
+ *  visited-blockId set bounds the walk (a cyclic ledger is loud-unresolvable,
+ *  never an infinite loop).
+ *
+ *  Returns undefined when NO block declares the rid, or the chain cannot
+ *  reach a live carrier — the caller keeps its loud hard fail (rule 0: an
+ *  unresolvable anchor is still a fault, never a silent full parse). Store
+ *  shims without the block ledger degrade the same way (the #8716 envelope
+ *  resolver's shape). Typed faults from the block view PROPAGATE — a damaged
+ *  ledger is a loud fault, never a swallowed "unresolvable". */
+function resolveFoldRetiredAnchorIndex(
+    st: EgressOpLogStore,
+    sessionId: string,
+    view: readonly EgressViewRow[],
+    anchorRid: number,
+): number | undefined {
+    if (typeof st.egressBlockView !== "function") return undefined;
+    const blocks = st.egressBlockView(sessionId);
+    // The flow log's rid→msgid mapping (#8716): durable even for a retired
+    // row (append-only). null/empty = the rid was never issued or carries no
+    // msgid (an empty-msgid res row — the issue's rid 254 shape).
+    const flowMsgid = typeof st.egressFlowMsgidByRid === "function"
+        ? st.egressFlowMsgidByRid(sessionId, anchorRid)
+        : null;
+    const carrierMsgidOf = (blockId: string): string => `acp_summary_${blockId}`;
+    const carrierIndexOf = (blockId: string): number => {
+        const carrierMsgid = carrierMsgidOf(blockId);
+        let idx = -1;
+        // view is pos ASC; the LAST match wins (same scan direction as the
+        // #8716 envelope resolver — a re-booked carrier supersedes).
+        for (let i = view.length - 1; i >= 0; i--) if (view[i].msgid === carrierMsgid) idx = i;
+        return idx;
+    };
+    const coversRid = (snap: EgressBlockSnapshot, rid: number): boolean => {
+        for (const range of snap.coveredRanges) {
+            if (rid >= range.start && rid <= range.end) return true;
+        }
+        return false;
+    };
+    const coversMsgid = (snap: EgressBlockSnapshot, msgid: string | null): boolean => {
+        if (msgid === null || msgid.length === 0) return false;
+        return snap.effectiveMessageIds?.includes(msgid) === true;
+    };
+    // Walk the carrier chain from `blockId` to a LIVE carrier row.
+    const resolveCarrier = (blockId: string, visited: Set<string>): number | undefined => {
+        if (visited.has(blockId)) return undefined; // cyclic ledger — loud-unresolvable
+        visited.add(blockId);
+        const idx = carrierIndexOf(blockId);
+        if (idx >= 0) return idx;
+        // The carrier row is not live — a LATER fold retired it (a re-fold can
+        // consume an earlier carrier). Continue through the block whose
+        // coverage names the dead carrier: by its booked rid (#9004 stamp on
+        // the kernel block verbatim) or by its msgid handle.
+        const snap = blocks.get(blockId);
+        const carrierRid = snap?.block?.carrierRid;
+        const carrierMsgid = carrierMsgidOf(blockId);
+        for (const [nextId, nextSnap] of blocks) {
+            if (nextId === blockId) continue;
+            const namesCarrier = (typeof carrierRid === "number" && coversRid(nextSnap, carrierRid))
+                || coversMsgid(nextSnap, carrierMsgid);
+            if (namesCarrier) {
+                const deeper = resolveCarrier(nextId, visited);
+                if (deeper !== undefined) return deeper;
+            }
+        }
+        return undefined;
+    };
+    for (const [blockId, snap] of blocks) {
+        const declares = coversRid(snap, anchorRid)
+            || coversMsgid(snap, `r${anchorRid}`)
+            || coversMsgid(snap, flowMsgid);
+        if (declares) {
+            const idx = resolveCarrier(blockId, new Set());
+            if (idx !== undefined) return idx;
+        }
+    }
+    return undefined;
+}
+
 export function assembleIncrementalView(opts: {
     readonly hit: IncrProbeHit;
     readonly st: EgressOpLogStore;
@@ -1288,6 +1393,9 @@ export function assembleIncrementalView(opts: {
     // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
+    // #9963: set when the anchored row was RETIRED by a compress fold and
+    // resolved to the fold's live carrier row (see resolveFoldRetiredAnchorIndex).
+    let foldResolved = false;
     // #9496 anchor-lost: the body carried NO <bili-anchor> (the client stripped
     // the think-channel anchor, #9471) yet a model-reply element exists to fork
     // on. The fork is the LAST model-reply element (hit.anchorIndex); the ledger
@@ -1371,14 +1479,25 @@ export function assembleIncrementalView(opts: {
             }
         }
         if (anchorRowIdx < 0) {
-            log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
-            throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            // #9963: the anchored row may have been RETIRED by a compress fold —
+            // the client's last anchor tag names a rid the fold consumed. Before
+            // failing loud, resolve the rid through the block ledger's identity
+            // declaration to the fold's LIVE carrier row; only an UNRESOLVABLE
+            // rid keeps the hard fail (rule 0 — no silent full parse).
+            const foldIdx = resolveFoldRetiredAnchorIndex(st, sessionId, view, hit.anchorRid);
+            if (foldIdx === undefined) {
+                log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
+                throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            }
+            anchorRowIdx = foldIdx;
+            foldResolved = true;
+            log("warn", `[incr] anchor rid ${hit.anchorRid} was retired by a compress fold — resolved to the fold carrier at ledger index ${foldIdx} (rid ${view[foldIdx]?.rid}); the fold's summary replaces the retired band (#9963)`);
         }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
-    // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
-    // above still requires the anchor to be a LIVE row, so a fold that retired the
-    // anchored row still fails loud here.
+    // the scanned last res rid for pre-fix sessions. A fold-retired anchor is
+    // resolved to its carrier above (#9963) and reconciles from there; every
+    // other comparison below still requires the anchor to be a LIVE row.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
     // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
     // message said "the ledger's last res rid", but lastAnchoredRid is now the
@@ -1401,7 +1520,27 @@ export function assembleIncrementalView(opts: {
     // client carries one the server never issued — forged / forked) still hard-fails.
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
-    if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
+    if (foldResolved) {
+        // #9963: the client's anchor was RETIRED by a compress fold and resolved
+        // to the fold's live carrier row. The client's body carries the dead rid
+        // as its LAST anchor tag, so no reply after it was ever DELIVERED (every
+        // delivered reply carries a fresher anchor tag the probe would have taken
+        // instead) — every live row booked after the carrier is therefore an
+        // undelivered reply's rows, exactly the #9301 orphan shape. Reconcile
+        // scoped to the carrier: the record leg retires the orphan band after it
+        // and regenerates from the fold summary. This fires regardless of
+        // lastAnchorRid (undefined pre-fix sessions, an issued anchor AHEAD of the
+        // dead rid after a lost delivery, or equal) — the dead-rid proof comes
+        // from the block ledger's identity declaration, not the anchor comparison.
+        const cutRid = view[anchorRowIdx]?.rid;
+        if (typeof cutRid !== "number" || cutRid < 1) {
+            log("error", `[incr] fold-resolved carrier row (ledger index ${anchorRowIdx}) carries no live rid — hard fail`);
+            throw new IncrementalResendError(`incremental resend: the fold carrier that anchor rid ${hit.anchorRid} resolved to carries no live rid — cannot scope the reconcile`);
+        }
+        reconcile = true;
+        reconcileAnchorRid = cutRid;
+        log("warn", `[incr] anchor rid ${hit.anchorRid} was retired by a compress fold — cutting at the fold carrier (rid ${cutRid}); live rows booked after the carrier are undelivered (the client's last anchor tag predates the fold) — reconciling like #9301 instead of hard-failing (#9963)`);
+    } else if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
         // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
