@@ -74,6 +74,15 @@ function emptyProposal(): RecommendProposal {
 // NO_ANCHOR_WARN_STRIDE-th (propose runs every compression pass; a session whose
 // only user turn was folded stays anchor-less for many turns, so it must not flood).
 // Keyed by sink (WeakMap) so budgets are per-core, mirroring screenDropWarnCounts.
+//
+// Thresholds intentionally differ from screenDropWarnCounts (40/100): screen-drops
+// fire PER UNIT (one pass can drop many units, so a wide verbatim window is
+// warranted to capture the variety before throttling), whereas this warn fires at
+// most ONCE per propose() pass and is the SOLE signal for a state that would
+// otherwise be completely invisible ("no ranges"). Five verbatim hits already span
+// five distinct passes — enough to establish the pattern — and the tighter stride
+// (50) keeps the single repetitive line observable without flooding a session that
+// stays anchor-less for many turns.
 const NO_ANCHOR_WARN_BUDGET = 5;
 const NO_ANCHOR_WARN_STRIDE = 50;
 const noAnchorWarnCounts = new WeakMap<WarnSink, number>();
