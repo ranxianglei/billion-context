@@ -164,7 +164,7 @@ const googleAdapter: WireLaneAdapter = {
             ...src,
             contents: [...contents, { role: "user", parts: [{ text: a.promptText }] }],
             tools: a.tools,
-            systemInstruction: a.systemText,
+            systemInstruction: a.systemText.length > 0 ? { parts: [{ text: a.systemText }] } : undefined,
             generationConfig: { ...(src.generationConfig ?? {}), maxOutputTokens: a.maxTokens },
         };
         delete sideBody.prompt_cache_key;

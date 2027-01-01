@@ -290,6 +290,14 @@ test("WC-018 validates user-side part order on the Google wire (plain text befor
     }), []);
 });
 
+test("WC-028 Google systemInstruction is a Content object, not a bare string (#9947)", () => {
+    // Both directions: the object shape passes, the bare string is rejected.
+    assert.deepEqual(VALIDATORS.google({ contents: [], systemInstruction: { parts: [{ text: "sys" }] } }), []);
+    assert.deepEqual(VALIDATORS.google({ contents: [] }), []);
+    assert.match(VALIDATORS.google({ contents: [], systemInstruction: "sys" })[0], /WC-028/);
+    assert.match(VALIDATORS.google({ contents: [], systemInstruction: { parts: "sys" } })[0], /WC-028/);
+});
+
 function syntheticBody(wire: Wire, tool: unknown): Record<string, unknown> {
     if (wire === "google") return { tools: [{ functionDeclarations: [tool] }] };
     return { tools: [tool] };
@@ -375,6 +383,8 @@ test("wire-contract ledger: every rule has a live enforcement clause", () => {
             { tools: [{ functionDeclarations: [{ name: "ok", parameters: { anyOf: [] } }] }] },
             // WC-018: the #3159 shape — plain text after a functionResponse part.
             { contents: [{ role: "user", parts: [{ functionResponse: { name: "add", response: {} } }, { text: "nudge" }] }] },
+            // WC-028: the #9947 shape — systemInstruction as a bare string.
+            { contents: [], systemInstruction: "sys" },
         ],
     };
     for (const rule of WIRE_RULES) {
