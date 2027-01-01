@@ -188,7 +188,7 @@ test("server: auxiliary openers stay quiet while a full anonymous replay records
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPluginStateForTest();
     prefixAffinity.forget(CONV);

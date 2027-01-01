@@ -87,6 +87,7 @@ export function mergeCompress(
         preserveRecentMessages: pick("preserveRecentMessages"),
         preserveRecentTokens: pick("preserveRecentTokens"),
         turnAligned: pick("turnAligned"),
+        recommendStrategy: pick("recommendStrategy"),
         minCompressRangeChars: rangeOf(model) ?? rangeOf(provider) ?? rangeOf(global),
         maxSummaryLength: pick("maxSummaryLength"),
         minSummaryLength: pick("minSummaryLength"),
@@ -102,6 +103,7 @@ export function mergeCompress(
         blockOps: blockOpsLevels.length > 0 ? Object.assign({}, ...blockOpsLevels) : undefined,
         search: searchLevels.length > 0 ? Object.assign({}, ...searchLevels) : undefined,
         rules: pick("rules"),
+        passiveCompress: pick("passiveCompress"),
 
         visibilityMarkers: pick("visibilityMarkers"),
         // #4313 (PR #5236): display gate — global level only; provider/model
@@ -299,7 +301,7 @@ export function hasCompressSettings(s: CompressSettings): boolean {
 // clone-safe DATA half of the isMessageProtected predicate: the stamp
 // (storeEffectiveConfig) strips function fields, and effectiveConfig rebuilds
 // the predicate from this list on the session-stamp read path.
-export type ResolvedKernelConfig = Config & { preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[] };
+export type ResolvedKernelConfig = Config & { preserveRecentTools?: string[]; externalSummary?: ExternalSummarySettings; protectedUserPatterns?: string[]; passiveCompress?: boolean };
 
 /** User-text half of the host predicate: literal substring match on
  *  user-role text messages only. Both the resolve-time builder
@@ -398,9 +400,13 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         tiers,
         preserveRecentMessages: s.preserveRecentMessages ?? base.preserveRecentMessages,
         preserveRecentTokens: s.preserveRecentTokens ?? base.preserveRecentTokens,
-        // #8432: turn-aligned folding — top-level kernel Config field (opt-in,
-        // off unless explicitly set; an explicit false at a deeper level disables).
+        // #9753: turn-aligned recommendation defaults are inherited from `base`
+        // (the host's base kernel config sets turnAligned:true /
+        // recommendStrategy:"turn" — see config.ts kernelConfig). This layer
+        // only merges; an explicit false / "message-range" at any level still
+        // opts out to the legacy array-adjacency funnel.
         turnAligned: s.turnAligned ?? base.turnAligned,
+        recommendStrategy: s.recommendStrategy ?? base.recommendStrategy,
         compress: {
             ...base.compress,
             minCompressRange: s.minCompressRangeChars ?? s.minCompressRange ?? base.compress.minCompressRange,
@@ -430,6 +436,10 @@ export function applyCompressSettings(base: Config, limit: number, s: CompressSe
         // (off); a present block normalizes enabled (absent/false = off).
         ...(s.blockOps !== undefined ? { blockOps: { enabled: s.blockOps.enabled === true } } : {}),
         ...(s.rules !== undefined ? { rules: { enabled: s.rules === true } } : {}),
+        // Host-only boolean, same inheritance pattern as preserveRecentTools:
+        // never present on a raw kernel Config. Default undefined = OFF (the
+        // directive path); only an explicit true turns on host-side compress.
+        passiveCompress: s.passiveCompress ?? (base as ResolvedKernelConfig).passiveCompress,
     };
     return resolved;
 }

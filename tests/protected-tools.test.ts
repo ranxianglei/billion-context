@@ -84,12 +84,13 @@ test("protectedTools: explicit compress range cannot fold ANY skill load", () =>
 
     const turn = core.processTurn({ messages: msgs, state, config, tokenCount: 9999, renderTags: "text-only" });
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
-    // Full-history hard exclusion: EVERY instance is unaddressable (BLOCKED).
+    // Full-history hard exclusion: every instance is addressable (numeric ref —
+    // #9575 retired the BLOCKED sentinel) yet still excluded from any fold below.
     for (const id of ["sk-alpha", "sk-beta", "sk-gamma"]) {
         const call = msgs.find((m) => m.contentType === "tool-call" && m.toolCallId === id)!;
         const result = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === id)!;
-        assert.equal(refOf(call), "BLOCKED", `${id} call ref is BLOCKED`);
-        assert.equal(refOf(result), "BLOCKED", `${id} result ref is BLOCKED`);
+        assert.match(refOf(call) ?? "", /^m\d+$/, `${id} call ref is a numeric ref`);
+        assert.match(refOf(result) ?? "", /^m\d+$/, `${id} result ref is a numeric ref`);
     }
     const spanEnd = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 20"))!;
     const endRef = refOf(spanEnd);
@@ -160,8 +161,8 @@ test("protectedTools matching is case-insensitive: \"Read\" pattern protects ope
     const refOf = (m: CoreMessage): string | null => refForRaw(turn.state.messageRefs, m.id);
     const call = msgs.find((m) => m.contentType === "tool-call" && m.toolCallId === "rd-1")!;
     const result = msgs.find((m) => m.contentType === "tool-result" && m.toolCallId === "rd-1")!;
-    assert.equal(refOf(call), "BLOCKED", "opencode 'read' call is BLOCKED by the Claude-cased 'Read' pattern");
-    assert.equal(refOf(result), "BLOCKED", "opencode 'read' result is BLOCKED by the Claude-cased 'Read' pattern");
+    assert.match(refOf(call) ?? "", /^m\d+$/, "opencode 'read' call gets a numeric ref despite the Claude-cased 'Read' pattern");
+    assert.match(refOf(result) ?? "", /^m\d+$/, "opencode 'read' result gets a numeric ref despite the Claude-cased 'Read' pattern");
 
     const spanEnd = msgs.find((m) => m.contentType === "text" && m.text?.startsWith("tail message 20"))!;
     const res = core.applyCompression({

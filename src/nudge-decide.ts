@@ -267,3 +267,17 @@ export function extractDecisionText(
     }
     return parts.join("");
 }
+
+/** Passive-compression summary prompt. The system now calls compress
+ *  itself instead of injecting a directive and waiting for the model to call
+ *  the compress tool, so this is the instruction the side-channel model call
+ *  receives: write the summary that will REPLACE the span in the live context.
+ *  Mirrors the compression philosophy (self-contained, dense, facts-only). */
+export function buildSummaryPrompt(startRef: string, endRef: string, topic?: string): string {
+    return [
+        "[bili-compress-summary] Write the compression summary for conversation messages " + startRef + " through " + endRef + (topic !== undefined ? ` (topic: "${topic}")` : "") + ".",
+        "This summary REPLACES those messages in the live context — it is the only record that survives, so it must be self-contained and dense.",
+        "Keep: the overall goal and how it evolved; every decision with its rationale; exact file paths (with line numbers), function/class/type signatures, error messages and stack traces (verbatim), versions, config keys, thresholds and magic numbers; conclusions; the reason anything failed and was dropped; open questions and TODOs.",
+        "Record facts and state only — no simulated transcript, no Q&A. Use short thematic bullets. Do NOT call any tools and do NOT continue the task. Output ONLY the summary text.",
+    ].join("\n");
+}

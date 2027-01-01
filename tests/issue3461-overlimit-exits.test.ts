@@ -29,6 +29,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { listSessions, _resetSessionsForTest, type Session } from "../src/session.ts";
 import { emergencyNudgeArmed } from "../src/server/budget.ts";
 import { SELF_HEAL_SUPPRESS_CAP_MS } from "../src/session-self-heal.ts";
+import { egressPlaneGateOn } from "../src/knobs.ts";
 
 // ---- Part A: unit — the emergency override backoff gate ---------------------
 
@@ -139,9 +140,15 @@ function okSse(inputTokens: number): string {
 
 type Msg = { role: string; content: unknown };
 
-test("#3461 e2e: a payload that can never fit fails fast 413 non-retryable, cooldown replays without upstream calls", async () => {
+test("#3461 e2e: a payload that can never fit fails fast 413 non-retryable, cooldown replays without upstream calls", async (t) => {
+    // The deterministic-exhaustion 413 verdict is a PREFLIGHT contract. On the
+    // eg plane preflight is deliberately skipped (#9568 ruling: eg-mode over-window
+    // does NOT self-rescue — the upstream 400 passes through to the client, which
+    // owns its own context). There is no local 413 to assert there, so this e2e
+    // is eg-off-only. The Part A nudge-gate unit tests above stay plane-agnostic.
+    if (egressPlaneGateOn()) { t.skip("preflight exhausted-413 contract is eg-off-only (#9568: eg-mode does not self-rescue over-window)"); return; }
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let upstreamCalls = 0;
     const server = http.createServer((_req, res) => {

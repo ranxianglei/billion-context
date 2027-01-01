@@ -13,6 +13,13 @@
 //       (#1039) tool_calls arguments never enter any filter.
 //   I4. User-sent bytes are never rewritten: a verbatim echo of the user's
 //       own fragment survives even when stripping is armed (#463 exemption).
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createOpenaiAdapter, createResponsesAdapter } from "../src/loop/index.ts";

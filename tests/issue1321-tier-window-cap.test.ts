@@ -85,7 +85,7 @@ async function startRig(): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     // models.dev advertises the MAX tier: the loopback host is not in
     // HOST_TO_PROVIDER, so the lookup reaches these entries via the
     // cross-provider suffix scan — the same path a relay deployment takes.

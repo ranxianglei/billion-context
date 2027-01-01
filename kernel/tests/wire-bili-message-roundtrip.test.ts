@@ -1374,3 +1374,45 @@ test("anthropic: string and text-only tool_results keep the legacy shape", () =>
     "text-only array keeps the joined-string rebuild",
   );
 });
+
+// #2929: a render-tagged user item whose text no longer matches the sidecar's
+// display text must STILL keep its native item id. The old bare fallback
+// re-emitted {role,content} and severed the msg_u0/… id from the message; the
+// fix mirrors patchOriginalItem's message branch (swap only the text, keep the
+// verbatim item + id). Regression pin: without the fix the mismatch falls
+// through to the bare else and the emitted id is undefined.
+test("responses: #2929 coreToResponses keeps the native id when render tags altered the text", () => {
+  const item = {
+    type: "message",
+    role: "user",
+    id: "msg_u0",
+    content: "hello",
+  };
+  const core = responsesToCore({ input: [item] }).msgs[0]!;
+  assert.equal(
+    (core.rawResponsesItem as { id?: string }).id,
+    "msg_u0",
+    "sidecar carries the native item id",
+  );
+  // ACP render tag alters the text so it no longer matches the sidecar's
+  // display text — the exact #2929 condition.
+  core.text = "<rendered>\nhello";
+  const out = coreToResponses([core]);
+  assert.equal(out.length, 1);
+  const emitted = out[0] as {
+    id?: string;
+    role?: string;
+    content?: unknown;
+  };
+  assert.equal(
+    emitted.id,
+    "msg_u0",
+    "native item id survives a render-tag text mismatch (#2929)",
+  );
+  assert.equal(
+    emitted.content,
+    "<rendered>\nhello",
+    "text swapped to the render-tagged version",
+  );
+  assert.equal(emitted.role, "user");
+});

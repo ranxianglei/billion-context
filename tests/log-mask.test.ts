@@ -301,7 +301,7 @@ test("proxy debug logs: no credentials, no non-public host in ANY log line (#255
     process.env.ACP_DUMP_REQ = "0";
     const captured: Captured[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer((req, res) => {
         res.writeHead(200, { "content-type": "application/json", "set-cookie": "session=secret-cookie-value" });
@@ -403,7 +403,7 @@ test("proxy preflight route-change demotion log masks both origins (#1933/#255)"
     process.env.ACP_DUMP_REQ = "0";
     const captured: Captured[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const completion = (id: string, usage?: Record<string, number>) =>
         JSON.stringify({ id, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], ...(usage ? { usage } : {}) });
@@ -498,7 +498,7 @@ test("proxy error log: connection failure to non-public upstream leaks nothing (
     process.env.XDG_STATE_HOME = tmpRoot;
     const captured: Captured[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let proxy: http.Server | undefined;
     try {
@@ -572,7 +572,7 @@ test("mitm CONNECT tunnel failure: err.message host scrubbed from log (#255)", a
     process.env.XDG_DATA_HOME = path.join(tmpRoot, "data");
     const captured: Captured[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let proxy: http.Server | undefined;
     try {
@@ -646,7 +646,7 @@ test("ws upgrade rejection: host header scrubbed from log (#255)", async () => {
     process.env.XDG_STATE_HOME = tmpRoot;
     const captured: Captured[] = [];
     setLogCapture((level, msg) => captured.push({ level, msg }));
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let proxy: http.Server | undefined;
     try {

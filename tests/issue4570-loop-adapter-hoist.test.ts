@@ -27,7 +27,6 @@ function build(messages: AnthropicRequestBody["messages"]) {
     const adapter = createAnthropicAdapter(body as unknown as Record<string, unknown>);
     const out = adapter.buildRequest(
         anthropicToCore(body as unknown as AnthropicRequestBody).msgs,
-        "sys",
         body as unknown as Record<string, unknown>,
     );
     return out.messages as Array<{ role?: unknown; content?: unknown; output_config?: unknown }>;

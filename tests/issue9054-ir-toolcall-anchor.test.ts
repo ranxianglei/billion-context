@@ -18,6 +18,7 @@ import { pipePluginResponsesWithStrip } from "../src/plugin.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { registerEgressPending, type EgressPendingTurn } from "../src/server/egress-pending.ts";
 import { createSession, type Session } from "../src/session.ts";
 
@@ -75,7 +76,7 @@ const M = (id: string, text: string, role = "user"): M => ({ id, role, contentTy
 // view (see tests/egress-anchor-9036.test.ts).
 function prepareTurn(st: EgressOpLogStore, sid: string, conversation: EgressSourceMsg[], tailKey: string, nowMs: number): EgressPendingTurn {
     let handle: EgressPendingTurn | undefined;
-    recordEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation, systemText: "SYS", nowMs, deferTo: (batch) => { handle = registerEgressPending(sid, batch, tailKey); } });
+    recordEgressTurn(planEgressTurn({ store: st, sessionId: sid, prev: undefined, conversation, systemText: "SYS", nowMs, deferTo: (batch) => { handle = registerEgressPending(sid, batch, tailKey); } }));
     assert.ok(handle, "deferred turn must register a pending handle");
     return handle;
 }
@@ -147,7 +148,9 @@ function mixedTurn(): string[] {
 }
 
 function anchorDeltaFrame(raw: string): Record<string, unknown> | undefined {
-    return frames(raw).find((ev) => ev["type"] === "response.output_text.delta" && typeof ev["delta"] === "string" && (ev["delta"] as string).includes("bili-anchor"));
+    // #9470: the anchor rides a reasoning item — its delta event is
+    // response.reasoning_summary_text.delta, not output_text.delta.
+    return frames(raw).find((ev) => ev["type"] === "response.reasoning_summary_text.delta" && typeof ev["delta"] === "string" && (ev["delta"] as string).includes("bili-anchor"));
 }
 
 test("#9054: a tool-call-ending IR turn emits the wire anchor before the terminal", async () => {
@@ -166,7 +169,7 @@ test("#9054: a tool-call-ending IR turn emits the wire anchor before the termina
     const terminalIdx = fs2.findIndex((ev) => ev["type"] === "response.completed");
     assert.ok(terminalIdx >= 0, "terminal event present");
     const anchor = anchorDeltaFrame(raw);
-    assert.ok(anchor, "a tool-call turn MUST emit a wire anchor message item (#9054)");
+    assert.ok(anchor, "a tool-call turn MUST emit a wire anchor item (#9054)");
     const anchorIdx = fs2.indexOf(anchor);
     assert.ok(anchorIdx < terminalIdx, "the anchor rides BEFORE response.completed");
     assert.ok((anchor["output_index"] as number) > 0, "the anchor item takes a slot after the function_call item (index 0)");
@@ -300,7 +303,7 @@ test("#9054: a repeated response.completed emits the anchor exactly once (once-p
     const raw = out.join("");
     const fs2 = frames(raw);
     const completedCount = fs2.filter((ev) => ev["type"] === "response.completed").length;
-    const anchorFrames = fs2.filter((ev) => ev["type"] === "response.output_text.delta" && typeof ev["delta"] === "string" && (ev["delta"] as string).includes("bili-anchor"));
+    const anchorFrames = fs2.filter((ev) => ev["type"] === "response.reasoning_summary_text.delta" && typeof ev["delta"] === "string" && (ev["delta"] as string).includes("bili-anchor"));
     assert.equal(completedCount, 2, "both response.completed frames are processed — the loop does not stop at the first terminal");
     assert.equal(anchorFrames.length, 1, "the anchor is emitted EXACTLY once despite the repeated terminal (!replySaved guard)");
     const resRows = st.egressStateView(session.id).filter((r) => r.direction === "res");

@@ -206,7 +206,7 @@ withShadowMode("#3199 T1: shadow list adopts fresh rows without decoding; stale/
         state: stateWith([mkBlock("bu1", 2000, true, "Unrecorded topic")]),
     }), "utf8");
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetDiskCacheForTest();
 
     const list = await buildSessionList();

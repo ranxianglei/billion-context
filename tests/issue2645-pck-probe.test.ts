@@ -70,7 +70,7 @@ async function startHarness(strictModels?: Set<string>): Promise<Harness> {
     const upstreamPort = (upstream.address() as { port: number }).port;
 
     _resetSessionsForTest();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     _resetPckProbeForTest();
     const proxy: Server = await startServer({

@@ -78,7 +78,7 @@ function withLogCapture<T>(fn: () => T): { result: T; lines: string[] } {
 const ACP_INPUT_LINES = (lines: string[]): string[] => lines.filter((l) => l.includes("[acp-compress-input]"));
 
 test("#5161 external-mode history stays silent: N summary-less compress calls + one new compress logs zero [acp-compress-input] lines", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const ctx = makeCtx();
     seedTurn(ctx, [
         ["user", "early setup exchange"], ["assistant", "a".repeat(1000)],

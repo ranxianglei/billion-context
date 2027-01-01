@@ -126,6 +126,8 @@ KEEP_FLAG=""
 # lanes (release-gate-local reads the flag from argv, not env — forward it).
 TA_FLAG=""
 [ "${GATE_TURN_ALIGNED:-0}" = "1" ] && TA_FLAG="--turn-aligned"
+TS_FLAG=""
+[ "${GATE_TURN_STRATEGY:-0}" = "1" ] && TS_FLAG="--turn-strategy"
 set +e
 env \
   GATE_DSH_BIN=dsh GATE_PNPM_BIN=pnpm \
@@ -140,7 +142,7 @@ env \
   GATE_SKIP="$SKIP" \
   node "$REPO/scripts/release-gate-local.mjs" \
     --tarball "$TGZ" --base-dir "$SCRATCH" --with-update $KEEP_FLAG \
-    ${ABU_SKIP:+--skip "$ABU_SKIP"} ${TA_FLAG} \
+    ${ABU_SKIP:+--skip "$ABU_SKIP"} ${TA_FLAG} ${TS_FLAG} \
   2>&1 | tee "$WORK/gate-local.log"
 RC_GATE=${PIPESTATUS[0]}
 
@@ -179,7 +181,7 @@ else
   echo "plugin-lanes: using $PL"
   P_ENV=(TGZ="$TGZ" REPO="$REPO" WORKDIR="$WORK"
     MODEL1_BASE_URL="$MODEL1_BASE_URL" MODEL1_MODEL="$MODEL1_MODEL" MODEL1_API_KEY="$MODEL1_API_KEY"
-    GATE_AGENTS="${GATE_AGENTS:-dsh,pi,codex,opencode,claude}"
+    GATE_AGENTS="${GATE_AGENTS:-dsh,pi,codex,opencode,claude,compress-health}"
     GATE_TURN_TIMEOUT_MS="${GATE_TURN_TIMEOUT_MS:-300000}"
     GATE_OC2_BIN="${GATE_OC2_BIN:-}" GATE_OC1_BIN="${GATE_OC1_BIN:-}")
   if [ "$CONCURRENT" = "1" ]; then

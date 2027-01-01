@@ -22,11 +22,12 @@ import { log, closeLogger } from "../src/logger.ts";
 
 const SID = "127.0.0.1_weblogsview_testsid";
 const NOISE = "synthetic-untagged-noise-between-turns";
+const E2E_ERR = "synthetic-e2e-error-row";
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 interface LogViewResp {
     path?: string; total?: number; shown?: number; omitted?: number;
-    lines?: string[]; isMatch?: boolean[];
+    lines?: string[]; isMatch?: boolean[]; errFlags?: boolean[];
 }
 
 function okJson(): string {
@@ -53,7 +54,7 @@ test("e2e: session requests are log-tagged; /__bili/logs serves ctx + win views"
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-weblogs-"));
     const logFile = path.join(dir, "bili.log");
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,
@@ -98,13 +99,15 @@ test("e2e: session requests are log-tagged; /__bili/logs serves ctx + win views"
         // Untagged process-level noise BETWEEN the two turns — exactly the
         // kind of line the old substring filter would have dropped forever.
         log("warn", NOISE);
+        // One error row so the level filter has something to keep.
+        log("error", E2E_ERR);
 
         // Poll until both requests (and the noise line) are durable on disk.
         let txt = "";
         let deadline = Date.now() + 5000;
         for (;;) {
             txt = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
-            if (txt.includes(NOISE) && txt.includes(`[sess=${SID}]`)) break;
+            if (txt.includes(NOISE) && txt.includes(`[sess=${SID}]`) && txt.includes(E2E_ERR)) break;
             if (Date.now() > deadline) throw new Error("timeout waiting for tagged log lines:\n" + txt.slice(-1200));
             await sleep(50);
         }
@@ -144,6 +147,21 @@ test("e2e: session requests are log-tagged; /__bili/logs serves ctx + win views"
         for (let i = 0; i < dW.lines!.length; i++) {
             assert.equal(dW.isMatch![i], dW.lines![i].toLowerCase().includes(SID.toLowerCase()));
         }
+
+        // (e) level filter: only [error] rows, errFlags aligned; an unknown
+        //     level is ignored (raw tail); the filtered download matches the view.
+        const de = (await (await fetch(`${base}?level=error&lines=200`)).json()) as LogViewResp;
+        assert.ok(de.lines!.length >= 1, "expected the synthetic error row");
+        assert.ok(de.lines!.every((l) => l.includes("[error]")), "level=error leaked a non-error row");
+        assert.deepEqual(de.errFlags, de.lines!.map(() => true));
+        assert.equal(de.total, de.lines!.length);
+        const dbogus = (await (await fetch(`${base}?level=bogus&lines=200`)).json()) as LogViewResp;
+        assert.equal(dbogus.isMatch, undefined, "unknown level must be ignored (raw tail)");
+        const draw = await fetch(`${base}?raw=1&q=${encodeURIComponent(E2E_ERR)}&level=error&lines=200`);
+        assert.equal(draw.status, 200);
+        const drawTxt = await draw.text();
+        assert.ok(drawTxt.includes(E2E_ERR));
+        assert.ok(!drawTxt.includes(NOISE), "filtered download must not carry unfiltered rows");
 
         // (d) raw full download (all=1 bypasses the 2000 cap, ignores q-less filter only).
         const raw = await fetch(`${base}?raw=1&all=1`);

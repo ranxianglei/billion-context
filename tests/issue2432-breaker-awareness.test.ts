@@ -21,7 +21,7 @@ import { handleAcpStatus } from "../src/acp-status.ts";
 import { METADATA_DRIFT_ESCALATED } from "../src/fold-reconcile.ts";
 import { conflictEventsOf, formatConflictSection, recordConflict } from "../src/conflict-watch.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "summary ".repeat(20);
 

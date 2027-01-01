@@ -57,7 +57,7 @@ test("#5319 web half: GET /__bili/packs lists resolved packs with provenance", a
         if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
         rmrf(root);
     });
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const opts: ProxyOptions = {
         port: 0,

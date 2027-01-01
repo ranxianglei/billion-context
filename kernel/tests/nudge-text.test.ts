@@ -538,3 +538,39 @@ test("anthropic lane note adds no blank-line artifacts beyond the baseline", () 
     "the lane note is the final line, not a dangling separator",
   );
 });
+
+test("turn mode: turn-mode preamble renders when turnAligned is on (#9753)", () => {
+  // turnAligned ON → the TURN-MODE COMPRESSION preamble (task-flow / running-log
+  // guidance) appears right after HOW TO COMPRESS, in both gentle and emergency
+  // voices. This is the prompt half of the nudge ↔ TurnStrategy connection.
+  const gentle = renderNudgeText(
+    makeDecision({ contextUsage: 0.5, turnAligned: true }),
+  );
+  assert.ok(
+    gentle.text.includes("TURN-MODE COMPRESSION"),
+    "gentle turn-aligned nudge should carry the turn-mode preamble",
+  );
+  assert.ok(
+    gentle.text.includes("running log of one small task"),
+    "preamble should teach the task-flow (running log) framing",
+  );
+  const emergency = renderNudgeText(
+    makeDecision({
+      contextUsage: 0.99,
+      turnAligned: true,
+      breakdown: { emergencyOverride: 1 },
+    }),
+  );
+  assert.ok(
+    emergency.text.includes("TURN-MODE COMPRESSION"),
+    "emergency turn-aligned nudge should carry the turn-mode preamble",
+  );
+});
+
+test("turn mode: preamble absent when turnAligned is off (#9753)", () => {
+  const result = renderNudgeText(makeDecision({ contextUsage: 0.5 }));
+  assert.ok(
+    !result.text.includes("TURN-MODE COMPRESSION"),
+    "non-turn-aligned nudge must not carry the turn-mode preamble",
+  );
+});

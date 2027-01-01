@@ -129,7 +129,7 @@ async function postMessages(proxyPort: number, upstreamHost: string, sessionId: 
 }
 
 test("route passthrough: body forwarded verbatim (bili's prompt_cache_key stripped, #1403), response piped verbatim, kernel bypassed", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const capture = { url: "", body: "" };
@@ -162,7 +162,7 @@ test("route passthrough: body forwarded verbatim (bili's prompt_cache_key stripp
 });
 
 test("route passthrough: body WITHOUT prompt_cache_key stays byte-for-byte (#661)", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const capture = { url: "", body: "" };
@@ -193,7 +193,7 @@ test("route passthrough: body WITHOUT prompt_cache_key stays byte-for-byte (#661
 });
 
 test("control: same request WITHOUT a passthrough route goes through the kernel round-trip", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const capture = { url: "", body: "" };
@@ -224,7 +224,7 @@ test("control: same request WITHOUT a passthrough route goes through the kernel 
 });
 
 test("route passthrough: global passthrough=false still compresses OTHER routes", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const bypassCapture = { url: "", body: "" };

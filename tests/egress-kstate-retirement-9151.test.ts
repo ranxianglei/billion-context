@@ -62,7 +62,9 @@ test("constants round-trip: serialize -> session_ext JSON -> parse preserves eve
         sweptOrphanCallIds: ["call-1"],
     });
     const constants = serializeKstateConstants(state);
-    assert.equal(constants.nudge, "x");
+    // #9689: nudge moved OUT of the constants bundle — it rides its own
+    // session_ext key (kstate:nudge) written every turn, not kstate:constants.
+    assert.equal((constants as Record<string, unknown>).nudge, undefined, "nudge must NOT ride kstate:constants anymore (#9689)");
     assert.deepEqual(constants.stats, { folds: 3 });
     assert.equal(constants.terminalStreak, 2);
     assert.equal(constants.nextRuleId, 7);
@@ -78,8 +80,8 @@ test("constants round-trip: serialize -> session_ext JSON -> parse preserves eve
 });
 
 test("constants: a constant left undefined is omitted (only defined fields ride)", () => {
-    const constants = serializeKstateConstants(stateOf({ nudge: "x" }));
-    assert.deepEqual(constants, { nudge: "x" });
+    const constants = serializeKstateConstants(stateOf({ terminalStreak: 2 }));
+    assert.deepEqual(constants, { terminalStreak: 2 });
     assert.equal((constants as Record<string, unknown>).stats, undefined);
     assert.equal((constants as Record<string, unknown>).nextRuleId, undefined);
 });

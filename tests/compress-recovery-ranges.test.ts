@@ -15,7 +15,7 @@ function spanContains(start: string, end: string, n: number): boolean {
     return n >= Math.min(a, b) && n <= Math.max(a, b);
 }
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "The earlier synthetic work is complete; preserve its conclusions and the remaining recent messages.";
 

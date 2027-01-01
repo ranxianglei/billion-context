@@ -16,7 +16,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.js";
 // #1206: third-party compression plugin detection — scanner fixtures, cache,
 // header sniffing, and the session conflict ledger.
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 function tmp(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

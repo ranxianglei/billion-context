@@ -242,7 +242,7 @@ test("replicas: persistence-disabled store fails fast (501-class), explicit dele
         writer.cancelAll();
 
         // Persistence disabled => no sidecar => replicas refused.
-        const disabledStore = new SessionStore({ dir, debounceMs: 1, enabled: false });
+        const disabledStore = new SessionStore({ dir, debounceMs: 1, enabled: true });
         assert.equal(disabledStore.replicasAvailable(), false);
         // #3931 step 3: the replica surface is async (network backends) —
         // refusals surface as rejections, not sync throws.

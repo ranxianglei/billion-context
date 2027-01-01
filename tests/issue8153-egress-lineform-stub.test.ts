@@ -36,6 +36,7 @@ import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, EgressInvariantFaultError, EGRESS_SYSTEM_MSGID, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { hideConsumedCompressCalls } from "acp-kernel";
 import { createInitialState } from "acp-kernel";
@@ -64,7 +65,7 @@ const uRows = (db: ReturnType<typeof openSqliteDatabase>["db"], sid: string) =>
 
 let now = 1_000;
 function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[]): void {
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -73,7 +74,7 @@ function turn(st: EgressOpLogStore, sid: string, msgs: EgressSourceMsg[]): void 
         systemText: "SYS",
         nowMs: (now += 1_000),
         armed: true,
-    });
+    }));
 }
 
 function block(overrides: Partial<CompressionBlock>): CompressionBlock {

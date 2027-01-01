@@ -23,6 +23,12 @@ import { CALIBRATION_PROVENANCE_TEXT_ONLY, normalizeUpstreamOrigin } from "./uti
 import { toolFail, toolOk, type ProxyToolResult } from "./proxy-tool-result.js";
 import { cacheLedgerLinesMax } from "./knobs.js";
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
+import { emitProxyState } from "./proxy-state.js";
+
+// #9413: warn-once per session for last-resort emit failures (the settlement
+// guard in settleUsageReport); bounded with clear-on-full, the same
+// discipline as the storage-side warn-once.
+const proxyEmitWarned = new Set<string>();
 
 // Render window for handleAcpCache's detail:"full" text view (#1489). The
 // ledger itself is unbounded — this only bounds how many lines the text
@@ -2272,6 +2278,22 @@ export function settleUsageReport(
             const stats = usageStatsJson(led);
             if (stats !== null && usageStatsSink) {
                 try { usageStatsSink(session.id, stats); } catch { /* the stream is truth — the stats row degrades, never the request */ }
+            }
+        }
+        // #9413: this settlement just refreshed the usage anchor (and any
+        // self-heal transition rides along) — snapshot the proxy-owned state
+        // for restart survival. Same degradation class as the stats row:
+        // the live session is truth, the derived snapshot never gates the
+        // request.
+        try { emitProxyState(session); } catch (err) {
+            // #9413: last-resort guard — a throw from the seam or the sink
+            // closure (a future refactor) must never break the settlement,
+            // but must not vanish either: warn once per session, keyed apart
+            // from the storage-side warn-once so the two never double-fire.
+            if (!proxyEmitWarned.has(session.id)) {
+                if (proxyEmitWarned.size >= 4096) proxyEmitWarned.clear();
+                proxyEmitWarned.add(session.id);
+                loggerLog("warn", `[${session.id}] proxy-state emit failed (${err instanceof Error ? err.message : String(err)}) — the live session keeps the truth; the snapshot row degrades until a successful settle (#9413)`);
             }
         }
         emitUsageEvents(session, usageEvents);

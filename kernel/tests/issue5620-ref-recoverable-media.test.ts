@@ -415,7 +415,6 @@ test("legacy BLOCKED ref on ref-based media migrates to a fresh number (#5620)",
   const res = assignRefs(messages, {
     existing: state.messageRefs,
     nextIndex: 3,
-    isProtected: hasUnrecoverableMediaPayload,
   });
   assert.equal(res.map.byRaw["refimg"], "m00003", "fresh number — never a reuse");
 });

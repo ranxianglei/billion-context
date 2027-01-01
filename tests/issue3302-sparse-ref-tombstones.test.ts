@@ -9,7 +9,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { storeUnpromptedGate } from "../src/unprompted-gate.ts";
 import { recordProbeFailures } from "../src/loop/core.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "Synthetic fold summary; keep the remaining recent messages.";
 

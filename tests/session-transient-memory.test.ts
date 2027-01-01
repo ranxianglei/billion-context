@@ -55,7 +55,7 @@ test("#2920 派生缓存不落盘，淘汰后不能重新挂上工具快照", as
     } finally {
         await store.flushAll();
         _resetSessionsForTest(256);
-        _setStoreForTest(new SessionStore({ dir, enabled: false }));
+        _setStoreForTest(new SessionStore({ dir, enabled: true }));
         rmSync(dir, { recursive: true, force: true });
     }
 });
@@ -107,7 +107,7 @@ test("#2920 删除会话立即释放插件原文，无需等待下一次模型�
         import { rememberPluginMessages } from './src/plugin.ts';
         import { SessionStore, _setStoreForTest } from './src/persist.ts';
         _resetSessionsForTest(256);
-        _setStoreForTest(new SessionStore({ dir: process.env.XDG_STATE_HOME, enabled: false }));
+        _setStoreForTest(new SessionStore({ dir: process.env.XDG_STATE_HOME, enabled: true }));
         const collect = () => { for (let i = 0; i < 5; i++) global.gc(); const m = process.memoryUsage(); return m.heapUsed + m.external; };
         const baseline = collect();
         function retain(i) {

@@ -55,7 +55,7 @@ async function harness(opts: { dumpDir?: string; injectTool: boolean }): Promise
     _resetSessionsForTest();
     _resetPluginStateForTest();
     resetToolRingForTest();
-    const store = new SessionStore({ dir: join(root, "sessions"), enabled: false });
+    const store = new SessionStore({ dir: join(root, "sessions"), enabled: true });
     _setStoreForTest(store);
     _setForTest({});
     const upstream = http.createServer((req, res) => {

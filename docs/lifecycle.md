@@ -21,7 +21,7 @@
 |------|------|----------|----------|--------------------|
 | `BILI_ANTHROPIC_THREADS_INJECT` | #2888（未合入 master 的开放 PR，分支 `2026-10-12_claude-global-scope-narrow-gate`） | #2884 CC 全局作用域直通 bug 的临时盖子：threads lane 默认逐字节直通；`=1` 才启用完整注入 | #2926 S5：真实 CC 主会话抓包证明注入后上游 200 + SQLite 统一 rebuild-fold 落地 | 未落 master（PR #2888 open）；生命周期跟踪于 #2926 |
 | `BILI_STREAM_STALL_MS` | #1706 时代的流停滞检测 | #1706 事故（陈年 400ms 误报）后由 #1714 退役；现在只读它来发一条警告（src/server.ts:594） | 已无生产意义——连警告读一起删 | 已退役（只读告警）；整体移除候选 |
-| `BILI_STABLE_SYSTEM_ANCHOR` | #1085（稳定 head-system 锚点，前缀缓存保留） | #9229 移除（flow table 的 system 行成为出站系统渲染的唯一权威）；现在只读它来发一条一次性警告（src/config.ts:1742） | 已无生产意义——连警告读一起删 | 已退役（只读告警）；整体移除候选 |
+| `BILI_STABLE_SYSTEM_ANCHOR` | #1085（稳定 head-system 锚点，前缀缓存保留） | #9229 移除（state 视图的 system 行（rid 0）成为出站系统渲染的唯一来源（#9229 从 flow 播种））；现在只读它来发一条一次性警告（src/config.ts:1742） | 已无生产意义——连警告读一起删 | 已退役（只读告警）；整体移除候选 |
 | `BILI_SESSION_WARM_MAX` | #2803 bounded startup | 限制 boot 时预热会话数（master 当前默认 8，src/knobs.ts:230） | 在途 PR #3194 把默认翻成 0 → 本变量退化为纯 opt-back；合入后观察 dogfood 数据再决定去留 | 在用（master 默认 8）；决策等 #3194 合入后的数据 |
 | `BILI_STORAGE_UNIFIED` | #2671 存储统一重建 | dry-run 转正开关 legacy/shadow/full（当前默认 shadow，JSON 仍是唯一事实源） | shadow 跑稳后转正拍板（full 成为默认）；届时一并决定「legacy 显式值还要不要支持」 | 在用（默认 shadow）；未转正 |
 | `BILI_STORAGE_JSON_WRITER` | #2960 Phase 3 | full 模式下的 JSON writer 关闭开关（回滚通路；仅 full 模式生效，默认 on） | 与 storage.unified 转正绑定：unified 定案后退役 | 在用（仅 full 生效） |
@@ -60,6 +60,7 @@
 | `BILI_PF_RENDER_WINDOW` / `BILI_PF_RENDER_AUDIT_EVERY` | #5664 v6 render-snapshot plane | 实验性渲染快照车道可调项（默认 OFF，嵌套于 watermarkV6MsgId cohort）：W = 稳态轮回放的冻结核数（默认 8）；N = 计划全量审计节奏（默认 8）；读点 src/server/fastpath-v6-render.ts:50-60 | render 平面转正（rollout 100% 且审计计数归稳）后移 §2 常设面，或随车道退役删除 | opt-in（默认 OFF；仅由显式 rollout 开启） |
 | `BILI_PREFLIGHT_EMERGENCY_DIGEST` | PR #7549 | #2383 emergency digest regime（超窗 >19.2× 的确定性摘要折叠 = 模型可见的硬截断）默认关（owner decision 2026-11-22）；`=1` 或 file `network.emergencyDigest: true` 恢复旧行为（读点 src/knobs.ts preflightEmergencyDigestEnabled） | default-off dogfood 站稳后随 regime 一起退役（或转 §2 常设） | 默认 off（opt-in 恢复） |
 | `BILI_IDENTITY_HARVEST` | #5825 / PR #5842 | 身份信道采集 kill/scope 开关（src/identity-harvest.ts）：缺省=OFF（接线以惰性状态出厂）；`1`/`all`=全部已登记来源；逗号列表=按 roster 名圈定；须与 rollout `pluginLaneServerHistory` 及仅回环来源同时放行才生效 | harvest 车道（claude-code/codebuddy/mcode）站稳后按 #2028 模式退役 env（转 file 键）或移 §2 | opt-in（默认 off；rollout 0% 起灰度） |
+| `BILI_PLUGIN_COMPRESSION_PROXY` | #9882 | 插件宿主（opencode/dsh/pi/omp）压缩通道统一：默认 ON——每请求盖 `x-bili-plugin-compression: proxy`，compress/decompress/search 由代理服务端（wire loop）执行，宿主停止本地注册工具集（一套工具，不再双套）；env > config `rollout.features.pluginCompressionProxy` > 默认 ON（读点 src/knobs.ts pluginCompressionProxyEnabled）；manifest 仅在 `compress.injectTool` 开启时宣告通道（review F1），关闭时宿主自动回本地注册 | 通道经真实流量验证稳定后转 §2 常设面；eg-on 轮内压缩 fold/deferred-save CAS 缺陷另立 #9886 跟踪（其修复前通道在 eg-on 轮内压缩会触发重放 500） | 默认 ON（`=0`/`false` 回退 legacy 本地注册） |
 
 ## 2. 常设面全量登记表（src/ 实际读取的其余 BILI_* 环境变量）
 

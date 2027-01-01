@@ -200,7 +200,7 @@ test("zombie reap (#2695): decompress on a reaped block names the reap reason, n
     // so core.decompress() misses — the preCompactionArchive entry the reap
     // writes must surface as an honest failure. "[Block bN not found]" would
     // tell the model a ref it legitimately cited never existed.
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const session = makeSession();
     const ids = ["c1", "c2", "c3", "c4", "c5"];
     session.state.blocks.push({ active: true, blockId: "bReap", effectiveMessageIds: ids, createdAt: 1, compressedTokens: 4000, summary: "reapable summary".repeat(40) } as never);

@@ -1,6 +1,22 @@
+// #9484: the tag-echo machine is disarmed by default under the egress plane
+// (eg mode — the server holds exact message identities there, so the
+// shape-guessing strip is retired behind a switch). This file pins the
+// machine's ARMED behavior: declare the armed environment explicitly
+// (switch on; the plane stays at its default).
+process.env.BILI_ROLLOUT_TAG_ECHO_IN_EGRESS = "1";
+// #9558: the egress plane is DEFAULT-ON (2026-12-09 owner ruling) and #9434
+// refuses a turn with no op-log backend (rule 0: no silent degradation). The
+// old `SessionStore({ enabled: false })` harness therefore 500s every request
+// before the strip pipe ever runs. Migrate to the eg-on harness shape used by
+// tests/issue8932-plugin-res-acp-e2e.test.ts: a real hermetic store so the
+// plane has its backend, and declare the plane explicitly (same as #8932).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
 import assert from "node:assert";
 import http from "node:http";
 import { once } from "node:events";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 
@@ -12,6 +28,8 @@ import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { activeThrottleHolds, _resetUpstreamThrottleForTest } from "../src/upstream-throttle.ts";
+import { LEADING_ACP_TAG_RE } from "../src/storage/egress-view.ts";
+import { ANCHOR_TAG_STRIP_RE } from "../src/server/egress-anchor.ts";
 
 // Render-tag pieces are assembled from hex escapes so no literal tag sequence
 // appears in this file's source.
@@ -21,12 +39,30 @@ const TAG = (id: string, tokens = 177) => `${LT}acp dir="req" tokens="${tokens}"
 const OPEN_MARK = `${LT}acp `;
 const CLOSE_MARK = `${LT}/acp${GT}`;
 
+// #9558: the egress plane stamps every booked reply with two INTENTIONAL
+// artifacts — a res citation tag prepended to the first text (#8920: the client
+// reads each message's rid off the wire) and a wire anchor on the reasoning
+// channel (#9036/#9470: the incremental probe's fork point). Per the owner's
+// ruling both ride verbatim and the HOST strips them at render time. These tests
+// pin the TAG-ECHO behavior (echoed req tags stripped, prose intact), so
+// simulate that host strip at each assertion point — the same pattern
+// tests/issue8932-plugin-res-acp-e2e.test.ts uses. A no-op when a reply is not
+// stamped (e.g. a side request), so it is safe on every lane.
+function hostVisible(s: string): string {
+    return s.replace(LEADING_ACP_TAG_RE, "").replace(ANCHOR_TAG_STRIP_RE, "");
+}
+
 interface Harness {
     proxyPort: number;
     upstreamPort: number;
     hits(): number;
     close(): Promise<void>;
 }
+
+// #9558: one hermetic data root for the whole file. The egress plane is
+// default-ON and #9434 refuses a turn with no op-log backend, so the store
+// must be a REAL enabled SessionStore (same shape as the #8932 harness).
+const harnessDir = mkdtempSync(join(tmpdir(), "bili-9558-tagstrip-"));
 
 function anthropicSse(event: string, data: unknown): string {
     return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -58,7 +94,7 @@ async function startHarness(
     return (async () => {
         await once(upstream, "listening");
         const upstreamPort = (upstream.address() as AddressInfo).port;
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ dir: join(harnessDir, "sessions"), enabled: true, debounceMs: 15 }));
         setRegistryForTest({});
         const proxy = await startServer({
             port: 0,
@@ -162,16 +198,17 @@ test("#460: non-injected anthropic SSE — echoed render tags stripped, prose in
         assert.equal(resp.status, 200);
         let raw = "";
         for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
-        assert.equal(raw.includes(OPEN_MARK), false, "client stream leaked a render open tag");
-        assert.equal(raw.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
-        assert.ok(cleanAnthropicText(raw).endsWith("好的，总结如下 另外 5 « 6 成立完毕"), `unexpected client text: ${JSON.stringify(cleanAnthropicText(raw))}`);
+        const clientText = hostVisible(cleanAnthropicText(raw));
+        assert.equal(clientText.includes(OPEN_MARK), false, "client stream leaked a render open tag");
+        assert.equal(clientText.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
+        assert.ok(clientText.endsWith("好的，总结如下 另外 5 « 6 成立完毕"), `unexpected client text: ${JSON.stringify(clientText)}`);
         assert.ok(raw.includes("message_stop"), "terminal event missing");
     } finally {
         await h.close();
     }
 });
 
-test("#460: non-injected anthropic SSE without tags — byte-identical passthrough", async () => {
+test("#460: non-injected anthropic SSE without tags — content preserved through the egress plane (stamps stripped at render)", async () => {
     const script = [
         anthropicSse("message_start", { type: "message_start", message: { id: "msg_ninj_2", role: "assistant", usage: { input_tokens: 20 } } }),
         anthropicSse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
@@ -191,7 +228,13 @@ test("#460: non-injected anthropic SSE without tags — byte-identical passthrou
         assert.equal(resp.status, 200);
         let raw = "";
         for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
-        assert.equal(raw, script.join(""), "tag-free stream must pass through byte-identical");
+        // #9558: byte-identity is no longer the contract — the egress plane stamps
+        // every booked reply (citation #8920 + anchor #9036/#9470), and the host
+        // strips both at render. What this test guards is that the tag-echo pipe
+        // does NOT corrupt a tag-free stream, so assert the client-visible content
+        // survives intact after the host strip.
+        assert.equal(hostVisible(cleanAnthropicText(raw)), "plain prose", "tag-free content must survive the egress plane unmodified");
+        assert.ok(raw.includes("message_stop"), "terminal event missing");
     } finally {
         await h.close();
     }
@@ -280,16 +323,17 @@ test("#460 residual: native Responses compaction (resetAfterSuccess) SSE — ech
         assert.equal(resp.status, 200, "native compact request must still forward to upstream");
         let raw = "";
         for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
-        assert.equal(raw.includes(OPEN_MARK), false, "client stream leaked a render open tag");
-        assert.equal(raw.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
-        assert.equal(cleanResponsesDeltaText(raw), "压缩前 后 5 « 6 成立", `unexpected client text: ${JSON.stringify(cleanResponsesDeltaText(raw))}`);
+        const clientText = hostVisible(cleanResponsesDeltaText(raw));
+        assert.equal(clientText.includes(OPEN_MARK), false, "client stream leaked a render open tag");
+        assert.equal(clientText.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
+        assert.equal(clientText, "压缩前 后 5 « 6 成立", `unexpected client text: ${JSON.stringify(clientText)}`);
         assert.ok(raw.includes("response.completed"), "terminal event missing");
     } finally {
         await h.close();
     }
 });
 
-test("#460 residual: tag-free Responses compaction SSE — byte-identical passthrough", async () => {
+test("#460 residual: tag-free Responses compaction SSE — content preserved through the egress plane (stamps stripped at render)", async () => {
     const h = await startHarness({ injectTool: true, injectNudge: true }, [cleanResponsesScript()], false);
     try {
         const resp = await fetch(`http://127.0.0.1:${h.proxyPort}/bili/http://127.0.0.1:${h.upstreamPort}/v1/responses`, {
@@ -300,7 +344,11 @@ test("#460 residual: tag-free Responses compaction SSE — byte-identical passth
         assert.equal(resp.status, 200);
         let raw = "";
         for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
-        assert.equal(raw, cleanResponsesScript().join(""), "tag-free compact stream must pass through byte-identical");
+        // #9558: byte-identity is no longer the contract — the egress plane stamps
+        // every booked reply; the host strips the stamps at render. Assert the
+        // client-visible content survives the tag-echo pipe intact.
+        assert.equal(hostVisible(cleanResponsesDeltaText(raw)), "plain prose 5 < 6 holds", "tag-free compact content must survive the egress plane unmodified");
+        assert.ok(raw.includes("response.completed"), "terminal event missing");
     } finally {
         await h.close();
     }
@@ -345,13 +393,14 @@ test("#460 residual: non-injected NON-STREAMING responses JSON — echoed render
         assert.equal(resp.status, 200);
         let bodyText = "";
         for await (const chunk of resp.body!) bodyText += Buffer.from(chunk).toString("utf8");
-        assert.equal(bodyText.includes(OPEN_MARK), false, "client body leaked a render open tag");
         let text: string | undefined;
         try {
             const parsed = JSON.parse(bodyText) as { output?: Array<{ content?: Array<{ text: string }> }> };
             text = parsed.output?.[0]?.content?.[0]?.text;
         } catch {}
-        assert.equal(text, "title: summary ok", `unexpected body: ${JSON.stringify(bodyText)}`);
+        const clientText = hostVisible(text ?? "");
+        assert.equal(clientText.includes(OPEN_MARK), false, "client body leaked a render open tag");
+        assert.equal(clientText, "title: summary ok", `unexpected body: ${JSON.stringify(bodyText)}`);
     } finally {
         await h.close();
     }
@@ -398,9 +447,10 @@ test("#468: openai SSE with the render OPEN tag split across chunks — stripped
         assert.equal(resp.status, 200);
         let raw = "";
         for await (const chunk of resp.body!) raw += Buffer.from(chunk).toString("utf8");
-        assert.equal(raw.includes(OPEN_MARK), false, "client stream leaked a render open tag");
-        assert.equal(raw.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
-        assert.equal(cleanOpenAiContent(raw), "title: summary ok", `unexpected content: ${JSON.stringify(cleanOpenAiContent(raw))}`);
+        const clientText = hostVisible(cleanOpenAiContent(raw));
+        assert.equal(clientText.includes(OPEN_MARK), false, "client stream leaked a render open tag");
+        assert.equal(clientText.includes(CLOSE_MARK), false, "client stream leaked a render close tag");
+        assert.equal(clientText, "title: summary ok", `unexpected content: ${JSON.stringify(clientText)}`);
         assert.ok(raw.includes("[DONE]"), "[DONE] missing");
     } finally {
         await h.close();
@@ -428,8 +478,9 @@ test("#475 G3: fake-completion buffering + streaming request answered with JSON 
         let bodyText = "";
         for await (const chunk of resp.body!) bodyText += Buffer.from(chunk).toString("utf8");
         const parsed = JSON.parse(bodyText) as { choices?: Array<{ message?: { content?: string } }> };
-        assert.equal(parsed.choices?.[0]?.message?.content, "title: summary ok", `unexpected body: ${JSON.stringify(bodyText)}`);
-        assert.equal(bodyText.includes(OPEN_MARK), false, "client body leaked a render open tag");
+        const clientText = hostVisible(parsed.choices?.[0]?.message?.content ?? "");
+        assert.equal(clientText, "title: summary ok", `unexpected body: ${JSON.stringify(bodyText)}`);
+        assert.equal(clientText.includes(OPEN_MARK), false, "client body leaked a render open tag");
     } finally {
         delete process.env.BILI_FAKE_COMPLETION_RETRIES;
         await h.close();

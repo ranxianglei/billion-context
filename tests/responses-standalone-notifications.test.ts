@@ -21,7 +21,7 @@ test("WC-027 distinguishes an absent notification ID from an invalid empty ID", 
 
 for (const pluginMode of [false, true]) {
     test(`#8003: truncated notifications reach a strict upstream without call_id (plugin=${pluginMode})`, async () => {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         _resetSessionsForTest();
         setRegistryForTest({});
         const forwarded: Array<Record<string, unknown>> = [];

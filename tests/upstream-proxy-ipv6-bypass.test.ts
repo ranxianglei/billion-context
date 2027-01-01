@@ -61,7 +61,7 @@ test("DNS suffixes, IPv4 addresses, wildcard modes, and malformed tokens retain 
 });
 
 test("auto proxy mode reaches the real IPv6 upstream without sending CONNECT for an equivalent NO_PROXY literal", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let received = "";
     const upstream = http.createServer((req, res) => {

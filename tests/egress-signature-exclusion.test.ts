@@ -47,7 +47,7 @@ test("raw-body meters exclude thinking/reasoning cryptographic signatures", () =
 });
 
 test("e2e: signed thinking payloads under window are not 413'd by egress window fuse", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = http.createServer((req, res) => {
         req.resume();

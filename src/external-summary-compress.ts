@@ -163,12 +163,15 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
         const guard = plan.stats.attempts > 0 ? recordExternalSummaryFailure(ctx, parsed.ranges, advice) : "";
         return compressResult(`[Compression FAILED: all configured external summary candidates failed or exceeded their budget. Nothing compressed; do not retry unchanged configuration — ${advice}] [${describeExternalSummaryFailure(batch)}]${guard}`, "refused", 0);
     }
-    const applied = applyRanges({ ...parsed, ranges: successful }, ctx);
-    // Client call arguments carry only an optional hint, never the generated summary.
-    // In-place refolds retain their old call id in the kernel; keep their anchor too.
-    for (const block of ctx.session.state.blocks) {
-        if (before.get(block.blockId)?.restoredInline && !block.restoredInline) block.compressCallId = newExternalCallId();
-    }
+    // #9740 (review 3A MINOR-1): this is the only applyRanges entry that folds
+    // REAL external summaries — withOptionalSummaries replaced the args' summary
+    // with the "External summary requested." placeholder, and the real text lands
+    // only on the blocks under a synthetic newExternalCallId() that #4311's
+    // exemption can never match (the model's call row carries a different id). So
+    // a booked carrier is this summary's ONLY wire record, not a double-record:
+    // clear the plugin-channel flag here. The no-plan entry above keeps it — there
+    // the model's own summary is in the args and a carrier WOULD double-record.
+    const applied = applyRanges({ ...parsed, ranges: successful }, { ...ctx, skipCarrierBooking: undefined });
     if (successful.length < parsed.ranges.length && (applied.blocksCreated ?? 0) > 0) return {
         ...applied, outcome: "partial", text: `${applied.text}\n[External summary: ${parsed.ranges.length - successful.length} selected range(s) were not compressed.]`,
     };

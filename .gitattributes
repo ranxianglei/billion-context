@@ -24,3 +24,8 @@ tests/fixtures/vertex-anthropic/* text eol=lf
 # default autocrlf=true rewrote whole files to CRLF on commit (a +18-line docs
 # PR landed as +1509/-1489). Pin LF so Windows-side edits stay line-accurate.
 docs/**/*.md text eol=lf
+
+# #9591 byte-exact hash freeze: the egress dup-write regions are pinned by
+# sha256 over exact bytes; a CRLF checkout changes every line ending and
+# false-reds the guard + its tests on windows runners (same class as #3484).
+src/storage/egress-record.ts text eol=lf

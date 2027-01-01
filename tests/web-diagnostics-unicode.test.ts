@@ -36,7 +36,7 @@ async function withFixture(fn: (fixture: Fixture) => Promise<void>): Promise<voi
     process.env.XDG_CACHE_HOME = path.join(root, "cache");
     writeFileSync(config, "{}");
     writeFileSync(log, "");
-    const store = new SessionStore({ enabled: false });
+    const store = new SessionStore({ enabled: true });
     _setStoreForTest(store);
     _resetSessionsForTest();
     _resetClientUaRegistryForTest();

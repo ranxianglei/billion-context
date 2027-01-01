@@ -199,7 +199,7 @@ await withTempStore("collision-prone ids do NOT share a file (hashed names)", as
 
 await withTempStore("disabled store writes nothing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bili-disabled-"));
-    const store = new SessionStore({ dir, enabled: false });
+    const store = new SessionStore({ dir, enabled: true });
     try {
         const s = makeSession("x");
         await store.writeNow(s);

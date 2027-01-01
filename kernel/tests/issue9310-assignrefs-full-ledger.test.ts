@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
-import { computeProtectedSetSnapshot } from "../src/protected.js";
 import type { CoreMessage } from "../src/types.js";
 
 // #9310: in the incremental pass the ref map must cover the SAME array the
@@ -44,7 +43,6 @@ describe("#9310 incremental ref assignment covers the full ledger", () => {
     const inc = core.processTurnIncremental({
       messages: tail,
       ledgerView: view,
-      protectedSnapshot: computeProtectedSetSnapshot(view, cfg),
       state: createInitialState(),
       config: cfg,
       tokenCount: 100,
@@ -78,7 +76,6 @@ describe("#9310 incremental ref assignment covers the full ledger", () => {
     const inc = core.processTurnIncremental({
       messages: tail,
       ledgerView: view,
-      protectedSnapshot: computeProtectedSetSnapshot(view, cfg),
       state: createInitialState(),
       config: cfg,
       tokenCount: 1800,
@@ -114,7 +111,6 @@ describe("#9310 incremental ref assignment covers the full ledger", () => {
     const first = core.processTurnIncremental({
       messages: tail,
       ledgerView: view,
-      protectedSnapshot: computeProtectedSetSnapshot(view, cfg),
       state: createInitialState(),
       config: cfg,
       tokenCount: 100,
@@ -123,7 +119,6 @@ describe("#9310 incremental ref assignment covers the full ledger", () => {
     const second = core.processTurnIncremental({
       messages: tail,
       ledgerView: view,
-      protectedSnapshot: computeProtectedSetSnapshot(view, cfg),
       state: first.state,
       config: cfg,
       tokenCount: 100,
@@ -174,7 +169,6 @@ describe("#9310 incremental ref assignment covers the full ledger", () => {
     const inc = core.processTurnIncremental({
       messages: tail,
       ledgerView: view,
-      protectedSnapshot: computeProtectedSetSnapshot(view, cfg),
       state,
       config: cfg,
       tokenCount: 100,
@@ -206,7 +200,6 @@ describe("#9310 incremental ref assignment covers the full ledger", () => {
     const inc = core.processTurnIncremental({
       messages: tail,
       ledgerView: view,
-      protectedSnapshot: computeProtectedSetSnapshot(view, cfg),
       state: createInitialState(),
       config: cfg,
       tokenCount: 100,

@@ -174,7 +174,7 @@ async function runCase(opts: { inputTokens: number | null; sessionId?: string; t
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     _resetSessionsForTest();
     setRegistryForTest({});
     const proxy = await startServer({

@@ -43,6 +43,7 @@ import { orphanContents, resolveStorageMode, UnifiedShadow, hadIntegrityQuickChe
 import { noteColdLoad } from "./attach-heartbeat.js";
 import { resolveBackendName } from "./storage/backend.js";
 import { EgressFullTableLoadError } from "./storage/egress-state.js";
+import type { ProxyStateValue } from "./storage/proxy-state.js";
 import { toLegacyLike, type LegacySessionLike } from "./storage/ingest.js";
 import { sha256Hex, type CheckpointRow, type MessageRefContentRow, type MessageIdContentRow } from "./storage/store.js";
 import { CALIBRATION_PROVENANCE_TEXT_ONLY, type WireProtocol } from "./util.js";
@@ -1839,8 +1840,15 @@ export class SessionStore {
         // arrivals keep minting counter refs until alignment (fresh numbers,
         // no collision), exactly like pre-alignment master. Envelope-only
         // loads (no rows) skip honestly via the guard inside.
-        this.logColdLoad(id, "unified store", session, record.savedAt);
-        return this.withEgressUsageReplay(session);
+        // #9413: restore the proxy state BEFORE the cold-load log so the
+        // logged baseline is the restored one — the eg sessions row never
+        // carried the anchor (identity-only ruling), so logging first read
+        // "baseline 0 tok" on every restart while the snapshot row held the
+        // truth. logColdLoad is read-only (plus the heartbeat note), so the
+        // reorder is safe.
+        const restored = this.withEgressUsageReplay(session);
+        this.logColdLoad(id, "unified store", restored, record.savedAt);
+        return restored;
     }
 
     /** Egress usage plane (8th egress table): a cold-loaded egress-on
@@ -1854,6 +1862,11 @@ export class SessionStore {
      *  warn — the load never fails on analytics. */
     private withEgressUsageReplay(session: Session): Session {
         if (session.metadata?.["egressAuthority"] !== true) return session;
+        // #9413: restore the proxy-owned state (usage anchor + self-heal
+        // record) BEFORE the ledger guard — the anchor is needed even when
+        // the ledger replays non-empty (the envelope-ledger-wins case), and
+        // the frozen eg sessions row never carried either field.
+        this.restoreProxyState(session);
         if (!cacheLedgerIsEmpty(session)) return session;
         const st = this.egressOpLogStore();
         if (!st) return session;
@@ -1876,6 +1889,44 @@ export class SessionStore {
             this.log("warn", `[persist] egress usage replay failed for ${session.id} (${err instanceof Error ? err.message : String(err)}) — serving an empty ledger; new samples book fresh from this load`);
         }
         return session;
+    }
+
+    /** #9413: cold-load restore of the proxy-owned state from the
+     *  session_ext "bili:state" snapshot row (storage/proxy-state.ts). The
+     *  eg plane freezes the sessions row (identity-only ruling), so the
+     *  usage anchor and the self-heal record never reach disk through the
+     *  normal path — every restart cold-loaded a zero anchor (nudges graded
+     *  against 0 until the first usage report landed) and re-accumulated
+     *  the suppression window from scratch (#9413 incident: 8 generations).
+     *  Restore rules: the snapshot only fills what is MISSING (a live anchor
+     *  / a live self-heal record wins); a damaged row degrades to "no
+     *  restore" with a warn — the next settle rewrites it. */
+    private restoreProxyState(session: Session): void {
+        const st = this.egressOpLogStore();
+        if (!st) return;
+        let stored: ProxyStateValue | null;
+        try {
+            stored = st.readProxyState(session.id);
+        } catch (err) {
+            this.log("warn", `[persist] proxy-state row for ${session.id} unreadable (${err instanceof Error ? err.message : String(err)}) — starting without a restored anchor; the next settle rewrites the row (#9413)`);
+            return;
+        }
+        if (stored === null) return;
+        const restored: string[] = [];
+        if (stored.anchor !== undefined && session.stats.lastInputTokensSource === undefined && session.stats.lastInputTokens === 0) {
+            session.stats.lastInputTokens = stored.anchor.tok;
+            session.stats.lastInputTokensSource = stored.anchor.src;
+            restored.push(`anchor ${stored.anchor.tok} tok (${stored.anchor.src})`);
+        }
+        if (stored.selfHeal !== undefined && session.metadata["selfHeal"] === undefined) {
+            // Keep the original `since` — the #3004 wall-clock cap measures
+            // across generations, not per generation.
+            session.metadata["selfHeal"] = { ...stored.selfHeal };
+            restored.push(`selfHeal ${stored.selfHeal.action} (since ${new Date(stored.selfHeal.since).toISOString()})`);
+        }
+        if (restored.length > 0) {
+            this.log("info", `[persist] restored proxy state for ${session.id}: ${restored.join(", ")} (#9413)`);
+        }
     }
 
     /** #4316 PR3/3 (timing changed by #5608-D): one-time ref/ledger
@@ -2613,6 +2664,34 @@ export class SessionStore {
         }
     }
 
+    /** #sessions-list-perf: the SQL-paged web list's filter projection — egress-plane
+     *  instances ONLY (legacy-table instances keep the full-rebuild path),
+     *  authoritative baseline only. null → caller falls back. */
+    webListProbes(): import("./storage/store.js").WebListProbeRow[] | null {
+        if (this.webSummaryBaseline() !== "authoritative") return null;
+        const shadow = this.shadow;
+        if (!shadow) return null;
+        if (shadow.hasLegacyTables()) return null;
+        try {
+            return shadow.webListProbes();
+        } catch (e) {
+            loggerLog("warn", "[persist] webListProbes: " + String(e) + " — falling back to the full rebuild");
+            return null;
+        }
+    }
+
+    /** #sessions-list-perf: full rows by id — the paged list's ONE visible-page fetch. */
+    webSummaryRowsByIds(ids: readonly string[]): import("./storage/store.js").WebSummaryRow[] {
+        const shadow = this.shadow;
+        if (!shadow) return [];
+        try {
+            return shadow.webSummaryRows(ids);
+        } catch (e) {
+            loggerLog("warn", "[persist] webSummaryRowsByIds: " + String(e) + " — page rows unavailable");
+            return [];
+        }
+    }
+
     /** #2960 R2.1: durable identity lookup — (namespace, conversation id) →
      *  sessions row key. Null when unavailable or unclaimed. */
     lookupConversation(namespace: string, conversationId: string): string | null {
@@ -3301,7 +3380,7 @@ export class SessionStore {
      *  and its landing stamp. */
     ingestRowsNow(session: Session): void {
         if (!this.shadow) return; // no unified index (persistence disabled or sidecar closed) — nothing to back
-        if (this.egressProjectionFrozen(session)) return; // #7474 P2: op log is the authority
+        if (this.egressProjectionFrozen(session)) return; // #7474 P2: egress-plane session — the tables are the record
         try {
             const stamp = this.liveStorageStamp;
             const record = this.buildRecordForSave(session, stamp);
@@ -3425,7 +3504,7 @@ export class SessionStore {
                     // abandoned, jsonWriter=off accepts index-only persistence).
                     if (this.egressProjectionFrozen(session)) {
                         // #7474 P2 (ruling 7439): the build above did NOT land
-                        // in the unified store (op-log authority) — do not
+                        // in the unified store (egress-plane record) — do not
                         // stamp it as durable: the durableRevision gate is what
                         // authorizes the droppable-field discharge to
                         // reconstruct thinned fields FROM that store, and for
@@ -3980,16 +4059,51 @@ export class SessionStore {
         return ok;
     }
 
-    async persistForkSession(parentId: string, session: Session): Promise<void> {
+    async persistForkSession(parentId: string, session: Session, forkOpSeq?: number | null, postClone?: (session: Session) => Promise<void> | void): Promise<void> {
         await this.ready();
-        const record = buildRecord(session, this.liveStorageStamp);
         // No child ingest may precede this transaction: its first identities
         // must inherit the parent's absolute ledger, including retired slots.
-        const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session)) ?? false;
+        // #9302 / #9355: forkOpSeq is the op_seq watermark that defines the fork
+        // point (the egress ledger's cut boundary); null/undefined → whole-table
+        // copy (fork-to-now, or an egress-off parent with no ledger to cut). A
+        // number W → point fork: the child inherits the ledger as it stood at W.
+        const cloned = await this.shadow?.createForkAsync(parentId, toLegacyLike(session), forkOpSeq) ?? false;
         if (!cloned) {
+            // #9658: a point-cut fork (forkOpSeq != null) inherits the ledger as
+            // it stood at the cut watermark; its pre-cut state can only come from
+            // that ledger via the main load path — there is deliberately no
+            // hand-built fallback (removing the fabricated chain IS the point of
+            // #9658). Without a cloneable store there is no ledger to adopt, and
+            // the route's !cloned fallback can only serve a fork-to-now child
+            // (whose birth seed carries the parent live ref map). Fail loudly
+            // BEFORE the birth flush so the 503 contract stays honest: no
+            // persisted-but-unregistered orphan child row for a retry to collide
+            // with (the old hand-built chain papered over this by fabricating the
+            // point-cut refs, which is exactly the self-built path #9658 removes).
+            if (forkOpSeq != null) throw new Error("point-cut fork requires a cloneable store");
             if (!this.flushSync(session)) throw new Error("fork persistence failed");
             return;
         }
+        // #9658: the child's state must come from the MAIN LOAD PATH, not be
+        // fabricated in the fork route. After the ledger copy + birth ingest
+        // land, the route loads the child back through loadAsync (the same
+        // viewFor a restart runs), adopts the ledger-derived state, and builds
+        // the public receipt from the ADOPTED state. The record below is built
+        // AFTER this hook so the receipt rides the fork record's durable flush
+        // (the receipt was previously built before the ledger copy; moving it
+        // here keeps the durable-with-ledger property — the flush is still the
+        // single point where the receipt becomes durable, exactly as before).
+        if (postClone) await postClone(session);
+        // #9658: adoption (postClone) derived the fork receipt from the ADOPTED
+        // (ledger) state and set it on session.metadata — but the birth ingest
+        // inside createForkAsync above already wrote metadata_json without it,
+        // and the retry/idempotency path reads metadata_json (not the kernel
+        // envelope: resolveForkConversation goes through the lazy metadata
+        // proxy, recoverCompletedFork reads viewForAsync). Write the adopted
+        // metadata back so a retried fork replays instead of 409ing. Must run
+        // before dropResidentMetadata swaps session.metadata for the lazy proxy.
+        this.shadow?.setSessionMetadata(session.id, session.metadata);
+        const record = buildRecord(session, this.liveStorageStamp);
         await this.maybeCutForkBaseAsync(session);
         // A failure here leaves a COMPLETE durable fork receipt in the DB.
         // The exact retry repairs its envelope; never delete an uncertain commit.
@@ -4003,6 +4117,18 @@ export class SessionStore {
         this.foldResidentTail(session);
         this.dropResidentBlockContents(session);
         this.dropResidentMetadata(session);
+    }
+
+    /** #9676: write a session's metadata_json verbatim through the shadow
+     *  store — the same sink persistForkSession uses for the fork receipt
+     *  write. Used by the fork receipt re-drive (plugin.ts
+     *  redrivePendingForkReceipt): retire the birth-time forkPending marker
+     *  and persist the re-derived receipt in ONE write. Returns whether a
+     *  row existed to write — false on a backend-mode shadow and on the
+     *  !cloned degenerate fork (no unified row; there the kernel envelope is
+     *  the durable copy). */
+    writeSessionMetadata(id: string, metadata: Record<string, unknown>): boolean {
+        return this.shadow?.setSessionMetadata(id, metadata) ?? false;
     }
 
     async recoverCompletedFork(id: string): Promise<void> {

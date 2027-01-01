@@ -19,9 +19,10 @@ const LONG_PANEL = Array.from({ length: 400 }, (_, i) => `panel line ${String(i 
 const MID_PANEL = Array.from({ length: 30 }, (_, i) => `panel line ${String(i + 1).padStart(2, "0")}: ${"x".repeat(38)}`).join("\n");
 const LONG_REPORT = Array.from({ length: 200 }, (_, i) => `report line ${String(i + 1).padStart(3, "0")}: ${"y".repeat(38)}`).join("\n");
 
-function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }>; compacts: string[]; close: () => Promise<void> }> {
+function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; description?: string; parameters?: unknown; type?: string; function?: { name?: string; description?: string; parameters?: unknown } }>, manifestHeaders?: Record<string, unknown>): Promise<{ origin: string; toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }>; compacts: string[]; manifestFetches: number; close: () => Promise<void> }> {
     const toolCalls: Array<{ conversationId?: string; tool?: string; args?: unknown; toolCallId?: string; nativeCaller?: boolean }> = [];
     const compacts: string[] = [];
+    let manifestFetches = 0;
     const server = http.createServer((req, res) => {
         const url = req.url ?? "";
         if (url === "/__bili/plugin/tool" && req.method === "POST") {
@@ -73,9 +74,10 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
         }
         if ((req.url ?? "") === "/__bili/plugin/manifest") {
             res.writeHead(200, { "content-type": "application/json" });
-            const manifest = manifestOpenaiTools && manifestOpenaiTools.length > 0
-                ? { version: "9.9.9-test", tools: { openai: manifestOpenaiTools } }
-                : { version: "9.9.9-test" };
+            manifestFetches += 1;
+            const manifest: Record<string, unknown> = { version: "9.9.9-test" };
+            if (manifestHeaders !== undefined) manifest.headers = manifestHeaders;
+            if (manifestOpenaiTools && manifestOpenaiTools.length > 0) manifest.tools = { openai: manifestOpenaiTools };
             res.end(JSON.stringify(manifest));
             return;
         }
@@ -87,6 +89,7 @@ function startFakeProxyV2(manifestOpenaiTools?: Array<{ name?: string; descripti
         origin: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
         toolCalls,
         compacts,
+        get manifestFetches() { return manifestFetches; },
         close: () => new Promise<void>((resolve) => server.close(() => resolve())),
     }));
 }
@@ -302,7 +305,9 @@ test("object export: .id/.setup for V2 and .server for V1 >= 1.18.29", () => {
 
 test("v2 setup: registers the bundled bili tools synchronously with exact schema parity", async () => {
     const fake = makeFakeCtx();
-    await withEnv({ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+    // #9882: knob OFF pins the legacy path (the channel default is exercised
+    // by the dedicated #9882 tests below).
+    await withEnv({ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined, BILI_PLUGIN_COMPRESSION_PROXY: "0" }, async () => {
         const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
         try {
             assert.deepEqual(fake.addedTools.map((t) => t.name), EXPECTED_TOOLS);
@@ -320,7 +325,8 @@ test("v2 setup: registers the bundled bili tools synchronously with exact schema
 
 test("v2 setup: inert without proxy detection (tools present but no headers, no forwarding)", async () => {
     const fake = makeFakeCtx();
-    await withEnv({ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined }, async () => {
+    // #9882: knob OFF — the legacy inert behavior this test pins.
+    await withEnv({ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined, BILI_PLUGIN_COMPRESSION_PROXY: "0" }, async () => {
         const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
         try {
             const res = await fake.fireModelRequest({ sessionID: "s1", baseURL: "http://upstream.example/v1" });
@@ -404,6 +410,10 @@ test("v2 setup: activates from /bili/ baseURL on round 1, stamps headers, forwar
                 });
                 assert.equal(r1.headers["x-bili-plugin"], "opencode");
                 assert.equal(r1.headers["x-bili-plugin-conversation"], "ses_v2_1");
+                // #9882: the delegation stamp rides every request (knob ON);
+                // this fake proxy does NOT advertise the channel, so the
+                // probe falls back to legacy registration below.
+                assert.equal(r1.headers["x-bili-plugin-compression"], "proxy");
                 // window header needs the async catalog fetch — lands from round 2
                 const r2 = await fake.fireModelRequest({
                     sessionID: "ses_v2_1",
@@ -411,6 +421,9 @@ test("v2 setup: activates from /bili/ baseURL on round 1, stamps headers, forwar
                     model: { providerID: "qwen", id: "m1" },
                 });
                 await until(() => r2.headers["x-bili-plugin-context-window"] === "262144");
+                // #9882: legacy verdict — the channel probe resolved on round 1
+                // and registered the static toolset asynchronously.
+                await until(() => fake.addedTools.length > 0);
 
                 const out = await fake.addedTools.find((t) => t.name === "compress")!.execute({ content: [] }, { sessionID: "ses_v2_1" });
                 assert.match(out.content, /boom-compress/);
@@ -426,6 +439,61 @@ test("v2 setup: activates from /bili/ baseURL on round 1, stamps headers, forwar
                 const statusOut = await fake.addedTools.find((t) => t.name === "acp_status")!.execute({}, { sessionID: "ses_acp_idle" });
                 assert.equal(statusOut.content, "STATUS-RESULT");
                 assert.equal(proxy.toolCalls.at(-1)?.tool, "acp_status");
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#9882: channel advertised (env base) — nothing registered locally, every request carries the delegation stamp", async () => {
+    const proxy = await startFakeProxyV2(undefined, { compression: "x-bili-plugin-compression" });
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: proxy.origin, BILLION_CONTEXT_PLUGIN: undefined, BILI_PLUGIN_COMPRESSION_PROXY: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                // The setup-time probe saw the advertisement: no local tool.
+                assert.deepEqual(fake.addedTools, [], "channel verdict registers nothing locally");
+                const res = await fake.fireModelRequest({ sessionID: "ses_ch_1", baseURL: "http://real-upstream.example/v1" });
+                assert.equal(res.headers["x-bili-plugin"], "opencode");
+                assert.equal(res.headers["x-bili-plugin-conversation"], "ses_ch_1");
+                assert.equal(res.headers["x-bili-plugin-compression"], "proxy");
+                // Second session: verdict is process-wide, still nothing local.
+                const res2 = await fake.fireModelRequest({ sessionID: "ses_ch_2", baseURL: "http://real-upstream.example/v1" });
+                assert.equal(res2.headers["x-bili-plugin-compression"], "proxy");
+                assert.deepEqual(fake.addedTools, []);
+            } finally {
+                cleanup();
+            }
+        });
+    } finally {
+        await proxy.close();
+    }
+});
+
+test("#9882: channel resolved from /bili/ baseURL on round 1 — probe lands, nothing registered", async () => {
+    const proxy = await startFakeProxyV2(undefined, { compression: "x-bili-plugin-compression" });
+    const fake = makeFakeCtx();
+    try {
+        await withEnv({ BILLION_CONTEXT_PROXY: undefined, BILLION_CONTEXT_PLUGIN: undefined, BILI_PLUGIN_COMPRESSION_PROXY: undefined }, async () => {
+            const cleanup = await biliOpencodePlugin.setup(fake.ctx as never);
+            try {
+                // No base at setup → the probe runs on the first routed request.
+                assert.deepEqual(fake.addedTools, []);
+                const r1 = await fake.fireModelRequest({
+                    sessionID: "ses_ch_url",
+                    baseURL: `${proxy.origin}/bili/http://upstream.example/v1`,
+                    model: { providerID: "qwen", id: "m1" },
+                });
+                assert.equal(r1.headers["x-bili-plugin-compression"], "proxy");
+                await until(() => proxy.manifestFetches >= 1);
+                // Let the probe's .then settle, then assert the channel verdict
+                // left nothing behind (a legacy verdict would have registered).
+                await new Promise((r) => setTimeout(r, 50));
+                assert.deepEqual(fake.addedTools, []);
             } finally {
                 cleanup();
             }

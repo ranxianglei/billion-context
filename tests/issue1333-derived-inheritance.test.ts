@@ -141,7 +141,7 @@ test("identity and pending registers carry parentConversationId end to end (#133
 });
 
 test("derivedAncestorSessions walks the recorded chain, caps depth and breaks cycles (#1333)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     // A 10-deep chain: the walk must stop at the depth cap (8).
@@ -171,7 +171,7 @@ test("derivedAncestorSessions walks the recorded chain, caps depth and breaks cy
 });
 
 test("decompress and search_context fall back to the parent chain read-only (#1333)", () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const parent = residentFixture(`pfa-parent-ro-${run}`);
     const parentId = parent.state.blocks.filter((b) => b.active).map((b) => b.blockId);
@@ -388,7 +388,7 @@ test("pi child conversation links its parent and serves its blocks read-only (#1
 
 async function runDerivedInheritanceE2E(shape: "anonymous" | "stamped"): Promise<void> {
     _reset_for_test();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const parentConv = `pfa-parent-${run}`;
@@ -486,7 +486,7 @@ async function runDerivedInheritanceE2E(shape: "anonymous" | "stamped"): Promise
 
 test("child whose requests carry the real plugin wire shape links its parent (#1362)", async () => {
     _reset_for_test();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const parentConv = `pfa-parent-${run}`;
@@ -555,7 +555,7 @@ test("child whose requests carry the real plugin wire shape links its parent (#1
 
 test("register landing after the child's first request still links late (#1362)", async () => {
     _reset_for_test();
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const run = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const parentConv = `pfa-parent-${run}`;

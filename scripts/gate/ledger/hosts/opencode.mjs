@@ -69,6 +69,13 @@ export async function materialize(ctx) {
     BILLION_CONTEXT_PROXY: `http://127.0.0.1:${ctx.port}`,
     BILLION_CONTEXT_NODE: process.execPath,
     TMPDIR: ctx.ocTmpDir,
+    // #9384: skip npm's security audit inside opencode v1's plugin-dependency
+    // reify. The audit's MetavulnCalculator spins for minutes (and never
+    // caches its result when the run is killed) on @opencode-ai/plugin's
+    // thousands of nightly versions, which is what hangs these cells before
+    // the plugin ever loads. Same switch the gate's own npm installs already
+    // use (--no-audit); plugin loading is unaffected.
+    npm_config_audit: "false",
   };
   return installedV;
 }

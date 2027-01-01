@@ -712,7 +712,7 @@ function startVerifyingUpstream(sk: string): Promise<{ server: http.Server; port
 }
 
 async function startResignProxy(upstreamPort: number, routeResign?: { resign?: Record<string, { enabled?: boolean; passthrough?: boolean; credentialRef?: string }> }): Promise<{ proxy: http.Server; port: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

@@ -170,7 +170,7 @@ test("#1479: responses-wire main path and loop re-request carry the blank strict
     setLogCapture((level, msg) => captured.push({ level, msg }));
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-reloop-resp-"));
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const seenBodies: string[] = [];
     let n = 0;
     const { proxy, upstream, proxyPort, upstreamPort } = await startHarnessLoop((bodyText, res) => {
@@ -267,7 +267,7 @@ test("#2169: blank reasoning content from client history is cleared at the outbo
     setLogCapture((level, msg) => captured.push({ level, msg }));
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-reloop-resp-2169-"));
     process.env.XDG_STATE_HOME = stateDir;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     const seenBodies: string[] = [];
     let n = 0;
     const { proxy, upstream, proxyPort, upstreamPort } = await startHarnessLoop((bodyText, res) => {

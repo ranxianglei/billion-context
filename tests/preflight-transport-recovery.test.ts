@@ -12,7 +12,7 @@ import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 process.env.NODE_ENV = "test";
 process.env.BILI_REPLAY_RETRY_MAX = "3";
 process.env.BILI_REPLAY_RETRY_BASE_MS = "0";
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "SUMMARY: keep the task goal, exact acceptance criteria and next step; the repeated fixture output is disposable.";
 const PARTIAL = "PARTIAL_SUMMARY_MUST_NOT_BE_APPLIED";

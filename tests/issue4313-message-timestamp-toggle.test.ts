@@ -50,7 +50,7 @@ function setToggleLayers(envValue: string | undefined, configBody?: string): voi
     }
 }
 
-before(() => _setStoreForTest(new SessionStore({ enabled: false })));
+before(() => _setStoreForTest(new SessionStore({ enabled: true })));
 
 after(() => {
     if (PREV_ENV === undefined) delete process.env.BILI_MESSAGE_TIMESTAMPS;

@@ -31,7 +31,7 @@ function close(server: http.Server): Promise<void> {
 }
 
 test("eg mode (egress plane ON): undecodable content-encoding body is a strict 400, never relayed verbatim", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const captured: Captured[] = [];
     const upstream = http.createServer((req, res) => {

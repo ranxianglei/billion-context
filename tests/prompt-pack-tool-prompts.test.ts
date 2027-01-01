@@ -42,7 +42,7 @@ function listen(server: http.Server): Promise<void> {
 }
 
 async function startHarness(routeCompress: CompressSettings): Promise<Harness> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
 
     const captured: Captured[] = [];

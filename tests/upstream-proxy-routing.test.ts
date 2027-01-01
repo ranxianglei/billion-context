@@ -113,7 +113,7 @@ test("#562: forward-proxy and /bili/ forms of the same upstream resolve the same
 });
 
 test("/bili/ integration preserves query, subscription, account and thread headers", async () => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     let captured: { url: string; headers: http.IncomingHttpHeaders; body: string } | undefined;
     const upstream = http.createServer((req, res) => {

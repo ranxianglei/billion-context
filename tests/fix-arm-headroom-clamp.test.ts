@@ -132,7 +132,7 @@ function proxyOptions(routes: Record<string, object>): ProxyOptions {
 }
 
 async function setup(): Promise<{ ctx: Ctx; calls: Call[]; close: () => Promise<void> }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { server: upstream, calls } = makeUpstream();
     upstream.listen(0, "127.0.0.1");
@@ -412,7 +412,7 @@ function convergeUpstream(): { server: http.Server; calls: CCall[] } {
 }
 
 test("stated-count overflow is rescued within the SAME request, then converges next turn (the recovery #3450 restores)", async (t) => {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const { server: upstream, calls } = convergeUpstream();
     upstream.listen(0, "127.0.0.1");

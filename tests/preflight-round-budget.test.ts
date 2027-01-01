@@ -108,7 +108,7 @@ function proxyOptions(upstreamPort: number): ProxyOptions {
 
 test("e2e preflight: a payload that needs more folds than one round allows is still brought under the window", async () => {
     CALLS.length = 0;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = mockUpstream();
     upstream.listen(0, "127.0.0.1");
@@ -150,7 +150,7 @@ test("e2e preflight: a payload that needs more folds than one round allows is st
 
 test("e2e preflight: beyond the round budget the fail-fast reports the post-fold state", async () => {
     CALLS.length = 0;
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const upstream = mockUpstream();
     upstream.listen(0, "127.0.0.1");

@@ -91,6 +91,19 @@ export function validateConfig(config: Config): string[] {
   if (config.turnAligned !== undefined && typeof config.turnAligned !== "boolean") {
     errors.push("turnAligned must be a boolean when set (#8432 turn-aligned folding)");
   }
+  // #9753: recommendStrategy must be a known strategy when set. The compress
+  // node falls back to MessageRangeStrategy on any unrecognized value, so an
+  // invalid string (e.g. a typo) would silently disable turn alignment — catch
+  // it at config-validation time instead (review #9764 finding 12).
+  if (
+    config.recommendStrategy !== undefined &&
+    config.recommendStrategy !== "message-range" &&
+    config.recommendStrategy !== "turn"
+  ) {
+    errors.push(
+      'recommendStrategy must be "message-range" or "turn" when set (#9753)',
+    );
+  }
   if (config.nudge.minContextLimitPct > config.nudge.maxContextLimitPct) {
     errors.push(
       "nudge.minContextLimitPct must not exceed nudge.maxContextLimitPct",

@@ -23,6 +23,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import {
     clearEgressPending,
@@ -66,7 +67,7 @@ function prepareTurn(
     nowMs: number,
 ): { handle: EgressPendingTurn; projected: ReturnType<typeof recordEgressTurn> } {
     let handle: EgressPendingTurn | undefined;
-    const projected = recordEgressTurn({
+    const projected = recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: undefined,
@@ -76,7 +77,7 @@ function prepareTurn(
         deferTo: (batch) => {
             handle = registerEgressPending(sid, batch, tailKey);
         },
-    });
+    }));
     assert.ok(handle !== undefined, "deferTo fired — the batch is buffered as pending");
     return { handle: handle!, projected };
 }
@@ -328,7 +329,7 @@ test("fold turns are never deferred: the compress fold's booking is not rollback
     const sid = "sess-deferred-8970-fold";
 
     let deferFired = false;
-    const view = recordEgressTurn({
+    const view = recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: undefined,
@@ -337,7 +338,7 @@ test("fold turns are never deferred: the compress fold's booking is not rollback
         nowMs: 1000,
         fold: true,
         deferTo: () => { deferFired = true; },
-    });
+    }));
     assert.equal(deferFired, false, "fold:true never defers — the compression already happened");
     assert.ok(view.length > 0, "the fold booked immediately");
     assert.ok(st.egressStateMaxSeq(sid) > 0, "the flow carries the fold's ops");
@@ -379,7 +380,7 @@ test("overflow refold migrates the pending in place (review HIGH-1): the reply's
     // SAME tailKey (isReprepare only skips the in-flight matcher). deferTo
     // MIGRATES the pending in place — same handle object, refolded batch. =====
     let migratedSeen: EgressPendingTurn | undefined;
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: undefined,
@@ -392,7 +393,7 @@ test("overflow refold migrates the pending in place (review HIGH-1): the reply's
             assert.equal(migrated, handle, "the handle object is the SAME — the reply needs no re-wiring");
             migratedSeen = migrated;
         },
-    });
+    }));
     assert.equal(migratedSeen, handle, "migration returned the original handle");
     // the session still carries exactly the one pending (no eviction, no leak)
     assert.equal(findEgressPendingResend(sid, "tail-r"), true, "the migrated pending is still in flight on the same tail");
@@ -507,10 +508,10 @@ test("buildAck advances to the pending frontier while the turn is unbooked - the
 
     // Parity: once booked (res-done flush / an envelope turn), the ack tracks the
     // live view with NO pending term - identical to the master immediate-booking ack.
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st, sessionId: sid, prev: undefined,
         conversation: [M("m1", "alpha"), M("m2", "beta")], systemText: "SYS", nowMs: 2000,
-    });
+    }));
     assert.equal(st.egressStateView(sid).length, 3, "the turn is booked now");
     assert.equal(buildAck(sid, undefined), "2", "after booking, the ack tracks the live view (master parity)");
 

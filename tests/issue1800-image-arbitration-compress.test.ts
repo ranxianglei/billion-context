@@ -79,7 +79,7 @@ function startMockUpstream(): Promise<{ server: http.Server; port: number; stats
 }
 
 async function startProxy(upstreamPort: number): Promise<{ proxy: http.Server; port: number }> {
-    _setStoreForTest(new SessionStore({ enabled: false }));
+    _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
         port: 0,

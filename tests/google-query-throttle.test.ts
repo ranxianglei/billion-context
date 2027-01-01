@@ -159,7 +159,7 @@ for (const large of [false, true]) {
         await once(upstream, "listening");
         const address = upstream.address();
         assert.ok(address && typeof address === "object");
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         const opts: ProxyOptions = {
             port: 0, host: "127.0.0.1", upstream: `http://127.0.0.1:${address.port}`,

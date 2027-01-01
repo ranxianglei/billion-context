@@ -375,7 +375,7 @@ test("server: INCOMING dump filename carries the bound session id (#1266)", asyn
     let proxy: http.Server | undefined;
     let upstream: http.Server | undefined;
     try {
-        _setStoreForTest(new SessionStore({ enabled: false }));
+        _setStoreForTest(new SessionStore({ enabled: true }));
         setRegistryForTest({});
         upstream = http.createServer((_req, res) => {
             res.writeHead(200, { "content-type": "application/json" });

@@ -73,15 +73,15 @@ export interface StorageBackend {
     /** #4316 PR3/3: raw id → canonical seq (single-row ids only). */
     seqByRaw(sessionId: string): Promise<Map<string, number> | null>;
     /** #4316 PR3/3: fork adoption row clone (idempotent). */
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): Promise<boolean>;
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkOpSeq?: number | null): Promise<boolean>;
     /** #4390/#4664: retired (tombstoned) rows stay out of the unified replay
      *  by default; historian callers (export/diagnostics) opt in via
      *  `includeRetired`. Every row carries `retiredAt` (null = live). */
     getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]>;
-    /** #8453: egress-only sessions keep their conversation in the op log
-     *  (egress_flow), not the legacy `messages` table — KDD #25 leaves the
+    /** #8453: egress-only sessions keep their conversation in the egress
+     *  tables (the flow ledger + the state view), not the legacy `messages` table — KDD #25 leaves the
      *  table absent, so getMessages returns [] for them. This materializes the
-     *  core messages from the op log (the same rebuild the wire lanes serve)
+     *  core messages from the materialized state view (the same rebuild the wire lanes serve)
      *  for historian readers (export). null when the session has no egress log
      *  or it cannot rebuild. sqlite-only — mysql never carries egress tables,
      *  so it leaves this unset and callers fall through to empty. */
@@ -206,8 +206,8 @@ export class SqliteBackend implements StorageBackend {
     seqByRaw(sessionId: string): Promise<Map<string, number> | null> {
         return Promise.resolve(this.store.seqByRaw(sessionId));
     }
-    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput): Promise<boolean> {
-        return Promise.resolve(this.store.cloneSessionRows(parentId, childId, throughSeq, initial));
+    cloneSessionRows(parentId: string, childId: string, throughSeq: number, initial?: IngestSessionInput, forkOpSeq?: number | null): Promise<boolean> {
+        return Promise.resolve(this.store.cloneSessionRows(parentId, childId, throughSeq, initial, forkOpSeq));
     }
     getMessages(sessionId: string, opts?: { includeRetired?: boolean; seqs?: readonly number[] }): Promise<(MessageRow & { contentHash: string; retiredAt: number | null })[]> {
         return Promise.resolve(this.store.getMessages(sessionId, opts));

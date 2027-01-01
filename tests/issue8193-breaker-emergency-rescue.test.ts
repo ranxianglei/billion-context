@@ -9,7 +9,7 @@ import { applyRanges, type RewriteCtx } from "../src/stream.ts";
 import { breakerRescueAvailable, markBreakerRescued, withBreakerRescueSuffix, compressBreakerArmed } from "../src/stream.ts";
 import { parseCompressInput } from "../src/compress-tool.ts";
 
-_setStoreForTest(new SessionStore({ enabled: false }));
+_setStoreForTest(new SessionStore({ enabled: true }));
 
 const SUMMARY = "summary ".repeat(20);
 

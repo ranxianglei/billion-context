@@ -32,6 +32,7 @@ import { detectWireFormat } from "acp-kernel/wire";
 import * as pfChannel from "./pf-channel.js";
 import { fetchProxyVersion, waitForProxyVersion } from "./shared.js";
 import { logHostEvent } from "./host-log.js";
+import { pluginCompressionProxyEnabled } from "../knobs.js";
 import { BILI_HOST_RECOVERY_OWNER_HEADER, BILI_HOST_RECOVERY_OWNER_OMP } from "../util.js";
 
 /** Decides whether the native bootstrap should run in this process. */
@@ -162,6 +163,17 @@ export async function ompIncrementalBeforeSend(_url: string, init: RequestInit |
         // so there is no conversation header to read here).
         const sid = typeof b.prompt_cache_key === "string" ? b.prompt_cache_key.trim() : "";
         if (sid.length === 0) { return; }
+        // #9882: delegation stamp at the fetch chokepoint — omp never emits
+        // header events, so the envelope path below was the ONLY place the
+        // marker rode; the compression channel needs it on EVERY request
+        // (knob-gated, verdict-independent — an older proxy ignores the
+        // unknown header). The envelope path re-sets the same values
+        // idempotently when it lands.
+        if (pluginCompressionProxyEnabled()) {
+            headers.set("x-bili-plugin", "omp");
+            headers.set("x-bili-plugin-conversation", sid);
+            headers.set("x-bili-plugin-compression", "proxy");
+        }
         // #5403/#5418: feed the SAME proven id list into the shared watermark
         // channel (the fetch chokepoint emits x-bili-pf-count + tail-ids; core
         // = pf-channel.ts) on EVERY parsed ANTHROPIC-WIRE model request —
@@ -212,6 +224,17 @@ export async function ompIncrementalBeforeSend(_url: string, init: RequestInit |
                 logHostEvent("info", "[native-client]", `[omp] incremental: forwarding [anchor+delta] — legacy msg-id stamp disabled for this conversation (#9078)`);
             }
             return;
+        }
+        // #9882: the compression-channel stamp must ride EVERY request, not
+        // just envelope turns. A bail / full-resend / skip turn has no
+        // envelope (the branch above returned), so write the stamp back here —
+        // otherwise these turns reach the proxy anonymously and
+        // pluginCompressionProxyHeader (which requires the x-bili-plugin
+        // marker to be present) drops the compression stamp. Knob-gated like
+        // the stamp itself; the envelope branch re-writes the same values
+        // idempotently when it lands.
+        if (pluginCompressionProxyEnabled()) {
+            init.headers = headers;
         }
         if (ompEnvelope.lastBail.length > 0) {
             const key = `${sid}\u0000${ompEnvelope.lastBail}`;

@@ -62,9 +62,10 @@ export function egressAppendFoldTurn(
     nowMs: number,
     guard: { baseSeq: number },
     block: EgressFoldBlockWrite | null,
+    nudgeJson?: string | null,
 ): EgressViewRow[] {
     return db.transaction(() => {
-        const stamped = egressAppendTurnBody(db, sessionId, ops, nowMs, guard);
+        const stamped = egressAppendTurnBody(db, sessionId, ops, nowMs, guard, nudgeJson);
         if (block !== null && block.ops.length > 0) {
             egressBlockAppendBody(db, sessionId, block.ops, block.kstateJson ?? null, nowMs);
         }

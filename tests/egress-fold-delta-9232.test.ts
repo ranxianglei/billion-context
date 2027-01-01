@@ -14,8 +14,14 @@
  * Ground truth: the delta ops must equal EXACTLY the ops the old full-diff
  * produced (buildFoldOps over the re-rendered view), and the landed store
  * view must equal the replay of those ops. These cases pin that equivalence,
- * the provenance exemptions, the exclusion-retirement edge, and the state
+ * the provenance exemptions, the exclusion-survival edge (#9570: an excluded
+ * row is NOT retired — absence is not a declaration), and the state
  * parity of computeFoldDelta vs the re-render it replaces.
+ *
+ * #9635 (B step): the declaration is no longer produced by the booking calling
+ * computeFoldDelta — applyCompression now exposes it (input.fold drives the
+ * declaration, computed over the LEDGER view). This file drives the declaration
+ * through applyCompression (the production shape), not computeFoldDelta directly.
  */
 
 import { test } from "node:test";
@@ -25,20 +31,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import {
-    recordEgressTurn,
-    recordEgressFoldDelta,
-    buildFoldDeltaOps,
-    buildEgressViewRows,
-    isTagOnlyU,
-    stampEgressOpCitations,
-    EgressInvariantFaultError,
-    type EgressOpLogStore,
-    type EgressSourceMsg,
-} from "../src/storage/egress-record.ts";
+import { recordEgressTurn, recordEgressFoldDelta, buildFoldDeltaOps, stampEgressOpCitations, EgressInvariantFaultError, type EgressOpLogStore, type EgressSourceMsg } from "../src/storage/egress-record.ts";
+import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
+import { buildEgressViewRows } from "../src/storage/egress-view.ts";
 import { buildFoldOps, egressReplay, type EgressOp } from "../src/storage/egress-state.ts";
-import { ingressEgressRows, reasoningBlankRidsFromRefs, egressTruncationRids } from "../src/server/egress-lane-io.ts";
+import { ingressEgressRows, egressTruncationRids } from "../src/server/egress-lane-io.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
+import { scrubTurnSeparatorIds } from "../src/turn-separator.ts";
 import { createCore, defaultConfig, createInitialState } from "acp-kernel";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -129,7 +128,7 @@ function setup(scenario: "plain" | "reasoning") {
     const stamped = ingressEgressRows(st as never, sid, msgs0 as never, SYSTEM, {});
     const state = createInitialState();
     const t1 = kernel.processTurn({ messages: stamped as never, state, config, tokenCount: 800 });
-    recordEgressTurn({
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -138,7 +137,7 @@ function setup(scenario: "plain" | "reasoning") {
         systemText: SYSTEM,
         nowMs: 1_000,
         armed: false,
-    });
+    }));
     const prevView = st.egressStateView(sid);
     const session = { id: sid, metadata: { egressAuthority: true }, state: t1.state } as never;
     const foldSrc = egressOpLogSource(session);
@@ -147,15 +146,93 @@ function setup(scenario: "plain" | "reasoning") {
         messages: foldSrc as never,
         state: t1.state,
         config,
+        // #9635: the fold declaration is computed over the LEDGER view (foldSrc) —
+        // the same view the booking books against — and exposed on the result.
+        fold: { view: foldSrc as never, config },
         ranges: [{ startRef: "m00001", endRef: scenario === "reasoning" ? "m00003" : "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
     });
     assert.ok((res.result.blocksCreated ?? 0) > 0, "the fold created a block");
-    return { st, sid, SYSTEM, config, foldSrc, foldState: res.state, prevView };
+    assert.ok(res.fold, "applyCompression exposes the fold declaration");
+    return { st, sid, SYSTEM, config, foldSrc, baseState: t1.state, foldState: res.state, fold: res.fold!, prevView };
 }
 
+test("#9635: the declaration is computed over the ledger view (fold.view), never over the compression input — an unbooked tail can never leak into it", { timeout: 60_000 }, () => {
+    const { config, foldSrc, baseState } = setup("plain");
+    // Wire-lane input shape: the ledger view PLUS a trailing UNBOOKED request
+    // message (the live request's tail) whose id has no ledger row. The
+    // declaration must be computed over fold.view, so the tail id can never
+    // appear in it. A declaration computed over `messages` instead would declare
+    // the surviving tail as an `updated` row — and booking would then fault with
+    // EgressIdentityFaultError on resolvePrevRow(tailId).
+    const TAIL_ID = "tail_unbooked_no_ledger_row";
+    const last = structuredClone(foldSrc[foldSrc.length - 1]) as unknown as Record<string, unknown>;
+    const tail = { ...last, id: TAIL_ID, text: "unbooked tail of the live request " + "T".repeat(80) } as unknown as EgressSourceMsg;
+    const res = kernel.applyCompression({
+        messages: [...(structuredClone(foldSrc) as EgressSourceMsg[]), tail] as never,
+        state: structuredClone(baseState),
+        config,
+        fold: { view: structuredClone(foldSrc) as never, config },
+        ranges: [{ startRef: "m00001", endRef: "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
+    });
+    assert.ok(res.fold, "the fold is declared");
+    const declared = new Set<string>([
+        ...res.fold.deletedIds,
+        ...res.fold.inserted.map((i) => i.message.id),
+        ...res.fold.inserted.map((i) => i.afterId ?? "").filter((s) => s !== ""),
+    ]);
+    assert.ok(!declared.has(TAIL_ID), `the unbooked tail id must never enter the declaration; got [${[...declared].join(", ")}]`);
+    assert.ok(res.fold.deletedIds.length > 0, "sanity: the early range still folds");
+});
+
+test("#9635 CRITICAL regression: the finalize hook runs BEFORE the declaration is computed — host mutations (the #2748 image footer + the #2627 turn-sep scrub) land in the declared carriers AND in the committed state snapshot the booking commits", { timeout: 60_000 }, () => {
+    const { config, foldSrc, baseState } = setup("plain");
+    const MARKER = "[folded images: m00001 · abc123 — decompress({ imageRef }) restores pixels]";
+    const SEP = "acp_turn_sep_probe_9635";
+    const res = kernel.applyCompression({
+        messages: structuredClone(foldSrc) as never,
+        state: structuredClone(baseState),
+        config,
+        fold: {
+            view: structuredClone(foldSrc) as never,
+            config,
+            // Mirror production's finalizeFoldState: append the #2748 footer to
+            // every new block, plant a turn-sep id, then heal it with the #2627
+            // scrub. If the hook did NOT run before computeFoldDelta, the
+            // declaration (and the snapshot booking commits) would miss both.
+            finalize: (state) => {
+                for (const b of state.blocks) {
+                    if (b.directMessageIds.length === 0) continue;
+                    b.summary = b.summary + "\n\n[" + MARKER + "]";
+                    b.effectiveMessageIds = [...b.effectiveMessageIds, SEP];
+                }
+                scrubTurnSeparatorIds(state.blocks);
+            },
+        },
+        ranges: [{ startRef: "m00001", endRef: "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
+    });
+    assert.ok(res.fold, "the fold is declared");
+    assert.ok(res.fold.inserted.length > 0, "sanity: a carrier is declared");
+    // (1) the footer finalize appended is carried by EVERY declared carrier —
+    //     these are the exact bytes the fold booking writes to the ledger.
+    for (const ins of res.fold.inserted) {
+        const text = ins.message.text ?? "";
+        assert.ok(text.includes(MARKER),
+            "the booked carrier must carry the footer finalize appended; got: " + text.slice(0, 200));
+    }
+    // (2) the footer is in the committed state snapshot, and the #2627 scrub
+    //     inside finalize removed the planted turn-sep id from coverage.
+    for (const b of res.fold.state.blocks) {
+        if (b.directMessageIds.length === 0) continue;
+        assert.ok(b.summary.includes(MARKER),
+            "the committed state snapshot must carry the footer; block " + b.blockId + ": " + b.summary.slice(0, 200));
+        assert.ok(!b.effectiveMessageIds.includes(SEP) && !b.directMessageIds.includes(SEP),
+            "the #2627 turn-sep scrub inside finalize must remove planted sep ids; block " + b.blockId);
+    }
+});
+
 test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, and lands without the full-duplicate fault (the issue's reproduction)", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("plain");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
+    const { st, sid, SYSTEM, config, foldSrc, foldState, fold, prevView } = setup("plain");
+    const delta = fold;
     // Path A — the OLD fold booking's product: full re-render + full view diff.
     const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
     const highWater = st.egressStateMaxRid?.(sid) ?? 0;
@@ -167,7 +244,6 @@ test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, a
         foldSrc,
         deletedIds: delta.deletedIds,
         inserted: delta.inserted,
-        updated: delta.updated,
         ridHighWater: highWater,
     });
     assert.deepEqual(opsB, opsA, "the delta maps onto EXACTLY the ops the full-diff would have produced");
@@ -181,21 +257,35 @@ test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, a
         foldSrc,
         deletedIds: delta.deletedIds,
         inserted: delta.inserted,
-        updated: delta.updated,
         systemText: SYSTEM,
         nowMs: 2_000,
         truncatedRids: egressTruncationRids(foldState),
     });
     const mirror = structuredClone(opsA) as EgressOp[];
-    mirror.splice(0, mirror.length, ...mirror.filter((op) => !isTagOnlyU(op, prevView)));
     stampEgressOpCitations(sid, mirror);
     for (const op of mirror) if (op.type === "I" && op.ts === undefined) op.ts = 2_000;
     for (const op of mirror) if ((op.type === "I" || op.type === "U") && op.rid === 0) op.sysIn = SYSTEM;
     const replayed = egressReplay(prevView, mirror, sid);
     assert.equal(postView.length, replayed.length, "the landed view has the replayed shape");
+    // #9656: the landed view IS the booked bytes — the write nonce (_wn) is
+    // minted at the write seam (stamp before the replay) and is a random
+    // write-time marker the mirror cannot reproduce. Compare content: strip
+    // _wn from both sides before the byte comparison.
+    const stripWn = (b: string): string => {
+        try {
+            const o = JSON.parse(b) as Record<string, unknown>;
+            if (o !== null && typeof o === "object" && !Array.isArray(o)) {
+                delete o["_wn"];
+                return JSON.stringify(o);
+            }
+        } catch { /* non-JSON — compare as-is */ }
+        return b;
+    };
     for (let i = 0; i < replayed.length; i++) {
         for (const k of ["rid", "msgid", "bytes", "type", "direction", "role", "ts", "partNum", "tokens"] as const) {
-            assert.deepEqual(postView[i][k], replayed[i][k], `row ${i} field ${k}`);
+            const actual = k === "bytes" ? stripWn(postView[i][k]) : postView[i][k];
+            const expected = k === "bytes" ? stripWn(replayed[i][k]) : replayed[i][k];
+            assert.deepEqual(actual, expected, `row ${i} field ${k}`);
         }
     }
     // The carrier is live; the covered rids retired.
@@ -203,60 +293,38 @@ test("#9232-1: the delta maps onto EXACTLY the ops the old full-diff produced, a
     for (const rid of [2, 3, 4, 5]) assert.ok(!postView.some((r) => r.rid === rid), `rid ${rid} retired`);
 });
 
-test("#9232-2: the reasoning-blank U lands via provenance; without the declaration the armed U-gate faults (atomic)", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("reasoning");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
-    const rids = reasoningBlankRidsFromRefs(delta.reasoningBlankRefs);
-    assert.ok(rids && rids.size > 0, "the blank declaration is present");
-    const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
+test("#9689-6: the fold is pure I+D - even in the reasoning scenario it emits NO U op and lands no U row (the #9682 phantom-U class is gone; reasoning reclamation returns later as D+I)", { timeout: 60_000 }, () => {
+    const { st, sid, SYSTEM, foldSrc, fold, prevView } = setup("reasoning");
     const highWater = st.egressStateMaxRid?.(sid) ?? 0;
-    const opsA = buildFoldOps(prevView, buildEgressViewRows(turnA.messages as never, SYSTEM), highWater, { reanchor: false });
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
         prev: prevView,
         foldSrc,
-        deletedIds: delta.deletedIds,
-        inserted: delta.inserted,
-        updated: delta.updated,
+        deletedIds: fold.deletedIds,
+        inserted: fold.inserted,
         ridHighWater: highWater,
     });
-    assert.deepEqual(opsB, opsA, "the delta maps onto EXACTLY the ops the full-diff would have produced");
-    assert.equal(opsB.filter((op) => op.type === "U").length, 1, "exactly one U — the blanked reasoning row");
-    // Without the provenance the armed U-gate refuses — atomically.
-    assert.throws(
-        () => recordEgressFoldDelta({ store: st, sessionId: sid, foldSrc, deletedIds: delta.deletedIds, inserted: delta.inserted, updated: delta.updated, systemText: SYSTEM, nowMs: 2_000 }),
-        EgressInvariantFaultError,
-        "an undeclared U on the fold booking faults — exemption is provenance",
-    );
-    assert.equal(uRows(st, sid).length, 0, "the fault is atomic — nothing was written");
-    // With it, the U lands and the ledger converges to the blanked bytes.
+    assert.equal(opsB.filter((op) => op.type === "U").length, 0, "#9689 goal 6: the fold delta emits no U - pure I+D");
+    assert.ok(opsB.some((op) => op.type === "D"), "the covered rows retire (D)");
+    assert.ok(opsB.some((op) => op.type === "I"), "the carrier inserts (I)");
     const postView = recordEgressFoldDelta({
         store: st,
         sessionId: sid,
         foldSrc,
-        deletedIds: delta.deletedIds,
-        inserted: delta.inserted,
-        updated: delta.updated,
+        deletedIds: fold.deletedIds,
+        inserted: fold.inserted,
         systemText: SYSTEM,
         nowMs: 2_000,
-        reasoningBlankRids: rids,
-        truncatedRids: egressTruncationRids(foldState),
     });
-    const blanked = postView.find((r) => r.rid === 5);
-    assert.ok(blanked, "the reasoning row is live");
-    // The 3000-char reasoning is GONE from the row (blanked). The landed text
-    // carries the canonical citation stamp (stampEgressOpCitations — the same
-    // stamp the old path's landing applied), so assert content absence, not
-    // the empty string.
-    const blankedText = JSON.parse(blanked!.bytes).text as string;
-    assert.ok(!blankedText.includes("R".repeat(50)), "the reasoning content is gone — the row converged to the blanked bytes");
+    assert.equal(uRows(st, sid).length, 0, "#9689 goal 6: no U row landed - survivors (incl. reasoning) untouched");
+    assert.ok(postView.some((r) => r.type === "acp_summary"), "the carrier is live");
 });
 
 test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-producing turn that rewrites an accepted rid still faults (#9244 did not happen)", { timeout: 60_000 }, () => {
     const st = openStore();
     const sid = "s-armed-guard";
     const turn = (msgs: EgressSourceMsg[], opts: { armed?: boolean; truncatedRids?: ReadonlySet<number> } = {}) =>
-        recordEgressTurn({
+        recordEgressTurn(planEgressTurn({
             store: st,
             sessionId: sid,
             prev: st.egressStateView(sid),
@@ -266,7 +334,7 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
             nowMs: (now += 1_000),
             armed: opts.armed ?? true,
             truncatedRids: opts.truncatedRids,
-        });
+        }));
     turn([M("a1", TAG(1) + "alpha")], { armed: false });
     // The U-gate exemption passes (provenance declared) — but the VIEW
     // assertion still rejects the rewrite of the accepted rid.
@@ -278,12 +346,16 @@ test("#9232-3: the armed full-duplicate assertion is UNTOUCHED — a view-produc
     assert.equal(uRows(st, sid).length, 0, "atomic — nothing was written");
 });
 
-test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) retires via D — the delta declares the same absence the old path retired by", { timeout: 60_000 }, () => {
-    const { st, sid, SYSTEM, config, foldSrc, foldState, prevView } = setup("plain");
+test("#9570: a prev row with no foldSrc counterpart (egressOpLogSource-excluded) SURVIVES the fold — absence is not retirement, only explicit deletedIds declarations retire", { timeout: 60_000 }, () => {
+    const { st, sid, SYSTEM, foldSrc, foldState, fold, prevView } = setup("plain");
     // A stray client-id row lands AFTER the wire turn: no r<rid> kernel id →
-    // egressOpLogSource drops it from foldSrc → the old path retired it by
-    // absence from the re-rendered view; the delta must retire it explicitly.
-    recordEgressTurn({
+    // egressOpLogSource drops it from foldSrc → the kernel declares NOTHING
+    // about it. #9570: the old path retired it by absence from the re-rendered
+    // view — which killed a compress tool-call row mid-flight (its receipt
+    // still in flight, not yet echoed), breaking the [tool_call, tool_result]
+    // pair and making the upstream model re-send the compress call forever.
+    // The delta must leave it alone.
+    recordEgressTurn(planEgressTurn({
         store: st,
         sessionId: sid,
         prev: st.egressStateView(sid),
@@ -292,23 +364,22 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         systemText: SYSTEM,
         nowMs: 1_500,
         armed: false,
-    });
+    }));
     const prevView2 = st.egressStateView(sid);
     const stray = prevView2.find((r) => r.msgid === "c9");
     assert.ok(stray, "the stray row is in the view");
-    const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
+    const delta = fold;
     const opsB = buildFoldDeltaOps({
         sessionId: sid,
         prev: prevView2,
         foldSrc,
         deletedIds: delta.deletedIds,
         inserted: delta.inserted,
-        updated: delta.updated,
         ridHighWater: st.egressStateMaxRid?.(sid) ?? 0,
     });
     assert.ok(
-        opsB.some((op) => op.type === "D" && op.end === stray.rid),
-        `the stray row retires (a D run covers rid ${stray.rid})`,
+        !opsB.some((op) => op.type === "D" && op.start <= (stray.rid as number) && op.end >= (stray.rid as number)),
+        `no D run covers the stray row's rid ${stray.rid} — the kernel declared nothing about it`,
     );
     const postView = recordEgressFoldDelta({
         store: st,
@@ -316,24 +387,36 @@ test("#9232-4: a prev row with no foldSrc counterpart (egressOpLogSource-exclude
         foldSrc,
         deletedIds: delta.deletedIds,
         inserted: delta.inserted,
-        updated: delta.updated,
         systemText: SYSTEM,
         nowMs: 2_000,
         truncatedRids: egressTruncationRids(foldState),
     });
-    assert.ok(!postView.some((r) => r.msgid === "c9"), "the stray row is retired from the view");
+    assert.ok(postView.some((r) => r.msgid === "c9"), "the stray row SURVIVES the fold — absence is not retirement (#9570)");
 });
 
-test("#9232-5: computeFoldDelta commits the SAME state surface the re-render it replaces committed", { timeout: 60_000 }, () => {
-    for (const scenario of ["plain", "reasoning"] as const) {
-        const { config, foldSrc, foldState } = setup(scenario);
-        const delta = kernel.computeFoldDelta({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, tokenCount: 800, renderTags: "none" });
+test("#9232-5: computeFoldDelta commits the SAME structural state surface the re-render it replaces committed (#9621: advisory nudge stamps ride through)", { timeout: 60_000 }, () => {
+    // #9689 goal 6: the fold no longer runs reasoning blank (reasoning
+    // reclamation returns later as D+I), so computeFoldDelta and the per-turn
+    // re-render only agree on the plain scenario - structural parity is pinned there.
+    for (const scenario of ["plain"] as const) {
+        const { config, foldSrc, foldState, fold } = setup(scenario);
+        const delta = fold;
         const turnA = kernel.processTurn({ messages: structuredClone(foldSrc) as never, state: structuredClone(foldState), config, renderTags: "none", tokenCount: 800 });
-        assert.deepEqual(delta.state, turnA.state, `state parity (${scenario})`);
+        // #9621: computeFoldDelta does NOT run the advisory nudge scan (the
+        // "full recompute" the fold must drop), so state.nudge RIDES THROUGH
+        // from the input state instead of being recomputed — the next real turn
+        // recomputes it (advisory, self-healing). Every structural surface
+        // (blocks, refs, coverage, survival, viewLatches, lastPassIds, ...)
+        // must still be byte-identical to the full pass.
+        const { nudge: deltaNudge, ...deltaRest } = delta.state;
+        const { nudge: turnNudge, ...turnRest } = turnA.state;
+        assert.deepEqual(deltaRest, turnRest, `structural state parity (${scenario})`);
+        assert.deepEqual(deltaNudge, foldState.nudge, `nudge stamps ride through (${scenario})`);
+        assert.notDeepEqual(turnNudge, foldState.nudge, `the full pass does recompute nudge (${scenario})`);
     }
 });
 
-test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, all-deleted system anchor, empty-foldSrc exclusion retirement", () => {
+test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, all-deleted system anchor, empty-foldSrc exclusion survival (#9570)", () => {
     const SYSTEM = "SYS";
     // Hand-built prev rows: buildEgressViewRows does NOT assign rids (the
     // recording leg / replay does), so stamp them here — a store view always
@@ -356,7 +439,6 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
                 { afterId: "r1", message: M("acp_summary_b1", "summary one") },
                 { afterId: "acp_summary_b1", message: M("acp_summary_b2", "summary two") },
             ],
-            updated: [],
             ridHighWater: 0,
         });
         assert.equal(ops.length, 3);
@@ -376,7 +458,6 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
             foldSrc: [M("r1", "one"), M("r2", "two")],
             deletedIds: ["r1", "r2"],
             inserted: [{ afterId: null, message: M("acp_summary_b1", "summary") }],
-            updated: [],
             ridHighWater: 0,
         });
         assert.equal(ops.length, 2);
@@ -385,9 +466,10 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
         assert.equal(i.rid, 3);
         assert.equal(i.after, 0, "the carrier anchors on the system sentinel rid 0");
     }
-    // (c) empty foldSrc: every prev flow row was excluded from the fold input
-    // → the delta retires ALL of them by declared absence (the old path
-    // retired them by absence from the re-rendered view).
+    // (c) #9570: empty foldSrc — every prev flow row was EXCLUDED from the
+    // fold input, the kernel declared nothing → the delta emits NOTHING
+    // (absence is not retirement; the old path retired the whole flow by
+    // declared absence).
     {
         const prev = prevWithRids([["r1", "one", 1], ["r2", "two", 2]]);
         const ops = buildFoldDeltaOps({
@@ -396,9 +478,8 @@ test("#9232-6: buildFoldDeltaOps unit pins — consecutive-insert anchor chain, 
             foldSrc: [],
             deletedIds: [],
             inserted: [],
-            updated: [],
             ridHighWater: 0,
         });
-        assert.deepEqual(ops, [{ type: "D", start: 1, end: 2 }], "empty foldSrc retires the whole flow in one D-run");
+        assert.deepEqual(ops, [], "empty foldSrc + empty declarations retire nothing — absence is not retirement (#9570)");
     }
 });
