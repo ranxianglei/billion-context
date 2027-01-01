@@ -30,6 +30,8 @@ import type { ConversationIdentity } from "../session-id.js";
 export interface LaneArgs {
     parsed: unknown;
     req: http.IncomingMessage;
+    res?: http.ServerResponse;
+    signal?: AbortSignal;
     opts: ProxyOptions;
     core: CompressionCore;
     config: Config;

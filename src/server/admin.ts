@@ -25,7 +25,7 @@ import { getUnrecognizedPathStats } from "./observability.js";
 import { getStore } from "../persist.js";
 import { EGRESS_LAST_ANCHOR_KEY } from "./egress-incremental.js";
 import { readSessionGateFlag, validGateSessionId, writeSessionGateFlag } from "./dsh-session-gate-store.js";
-import { BodyTooLargeError, headerValue, readBody } from "../server.js";
+import { BodyTooLargeError, headerValue, readBody, requestFinished } from "../server.js";
 import { dismissHostPlugin, visibleHostPluginNotices } from "../host-plugin-notice.js";
 import { dismissUpgradeNotice } from "../pck-notice.js";
 import { mergedNotices, localDismissKey, localDismissMode, markInstanceDismissal } from "../announcements.js";
@@ -35,7 +35,7 @@ import { BILI_TUNNEL_HEADER } from "../tunnel-guard.js";
 import { isLoopbackAddress } from "../util.js";
 import { clearUpstreamAlertsForHost, getUpstreamAlerts, getUpstreamHealthReport } from "../upstream-alerts.js";
 import { pckAblations } from "../pck-probe.js";
-import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, recordUpstreamConnection, resetProxyCache, resolveProxyDecision } from "../upstream-proxy.js";
+import { formatUpstreamError, getUpstreamConnectionStatus, httpProxyDecision, proxyDispatcher, recordUpstreamConnection, resetProxyCache } from "../upstream-proxy.js";
 import { detectStaleInstall, getLastInstall } from "../update.js";
 import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
 import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
@@ -70,8 +70,8 @@ interface AdminCtx {
      *  optional — absent on contexts built before #3544. */
     requestShutdown?: (reason: string) => void;
     /** #18: true once graceful shutdown (SIGTERM/rotation) has begun — the
-     *  watcher heartbeat route uses this to refuse + close keep-alive conns so
-     *  a live watcher cannot pin server.close()'s drain. Optional — absent on
+     *  watcher and health routes refuse + close keep-alive connections so
+     *  periodic probes cannot pin server.close()'s drain. Optional — absent on
      *  contexts built before #18. */
     isShuttingDown?: () => boolean;
     /** #2941: false until startup registration (pointer + registry entry) has
@@ -197,16 +197,16 @@ const splitWarnedBases = new Set<string>();
  *  instance. No target: this answers "what would ANY host resolve to".
  *  Errors resolve to null rather than failing health, which every attacher and
  *  spawn-wait keys on. */
-function auxProxyShot(opts: ProxyOptions): { proxy: string | null; source: string | null } {
+async function auxProxyShot(opts: ProxyOptions): Promise<{ proxy: string | null; source: string | null }> {
     try {
-        const decision = resolveProxyDecision(opts.routes, opts.proxy, undefined, opts.auxProxyFallback ?? opts.proxyFallback);
+        const decision = await httpProxyDecision(opts, undefined, true);
         return { proxy: decision.proxy ?? null, source: decision.source };
     } catch {
         return { proxy: null, source: null };
     }
 }
 
-export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx): Promise<void> {
+export async function handleAdminRoute(req: http.IncomingMessage, res: http.ServerResponse, ctx: AdminCtx, requestSignal?: AbortSignal): Promise<void> {
     const { opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, watcherLastSeen, isShuttingDown } = ctx;
     // SECURITY: the /__bili/ management endpoints (config read/write, reload,
     // session stats) are privileged — a remote caller who can reach them can
@@ -307,6 +307,13 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         return;
     }
     if (req.method === "GET" && req.url === "/__bili/health") {
+        // A pooled socket may outlive the listener, even across proxy discovery.
+        function replyDraining(): void {
+            if (req.httpVersionMajor === 1) res.setHeader("connection", "close");
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: false, reason: "draining" }));
+        }
+        if (isShuttingDown?.()) return replyDraining();
         // #2941: 503 while registration is still pending — every consumer
         // (launcher spawn-wait, attach discovery, host-native respawn) keys on
         // HTTP ok, so one gate covers all of them; pre-boot the instance is
@@ -316,12 +323,15 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             res.end(JSON.stringify({ ok: false, reason: "starting" }));
             return;
         }
+        // Polling liveness needs the instance identity, not an OS proxy lookup.
+        const aux = req.headers["x-bili-health-probe"] === "liveness" ? undefined : await auxProxyShot(opts);
+        if (requestFinished(req, res) || res.headersSent) return;
+        if (isShuttingDown?.()) return replyDraining();
         res.writeHead(200, { "content-type": "application/json" });
         // #1322: watchdog state is part of the health contract — attachers and
         // operators can see whether this proxy dies with its sessions (armed)
         // or outlives them all (daemon squatting a stable port).
-        const aux = auxProxyShot(opts);
-        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), auxProxy: aux.proxy, auxProxySource: aux.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
+        res.end(JSON.stringify({ ok: true, upstream: opts.upstream, version: VERSION, commit: BUILD_COMMIT, instanceId, pid: process.pid, startedAt: instanceStartedAt, blindTunnels: getBlindTunnelStats(), auxProxy: aux?.proxy, auxProxySource: aux?.source, watchdog: { armed: initialWatcherPid !== null, parentPid: initialWatcherPid ?? undefined, watchers: [...proxyWatchers] } }));
         return;
     }
     // Web config UI (served as HTML, separate from the JSON health check above).
@@ -468,7 +478,8 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     if (req.method === "POST" && req.url === "/__bili/storage/split-brain/ack") return handleSplitBrainAck(req, res, log);
     if (req.method === "GET" && req.url === "/__bili/upstream") {
         const target = opts.upstream;
-        const decision = resolveProxyDecision(opts.routes, opts.proxy, target, opts.proxyFallback);
+        const decision = await httpProxyDecision(opts, target);
+        if (requestFinished(req, res) || res.headersSent) return;
         const connection = getUpstreamConnectionStatus();
         const connectionMatchesTarget = (() => {
             if (!connection.url) return false;
@@ -493,15 +504,17 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         const target = opts.upstream;
         const targetUrl = new URL(target).origin;
         // Keep the whole decision: #2809's skippedProxy diagnostic rides on it.
-        const decision = resolveProxyDecision(opts.routes, opts.proxy, target, opts.proxyFallback);
+        const decision = await httpProxyDecision(opts, target);
+        if (requestFinished(req, res) || res.headersSent || requestSignal?.aborted) return;
         const proxyUrl = decision.proxy;
         try {
             const result = await fetchWithTimeout(targetUrl, {
                 method: "HEAD",
                 redirect: "follow",
                 ...(proxyUrl ? { dispatcher: proxyDispatcher(proxyUrl, 15_000) } : {}),
-            }, 15_000);
+            }, 15_000, requestSignal);
             result.clearTimer();
+            if (requestFinished(req, res) || res.headersSent || requestSignal?.aborted) return;
             recordUpstreamConnection(targetUrl, proxyUrl);
             // #1682: a successful probe clears active alerts for this host so
             // the banner reflects the fix immediately, without waiting for traffic.
@@ -509,6 +522,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ ok: true, status: result.response.status, target: targetUrl, proxy: proxyUrl ?? null }));
         } catch (error) {
+            if (requestFinished(req, res) || res.headersSent || requestSignal?.aborted) return;
             // #1682: probe failures deliberately do NOT feed the alert table —
             // they are user-initiated diagnostics, not live-traffic evidence.
             recordUpstreamConnection(targetUrl, proxyUrl, error, decision.skippedProxy);
@@ -1589,15 +1603,17 @@ async function sendStatus(res: http.ServerResponse, opts: ProxyOptions, laneHost
     } catch {
         // fs hiccup: report running state only, never fail the status endpoint
     }
+    if (res.writableEnded || res.destroyed || res.headersSent || res.socket?.destroyed) return;
+    const resident = listSessions();
     res.writeHead(200, { "content-type": "application/json" });
-    const splitWarnings = splitSessionWarnings(listSessions());
+    const splitWarnings = splitSessionWarnings(resident);
     for (const w of splitWarnings) {
         if (!splitWarnedBases.has(w.base)) {
             splitWarnedBases.add(w.base);
             loggerLog("warn", `split-session canary (#2170): conversation ${w.base} has live traffic under multiple session keys (design persona forks are excluded): ${w.sessions.map((s) => `${s.id} (requests=${s.requests})`).join("; ")}. For a non-persona host this is the #2165 failure shape (stolen anchor / never-compressing split) — investigate if unexpected.`);
         }
     }
-    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(listSessions()), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire() }, null, 2));
+    res.end(JSON.stringify({ version: VERSION, commit: BUILD_COMMIT, origin: laneHost ?? null, diskVersion, stale, lastInstall, updateReady: updateReadyPayload(), autoRestartOnUpdate: opts.autoRestartOnUpdate, advisory: currentAdvisoryPayload(), resolverWedge: getResolverWedgeState(), updatePolicy: updatePolicyPayload(), pluginAdvisories: detectCostAdvisories(process.env), inFlight: totalInFlight(), splitSessions: splitWarnings, conflicts: summarizeConflicts(resident), storage: storageStatusWire(), snapshotShadow: snapshotShadowStatusWire(), attribution: attributionStatusWire() }, null, 2));
 }
 
 // #2090 plan A — read-only view backing the web UI's "Signed upstreams" card:

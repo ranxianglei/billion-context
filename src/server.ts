@@ -17,7 +17,7 @@ import { effectivePromptCacheRouting, findRoute, findRouteKey, lookupContextLimi
 import { rewriteV1InternalPathToGoogle } from "./v1internal.js";
 import { contextFromRegistry, loadRegistry, peekRegistryContext, peekRegistryOutputLimit, peekRegistryPriceProfile } from "./registry.js";
 import { fetchWithTimeout, upstreamTimeoutMs } from "./fetch-util.js";
-import { getUpstreamConnectionStatus, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
+import { getUpstreamConnectionStatus, httpProxyDecision, resolveProxy, resolveProxyDecision, proxyDispatcher, type UpstreamProxyDecision } from "./upstream-proxy.js";
 import { buildProxyFailureResponse, isExpectedFailFast, type SkippedProxyInfo } from "./upstream-fail.js";
 import { hostIdForLog, maskHostPortForLog, setMaskHostsEnabled, maskUrlForDiagnostics, maskUrlForLog, maskUrlsInText } from "./log-mask.js";
 import { subagentPromptTask } from "./session-title.js";
@@ -349,6 +349,10 @@ export function resolveUpstream(_opts: ProxyOptions, reqUrl: string, req?: http.
 // handler only aborts when !writableEnded), leaving a zombie fetch holding its
 // socket for the full upstream idle timeout.
 const requestAborts = new WeakMap<http.ServerResponse, AbortController>();
+
+export function requestFinished(req: http.IncomingMessage, res?: http.ServerResponse): boolean {
+    return !!(res?.writableEnded || res?.destroyed || req.aborted || req.socket?.destroyed || res?.socket?.destroyed);
+}
 
 export function registerRequestAbort(res: http.ServerResponse, ac: AbortController): void {
     // 取消可能已在 preflight 与 relay 交接前发生，close 事件不会重放。
@@ -1066,11 +1070,16 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
         );
     });
     // #1452: explicit keep-alive idle budget. Node's implicit default is
-    // 5000ms; the default here matches it exactly (zero behavior change), but
+    // 5000ms; the advertised timeout defaults to the same value, but
     // the knob exists so pooled clients can deliberately extend or shorten the
     // reuse window instead of guessing at Node internals.
     const keepAliveTimeoutMs = knobKeepAliveTimeoutMs();
     server.keepAliveTimeout = keepAliveTimeoutMs;
+    // Allow a local Windows client to reuse the socket across a scheduling
+    // stall at the five-second poll boundary. Keep the advertised budget.
+    if (process.platform === "win32" && isLoopbackAddress(opts.host) && keepAliveTimeoutMs === 5_000 && typeof server.keepAliveTimeoutBuffer === "number") {
+        server.keepAliveTimeoutBuffer = Math.max(server.keepAliveTimeoutBuffer, 5_000);
+    }
     // #1529: terminal backstop for the clientError drain path. After the bail
     // end(), a peer that never sends FIN holds the socket half-open on our
     // side indefinitely (the kat reaper keys off completed responses; Node
@@ -2041,7 +2050,7 @@ export async function startServer(opts: ProxyOptions): Promise<http.Server> {
     // #3544: POST /__bili/shutdown (stale-proxy rotation from a newer
     // generation's bring-up) takes this exact graceful path.
     engine.lifecycleHooks.requestShutdown = (reason) => shutdown(reason);
-    // #18: expose the live shutdown flag so the admin watcher route can stop
+    // #18: expose the live shutdown flag so watcher and health routes can stop
     // accepting keep-alive heartbeats mid-drain (they would pin server.close).
     engine.lifecycleHooks.isShuttingDown = () => shuttingDown;
     const onSigterm = () => shutdown("SIGTERM");
@@ -3580,13 +3589,13 @@ export function forwardUpstreamUrl(req: http.IncomingMessage, opts: ProxyOptions
     return rewritten.replace(/^mitm:\/\//, "https://");
 }
 
-export function buildForwardTarget(
+export async function buildForwardTarget(
     req: http.IncomingMessage,
     opts: ProxyOptions,
     route: ReturnType<typeof resolveUpstream>,
     affinity?: string,
     hopMarker?: string,
-): ForwardTarget {
+): Promise<ForwardTarget> {
     const upstreamUrl = forwardUpstreamUrl(req, opts, route);
     const headers: Record<string, string> = {};
     const reqConnNamed = connectionNamedHeaders(req.headers["connection"]);
@@ -3642,7 +3651,7 @@ export function buildForwardTarget(
     if (affinity && (!convSource || convSource.name === "x-bili-plugin-conversation")) {
         headers["x-session-id"] = affinity;
     }
-    const decision = resolveProxyDecision(opts.routes, opts.proxy, route?.rewrittenUrl ?? upstreamUrl, opts.proxyFallback);
+    const decision = await httpProxyDecision(opts, route?.rewrittenUrl ?? upstreamUrl);
     logUpstreamProxyDecision(opts, upstreamUrl, decision);
     return { upstreamUrl, headers, proxyUrl: decision.proxy, skippedProxy: decision.skippedProxy };
 }
@@ -3652,12 +3661,14 @@ export function buildForwardTarget(
 // arm) so the session's stable prefix lands on the SAME cache line as the
 // main turn; only the tail differs (one neutral question, small output
 // budget). The answer never enters any history — it only decides whether the
-// main request gets a directive or nothing. Timeout-bounded (no client abort
-// handle exists at prepare time): a hung decision degrades to "inject
+// main request gets a directive or nothing. Timeout-bounded and cancelled
+// on client disconnect: a hung decision degrades to "inject
 // nothing this round", and repeated hard failures fall back to the legacy
 // advisory nudge via the ladder in nudge-decide.ts.
 export async function runNudgeDecision(args: {
     req: http.IncomingMessage;
+    res?: http.ServerResponse;
+    signal?: AbortSignal;
     opts: ProxyOptions;
     protocol: "anthropic" | "openai" | "google" | "responses";
     sideBody: Record<string, unknown>;
@@ -3668,7 +3679,8 @@ export async function runNudgeDecision(args: {
     let outcome: DecisionOutcome;
     try {
         const route = resolveUpstream(opts, req.url ?? "", req);
-        const target = buildForwardTarget(req, opts, route);
+        const target = await buildForwardTarget(req, opts, route);
+        if (requestFinished(req, args.res) || args.signal?.aborted) return { kind: "failed", detail: "client disconnected before decision" };
         let url = target.upstreamUrl;
         if (protocol === "google" && url.includes(":streamGenerateContent")) {
             url = url.replace(":streamGenerateContent", ":generateContent");
@@ -3683,7 +3695,7 @@ export async function runNudgeDecision(args: {
                 log("warn", `[acp-decide] session=${session.id} re-sign failed; sending the previous signature: ${String(err)}`);
             }
         }
-        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS);
+        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, DECIDE_TIMEOUT_MS, args.signal);
         try {
             if (!response.ok) {
                 outcome = { kind: "failed", detail: `HTTP ${response.status}` };
@@ -3703,6 +3715,7 @@ export async function runNudgeDecision(args: {
     } catch (e) {
         outcome = { kind: "failed", detail: String(e) };
     }
+    if (requestFinished(req, args.res) || args.signal?.aborted) return { kind: "failed", detail: "client disconnected during decision" };
     recordDecision(session.metadata, outcome.kind !== "failed");
     markDirty(session);
     log(
@@ -4897,7 +4910,10 @@ export async function preflightCompressIfNeeded(
     log("warn", `[${session.id}] context ${tokenCount} tokens reached preflight target ${compressionTarget}${growthArmed ? " (auto-fold growth floor)" : ""}${completionReserve > 0 ? ` (window ${config.modelContextLimit} minus proven completion reservation ${completionReserve})` : ""} (model window ${limit}, model=${model}; usage-baseline=${baselineFloor > 0 ? baselineFloor : "none"} local-est=${Math.round(calibratedText)}${kFactor !== undefined ? ` raw=${Math.round(textEstimate + overheadEstimate)} k̂=${kFactor.toFixed(2)}` : ""}); preflight compressing before forward`);
     // #300: stamp the chain marker so a downstream bili skips these
     // summarization calls too (preflight always processes).
-    const { upstreamUrl: clientUpstreamUrl, headers, proxyUrl } = buildForwardTarget(req, opts, route, affinity, instanceId);
+    const { upstreamUrl: clientUpstreamUrl, headers, proxyUrl } = await buildForwardTarget(req, opts, route, affinity, instanceId);
+    if (requestFinished(req, res)) {
+        return { failFast: true, status: 0, message: "client disconnected before preflight", retryable: false, respond: false };
+    }
     // #9258: preflight summaries egress with the SAME dialect as the main forward
     // path. On a `v1internalEgress: "standard"` route, rewrite the path to standard
     // Google and drop the v1internal envelope; cloudcode (default) keeps
@@ -5669,6 +5685,8 @@ const defaultPlanStrategy = new DefaultPlanStrategy();
  *  model's text verbatim (the summary) instead of parsing a decision JSON. */
 async function runSummaryCall(args: {
     req: http.IncomingMessage;
+    res?: http.ServerResponse;
+    signal?: AbortSignal;
     opts: ProxyOptions;
     protocol: "anthropic" | "openai" | "google" | "responses";
     sideBody: Record<string, unknown>;
@@ -5678,7 +5696,8 @@ async function runSummaryCall(args: {
     const { req, opts, protocol, sideBody, session, log } = args;
     try {
         const route = resolveUpstream(opts, req.url ?? "", req);
-        const target = buildForwardTarget(req, opts, route);
+        const target = await buildForwardTarget(req, opts, route);
+        if (requestFinished(req, args.res) || args.signal?.aborted) return undefined;
         let url = target.upstreamUrl;
         if (protocol === "google" && url.includes(":streamGenerateContent")) {
             url = url.replace(":streamGenerateContent", ":generateContent");
@@ -5697,7 +5716,7 @@ async function runSummaryCall(args: {
         // own model — its latency IS the model's generation time, so a tight wall-clock
         // cap would only truncate legitimately slow summaries. fetchWithTimeout still
         // arms its standard idle watchdog (stuck-stream protection) via the default budget.
-        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) });
+        const { response, clearTimer } = await fetchWithTimeout(url, { method: "POST", headers, body: bodyStr, dispatcher: proxyDispatcher(target.proxyUrl) }, undefined, args.signal);
         try {
             if (!response.ok) {
                 log("warn", `[acp-passive] session=${session.id} summary call HTTP ${response.status}`);
@@ -5733,6 +5752,8 @@ async function runSummaryCall(args: {
  *  stream.ts (egress fold view + effectiveConfig when egress-authority). */
 export async function runPassiveCompress(args: {
     req: http.IncomingMessage;
+    res?: http.ServerResponse;
+    signal?: AbortSignal;
     opts: ProxyOptions;
     protocol: "anthropic" | "openai" | "google" | "responses";
     session: Session;
@@ -5790,7 +5811,8 @@ export async function runPassiveCompress(args: {
         const promptText = buildSummaryPrompt(rg.startRef, rg.endRef, topic);
         const sideBody = buildSideBody(promptText, SUMMARY_MAX_TOKENS);
         if (sideBody === undefined) return { ok: false, detail: "no summary side-body" };
-        const summary = await runSummaryCall({ req, opts, protocol, sideBody, session, log });
+        const summary = await runSummaryCall({ req, res: args.res, signal: args.signal, opts, protocol, sideBody, session, log });
+        if (requestFinished(req, args.res) || args.signal?.aborted) return { ok: false, detail: "client disconnected during summary" };
         if (summary === undefined) return { ok: false, detail: "summary call returned nothing" };
         foldRanges.push({ startRef: rg.startRef, endRef: rg.endRef, summary, ...(topic !== undefined ? { topic } : {}) });
     }

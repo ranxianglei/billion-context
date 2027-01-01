@@ -10,7 +10,7 @@ import { conversationSignalAnthropic, conversationSignalGoogle, conversationSign
 import { resolveCompress, resolveCompressPrompts, resolveCompressSurfaceDetailed, resolveRequestConfig, type CompressSettings } from "../compress-settings.js";
 import { storeUnpromptedGate } from "../unprompted-gate.js";
 import { FALLBACK_EFFECTIVE_WINDOW_FLOOR, findRoute, findRouteKey, lookupContextLimit, resolveConfiguredOutputLimit, resolveCompressProtocol, resolveDeclaredProtocol, resolveModelEntry, type ProxyOptions } from "../config.js";
-import { resolveProxyDecision } from "../upstream-proxy.js";
+import { httpProxyDecision } from "../upstream-proxy.js";
 import { bundledSnapshotOutputLimit, contextFromRegistry, peekRegistryContext, peekRegistryPriceProfile } from "../registry.js";
 import { stampBillingPrice } from "../billing.js";
 import { recordClientUa } from "../client-ua-registry.js";
@@ -96,7 +96,7 @@ import { inspectEnvelopeRetirement } from "./envelope.js";
 import { storeEffectiveImageRescale } from "../store.js";
 import { DEFAULT_DECIDE_MAX_TOKENS } from "../nudge-decide.js";
 import { featureEnabled } from "../rollout.js";
-import { BodyTooLargeError, buildForwardTarget, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubBiliEnvelopeFields, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
+import { BodyTooLargeError, declPinConflictWarned, forward, forwardUpstreamUrl, googleModelFromPath, googlePathKind, headroomEffectiveLogged, headroomFallbackLogged, headerValue, imageBillingFor, imageReserveFor, imageTokenCapFor, isCountTokensRequest, isPreflightFailFast, NON_CONVERSATION_RELAY_WARN_CAP, nonConversationRelayWarned, prepareCountTokens, preflightCompressIfNeeded, readBody, requestFinished, resolveKnownOutputCeiling, resolveUpstream, resignSettingsFor, selfAddressedLocalPath, scrubAnthropicPck, scrubBiliEnvelopeFields, scrubCompatDrop, scrubMsgIdFields, vertexAnthropicModelFromPath, warnModelNameMissIfNew, warnRouteMissIfNew, type Prepared } from "../server.js";
 import { evaluateStreamCandidate, probeStreamedBody, scanStreamed, streamReadBody, type StreamedBody, type StreamScanResult } from "./body-stream.js";
 import { logRequestCost } from "./request-cost.js";
 import { normalizeVertexModelId } from "../vertex.js";
@@ -384,8 +384,8 @@ async function handleRequest(
     // endpoint dispatch) moved to src/server/admin.ts behind the loopback +
     // trusted-origin gate; it answers admin requests itself, and non-admin
     // traffic falls through to the proxy pipeline below.
-    await handleAdminRoute(req, res, adminCtx);
-    if (res.writableEnded) return;
+    await handleAdminRoute(req, res, adminCtx, decodingSignal);
+    if (requestFinished(req, res) || decodingSignal.aborted) return;
 
     // RETIRED-PROTOCOL GUARD (#8994/#9011): the x-bili-env envelope wire
     // protocol is retired. A request that still carries any envelope surface —
@@ -567,13 +567,16 @@ async function handleRequest(
         // counterpart — self-proxy, link-local/metadata always denied;
         // loopback/private denied for remote clients unless allowlisted.
         if (route?.tunnel) {
+            const egress = await httpProxyDecision(opts, route.rewrittenUrl ?? route.upstream);
+            if (requestFinished(req, res)) return;
             const verdict = await checkTunnelDestination(route.upstream, {
                 selfPort: req.socket.localPort ?? undefined,
                 clientLoopback: isLoopbackAddress(req.socket.remoteAddress),
                 allowlist: tunnelAllowlistFromEnv(),
                 // #2124: delegate hostname classification when egress leaves via an upstream proxy (same per-destination decision buildForwardTarget uses below).
-                egressProxied: resolveProxyDecision(opts.routes, opts.proxy, route.rewrittenUrl ?? route.upstream, opts.proxyFallback).proxy !== undefined,
+                egressProxied: egress.proxy !== undefined,
             });
+            if (requestFinished(req, res)) return;
             if (!verdict.ok) {
                 log("warn", `[tunnel] denied ${maskUrlsInText(route.upstream)}: ${verdict.message}`);
                 // #1686: a resolution failure is transport-class (the resolver was
@@ -3928,7 +3931,7 @@ async function handleRequest(
                         laneBilling = route?.rewrittenUrl;
                     }
                     const preparedOut = await runLane(inbound, outbound, {
-                        parsed: laneParsed, req, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
+                        parsed: laneParsed, req, res, signal: decodingSignal, opts, core, config: reqConfig, prompts: reqPrompts, surface: reqSurface, log, session,
                         pluginMode, internalFallback, nativeWindow: laneNativeWindow, model: laneModel, stream: laneStream,
                         visibilityMarkers, upstreamOrigin, billingUpstream: laneBilling, decide, isReprepare: isReprepare ?? false, incrHit,
                         reasoning: protocol === "google" ? undefined : reasoningCfg, resolvedModel: requestModel,

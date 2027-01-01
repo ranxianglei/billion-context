@@ -1,8 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import net from "node:net";
 import tls from "node:tls";
 import { Pool, ProxyAgent } from "undici";
-import type { ProviderRoutes } from "./config.js";
+import type { ProviderRoutes, ProxyOptions } from "./config.js";
 import { log as loggerLog } from "./logger.js";
 import { maskHostInText, maskHostPortForDisplay, maskUrlForLog, maskIpsInText, maskUrlsInText, redactSecretsInText } from "./log-mask.js";
 import { autoSelectFamilyAttemptTimeoutMs, upstreamTimeoutMs } from "./fetch-util.js";
@@ -252,29 +252,67 @@ function registryValue(output: string, name: string): string | undefined {
     return output.match(new RegExp(`^\\s*${escaped}\\s+REG_\\w+\\s+(.+)$`, "mi"))?.[1]?.trim();
 }
 
-function readWindowsSystemProxy(): WindowsSystemProxy {
+const registryArgs = ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"];
+const registryOptions = { encoding: "utf8", windowsHide: true, timeout: 3000 } as const;
+let windowsProxyPending: Promise<WindowsSystemProxy> | undefined;
+
+function decodeWindowsSystemProxy(output: string): WindowsSystemProxy {
+    const enabledRaw = registryValue(output, "ProxyEnable");
+    const enabled = enabledRaw === "0x1" || enabledRaw === "1";
+    const proxy = enabled ? parseWindowsProxyServer(registryValue(output, "ProxyServer") ?? "") : {};
+    const bypass = registryValue(output, "ProxyOverride");
+    const autoConfigUrl = registryValue(output, "AutoConfigURL");
+    return { enabled, ...proxy, ...(bypass && { bypass }), ...(autoConfigUrl && { autoConfigUrl }) };
+}
+
+function cachedWindowsSystemProxy(): WindowsSystemProxy | undefined {
     if (process.platform !== "win32") return { enabled: false };
+    if (windowsProxyCache && Date.now() - windowsProxyCache.at < 5000) return windowsProxyCache.value;
+    return undefined;
+}
+
+function readWindowsSystemProxy(): WindowsSystemProxy {
+    const cached = cachedWindowsSystemProxy();
+    if (cached) return cached;
     const now = Date.now();
-    if (windowsProxyCache && now - windowsProxyCache.at < 5000) return windowsProxyCache.value;
     let value: WindowsSystemProxy = { enabled: false };
     try {
-        const output = execFileSync("reg", [
-            "query",
-            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-        ], { encoding: "utf8", windowsHide: true, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] });
-        const enabledRaw = registryValue(output, "ProxyEnable");
-        const enabled = enabledRaw === "0x1" || enabledRaw === "1";
-        const staticProxy = enabled ? parseWindowsProxyServer(registryValue(output, "ProxyServer") ?? "") : {};
-        value = {
-            enabled,
-            ...staticProxy,
-            ...(registryValue(output, "ProxyOverride") ? { bypass: registryValue(output, "ProxyOverride") } : {}),
-            ...(registryValue(output, "AutoConfigURL") ? { autoConfigUrl: registryValue(output, "AutoConfigURL") } : {}),
-        };
+        value = decodeWindowsSystemProxy(execFileSync("reg", registryArgs, { ...registryOptions, stdio: ["ignore", "pipe", "ignore"] }));
     } catch {
     }
     windowsProxyCache = { at: now, value };
     return value;
+}
+
+function lookupWindowsSystemProxy(): Promise<WindowsSystemProxy> {
+    if (windowsProxyPending) return windowsProxyPending;
+    const snapshot = windowsProxyCache;
+    const at = Date.now();
+    const output = new Promise<string>((resolve, reject) => {
+        execFile("reg", registryArgs, registryOptions, (error, stdout) => error ? reject(error) : resolve(stdout));
+    });
+    // Only the OS snapshot is shared. A synchronous upgrade/CONNECT can
+    // acquire a newer one before this query completes.
+    windowsProxyPending = output.then(decodeWindowsSystemProxy).catch(() => ({ enabled: false })).then(value => {
+        if (windowsProxyCache === snapshot) windowsProxyCache = { at, value };
+        return windowsProxyCache?.value ?? value;
+    }).finally(() => { windowsProxyPending = undefined; });
+    return windowsProxyPending;
+}
+
+export async function httpProxyDecision(
+    opts: Pick<ProxyOptions, "routes" | "proxy" | "proxyFallback" | "auxProxyFallback">,
+    upstreamUrl?: string,
+    auxiliary = false,
+): Promise<UpstreamProxyDecision> {
+    const fallback = () => auxiliary ? opts.auxProxyFallback ?? opts.proxyFallback : opts.proxyFallback;
+    const known = proxyDecision(opts.routes, opts.proxy, upstreamUrl, fallback() ?? {}, cachedWindowsSystemProxy);
+    if (known) return known;
+    const systemProxy = await lookupWindowsSystemProxy();
+    // Reload mutates routes in place. Re-evaluate the live settings after
+    // the OS read so the decision and the provider lane agree.
+    const current = fallback();
+    return resolveProxyDecision(opts.routes, opts.proxy, upstreamUrl, { ...current, systemProxy: current?.systemProxy ?? systemProxy });
 }
 
 export function resolveProxyDecision(
@@ -283,6 +321,16 @@ export function resolveProxyDecision(
     upstreamUrl: string | undefined,
     fallback: ProxyFallbackOptions = {},
 ): UpstreamProxyDecision {
+    return proxyDecision(routes, globalProxy, upstreamUrl, fallback, readWindowsSystemProxy)!;
+}
+
+function proxyDecision(
+    routes: ProviderRoutes,
+    globalProxy: string | undefined,
+    upstreamUrl: string | undefined,
+    fallback: ProxyFallbackOptions,
+    readSystem: () => WindowsSystemProxy | undefined,
+): UpstreamProxyDecision | undefined {
     const target = targetUrl(upstreamUrl);
     let bestKey = "";
     if (upstreamUrl) {
@@ -307,17 +355,18 @@ export function resolveProxyDecision(
         // failure diagnostics can name the skipped proxy. Egress stays direct
         // either way — only the diagnostic payload changes (#346/#357 intact).
         if (!fallback.defaultDirect) return { source: "direct" };
-        const peek = autoDetectProxy(target, fallback);
+        const peek = autoDetectProxy(target, fallback, readSystem);
+        if (!peek) return undefined;
         return peek.proxy ? { source: "direct", skippedProxy: { proxy: peek.proxy, source: peek.source } } : { source: "direct" };
     }
     const explicit = parseHttpProxy(globalProxy, fallback.biliPort)?.url;
     if (explicit) return { proxy: explicit, source: fallback.globalSource ?? "global" };
-    return autoDetectProxy(target, fallback);
+    return autoDetectProxy(target, fallback, readSystem);
 }
 
 /** Auto-detect tail shared by the normal flow and the #2809 default-direct
  *  peek: NO_PROXY → env tier → Windows bypass → Windows system proxy → direct. */
-function autoDetectProxy(target: URL | undefined, fallback: ProxyFallbackOptions): UpstreamProxyDecision {
+function autoDetectProxy(target: URL | undefined, fallback: ProxyFallbackOptions, readSystem: () => WindowsSystemProxy | undefined): UpstreamProxyDecision | undefined {
     if (target && matchesNoProxy(target, fallback.noProxy)) return { source: "no-proxy" };
     const environmentCandidates: Array<[string, string | undefined]> = target?.protocol === "http:"
         ? [["HTTP_PROXY", fallback.httpProxy], ["ALL_PROXY", fallback.allProxy]]
@@ -329,7 +378,8 @@ function autoDetectProxy(target: URL | undefined, fallback: ProxyFallbackOptions
         const scheme = unsupportedProxyScheme(value);
         if (scheme) warnUnsupportedScheme(source, value, scheme);
     }
-    const system = fallback.systemProxy ?? readWindowsSystemProxy();
+    const system = fallback.systemProxy ?? readSystem();
+    if (!system) return undefined;
     if (target && matchesNoProxy(target, system.bypass, { windowsBypass: true })) {
         return { source: "windows-bypass", ...(system.autoConfigUrl ? { autoConfigUrl: system.autoConfigUrl } : {}) };
     }
