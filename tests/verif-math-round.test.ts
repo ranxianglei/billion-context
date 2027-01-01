@@ -98,9 +98,9 @@ test("verif #10028: ToInt floors constant Real inputs into integral Int literals
 
 test("verif #10028: ToReal does not fold a non-integral Int term into a Real constant", () => {
   const ctx = newCtx();
-  const bogus = ctx.String.val("7.9").toInt();
+  const bogus = ctx.Int.val(7.9);
   assert.equal(bogus.sort, "Int");
-  assert.equal(bogus.c, 7.9, "String.toInt() records the non-integral Number value");
+  assert.equal(bogus.c, 7.9, "the fixture supplies a non-integral Int constant");
   const r = ctx.ToReal(bogus);
   assert.equal(r.sort, "Real");
   assert.equal(typeof r.c, "undefined", "non-integral Int literal must not become a Real constant");
