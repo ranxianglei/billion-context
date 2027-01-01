@@ -655,7 +655,10 @@ table.data.fold-table th, table.data.fold-table td { display: table-cell; }
 /* Log view rows (filtered mode): actual hits vs context / time-window lines. */
 .lm-ctx { opacity: 0.55; }
 .lm-hit { background: rgba(94, 164, 255, 0.14); border-radius: 3px; }
-.lm-err { color: #f85149; background: rgba(248, 81, 73, 0.1); border-radius: 3px; }
+.lm-err { color: var(--red); background: var(--red-soft); border-radius: 3px; }
+/* Explicit combined rule: errors-only rows carry lm-hit AND lm-err — the
+   red must not depend on stylesheet source order. */
+.lm-hit.lm-err { color: var(--red); background: var(--red-soft); }
 #summary-settings { margin-top: 16px; }
 .summary-target { min-width: 0; margin: 14px 0; padding: 12px; border: 1px solid var(--border); border-radius: 4px; }
 .summary-target legend { max-width: 100%; overflow-wrap: anywhere; font-size: 13px; }

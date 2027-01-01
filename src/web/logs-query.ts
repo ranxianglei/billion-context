@@ -73,7 +73,10 @@ function parseTs(line: string): number {
 }
 
 /** The level token sits right after the stamp ('<ts> [level] ...'); multi-line
- *  events repeat ts+level on every physical row, so a per-line probe is exact. */
+ *  events repeat ts+level on every physical row (the main logger re-prefixes
+ *  each physical line), so a per-line probe is exact. The host event log
+ *  (src/agent/host-log.ts) does not split multi-line messages — all its call
+ *  sites are single-line today, so no continuation rows exist to misjudge. */
 function isErrorLine(line: string): boolean {
     const m = TS_RE.exec(line);
     return m !== null && /^\s*\[error\]/.test(line.slice(m[1]!.length));
