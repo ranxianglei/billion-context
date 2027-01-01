@@ -1417,10 +1417,17 @@ export function assembleIncrementalView(opts: {
         reconcile = true;
         reconcileAnchorRid = hit.anchorRid;
         log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
+    } else if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid > lastAnchorRid) {
+        // #9963 (owner decision, m00539): AHEAD anchor — the client carries one PAST
+        // the last issued anchor (e.g. a fold receipt's carrier rid, booked above the
+        // last save()-issued anchor when the fold turn was interrupted). Demoted from a
+        // hard fail to a loud warn + serve: the cut proceeds from the client's anchor.
+        // A dead / forged rid is still caught by the live-row check above (anchorRowIdx
+        // < 0). Rule 0: warn loudly, never silently re-parse.
+        log("warn", `[incr] anchor rid ${hit.anchorRid} is AHEAD of the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — serving from the client's anchor (warn, no hard fail — #9963 owner decision)`);
     } else if (hit.anchorLost !== true && hit.anchorRid !== lastAnchoredRid) { // #9496: anchor-lost has no issued-anchor comparison
-        // Ahead anchor (> the last issued), or a behind anchor with no issued anchor
-        // (pre-fix session — the #9076 migration shim keeps its old hard fail). Hard
-        // fail (rule 0: no silent full-parse fallback).
+        // Behind anchor with NO issued anchor (pre-fix session — the #9076 migration
+        // shim keeps its old hard fail). Hard fail (rule 0: no silent full-parse fallback).
         log("error", `[incr] anchor rid ${hit.anchorRid} ≠ last anchor issued (${anchorSrc}; ledger last res rid=${lastResRid}) — stale anchor, hard fail`);
         throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not the last anchor the server issued (${anchorSrc}; ledger last res rid=${lastResRid}) — stale anchor`);
     }

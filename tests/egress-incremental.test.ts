@@ -726,9 +726,12 @@ test("assemble: #9301 — a BEHIND-but-live anchor (a reply's delivery was lost)
     assert.ok(logs.some((m) => m.includes("reconciling") && m.includes("orphan")), "the reconcile is logged loudly (rule 0 observability)");
 });
 
-test("assemble: #9301 — an AHEAD anchor (the client carries one past the last issued) still hard-fails", () => {
-    // Reconcile is for BEHIND anchors only. An anchor AHEAD of the last issued one is
-    // forged / forked — it must still hard-fail (rule 0, no silent full-parse fallback).
+test("assemble: #9301/#9963 — an AHEAD-but-live anchor (the client carries one past the last issued) is served with a loud warn (demoted from hard fail)", () => {
+    // #9963 (owner decision m00539): the AHEAD arm is demoted from a hard fail to a
+    // loud warn + serve. An ahead anchor here is a LIVE ledger row booked above the
+    // issued watermark (e.g. a fold receipt's carrier rid after an interrupted turn) —
+    // serving from it is the fix. A dead / forged (non-live) rid is still caught by the
+    // live-row check (anchorRowIdx < 0). Rule 0: warn loudly, never silently re-parse.
     const rows = [
         systemRow("SYS"),
         coreRow(1, "u1", "user", "hello", "req"),
@@ -742,12 +745,16 @@ test("assemble: #9301 — an AHEAD anchor (the client carries one past the last 
     ]);
     const hit = hitFrom(body);
     assert.equal(hit.anchorRid, 4);
-    // The server only ever issued anchor 2. The client claiming 4 is AHEAD — forged.
-    assert.throws(
-        () => assembleIncrementalView({ hit, st: mockStore(rows), sessionId: "s", log: LOG(), lastAnchorRid: 2 }),
-        IncrementalResendError,
-        "an anchor ahead of the last issued one is forged — hard fail (reconcile is behind-only)",
-    );
+    // The server only ever issued anchor 2. The client claiming 4 is AHEAD — now served.
+    const logs: string[] = [];
+    const v = assembleIncrementalView({
+        hit, st: mockStore(rows), sessionId: "s",
+        log: (_lvl, msg) => { logs.push(msg); },
+        lastAnchorRid: 2,
+    });
+    assert.ok(v !== null, "an ahead-but-live anchor is served (warn), not a hard fail (#9963)");
+    assert.equal(v.reconcile, false, "ahead does NOT reconcile (reconcile stays behind-only)");
+    assert.ok(logs.some((m) => m.includes("AHEAD") && m.includes("warn")), "the ahead arm logs loudly (rule 0 observability)");
 });
 
 test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalResendError", () => {
