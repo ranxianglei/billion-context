@@ -3243,6 +3243,22 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
+    /** #9963: is this rid a LEGITIMATE anchor — i.e. was it ever issued? The
+     *  authority is the append-only egress_flow: a fold D-retires the anchored
+     *  row from the materialized egress_state, but egress_flow never physically
+     *  deletes, so a retired rid's birth I row persists. A rid WITH a birth I row
+     *  was issued and is legitimate to anchor to even though it is no longer a
+     *  live egress_state row; a rid WITHOUT one was never issued (forged / from a
+     *  different session) and must hard-fail. This is a GENERIC legitimacy check —
+     *  it says nothing about compression, folds, or carriers; the caller decides
+     *  what to do with a legitimate-but-dead anchor (re-anchor to the live view). */
+    egressFlowHasRid(sessionId: string, rid: number): boolean {
+        const birth = this.db
+            .prepare(`SELECT 1 FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' LIMIT 1`)
+            .get(sessionId, rid);
+        return birth !== undefined;
+    }
+
     /** #7398: delete the session's egress op-log rows (state AND flow AND
      *  the usage event stream). Egress rows are self-contained (ruling
      *  7439-1: the bytes live in the rows) — there is no content-CAS to

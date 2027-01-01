@@ -22,7 +22,7 @@ import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase } from "../src/storage/driver.ts";
 import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import { stampFlowNumbers } from "../src/server/egress-lane-io.ts";
-import { assembleIncrementalView, IncrementalResendError, EGRESS_LAST_ANCHOR_KEY } from "../src/server/egress-incremental.ts";
+import { assembleIncrementalView, IncrementalResendError, EGRESS_LAST_ANCHOR_KEY, type IncrAssembledView } from "../src/server/egress-incremental.ts";
 
 type Ctx = Omit<RewriteCtx, "log"> & { log: (m: string) => void };
 type Db = ReturnType<typeof openSqliteDatabase>["db"];
@@ -139,24 +139,41 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
         console.log("[post-fold] live res rids now:", liveResAfter.join(",") || "(none)");
         assert.equal(anchorAlive.length, 0, "PRECONDITION: the fold must have retired the anchored res row");
 
-        // ---- the 500: the next incremental request carries the dead anchor ----
+        // ---- #9963: the next incremental request carries the dead anchor. The
+        // anchor was retired by the fold, but it is a LEGITIMATE anchor (its birth
+        // I row persists in the append-only egress_flow). The assembler must
+        // re-anchor it to the current live view and continue — NOT hard-500. The
+        // old behavior was a permanent deadlock: the client keeps re-citing the
+        // dead rid, every retry 500s, the session can never continue. This is a
+        // GENERIC reconciliation: the anchor-legitimacy check consults only the
+        // append-only flow (never the compression block ledger / coveredRanges /
+        // carrier), and a dead-but-legitimate anchor re-anchors to whatever the
+        // live view holds now. The live view still contains the fold's summary
+        // carrier, so the re-anchored seed carries the summary.
         const hit = {
             anchorRid, anchorIndex: 0, total: 1, arrayKey: "messages",
             elementSpans: [], body: {} as never, imageProbeHit: true,
             protocol: "anthropic", bodySystemText: "",
         } as never;
+        let result: IncrAssembledView | null = null;
         let caught: unknown = null;
         try {
-            assembleIncrementalView({ hit, st: ustore(), sessionId: sid, log: (_l, _m) => {}, lastAnchorRid: anchorRid });
+            result = assembleIncrementalView({ hit, st: ustore(), sessionId: sid, log: (_l, _m) => {}, lastAnchorRid: anchorRid });
         } catch (e) { caught = e; }
         console.log("[assemble] caught:", caught instanceof Error ? `${caught.name}: ${caught.message}` : String(caught));
-        assert.ok(caught instanceof IncrementalResendError, "must throw IncrementalResendError (-> HTTP 500)");
-        assert.match((caught as Error).message, /is not a live ledger row in the egress ledger/);
+        assert.equal(caught, null, "the folded (dead) anchor must re-anchor to the live view, not hard-500 (#9963)");
+        assert.ok(result !== null, "assemble must return a view");
+        // The seed is the WHOLE current live view (re-anchored after the view's last
+        // row) — it must still carry the fold's summary (the carrier text), proving
+        // the dead anchor re-anchored to the live view rather than being dropped or
+        // hard-failed. (The carrier is a live egress_state row, so it is in the view.)
+        const seedDump = JSON.stringify(result!.seed ?? []);
+        console.log("[assemble] seed carries the fold summary:", /the thirty-one folded messages agree to refactor the cache layer/.test(seedDump));
+        assert.match(seedDump, /the thirty-one folded messages agree to refactor the cache layer/, "the re-anchored seed must carry the fold summary (the carrier) — #9963");
         console.log("");
-        console.log("=== REPRO SUCCESS ===");
-        console.log("fold retired the anchored res row (rid " + anchorRid + "); next incremental request hard-fails:");
-        console.log("  " + (caught as Error).message);
-        console.log("  -> server.ts maps IncrementalResendError to HTTP 500 (x-bili-egress: incremental)");
+        console.log("=== #9963 FIX VERIFIED ===");
+        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead-but-legitimate anchor re-anchored to the live view:");
+        console.log("  seed carries the summary; no IncrementalResendError (no HTTP 500 deadlock).");
 
         // ---- CONTRAST: what save() would do — issue a FRESH anchor to a LIVE res row ----
         // In the real flow the compress fold happens mid-turn; the turn then completes and

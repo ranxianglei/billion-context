@@ -1288,6 +1288,13 @@ export function assembleIncrementalView(opts: {
     // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
     let lastResRid = -1;
+    // #9963: set when a dead anchor is legitimate (issued before, since retired
+    // by a fold OR any other cause) and is therefore re-anchored to the current
+    // live view below. Generic — NOT compression-specific: anchor legitimacy is
+    // a plain "was this rid ever issued" check against the append-only flow, and
+    // a dead-but-legitimate anchor re-anchors to whatever the live view holds
+    // now (which may contain no fold carrier at all).
+    let reanchored = false;
     // #9496 anchor-lost: the body carried NO <bili-anchor> (the client stripped
     // the think-channel anchor, #9471) yet a model-reply element exists to fork
     // on. The fork is the LAST model-reply element (hit.anchorIndex); the ledger
@@ -1371,14 +1378,41 @@ export function assembleIncrementalView(opts: {
             }
         }
         if (anchorRowIdx < 0) {
-            log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row — hard fail`);
-            throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            // #9963: the anchor is NOT a live egress_state row. Before hard-failing,
+            // consult the append-only flow for legitimacy: a rid with a birth I row
+            // in egress_flow WAS issued at some point (egress_state forgets it after
+            // a fold D-retires the row, but egress_flow is append-only and never
+            // physically deletes). A dead-but-legitimate anchor is re-anchored to
+            // the CURRENT live view — seed = the whole live view, cut after its last
+            // row — instead of 500ing forever (the client keeps re-citing the dead
+            // rid, so a hard fail is a permanent deadlock with no self-heal). This is
+            // a GENERIC reconciliation, not a compression-specific one: the fold is
+            // only the common cause; any other cause that retired the anchored row
+            // (or a rid whose band never had a fold carrier) re-anchors the same way.
+            // Anchor legitimacy has nothing to do with the compression flow, so no
+            // block-ledger / coveredRanges / carrier consultation happens here.
+            const legitimate = st.egressFlowHasRid?.(sessionId, hit.anchorRid) ?? false;
+            if (!legitimate) {
+                log("error", `[incr] anchor rid ${hit.anchorRid} not a live ledger row and never issued in the flow — hard fail`);
+                throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            }
+            if (view.length === 0) {
+                // Legitimate but the live view is empty — nothing to anchor to. Hard
+                // fail (rule 0: never a false resolution); the seed below could not
+                // rebuild anyway.
+                log("error", `[incr] anchor rid ${hit.anchorRid} is dead but the live view is empty — hard fail`);
+                throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+            }
+            log("warn", `[incr] anchor rid ${hit.anchorRid} is not a live ledger row but was legitimately issued (birth row in egress_flow) — re-anchoring to the current live view (last rid ${view[view.length - 1].rid}) and continuing instead of hard-failing (#9963)`);
+            anchorRowIdx = view.length - 1;
+            reanchored = true;
         }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to
-    // the scanned last res rid for pre-fix sessions. The anchorRowIdx>=0 check
-    // above still requires the anchor to be a LIVE row, so a fold that retired the
-    // anchored row still fails loud here.
+    // the scanned last res rid for pre-fix sessions. #9963: a dead anchor that was
+    // legitimately issued is re-anchored to the current live view above (anchorRowIdx
+    // now points at the view's last row) and skips the staleness/reconcile checks
+    // entirely — a dead rid cannot scope them.
     const lastAnchoredRid = lastAnchorRid ?? lastResRid;
     // #9076 review: name the comparison source + show BOTH numbers. Pre-fix the
     // message said "the ledger's last res rid", but lastAnchoredRid is now the
@@ -1401,7 +1435,14 @@ export function assembleIncrementalView(opts: {
     // client carries one the server never issued — forged / forked) still hard-fails.
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
-    if (hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
+    // #9963: a re-anchored (dead-but-legitimate) anchor skips BOTH the reconcile
+    // and the stale check below. The dead rid cannot scope a reconcile retire
+    // (buildReconcileOps requires a LIVE anchor row and would throw on the
+    // retired rid), and comparing a dead rid against the last-issued anchor is
+    // meaningless — the anchor is no longer in the view at all. The record leg
+    // then runs as a plain upsert (append the reply) and the next save() issues
+    // a fresh anchor, so the session self-heals.
+    if (!reanchored && hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
         // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
@@ -1417,7 +1458,7 @@ export function assembleIncrementalView(opts: {
         reconcile = true;
         reconcileAnchorRid = hit.anchorRid;
         log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
-    } else if (hit.anchorLost !== true && hit.anchorRid !== lastAnchoredRid) { // #9496: anchor-lost has no issued-anchor comparison
+    } else if (!reanchored && hit.anchorLost !== true && hit.anchorRid !== lastAnchoredRid) { // #9496: anchor-lost has no issued-anchor comparison; #9963: a re-anchored dead anchor skips this
         // Ahead anchor (> the last issued), or a behind anchor with no issued anchor
         // (pre-fix session — the #9076 migration shim keeps its old hard fail). Hard
         // fail (rule 0: no silent full-parse fallback).
