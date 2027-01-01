@@ -110,7 +110,9 @@ test("#sessions-list-perf: the SQL-paged list matches the full-rebuild path over
         // calls does NOT catch that (the bail happens inside the call), so
         // count webSummaryRowsByIds instead: its only production call site
         // (src/web/sessions-data.ts) sits inside the fast path, past every
-        // bail point — a count > 0 proves a page was produced from SQL.
+        // bail point — a count > 0 proves the fast path ran and attempted the
+        // SQL page fetch (a degraded or short fetch still counts, but then
+        // falls back to the full rebuild with a warn log).
         {
             const original = store.webSummaryRowsByIds;
             let pageFetches = 0;

@@ -1206,13 +1206,15 @@ function tryBuildSessionPageEgress(query: SessionPageQuery): SessionPageResult |
             // the old path never num()'s cacheLedger.agg.requests, so a JSON
             // string "3" counts as 3 there ("3" > 0, Math.max coercion) and
             // flips stub hiding. Number() reproduces ToNumber for every JSON
-            // scalar. Documented gap: single-element arrays — the old path
-            // coerces the parsed JS array ([3] → 3 via Array.toString), while
-            // json_extract yields the text '[3]' → NaN here. Corrupted-data
-            // class only (the kernel writes numbers — src/cache-ledger.ts) and
-            // it cannot flip stub hiding (NaN fails the requests <= 1 check,
-            // so the row stays visible); not worth mirroring array coercion
-            // in SQL.
+            // scalar. Documented gap: JSON arrays of any shape — the old path
+            // coerces the parsed JS array ([3] → 3, [] → 0 via Array.toString),
+            // while json_extract yields text ('[3]', '[]') → NaN here.
+            // Corrupted-data class only (the kernel writes numbers —
+            // src/cache-ledger.ts). It cannot hide a row the old path shows
+            // (NaN fails the requests <= 1 stub check, so the row stays
+            // visible); the reverse — old hiding an array-ledger stub with
+            // stats.requests <= 1 that the new path shows — needs a corrupted
+            // ledger on top. Not worth mirroring array coercion in SQL.
             requests: Math.max(num(p.statsRequests), Number(p.ledgerRequests ?? 0)),
             contextTokens: Math.max(0, num(p.statsContextTokens)),
             blocks: 0,
