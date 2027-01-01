@@ -99,7 +99,8 @@ test("applyCompressSettings maps the caps onto the resolved kernel config (#3635
 });
 
 const WIRE_SUMMARY = "Historical build completed. Preserve src/example.ts:27, error E_TEST, the no-deploy constraint, and the unfinished testing task.";
-const WIRE_RAW = "Historical source src/example.ts:27 E_TEST; do not deploy; still add tests. ".repeat(90);
+// Large enough that the credited-mass ceiling (span chars / NET_SHRINK_TOLERANCE) sits above both caps under test.
+const WIRE_RAW = "Historical source src/example.ts:27 E_TEST; do not deploy; still add tests. ".repeat(900);
 
 function wireContext(settings: unknown, cap?: number): RewriteCtx {
     const core = createCore();
