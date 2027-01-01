@@ -3176,15 +3176,24 @@ const mergeBranch = (
             const m = /^\/(.*)\/([a-z]*)$/.exec(rxC);
             if (m) return { kind: "str", t: ctx.String.val(recvC.replace(new RegExp(m[1]!, m[2]), repC)) };
           }
-          // Symbolic receiver × regex object: compile the pattern to an SMT
-          // Re term and strip ALL occurrences (str.replace_re_all is exactly
-          // JS /g replace for leftmost-non-overlapping matches). Faithful
-          // for the compiled subset (see regexToRe) — this is the real
-          // stripRenderTags path.
+          // Symbolic receiver × const regex × "" replacement: only the global
+          // form (flags exactly "g") is modeled, via str.replace_re_all
+          // (leftmost-non-overlapping, matches JS /g for the compiled subset).
+          // Non-global replaces only the FIRST match and any other flag
+          // (i/m/s/u/y/d) changes matching semantics — degrade loudly instead
+          // of folding a wrong result (#9918).
           if (rxC !== undefined && repC === "" && isStr(recv)) {
             const m = /^\/(.*)\/([a-z]*)$/.exec(rxC);
-            const patStr = m ? m[1]! : rxC;
-            const reT = regexToRe(patStr);
+            const flags = m ? m[2]! : "";
+            if (/[^g]/.test(flags)) {
+              degrade(st, at, `regex replace unsupported flags: ${flags}`);
+              return { kind: "any" };
+            }
+            if (!flags.includes("g")) {
+              degrade(st, at, "regex replace non-global");
+              return { kind: "any" };
+            }
+            const reT = regexToRe(m ? m[1]! : rxC);
             if (reT !== null) {
               return { kind: "str", t: ctx.app3("str.replace_re_all", recv.t, reT, ctx.String.val(""), "String") as Str };
             }
