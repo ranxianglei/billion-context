@@ -1070,7 +1070,15 @@ function summaryOf(s: SummarySource, live: boolean): WebSessionSummary {
 /** Sessions without any trace of activity — reqs<=1, zero context tokens, no
  *  compression blocks, no cache ledger (startup & test stubs). Hidden from every
  *  list (#1426 user ask); still reachable through a direct detail link. */
-function isEmptyStub(s: WebSessionSummary): boolean {
+interface StubFields {
+    requests?: number;
+    contextTokens?: number;
+    blocks?: number;
+    hasLedger?: boolean;
+    hasEgress?: boolean;
+}
+
+function isEmptyStub(s: StubFields): boolean {
     return (s.requests ?? 0) <= 1 && (s.contextTokens ?? 0) === 0 && (s.blocks ?? 0) === 0 && !s.hasLedger && !(s.hasEgress ?? false);
 }
 
@@ -1137,12 +1145,155 @@ interface SessionPageResult {
     pageSize: number;
 }
 
+/** #sessions-list-perf: the field subset the list's filter/facets/stub/sort faces read.
+ *  Satisfied by BOTH a real WebSessionSummary (live rows) and the probe
+ *  projection rows built below — the view never goes on the wire; page rows
+ *  come from summaryFromRow / summaryOf exactly as the old path produced. */
+interface ListRowView {
+    id: string;
+    title?: string;
+    label?: string;
+    protocol?: string;
+    clientHint?: string;
+    parentSessionId?: string;
+    requests?: number;
+    contextTokens?: number;
+    blocks?: number;
+    hasLedger?: boolean;
+    hasEgress?: boolean;
+    live?: boolean;
+    restored?: boolean;
+    lastSeen: string;
+}
+
+/** #sessions-list-perf: the egress-instance fast path for the paged session list.
+ *  Filter/sort over a probe projection of the sessions table (one scan,
+ *  json_extract scalars, zero JSON blobs, zero per-row decode), fetch full
+ *  rows for ONLY the visible page, and overlay live in-memory sessions
+ *  exactly as mergedSummaries did. Returns null whenever the projection is
+ *  unavailable (legacy tables, reconcile baseline, sidecar degraded) or the
+ *  page fetch came back short — the caller then keeps the old path. */
+function tryBuildSessionPageEgress(query: SessionPageQuery): SessionPageResult | null {
+    const probes = getStore().webListProbes();
+    if (probes === null) return null;
+    const live = new Map<string, Session>();
+    for (const s of listSessions()) live.set(s.id, s);
+    const view = new Map<string, ListRowView>();
+    // Live sessions' full rows, kept so the page assembly reuses them instead
+    // of recomputing summaryOf for every live id that lands on the page.
+    const liveRows = new Map<string, WebSessionSummary>();
+    for (const p of probes) {
+        const ls = live.get(p.sessionId);
+        if (ls) {
+            // Live sessions keep their exact old-path row (memory wins over
+            // the table — mergedSummaries' live override, incl. its stale twin).
+            const liveRow = summaryOf(ls, true);
+            view.set(p.sessionId, liveRow);
+            liveRows.set(p.sessionId, liveRow);
+            continue;
+        }
+        const label = str(p.label);
+        view.set(p.sessionId, {
+            id: p.sessionId,
+            title: displaySessionTitle(p.hostTitle ?? undefined, p.title ?? undefined, undefined),
+            // Mirror summaryOf's #1426 suppression (label === id ⇒ "no title")
+            // so the view never exposes what the row hides.
+            label: label && label !== p.sessionId ? label : undefined,
+            protocol: str(p.protocol),
+            clientHint: str(p.pluginAgent) || str(p.metaClientHint) || "",
+            parentSessionId: str(p.derivedFromSessionId) ?? str(p.derivedFromLegacy),
+            // The ledger side deliberately mirrors summaryOf's RAW JS coercion:
+            // the old path never num()'s cacheLedger.agg.requests, so a JSON
+            // string "3" counts as 3 there ("3" > 0, Math.max coercion) and
+            // flips stub hiding. Number() reproduces ToNumber for every JSON
+            // scalar. Documented gap: JSON arrays of any shape — the old path
+            // coerces the parsed JS array ([3] → 3, [] → 0 via Array.toString),
+            // while json_extract yields text ('[3]', '[]') → NaN here.
+            // Corrupted-data class only (the kernel writes numbers —
+            // src/cache-ledger.ts). It cannot hide a row the old path shows
+            // (NaN fails the requests <= 1 stub check, so the row stays
+            // visible); the reverse — old hiding an array-ledger stub with
+            // stats.requests <= 1 that the new path shows — needs a corrupted
+            // ledger on top. Not worth mirroring array coercion in SQL.
+            requests: Math.max(num(p.statsRequests), Number(p.ledgerRequests ?? 0)),
+            contextTokens: Math.max(0, num(p.statsContextTokens)),
+            blocks: 0,
+            hasLedger: Number(p.ledgerRequests ?? 0) > 0,
+            hasEgress: p.egressRecords > 0,
+            live: false,
+            restored: true,
+            lastSeen: new Date(p.updatedAt).toISOString(),
+        });
+    }
+    // Live sessions the table hasn't recorded yet (created this process).
+    for (const [id, ls] of live) {
+        if (!view.has(id)) {
+            const liveRow = summaryOf(ls, true);
+            view.set(id, liveRow);
+            liveRows.set(id, liveRow);
+        }
+    }
+    const allViews = [...view.values()];
+    const vis = allViews.filter((s) => !isEmptyStub(s));
+    lastHiddenEmpty = allViews.length - vis.length;
+    const unfilteredTotal = vis.length;
+    const q = (query.q ?? "").trim().toLowerCase();
+    const protocol = (query.protocol ?? "").trim().toLowerCase();
+    const client = (query.client ?? "").trim().toLowerCase();
+    const filtered = vis.filter((s) => {
+        if (q) {
+            const hit =
+                (s.title ?? "").toLowerCase().includes(q) ||
+                (s.label ?? "").toLowerCase().includes(q) ||
+                s.id.toLowerCase().includes(q);
+            if (!hit) return false;
+        }
+        if (protocol && (s.protocol ?? "unknown").toLowerCase() !== protocol) return false;
+        if (client && (s.clientHint ?? "").toLowerCase() !== client) return false;
+        if (query.kind === "top" && s.parentSessionId) return false;
+        if (query.kind === "child" && !s.parentSessionId) return false;
+        if (query.state === "live" && (!s.live || s.restored)) return false;
+        if (query.state === "history" && s.live && !s.restored) return false;
+        return true;
+    });
+    const total = filtered.length;
+    const pageSize = Math.min(Math.max(1, Math.floor(query.pageSize)), 200);
+    const page = Math.max(1, Math.floor(query.page ?? 1));
+    const sorted = [...filtered].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
+    const pageIds = sorted.slice((page - 1) * pageSize, page * pageSize).map((v) => v.id);
+    const rowsById = new Map<string, WebSessionSummary>();
+    const dbIds = pageIds.filter((id) => !live.has(id));
+    for (const r of getStore().webSummaryRowsByIds(dbIds)) rowsById.set(r.sessionId, summaryFromRow(r));
+    // A row the probe saw but the page fetch didn't return = the table moved
+    // under us (concurrent delete) or the read degraded — hand the whole
+    // request back to the old path rather than serve a half page.
+    if (dbIds.some((id) => !rowsById.has(id))) return null;
+    const sessions: WebSessionSummary[] = [];
+    for (const id of pageIds) {
+        const row = liveRows.get(id) ?? rowsById.get(id);
+        if (row) sessions.push(row);
+    }
+    return {
+        sessions,
+        total,
+        unfilteredTotal,
+        protocols: [...new Set(vis.map((s) => s.protocol ?? "unknown"))].sort((a, b) => a.localeCompare(b)),
+        clients: [...new Set(vis.flatMap((s) => s.clientHint ? [s.clientHint] : []))].sort((a, b) => a.localeCompare(b)),
+        page,
+        pageSize,
+    };
+}
+
 /** #1937: server-side filtered + paged view over the SAME sorted summary set
  *  as buildSessionList (stub filter first so hiddenEmpty keeps its meaning,
  *  then the case-insensitive q match on title/label/id — mirroring what the
  *  old client-side filter did). Read cost is O(index), independent of how
  *  much history lies behind the requested page. */
 export async function buildSessionPage(query: SessionPageQuery): Promise<SessionPageResult> {
+    // #sessions-list-perf: egress instances page over the sessions-table projection;
+    // null (legacy tables / reconcile baseline / degraded read) → old path.
+    const egressPage = tryBuildSessionPageEgress(query);
+    if (egressPage !== null) return egressPage;
     const all = await mergedSummaries();
     const vis = all.filter((s) => !isEmptyStub(s));
     lastHiddenEmpty = all.length - vis.length;
