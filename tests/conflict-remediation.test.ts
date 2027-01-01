@@ -215,7 +215,7 @@ test("formatConflictSection: identity-orphan-only ledger gets identity-loss fram
 
     const stockText = formatConflictSection(orphan(Date.now() - 30 * DAY), Date.now()).join("\n");
     assert.ok(stockText.includes("historical stock"), stockText);
-    assert.ok(stockText.includes("lear this ledger"), stockText);
+    assert.ok(stockText.includes("clear this ledger"), stockText);
     assert.ok(!stockText.endsWith(CONFLICT_DOCS_POINTER), stockText);
 });
 
@@ -254,7 +254,7 @@ test("formatConflictSection: mixed native-compaction + identity-orphan ledger ge
     const stockText = formatConflictSection(stock, now, "dsh").join("\n");
     assert.ok(stockText.includes("historical stock"), stockText);
     assert.ok(stockText.includes("already rebased onto"), stockText);
-    assert.ok(stockText.includes("lear this ledger"), stockText);
+    assert.ok(stockText.includes("Clear this ledger"), stockText);
     assert.ok(!stockText.includes("[suspected]"), stockText);
     assert.ok(!stockText.includes("disable"), stockText);
     assert.ok(!stockText.includes("auto-compaction"), stockText);
