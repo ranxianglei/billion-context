@@ -119,6 +119,27 @@ export function resolveBoundaries(
   const indexByMessageId =
     input.indexByMessageId ?? buildIndexByMessageId(input.messages);
 
+  // Block-to-block distill range (bN..bM): resolve the span by block ID, not
+  // by message visibility. A tier-distillation merge consumes the STORED block
+  // summaries, so the target blocks do not need to be present in the current
+  // view. Requiring a visible anchor deadlocked the nudge in long egress
+  // sessions: the raw messages (and even the rendered summary carriers) are
+  // folded out of the flow, resolveAnchorIndex threw "consumed" for the
+  // active-but-invisible blocks, the gate rejected the advertised distill span
+  // as "already compressed", and the nudge re-advertised the same span forever.
+  // Mixed message/block and message/message ranges keep the anchor path below.
+  if (start.kind === "block" && end.kind === "block") {
+    const startBlock = blockById(input.state, `b${start.numericId}`);
+    const endBlock = blockById(input.state, `b${end.numericId}`);
+    // ID-span fast path ONLY when both endpoints are existing ACTIVE blocks
+    // (the distill target). A consumed/inactive endpoint falls through to the
+    // anchor path below, which snaps it to its active ancestor (#32 livelock /
+    // promote-after-prune); a missing endpoint falls through to throw "unknown".
+    if (startBlock?.active && endBlock?.active) {
+      return resolveBlockSpan(start, end, input, indexByMessageId);
+    }
+  }
+
   let snappedBoundaries: string[] = [];
   const startAnchor = resolveAnchorIndex(
     start,
@@ -187,6 +208,92 @@ export function resolveBoundaries(
     effectiveStartRef,
     effectiveEndRef,
   };
+}
+
+/**
+ * Block-to-block distill span (bN..bM). Resolves the target blocks by ID so a
+ * tier-distillation merge can proceed even when the blocks' raw content (and
+ * rendered summary carriers) has been folded out of the current view — the
+ * merge consumes the stored block summaries, not the live messages. Missing
+ * blocks are "unknown" (typo/wrong session); retired (inactive) blocks are
+ * "consumed" (already distilled into a higher tier), matching the anchor path.
+ *
+ * `nestedBlockIds` is every ACTIVE block whose ref number falls in [lo, hi];
+ * `startIndex`/`endIndex`/`messageIds` describe the visible slice of the span
+ * when there is one, and are empty when the whole span is folded out (the
+ * distill still proceeds via `nestedBlockIds` — projectUnit's block-boundary
+ * path consumes the blocks by id and is not gated on a visible raw range).
+ */
+function resolveBlockSpan(
+  start: ParsedBoundary,
+  end: ParsedBoundary,
+  input: ResolveBoundariesInput,
+  indexByMessageId: Map<string, number>,
+): ResolvedRange {
+  // Caller guarantees both endpoints are existing ACTIVE blocks (checked before
+  // calling). Consumed/inactive or missing endpoints never reach here — they
+  // fall through to the anchor path, which snaps a consumed ref to its active
+  // ancestor (#32) or throws "unknown" for a typo.
+  const lo = Math.min(start.numericId, end.numericId);
+  const hi = Math.max(start.numericId, end.numericId);
+
+  const nestedBlockIds: string[] = [];
+  const nestedSeen = new Set<string>();
+  let minIndex = Number.POSITIVE_INFINITY;
+  let maxIndex = Number.NEGATIVE_INFINITY;
+  for (const block of activeBlocks(input.state)) {
+    // #5765: retired blocks keep active=true (retire is a flag, not
+    // deactivation), so they show up in activeBlocks() and inside [lo, hi].
+    // Consuming one in a distill merge would re-summarize its material into the
+    // parent's resident summary and flip it inactive, breaking acp_restore's
+    // rollback guarantee - and the #5765 guard would then reject the whole
+    // nudge-advertised span. Skip it: a retired block interior to the span is
+    // merged around, exactly as the pre-ID-span blockVisibleInRange path did
+    // (it never saw retired blocks; their summaries are out of the resident view).
+    if (block.retired) continue;
+    const n = blockRefNumber(block.blockId);
+    if (n === null || n < lo || n > hi) continue;
+    if (!nestedSeen.has(block.blockId)) {
+      nestedSeen.add(block.blockId);
+      nestedBlockIds.push(block.blockId);
+    }
+    const anchor = visibleBlockAnchor(block, indexByMessageId);
+    if (anchor !== null) {
+      if (anchor < minIndex) minIndex = anchor;
+      if (anchor > maxIndex) maxIndex = anchor;
+    }
+  }
+
+  const hasVisible = minIndex <= maxIndex;
+  const startIndex = hasVisible ? minIndex : 0;
+  const endIndex = hasVisible ? maxIndex : -1;
+
+  const messageIds: string[] = [];
+  for (let index = startIndex; index <= endIndex; index++) {
+    const message = input.messages[index];
+    if (message && !isRenderedSummaryMessage(message)) messageIds.push(message.id);
+  }
+
+  const reversedNote =
+    start.numericId > end.numericId
+      ? `note: refs were given reversed (${start.raw}→${end.raw}), normalized to ${end.raw}..${start.raw}`
+      : undefined;
+
+  return {
+    startIndex,
+    endIndex,
+    messageIds,
+    nestedBlockIds,
+    boundaryKind: "block",
+    protectedGaps: [],
+    snappedBoundaries: [],
+    reversedNote,
+  };
+}
+
+function blockRefNumber(blockId: string): number | null {
+  const match = /^b(\d{1,9})$/.exec(blockId);
+  return match ? Number(match[1]) : null;
 }
 
 interface AnchorResolution {
