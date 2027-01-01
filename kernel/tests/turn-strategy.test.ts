@@ -394,3 +394,109 @@ test("TurnStrategy: no recommended range spans a compress carrier message (#9800
     );
   }
 });
+
+// --- #9825: mid-hole orphans. When the only user turn is folded its anchor is
+// covered, so classifyTurnMessages finds NO visible anchor. The uncovered
+// assistant/tool tail that follows is then stranded by an empty proposal — it
+// is never recommended and accumulates on the wire forever (the live-session
+// "compression gaps"). TurnStrategy must reclaim it.
+
+test("TurnStrategy: orphaned assistant tail with no visible anchor is reclaimed, not stranded (#9825)", () => {
+  const messages: CoreMessage[] = [
+    msg("u1", "question one"),                      // m00001 (anchor)
+    msg("a1", "x".repeat(50), "assistant"),         // m00002
+    msg("a2", "y".repeat(50), "assistant"),         // m00003
+    msg("a3", "z".repeat(50), "assistant"),         // m00004 (orphan tail)
+    msg("a4", "w".repeat(50), "assistant"),         // m00005 (orphan tail)
+  ];
+  const state = createInitialState();
+  state.messageRefs = assignRefs(messages, {
+    existing: state.messageRefs,
+    nextIndex: 1,
+  }).map;
+  // Turn 1 (u1 + a1 + a2) is folded into an active block; its anchor u1 is
+  // covered. a3/a4 are an uncovered continuation with NO new user message.
+  state.blocks = [coveredBlock(["u1", "a1", "a2"])];
+  // Visible view: u1, a1, a2 removed (covered); a3, a4 remain — no user msg.
+  const visible = [messages[3], messages[4]];
+  const proposal = new TurnStrategy().propose({
+    view: { messages: visible, blocks: state.blocks },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+  });
+  const ranges = proposal.contextRanges.compressible;
+  const coveredRefs = new Set<string>();
+  for (const r of ranges) {
+    const s = refNumber(r.startRef)!;
+    const e = refNumber(r.endRef)!;
+    for (let i = s; i <= e; i++)
+      coveredRefs.add("m" + String(i).padStart(5, "0"));
+  }
+  assert.ok(
+    coveredRefs.has("m00004"),
+    "orphan tail a3 (m00004) must be reclaimed, got " +
+      JSON.stringify(ranges.map((r) => [r.startRef, r.endRef])),
+  );
+  assert.ok(
+    coveredRefs.has("m00005"),
+    "orphan tail a4 (m00005) must be reclaimed, got " +
+      JSON.stringify(ranges.map((r) => [r.startRef, r.endRef])),
+  );
+  // The post-screen product (proposal.ranges — what the host actually
+  // consumes) must carry the orphans too, not just the pre-screen
+  // contextRanges. If screening ever drops the orphan tail, this fails.
+  const productRefs = new Set<string>();
+  for (const r of proposal.ranges) {
+    const s = refNumber(r.startRef)!;
+    const e = refNumber(r.endRef)!;
+    for (let i = s; i <= e; i++)
+      productRefs.add("m" + String(i).padStart(5, "0"));
+  }
+  assert.ok(
+    productRefs.has("m00004") && productRefs.has("m00005"),
+    "post-screen ranges must reclaim the orphan tail, got " +
+      JSON.stringify(proposal.ranges.map((r) => [r.startRef, r.endRef])),
+  );
+});
+
+test("TurnStrategy: no-anchor orphan tail chunks under pressure (#9825)", () => {
+  // Three orphan assistants, no user message → no anchor → synthetic-turn path.
+  // pressureTarget exercises the chunking branch (not the degenerate single
+  // span that minCompressRange=0 alone hits).
+  const messages: CoreMessage[] = [
+    msg("a1", "x".repeat(30), "assistant"), // m00001 (~8 tokens)
+    msg("a2", "y".repeat(30), "assistant"), // m00002
+    msg("a3", "z".repeat(30), "assistant"), // m00003
+  ];
+  const state = assignAll(messages);
+  const proposal = new TurnStrategy().propose({
+    view: { messages, blocks: [] },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+    pressureTarget: 12,
+  });
+  const groups = proposal.contextRanges.compressible;
+  assert.ok(
+    groups.length > 1,
+    "~24-token orphan tail @ target 12 must split into 2+ ranges, got " +
+      JSON.stringify(groups.map((r) => [r.startRef, r.endRef])),
+  );
+  // Every orphan covered exactly once — no straddle, no gap.
+  const seen = new Set<string>();
+  for (const r of groups) {
+    const s = refNumber(r.startRef)!;
+    const e = refNumber(r.endRef)!;
+    for (let i = s; i <= e; i++) {
+      const id = "m" + String(i).padStart(5, "0");
+      assert.ok(!seen.has(id), "no message may appear in two ranges: " + id);
+      seen.add(id);
+    }
+  }
+  assert.ok(
+    seen.has("m00001") && seen.has("m00002") && seen.has("m00003"),
+    "all orphans must be reclaimed, got " +
+      JSON.stringify(groups.map((r) => [r.startRef, r.endRef])),
+  );
+});

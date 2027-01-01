@@ -58,7 +58,7 @@ import type {
   RecommendStrategy,
 } from "./recommend-strategy.js";
 
-/** Empty proposal — nothing turn-aligned to recommend (turnAligned off / no anchors). */
+/** Empty proposal — nothing turn-aligned to recommend (turnAligned off). */
 function emptyProposal(): RecommendProposal {
   const contextRanges: ContextRanges = { compressible: [], protected: [] };
   return { ranges: [], contextRanges, mergedUnits: [] };
@@ -73,8 +73,15 @@ export class TurnStrategy implements RecommendStrategy {
     const config = input.config;
     const countTokens = input.countTokens;
 
-    // Turn classification. turnAligned off (or no anchors) → nothing to do;
-    // the caller falls back to MessageRangeStrategy.
+    // turnAligned=false opts out to the legacy strategy. The caller's
+    // selection gate (compress.ts) already requires turnAligned, but keeping
+    // the promise here makes "false opts out" true at the strategy level too
+    // (defense-in-depth): without this guard a no-anchor view with turnAligned
+    // off would fall into the synthetic-turn path below and recommend the
+    // whole view, breaking the contract documented at the call site.
+    if (config.turnAligned !== true) return emptyProposal();
+
+    // Turn classification.
     const covered = coveredMessageIds(state);
     const { anchors } = classifyTurnMessages(
       messages,
@@ -82,7 +89,6 @@ export class TurnStrategy implements RecommendStrategy {
       config,
       countTokens,
     );
-    if (anchors.size === 0) return emptyProposal();
 
     // #9800 (measure 3): compress carrier messages hold a still-active block's
     // summary (the pruned view renders no anchor while the call is visible, so
@@ -120,21 +126,35 @@ export class TurnStrategy implements RecommendStrategy {
       .map((id) => indexOf.get(id))
       .filter((i): i is number => i !== undefined)
       .sort((a, b) => a - b);
-    if (anchorIdx.length === 0) return emptyProposal();
 
     // Compute the turns from the anchors: turn k spans [anchorIdx[k],
     // anchorIdx[k+1]-1] (the last turn runs to the end of the array).
     const turns: { start: number; end: number; tokens: number }[] = [];
-    for (let k = 0; k < anchorIdx.length; k++) {
-      const start = anchorIdx[k]!;
-      const end =
-        k + 1 < anchorIdx.length ? anchorIdx[k + 1]! - 1 : messages.length - 1;
+    if (anchorIdx.length === 0) {
+      // #9825: NO visible turn anchor — every uncovered message is orphaned.
+      // This is the mid-hole tail case: the only user turn was folded, so its
+      // anchor is covered, and the assistant/tool continuation that follows
+      // belongs to no turn. The old code returned an empty proposal here and
+      // the orphans accumulated on the wire forever (the live-session
+      // "compression gaps"). Treat the whole view as ONE synthetic turn so the
+      // pressure/span logic below reclaims it; buildSpanRanges splits at
+      // covered/dead holes, so an already-folded block is never straddled.
       let tokens = 0;
-      for (let i = start; i <= end; i++) {
-        const m = messages[i];
-        if (m) tokens += countMessageTokens(m, countTokens);
+      for (const m of messages) if (m) tokens += countMessageTokens(m, countTokens);
+      if (messages.length > 0)
+        turns.push({ start: 0, end: messages.length - 1, tokens });
+    } else {
+      for (let k = 0; k < anchorIdx.length; k++) {
+        const start = anchorIdx[k]!;
+        const end =
+          k + 1 < anchorIdx.length ? anchorIdx[k + 1]! - 1 : messages.length - 1;
+        let tokens = 0;
+        for (let i = start; i <= end; i++) {
+          const m = messages[i];
+          if (m) tokens += countMessageTokens(m, countTokens);
+        }
+        turns.push({ start, end, tokens });
       }
-      turns.push({ start, end, tokens });
     }
     if (turns.length === 0) return emptyProposal();
 
