@@ -29,7 +29,7 @@ import {
     renderAnchorTag,
     scanAnchorTags,
 } from "../src/server/egress-anchor.ts";
-import { resolveLastAnchor } from "../src/server/body-stream.ts";
+import { resolveAnchors } from "../src/server/body-stream.ts";
 import { stripRawStage } from "../src/marker/engine.ts";
 import {
     probeIncrResend,
@@ -107,38 +107,39 @@ test("anchor: JSON-escaped quotes inside a string value scan like the wire form"
 
 // ─── B. the streaming resolver (fail-closed) ────────────────────────────────
 
-test("resolveLastAnchor: only the LAST candidate is inspected; malformed/short reads fail closed", () => {
+test("resolveAnchors: every candidate is inspected; malformed/short reads fail closed", () => {
     const tag = renderAnchorTag(5);
     const bytes = Buffer.from('x'.repeat(10) + tag);
     const read = (off: number, len: number) => bytes.subarray(off, Math.min(off + len, bytes.length));
     // no candidates => no anchors (the probe returns null -> full parse; the res-tag fork is retired)
-    assert.deepEqual(resolveLastAnchor([], bytes.length, read), []);
+    assert.deepEqual(resolveAnchors([], bytes.length, read), []);
     // well-formed single anchor
-    assert.deepEqual(resolveLastAnchor([10], bytes.length, read), [{ rid: 5, pos: 10 }]);
-    // only the LAST candidate matters: an earlier well-formed anchor plus a
-    // malformed last one => the malformed one wins the inspection => []
+    assert.deepEqual(resolveAnchors([10], bytes.length, read), [{ rid: 5, pos: 10 }]);
+    // #10030: EVERY candidate resolves — an earlier well-formed anchor plus a
+    // malformed last one => only the well-formed one is returned (the malformed
+    // candidate is skipped, never truncating the anchor set).
     {
         const b = Buffer.from(renderAnchorTag(3) + '<bili-anchor rid="x"></bili-anchor>');
         const read2 = (off: number, len: number) => b.subarray(off, Math.min(off + len, b.length));
-        assert.deepEqual(resolveLastAnchor([0, renderAnchorTag(3).length], b.length, read2), [],
-            "the malformed LAST candidate decides — the earlier well-formed one is never inspected");
-        assert.deepEqual(resolveLastAnchor([0], b.length, read2), [{ rid: 3, pos: 0 }],
+        assert.deepEqual(resolveAnchors([0, renderAnchorTag(3).length], b.length, read2), [{ rid: 3, pos: 0 }],
+            "the malformed candidate is skipped; the earlier well-formed one still resolves");
+        assert.deepEqual(resolveAnchors([0], b.length, read2), [{ rid: 3, pos: 0 }],
             "with only the well-formed candidate, it resolves");
     }
     // discarded window (readWindow null) => fail closed => null
-    assert.equal(resolveLastAnchor([10], bytes.length, () => null), null);
+    assert.equal(resolveAnchors([10], bytes.length, () => null), null);
     // short read => fail closed
-    assert.equal(resolveLastAnchor([10], bytes.length, (off, len) => bytes.subarray(off, Math.min(off + 3, bytes.length))), null);
+    assert.equal(resolveAnchors([10], bytes.length, (off, len) => bytes.subarray(off, Math.min(off + 3, bytes.length))), null);
     // window-limited with no '>' inside the window => null (attrs may extend past)
     const big = Buffer.concat([Buffer.from('<bili-anchor rid="1"'), Buffer.alloc(9000, 0x20), Buffer.from('"></bili-anchor>')]);
     const bigRead = (off: number, len: number) => big.subarray(off, Math.min(off + len, big.length));
-    assert.equal(resolveLastAnchor([0], big.length, bigRead), null, "no '>' within the 8KiB window => cannot prove");
+    assert.equal(resolveAnchors([0], big.length, bigRead), null, "no '>' within the 8KiB window => cannot prove");
     // whole-remainder read with no '>' => definitively not the anchor form => []
     const short = Buffer.from('<bili-anchor rid="1" tail text without gt');
-    assert.deepEqual(resolveLastAnchor([0], short.length, (off, len) => short.subarray(off, Math.min(off + len, short.length))), []);
+    assert.deepEqual(resolveAnchors([0], short.length, (off, len) => short.subarray(off, Math.min(off + len, short.length))), []);
     // rid 0 => not a ledger row => []
     const zero = Buffer.from(renderAnchorTag(0));
-    assert.deepEqual(resolveLastAnchor([0], zero.length, (off, len) => zero.subarray(off, Math.min(off + len, zero.length))), []);
+    assert.deepEqual(resolveAnchors([0], zero.length, (off, len) => zero.subarray(off, Math.min(off + len, zero.length))), []);
 });
 
 // ─── C. the probe: anchor vs res-tag candidate choice ───────────────────────

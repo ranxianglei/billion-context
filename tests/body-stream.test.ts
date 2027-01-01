@@ -183,7 +183,7 @@ test("StreamSpanScanner matches on unicode bodies (span-length equivalence)", ()
 
 import { bodyHasImagesProbe } from "../src/image-tokens.ts";
 import { artifactSeedHit } from "../src/server/chain-artifacts.ts";
-import { StreamTagScanner, StreamImageProbe, StreamArtifactSeed, resolveLastAnchor } from "../src/server/body-stream.ts";
+import { StreamTagScanner, StreamImageProbe, StreamArtifactSeed, resolveAnchors } from "../src/server/body-stream.ts";
 
 function feedAll<T extends { feed(chunk: Buffer, baseAbs?: number): void }>(scanner: T, text: string, chunkSize: number): void {
     const bytes = Buffer.from(text, "utf8");
@@ -230,26 +230,29 @@ test("StreamImageProbe === bodyHasImagesProbe for all four protocols (fuzz)", ()
     }
 });
 
-test("StreamTagScanner + resolveLastAnchor resolve the LAST wire anchor", () => {
+test("StreamTagScanner + resolveAnchors resolve EVERY wire anchor in body order", () => {
     // ASCII-only so byte offsets == UTF-16 offsets.
     const Q = String.fromCharCode(34);
     const anchor = (rid: number): string => "<bili-anchor rid=" + Q + rid + Q + "></bili-anchor>";
-    // Two anchors in one body; resolveLastAnchor inspects only the LAST candidate.
+    // Two anchors in one body; resolveAnchors returns the FULL anchor set (#10030).
     const text = "SYS" + anchor(3) + " user " + anchor(7) + " tail";
     const ts = new StreamTagScanner();
     feedAll(ts, text, 3);
     const bytes = Buffer.from(text, "utf8");
-    const resolved = resolveLastAnchor(ts.anchorCandidates, bytes.length, (off, len) => bytes.subarray(off, Math.min(off + len, bytes.length)));
+    const resolved = resolveAnchors(ts.anchorCandidates, bytes.length, (off, len) => bytes.subarray(off, Math.min(off + len, bytes.length)));
     assert.notEqual(resolved, null, "short body never window-limited");
-    assert.deepEqual(resolved, [{ rid: 7, pos: text.indexOf(anchor(7)) }], "last anchor wins");
+    assert.deepEqual(resolved, [
+        { rid: 3, pos: text.indexOf(anchor(3)) },
+        { rid: 7, pos: text.indexOf(anchor(7)) },
+    ], "every anchor resolves in order");
 });
 
-test("resolveLastAnchor fails closed on window-limited anchor candidates", () => {
+test("resolveAnchors fails closed on window-limited anchor candidates", () => {
     const Q = String.fromCharCode(34);
     const readWin = (buf: Buffer) => (off: number, len: number): Buffer => buf.subarray(off, Math.min(off + len, buf.length));
     // In-window rendered anchor resolves exactly as the legacy resolver did.
     const normal = Buffer.from(Q + "<bili-anchor rid=" + Q + "42" + Q + "></bili-anchor>", "utf8");
-    assert.deepEqual(resolveLastAnchor([1], normal.length, readWin(normal)), [{ rid: 42, pos: 1 }],
+    assert.deepEqual(resolveAnchors([1], normal.length, readWin(normal)), [{ rid: 42, pos: 1 }],
         "in-window anchor resolves");
     // Window-limited: the candidate's '>' lies beyond the 8 KiB resolve window (the
     // body continues past it). We cannot prove it is not an anchor, so the resolver
@@ -257,40 +260,40 @@ test("resolveLastAnchor fails closed on window-limited anchor candidates", () =>
     // probe view and the legacy path handles the body.
     const filler = "x".repeat(9000); // >> 8 KiB before the '>'
     const limited = Buffer.from(Q + "<bili-anchor rid=" + Q + "42" + Q + filler + "></bili-anchor>", "utf8");
-    assert.equal(resolveLastAnchor([1], limited.length, readWin(limited)), null,
+    assert.equal(resolveAnchors([1], limited.length, readWin(limited)), null,
         "window-limited anchor candidate fails closed (null)");
 });
 
-test("resolveLastAnchor rejects an anchor whose close tag is absent (truncated)", () => {
+test("resolveAnchors rejects an anchor whose close tag is absent (truncated)", () => {
     const Q = String.fromCharCode(34);
     const readWin = (buf: Buffer) => (off: number, len: number): Buffer => buf.subarray(off, Math.min(off + len, buf.length));
     // Opening tag present, close tag never arrived (body ends at '>'):
     // closeAt + ANCHOR_CLOSE_LEN runs past the window, so the candidate is NOT a
-    // rendered anchor ([]). This is the resolveLastAnchor twin of the
+    // rendered anchor ([]). This is the resolveAnchors twin of the
     // verdictForAnchor close-tag-truncation branch (body-stream.ts) - the slide
     // side rejects the same way instead of treating it as an anchor.
     const truncated = Buffer.from("<bili-anchor rid=" + Q + "42" + Q + ">", "utf8");
-    assert.deepEqual(resolveLastAnchor([0], truncated.length, readWin(truncated)), [],
+    assert.deepEqual(resolveAnchors([0], truncated.length, readWin(truncated)), [],
         "anchor with an absent close tag is rejected");
 });
 
-test("resolveLastAnchor rejects rid < 1 (rid=0)", () => {
+test("resolveAnchors rejects rid < 1 (rid=0)", () => {
     const Q = String.fromCharCode(34);
     const readWin = (buf: Buffer) => (off: number, len: number): Buffer => buf.subarray(off, Math.min(off + len, buf.length));
     // rid=0 passes the attr regex (\d{1,15}) but Number("0") < 1, so the guard
     // rejects it. Mirrors verdictForAnchor's rid<1 / non-safe-integer check.
     const zero = Buffer.from("<bili-anchor rid=" + Q + "0" + Q + "></bili-anchor>", "utf8");
-    assert.deepEqual(resolveLastAnchor([0], zero.length, readWin(zero)), [],
+    assert.deepEqual(resolveAnchors([0], zero.length, readWin(zero)), [],
         "rid=0 is rejected");
 });
 
-test("StreamTagScanner anchor candidates + resolveLastAnchor: anchor-fragment fuzz", () => {
+test("StreamTagScanner anchor candidates + resolveAnchors: anchor-fragment fuzz", () => {
     // #9071 review (nit 4): the res-tag parity fuzz went away with the parser.
     // Restore fuzz coverage on the anchor path: bodies stitched from anchor-like
     // fragments (well-formed + malformed close tag + rid=0 + truncated + res-tags
     // + filler) must (1) record a StreamTagScanner candidate at exactly every
     // "<bili-anchor" byte offset an indexOf scan finds, and (2) let
-    // resolveLastAnchor run without crashing and return only well-formed anchors
+    // resolveAnchors run without crashing and return only well-formed anchors
     // (rid >= 1, safe integer) or null/[].
     const OPEN = "<bili-anchor";
     const Q = String.fromCharCode(34);
@@ -319,9 +322,9 @@ test("StreamTagScanner anchor candidates + resolveLastAnchor: anchor-fragment fu
             expected.push(Buffer.byteLength(body.slice(0, p)));
         }
         assert.deepEqual(ts.anchorCandidates, expected, "seed " + seed + ": candidate positions for " + JSON.stringify(body));
-        // (2) resolveLastAnchor: no crash; only well-formed anchors or null/[].
+        // (2) resolveAnchors: no crash; only well-formed anchors or null/[].
         const readWin = (off: number, len: number) => bytes.subarray(off, Math.min(off + len, bytes.length));
-        const resolved = resolveLastAnchor(ts.anchorCandidates, bytes.length, readWin);
+        const resolved = resolveAnchors(ts.anchorCandidates, bytes.length, readWin);
         if (resolved !== null) {
             for (const a of resolved) {
                 assert.ok(Number.isSafeInteger(a.rid) && a.rid >= 1, "seed " + seed + ": rid well-formed for " + JSON.stringify(body));

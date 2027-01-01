@@ -24,6 +24,12 @@ import {
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
 import { isAuxiliarySidecarByHeaders } from "../src/server/side-request.ts";
 import type { WireProtocol } from "../src/util.ts";
+import * as os from "node:os";
+import * as path from "node:path";
+
+// Hermetic config: the streaming probe reads egressPlaneGateOn(), which must not
+// inherit a machine config that turns the egress plane off.
+process.env.BILI_CONFIG_FILE = path.join(os.tmpdir(), "bili-body-stream-e2e-no-config.json");
 
 const resContent = (rid: number, text: string, tokens = 1): string =>
     acpTag(indexToRef(rid), tokens, "assistant", undefined, "res") + String.fromCharCode(10) + text + renderAnchorTag(rid);

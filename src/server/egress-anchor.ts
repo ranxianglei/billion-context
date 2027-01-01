@@ -36,6 +36,10 @@ export interface AnchorTag {
     readonly rid: number;
     /** byte/char offset of the `<bili-anchor` start in the body source. */
     readonly pos: number;
+    /** #10030: streaming pre-classification — true when the anchor's element is a
+     *  tool-result carrier (see egress-incremental elementIsToolResultCarrierShape).
+     *  Undefined on the legacy path (the probe reads the element from the body). */
+    readonly toolCarrier?: boolean;
 }
 
 export const ANCHOR_OPEN = "<bili-anchor";
@@ -73,7 +77,7 @@ export function renderAnchorTag(rid: number): string {
 /**
  * Scan a raw body text for every anchor in rendered form, in order.
  * String-level twin of the streaming resolver in body-stream.ts
- * (resolveLastAnchor): same strict attrs, same adjacency requirement, same
+ * (resolveAnchors): same strict attrs, same adjacency requirement, same
  * escaped-quote treatment.
  */
 export function scanAnchorTags(bodyText: string): AnchorTag[] {
