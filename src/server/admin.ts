@@ -1753,6 +1753,8 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
     let win = Number(u.searchParams.get("win") ?? "0");
     if (!Number.isFinite(win) || win < 0) win = 0;
     win = Math.min(Math.floor(win), 3600);
+    // Level filter — only "error" is supported; any other value is ignored.
+    const level = u.searchParams.get("level") === "error" ? "error" : undefined;
     const logFile = getLogPath() ?? defaultLogFile();
     // ONE enumeration shared with every other default reader: the active file
     // plus every immutable sealed generation, oldest first.
@@ -1796,7 +1798,7 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
         }
         return;
     }
-    const r = await queryLogFiles(existing, q, { ctx, winSec: win, n }, { onError: onReadError });
+    const r = await queryLogFiles(existing, q, { ctx, winSec: win, n, level }, { onError: onReadError });
     if (u.searchParams.get("raw") === "1") {
         res.writeHead(200, {
             "content-type": "text/plain; charset=utf-8",
@@ -1820,6 +1822,7 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
         omitted: r.omitted,
         lines: r.lines,
         ...(r.isMatch ? { isMatch: r.isMatch } : {}),
+        ...(r.errFlags ? { errFlags: r.errFlags } : {}),
         // Non-empty means the answer covers only the readable generations; the
         // client must not present it as the whole retained history.
         ...(unreadable.length > 0 ? { unreadable } : {}),
