@@ -19,7 +19,7 @@
  * moved here so the booking and the plugin handler share one implementation
  * with no import cycle.
  */
-import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, highestUsedIndex } from "acp-kernel";
+import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, acpTag, highestUsedIndex, indexToRef } from "acp-kernel";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
@@ -484,6 +484,28 @@ export function bookEgressCompressFold(args: {
     } catch (reanchorErr) {
         loggerLog("error", `[${session.id}] [egress-fold] threads/responses re-anchor stamp FAILED (${String(reanchorErr)}) — fold succeeded; the next continue turn decides from the recorded tail instead of a forced re-CREATE`);
     }
+    // #9963: stamp the fold receipt with an acp tag whose rid IS the anchor.
+    // rid = the booked acp_summary carrier's ledger rid ("acp summary rid") —
+    // the issuer's freshly-minted row for this fold's summary. The receipt is
+    // an ordinary tool result, never booked itself, so the tag must NOT point
+    // at the receipt row: it points at the carrier row, which IS booked, so the
+    // incremental probe / record leg resolve it to a live ledger row. The client
+    // reads the rid off the wire and anchors its next incremental resend here,
+    // instead of a pre-fold rid the fold just retired (#9963 deadlock).
+    let carrierRid: number | undefined;
+    for (const row of foldView) {
+        if (row.type === "acp_summary" && typeof row.rid === "number" && row.rid >= 1) {
+            if (carrierRid === undefined || row.rid > carrierRid) carrierRid = row.rid;
+        }
+    }
+    // Only stamp when the fold actually booked a carrier — the carrier rid is
+    // a LIVE ledger row, so the client can anchor its next incremental resend
+    // there without a dead-anchor 500. The plugin channel (skipCarrierBooking)
+    // books no carrier; its receipt rides the client's own history and mints no
+    // anchor here (its #9740 contract is "receipt returns unchanged").
+    if (carrierRid !== undefined) {
+        receiptText = acpTag(indexToRef(carrierRid), Math.max(1, Math.ceil(receiptText.length / 4)), "acp_summary", undefined, "res") + "\n" + receiptText;
+    }
     // #9570/#9623: the compress fold no longer mints an anchor on the receipt.
     // The receipt returns as an ORDINARY tool result and flows in conversation
     // order; tool calls do not need an anchor to work. (#9076 anchored the
@@ -493,5 +515,7 @@ export function bookEgressCompressFold(args: {
     // tail, and it was never booked (so not in the seed either), and the model
     // never saw its own tool result and re-sent the compress call (#9570). The
     // per-turn anchor is still minted by save() on the last booked reply.)
+    // (#9963 above is a DIFFERENT mechanism: an acp tag carrying the booked
+    // carrier's rid, not a <bili-anchor> fork on the receipt itself.)
     return receiptText;
 }
