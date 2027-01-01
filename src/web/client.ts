@@ -3453,10 +3453,10 @@ function changelogCatOf(rawLine) {
         parts.push('<div class="det-tabs" id="det-tabs">'
             + '<button class="det-tab active" data-pane="overview">' + t("det.tab_overview") + "</button>"
             + '<button class="det-tab" data-pane="blocks">' + t("det.tab_blocks") + (blocks.length ? ' <span class="hint">' + blocks.length + "</span>" : "") + "</button>"
-            + '<button class="det-tab" data-pane="handoff">' + t("det.tab_handoff") + "</button>"
+            + '<button class="det-tab" data-pane="handoff">' + t("det.live_session") + (Array.isArray(d.handoffMsgs) && d.handoffMsgs.length > 0 ? ' <span class="hint">' + d.handoffMsgs.length + "</span>" : "") + "</button>"
             // #9841: the flow log exists only on the egress plane — egress_flow
             // is the egress record; other layouts get no tab at all.
-            + (d.storageMode === "egress" ? '<button class="det-tab" data-pane="flow">' + t("det.tab_flow") + "</button>" : "")
+            + (d.storageMode === "egress" ? '<button class="det-tab" data-pane="flow">' + t("det.tab_flow") + ' <span class="hint" id="flow-tab-count"></span></button>' : "")
             + "</div>");
         parts.push('<div class="det-pane" data-pane="overview">');
         parts.push('<div class="card"><div class="card-h"><span>' + t("det.identity") + '</span></div><div class="card-b"><dl class="kv">');
@@ -3863,11 +3863,11 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         parts.push("</div>");
         parts.push('<div class="det-pane" data-pane="blocks" hidden>' + buildTreePane(blocks) + "</div>");
         parts.push('<div class="det-pane" data-pane="handoff" hidden>');
-        // #9841: egress-plane sessions hand off through the message-number
-        // list read from egress_state (same rows the tree's leaves draw);
-        // every other session keeps the markdown handoff document.
+        // #9841: egress-plane sessions show their LIVE conversation (实时会话)
+        // — the message-number list read from egress_state (same rows the
+        // tree's leaves draw); every other session keeps the markdown handoff.
         const handoffMsgList = Array.isArray(d.handoffMsgs) && d.handoffMsgs.length > 0 ? d.handoffMsgs : null;
-        parts.push('<div class="card"><div class="card-h"><span>' + t("det.handoff") + '</span><span class="hint">' + (handoffMsgList ? t("det.handoff_egress_hint", { n: handoffMsgList.length }) : t("det.handoff_hint")) + '</span></div><div class="card-b">');
+        parts.push('<div class="card"><div class="card-h"><span>' + t("det.live_session") + '</span><span class="hint">' + (handoffMsgList ? t("det.handoff_egress_hint", { n: handoffMsgList.length }) : t("det.handoff_hint")) + '</span></div><div class="card-b">');
         // #1426: copy / download actions over the rendered handoff document
         parts.push('<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap"><button id="handoff-copy-md" class="btn sm">' + t("det.handoff_copy_md") + '</button><button id="handoff-dl" class="btn sm">' + t("det.handoff_download") + "</button></div>");
         if (d.handoffTruncated) parts.push('<div class="banner warn show" style="margin:0 0 10px">' + t("det.handoff_truncated") + "</div>");
@@ -3906,7 +3906,11 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             parts.push('<div class="det-pane" data-pane="flow" hidden>');
             parts.push('<div class="card"><div class="card-h"><span>' + t("det.tab_flow") + '</span><span class="hint" id="flow-range">' + t("det.flow_hint") + '</span></div><div class="card-b">');
             parts.push('<div id="flow-log"><div class="empty"><span class="spin"></span> ' + t("common.loading") + "</div></div>");
-            parts.push('<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><button id="flow-more" class="btn sm" hidden>' + t("det.flow_load_more") + '</button><button id="flow-end" class="btn sm">' + t("det.flow_jump_end") + "</button></div>");
+            // #9841 (owner ask): PAGE navigation, not append-only — a log of
+            // hundreds of thousands of ops must be walkable BOTH ways (上一页
+            // after 下一页), with jump-to-start/end. One window of rows is on
+            // screen at a time; the range hint shows where you are.
+            parts.push('<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center"><button id="flow-prev" class="btn sm" hidden>← ' + t("det.flow_prev") + '</button><button id="flow-next" class="btn sm" hidden>' + t("det.flow_next") + ' →</button><button id="flow-start" class="btn sm" hidden>' + t("det.flow_jump_start") + '</button><button id="flow-end" class="btn sm">' + t("det.flow_jump_end") + "</button></div>");
             parts.push("</div></div>");
             parts.push("</div>");
         }
@@ -4128,19 +4132,23 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             btn.addEventListener("click", (ev) => { ev.preventDefault(); ev.stopPropagation(); copyText(buildBlockMd(b), btn); });
         });
     }
-    // #9841: the egress_flow log viewer (流水日志 tab) — lazy first page,
-    // keyset "load more", jump-to-end, per-row payload on click. Pages carry
-    // METADATA ONLY (op_seq/rid/msgid/type/...); payload + bytes ride the
-    // row's own point read, so a log of hundreds of thousands of rows stays
-    // cheap to paint and to page through.
+    // #9841: the egress_flow log viewer (流水日志 tab) — WINDOWED pagination:
+    // one page of rows on screen at a time, walkable BOTH ways (上一页 / 下一
+    // 页 / 跳到开头 / 跳到末尾), lazy first page, per-row payload on click.
+    // Pages carry METADATA ONLY (op_seq/rid/msgid/type/...); payload + bytes
+    // ride the row's own point read, so a log of hundreds of thousands of rows
+    // stays cheap to paint and to page through.
     const FLOW_PAGE = 200;
     function bindFlowActions(d) {
         const logBox = $("flow-log");
         if (!logBox) return () => {};
-        const moreBtn = $("flow-more");
+        const prevBtn = $("flow-prev");
+        const nextBtn = $("flow-next");
+        const startBtn = $("flow-start");
         const endBtn = $("flow-end");
         const rangeHint = $("flow-range");
-        const state = { loaded: false, firstSeq: 0, after: 0, loading: false };
+        const tabCount = $("flow-tab-count");
+        const state = { loaded: false, firstOp: 0, lastOp: 0, total: 0, loading: false };
         const rowHtml = (r) => {
             // #9841 (owner ask): the flow row REUSES THE HANDOFF ROW FORMAT —
             // role, badges, preview — with the op number (#opSeq) as its own
@@ -4203,60 +4211,58 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             });
         };
         const setRange = (a, b, n) => {
-            if (!rangeHint) return;
-            // #9841: an empty log shows "no data", never an inverted range.
-            rangeHint.textContent = n === 0 ? t("common.empty") : t("det.flow_range", { a: a, b: b, n: n });
+            if (rangeHint) {
+                // #9841: an empty log shows "no data", never an inverted range.
+                rangeHint.textContent = n === 0 ? t("common.empty") : t("det.flow_range", { a: a, b: b, n: n });
+            }
+            // #9841 (owner ask): the tab shows the count like the tree tab.
+            if (tabCount) tabCount.textContent = n === 0 ? "" : String(n);
         };
-        const loadPage = async (after, replace) => {
-            // #9841: a double-clicked "load more" must not append the same
-            // page twice — one in-flight request at a time.
+        // #9841 (owner ask): windowed pagination replaces append-only "load
+        // more" — after reading the next page you can walk BACK to the
+        // previous one. One window of rows is on screen at a time; the
+        // position buttons hide at the log's edges.
+        const renderPage = (page) => {
+            state.firstOp = page.rows.length > 0 ? page.rows[0].opSeq : 0;
+            state.lastOp = page.rows.length > 0 ? page.rows[page.rows.length - 1].opSeq : 0;
+            state.total = page.total;
+            logBox.innerHTML = page.rows.length === 0
+                ? '<div class="empty">' + t("common.empty") + "</div>"
+                : '<ul class="blk-msgs handoff-msgs flow-list">' + page.rows.map(rowHtml).join("") + "</ul>";
+            const atStart = state.firstOp <= 1;
+            const atEnd = page.rows.length === 0 || state.lastOp >= page.total;
+            if (prevBtn) prevBtn.hidden = atStart;
+            if (startBtn) startBtn.hidden = atStart;
+            if (nextBtn) nextBtn.hidden = atEnd;
+            if (endBtn) endBtn.hidden = atEnd;
+            setRange(state.firstOp, state.lastOp, page.total);
+            bindRows();
+        };
+        const loadWindow = async (query) => {
+            // #9841: one in-flight window request at a time — a double-clicked
+            // page button must not fire two windows.
             if (state.loading) return;
             state.loading = true;
             let page = null;
-            try { page = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?after=" + after + "&limit=" + FLOW_PAGE); } catch (e) {}
+            try { page = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?" + query); } catch (e) {}
             state.loading = false;
             if (!page || !page.ok) {
                 // #9841: a failed load must not stick — the next tab
                 // activation retries instead of showing a dead pane.
                 state.loaded = false;
-                if (replace) logBox.innerHTML = '<div class="empty">' + t("det.flow_error") + "</div>";
+                logBox.innerHTML = '<div class="empty">' + t("det.flow_error") + "</div>";
                 return;
             }
-            const html = page.rows.map(rowHtml).join("");
-            if (replace) {
-                logBox.innerHTML = page.rows.length === 0
-                    ? '<div class="empty">' + t("common.empty") + "</div>"
-                    : '<ul class="blk-msgs handoff-msgs flow-list">' + html + "</ul>";
-                state.firstSeq = page.rows.length > 0 ? page.rows[0].opSeq : 0;
-            } else {
-                const ul = logBox.querySelector("ul");
-                if (ul) ul.insertAdjacentHTML("beforeend", html);
-                else logBox.innerHTML = '<ul class="blk-msgs handoff-msgs flow-list">' + html + "</ul>";
-            }
-            state.after = page.nextAfter;
-            if (moreBtn) moreBtn.hidden = !page.hasMore;
-            setRange(state.firstSeq, page.rows.length > 0 ? page.rows[page.rows.length - 1].opSeq : state.after, page.total);
-            bindRows();
+            state.loaded = true;
+            renderPage(page);
         };
-        const loadEnd = async () => {
-            let page = null;
-            try { page = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?end=1&limit=" + FLOW_PAGE); } catch (e) {}
-            if (!page || !page.ok) return;
-            state.firstSeq = page.rows.length > 0 ? page.rows[0].opSeq : 0;
-            state.after = page.nextAfter;
-            if (moreBtn) moreBtn.hidden = true;
-            logBox.innerHTML = page.rows.length === 0
-                ? '<div class="empty">' + t("common.empty") + "</div>"
-                : '<ul class="blk-msgs handoff-msgs flow-list">' + page.rows.map(rowHtml).join("") + "</ul>";
-            setRange(state.firstSeq, page.rows.length > 0 ? page.rows[page.rows.length - 1].opSeq : state.after, page.total);
-            bindRows();
-        };
-        if (moreBtn) moreBtn.addEventListener("click", () => { loadPage(state.after, false); });
-        if (endBtn) endBtn.addEventListener("click", () => { loadEnd(); });
+        if (prevBtn) prevBtn.addEventListener("click", () => { loadWindow("before=" + state.firstOp + "&limit=" + FLOW_PAGE); });
+        if (nextBtn) nextBtn.addEventListener("click", () => { loadWindow("after=" + state.lastOp + "&limit=" + FLOW_PAGE); });
+        if (startBtn) startBtn.addEventListener("click", () => { loadWindow("after=0&limit=" + FLOW_PAGE); });
+        if (endBtn) endBtn.addEventListener("click", () => { loadWindow("end=1&limit=" + FLOW_PAGE); });
         return () => {
             if (state.loaded) return;
-            state.loaded = true;
-            loadPage(0, true);
+            loadWindow("after=0&limit=" + FLOW_PAGE);
         };
     }
     // #3917: pane switcher for the detail page — the last-used pane survives a

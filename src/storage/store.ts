@@ -31,6 +31,7 @@ import {
     egressFlowLastPage,
     egressFlowOp,
     egressFlowPage,
+    egressFlowPageBefore,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3067,6 +3068,10 @@ export class UnifiedStore {
     /** #9841 flow-log tab: the newest page (jump-to-end). */
     egressFlowLastPage(sessionId: string, limit: number): EgressFlowPage {
         return egressFlowLastPage(this.db, sessionId, limit);
+    }
+
+    egressFlowPageBefore(sessionId: string, beforeSeq: number, limit: number): EgressFlowPage {
+        return egressFlowPageBefore(this.db, sessionId, beforeSeq, limit);
     }
 
     /** #9841 flow-log tab: one op's payload + bytes (click to open). */

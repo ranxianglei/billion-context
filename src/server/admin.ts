@@ -39,7 +39,7 @@ import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, reco
 import { detectStaleInstall, getLastInstall } from "../update.js";
 import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
 import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
-import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
+import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildEgressFlowPageBefore, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { handleChangelogGet } from "../web/changelog.js";
 import { kickBlogRefresh } from "../web/blog-refresh.js";
 import { handleBlogAssetGet, handleBlogGet } from "../web/blogfeed.js";
@@ -1949,10 +1949,32 @@ async function sendWebSessionFlow(res: http.ServerResponse, url: string): Promis
         res.end(JSON.stringify(result));
         return;
     }
-    const afterRaw = Number(u.searchParams.get("after") ?? "0");
-    const after = Number.isSafeInteger(afterRaw) && afterRaw > 0 ? afterRaw : 0;
     const limitRaw = Number(u.searchParams.get("limit") ?? "200");
     const limit = Number.isSafeInteger(limitRaw) && limitRaw > 0 ? limitRaw : 200;
+    // #9841 (owner ask): before=<opSeq> walks the log BACKWARDS (上一页);
+    // after=<opSeq> forwards; end=1 jumps to the last page. before wins when
+    // both are present (the client never sends both).
+    const beforeRaw = u.searchParams.get("before");
+    if (beforeRaw !== null) {
+        const before = Number(beforeRaw);
+        if (!Number.isSafeInteger(before) || before <= 0) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "bad before", session: id }));
+            return;
+        }
+        const back = buildEgressFlowPageBefore(id, before, limit);
+        if (!back.ok) {
+            const reason = back.reason ?? "unreadable";
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: reason, reason, session: id }));
+            return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(back));
+        return;
+    }
+    const afterRaw = Number(u.searchParams.get("after") ?? "0");
+    const after = Number.isSafeInteger(afterRaw) && afterRaw > 0 ? afterRaw : 0;
     const result = buildEgressFlowPage(id, after, limit, u.searchParams.get("end") === "1");
     if (!result.ok) {
         const reason = result.reason ?? "unreadable";

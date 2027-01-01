@@ -1345,7 +1345,7 @@ export interface EgressFlowPage {
     hasMore: boolean;
 }
 
-interface EgressFlowRow {
+export interface EgressFlowRow {
     opSeq: number;
     rowType: "I" | "D" | "U";
     rid: number | null;
@@ -1449,6 +1449,27 @@ export function egressFlowLastPage(db: SqliteDatabase, sessionId: string, limit:
     const total = egressFlowTotal(db, sessionId);
     const last = raw.length > 0 ? raw[raw.length - 1].op_seq : 0;
     return { rows: raw.map(toEgressFlowRow), total, nextAfter: last, hasMore: false };
+}
+
+/** #9841 (owner ask): the page BEFORE a given op — keyset backwards. Forward
+ *  keyset can only walk one way, but the windows are aligned to the page
+ *  size, so the PAGE rows immediately preceding a window are exactly
+ *  `op_seq < windowStart DESC LIMIT cap`. hasMore here means "there are more
+ *  rows BEFORE this window" — op_seq is dense per session (#7574), so "first
+ *  returned row > 1" is the whole question. */
+export function egressFlowPageBefore(db: SqliteDatabase, sessionId: string, beforeSeq: number, limit: number): EgressFlowPage {
+    const cap = flowPageCap(limit);
+    const before = Number.isSafeInteger(beforeSeq) && beforeSeq > 0 ? beforeSeq : 0;
+    if (before === 0) return { rows: [], total: egressFlowTotal(db, sessionId), nextAfter: 0, hasMore: false };
+    const raw = db
+        .prepare("SELECT " + FLOW_LIST_COLS + " FROM egress_flow WHERE session_id = ? AND op_seq < ? ORDER BY op_seq DESC LIMIT ?")
+        .all(sessionId, before, cap) as unknown as EgressFlowRawRow[];
+    raw.reverse();
+    const total = egressFlowTotal(db, sessionId);
+    const rows = raw.map(toEgressFlowRow);
+    const first = rows.length > 0 ? rows[0].opSeq : 0;
+    const last = rows.length > 0 ? rows[rows.length - 1].opSeq : before;
+    return { rows, total, nextAfter: last, hasMore: first > 1 };
 }
 
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).

@@ -5,7 +5,7 @@ import { isDisplayOnlyConflictDetail, isSiblingConflictDetail } from "../thirdpa
 import { fileNameMatchesId, getStore, isValidRecord, _resetStoreForTest, relPathFor } from "../persist.js";
 import { flatFileNameFor } from "acp-kernel/persist";
 import type { WebSummaryRow } from "../storage/store.js";
-import { type EgressViewRow } from "../storage/egress-state.js";
+import { type EgressFlowRow, type EgressViewRow } from "../storage/egress-state.js";
 import { egressStripLeadingTagText } from "../storage/egress-view.js";
 import { renderHandoff } from "../export.js";
 import { buildSessionCacheReport } from "../cache-ledger.js";
@@ -1722,28 +1722,57 @@ export function buildEgressFlowPage(sessionId: string, afterSeq: number, limit: 
     }
     return {
         ok: true,
-        rows: page.rows.map((r) => {
-            const content = r.bytes !== null ? egressRowContent(r.bytes, r.type, "") : null;
-            return {
-                opSeq: r.opSeq,
-                rowType: r.rowType,
-                rid: r.rid,
-                msgid: r.msgid,
-                partNum: r.partNum,
-                type: r.type,
-                direction: r.direction,
-                createdAt: r.createdAt,
-                ...(r.rid !== null ? { ref: egressHandoffRef(r.rid) } : {}),
-                ...(content !== null
-                    ? {
-                          ...(content.role.length > 0 ? { role: content.role } : {}),
-                          ...(content.contentType !== undefined ? { contentType: content.contentType } : {}),
-                          ...(content.toolName !== undefined ? { toolName: content.toolName } : {}),
-                          ...(content.previewSource.length > 0 ? { preview: messagePreview(content.previewSource) } : {}),
-                      }
-                    : {}),
-            };
-        }),
+        rows: page.rows.map(egressFlowRowView),
+        total: page.total,
+        nextAfter: page.nextAfter,
+        hasMore: page.hasMore,
+    };
+}
+
+/** #9841: ONE flow row → the wire view. The row's message identity (ref /
+ *  role / contentType / toolName / preview) is extracted here from the stored
+ *  bytes — the flow row reads like a handoff row; the bytes themselves never
+ *  ride the list wire. */
+function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
+    const content = r.bytes !== null ? egressRowContent(r.bytes, r.type, "") : null;
+    return {
+        opSeq: r.opSeq,
+        rowType: r.rowType,
+        rid: r.rid,
+        msgid: r.msgid,
+        partNum: r.partNum,
+        type: r.type,
+        direction: r.direction,
+        createdAt: r.createdAt,
+        ...(r.rid !== null ? { ref: egressHandoffRef(r.rid) } : {}),
+        ...(content !== null
+            ? {
+                  ...(content.role.length > 0 ? { role: content.role } : {}),
+                  ...(content.contentType !== undefined ? { contentType: content.contentType } : {}),
+                  ...(content.toolName !== undefined ? { toolName: content.toolName } : {}),
+                  ...(content.previewSource.length > 0 ? { preview: messagePreview(content.previewSource) } : {}),
+              }
+            : {}),
+    };
+}
+
+/** #9841 (owner ask): the page BEFORE a cursor — 上一页 walks backwards.
+ *  Same row views as the forward page; failure shapes identical. */
+export function buildEgressFlowPageBefore(sessionId: string, beforeSeq: number, limit: number): EgressFlowPageLookup {
+    const store = getStore();
+    if (!store) return egressFlowPageFailure("no-store");
+    const shadow = store.egressOpLogStore();
+    if (!shadow) return egressFlowPageFailure("no-store");
+    let page;
+    try {
+        page = shadow.egressFlowPageBefore(sessionId, beforeSeq, limit);
+    } catch (error) {
+        log("warn", "[acp-web] egress_flow page-before read failed for " + sessionId + ": " + String(error));
+        return egressFlowPageFailure("unreadable");
+    }
+    return {
+        ok: true,
+        rows: page.rows.map(egressFlowRowView),
         total: page.total,
         nextAfter: page.nextAfter,
         hasMore: page.hasMore,

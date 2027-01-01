@@ -36,7 +36,7 @@ import { recordEgressTurn } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { openSqliteDatabase, type SqliteDatabase } from "../src/storage/driver.ts";
 import type { EgressBlockOp, EgressBlockSnapshot } from "../src/storage/egress-block.ts";
-import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildMessageContent, buildSessionDetail } from "../src/web/sessions-data.ts";
+import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildEgressFlowPageBefore, buildMessageContent, buildSessionDetail } from "../src/web/sessions-data.ts";
 
 type Db = SqliteDatabase;
 
@@ -455,6 +455,17 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
         assert.ok(tail.ok);
         assert.deepEqual(tail.rows.map((r) => r.opSeq), [5, 6, 7], "jump-to-end shows the newest window, oldest-first");
         assert.equal(tail.hasMore, false);
+        // #9841 (owner ask): 上一页 — the backwards keyset walk returns the
+        // page immediately preceding a window, aligned to the page size.
+        const backPage = buildEgressFlowPageBefore(sid, 4, 2);
+        assert.ok(backPage.ok);
+        assert.deepEqual(backPage.rows.map((r) => r.opSeq), [2, 3], "the page before op 4 is ops 2–3");
+        assert.equal(backPage.rows[0]!.ref, "m-00001", "the backwards page carries the same row identity");
+        assert.equal(backPage.hasMore, true, "rows exist before op 2");
+        const firstBack = buildEgressFlowPageBefore(sid, 2, 2);
+        assert.ok(firstBack.ok);
+        assert.deepEqual(firstBack.rows.map((r) => r.opSeq), [1], "the first page-back stops at op 1");
+        assert.equal(firstBack.hasMore, false, "nothing before op 1");
         // The 2MiB ceiling: the point read truncates and flags.
         vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, 8, 'I', 6, 'u6', NULL, 'text', '{}', ?, 1700000000200)").run(sid, "x".repeat(2 * 1024 * 1024 + 10));
         const big = buildEgressFlowOp(sid, 8);

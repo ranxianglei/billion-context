@@ -14,7 +14,7 @@ export {
     readUpstreamSettings,
 } from "./api.js";
 
-export { buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, buildSessionTree, buildBlockContent, buildMessageContent, buildEgressFlowPage, buildEgressFlowOp, hiddenEmptyCount } from "./sessions-data.js";
+export { buildOverview, buildSessionList, buildSessionPage, buildSessionDetail, buildSessionTree, buildBlockContent, buildMessageContent, buildEgressFlowPage, buildEgressFlowPageBefore, buildEgressFlowOp, hiddenEmptyCount } from "./sessions-data.js";
 export type { BlockContentLookup, BlockContentView, MessageContentLookup, WebSessionTreeNode } from "./sessions-data.js";
 
 export function renderUI(origin: string, opts?: { embed?: boolean; theme?: "light" | "dark" }): string {
