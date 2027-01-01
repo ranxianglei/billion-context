@@ -3903,14 +3903,32 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         // op_seq so a log of hundreds of thousands of rows never blocks the
         // detail render; each row's click point-reads its payload.
         if (d.storageMode === "egress") {
+            // #9841 (owner ask): the pager toolbar — 上一页 / 下一页 / jump to
+            // start / jump to end, plus a page-number jump: op_seq is dense
+            // (#7574), so page N is exactly op_seq ((N-1)*PAGE, N*PAGE] and one
+            // keyset query lands on ANY page. Rendered above AND below the log.
+            const flowToolbar =
+                '<div class="flow-toolbar">'
+                + '<button class="btn sm" data-flownav="first" hidden>⏮ ' + t("det.flow_jump_start") + "</button>"
+                + '<button class="btn sm" data-flownav="prev" hidden>← ' + t("det.flow_prev") + "</button>"
+                + '<span class="hint small">' + t("det.flow_page_pre")
+                + '<input class="flow-page-input mono" type="number" min="1" value="1">'
+                + ' / <span class="flow-pages">1</span>' + t("det.flow_page_post") + "</span>"
+                + '<button class="btn sm" data-flownav="next" hidden>' + t("det.flow_next") + " →</button>"
+                + '<button class="btn sm" data-flownav="last" hidden>' + t("det.flow_jump_end") + " ⏭</button>"
+                + "</div>";
             parts.push('<div class="det-pane" data-pane="flow" hidden>');
             parts.push('<div class="card"><div class="card-h"><span>' + t("det.tab_flow") + '</span><span class="hint" id="flow-range">' + t("det.flow_hint") + '</span></div><div class="card-b">');
+            parts.push(flowToolbar);
             parts.push('<div id="flow-log"><div class="empty"><span class="spin"></span> ' + t("common.loading") + "</div></div>");
             // #9841 (owner ask): PAGE navigation, not append-only — a log of
             // hundreds of thousands of ops must be walkable BOTH ways (上一页
-            // after 下一页), with jump-to-start/end. One window of rows is on
-            // screen at a time; the range hint shows where you are.
-            parts.push('<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center"><button id="flow-prev" class="btn sm" hidden>← ' + t("det.flow_prev") + '</button><button id="flow-next" class="btn sm" hidden>' + t("det.flow_next") + ' →</button><button id="flow-start" class="btn sm" hidden>' + t("det.flow_jump_start") + '</button><button id="flow-end" class="btn sm">' + t("det.flow_jump_end") + "</button></div>");
+            // after 下一页), with jump-to-start/end AND a page-number jump —
+            // at hundreds of thousands of ops, walking page by page is
+            // hopeless. One window of rows is on screen at a time; the range
+            // hint shows where you are. The toolbar renders twice (owner ask:
+            // also above the log) so deep scrolls keep the controls in reach.
+            parts.push(flowToolbar);
             parts.push("</div></div>");
             parts.push("</div>");
         }
@@ -4142,13 +4160,16 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
     function bindFlowActions(d) {
         const logBox = $("flow-log");
         if (!logBox) return () => {};
-        const prevBtn = $("flow-prev");
-        const nextBtn = $("flow-next");
-        const startBtn = $("flow-start");
-        const endBtn = $("flow-end");
+        // #9841 (owner ask): the pager toolbar renders twice (above + below
+        // the log) — every control is found by class inside the flow pane
+        // instead of by id, so both copies bind.
+        const paneRoot = logBox.closest(".det-pane") || document;
+        const navBtns = paneRoot.querySelectorAll<HTMLElement>("[data-flownav]");
+        const pageInputs = paneRoot.querySelectorAll<HTMLInputElement>(".flow-page-input");
+        const pagesSpans = paneRoot.querySelectorAll<HTMLElement>(".flow-pages");
         const rangeHint = $("flow-range");
         const tabCount = $("flow-tab-count");
-        const state = { loaded: false, firstOp: 0, lastOp: 0, total: 0, loading: false };
+        const state = { loaded: false, page: 0, pages: 1, total: 0, loading: false };
         const rowHtml = (r) => {
             // #9841 (owner ask): the flow row REUSES THE HANDOFF ROW FORMAT —
             // role, badges, preview — with the op number (#opSeq) as its own
@@ -4158,14 +4179,17 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             const roleBadge = r.role ? '<span class="badge">' + escapeHtml(r.role) + "</span>" : "";
             const thinkBadge = r.contentType === "reasoning" ? '<span class="badge">' + t("det.thinking") + "</span>" : "";
             const toolTag = r.toolName ? '<span class="badge">' + escapeHtml(r.toolName) + "</span>" : "";
+            // #9841 (owner ask): a row whose message left the live view reads
+            // as deleted — greyed, struck-through preview, 已删除 badge.
+            const goneBadge = r.deleted ? '<span class="badge">' + t("det.flow_deleted") + "</span>" : "";
             const ref = r.ref ? ' <span class="mono faint">' + escapeHtml(r.ref) + "</span>" : "";
             const part = r.partNum !== null && r.partNum !== undefined ? ' <span class="faint mono">part ' + r.partNum + "</span>" : "";
             const msgid = r.msgid ? ' <span class="faint mono">' + escapeHtml(r.msgid) + "</span>" : "";
             const when = r.createdAt ? ' <span class="faint small">' + timeAgo(new Date(r.createdAt).toISOString()) + "</span>" : "";
-            return '<li><button class="msg-row flow-row" data-opseq="' + r.opSeq + '">'
+            return '<li><button class="msg-row flow-row' + (r.deleted ? " gone" : "") + '" data-opseq="' + r.opSeq + '">'
                 + '<span class="mref mono">#' + r.opSeq + "</span>"
                 + '<span class="badge">' + escapeHtml(r.rowType) + "</span>"
-                + roleBadge + thinkBadge + toolTag
+                + goneBadge + roleBadge + thinkBadge + toolTag
                 + '<span class="mprev">' + escapeHtml(r.preview || "") + "</span>"
                 + ref + part + msgid + when
                 + '</button><div class="msg-body" hidden></div></li>';
@@ -4210,32 +4234,40 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 });
             });
         };
-        const setRange = (a, b, n) => {
+        const setRange = () => {
+            // #9841: an empty log shows "no data", never an inverted range —
+            // the window's op bounds derive from the page number (op_seq is
+            // dense #7574, so page N spans op_seq ((N-1)*PAGE, N*PAGE]).
+            const a = state.page > 0 ? (state.page - 1) * FLOW_PAGE + 1 : 0;
+            const b = Math.min(state.page * FLOW_PAGE, state.total);
             if (rangeHint) {
-                // #9841: an empty log shows "no data", never an inverted range.
-                rangeHint.textContent = n === 0 ? t("common.empty") : t("det.flow_range", { a: a, b: b, n: n });
+                rangeHint.textContent = state.total === 0 ? t("common.empty") : t("det.flow_range", { a: a, b: b, n: state.total });
             }
             // #9841 (owner ask): the tab shows the count like the tree tab.
-            if (tabCount) tabCount.textContent = n === 0 ? "" : String(n);
+            if (tabCount) tabCount.textContent = state.total === 0 ? "" : String(state.total);
         };
         // #9841 (owner ask): windowed pagination replaces append-only "load
         // more" — after reading the next page you can walk BACK to the
         // previous one. One window of rows is on screen at a time; the
         // position buttons hide at the log's edges.
         const renderPage = (page) => {
-            state.firstOp = page.rows.length > 0 ? page.rows[0].opSeq : 0;
-            state.lastOp = page.rows.length > 0 ? page.rows[page.rows.length - 1].opSeq : 0;
             state.total = page.total;
+            state.pages = Math.max(1, Math.ceil(page.total / FLOW_PAGE));
+            // The page number derives from the window's first op — op_seq is
+            // dense (#7574), so the window IS the page.
+            state.page = page.rows.length > 0 ? Math.floor((page.rows[0].opSeq - 1) / FLOW_PAGE) + 1 : 0;
             logBox.innerHTML = page.rows.length === 0
                 ? '<div class="empty">' + t("common.empty") + "</div>"
                 : '<ul class="blk-msgs handoff-msgs flow-list">' + page.rows.map(rowHtml).join("") + "</ul>";
-            const atStart = state.firstOp <= 1;
-            const atEnd = page.rows.length === 0 || state.lastOp >= page.total;
-            if (prevBtn) prevBtn.hidden = atStart;
-            if (startBtn) startBtn.hidden = atStart;
-            if (nextBtn) nextBtn.hidden = atEnd;
-            if (endBtn) endBtn.hidden = atEnd;
-            setRange(state.firstOp, state.lastOp, page.total);
+            const atStart = state.page <= 1;
+            const atEnd = page.rows.length === 0 || state.page >= state.pages;
+            navBtns.forEach((btn) => {
+                const what = btn.getAttribute("data-flownav");
+                btn.hidden = what === "first" || what === "prev" ? atStart : atEnd;
+            });
+            pageInputs.forEach((input) => { input.value = String(Math.max(1, state.page)); });
+            pagesSpans.forEach((span) => { span.textContent = String(state.pages); });
+            setRange();
             bindRows();
         };
         const loadWindow = async (query) => {
@@ -4256,10 +4288,30 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             state.loaded = true;
             renderPage(page);
         };
-        if (prevBtn) prevBtn.addEventListener("click", () => { loadWindow("before=" + state.firstOp + "&limit=" + FLOW_PAGE); });
-        if (nextBtn) nextBtn.addEventListener("click", () => { loadWindow("after=" + state.lastOp + "&limit=" + FLOW_PAGE); });
-        if (startBtn) startBtn.addEventListener("click", () => { loadWindow("after=0&limit=" + FLOW_PAGE); });
-        if (endBtn) endBtn.addEventListener("click", () => { loadWindow("end=1&limit=" + FLOW_PAGE); });
+        // #9841 (owner ask): jump to an arbitrary page — op_seq is dense
+        // (#7574), so page N is exactly op_seq ((N-1)*PAGE, N*PAGE]: the
+        // forward keyset walk lands on it with no new query shape. Clamped
+        // into 1..pages; a no-op when already sitting on that page.
+        const gotoPage = (n) => {
+            const target = Math.min(Math.max(1, Math.floor(n) || 1), state.pages);
+            if (target === state.page && state.loaded) return;
+            loadWindow("after=" + (target - 1) * FLOW_PAGE + "&limit=" + FLOW_PAGE);
+        };
+        navBtns.forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const what = btn.getAttribute("data-flownav");
+                if (what === "first") gotoPage(1);
+                else if (what === "prev") gotoPage(state.page - 1);
+                else if (what === "next") gotoPage(state.page + 1);
+                else if (what === "last") gotoPage(state.pages);
+            });
+        });
+        // #9841 (owner ask): the page-number input — Enter (or leaving the
+        // field) jumps to the typed page, clamped into 1..pages.
+        pageInputs.forEach((input) => {
+            input.addEventListener("keydown", (e) => { if (e.key === "Enter") gotoPage(input.valueAsNumber); });
+            input.addEventListener("change", () => { gotoPage(input.valueAsNumber); });
+        });
         return () => {
             if (state.loaded) return;
             loadWindow("after=0&limit=" + FLOW_PAGE);

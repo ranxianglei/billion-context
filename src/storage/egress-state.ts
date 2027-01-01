@@ -1357,6 +1357,11 @@ export interface EgressFlowRow {
     /** The op's stored bytes (null on DELETE rows) — read for the row's
      *  message identity, stripped before the wire. */
     bytes: string | null;
+    /** #9841 (owner ask): true when the row's rid is no longer in the live
+     *  view — the message was deleted (a D physically removes the state row)
+     *  or folded out; rids are never re-issued, so absence is final. The UI
+     *  renders such rows greyed with a deleted badge. */
+    deleted: boolean;
 }
 
 /** #9841: the click-to-open point read of ONE flow op — full metadata PLUS
@@ -1381,6 +1386,13 @@ export interface EgressFlowOp {
 // extracted by egressRowContent). The bytes NEVER ride the wire: the page
 // lookup strips them before the rows leave the server.
 const FLOW_LIST_COLS = "op_seq, row_type, rid, msgid, part_num, type, direction, created_at, bytes";
+// #9841 (owner ask): the page reads join the LIVE view so every row can say
+// whether its message still exists — a D physically deletes the state row and
+// rids are never re-issued, so "rid absent from egress_state" == deleted. The
+// join is a PK probe per row (session_id, rid): only the page's rows pay it.
+const FLOW_LIST_COLS_ALIASED = "e.op_seq, e.row_type, e.rid, e.msgid, e.part_num, e.type, e.direction, e.created_at, e.bytes";
+const FLOW_DELETED_COL = ", CASE WHEN e.rid IS NOT NULL AND s.rid IS NULL THEN 1 ELSE 0 END AS deleted";
+const FLOW_LIVE_JOIN = " FROM egress_flow e LEFT JOIN egress_state s ON s.session_id = e.session_id AND s.rid = e.rid";
 const FLOW_PAGE_CAP = 1000;
 
 function flowPageCap(limit: number): number {
@@ -1397,6 +1409,7 @@ interface EgressFlowRawRow {
     direction: string | null;
     created_at: number;
     bytes: string | null;
+    deleted: number;
 }
 
 function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
@@ -1410,6 +1423,7 @@ function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
         direction: typeof r.direction === "string" ? r.direction : null,
         createdAt: r.created_at,
         bytes: typeof r.bytes === "string" ? r.bytes : null,
+        deleted: r.deleted === 1,
     };
 }
 
@@ -1430,7 +1444,7 @@ export function egressFlowPage(db: SqliteDatabase, sessionId: string, afterSeq: 
     const cap = flowPageCap(limit);
     const after = Number.isSafeInteger(afterSeq) && afterSeq > 0 ? afterSeq : 0;
     const raw = db
-        .prepare("SELECT " + FLOW_LIST_COLS + " FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC LIMIT ?")
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq > ? ORDER BY e.op_seq ASC LIMIT ?")
         .all(sessionId, after, cap) as unknown as EgressFlowRawRow[];
     const total = egressFlowTotal(db, sessionId);
     const last = raw.length > 0 ? raw[raw.length - 1].op_seq : after;
@@ -1443,7 +1457,7 @@ export function egressFlowPage(db: SqliteDatabase, sessionId: string, afterSeq: 
 export function egressFlowLastPage(db: SqliteDatabase, sessionId: string, limit: number): EgressFlowPage {
     const cap = flowPageCap(limit);
     const raw = db
-        .prepare("SELECT " + FLOW_LIST_COLS + " FROM egress_flow WHERE session_id = ? ORDER BY op_seq DESC LIMIT ?")
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + FLOW_LIVE_JOIN + " WHERE e.session_id = ? ORDER BY e.op_seq DESC LIMIT ?")
         .all(sessionId, cap) as unknown as EgressFlowRawRow[];
     raw.reverse();
     const total = egressFlowTotal(db, sessionId);
@@ -1462,7 +1476,7 @@ export function egressFlowPageBefore(db: SqliteDatabase, sessionId: string, befo
     const before = Number.isSafeInteger(beforeSeq) && beforeSeq > 0 ? beforeSeq : 0;
     if (before === 0) return { rows: [], total: egressFlowTotal(db, sessionId), nextAfter: 0, hasMore: false };
     const raw = db
-        .prepare("SELECT " + FLOW_LIST_COLS + " FROM egress_flow WHERE session_id = ? AND op_seq < ? ORDER BY op_seq DESC LIMIT ?")
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq < ? ORDER BY e.op_seq DESC LIMIT ?")
         .all(sessionId, before, cap) as unknown as EgressFlowRawRow[];
     raw.reverse();
     const total = egressFlowTotal(db, sessionId);
@@ -1477,7 +1491,7 @@ export function egressFlowPageBefore(db: SqliteDatabase, sessionId: string, befo
 export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {
     if (!Number.isSafeInteger(opSeq) || opSeq <= 0) return null;
     const row = db
-        .prepare("SELECT " + FLOW_LIST_COLS + ", payload, bytes FROM egress_flow WHERE session_id = ? AND op_seq = ?")
+        .prepare("SELECT " + FLOW_LIST_COLS_ALIASED + FLOW_DELETED_COL + ", e.payload, e.bytes" + FLOW_LIVE_JOIN + " WHERE e.session_id = ? AND e.op_seq = ?")
         .get(sessionId, opSeq) as unknown as (EgressFlowRawRow & { payload: string; bytes: string | null }) | undefined;
     if (!row) return null;
     return {

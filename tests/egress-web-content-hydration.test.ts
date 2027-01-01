@@ -428,6 +428,17 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
         assert.ok(lastPage.ok);
         assert.deepEqual(lastPage.rows.map((r) => r.opSeq), [1, 2, 3, 4, 5, 6, 7], "jump-to-end returns the whole (small) log oldest-first");
         assert.equal(lastPage.hasMore, false);
+        // #9841 (owner ask): a row whose message left the live view reads as
+        // deleted — a D physically removes the state row and rids are never
+        // re-issued, so "rid absent from egress_state" is the whole test.
+        vd().prepare("DELETE FROM egress_state WHERE session_id = ? AND rid = 2").run(sid);
+        const gonePage = buildEgressFlowPage(sid, 0, 7);
+        assert.ok(gonePage.ok);
+        assert.equal(gonePage.rows[3]!.deleted, true, "the op whose rid left the state reads deleted");
+        assert.equal(gonePage.rows[0]!.deleted, false, "the system head row reads alive");
+        assert.equal(gonePage.rows[1]!.deleted, false, "the tools head row reads alive");
+        assert.equal(gonePage.rows[2]!.deleted, false, "a still-recorded message reads alive");
+        assert.equal(gonePage.rows[6]!.deleted, false, "the newest message reads alive");
         // The system head op has no role column on the flow table — its role
         // badge falls back to the content type, like the handoff's head row.
         assert.equal(lastPage.rows[0]!.role, "system", "the system op's role falls back to its content type");

@@ -1671,6 +1671,9 @@ interface EgressFlowRowView {
     contentType?: string;
     toolName?: string;
     preview?: string;
+    /** #9841 (owner ask): true when the row's message is gone from the live
+     *  view — the row renders greyed with a deleted badge. */
+    deleted: boolean;
 }
 
 interface EgressFlowPageLookup {
@@ -1744,6 +1747,7 @@ function egressFlowRowView(r: EgressFlowRow): EgressFlowRowView {
         type: r.type,
         direction: r.direction,
         createdAt: r.createdAt,
+        deleted: r.deleted,
         ...(r.rid !== null ? { ref: egressHandoffRef(r.rid) } : {}),
         ...(content !== null
             ? {
