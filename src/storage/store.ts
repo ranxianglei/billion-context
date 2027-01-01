@@ -32,6 +32,7 @@ import {
     egressFlowOp,
     egressFlowPage,
     egressFlowPageBefore,
+    egressFlowBytesByRids,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3057,6 +3058,12 @@ export class UnifiedStore {
      *  full validation). null = the rid is not in the state. */
     egressStateRowByRid(sessionId: string, rid: number): EgressViewRow | null {
         return egressStateRowByRid(this.db, sessionId, rid);
+    }
+
+    /** #9841: historical (I-row) message bytes by rid — folded leaves
+     *  whose live view row is gone. */
+    egressFlowBytesByRids(sessionId: string, rids: readonly number[]): Map<number, string> {
+        return egressFlowBytesByRids(this.db, sessionId, rids);
     }
 
     /** #9841 flow-log tab: one forward keyset page of the append-only

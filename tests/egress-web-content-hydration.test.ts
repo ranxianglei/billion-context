@@ -526,3 +526,125 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
         }
     }
 });
+
+
+test("#9841: cold-load leaves — folded messages resolve refs + previews from the flow log", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bili-eg-web-leaves-"));
+    let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+    _setStoreForTest(store);
+    let db: Db | null = null;
+    const vd = (): Db => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
+    try {
+        const sid = "sess-eg-web-leaves";
+        // r-shaped ids mirror the production shape: stampEgressRids rewrites the
+        // kernel content-hash ids to r<rid>, so a FOLDED block's frozen
+        // directMessageIds carry r<rid> raw ids (#8781 id unification).
+        const ids = ["r1", "r2", "r3", "r4"];
+        const msgs = ids.map(bm);
+        const session = makeSession(sid, msgs);
+        // A NORMAL (pre-arm) save: the sessions row that makes the session
+        // loadable. The record carries NO resident window — the owner's exact
+        // cold shape: refs and blocks load, message bytes must come from the
+        // flow log, never be guessed.
+        await store.writeNow(persistable(session, []));
+
+        // The plane records the turn — system sentinel rid 0, r1..r4 rids 1..4.
+        const u = store.egressOpLogStore();
+        assert.ok(u, "the egress op-log store exists on the unified sidecar");
+        recordEgressTurn(planEgressTurn({ store: u!, sessionId: sid, prev: undefined, conversation: msgs as unknown as CoreMessage[], systemText: "sys", nowMs: 1_000_000 }));
+
+        // The block ledger: one folded block over r2/r3 (the fold's own D
+        // removed their egress_state rows — simulated here by the direct
+        // delete the production applyOpsToState performs).
+        const SNAP: EgressBlockSnapshot = {
+            tier: 1,
+            coveredRanges: [{ start: 2, end: 3 }],
+            supersedesBlockId: null,
+            active: true,
+            reaped: false,
+            one: null,
+            full: JSON.stringify({ text: "[user]\nm00002 — folded body\n\n[user]\nm00003 — folded body", count: 2 }),
+            summaryText: "folded pair (part 1)",
+            runId: "run-1",
+            directMessageIds: ["r2", "r3"],
+            effectiveMessageIds: ["r2", "r3"],
+            directBlockIds: [],
+            compressedTokens: 1000,
+            createdAt: 1_700_000_000_000,
+            survivedCount: 0,
+            generation: 1,
+        };
+        u!.egressBlockAppendOps(sid, [{ type: "I", blockId: "b1", snapshot: SNAP }], null, 1_000_001);
+        // The production D re-packs pos after the delete (applyOpsToState),
+        // keeping the view's continuity invariant — mirror it exactly.
+        const delPos = vd().prepare("SELECT pos FROM egress_state WHERE session_id = ? AND rid IN (2, 3) ORDER BY pos").all(sid) as { pos: number }[];
+        assert.equal(delPos.length, 2, "both folded rows exist before the delete");
+        const delSpan = delPos[1].pos - delPos[0].pos + 1;
+        vd().prepare("DELETE FROM egress_state WHERE session_id = ? AND rid IN (2, 3)").run(sid);
+        vd().prepare("UPDATE egress_state SET pos = pos - ? WHERE session_id = ? AND pos > ?").run(delSpan, sid, delPos[1].pos);
+
+        // The arm latch: the identity row carries egressAuthority (KDD #25 —
+        // the sessions table holds identity only; ensureEgressIdentity is the
+        // lane's arming write, egress-lane-io.ts).
+        u!.ensureEgressIdentity({
+            sessionId: sid,
+            parentSessionId: null,
+            protocol: "anthropic",
+            label: null,
+            title: null,
+            hostTitle: null,
+            namespace: "proxy",
+            origin: null,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            metaJson: JSON.stringify({ protocol: "anthropic", label: null, title: null, hostTitle: null }),
+            metadataJson: JSON.stringify({ egressAuthority: true }),
+        });
+
+        // ---- RESTART: the cold load rebuilds blocks + refs from the tables --
+        await store.closeQuietly();
+        _resetStoreForTest();
+        store = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
+        _setStoreForTest(store);
+        assert.ok(await store.waitForReplicas(5000), "unified store ready after restart");
+
+        const loaded = await store.loadAsync(sid);
+        assert.ok(loaded !== null, "the session loads from the egress tables alone");
+        const lstate = (loaded as unknown as { metadata?: Record<string, unknown>; state?: { messageRefs?: { byRaw?: Record<string, string> }; blocks?: { blockId: string }[] } }).state;
+        const lmeta = (loaded as unknown as { metadata?: Record<string, unknown> }).metadata;
+        assert.equal(lmeta?.["egressAuthority"], true, "the identity metadata survives the cold load");
+        assert.equal(lstate?.blocks?.length, 1, "the folded block rebuilds from egress_block_state");
+        assert.equal(lstate?.blocks?.[0]?.blockId, "b1");
+        assert.equal(lstate?.messageRefs?.byRaw?.["r1"], "m00001", "live refs rebuild");
+        assert.equal(lstate?.messageRefs?.byRaw?.["r2"], undefined, "a FOLDED message has no live ref — the wall this fix removes");
+
+        // ---- the web reads hydrate the folded leaves from the flow log ------
+        const detail = await buildSessionDetail(sid);
+        assert.ok(detail !== null, "the web detail renders for the egress session");
+        assert.equal(detail!.storageMode, "egress", "the identity metadata marks the egress mode");
+        const bd = detail!.blockDetails[0];
+        assert.equal(bd.blockId, "b1");
+        assert.deepEqual(bd.directMessageRefs, ["m00002", "m00003"], "the folded direct refs resolve from the flow log, not the wall");
+        assert.equal(bd.directMessages.length, 2, "both folded leaves list — no tree_msgs_unavailable wall");
+        for (const leaf of bd.directMessages) {
+            assert.notEqual(leaf.missing, true, `leaf ${leaf.ref} must hydrate, not go missing (#9841 cold-load leaves)`);
+            assert.equal(leaf.role, "user");
+            assert.ok(leaf.preview && leaf.preview.length > 0, `leaf ${leaf.ref} carries a preview`);
+            assert.ok(!leaf.preview.startsWith("\x3cacp"), `leaf ${leaf.ref} preview is tag-stripped`);
+            assert.ok(leaf.preview.includes(leaf.ref === "m00002" ? "r2" : "r3"), `leaf ${leaf.ref} previews its own message`);
+        }
+
+        const msg = await buildMessageContent(sid, "m00002");
+        assert.ok(msg.ok, "the per-message endpoint serves a folded message from the flow bytes");
+        if (msg.ok) assert.ok(msg.text.includes("r2"), "the folded message text is served");
+    } finally {
+        _resetStoreForTest();
+        store.closeQuietly();
+        try { (db as { close(): void } | null)?.close(); } catch { /* best-effort */ }
+        try {
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        } catch {
+            // transient OS tmpdir — a cleanup failure must not fail the test.
+        }
+    }
+});

@@ -1886,6 +1886,13 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
         for (const raw of rawIds) {
             const ref = byRaw[raw];
             if (typeof ref === "string" && ref.length > 0) out.push(ref);
+            else {
+                // #9841: a folded raw id whose live ref is gone still carries
+                // its flow-log ref — the same derivation messageLeaves uses,
+                // so directMessageRefs and directMessages can never disagree.
+                const m = /^r(\d+)$/.exec(raw);
+                if (m && egressLeafBytes.has(Number(m[1]))) out.push("m" + String(Number(m[1])).padStart(5, "0"));
+            }
         }
         return out;
     };
@@ -1930,6 +1937,48 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
     } catch {
         // sidecar unavailable/degraded: fall through to legacy missing leaves
     }
+
+    // #9841: egress-plane leaf fallback. A fold PHYSICALLY deletes the
+    // folded messages from the live view (the D op), and the cold-load
+    // ref ledger (rebuildEgressKstateOverlay) derives messageRefs from
+    // the LIVE rows only — so a cold-loaded egress session has no ref
+    // (and no resident bytes) for any folded message, and every leaf of
+    // a folded block dropped out of the tree. The bytes still exist:
+    // the flow log keeps every I row. Resolve refs and previews from
+    // there (web-only; the kernel ledger is untouched — live numbering
+    // never moves).
+    const egressLeafBytes = new Map<number, { role: string; text: string; toolName?: string }>();
+    if (session.metadata["egressAuthority"] === true) {
+        try {
+            const st = getStore()?.egressOpLogStore() ?? null;
+            if (st) {
+                const rids: number[] = [];
+                const seen = new Set();
+                const pushRid = (n: number): void => {
+                    if (Number.isSafeInteger(n) && n >= 1 && !seen.has(n)) { seen.add(n); rids.push(n); }
+                };
+                for (const b of session.state.blocks) {
+                    for (const raw of b.directMessageIds || []) {
+                        if (messageById.has(raw) || hydratedByMsgId.has(raw)) continue;
+                        const m = /^r(\d+)$/.exec(raw);
+                        if (m) { pushRid(Number(m[1])); continue; }
+                        const ref = byRaw[raw];
+                        if (typeof ref === "string") { const num = /^m(\d+)$/.exec(ref); if (num) pushRid(Number(num[1])); }
+                    }
+                }
+                if (rids.length > 0) {
+                    for (const [rid, bytes] of st.egressFlowBytesByRids(session.id, rids)) {
+                        try {
+                            const core = JSON.parse(bytes);
+                            if (core && typeof core === "object" && typeof core.role === "string" && core.role.length > 0) {
+                                egressLeafBytes.set(rid, { role: core.role, text: typeof core.text === "string" ? core.text : "", ...(typeof core.toolName === "string" ? { toolName: core.toolName } : {}) });
+                            }
+                        } catch { /* unparseable row — leave the leaf unresolved */ }
+                    }
+                }
+            }
+        } catch { /* store degraded — legacy behaviour (skip / missing leaf) */ }
+    }
     // Frozen-snapshot hydration for THIS detail build, memoized per block —
     // a block's rows all come from one call, so at most one snapshot parse
     // per block, and only when a row actually misses window + store.
@@ -1945,8 +1994,20 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
     const messageLeaves = (rawIds: string[], block?: CompressionBlock): Array<{ ref: string; role?: string; toolName?: string; preview?: string; missing?: boolean }> => {
         const out: Array<{ ref: string; role?: string; toolName?: string; preview?: string; missing?: boolean }> = [];
         for (const raw of rawIds) {
-            const ref = byRaw[raw];
-            if (typeof ref !== "string" || ref.length === 0) continue;
+            let ref = byRaw[raw];
+            let leafRid;
+            if (typeof ref !== "string" || ref.length === 0) {
+                // #9841: egress fallback ref — a folded message has no
+                // live ledger entry; the server-issued id r<N> IS rid N.
+                const m = /^r(\d+)$/.exec(raw);
+                if (m && egressLeafBytes.has(Number(m[1]))) {
+                    ref = "m" + String(Number(m[1])).padStart(5, "0");
+                    leafRid = Number(m[1]);
+                } else continue;
+            } else {
+                const num = /^m(\d+)$/.exec(ref);
+                if (num) leafRid = Number(num[1]);
+            }
             const msg = messageById.get(raw);
             // #3917: a folded message whose bytes are gone from the resident
             // window still gets a row — the ref is the identity the user asked
@@ -1958,6 +2019,13 @@ function renderDetail(session: Session, live: boolean): WebSessionDetail {
                 const stored = num ? hydratedByMsgId.get(raw) : undefined;
                 if (stored) {
                     out.push({ ref, role: stored.role, preview: messagePreview(stored.content) });
+                    continue;
+                }
+                // #9841: flow-log bytes — the message was folded out of
+                // the live view; its I row still holds the content.
+                const fl = leafRid !== undefined ? egressLeafBytes.get(leafRid) : undefined;
+                if (fl) {
+                    out.push({ ref, role: fl.role, ...(fl.toolName !== undefined ? { toolName: fl.toolName } : {}), preview: messagePreview(egressStripLeadingTagText(fl.text)) });
                     continue;
                 }
                 // Window and store are both empty, but the bytes may live on in
@@ -2402,6 +2470,41 @@ export async function buildMessageContent(id: string, ref: string): Promise<Mess
     // through to the legacy window/store/snapshot paths below.
     const egressRow = egressStateMessageForRef(id, ref);
     if (egressRow) return egressRow;
+    // #9841: folded leaves — the D op deleted the message from the live
+    // view, so no state row and no ledger ref exist; the flow log's I row
+    // is the only remaining carrier of the bytes. (Egress sessions only;
+    // the legacy paths below own identity for everyone else.)
+    if (session.metadata["egressAuthority"] === true) {
+        const num = /^m(\d+)$/.exec(ref);
+        if (num) {
+            try {
+                const rid = Number(num[1]);
+                const bytes = getStore()?.egressOpLogStore()?.egressFlowBytesByRids(id, [rid]).get(rid);
+                if (typeof bytes === "string" && bytes.length > 0) {
+                    let role = "";
+                    let text = bytes;
+                    try {
+                        const core = JSON.parse(bytes);
+                        if (core && typeof core === "object") {
+                            if (typeof core.role === "string") role = core.role;
+                            if (typeof core.text === "string") text = core.text;
+                        }
+                    } catch { /* raw bytes stand */ }
+                    const totalBytes = utf8Bytes(text);
+                    const truncated = totalBytes > BLOCK_CONTENT_MAX_BYTES;
+                    return {
+                        ok: true,
+                        ref,
+                        role,
+                        bytes: truncated ? BLOCK_CONTENT_MAX_BYTES : totalBytes,
+                        totalBytes,
+                        truncated,
+                        text: truncated ? sliceUtf8(text, BLOCK_CONTENT_MAX_BYTES) : text,
+                    };
+                }
+            } catch { /* store degraded — report the miss below, never 500 */ }
+        }
+    }
     const raw = session.state.messageRefs.byRef[ref];
     const msg = typeof raw === "string" ? (session.lastMessages || []).find((m) => m.id === raw) : undefined;
     if (!msg) {

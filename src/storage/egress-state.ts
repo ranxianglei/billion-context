@@ -1502,6 +1502,29 @@ export function egressFlowPageBefore(db: SqliteDatabase, sessionId: string, befo
     return { rows, total, nextAfter: last, hasMore: first > 1 };
 }
 
+/** #9841: historical message bytes by rid — the flow log's I rows.
+ *  A fold PHYSICALLY deletes the message from the live view, so the
+ *  cold-load ref ledger (rebuilt from the live rows only) can't name
+ *  folded leaves; the I rows are the only remaining source for their
+ *  identity. Chunked IN query (bun sqlite variable limit), first I row
+ *  per rid wins (rids are never re-issued). */
+export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rids: readonly number[]): Map<number, string> {
+    const out = new Map<number, string>();
+    const CHUNK = 400;
+    for (let i = 0; i < rids.length; i += CHUNK) {
+        const chunk = rids.slice(i, i + CHUNK);
+        if (chunk.length === 0) continue;
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = db
+            .prepare("SELECT rid, bytes FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND bytes IS NOT NULL AND rid IN (" + placeholders + ")")
+            .all(sessionId, ...chunk) as unknown as Array<{ rid: number | null; bytes: string | null }>;
+        for (const r of rows) {
+            if (r.rid !== null && typeof r.bytes === "string" && !out.has(r.rid)) out.set(r.rid, r.bytes);
+        }
+    }
+    return out;
+}
+
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).
  *  null = no such op (bad seq or unknown row). */
 export function egressFlowOp(db: SqliteDatabase, sessionId: string, opSeq: number): EgressFlowOp | null {
