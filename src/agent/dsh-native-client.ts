@@ -1562,6 +1562,7 @@ export function apply(ctx: ClientContext): void {
         // always reads current state without re-subscribing the observer.
         const live = useRef({ sessionId, enabled, usage, pending, error });
         live.current = { sessionId, enabled, usage, pending, error };
+        const mounted = useRef<{ host: UsageElement | null; key: string; nodes: UsageElement[] }>({ host: null, key: "", nodes: [] });
         const toggle = (): void => {
             const sid = live.current.sessionId;
             if (pending || sid === undefined) return;
@@ -1585,11 +1586,21 @@ export function apply(ctx: ClientContext): void {
             const trigger = usageTrigger(seat);
             const rows = trigger === null ? [] : usageRows(seat);
             const open = trigger !== null && rows.length > 0;
-            const host = open ? rows[0].parentElement : seat;
+            const host = open ? rows[0].parentElement : null;
+            const state = mounted.current;
+            const key = JSON.stringify([live.current.enabled, live.current.usage ?? null, live.current.pending, live.current.error ?? null]);
+            const attached = state.host === host && state.nodes.length > 0 && state.nodes.every((node) => node.parentElement === host);
+            // Idempotent: skip DOM writes when the desired mount is already in
+            // place, so the observer's reaction to our own append terminates.
+            if (host !== null && attached && state.key === key) return;
+            for (const node of state.nodes) {
+                const parent = node.parentElement;
+                if (parent !== null) parent.removeChild(node);
+            }
+            state.host = host;
+            state.key = key;
+            state.nodes = [];
             if (host === null) return;
-            // Detach any previously mounted controls, then (re)mount into host.
-            for (const child of [...seat.children]) seat.removeChild(child);
-            if (!open) return;
             const label = seat.ownerDocument.createElement("dt");
             label.textContent = t("mc_row");
             const value = seat.ownerDocument.createElement("dd");
@@ -1616,6 +1627,7 @@ export function apply(ctx: ClientContext): void {
             }
             host.appendChild(label);
             host.appendChild(value);
+            state.nodes = [label, value];
         };
         useEffect(() => {
             ensureUsageStyle();
@@ -1626,7 +1638,14 @@ export function apply(ctx: ClientContext): void {
             if (Ctor === undefined || doc === undefined) return;
             const observer = new Ctor(() => move());
             observer.observe(doc.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-expanded"] });
-            return () => observer.disconnect();
+            return () => {
+                observer.disconnect();
+                for (const node of mounted.current.nodes) {
+                    const parent = node.parentElement;
+                    if (parent !== null) parent.removeChild(node);
+                }
+                mounted.current = { host: null, key: "", nodes: [] };
+            };
             // eslint-disable-next-line react-hooks/exhaustive-deps
         }, [sessionId]);
         // Keep the mounted controls in sync with state (usage read, toggle).
@@ -1638,7 +1657,7 @@ export function apply(ctx: ClientContext): void {
             }
             setUsage(undefined);
         }, [enabled, sessionId]);
-        useEffect(() => { move(); });
+        useEffect(() => { move(); }, [sessionId, enabled, usage, pending, error]);
         return createElement("span", {
             ref: (node: UsageElement | null) => { seatRef.current = node; },
             "data-bili-usage-seat": sessionId ?? "",
