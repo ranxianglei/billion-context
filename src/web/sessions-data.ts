@@ -1179,26 +1179,40 @@ function tryBuildSessionPageEgress(query: SessionPageQuery): SessionPageResult |
     const live = new Map<string, Session>();
     for (const s of listSessions()) live.set(s.id, s);
     const view = new Map<string, ListRowView>();
+    // Live sessions' full rows, kept so the page assembly reuses them instead
+    // of recomputing summaryOf for every live id that lands on the page.
+    const liveRows = new Map<string, WebSessionSummary>();
     for (const p of probes) {
         const ls = live.get(p.sessionId);
         if (ls) {
             // Live sessions keep their exact old-path row (memory wins over
             // the table — mergedSummaries' live override, incl. its stale twin).
-            view.set(p.sessionId, summaryOf(ls, true));
+            const liveRow = summaryOf(ls, true);
+            view.set(p.sessionId, liveRow);
+            liveRows.set(p.sessionId, liveRow);
             continue;
         }
+        const label = str(p.label);
         view.set(p.sessionId, {
             id: p.sessionId,
             title: displaySessionTitle(p.hostTitle ?? undefined, p.title ?? undefined, undefined),
-            label: str(p.label),
+            // Mirror summaryOf's #1426 suppression (label === id ⇒ "no title")
+            // so the view never exposes what the row hides.
+            label: label && label !== p.sessionId ? label : undefined,
             protocol: str(p.protocol),
             clientHint: str(p.pluginAgent) || str(p.metaClientHint) || "",
             parentSessionId: str(p.derivedFromSessionId) ?? str(p.derivedFromLegacy),
             // The ledger side deliberately mirrors summaryOf's RAW JS coercion:
             // the old path never num()'s cacheLedger.agg.requests, so a JSON
             // string "3" counts as 3 there ("3" > 0, Math.max coercion) and
-            // flips stub hiding. Number() reproduces ToNumber for every
-            // JSON-representable value — keep the two paths byte-identical.
+            // flips stub hiding. Number() reproduces ToNumber for every JSON
+            // scalar. Documented gap: single-element arrays — the old path
+            // coerces the parsed JS array ([3] → 3 via Array.toString), while
+            // json_extract yields the text '[3]' → NaN here. Corrupted-data
+            // class only (the kernel writes numbers — src/cache-ledger.ts) and
+            // it cannot flip stub hiding (NaN fails the requests <= 1 check,
+            // so the row stays visible); not worth mirroring array coercion
+            // in SQL.
             requests: Math.max(num(p.statsRequests), Number(p.ledgerRequests ?? 0)),
             contextTokens: Math.max(0, num(p.statsContextTokens)),
             blocks: 0,
@@ -1211,7 +1225,11 @@ function tryBuildSessionPageEgress(query: SessionPageQuery): SessionPageResult |
     }
     // Live sessions the table hasn't recorded yet (created this process).
     for (const [id, ls] of live) {
-        if (!view.has(id)) view.set(id, summaryOf(ls, true));
+        if (!view.has(id)) {
+            const liveRow = summaryOf(ls, true);
+            view.set(id, liveRow);
+            liveRows.set(id, liveRow);
+        }
     }
     const allViews = [...view.values()];
     const vis = allViews.filter((s) => !isEmptyStub(s));
@@ -1250,8 +1268,7 @@ function tryBuildSessionPageEgress(query: SessionPageQuery): SessionPageResult |
     if (dbIds.some((id) => !rowsById.has(id))) return null;
     const sessions: WebSessionSummary[] = [];
     for (const id of pageIds) {
-        const ls = live.get(id);
-        const row = ls ? summaryOf(ls, true) : rowsById.get(id);
+        const row = liveRows.get(id) ?? rowsById.get(id);
         if (row) sessions.push(row);
     }
     return {

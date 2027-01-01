@@ -101,21 +101,27 @@ test("#sessions-list-perf: the SQL-paged list matches the full-rebuild path over
 
         // Non-vacuity gate: the fast path must actually run. If the dispatch
         // gate bailed (non-authoritative baseline / legacy tables / degraded
-        // sidecar), both sides of the differential below would be the full
-        // rebuild and every comparison would pass without testing anything.
+        // sidecar), buildSessionPage silently falls back to the full rebuild
+        // and every comparison in the differential below would be legacy vs
+        // legacy — passing without testing anything. Counting webListProbes
+        // calls does NOT catch that (the bail happens inside the call), so
+        // count webSummaryRowsByIds instead: its only production call site
+        // (src/web/sessions-data.ts) sits inside the fast path, past every
+        // bail point — a count > 0 proves a page was produced from SQL.
         {
-            const original = store.webListProbes.bind(store);
-            let calls = 0;
-            store.webListProbes = () => {
-                calls++;
-                return original();
+            const original = store.webSummaryRowsByIds;
+            let pageFetches = 0;
+            store.webSummaryRowsByIds = (ids: readonly string[]) => {
+                pageFetches++;
+                return original.call(store, ids);
             };
             try {
-                await buildSessionPage({ pageSize: 3 });
+                const warm = await buildSessionPage({ pageSize: 3 });
+                assert.ok(pageFetches > 0, "the SQL-paged path must be active for the differential matrix to mean anything (webSummaryRowsByIds was never called — the dispatch gate bailed)");
+                assert.ok(warm.sessions.length > 0, "the warm build must produce a page");
             } finally {
-                store.webListProbes = original;
+                store.webSummaryRowsByIds = original;
             }
-            assert.ok(calls > 0, "the SQL-paged path must be active for the differential matrix to mean anything");
         }
 
         const queries: Q[] = [
