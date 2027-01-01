@@ -463,3 +463,87 @@ test("PUT /__bili/config refuses to overwrite a config file that does not parse"
         rmrf(root);
     }
 });
+
+// #9864: GET /__bili/config returns the raw file compress block; a structured
+// PUT echoing it back must preserve compress.reasoning / compress.reconcile
+// (both previously dropped by parseCompressSettings), while invalid values
+// still 400 and the whole-file save path stays intact.
+test("#9864: structured compress PUT preserves reasoning/reconcile and rejects invalid", async () => {
+    _setStoreForTest(new SessionStore({ enabled: true }));
+    setRegistryForTest({});
+    const root = path.join(tmpdir(), `bili-put-9864-${process.pid}-${Date.now()}`);
+    mkdirSync(root, { recursive: true });
+    const biliConfig = path.join(root, "billion-context.json");
+    const original = { reasoning: { drop: false, threshold: 4096, tail: true }, reconcile: "off", maxSummaryLength: 100 };
+    writeFileSync(biliConfig, JSON.stringify({ providers: {}, compress: original }) + "\n", "utf8");
+    const prevConfig = process.env.BILI_CONFIG_FILE;
+    process.env.BILI_CONFIG_FILE = biliConfig;
+    const opts: ProxyOptions = {
+        port: 0,
+        host: "127.0.0.1",
+        upstream: "http://127.0.0.1:1",
+        routes: {},
+        proxy: "",
+        proxyMode: "direct",
+        proxySource: "direct",
+        modelContextLimit: 400_000,
+        kernelConfig: defaultConfig(400_000),
+        compress: { injectTool: true, injectNudge: true },
+        promptCache: { routing: "auto" },
+        sessionHeader: "x-acp-session",
+        log: false,
+        debug: false,
+        passthrough: false,
+        passthroughSource: null,
+        autoUpdate: false,
+        autoRestartOnUpdate: false,
+        updateTag: "latest",
+        advisoryCheck: false,
+        releaseNotesCheck: false,
+        compat: { roles: {} },
+        streamErrorShape: "protocol",
+        mitm: { enabled: false, domains: [] },
+    };
+    const proxy = await startServer(opts);
+    if (!proxy.listening) await once(proxy, "listening");
+    const port = (proxy.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+        const before = await (await fetch(`${base}/__bili/config`)).json() as { compress: Record<string, unknown> };
+        assert.deepEqual(before.compress, original);
+        const put = await fetch(`${base}/__bili/config`, {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ compress: { ...before.compress, requireNudge: true } }),
+        });
+        assert.equal(put.status, 200);
+        const fileAfter = JSON.parse(readFileSync(biliConfig, "utf8")) as { compress: unknown };
+        assert.deepEqual(fileAfter.compress, { ...original, requireNudge: true });
+
+        const badReconcile = await fetch(`${base}/__bili/config`, {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ compress: { ...original, reconcile: "bogus" } }),
+        });
+        assert.equal(badReconcile.status, 400);
+        const badReasoning = await fetch(`${base}/__bili/config`, {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ compress: { ...original, reasoning: { threshold: -1 } } }),
+        });
+        assert.equal(badReasoning.status, 400);
+        assert.deepEqual((JSON.parse(readFileSync(biliConfig, "utf8")) as { compress: unknown }).compress, { ...original, requireNudge: true });
+
+        const whole = await fetch(`${base}/__bili/config`, {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ file: JSON.stringify({ providers: {}, compress: original }, null, 2) }),
+        });
+        assert.equal(whole.status, 200);
+        assert.deepEqual((JSON.parse(readFileSync(biliConfig, "utf8")) as { compress: unknown }).compress, original);
+    } finally {
+        await close(proxy);
+        if (prevConfig === undefined) delete process.env.BILI_CONFIG_FILE; else process.env.BILI_CONFIG_FILE = prevConfig;
+        rmrf(root);
+    }
+});
