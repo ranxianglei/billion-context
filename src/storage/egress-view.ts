@@ -12,6 +12,7 @@ import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE, EGRESS_SYSTEM_MSGID, EGRESS_TOOLS_M
 import { FLOW_PLACEHOLDER_RE } from "acp-kernel/wire";
 import { elementOfCore } from "../msgid-pin.js";
 import { refToIndex } from "../../kernel/src/refs.js";
+import { isCompressToolName } from "../../kernel/src/protected.js";
 import type { EgressSourceMsg } from "./egress-record.js";
 
 /** #8774: the leading acp citation tag a message's text may carry — the
@@ -62,6 +63,41 @@ const EGRESS_WIRE_SIDECAR_KEYS = [
     "rawResponsesItem",
     "rawGoogleParts",
 ] as const;
+
+/** The canonical MCP-dialect compress tool name (#2578/#2970). The record path
+ *  holds no host config, so the dialect is matched by name exactly as the
+ *  invariant judge does (invariant-judge.ts); the bare name is matched by the
+ *  kernel's isCompressToolName. */
+const MCP_COMPRESS_TOOL_NAME = "mcp__bili__compress";
+
+/** Mark an IDLESS compress tool-CALL row's msgid with the reserved
+ *  `acp_summary_` namespace so a reader of the ledger can spot at a glance
+ *  which row carries a fold's summary (the call's args.content). On the plugin
+ *  channel (#9740) no acp_summary carrier row is booked — the summary rides
+ *  the compress call itself — so without this marker those rows are
+ *  indistinguishable from any other idless tool row (msgid '').
+ *
+ *  Safety: only idless rows are marked (a host msgid is the client identity
+ *  and is never clobbered); the marker is birth metadata only — identity stays
+ *  the rid (#9013), the row keeps its natural type/role — never the carrier
+ *  type "acp_summary" (so syncCarrierRidsFromLedger never binds a block
+ *  carrier to it), it never equals a block carrier id
+ *  `acp_summary_<blockId>` (so envelope anchor resolution cannot mis-hit it),
+ *  and egressHasHostMsgid excludes the `acp_summary_*` glob (so it cannot arm
+ *  the sticky host-id gate on an idless session). Returns undefined for any
+ *  non-compress-call row. */
+function compressCallMarker(m: EgressSourceMsg): string | undefined {
+    const core = m as { contentType?: unknown; toolName?: string; toolCallId?: string };
+    if (core.contentType !== "tool-call") return undefined;
+    const name = core.toolName;
+    if (!(isCompressToolName(name) || name === MCP_COMPRESS_TOOL_NAME)) return undefined;
+    // A call with no toolCallId falls back to a shared marker; harmless because
+    // row identity is the rid, never the msgid, and no live acp_summary anchor
+    // resolves by this value.
+    return typeof core.toolCallId === "string" && core.toolCallId.length > 0
+        ? `acp_summary_call_${core.toolCallId}`
+        : "acp_summary_call";
+}
 
 /** Build this turn's view rows: [system?] + one row per conversation
  * message. Deterministic over (ids, roles, texts): same inputs → same rows
@@ -215,7 +251,7 @@ export function buildEgressViewRows(
             // pass to match the echoed row back to this orphan. Non-orphans use
             // the server-issued identity mapping above (#8514): h_ ids demote to
             // "" (the server-issued rid is the identity), host ids pass through.
-            msgid: m.orphan ? "" : msgid,
+            msgid: m.orphan ? "" : (msgid !== "" ? msgid : (compressCallMarker(m) ?? "")),
             ...(serverRid !== undefined ? { rid: serverRid } : {}),
             // #9004: the carrier (acp_summary) carries its booked rid as
             // ledgerSeq — the kernel stamps block.carrierRid onto the
