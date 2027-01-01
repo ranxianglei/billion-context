@@ -117,6 +117,26 @@ const numGt = (ctx: Z3, a: Num, b: Num): Bool<"main"> | null => {
 };
 const pathIsUnconditional = (g: Bool<"main"> | undefined): boolean =>
   g === undefined || constBool(g) === true;
+
+/** Expressions whose evaluation can mutate program state (assignments,
+ *  updates, calls, new, delete). Logical assignment under a symbolic
+ *  condition must not evaluate a side-effecting RHS unconditionally. */
+function exprHasSideEffects(expr: ts.Expression): boolean {
+  let effect = false;
+  const walk = (node: ts.Node): void => {
+    if (effect) return;
+    if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isDeleteExpression(node)) { effect = true; return; }
+    if (ts.isBinaryExpression(node)
+      && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) { effect = true; return; }
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+      && (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) { effect = true; return; }
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) return;
+    ts.forEachChild(node, walk);
+  };
+  walk(expr);
+  return effect;
+}
 const numAdd = (ctx: Z3, a: Num, b: Num): Num => {
   const ac = numC(a), bc = numC(b);
   if (ac !== undefined && bc !== undefined) return num(ctx, ac + bc);
@@ -203,9 +223,18 @@ function constBool(t: Bool<"main"> | null | undefined): boolean | null {
 
 
 function truthy(ctx: Z3, v: SymVal): Bool<"main"> | null {
-  // undefUnder: a scalar that is `return undefined` on some path is falsy
-  // on that path — the guard condition must survive truthiness reads.
-  const uuNum = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
+  // undefUnder/nullUnder: a scalar that is `return undefined`/null on some path
+  // is falsy on that path — the guard condition must survive truthiness reads.
+  let uuNum = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
+  const nuNum = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { nullUnder?: Bool<"main"> }).nullUnder : undefined;
+  if (uuNum && nuNum) {
+    const uc = boolConst.get(uuNum), nc = boolConst.get(nuNum);
+    if (uc === true || nc === true) uuNum = bool(ctx, true);
+    else if (uc === false) uuNum = nuNum;
+    else if (nc !== false) uuNum = uuNum.or(nuNum);
+  } else if (nuNum) {
+    uuNum = nuNum;
+  }
   if (uuNum) {
     const core = truthyCore(ctx, v);
     if (core === null) return null;
@@ -967,6 +996,45 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       writeLValue(expr.left, v, frame, st, depth);
       return v;
     }
+    if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+      || expr.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken
+      || expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) {
+      const opText = expr.operatorToken.getText(sf);
+      const cur = evalExpr(expr.left, frame, st, depth);
+      let cond: Bool<"main"> | null;
+      if (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) {
+        cond = nullishCond(cur);
+      } else {
+        const t = truthy(ctx, cur);
+        if (t === null) {
+          degrade(st, expr, `logical assignment '${opText}' on unconstrained value`);
+          return { kind: "any" };
+        }
+        cond = expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken ? t : notFold(t);
+      }
+      if (cond === null) {
+        degrade(st, expr, `logical assignment '${opText}' on unconstrained value`);
+        return { kind: "any" };
+      }
+      const condConst = constBool(cond);
+      if (condConst === false) return cur;
+      if (condConst === null && exprHasSideEffects(expr.right)) {
+        degrade(st, expr, `logical assignment '${opText}' with side-effecting rhs under non-constant condition`);
+        return { kind: "any" };
+      }
+      const rhs = evalExpr(expr.right, frame, st, depth);
+      if (condConst === true) {
+        writeLValue(expr.left, rhs, frame, st, depth);
+        return rhs;
+      }
+      const merged = logicalAssignValue(cond, rhs, cur);
+      if (merged.kind === "any") {
+        degrade(st, expr, `logical assignment '${opText}' with incompatible arms`);
+        return { kind: "any" };
+      }
+      writeLValue(expr.left, merged, frame, st, depth);
+      return merged;
+    }
     if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
       return jsAnd(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
     }
@@ -983,6 +1051,60 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
 
   const jsNullish = (a: SymVal, b: () => SymVal): SymVal =>
     iteVal(a.kind === "null" || a.kind === "undef" ? bool(ctx, true) : bool(ctx, false), b(), a);
+
+  const nullishCond = (v: SymVal): Bool<"main"> | null => {
+    switch (v.kind) {
+      case "null":
+      case "undef": return bool(ctx, true);
+      case "num":
+      case "str":
+      case "bool": {
+        const t = orFold((v as { undefUnder?: Bool<"main"> }).undefUnder, (v as { nullUnder?: Bool<"main"> }).nullUnder);
+        return t ?? bool(ctx, false);
+      }
+      case "arr":
+      case "obj": return (v as { nullUnder?: Bool<"main"> }).nullUnder ?? bool(ctx, false);
+      case "fn": return bool(ctx, false);
+      default: return null;
+    }
+  };
+
+  const undefTagOf = (v: SymVal): Bool<"main"> | null => {
+    if (v.kind === "undef") return bool(ctx, true);
+    if (v.kind === "num" || v.kind === "str" || v.kind === "bool") return (v as { undefUnder?: Bool<"main"> }).undefUnder ?? null;
+    return null;
+  };
+
+  const nullTagOf = (v: SymVal): Bool<"main"> | null => {
+    if (v.kind === "null") return bool(ctx, true);
+    if (v.kind === "num" || v.kind === "str" || v.kind === "bool" || v.kind === "arr" || v.kind === "obj") {
+      return (v as { nullUnder?: Bool<"main"> }).nullUnder ?? null;
+    }
+    return null;
+  };
+
+  const selTag = (cond: Bool<"main">, t: Bool<"main"> | null, f: Bool<"main"> | null): Bool<"main"> | undefined => {
+    if (t === null && f === null) return undefined;
+    return orFold(andFold(cond, t ?? bool(ctx, false)), andFold(notFold(cond), f ?? bool(ctx, false)));
+  };
+
+  const logicalAssignValue = (cond: Bool<"main">, rhs: SymVal, cur: SymVal): SymVal => {
+    const merged = mergeValStrict(cond, rhs, cur);
+    if (merged.kind === "num" || merged.kind === "str" || merged.kind === "bool") {
+      const uu = selTag(cond, undefTagOf(rhs), undefTagOf(cur));
+      const nu = selTag(cond, nullTagOf(rhs), nullTagOf(cur));
+      const out: Record<string, unknown> = { kind: merged.kind, t: merged.t };
+      if (uu !== undefined) out.undefUnder = uu;
+      if (nu !== undefined) out.nullUnder = nu;
+      return out as unknown as SymVal;
+    }
+    if (merged.kind === "obj" || merged.kind === "arr") {
+      const nu = selTag(cond, nullTagOf(rhs), nullTagOf(cur));
+      if (nu === undefined) return merged;
+      return { ...(merged as object), nullUnder: nu } as SymVal;
+    }
+    return merged;
+  };
 
   /* ---------------- statements ---------------- */
 
