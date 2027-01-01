@@ -95,7 +95,8 @@
     "z3-solver": "^5.3.1"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": ">=0.2.0-rc.2 <0.4.0-0"
   },
   "files": [
     "LICENSE",
