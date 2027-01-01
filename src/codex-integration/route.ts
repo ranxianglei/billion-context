@@ -283,16 +283,26 @@ export function planCodexRoute(
     // A quoted top-level key ("openai_base_url" = ...) is invisible to the
     // bare-scalar scan; appending would create a DUPLICATE top-level key and
     // codex would refuse to load the config at all. Report a conflict instead.
-    if (
-        existing === undefined &&
-        /^[ \t]*["']openai_base_url["'][ \t]*=/m.test(text)
-    )
-        return {
-            action: "conflict",
-            text,
-            conflict: { kind: "foreign-openai-base-url", value: "" },
-            note: `${CODEX_ROUTE_KEY} is present in a quoted form bili cannot parse — refusing to append a duplicate key`,
-        };
+    // Scoped to the top-level region (everything before the first table
+    // header), mirroring findTopLevelScalar: a quoted key inside a sub-table
+    // belongs to that table, is not a top-level duplicate, and must not block
+    // the install.
+    if (existing === undefined) {
+        const lines = text.split("\n");
+        let tableAt = lines.length;
+        for (let i = 0; i < lines.length; i++)
+            if (lines[i]!.trim().startsWith("[")) {
+                tableAt = i;
+                break;
+            }
+        if (/^[ \t]*["']openai_base_url["'][ \t]*=/m.test(lines.slice(0, tableAt).join("\n")))
+            return {
+                action: "conflict",
+                text,
+                conflict: { kind: "foreign-openai-base-url", value: "" },
+                note: `${CODEX_ROUTE_KEY} is present in a quoted form bili cannot parse — refusing to append a duplicate key`,
+            };
+    }
     const ownTopLevel =
         recordedTarget.kind === "top-level" &&
         ((record?.writtenValue !== undefined && existing?.value === record.writtenValue) ||

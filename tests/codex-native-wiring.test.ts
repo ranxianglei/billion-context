@@ -56,7 +56,7 @@ test("nativeRouting=true writes the route face (and hook when dist exists)", () 
 });
 
 test("codexRemove reverses every face and clears the ownership record", () => {
-    withCodexHome((_home, file) => {
+    withCodexHome((home, file) => {
         codexInstall(true);
         const removed = codexRemove();
         assert.match(removed, /^codex: removed /);
@@ -64,6 +64,10 @@ test("codexRemove reverses every face and clears the ownership record", () => {
         assert.ok(!text.includes("[mcp_servers.bili]"), "mcp block survived");
         assert.ok(!text.includes("openai_base_url"), "route survived");
         assert.ok(!text.includes("[[hooks.SessionStart]]"), "hook survived");
+        assert.ok(
+            !existsSync(join(home, "skills", "bili", "SKILL.md")),
+            "skill survived",
+        );
         assert.ok(
             !existsSync(codexRouteRecordPath(file)),
             "ownership record survived",

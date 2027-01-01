@@ -1324,15 +1324,13 @@ async function serviceSync(action: "install" | "remove"): Promise<{ note: string
  *  one and prints a single line. */
 export async function codexInstallWithService(): Promise<string> {
     const service = await serviceSync("install");
-    // Gate the native faces on an actually-reachable proxy: the service just
-    // registered (systemd/schtasks starts it), or one already listening. The
-    // probe is inspectCodexIntegration's read-only health check — fail-open,
-    // so an unreachable lane simply reads as "not resident" (review #3178).
-    const probe = await inspectCodexIntegration();
-    const base = codexInstall(service.ok || probe.proxyHealthy);
     // Read-only integration report (route ownership + proxy health + observed
     // Codex evidence). Fail-open: every probe failure reads as "no evidence".
+    // Doubles as the native-faces gate: the service just registered
+    // (systemd/schtasks starts it), or one is already listening — an
+    // unreachable lane simply reads as "not resident" (review #3178).
     const report: CodexIntegrationReport = await inspectCodexIntegration();
+    const base = codexInstall(service.ok || report.proxyHealthy);
     const head =
         service.warning !== undefined
             ? `${base}; ${service.note}\n  ! ${service.warning}`
@@ -1427,9 +1425,16 @@ export function codexRemove(): string {
     const skill = removeCodexSkill(process.env);
     if (!fs.existsSync(file)) {
         // The config is gone but the ownership sidecar may survive: clean it
-        // so a later install does not read a stale record.
-        removeCodexRouteRecord(codexRouteRecordPath(file));
-        return `codex: not installed (${file}) — skill: ${skill.note}`;
+        // so a later install does not read a stale record. Fail-soft like the
+        // other record sites — a surviving sidecar is recoverable (install
+        // rewrites it), so a failed removal must not break the remove itself.
+        let recordNote = "";
+        try {
+            removeCodexRouteRecord(codexRouteRecordPath(file));
+        } catch (error) {
+            recordNote = `; route record: NOT removed (${error instanceof Error ? error.message : String(error)})`;
+        }
+        return `codex: not installed (${file}) — skill: ${skill.note}${recordNote}`;
     }
     const text = fs.readFileSync(file, "utf8");
     const routeRecordPath = codexRouteRecordPath(file);
@@ -2958,6 +2963,17 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         }
         if (codexStatus() === "not installed") return laneAbsent();
         const start = text.indexOf("[mcp_servers.bili]");
+        if (start < 0) {
+            // Native faces only (route/hook/skill), no MCP block — reachable
+            // via hand-editing (install/remove write/strip all faces together).
+            // Report the faces as installed without inventing an MCP pointer.
+            return {
+                installed: true,
+                pointers: ["native faces (route/hook/skill); no [mcp_servers.bili] block"],
+                targets: [],
+                form: "none",
+            };
+        }
         const rest = text.slice(start);
         const nextSection = /^\[[^\]\n]+\]/m.exec(rest.slice(1));
         const block = nextSection !== null ? rest.slice(0, 1 + nextSection.index) : rest;

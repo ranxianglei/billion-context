@@ -224,7 +224,9 @@ function resolveConfig(config: ProxyServiceConfig) {
     const entryPath =
         config.entryPath ??
         process.argv[1] ??
-        fileURLToPath(new URL("./index.js", import.meta.url));
+        // Bundled into dist/chunks/ (not a tsup entry): "../index.js" resolves
+        // to dist/index.js — the real bin.
+        fileURLToPath(new URL("../index.js", import.meta.url));
     return {
         taskName,
         nodePath: config.nodePath ?? process.execPath,
@@ -839,7 +841,7 @@ async function installSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
             ok: false,
             action: "error",
             state: "unknown",
-            message: `systemd user unit ${c.taskName} already exists and is not owned by this bili copy; left untouched`,
+            message: `systemd user unit ${c.unitName} already exists and is not owned by this bili copy; left untouched`,
         };
     }
     const previous = readRecord(file);
