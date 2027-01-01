@@ -1162,7 +1162,7 @@ function malformedCodexArgs(block: string): boolean {
 function codexInstall(): string {
     const file = codexToml();
     const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-    const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+    const existing = /^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.exec(text);
     if (existing !== null) {
         // End the block at the next TABLE header line (optional indent + `[`),
         // matching codexRemove. A plain indexOf("\n[") misses an indented next
@@ -1193,7 +1193,7 @@ function codexRemove(): string {
     if (!fs.existsSync(file)) return `codex: not installed (${file})`;
     const text = fs.readFileSync(file, "utf8");
     const start = (() => {
-        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*$/m.exec(text);
+        const m = /^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.exec(text);
         return m === null ? -1 : m.index;
     })();
     if (start < 0) return `codex: not installed (${file})`;
@@ -1209,7 +1209,7 @@ function codexRemove(): string {
 
 function codexStatus(): string {
     const text = fs.existsSync(codexToml()) ? fs.readFileSync(codexToml(), "utf8") : "";
-    return /^\[mcp_servers\.bili\]\s*$/m.test(text) ? "installed" : "not installed";
+    return /^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.test(text) ? "installed" : "not installed";
 }
 
 // — opencode ————————————————————————————————————————————————————————————
@@ -2681,7 +2681,7 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {
             return laneAbsent();
         }
-        if (!/^\[mcp_servers\.bili\]\s*$/m.test(text)) return laneAbsent();
+        if (!/^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.test(text)) return laneAbsent();
         const start = text.indexOf("[mcp_servers.bili]");
         const rest = text.slice(start);
         const nextSection = /^\[[^\]\n]+\]/m.exec(rest.slice(1));
