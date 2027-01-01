@@ -20,7 +20,7 @@ import { safePrefix, safeSuffix, scrubLoneSurrogates } from "./text-safe.js";
 import { applyConfiguredCompression } from "./external-summary-compress.js";
 import { NUDGE_CREDIT_ROUNDS, unpromptedGateOf } from "./unprompted-gate.js";
 import { describeUncoveredRuns, formatProtectedMassCompact, PROTECTED_MASS_RENDER_FLOOR, shortTokenCount, uncoveredAudit } from "./uncovered.js";
-import { bookEgressCompressFold, egressOpLogSource, preFlushEgressPendingForFold, stampedIdsMissingFromFoldView } from "./egress-fold-booking.js";
+import { bookEgressCompressFold, egressOpLogSource, preFlushEgressPendingForFold, retiredRidsOfSession, stampedIdsMissingFromFoldView } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, recordCompressAttempt } from "./compress-result.js";
 import { markEgressRecordingFault, isEgressRecordingFault } from "./storage/egress-record.js";
 import type { EgressPendingTurn } from "./server/egress-pending.js";
@@ -1644,7 +1644,17 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // (handle from RewriteCtx; session-list fallback on reply-less paths —
         // the same targets the booking's late flush uses).
         if (ctx.session.metadata.egressAuthority === true) {
-            preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
+            try {
+                preFlushEgressPendingForFold({ sessionId: ctx.session.id, handle: ctx.egressPendingHandle });
+            } catch (flushErr) {
+                // #10013 review: a non-CAS throw from the flush (corrupt log /
+                // block-plane fault — preFlush rethrows those by design) is an
+                // EGRESS RECORDING fault, not a model/request fault. Mark it so
+                // the outer catch rethrows it loudly (500) instead of arming the
+                // compress breaker — mirrors the booking's bookErr handling.
+                markEgressRecordingFault(flushErr);
+                throw flushErr;
+            }
         }
         const foldSrc = ctx.session.metadata.egressAuthority === true
             ? egressOpLogSource(ctx.session)
@@ -1658,8 +1668,19 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // benign, #9061): folding anyway would claim coverage the fold cannot
         // retire, so fold NOTHING this pass and let the next turn retry (the
         // rows land by then — #9414 precedent: no silent degradation).
+        // The `foldSrc.length > 0` guard MIRRORS the applyCompression fold-
+        // declaration gate below (empty foldSrc = no egress declaration = no
+        // coverage to diverge from retirement) — not a separate hole.
         if (foldSrc !== null && foldSrc.length > 0) {
-            const missing = stampedIdsMissingFromFoldView({ messages: foldView, foldSrc });
+            const missing = stampedIdsMissingFromFoldView({
+                messages: foldView,
+                foldSrc,
+                // Rows the flow already retired (past D ops) are absent from
+                // foldSrc BY DESIGN — a fold's delta can retire rows beyond
+                // its own block claim, and claiming an already-deleted row
+                // leaks nothing. Only never-landed rows are the #10013 class.
+                retiredIds: retiredRidsOfSession(ctx.session.id),
+            });
             if (missing.length > 0) {
                 ctx.log(`[acp-proxy: compress REFUSED — fold input view incomplete: ${missing.length} stamped ledger row(s) in the fold view are missing from the fold source (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}); the deferred batch did not land (CAS?) — folding would claim coverage the fold cannot retire (permanent leak, #10013). Nothing was compressed and NO retry is needed — the rows land by the next turn and the fold re-runs automatically. Do NOT re-send this call.]`);
                 return compressResult(`[Compression FAILED — host-side fold view race, not your span: the ledger fold source is missing ${missing.length} stamped row(s) (${missing.slice(0, 5).join(", ")}). Nothing was compressed; do NOT re-send this call — the fold re-runs automatically once the ledger catches up.]`, "refused", 0, "fold-input-incomplete");

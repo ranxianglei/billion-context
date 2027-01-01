@@ -52,7 +52,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { appendEgressTurnBatch, recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { EgressConcurrentWriteError } from "../src/storage/egress-state.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
-import { stampedIdsMissingFromFoldView } from "../src/egress-fold-booking.ts";
+import { retiredRidsOfSession, stampedIdsMissingFromFoldView } from "../src/egress-fold-booking.ts";
 import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
 import { registerEgressPending, takeEgressPending, type EgressPendingTurn } from "../src/server/egress-pending.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -386,4 +386,79 @@ test("#10013 helper: stampedIdsMissingFromFoldView ignores head/separator ids an
         foldSrc: [{ id: "r1" }] as never,
     });
     assert.deepEqual(missing, ["r2"], "only stamped ledger rows are checked; head rows and separators are ignored");
+});
+
+test("#10013 helper: D-op-retired rows are the harmless absence class (probe-B nesting shape); never-landed rows still caught", () => {
+    // The served view keeps carrying the raw PRE-fold conversation (the loop's
+    // working copy — refreshFolded re-renders the upstream body, never rewrites
+    // ctx.messages), while foldSrc = post-fold store replay legitimately lacks
+    // the rows a prior fold retired. A fold's delta can retire rows BEYOND its
+    // own block claim (prune's orphan/pair stripping — probe B of
+    // tests/tight-fold-summaries.test.ts: fold A deleted tool rows its block
+    // never claimed). An overlapping re-fold over that territory is kernel T2
+    // nesting, NOT the #10013 leak — claiming an already-deleted row leaks
+    // nothing. The backstop must not refuse it.
+    const messages = [
+        { id: "r1" }, { id: "r2" }, { id: "r3" }, { id: "r4" }, { id: "r5" },
+    ] as { id: string }[];
+    const foldSrc = [{ id: "r1" }, { id: "acp_summary_b1" }, { id: "r4" }] as { id: string }[];
+    // No exclusion: r2/r3/r5 look missing (the pre-exclusion predicate would
+    // refuse probe B).
+    assert.deepEqual(stampedIdsMissingFromFoldView({ messages, foldSrc }), ["r2", "r3", "r5"]);
+    // Retired by past D ops → excluded; r9 (never landed, no D op — the real
+    // #10013 class: rids are never reused, so a fresh row can never carry a D op)
+    // is still reported.
+    const retired = new Set(["r2", "r3", "r5"]);
+    assert.deepEqual(
+        stampedIdsMissingFromFoldView({
+            messages: [...messages, { id: "r9" }] as { id: string }[],
+            foldSrc,
+            retiredIds: retired,
+        }),
+        ["r9"],
+        "D-retired rows excluded; never-landed rows still reported",
+    );
+
+    // The store-level scan that feeds the exclusion: land r1..r3, retire r2 via
+    // a D op, and check retiredRidsOfSession reports exactly {r2} (the incident
+    // shape's rows are idless — msgid "" — same as the probe's flow).
+    const { st } = openStore();
+    const sid = "s10013-retired-" + Date.now();
+    appendEgressTurnBatch({
+        store: st,
+        sessionId: sid,
+        ops: [
+            { type: "I", msgid: "egress-system", rid: 0, after: null, tokens: 1, typeTag: "system", bytes: "system row" },
+            { type: "I", msgid: "", rid: 1, after: 0, tokens: 1, typeTag: "text", bytes: "row one" },
+            { type: "I", msgid: "", rid: 2, after: 1, tokens: 1, typeTag: "text", bytes: "row two" },
+            { type: "I", msgid: "", rid: 3, after: 2, tokens: 1, typeTag: "text", bytes: "row three" },
+        ],
+        baseSeq: 0,
+        nowMs: 1_000,
+        prev: st.egressStateView(sid),
+        ledger: undefined,
+        nudgeJson: undefined,
+    });
+    appendEgressTurnBatch({
+        store: st,
+        sessionId: sid,
+        ops: [{ type: "D", start: 2, end: 2 }],
+        baseSeq: st.egressStateMaxSeq(sid),
+        nowMs: 2_000,
+        prev: st.egressStateView(sid),
+        ledger: undefined,
+        nudgeJson: undefined,
+    });
+    const sessionRetired = retiredRidsOfSession(sid);
+    assert.ok(sessionRetired.has("r2"), "the D op marks r2 retired");
+    assert.ok(!sessionRetired.has("r1") && !sessionRetired.has("r3") && !sessionRetired.has("r0"), "landed-live rows are NOT retired");
+    assert.deepEqual(
+        stampedIdsMissingFromFoldView({
+            messages: [{ id: "r1" }, { id: "r2" }, { id: "r9" }] as { id: string }[],
+            foldSrc: [{ id: "r1" }, { id: "r3" }] as { id: string }[],
+            retiredIds: sessionRetired,
+        }),
+        ["r9"],
+        "store-scan exclusion: D-retired r2 excluded, never-landed r9 caught",
+    );
 });

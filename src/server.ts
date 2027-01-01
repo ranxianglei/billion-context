@@ -91,7 +91,7 @@ import { PROXY_STATE_KEY } from "./storage/proxy-state.js";
 import { extractBillingAttributionBlock, extractSummaryFromSse, preflightCompress, estimateCoreMessages, estimateCoreMessagesUpper, estimateCoreMessagesUpperBytes, describeCoreTextDuplication, estimateRawBodyTokens, estimateRawBodyBreakdown, type PreflightDeps, type PreflightResult, type RawBodyBreakdown } from "./preflight.js";
 import { epochConfirmPending } from "./fold-reconcile.js";
 import { buildDecisionPrompt, buildDirectiveText, buildSummaryPrompt, consumeFallback, DEFAULT_DECIDE_MAX_TOKENS, DECIDE_TIMEOUT_MS, extractDecisionText, ladderMode, parseDecision, recordDecision, resolveDecisionRange, type DecideConfig, type DecisionOutcome } from "./nudge-decide.js";
-import { bookEgressCompressFold, egressOpLogSource, preFlushEgressPendingForFold, stampedIdsMissingFromFoldView } from "./egress-fold-booking.js";
+import { bookEgressCompressFold, egressOpLogSource, preFlushEgressPendingForFold, retiredRidsOfSession, stampedIdsMissingFromFoldView } from "./egress-fold-booking.js";
 import { buildCompressResultRecord, type CompressResultRecord } from "./compress-result.js";
 import { imagePlaceholdersForSummary } from "./image-note.js";
 import { effectiveConfig as sessionEffectiveConfig, cacheBlockContent, scrubTurnSeparatorIds } from "./session.js";
@@ -5854,8 +5854,19 @@ export async function runPassiveCompress(args: {
     //    #9061): folding anyway would claim coverage the fold cannot retire, so
     //    fold NOTHING this pass and let the next turn retry (the rows land by
     //    then — #9414 precedent: no silent degradation).
+    // The `foldSrc.length > 0` guard MIRRORS the applyCompression fold-
+    // declaration gate below (empty foldSrc = no egress declaration = no
+    // coverage to diverge from retirement) — not a separate hole.
     if (foldSrc !== null && foldSrc.length > 0) {
-        const missing = stampedIdsMissingFromFoldView({ messages, foldSrc });
+        const missing = stampedIdsMissingFromFoldView({
+            messages,
+            foldSrc,
+            // Rows the flow already retired (past D ops) are absent from
+            // foldSrc BY DESIGN — a fold's delta can retire rows beyond its
+            // own block claim, and claiming an already-deleted row leaks
+            // nothing. Only never-landed rows are the #10013 class.
+            retiredIds: retiredRidsOfSession(session.id),
+        });
         if (missing.length > 0) {
             log("warn", `[acp-passive] session=${session.id} fold REFUSED — fold input view incomplete: ${missing.length} stamped ledger row(s) in the block view are missing from the fold source (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}); the deferred batch did not land (CAS?) — folding would claim coverage the fold cannot retire (permanent leak, #10013). Nothing folded; the rows land by the next turn.`);
             return { ok: false, detail: "fold input view incomplete (#10013)" };

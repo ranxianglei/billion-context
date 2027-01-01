@@ -388,6 +388,15 @@ export interface EgressOpLogStore {
      *  live view only (a retired rid then re-anchors — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
+    /** #10013: the rids this session's flow RETIRED — the union of every D
+     *  row's payload range. Rids are never reused, so a rid covered by a past
+     *  D row is landed-then-deleted: its absence from the live view is the
+     *  DESIGNED post-fold shape (a fold's delta can retire rows beyond its own
+     *  block claim — prune's orphan/pair stripping — and those must not be
+     *  mistaken for the stamped-but-never-landed leak class). Optional: a shim
+     *  without it reports no retirements (callers then treat every missing
+     *  stamped row as suspect — the pre-exclusion stance, fail-closed). */
+    egressRetiredRids?(sessionId: string): Set<string>;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */
