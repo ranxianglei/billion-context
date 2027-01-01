@@ -1354,6 +1354,9 @@ interface EgressFlowRow {
     type: string | null;
     direction: string | null;
     createdAt: number;
+    /** The op's stored bytes (null on DELETE rows) — read for the row's
+     *  message identity, stripped before the wire. */
+    bytes: string | null;
 }
 
 /** #9841: the click-to-open point read of ONE flow op — full metadata PLUS
@@ -1373,7 +1376,11 @@ export interface EgressFlowOp {
     bytes: string | null;
 }
 
-const FLOW_LIST_COLS = "op_seq, row_type, rid, msgid, part_num, type, direction, created_at";
+// #9841: bytes rides the list read too — the flow rows carry the SAME
+// message identity as the handoff rows (role / contentType / preview,
+// extracted by egressRowContent). The bytes NEVER ride the wire: the page
+// lookup strips them before the rows leave the server.
+const FLOW_LIST_COLS = "op_seq, row_type, rid, msgid, part_num, type, direction, created_at, bytes";
 const FLOW_PAGE_CAP = 1000;
 
 function flowPageCap(limit: number): number {
@@ -1389,6 +1396,7 @@ interface EgressFlowRawRow {
     type: string | null;
     direction: string | null;
     created_at: number;
+    bytes: string | null;
 }
 
 function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
@@ -1401,6 +1409,7 @@ function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
         type: typeof r.type === "string" ? r.type : null,
         direction: typeof r.direction === "string" ? r.direction : null,
         createdAt: r.created_at,
+        bytes: typeof r.bytes === "string" ? r.bytes : null,
     };
 }
 

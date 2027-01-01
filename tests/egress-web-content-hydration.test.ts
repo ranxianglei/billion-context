@@ -343,15 +343,30 @@ test("#9841: an unparseable egress_state row stays in the handoff list — the n
         // path writes unparseable bytes, the row can only arrive damaged.
         vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'I', 2, 'u2', NULL, 'text', '{}', 'not-json', 1700000000100)").run(sid, 900);
         vd().prepare("INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?, 2, 'u2', NULL, 2, 900, 1, 'text', 'req', 'assistant', NULL, NULL, '{}', 'not-json', 1700000000100)").run(sid);
+        // A REASONING part (contentType "reasoning") — the owner's report: a
+        // thinking message listed as a bare "assistant" reads as a plain turn.
+        // The row must carry the contentType so the pane can badge it 思考.
+        const reasoningBytes = JSON.stringify({
+            id: "r1",
+            role: "assistant",
+            contentType: "reasoning",
+            text: "\x3cacp name=\"egress\"\x3e\x3c/acp\x3e\ndeep thought about the plan",
+        });
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, ?, 'I', 3, 'r1', NULL, 'text', '{}', ?, 1700000000200)").run(sid, 901, reasoningBytes);
+        vd().prepare("INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?, 3, 'r1', NULL, 3, 901, 1, 'text', 'req', 'assistant', NULL, NULL, '{}', ?, 1700000000200)").run(sid, reasoningBytes);
 
         const detail = await buildSessionDetail(sid);
         assert.ok(detail !== null, "the web detail renders for the egress session");
         const rows = detail!.handoffMsgs;
         assert.ok(Array.isArray(rows), "the egress session hands off through the message list");
-        assert.deepEqual(rows!.map((r) => r.ref), ["m00000", "m00001", "m00002"], "the unparseable row keeps its number — and so does the system head row");
+        assert.deepEqual(rows!.map((r) => r.ref), ["m00000", "m00001", "m00002", "m00003"], "the unparseable row keeps its number — and so do the system head row and the reasoning row");
         assert.ok(rows![1]!.preview !== undefined, "the healthy row previews its text");
         assert.equal(rows![2]!.role, "assistant", "the corrupt row falls back to its column role");
         assert.equal(rows![2]!.preview, "not-json", "the corrupt row previews its raw stored bytes");
+        assert.equal(rows![3]!.contentType, "reasoning", "the reasoning part carries its contentType — the pane badges it 思考, not a bare assistant turn");
+        const reasonPrev = rows![3]!.preview;
+        assert.ok(reasonPrev !== undefined && reasonPrev.includes("deep thought about the plan"), "the reasoning row previews its thinking text");
+        assert.ok(reasonPrev !== undefined && !reasonPrev.startsWith("\x3cacp"), "the reasoning preview is tag-stripped");
         // Click-to-open serves the stored representation itself — the honest
         // answer when the bytes are not a core message.
         const msg = await buildMessageContent(sid, "m00002");
@@ -402,10 +417,22 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
         assert.ok(page2.ok);
         assert.deepEqual(page2.rows.map((r) => r.opSeq), [3, 4, 5], "the walk continues exactly where the last page ended");
         assert.equal(page2.rows[0]!.rid, 1, "u1's insert op");
+        // #9841 (owner ask): the flow rows carry the SAME message identity as
+        // the handoff pane — role, m-ref, preview — so the log reads like the
+        // handoff list instead of an opaque op dump.
+        assert.equal(page2.rows[0]!.role, "user", "u1's flow row carries its role");
+        assert.equal(page2.rows[0]!.ref, "m00001", "the flow row carries its message number");
+        const flowPrev = page2.rows[0]!.preview;
+        assert.ok(flowPrev !== undefined && flowPrev.includes("u1"), "u1's flow row previews its text");
         const lastPage = buildEgressFlowPage(sid, 0, 200, true);
         assert.ok(lastPage.ok);
         assert.deepEqual(lastPage.rows.map((r) => r.opSeq), [1, 2, 3, 4, 5, 6, 7], "jump-to-end returns the whole (small) log oldest-first");
         assert.equal(lastPage.hasMore, false);
+        // The system head op has no role column on the flow table — its role
+        // badge falls back to the content type, like the handoff's head row.
+        assert.equal(lastPage.rows[0]!.role, "system", "the system op's role falls back to its content type");
+        const sysFlowPrev = lastPage.rows[0]!.preview;
+        assert.ok(sysFlowPrev !== undefined && sysFlowPrev.includes("sys"), "the system op previews the stored prompt");
         // The click-to-open point read: payload + bytes — none of the list's
         // metadata-only restriction.
         const op = buildEgressFlowOp(sid, 1);

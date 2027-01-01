@@ -3881,9 +3881,14 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 // #9841: a row with no resolvable role (damaged bytes) shows
                 // no badge at all — an empty pill is noise, not information.
                 const roleBadge = m.role ? '<span class="badge">' + escapeHtml(m.role) + "</span>" : "";
+                // #9841 (owner ask): a REASONING part rides an assistant row —
+                // the role badge alone reads as "just another assistant turn".
+                // The 思考 badge says what it is (the structured handoff's own
+                // label for a thinking box).
+                const thinkBadge = m.contentType === "reasoning" ? '<span class="badge">' + t("det.thinking") + "</span>" : "";
                 parts.push('<li><button class="msg-row" data-ref="' + escapeHtml(m.ref) + '">'
                     + '<span class="mref mono">' + escapeHtml(m.ref) + "</span>"
-                    + roleBadge + tags
+                    + roleBadge + thinkBadge + tags
                     + '<span class="mprev">' + escapeHtml(m.preview || "") + "</span></button>"
                     + '<div class="msg-body" hidden></div></li>');
             });
@@ -4137,17 +4142,24 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const rangeHint = $("flow-range");
         const state = { loaded: false, firstSeq: 0, after: 0, loading: false };
         const rowHtml = (r) => {
-            const rid = r.rid === null || r.rid === undefined ? "—" : String(r.rid);
+            // #9841 (owner ask): the flow row REUSES THE HANDOFF ROW FORMAT —
+            // role, badges, preview — with the op number (#opSeq) as its own
+            // mref and the message number (mXXXXX) as a faint tail. The op's
+            // plumbing (part, msgid, time) stays faint; type/direction live on
+            // the wire and in the payload the click opens.
+            const roleBadge = r.role ? '<span class="badge">' + escapeHtml(r.role) + "</span>" : "";
+            const thinkBadge = r.contentType === "reasoning" ? '<span class="badge">' + t("det.thinking") + "</span>" : "";
+            const toolTag = r.toolName ? '<span class="badge">' + escapeHtml(r.toolName) + "</span>" : "";
+            const ref = r.ref ? ' <span class="mono faint">' + escapeHtml(r.ref) + "</span>" : "";
             const part = r.partNum !== null && r.partNum !== undefined ? ' <span class="faint mono">part ' + r.partNum + "</span>" : "";
             const msgid = r.msgid ? ' <span class="faint mono">' + escapeHtml(r.msgid) + "</span>" : "";
-            const type = r.type ? '<span class="badge">' + escapeHtml(r.type) + "</span>" : "";
-            const dir = r.direction ? '<span class="badge faint">' + escapeHtml(r.direction) + "</span>" : "";
             const when = r.createdAt ? ' <span class="faint small">' + timeAgo(new Date(r.createdAt).toISOString()) + "</span>" : "";
             return '<li><button class="msg-row flow-row" data-opseq="' + r.opSeq + '">'
                 + '<span class="mref mono">#' + r.opSeq + "</span>"
                 + '<span class="badge">' + escapeHtml(r.rowType) + "</span>"
-                + '<span class="mono faint">rid ' + escapeHtml(rid) + "</span>"
-                + part + type + dir + msgid + when
+                + roleBadge + thinkBadge + toolTag
+                + '<span class="mprev">' + escapeHtml(r.preview || "") + "</span>"
+                + ref + part + msgid + when
                 + '</button><div class="msg-body" hidden></div></li>';
         };
         const bindRows = () => {
@@ -4168,9 +4180,20 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                             return;
                         }
                         const op = res.op;
-                        let html = '<div class="small mono faint" style="margin:0 0 6px">payload</div><pre class="blk-content-pre">' + escapeHtml(op.payload || "") + "</pre>";
-                        if (op.bytes) html += '<div class="small mono faint" style="margin:10px 0 6px">bytes</div><pre class="blk-content-pre">' + escapeHtml(op.bytes) + "</pre>";
+                        // #9841 (owner ask): the expansion shows the MESSAGE
+                        // like the handoff pane does — the core's text when
+                        // the bytes parse — with the op's birth payload
+                        // demoted to a small details block underneath.
+                        let content = op.bytes || "";
+                        try {
+                            const core = JSON.parse(content);
+                            if (core && typeof core === "object" && typeof core.text === "string") content = core.text;
+                        } catch (e) {}
+                        let html = "";
+                        if (content) html += '<pre class="blk-content-pre mono small">' + escapeHtml(content) + "</pre>";
+                        if (op.payload) html += '<details style="margin-top:8px"><summary class="small mono faint">payload</summary><pre class="blk-content-pre">' + escapeHtml(op.payload) + "</pre></details>";
                         if (op.truncated) html += '<div class="banner warn show" style="margin-top:8px">' + t("det.flow_truncated") + "</div>";
+                        if (!html) html = '<div class="empty">' + t("common.empty") + "</div>";
                         body.innerHTML = html;
                         body.dataset.loaded = "1";
                     } else {

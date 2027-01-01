@@ -1452,9 +1452,92 @@ interface HandoffMsgRow {
     /** The egress_state rid — the message number. */
     rid: number;
     role: string;
+    /** The core's contentType (text / tool-call / tool-result / reasoning) —
+     *  the pane badges a REASONING part 思考 instead of letting it read as a
+     *  bare assistant turn (owner ask, 2027-01-01). */
+    contentType?: string;
     toolName?: string;
     /** Collapsed-whitespace preview (the tree leaf's 110-char rule). */
     preview?: string;
+}
+
+/** What the UI shows for one stored egress row (state OR flow): the parsed
+ *  message's identity. ONE place decides role / contentType / toolName /
+ *  preview for both the handoff list and the flow log (owner ask, 2027-01-01:
+ *  the flow log reuses the handoff format). Rules:
+ *  - the parsed core JSON wins: role, toolName, contentType, text;
+ *  - a tools-declaration row (array bytes under type "tools") previews its
+ *    tool NAMES — an array under ANY OTHER type is an unexpected shape;
+ *  - role falls back to the COLUMN role, then to the content type for the
+ *    head rows (system / tools) that carry no role of their own;
+ *  - the preview is tag-stripped for parsed messages; ONLY unparseable bytes
+ *    (the system row's raw prompt, or damage) fall back to the raw stored
+ *    text — a parsed message with empty text (a pure tool call) gets NO
+ *    preview, never its raw JSON. */
+interface EgressRowContent {
+    role: string;
+    contentType?: string;
+    toolName?: string;
+    previewSource: string;
+}
+
+function egressRowContent(bytes: string, type: string | null, columnRole: string): EgressRowContent {
+    let role = columnRole;
+    let contentType: string | undefined;
+    let toolName: string | undefined;
+    let text = "";
+    let toolsPreview: string | null = null;
+    // parsedOk separates "bytes parsed, this IS the message" from
+    // "unparseable / unexpected shape" — ONLY the latter falls back to
+    // the raw-bytes preview.
+    let parsedOk = false;
+    try {
+        const core: unknown = JSON.parse(bytes);
+        if (Array.isArray(core)) {
+            // The tools declaration row (#9801): bytes = the tool-def array —
+            // preview the NAMES; the click opens the full defs.
+            if (type === "tools") {
+                const names: string[] = [];
+                for (const t of core) {
+                    const fn = (t as { function?: { name?: unknown } } | null)?.function;
+                    const direct = (t as { name?: unknown } | null)?.name;
+                    const n = typeof fn?.name === "string" ? fn.name : typeof direct === "string" ? direct : "";
+                    if (n.length > 0) names.push(n);
+                }
+                toolsPreview = names.join(", ");
+                parsedOk = true;
+            }
+        } else if (core && typeof core === "object") {
+            const c = core as { role?: unknown; toolName?: unknown; contentType?: unknown; text?: unknown };
+            if (typeof c.role === "string" && c.role.length > 0) role = c.role;
+            if (typeof c.toolName === "string" && c.toolName.length > 0) toolName = c.toolName;
+            if (typeof c.contentType === "string" && c.contentType.length > 0) contentType = c.contentType;
+            if (typeof c.text === "string") text = c.text;
+            parsedOk = true;
+        }
+    } catch {
+        // unparseable bytes (the system row's raw prompt, or damage):
+        // keep the row — column role, raw-bytes preview below.
+    }
+    // No role (the head rows): the CONTENT TYPE is the honest badge.
+    if (role.length === 0 && (type === "tools" || type === "system")) role = type;
+    // The PREVIEW shows the message the way the tree's leaves show it —
+    // tag-stripped; for unparseable bytes the raw stored text. The click
+    // keeps the bytes verbatim (what the model saw).
+    const previewSource =
+        toolsPreview !== null
+            ? toolsPreview
+            : parsedOk
+              ? text.length > 0
+                ? egressStripLeadingTagText(text)
+                : ""
+              : egressStripLeadingTagText(bytes);
+    return {
+        role,
+        ...(contentType !== undefined ? { contentType } : {}),
+        ...(toolName !== undefined ? { toolName } : {}),
+        previewSource,
+    };
 }
 
 /** The handoff list's ref for a state row: rid >= 0 → m00000-style; the two
@@ -1493,65 +1576,14 @@ function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
     const rows: HandoffMsgRow[] = [];
     for (const r of view) {
         if (typeof r.rid !== "number" || !Number.isInteger(r.rid)) continue;
-        let role = typeof r.role === "string" ? r.role : "";
-        let toolName: string | undefined;
-        let text = "";
-        let toolsPreview: string | null = null;
-        // parsedOk separates "bytes parsed, this IS the message" from
-        // "unparseable / unexpected shape" — ONLY the latter falls back to
-        // the raw-bytes preview. A parsed message with empty text (a pure
-        // tool call) shows NO preview, never its raw JSON.
-        let parsedOk = false;
-        try {
-            const core: unknown = JSON.parse(r.bytes);
-            if (Array.isArray(core)) {
-                // The tools declaration row (#9801): bytes = the tool-def
-                // array — preview the NAMES; the click opens the full defs.
-                // Gated on the column type: an array under any other type is
-                // an unexpected shape, not a tools declaration.
-                if (r.type === "tools") {
-                    const names: string[] = [];
-                    for (const t of core) {
-                        const fn = (t as { function?: { name?: unknown } } | null)?.function;
-                        const direct = (t as { name?: unknown } | null)?.name;
-                        const n = typeof fn?.name === "string" ? fn.name : typeof direct === "string" ? direct : "";
-                        if (n.length > 0) names.push(n);
-                    }
-                    toolsPreview = names.join(", ");
-                    parsedOk = true;
-                }
-            } else if (core && typeof core === "object") {
-                const c = core as { role?: unknown; toolName?: unknown; text?: unknown };
-                if (typeof c.role === "string" && c.role.length > 0) role = c.role;
-                if (typeof c.toolName === "string" && c.toolName.length > 0) toolName = c.toolName;
-                if (typeof c.text === "string") text = c.text;
-                parsedOk = true;
-            }
-        } catch {
-            // unparseable bytes (the system row's raw prompt, or damage):
-            // keep the row — column role, raw-bytes preview below.
-        }
-        // No role column and no parsed role (the tools row): the CONTENT TYPE
-        // is the honest badge.
-        if (role.length === 0 && r.type === "tools") role = "tools";
-        // The PREVIEW shows the message the way the tree's leaves show it —
-        // tag-stripped; for unparseable bytes the raw stored text (the system
-        // prompt is raw text, not a JSON core message). The click keeps the
-        // bytes verbatim (what the model saw).
-        const previewSource =
-            toolsPreview !== null
-                ? toolsPreview
-                : parsedOk
-                  ? text.length > 0
-                    ? egressStripLeadingTagText(text)
-                    : ""
-                  : egressStripLeadingTagText(r.bytes);
+        const content = egressRowContent(r.bytes, r.type, typeof r.role === "string" ? r.role : "");
         rows.push({
             ref: egressHandoffRef(r.rid),
             rid: r.rid,
-            role,
-            ...(toolName !== undefined ? { toolName } : {}),
-            ...(previewSource.length > 0 ? { preview: messagePreview(previewSource) } : {}),
+            role: content.role,
+            ...(content.contentType !== undefined ? { contentType: content.contentType } : {}),
+            ...(content.toolName !== undefined ? { toolName: content.toolName } : {}),
+            ...(content.previewSource.length > 0 ? { preview: messagePreview(content.previewSource) } : {}),
         });
     }
     if (rows.length === 0) return null;
@@ -1631,6 +1663,14 @@ interface EgressFlowRowView {
     type: string | null;
     direction: string | null;
     createdAt: number;
+    /** #9841 (owner ask): the message identity, extracted from the stored
+     *  bytes — the flow row reads like a handoff row. Absent on rows with no
+     *  bytes (a DELETE). The bytes themselves never ride the list wire. */
+    ref?: string;
+    role?: string;
+    contentType?: string;
+    toolName?: string;
+    preview?: string;
 }
 
 interface EgressFlowPageLookup {
@@ -1682,7 +1722,28 @@ export function buildEgressFlowPage(sessionId: string, afterSeq: number, limit: 
     }
     return {
         ok: true,
-        rows: page.rows.map((r) => ({ opSeq: r.opSeq, rowType: r.rowType, rid: r.rid, msgid: r.msgid, partNum: r.partNum, type: r.type, direction: r.direction, createdAt: r.createdAt })),
+        rows: page.rows.map((r) => {
+            const content = r.bytes !== null ? egressRowContent(r.bytes, r.type, "") : null;
+            return {
+                opSeq: r.opSeq,
+                rowType: r.rowType,
+                rid: r.rid,
+                msgid: r.msgid,
+                partNum: r.partNum,
+                type: r.type,
+                direction: r.direction,
+                createdAt: r.createdAt,
+                ...(r.rid !== null ? { ref: egressHandoffRef(r.rid) } : {}),
+                ...(content !== null
+                    ? {
+                          ...(content.role.length > 0 ? { role: content.role } : {}),
+                          ...(content.contentType !== undefined ? { contentType: content.contentType } : {}),
+                          ...(content.toolName !== undefined ? { toolName: content.toolName } : {}),
+                          ...(content.previewSource.length > 0 ? { preview: messagePreview(content.previewSource) } : {}),
+                      }
+                    : {}),
+            };
+        }),
         total: page.total,
         nextAfter: page.nextAfter,
         hasMore: page.hasMore,
