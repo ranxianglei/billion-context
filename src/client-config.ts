@@ -717,7 +717,7 @@ export function parseCodexToml(text: string): CodexConfig {
     for (const rawLine of text.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith("#")) continue;
-        const tableMatch = /^\[([^\]]+)\]$/.exec(line);
+        const tableMatch = /^\[([^\[\]]+)\]\s*(?:#.*)?$/.exec(line);
         if (tableMatch) {
             table = tableMatch[1].trim();
             curProvider = table.startsWith("model_providers.")
@@ -992,7 +992,7 @@ export function codexTomlProblem(text: string): string | null {
             depth += scan.delta;
             continue;
         }
-        if (/^\[[^\[\]]+\]$/.test(line) || /^\[\[[^\[\]]+\]\]$/.test(line)) continue;
+        if (/^\[[^\[\]]+\]\s*(?:#.*)?$/.test(line) || /^\[\[[^\[\]]+\]\]\s*(?:#.*)?$/.test(line)) continue;
         if (TOML_KEY_PART_RE.test(scan.key)) {
             depth = Math.max(0, scan.delta);
             continue;
@@ -1084,7 +1084,7 @@ export function parseKimiToml(text: string): KimiConfig {
     for (const rawLine of text.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith("#")) continue;
-        const tableMatch = /^\[\[?(.+?)\]\]?$/.exec(line);
+        const tableMatch = /^\[\[?(.+?)\]\]?\s*(?:#.*)?$/.exec(line);
         if (tableMatch) {
             parts = tomlPathParts(tableMatch[1]);
             continue;
