@@ -5077,7 +5077,7 @@ export class UnifiedStore {
                             s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
                             s.stats_json AS statsJson, s.metadata_json AS metadataJson,
                             (SELECT COUNT(*) FROM egress_state es
-                              WHERE es.session_id = s.session_id AND es.msgid <> 'egress-system') AS egressRecords
+                              WHERE es.session_id = s.session_id AND es.msgid NOT IN ('egress-system', 'egress-tools')) AS egressRecords
                      FROM sessions s`,
                 )
                 .all() as Array<{
