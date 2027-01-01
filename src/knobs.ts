@@ -987,6 +987,28 @@ export function egressPlaneGateOn(): boolean {
     return true;
 }
 
+/** #9882 (owner ruling 2027-01-01): the plugin hosts (opencode / dsh / pi /
+ *  omp) delegate the COMPRESSION channel to the proxy — every routed request
+ *  carries `x-bili-plugin-compression: proxy` (#4855 channel), so compress /
+ *  decompress / search / status run server-side in the wire loop instead of
+ *  the host registering a local copy of the toolset. Identity and budget
+ *  stay plugin-stamped; the hosts simply stop registering the tools, which
+ *  retires the dual-toolset problem (one compression path, everywhere).
+ *  DEFAULT-ON: unset / `true` / an object without `enabled: false` all mean
+ *  ON; only an explicit off (env "0"/"false" or config `false` /
+ *  `enabled: false`) falls back to the legacy local-tool registration.
+ *  Tiering mirrors egressPlaneGateOn (env force, then explicit config),
+ *  minus install-id bucketing. */
+export function pluginCompressionProxyEnabled(): boolean {
+    const envRaw = process.env.BILI_PLUGIN_COMPRESSION_PROXY;
+    if (envRaw !== undefined) return envRaw !== "0" && envRaw !== "false";
+    const raw = loadConfigFile().rollout?.features?.pluginCompressionProxy;
+    if (raw === false) return false;
+    if (raw === true) return true;
+    if (typeof raw === "object" && raw !== null) return raw.enabled !== false;
+    return true;
+}
+
 /** #9484 (owner ruling 2026-12-26): the render-tag echo filter (#206 family,
  *  src/loop/tag-echo-filter.ts) is a SHAPE-GUESSING stripper — it counts
  *  quote parity and scans attribute columns for `<` to decide which spans

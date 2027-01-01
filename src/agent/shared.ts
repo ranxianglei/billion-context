@@ -211,6 +211,26 @@ export async function fetchManifest(proxyBase: string, format: "anthropic" | "op
     return tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.input_schema ?? { type: "object", properties: {} } }));
 }
 
+/** #9882: does a manifest advertise the compression channel? The server
+ *  declares `headers.compression` (the header NAME it honors —
+ *  PLUGIN_COMPRESSION_HEADER); a non-empty string value is the verdict. */
+export function manifestAdvertisesChannel(headers: Record<string, unknown>): boolean {
+    return typeof headers.compression === "string" && headers.compression.length > 0;
+}
+
+/** #9882: the manifest's `headers` advertisement (src/plugin.ts handlePluginManifest) —
+ *  which stamp headers the proxy understands, including `compression: "x-bili-plugin-compression"`
+ *  when the compression channel (#4855) is live. Hosts consult it to decide whether the
+ *  compression channel can be delegated (an older proxy that never advertised the header
+ *  keeps the legacy local-tool registration). Throws on transport/parse failure — callers
+ *  treat that as "unknown yet", not "unsupported". */
+export async function fetchManifestHeaders(proxyBase: string): Promise<Record<string, unknown>> {
+    const { ok, status, json } = await fetchJson(`${proxyBase}/__bili/plugin/manifest`, undefined, MANIFEST_TIMEOUT_MS);
+    if (!ok || !json || typeof json !== "object") throw new Error(`manifest fetch failed: ${status}`);
+    const headers = (json as { headers?: unknown }).headers;
+    return headers !== null && typeof headers === "object" && !Array.isArray(headers) ? (headers as Record<string, unknown>) : {};
+}
+
 const COMPACT_TIMEOUT_MS = 5000;
 
 /** Report a host-native compaction boundary to the proxy archive (#395):
