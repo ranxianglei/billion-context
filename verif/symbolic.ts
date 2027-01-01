@@ -2751,7 +2751,49 @@ const mergeBranch = (
         case "length": return { kind: "num", t: recv.len };
 
         case "push": {
-          const v = args[0];
+          // JS push appends EVERY argument and returns the new array length.
+          // Slot k receives argument j exactly when len == k - j; the guards
+          // for distinct j are disjoint, so an ite chain reproduces the
+          // positional append.
+          const vs = args;
+          const m = vs.length;
+          const makeSlot = (e: SymVal, k: number, lenT: Num): SymVal => {
+            let out = e;
+            for (let j = 0; j < m; j++) {
+              const pos = k - j;
+              if (pos < 0) continue;
+              const g = numEq(ctx, lenT, num(ctx, pos));
+              const gb = constBool(g);
+              if (gb === false) continue;
+              if (gb === true) { out = vs[j]!; continue; }
+              if (out.kind === "undef" || out.kind === "null") out = guardedNeutral(g, vs[j]!);
+              else out = iteVal(g, vs[j]!, out);
+            }
+            return out;
+          };
+          const buildPush = (cur: Extract<SymVal, { kind: "arr" }>, at: ts.Node, st: RunState): {
+            next: Extract<SymVal, { kind: "arr" }>;
+            retLen: Num;
+          } => {
+            if (m === 0) return { next: cur, retLen: cur.len };
+            const newLen = cur.len.add(num(ctx, m));
+            const lenC = numC(cur.len);
+            const overflow = lenC !== undefined ? lenC + m > N : m > N;
+            if (lenC === undefined && !overflow) pushAsum(st, cur.len.le(num(ctx, N - m)));
+            if (overflow) degrade(st, at, "push beyond bounded array slots");
+            const elems = cur.elems.map((e, k) => makeSlot(e, k, cur.len));
+            const target = lenC !== undefined
+              ? Math.max(cur.elems.length, overflow ? N : lenC + m)
+              : Math.max(cur.elems.length, N);
+            const writeStart = lenC !== undefined ? lenC : 0;
+            const writeEnd = lenC !== undefined ? lenC + m : N;
+            for (let k = elems.length; k < target; k++) {
+              const writable = k >= writeStart && k < writeEnd;
+              elems.push(writable ? makeSlot({ kind: "undef" }, k, cur.len) : { kind: "undef" });
+            }
+            const next: Extract<SymVal, { kind: "arr" }> = { kind: "arr", elems, len: newLen };
+            return { next, retLen: newLen };
+          };
           // `(cond ? a : b).push(x)` — a call on a TERNARY of identifiers.
           // JS mutates whichever array the condition selects; model BOTH
           // bindings with the push guarded by the leaf condition (a plain
@@ -2779,54 +2821,23 @@ const mergeBranch = (
                 collect(rootExpr.whenTrue, rootC);
                 collect(rootExpr.whenFalse, notFold(rootC));
                 if (leaves.length > 0) {
+                  let retLen: Num | null = null;
                   for (const leaf of leaves) {
+                    if (constBool(leaf.cond) === false) continue;
                     const cur = frame.vars.get(leaf.name);
-                    if (isArr(cur) && cur.elems.length < N) {
-                      const pushSlotLeaf = (e: SymVal, k: number): SymVal => {
-                        const g = numEq(ctx, cur.len, num(ctx, k));
-                        if (e.kind === "undef" || e.kind === "null") return guardedNeutral(g, v);
-                        return iteVal(g, v, e);
-                      };
-                      const elems = cur.elems.map((e, k) => pushSlotLeaf(e, k));
-                      elems.push(guardedNeutral(numEq(ctx, cur.len, num(ctx, cur.elems.length)), v));
-                      const pushed: SymVal = { kind: "arr", elems, len: cur.len.add(num(ctx, 1)) };
-                      frame.vars.set(leaf.name, iteVal(leaf.cond, pushed, cur));
-                    }
+                    if (!isArr(cur)) continue;
+                    const { next, retLen: leafLen } = buildPush(cur, at, st);
+                    if (next !== cur) frame.vars.set(leaf.name, iteVal(leaf.cond, next, cur));
+                    retLen = retLen === null ? leafLen : ctx.If(leaf.cond, leafLen, retLen);
                   }
-                  return v;
+                  return { kind: "num", t: retLen ?? recv.len.add(num(ctx, m)) };
                 }
               }
             }
           }
-          // append at the symbolic tail position (arrays built by push).
-          // SLOT GUARDS: writing into an undef phantom-tail slot via plain
-          // iteVal hits the undef-loses merge rule and drops the len==k
-          // guard — the pushed value becomes unconditionally reachable (a
-          // ghost push the solver can pick on paths where the push never
-          // ran). guardedNeutral keeps the guard inside the slot value.
-          const pushSlot = (e: SymVal, k: number, lenT: Num, arr: { elems: SymVal[] } | SymVal[]): SymVal => {
-            const g = numEq(ctx, lenT, num(ctx, k));
-            if (e.kind === "undef" || e.kind === "null") return guardedNeutral(g, v);
-            return iteVal(g, v, e);
-          };
-          if (recv.elems.length < N) {
-            const elems = recv.elems.map((e, k) => pushSlot(e, k, recv.len, recv.elems));
-            elems.push(guardedNeutral(numEq(ctx, recv.len, num(ctx, recv.elems.length)), v));
-            const newLen = recv.len.add(num(ctx, 1));
-            return writeArrayAlias(recv, { kind: "arr", elems, len: newLen }, rebindArray(recv, { kind: "arr", elems, len: newLen }, at, st, frame));
-          }
-          // Bounded-slot wrap: the slot budget N is full (phantom tail slots
-          // from ghost iterations may have consumed them), but the SYMBOLIC
-          // length can still be far below N. A push at len == k must write
-          // slot k — broadcasting the ite(len==k, v, e_k) write across ALL
-          // slots (writing only the LAST slot dropped pushes whose len was
-          // below N-1 entirely: real content vanished from the model —
-          // buildView's row pushes died exactly there). We assume len ≤ N-1
-          // before the push (post-push len ≤ N, the model's array bound).
-          pushAsum(st, recv.len.le(num(ctx, N - 1)));
-          const elems = recv.elems.map((e, k) => pushSlot(e, k, recv.len, recv.elems));
-          const newLen = recv.len.add(num(ctx, 1));
-          return writeArrayAlias(recv, { kind: "arr", elems, len: newLen }, rebindArray(recv, { kind: "arr", elems, len: newLen }, at, st, frame));
+          const { next, retLen } = buildPush(recv, at, st);
+          if (next !== recv) writeArrayAlias(recv, next, rebindArray(recv, next, at, st, frame));
+          return { kind: "num", t: retLen };
         }
         case "splice": {
           // `arr.splice(i, 1)` — reverse-iteration removal (dropWhitespace
