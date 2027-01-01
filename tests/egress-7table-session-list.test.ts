@@ -58,8 +58,8 @@ test("B4: a 7-table egress session appears in the web list (absent blocks table)
         }));
 
         const rows = store.unifiedWebSummaries();
-        assert.ok(Array.isArray(rows), "the list is non-null (pre-fix: 'no such table: blocks' → the whole query throws → null → disk walk)");
-        const row = rows!.find((r) => r.sessionId === sid);
+        assert.ok(rows !== null, "the list is non-null (pre-fix: 'no such table: blocks' → the whole query throws → null → disk walk)");
+        const row = [...rows!].find((r) => r.sessionId === sid); // #9712: rows stream — materialize for the lookup
         assert.ok(row, "the egress session appears in the list (pre-fix: the disk walk finds no JSON files for an egress session → hidden)");
         assert.equal(row!.title, "eg7 title", "the title is carried from the identity row");
         assert.ok((row!.egressRecords ?? 0) > 0, "the session has egress records (egressRecords > 0 → not an empty stub)");

@@ -44,6 +44,11 @@ interface SqliteStatement {
     run(...args: unknown[]): SqliteRunResult;
     get(...args: unknown[]): unknown;
     all(...args: unknown[]): unknown[];
+    /** Streaming row iteration, when the engine offers it (#9712 web-panel
+     *  OOM: webSummaryRows streams large scans instead of materializing one
+     *  .all()). Optional by design: minimal test-seam statements may omit it,
+     *  and callers fall back to .all() then. */
+    iterate?(...args: unknown[]): IterableIterator<unknown>;
 }
 
 export interface SqliteDatabase {
@@ -216,6 +221,9 @@ interface NodeSqliteStatement {
     run(...args: unknown[]): { changes?: number | bigint; lastInsertRowid?: number | bigint } | undefined;
     get(...args: unknown[]): unknown;
     all(...args: unknown[]): unknown[];
+    /** Real node:sqlite StatementSync has iterate(); minimal test-seam stubs
+     *  may not, hence optional (#9712). */
+    iterate?(...args: unknown[]): IterableIterator<unknown>;
 }
 export interface NodeSqliteDatabase {
     exec(sql: string): unknown;
@@ -226,7 +234,7 @@ export interface NodeSqliteDatabase {
 }
 
 function adaptNodeSqliteStatement(stmt: NodeSqliteStatement): SqliteStatement {
-    return {
+    const adapted: SqliteStatement = {
         run: (...args: unknown[]) => {
             const res = stmt.run(...args);
             return {
@@ -237,12 +245,20 @@ function adaptNodeSqliteStatement(stmt: NodeSqliteStatement): SqliteStatement {
         get: (...args: unknown[]) => stmt.get(...args),
         all: (...args: unknown[]) => stmt.all(...args),
     };
+    // #9712: streaming passthrough when the engine offers it (real
+    // node:sqlite does; a test-seam stub without iterate keeps the .all() path).
+    if (typeof stmt.iterate === "function") {
+        adapted.iterate = (...args: unknown[]) => stmt.iterate!(...args);
+    }
+    return adapted;
 }
 
 interface BunSqliteStatement {
     run(...args: unknown[]): { changes?: number | bigint; lastInsertRowid?: number | bigint } | undefined;
     get(...args: unknown[]): unknown;
     all(...args: unknown[]): unknown[];
+    /** bun:sqlite Statement.iterate() when present (test seams may omit it, #9712). */
+    iterate?(...args: unknown[]): IterableIterator<unknown>;
 }
 
 export interface BunSqliteDatabase {
@@ -318,7 +334,7 @@ function bunRow(row: unknown): unknown {
 }
 
 function adaptBunSqliteStatement(stmt: BunSqliteStatement, forms: BunNamedParamForms | undefined): SqliteStatement {
-    return {
+    const adapted: SqliteStatement = {
         run: (...args: unknown[]) => {
             const res = stmt.run(...bunParamArgs(args, forms));
             return {
@@ -329,6 +345,14 @@ function adaptBunSqliteStatement(stmt: BunSqliteStatement, forms: BunNamedParamF
         get: (...args: unknown[]) => bunRow(stmt.get(...bunParamArgs(args, forms))),
         all: (...args: unknown[]) => stmt.all(...bunParamArgs(args, forms)).map((row) => bunRow(row)),
     };
+    // #9712: streaming passthrough with the same BLOB/row normalization as
+    // get/all; absent on minimal test-seam statements (callers fall back to .all()).
+    if (typeof stmt.iterate === "function") {
+        adapted.iterate = function* (...args: unknown[]) {
+            for (const row of stmt.iterate!(...bunParamArgs(args, forms))) yield bunRow(row);
+        };
+    }
+    return adapted;
 }
 
 function openBunSqlite(path: string, readOnly = false): SqliteDatabase {

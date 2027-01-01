@@ -118,7 +118,7 @@ test("#7156 FIX 1: an empty payload_json degrades to NULL instead of killing web
         ro.close();
         const s = UnifiedStore.open(p);
         try {
-            const rows = s.webSummaryRows(); // pre-fix: threw "malformed JSON"
+            const rows = [...s.webSummaryRows()]; // pre-fix: threw "malformed JSON"; #9712 streams, materialize for the assertions
             assert.equal(rows.length, 1, "the session is still listed");
             assert.equal(rows[0].sessionId, "sess1");
             assert.equal(rows[0].blocks, 1);
@@ -139,7 +139,7 @@ test("#7156 FIX 1 control: a VALID payload_json still yields its aggregates", { 
         const p = seedSessionWithBlock(dir, JSON.stringify({ topic: "t", summary: "s", compressedTokens: 100 }));
         const s = UnifiedStore.open(p);
         try {
-            const rows = s.webSummaryRows();
+            const rows = [...s.webSummaryRows()]; // #9712 streams — materialize for the assertions
             assert.equal(rows.length, 1);
             assert.equal(rows[0].firstTopic, "t", "a valid payload's topic is surfaced");
             assert.equal(rows[0].firstSummary, "s");
