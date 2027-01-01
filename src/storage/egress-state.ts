@@ -1966,12 +1966,43 @@ export function egressAppendTurnBody(
     // and no booked nonce can ride in on an incoming op.
     stampEgressWriteNonce(ops);
     const frontier = egressRowHighWater(db, sessionId);
-    for (const op of ops) {
-        if (op.type === "I" && op.rid > 0 && op.rid <= frontier) {
-            throw new EgressStateCorruptError(
-                sessionId,
-                `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,
-            );
+    // #9886: the watermark is a CONSERVATIVE proxy for "already issued" that
+    // only holds while rids are issued densely (no gaps). A mid-stream compress
+    // fold breaks that: a turn that streamed its first text chunk before the
+    // fold fired minted a speculative res rid onto the wire
+    // (mintEarlyDeferred -> EgressPendingTurn.resRid); the fold's carrier then
+    // YIELDS to that in-flight number (bookEgressCompressFold's inflightRidFloor)
+    // and books ABOVE it. The res row must still land ON the cited rid at
+    // save() — a number below the watermark that was RESERVED but NEVER ISSUED.
+    // So for a rid at/below the watermark, consult the ACTUAL issued set:
+    // egress_flow is append-only and holds every rid the session ever issued
+    // (retired included — rids are one-shot). A reservation gap (never issued)
+    // stands; a true re-issue (already in the flow) is still refused. NOTE
+    // (#9886 review): if the turn that minted the reservation is INTERRUPTED
+    // before save() books the res row (foldEarly / hard stream error), the gap
+    // is PERMANENT — an interrupted turn books nothing by design (#8970). That
+    // session then trips the TEST-ONLY "dense from 0" density assertion (#9756
+    // assertFlowDense, tests/issue9756-rid-density.test.ts — no production gate
+    // reads the flow's rid density) even though it keeps working (the next
+    // turn's echo self-heals the tag). Expected for interrupted text-before-
+    // compress turns; not a corruption to chase. The query only runs when a suspicious
+    // (<= watermark) I op is present — the dense common case (new rids above the
+    // watermark) stays a single MAX lookup.
+    const suspicious = ops.some((op) => op.type === "I" && op.rid > 0 && op.rid <= frontier);
+    if (suspicious) {
+        const issued = new Set(
+            (db
+                .prepare("SELECT DISTINCT rid FROM egress_flow WHERE session_id = ? AND rid > 0")
+                .all(sessionId) as { rid: number }[])
+                .map((r) => Number(r.rid)),
+        );
+        for (const op of ops) {
+            if (op.type === "I" && op.rid > 0 && op.rid <= frontier && issued.has(op.rid)) {
+                throw new EgressStateCorruptError(
+                    sessionId,
+                    `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued it`,
+                );
+            }
         }
     }
     const stamped = egressReplay(egressStateView(db, sessionId), ops, sessionId);

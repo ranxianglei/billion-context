@@ -22,12 +22,16 @@
  *     the folded rids are retired (the D-run), pinned on the fold turn itself;
  *   - paired rows are not re-booked on the fold turn.
  *
- * The NEXT replay after the fold (T3) is DEFERRED to #9886: the fold turn
- * loses its own reply row because the fold advances the ledger mid-turn and
- * the deferred save() then CAS-rejects (#9886 — a pre-existing fold/deferred
- * interaction on every armed lane, not introduced here), so the next
- * [anchor+delta] replay is misaligned-rejected. T3's assertions land with the
- * #9886 fix as its regression pin.
+ * The NEXT replay after the fold (T3) is the #9886 regression pin: the fold
+ * turn used to lose its own reply row (the fold advances the ledger mid-turn
+ * and the deferred save() then CAS-rejected on the stale req batch), so the
+ * next [anchor+delta] replay misaligned into a 500. With the fix the req batch
+ * is not re-flushed and the reply row lands on a fresh post-fold number.
+ *
+ * The text-before-compress edge (#9886) is the second pin: the intermediate
+ * text streams first and draws the speculative res number BEFORE the fold
+ * moves the ledger -- the fold yields to the in-flight draw and the reply row
+ * lands on the number the wire tag cites.
  *
  * Turn shape (the fold can only BOOK on turn >= 2: the first turn's rows
  * record at res-done, so a mid-first-turn fold finds an empty flow and
@@ -35,7 +39,10 @@
  *   T1 cold full body (books the history) -> plain reply.
  *   T2 [anchor + delta] replay; the model asks compress; the proxy folds
  *      server-side (flow now non-empty -> the delta books) and re-requests.
- *   T3 (post-fold replay) is deferred to #9886 — see the note above.
+ *   T3 [anchor + delta] replay after the fold: aligns (#9886 fix), the fold
+ *      turn's own reply row is booked, booking stays exactly-once.
+ *   Edge: text + compress in one response -- the pre-fold draw survives the
+ *      fold (the fold books above it) and the cited number lands in the ledger.
  */
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.NODE_ENV = "test";
@@ -101,6 +108,25 @@ function compressToolScript(): string[] {
     ];
 }
 
+// The #9886 edge variant: the model emits text AND the compress tool_use in the
+// SAME response. The intermediate text streams first (the speculative res
+// number is drawn on it, before the fold), then compress executes.
+function textThenCompressScript(): string[] {
+    const compressArgs = JSON.stringify({ startId: "m00001", endId: "m00002", topic: "plug-arm-topic", summary: SUMMARY });
+    return [
+        anthropicSse("message_start", { type: "message_start", message: { id: "msg_arm_tc", role: "assistant", usage: { input_tokens: 55 } } }),
+        anthropicSse("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+        anthropicSse("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "let me compress this range" } }),
+        anthropicSse("content_block_stop", { type: "content_block_stop", index: 0 }),
+        anthropicSse("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_c_1", name: "compress", input: {} } }),
+        anthropicSse("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: compressArgs } }),
+        anthropicSse("content_block_stop", { type: "content_block_stop", index: 1 }),
+        anthropicSse("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 12 } }),
+        anthropicSse("message_stop", { type: "message_stop" }),
+    ];
+}
+
+
 // A conversation big enough that the model's compress call (m00001–m00002)
 // folds a real range outside the preserve-recent window (default
 // minCompressRange is 5000 chars; each marker message is ~3600).
@@ -152,7 +178,7 @@ function replyElement(text: string, thinking: string): { role: string; content: 
     return { role: "assistant", content };
 }
 
-async function harness() {
+async function harness(scriptsOverride?: string[][]) {
     const dir = mkdtempSync(join(testRoot, "run-"));
     for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = dir;
     process.env.BILI_CONFIG_FILE = join(dir, "no-config.json");
@@ -162,7 +188,7 @@ async function harness() {
     _setStoreForTest(store);
     _setForTest({});
     const forwardedRaw: string[] = [];
-    const scripts = [textScript("first plain answer"), compressToolScript(), textScript("second plain answer")];
+    const scripts = scriptsOverride ?? [textScript("first plain answer"), compressToolScript(), textScript("second plain answer"), textScript("third plain answer")];
     let call = 0;
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -292,14 +318,92 @@ test("the plugin compression channel is armed with the plane ON: server-side loo
         assert.equal(h.rowsWith("turn-1-marker question"), 1, "the first-user pin keeps the opening user row (#3640)");
         assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked");
 
-        // ---- T3 (post-fold incremental replay): DEFERRED to #9886.
-        // The fold turn (T2) loses its own reply row from the ledger — the fold
-        // advances the ledger mid-turn and the deferred save() then CAS-rejects
-        // (#9886, a pre-existing fold/deferred interaction on every armed lane,
-        // not introduced here) — so the next [anchor+delta] replay is
-        // misaligned-rejected (500). T3's assertions (the wire view carries the
-        // summary, the retired row stays retired, the new tail books exactly
-        // once) land with the #9886 fix as its regression pin. See the header.
+        // ---- T3 (post-fold incremental replay): the #9886 regression pin.
+        // The fold turn (T2) used to LOSE its own reply row: the fold advances
+        // the ledger mid-turn, so save()'s re-flush of the already-booked req
+        // batch CAS-rejected on the stale baseSeq and the row stranded -- then
+        // the next [anchor+delta] replay misaligned into a 500 (#9886). With
+        // the fix, the fold turn's req batch is not re-flushed and the reply
+        // row lands on a fresh post-fold number: T3 aligns again.
+        const reply2 = collectReply(r2.raw);
+        assert.ok(reply2.thinking.includes("bili-anchor"), `T2's reply carries the wire anchor on the think channel (got: ${reply2.thinking.slice(0, 120)}`);
+        assert.ok(reply2.text.includes('dir="res"'), "T2's reply carries the res citation tag");
+        const r3 = await h.post([
+            replyElement(reply2.text, reply2.thinking),
+            { role: "user", content: "follow-up question after the fold" },
+        ]);
+        assert.equal(r3.status, 200, `T3 -> ${r3.status}: ${r3.raw.slice(0, 300)}`);
+        assert.match(r3.header("x-bili-ack") ?? "", /^\d+$/, "T3 acks its record");
+        const up4 = JSON.parse(h.forwardedRaw[3]!) as { messages?: Array<{ role?: string; content?: unknown }> };
+        const up4Text = JSON.stringify(up4.messages ?? []);
+        assert.ok(up4Text.includes(SUMMARY), "T3's wire view carries the fold summary");
+        assert.ok(!up4Text.includes("turn-1-marker answer"), "the retired row does not come back into the wire view");
+        await h.settle();
+        // Exactly-once booking across the replay: the surviving history is not
+        // re-booked, the new tail lands once, and the fold turn's own reply row
+        // (the one #9886 used to strand) is now in the ledger.
+        assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked by the replay");
+        assert.equal(h.rowsWith("follow-up question after the fold"), 1, "the new tail booked exactly once");
+        // #9886: the fold turn's (T2) OWN reply row is the one that used to be
+        // stranded (its save() CAS-threw on the fold's pre-flush) -- pin it in
+        // the ledger, not just on the wire. "third plain answer" is T3's own
+        // reply (a different row), asserted separately below.
+        assert.ok(h.rowsWith("second plain answer") >= 1, "the fold turn's (T2) reply row booked in the ledger (#9886 -- was stranded before the fix)");
+        assert.ok(h.rowsWith("third plain answer") >= 1, "T3's own reply row booked");
+    } finally {
+        await h.close();
+    }
+});
+
+// The #9886 edge variant: the model emits text AND the compress tool_use in
+// the SAME response -- the intermediate text streams first, so the speculative
+// res number is drawn BEFORE the fold moves the ledger. The fold must yield to
+// the in-flight draw (it books on the numbers ABOVE it, never reusing the
+// frontier the turn already holds), and the reply row must still land on the
+// number the wire tag cites -- otherwise the next replay misaligns into a 500.
+test("text-before-compress edge (#9886): the fold turn's reply row books on the number the wire tag cites even when the model emits text before the compress call in the same response", async () => {
+    const h = await harness([textScript("first plain answer"), textThenCompressScript(), textScript("second plain answer")]);
+    try {
+        const r1 = await h.post(sizedHistory());
+        assert.equal(r1.status, 200, `T1 -> ${r1.status}: ${r1.raw.slice(0, 300)}`);
+        const reply1 = collectReply(r1.raw);
+        await h.settle();
+
+        const r2 = await h.post([
+            replyElement(reply1.text, reply1.thinking),
+            { role: "user", content: "please compress the earlier history" },
+        ]);
+        assert.equal(r2.status, 200, `T2 -> ${r2.status}: ${r2.raw.slice(0, 300)}`);
+        assert.equal(h.forwardedRaw.length, 3, `the proxy re-requested after executing compress; calls=${h.forwardedRaw.length}`);
+        await h.settle();
+
+        const reply2 = collectReply(r2.raw);
+        const cited = reply2.text.match(/dir="res"[^>]*>m(\d+)</);
+        assert.ok(cited, `T2's reply cites a res number on the wire (got: ${reply2.text.slice(0, 200)})`);
+        const r3 = await h.post([
+            replyElement(reply2.text, reply2.thinking),
+            { role: "user", content: "follow-up question after the fold" },
+        ]);
+        assert.equal(r3.status, 200, `T3 -> ${r3.status}: ${r3.raw.slice(0, 300)}`);
+        await h.settle();
+        // The cited number resolved to a booked row in the ledger, so the
+        // [anchor+delta] replay aligned. (A stranded row does NOT 500 in this
+        // edge variant -- master returns 200 with the turn silently suppressed
+        // and the follow-up never booked; the 500 shape belongs to the main
+        // test. The discriminator is the exactly-once booking below.) The row's
+        // bytes carry the very tag the wire cited (save() prefixes the minted
+        // earlyTag), so the cited ref appears as >m<digits>< in the ledger.
+        assert.ok(h.rowsWith(`>m${cited[1].padStart(5, "0")}<`) >= 1, `the cited res row m${cited[1]} is booked in the ledger`);
+        assert.equal(h.rowsWith("turn-5 padding question"), 1, "the surviving history is NOT re-booked");
+        assert.equal(h.rowsWith("follow-up question after the fold"), 1, "the new tail booked exactly once");
+        // #9886: the fold's carrier row survives the reply's explicit-rid booking.
+        // If the carrier did NOT yield to the in-flight mint (a regressed
+        // inflightRidFloor), the reply's explicit rid would BIND to the carrier
+        // row and U-overwrite its summary bytes -- the cited-row and exactly-once
+        // assertions above would still pass (false green), so pin the carrier via
+        // T3's wire view, which is rebuilt from the ledger and carries the summary.
+        const up4 = JSON.parse(h.forwardedRaw[3]!) as { messages?: Array<{ role?: string; content?: unknown }> };
+        assert.ok(JSON.stringify(up4.messages ?? []).includes(SUMMARY), "T3's wire view carries the fold summary -- the carrier survived the reply booking");
     } finally {
         await h.close();
     }
