@@ -823,7 +823,7 @@ function sideArrayKeyOf(protocol: WireProtocol | null): "messages" | "input" | "
 // Probe callers pass a lazy `withEntries` (materialized from the scanned
 // element spans); the cheap header/tools screen below decides whether the
 // elements are ever decoded at all.
-export interface SideRequestLikeSignals {
+interface SideRequestLikeSignals {
     readonly protocol: WireProtocol | null;
     readonly headers: Record<string, string | string[] | undefined>;
     /** Top-level body fields; the conversation array may be nulled (probe synth) or the real array. */

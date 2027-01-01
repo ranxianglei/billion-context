@@ -137,7 +137,7 @@ export function exposesBiliInjectableTool(tools: unknown): boolean {
  *  entry). systemText is the body system text the probe already decoded;
  *  withConversation lazily materializes the entries (called only when the cheap
  *  carriers found nothing and the tools screen passed). */
-export interface PiSubagentFallbackExtra {
+interface PiSubagentFallbackExtra {
     readonly systemText?: string;
     readonly withConversation?: () => Record<string, unknown> | undefined;
 }

@@ -4,7 +4,8 @@ import http from "node:http";
 import { once } from "node:events";
 import { defaultConfig, createInitialState, defaultCountTokens } from "acp-kernel";
 import { startServer, isSideRequest, isStructuredOutputCall, outputBudgetField, restoreOutputBudget, sideRequestGuard, resolveKnownOutputCeiling, _resetNoOutputCeilingWarningsForTest, _resetDshMidBandWarningsForTest, OUTPUT_RESTORE_ABSOLUTE_FLOOR } from "../src/server.ts";
-import { resolveSideLane, SIDE_REQUEST_MAX_TOKENS } from "../src/server/side-request.ts";
+import { resolveSideLane, SIDE_REQUEST_MAX_TOKENS, isSideRequestLike, DSH_TITLE_SYSTEM_PREFIX, DSH_AUTO_REVIEW_SYSTEM_PREFIX } from "../src/server/side-request.ts";
+import { piSubagentChannelFallback } from "../src/server/pi-subagent-channel.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { recordPluginRuntimeInfo, _resetPluginStateForTest } from "../src/plugin.ts";
 import { estimateRawBodyTokens, estimateRawBodyBreakdown } from "../src/preflight.ts";
@@ -113,6 +114,80 @@ test("isSideRequest: explicit main intent vetoes side heuristics", () => {
 });
 
 const noopLog = (): void => {};
+
+test("#9844: the egress resend-probe synth (null conversation array) still classifies side requests", () => {
+    const titleBody = {
+        model: "m",
+        max_tokens: 4096,
+        system: `${DSH_TITLE_SYSTEM_PREFIX} from the supplied human messages.\nReturn only the title on one line.`,
+        messages: [{ role: "user", content: "hello" }],
+    };
+    assert.equal(isSideRequestLike({
+        protocol: "openai",
+        headers: { "x-bili-plugin": "dsh" },
+        parsed: { ...titleBody, messages: null },
+        elementCount: 1,
+        withEntries: () => titleBody,
+    }), true, "dsh title: the entry-reading title clause fires on the probe synth");
+
+    const reviewBody = {
+        model: "m",
+        max_tokens: 4096,
+        system: `REVIEW_POLICY\n${DSH_AUTO_REVIEW_SYSTEM_PREFIX} (classifyRisk)`,
+        messages: [{ role: "user", content: "PENDING_ACTION" }, { role: "user", content: "FILTERED_HISTORY" }],
+    };
+    let stickyCalls = 0;
+    assert.equal(isSideRequestLike({
+        protocol: "openai",
+        headers: {},
+        parsed: { ...reviewBody, messages: null },
+        elementCount: 2,
+        withEntries: () => reviewBody,
+        stickyDsh: () => { stickyCalls += 1; return true; },
+    }), true, "unstamped dsh auto-review on a sticky session survives the probe synth");
+    assert.equal(stickyCalls, 1, "the sticky leg is consulted once the shape has matched");
+    assert.equal(isSideRequestLike({
+        protocol: "openai",
+        headers: {},
+        parsed: { ...reviewBody, messages: null },
+        elementCount: 2,
+        withEntries: () => reviewBody,
+        stickyDsh: () => false,
+    }), false, "the sticky binding still gates the match");
+
+    const singleShotBody = {
+        model: "m",
+        max_tokens: 1024,
+        system: "You rewrite prompts.",
+        messages: [{ role: "user", content: "rewrite this" }],
+    };
+    assert.equal(isSideRequestLike({
+        protocol: "openai",
+        headers: {},
+        parsed: { ...singleShotBody, messages: null },
+        elementCount: 1,
+        withEntries: () => singleShotBody,
+        stickyDsh: () => true,
+    }), true, "unstamped dsh single-shot sidecar survives the probe synth");
+
+    let decoded = 0;
+    const mainBody = { model: "m", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "read" } }] };
+    assert.equal(isSideRequestLike({
+        protocol: "openai",
+        headers: {},
+        parsed: { ...mainBody, messages: null },
+        elementCount: 3,
+        withEntries: () => { decoded += 1; return mainBody; },
+    }), false, "a plain synth carrying a tools surface stays main");
+    assert.equal(decoded, 0, "the cheap screen declines before any entry is decoded");
+});
+
+test("#9844: piSubagentChannelFallback reads the probe-synth systemText carrier", () => {
+    const childSystem = "INSTRUCTIONS\n\x3cactive_agent name=\"delegate\"/\x3e";
+    const synth = { model: "m", messages: null };
+    assert.equal(piSubagentChannelFallback(Buffer.alloc(0), synth, { systemText: childSystem }).present, true, "the systemText carrier identifies the child on the synth");
+    assert.equal(piSubagentChannelFallback(Buffer.alloc(0), synth, {}).present, false, "without the extra the null conversation goes blind");
+});
 
 function metaSession(id: string): { id: string; metadata: Record<string, unknown> } {
     return { id, metadata: {} };
