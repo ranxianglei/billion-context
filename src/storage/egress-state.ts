@@ -1981,10 +1981,11 @@ export function egressAppendTurnBody(
     // (#9886 review): if the turn that minted the reservation is INTERRUPTED
     // before save() books the res row (foldEarly / hard stream error), the gap
     // is PERMANENT — an interrupted turn books nothing by design (#8970). That
-    // session then trips a "dense from 0" density check (gate check4 / #9756
-    // assertFlowDense) even though it keeps working (the next turn's echo
-    // self-heals the tag). Expected for interrupted text-before-compress turns;
-    // not a corruption to chase. The query only runs when a suspicious
+    // session then trips the TEST-ONLY "dense from 0" density assertion (#9756
+    // assertFlowDense, tests/issue9756-rid-density.test.ts — no production gate
+    // reads the flow's rid density) even though it keeps working (the next
+    // turn's echo self-heals the tag). Expected for interrupted text-before-
+    // compress turns; not a corruption to chase. The query only runs when a suspicious
     // (<= watermark) I op is present — the dense common case (new rids above the
     // watermark) stays a single MAX lookup.
     const suspicious = ops.some((op) => op.type === "I" && op.rid > 0 && op.rid <= frontier);
