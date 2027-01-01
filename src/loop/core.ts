@@ -347,7 +347,7 @@ type RoundPart =
     // #3158: a Gemini part whose only payload is a thoughtSignature (no text,
     // no functionCall). Recorded in stream order so a proxy-tool rebuild puts
     // it back on the re-request at its position.
-    | { kind: "standalone_signature"; signature: string };
+    | { kind: "standalone_signature"; signature: string; rawGooglePart?: GooglePart };
 
 export type ParsedStreamEvent =
     // rawHandled: the adapter carries this delta in another event's complete
@@ -370,7 +370,9 @@ export type ParsedStreamEvent =
     // functionCall). The adapter forwards it to the client itself; the loop
     // records it so a proxy-tool rebuild carries it back on the re-request —
     // dropped there, the rebuilt history loses the signature association.
-    | { kind: "standalone_signature"; signature: string }
+    // #9878: rawGooglePart carries the wire part verbatim so an empty-text
+    // signed thought part replays byte-exact (KDD #10).
+    | { kind: "standalone_signature"; signature: string; rawGooglePart?: GooglePart }
     | { kind: "tool_call"; name: string; callId: string; arguments: string; passthrough?: boolean; signature?: string }
     // #4072: cacheCreation carries the upstream's cache_creation breakdown
     // object (e.g. { ephemeral_5m_input_tokens }) verbatim — Anthropic puts it
@@ -1076,7 +1078,7 @@ export async function* runCompressLoop(
                     } else if (ev.kind === "redacted_thinking") {
                         roundParts.push({ kind: "redacted", data: ev.data });
                     } else if (ev.kind === "standalone_signature") {
-                        roundParts.push({ kind: "standalone_signature", signature: ev.signature });
+                        roundParts.push({ kind: "standalone_signature", signature: ev.signature, ...(ev.rawGooglePart ? { rawGooglePart: ev.rawGooglePart } : {}) });
                     } else if (ev.kind === "tool_call") {
                         calls.push({ name: ev.name, callId: ev.callId, arguments: ev.arguments, passthrough: ev.passthrough, signature: ev.signature });
                         if (ev.passthrough) {
@@ -1583,7 +1585,12 @@ export async function* runCompressLoop(
                 let sigIdx = 0;
                 for (const part of roundParts) {
                     if (part.kind === "reasoning") {
-                        if (part.text.length === 0 || (requiresThinkingSignature && part.signature.length === 0)) continue;
+                        // #9878: a signed thinking block may legitimately carry EMPTY text
+                        // (Opus 5.5 sends start → signature_delta with no/empty thinking_delta).
+                        // KDD #10: thinking-family bytes are signature-verified — the empty
+                        // text is part of the signed block and must replay verbatim, never be
+                        // dropped as an unsigned empty placeholder.
+                        if ((part.text.length === 0 && part.signature.length === 0) || (requiresThinkingSignature && part.signature.length === 0)) continue;
                         reasoningIdx += 1;
                         const reasoningMsg: BiliMessage = {
                             id: reasoningIdx === 1 ? `acp_loop_r${round}_reasoning` : `acp_loop_r${round}_reasoning_${reasoningIdx}`,
@@ -1629,7 +1636,7 @@ export async function* runCompressLoop(
                             contentType: "text",
                             text: "",
                             googleThoughtSignature: part.signature,
-                            rawGoogleParts: [{ thoughtSignature: part.signature }],
+                            rawGoogleParts: [part.rawGooglePart ?? { thoughtSignature: part.signature }],
                         };
                         coreMessages.push(sigMsg);
                     } else {
