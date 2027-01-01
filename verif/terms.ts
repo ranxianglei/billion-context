@@ -189,11 +189,16 @@ export class Context {
   }
   ToReal(a: Term): Term {
     if (a.sort === "Real") return a;
+    if (a.sort === "Int" && a.c !== undefined && typeof a.c === "number" && Number.isInteger(a.c))
+      return lit(this, fmtReal(a.c), "Real", a.c);
     return this.app1("to_real", a, "Real");
   }
   ToInt(a: Term): Term {
     if (a.sort === "Int") return a;
-    if (a.c !== undefined && typeof a.c === "number") return lit(this, String(a.c), "Int", a.c);
+    if (a.c !== undefined && typeof a.c === "number") {
+      const v = Math.floor(a.c);
+      return lit(this, String(v), "Int", v);
+    }
     return this.app1("to_int", a, "Int");
   }
   IsInt(a: Term): Term {
