@@ -23,7 +23,7 @@
 //            it self-spawns/attaches a proxy and routes traffic via HTTPS_PROXY +
 //            SSL_CERT_FILE (combined CA bundle), the same wire path as `bili hermes`;
 //            enablement is delegated to `hermes plugins enable`)
-//   zcode    ~/.zcode/cli/config.json  hooks.enabled + SessionStart hook +
+//   zcode    <zcodeDataRoot>/cli/config.json  hooks.enabled + SessionStart hook +
 //            mcp.servers.bili (stdio MCP); provider-store routing happens
 //            per-session, see src/zcode/ (no URL frozen at install time)
 //   workbuddy ~/.workbuddy/settings.json  env.CODEBUDDY_BASE_URL wraps the
@@ -40,7 +40,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyEdits, modify as jsoncModify, parse as jsoncParse, type ParseError } from "jsonc-parser";
-import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings } from "./client-config.js";
+import { resolveDshHome, resolveHermesHome, resolveKimiHome, resolvePiHome, readClaudeSettings, zcodeDataRoot } from "./client-config.js";
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
@@ -2175,14 +2175,17 @@ function hermesStatus(): string {
 
 // — zcode (#1145) ————————————————————————————————————————————————
 // Native posture (claude#964 + kimi#963 combo): managed hook/MCP entries in
-// ~/.zcode/cli/config.json point at THIS install's dist; provider-store
+// <zcodeDataRoot>/cli/config.json point at THIS install's dist; provider-store
 // routing happens per-session in src/zcode/, so no URL is frozen here.
 
 const ZCODE_HOOK_ENTRY_RE = /(?:^|[\\/])zcode[\\/]bootstrap-hook\.(?:js|ts)$/;
 const ZCODE_MCP_ENTRY_RE = /(?:^|[\\/])zcode[\\/]mcp-entry\.(?:js|ts)$/;
 
+// #9979: upstream getDataBaseDir() = ZCODE_DATA_BASE_DIR > home,
+// getZCodeDataRootDir() = join(base, ".zcode") — share the same derivation as
+// client-config so install/status/doctor read the file ZCode itself reads.
 function zcodeUserConfigFile(): string {
-    return path.join(os.homedir(), ".zcode", "cli", "config.json");
+    return path.join(zcodeDataRoot(process.env), "cli", "config.json");
 }
 
 function zcodeAsPlain(value: unknown): Record<string, unknown> | undefined {
@@ -2204,7 +2207,7 @@ function isOursZcodeMcpServer(server: unknown): boolean {
     return !!s && s.type === "stdio" && zcodeArgsMatch(s.args, ZCODE_MCP_ENTRY_RE);
 }
 
-/** Managed-block apply for ~/.zcode/cli/config.json (#1145). Pure over the
+/** Managed-block apply for <zcodeDataRoot>/cli/config.json (#1145). Pure over the
  *  parsed doc: enables hooks, upserts our SessionStart entry, and owns ONLY
  *  mcp.servers.bili when it already points at our dist — a user's own "bili"
  *  server throws instead of being clobbered (§7.3). */
