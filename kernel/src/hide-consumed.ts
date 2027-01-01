@@ -406,7 +406,8 @@ export function hideConsumedCompressCalls(
     if (id && activeCallIds.has(id)) return "active";
     if (id && allBlockCallIds.has(id)) return "inactive";
     // Foreign-name carriers resolve by the range they quote (their block's
-    // startRef/endRef). Bare-name is always id-matched, so this branch is
+    // requestedStartRef/requestedEndRef, falling back to startRef/endRef for
+    // legacy blocks persisted before #9883). Bare-name is always id-matched, so this branch is
     // unreachable for it — stated explicitly so it cannot drift onto that path.
     if (!id || message.toolName === COMPRESS_TOOL_NAME) return "orphan";
     const quoted = quotedRangeKeys(message.text);

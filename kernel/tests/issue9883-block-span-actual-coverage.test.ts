@@ -4,8 +4,9 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { resolveBlockSpan, activeBlockSpans } from "../src/block-map.js";
+import { hideConsumedCompressCalls } from "../src/hide-consumed.js";
 import { refToIndex } from "../src/refs.js";
-import type { Config, CoreMessage } from "../src/types.js";
+import type { CompressionBlock, Config, CoreMessage } from "../src/types.js";
 
 /**
  * billion-context#9883 — a block's recorded span (startRef/endRef) must be its
@@ -138,3 +139,62 @@ test("an untouched fold keeps the requested refs verbatim (#8015 control)", () =
   assert.equal(block.requestedStartRef, "m00008");
   assert.equal(block.requestedEndRef, "m00013");
 });
+
+
+// --- #9883 carrier-identity half: hide-consumed keys on the REQUESTED range ---
+// startRef/endRef now hold the actual covered frontier (shrunk by integrity
+// withdrawal); foreign-name carrier identity (#2970) must still key on the
+// range the call REQUESTED, preserved in requestedStartRef/requestedEndRef.
+
+const isMcp = (n: string): boolean => n === "compress" || n === "mcp__bili__compress";
+
+function mcpCarrier(callId: string, startId: string, endId: string): CoreMessage {
+  return {
+    id: `call-${callId}`, role: "assistant", contentType: "tool-call",
+    toolName: "mcp__bili__compress", toolCallId: callId,
+    text: JSON.stringify({ content: [{ startId, endId, summary: "s" }] }),
+  };
+}
+
+function liveBlock(o: Partial<CompressionBlock>): CompressionBlock {
+  return {
+    blockId: "b1", runId: "r0", tier: 1, summary: "s",
+    directMessageIds: [], effectiveMessageIds: [], directBlockIds: [],
+    createdAt: 1000, survivedCount: 0, generation: "young", active: true,
+    compressCallId: "plugin_live", ...o,
+  };
+}
+
+test("foreign-name carrier quoting the REQUESTED range survives the orphan sweep when actual coverage shrank (#9883)", () => {
+  const state = createInitialState();
+  // Actual coverage m8..m10 was shrunk below the request m5..m10 by a withdrawal.
+  state.blocks.push(liveBlock({
+    startRef: "m00008", endRef: "m00010",
+    requestedStartRef: "m00005", requestedEndRef: "m00010",
+  }));
+  // A real fold moved the cached breakpoint: orphans at/after ref 1 get swept.
+  state.pendingOrphanSweepMinRef = 1;
+  const carrier = mcpCarrier("tool_a", "m00005", "m00010");
+  state.messageRefs.byRaw["call-tool_a"] = "m00005";
+  const r = hideConsumedCompressCalls(state, [carrier], isMcp);
+  // Quoting the REQUESTED range marks it the active block's summary carrier
+  // (#1567) -> exempt from the sweep. Keying on the actual span (m8..m10) would
+  // miss the quote and sweep the live carrier (the pre-fix behavior).
+  assert.equal(r.hidden, 0, "active carrier quoting the requested range is not swept");
+  assert.ok(r.messages.find((m) => m.toolCallId === "tool_a"), "carrier survives");
+  assert.deepEqual(r.newlySweptCallIds, [], "nothing swept");
+});
+
+test("legacy block without requested refs falls back to startRef/endRef for carrier identity (#9883)", () => {
+  const state = createInitialState();
+  // Pre-#9883 persistence: no requestedStartRef/requestedEndRef; startRef/endRef
+  // still hold the request, so the fallback must keep identity working.
+  state.blocks.push(liveBlock({ startRef: "m00001", endRef: "m00050" }));
+  state.pendingOrphanSweepMinRef = 1;
+  const carrier = mcpCarrier("tool_a", "m00001", "m00050");
+  state.messageRefs.byRaw["call-tool_a"] = "m00001";
+  const r = hideConsumedCompressCalls(state, [carrier], isMcp);
+  assert.equal(r.hidden, 0, "legacy fallback keeps the carrier active");
+  assert.ok(r.messages.find((m) => m.toolCallId === "tool_a"), "carrier survives via fallback");
+});
+

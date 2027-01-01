@@ -321,7 +321,8 @@ interface WebSessionDetail extends WebSessionSummary {
          *  ledger-seq ranges (1-based ref display space) via the kernel's
          *  coveredRangesOf shim (legacy startSeq/endSeq lifted, -1/-1
          *  sentinel dropped). Absent when the fold proved no coverage;
-         *  startRef/endRef remain the request span, which may overlap. */
+         *  startRef/endRef are the actual covered frontier (#9883); the request
+         *  span is kept in requestedStartRef/requestedEndRef for carrier identity. */
         coveredRanges?: Array<{ start: number; end: number }>;
         active: boolean;
         /** Present when the block's summary was written by the external
