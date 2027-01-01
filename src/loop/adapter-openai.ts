@@ -1,7 +1,7 @@
 import type { CoreMessage } from "acp-kernel";
 import { isRenderedSummaryMessage } from "acp-kernel";
 import { coreToOpenai, injectOpenaiSystem } from "acp-kernel/wire";
-import { buildVisibilityMarker } from "./core.js";
+import { buildVisibilityMarker, isAdapterProxyTool } from "./core.js";
 import { composeStreamFilters, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilterGated } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
@@ -14,15 +14,6 @@ import type {
     ParsedStreamEvent,
     ToolCallEmit,
 } from "./core.js";
-
-const PROXY_TOOL_SET = new Set([
-    "compress", "decompress", "search_context", "acp_status",
-    // #5765: function-only tools added after the original four must be listed
-    // here or their chunks raw-replay to the client as "real" calls. acp_cache
-    // had the same gap before this change.
-    "acp_retire", "acp_restore", "acp_rewrite", "acp_cache",
-    "bili_compress", "bili_decompress", "bili_search_context", "bili_status",
-]);
 
 // Given a raw SSE chunk that carries tool_call fragments, decide how to
 // replay it for a real-tool round: "keep" = every fragment belongs to a real
@@ -430,9 +421,7 @@ export function createOpenaiAdapter(requestBody: Record<string, unknown>, absorb
                 if (pending.size === 0) return;
                 const realIndexes = new Set<number>();
                 for (const [idx, tc] of pending) {
-                    // absorb joins PROXY_TOOL_SET dynamically: its name is configurable per session,
-                    // and misclassifying it as real would raw-replay its chunks to the client.
-                    if (tc.name.length > 0 && !PROXY_TOOL_SET.has(tc.name) && tc.name !== absorbName) realIndexes.add(idx);
+                    if (tc.name.length > 0 && !isAdapterProxyTool(tc.name, absorbName)) realIndexes.add(idx);
                 }
                 sawRealToolCall = realIndexes.size > 0;
                 // #1484: per-call frame summary at the transform boundary so an
