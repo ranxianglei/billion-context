@@ -373,6 +373,8 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
     const dir = mkdtempSync(join(tmpdir(), "bili-eg-web-flow-"));
     let store: SessionStore = new SessionStore({ enabled: true, dir, debounceMs: 60000 });
     _setStoreForTest(store);
+    let db: Db | null = null;
+    const vd = (): Db => { if (db === null) db = openSqliteDatabase(join(dir, "index.db")).db; return db; };
     try {
         const sid = "sess-eg-web-flow";
         const ids = ["u1", "u2", "u3", "u4", "u5"];
@@ -419,6 +421,21 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
         if (userOp.ok && userOp.op) assert.ok(userOp.op.bytes !== null && userOp.op.bytes.includes("u1"), "u1's op carries its own bytes");
         const missing = buildEgressFlowOp(sid, 999);
         assert.equal(missing.ok, false, "an unknown op is not fabricated");
+        // The list carries METADATA ONLY — payload/bytes ride the point read.
+        assert.ok(!("payload" in page1.rows[0]!) && !("bytes" in page1.rows[0]!), "list rows carry no payload/bytes columns");
+        // Jump-to-end windows the NEWEST `limit` ops when the log is longer.
+        const tail = buildEgressFlowPage(sid, 0, 3, true);
+        assert.ok(tail.ok);
+        assert.deepEqual(tail.rows.map((r) => r.opSeq), [5, 6, 7], "jump-to-end shows the newest window, oldest-first");
+        assert.equal(tail.hasMore, false);
+        // The 2MiB ceiling: the point read truncates and flags.
+        vd().prepare("INSERT INTO egress_flow (session_id, op_seq, row_type, rid, msgid, part_num, type, payload, bytes, created_at) VALUES (?, 8, 'I', 6, 'u6', NULL, 'text', '{}', ?, 1700000000200)").run(sid, "x".repeat(2 * 1024 * 1024 + 10));
+        const big = buildEgressFlowOp(sid, 8);
+        assert.ok(big.ok && big.op, "the oversized op resolves");
+        if (big.ok && big.op) {
+            assert.equal(big.op.truncated, true, "oversized bytes are flagged");
+            assert.equal(big.op.bytes !== null ? big.op.bytes.length : 0, 2 * 1024 * 1024, "bytes cut at the ceiling");
+        }
         // A non-egress session: the flow is simply empty — not an error.
         const plainSid = "sess-plain-no-flow";
         await store.writeNow(persistable(makeSession(plainSid, msgs), msgs));
@@ -429,6 +446,7 @@ test("#9841: the flow-log tab pages the egress_flow record by op_seq — keyset,
     } finally {
         _resetStoreForTest();
         store.closeQuietly();
+        try { (db as { close(): void } | null)?.close(); } catch { /* best-effort */ }
         try {
             rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
         } catch {

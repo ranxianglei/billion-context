@@ -4135,9 +4135,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         const moreBtn = $("flow-more");
         const endBtn = $("flow-end");
         const rangeHint = $("flow-range");
-        const state = { loaded: false, firstSeq: 0, after: 0 };
+        const state = { loaded: false, firstSeq: 0, after: 0, loading: false };
         const rowHtml = (r) => {
             const rid = r.rid === null || r.rid === undefined ? "—" : String(r.rid);
+            const part = r.partNum !== null && r.partNum !== undefined ? ' <span class="faint mono">part ' + r.partNum + "</span>" : "";
             const msgid = r.msgid ? ' <span class="faint mono">' + escapeHtml(r.msgid) + "</span>" : "";
             const type = r.type ? '<span class="badge">' + escapeHtml(r.type) + "</span>" : "";
             const dir = r.direction ? '<span class="badge faint">' + escapeHtml(r.direction) + "</span>" : "";
@@ -4146,7 +4147,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
                 + '<span class="mref mono">#' + r.opSeq + "</span>"
                 + '<span class="badge">' + escapeHtml(r.rowType) + "</span>"
                 + '<span class="mono faint">rid ' + escapeHtml(rid) + "</span>"
-                + type + dir + msgid + when
+                + part + type + dir + msgid + when
                 + '</button><div class="msg-body" hidden></div></li>';
         };
         const bindRows = () => {
@@ -4179,19 +4180,31 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             });
         };
         const setRange = (a, b, n) => {
-            if (rangeHint) rangeHint.textContent = t("det.flow_range", { a: a, b: b, n: n });
+            if (!rangeHint) return;
+            // #9841: an empty log shows "no data", never an inverted range.
+            rangeHint.textContent = n === 0 ? t("common.empty") : t("det.flow_range", { a: a, b: b, n: n });
         };
         const loadPage = async (after, replace) => {
+            // #9841: a double-clicked "load more" must not append the same
+            // page twice — one in-flight request at a time.
+            if (state.loading) return;
+            state.loading = true;
             let page = null;
             try { page = await json(API_ROOT + "/sessions/" + encodeURIComponent(d.id) + "/flow?after=" + after + "&limit=" + FLOW_PAGE); } catch (e) {}
+            state.loading = false;
             if (!page || !page.ok) {
+                // #9841: a failed load must not stick — the next tab
+                // activation retries instead of showing a dead pane.
+                state.loaded = false;
                 if (replace) logBox.innerHTML = '<div class="empty">' + t("det.flow_error") + "</div>";
                 return;
             }
             const html = page.rows.map(rowHtml).join("");
             if (replace) {
-                logBox.innerHTML = '<ul class="blk-msgs handoff-msgs flow-list">' + html + "</ul>";
-                state.firstSeq = page.rows.length > 0 ? page.rows[0].opSeq : after + 1;
+                logBox.innerHTML = page.rows.length === 0
+                    ? '<div class="empty">' + t("common.empty") + "</div>"
+                    : '<ul class="blk-msgs handoff-msgs flow-list">' + html + "</ul>";
+                state.firstSeq = page.rows.length > 0 ? page.rows[0].opSeq : 0;
             } else {
                 const ul = logBox.querySelector("ul");
                 if (ul) ul.insertAdjacentHTML("beforeend", html);
@@ -4209,7 +4222,9 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             state.firstSeq = page.rows.length > 0 ? page.rows[0].opSeq : 0;
             state.after = page.nextAfter;
             if (moreBtn) moreBtn.hidden = true;
-            logBox.innerHTML = '<ul class="blk-msgs handoff-msgs flow-list">' + page.rows.map(rowHtml).join("") + "</ul>";
+            logBox.innerHTML = page.rows.length === 0
+                ? '<div class="empty">' + t("common.empty") + "</div>"
+                : '<ul class="blk-msgs handoff-msgs flow-list">' + page.rows.map(rowHtml).join("") + "</ul>";
             setRange(state.firstSeq, page.rows.length > 0 ? page.rows[page.rows.length - 1].opSeq : state.after, page.total);
             bindRows();
         };
@@ -4243,7 +4258,11 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         });
         let saved = "overview";
         try { saved = sessionStorage.getItem("bili-det-pane") || "overview"; } catch (e) {}
-        const pane = saved === "blocks" || saved === "handoff" || saved === "flow" ? saved : "overview";
+        let pane = saved === "blocks" || saved === "handoff" || saved === "flow" ? saved : "overview";
+        // #9841: the flow pane only exists on egress sessions — a saved "flow"
+        // restored on a legacy session would hide every pane with no tab to
+        // bring one back. Fall back to the overview.
+        if (pane === "flow" && !tabs.querySelector('.det-tab[data-pane="flow"]')) pane = "overview";
         show(pane);
         if (pane === "flow" && onFlow) onFlow();
     }
@@ -4309,6 +4328,10 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         });
         // #3917: message leaves — first click fetches that one message's text.
         document.querySelectorAll(".msg-row").forEach((btn) => {
+            // #9841: the flow tab owns its rows (own loader, own body) —
+            // never claim them, even if this binder ever runs while flow
+            // rows exist.
+            if (btn.classList.contains("flow-row")) return;
             btn.addEventListener("click", async (ev) => {
                 ev.preventDefault();
                 ev.stopPropagation();

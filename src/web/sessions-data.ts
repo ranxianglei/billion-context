@@ -1497,24 +1497,35 @@ function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
         let toolName: string | undefined;
         let text = "";
         let toolsPreview: string | null = null;
+        // parsedOk separates "bytes parsed, this IS the message" from
+        // "unparseable / unexpected shape" — ONLY the latter falls back to
+        // the raw-bytes preview. A parsed message with empty text (a pure
+        // tool call) shows NO preview, never its raw JSON.
+        let parsedOk = false;
         try {
             const core: unknown = JSON.parse(r.bytes);
             if (Array.isArray(core)) {
                 // The tools declaration row (#9801): bytes = the tool-def
                 // array — preview the NAMES; the click opens the full defs.
-                const names: string[] = [];
-                for (const t of core) {
-                    const fn = (t as { function?: { name?: unknown } } | null)?.function;
-                    const direct = (t as { name?: unknown } | null)?.name;
-                    const n = typeof fn?.name === "string" ? fn.name : typeof direct === "string" ? direct : "";
-                    if (n.length > 0) names.push(n);
+                // Gated on the column type: an array under any other type is
+                // an unexpected shape, not a tools declaration.
+                if (r.type === "tools") {
+                    const names: string[] = [];
+                    for (const t of core) {
+                        const fn = (t as { function?: { name?: unknown } } | null)?.function;
+                        const direct = (t as { name?: unknown } | null)?.name;
+                        const n = typeof fn?.name === "string" ? fn.name : typeof direct === "string" ? direct : "";
+                        if (n.length > 0) names.push(n);
+                    }
+                    toolsPreview = names.join(", ");
+                    parsedOk = true;
                 }
-                toolsPreview = names.join(", ");
             } else if (core && typeof core === "object") {
                 const c = core as { role?: unknown; toolName?: unknown; text?: unknown };
                 if (typeof c.role === "string" && c.role.length > 0) role = c.role;
                 if (typeof c.toolName === "string" && c.toolName.length > 0) toolName = c.toolName;
                 if (typeof c.text === "string") text = c.text;
+                parsedOk = true;
             }
         } catch {
             // unparseable bytes (the system row's raw prompt, or damage):
@@ -1530,8 +1541,10 @@ function buildEgressHandoffRows(sessionId: string): HandoffMsgRow[] | null {
         const previewSource =
             toolsPreview !== null
                 ? toolsPreview
-                : text.length > 0
-                  ? egressStripLeadingTagText(text)
+                : parsedOk
+                  ? text.length > 0
+                    ? egressStripLeadingTagText(text)
+                    : ""
                   : egressStripLeadingTagText(r.bytes);
         rows.push({
             ref: egressHandoffRef(r.rid),
@@ -1556,7 +1569,9 @@ function egressStateMessageForRef(id: string, ref: string): MessageContentLookup
     const m = /^m(-?)(\d+)$/.exec(ref);
     if (!m) return null;
     const rid = m[1] === "-" ? -Number(m[2]) : Number(m[2]);
-    if (!Number.isSafeInteger(rid) || rid < -1) return null;
+    // m-0 is not a ref: negative zero would slip rid 0 past the guard and
+    // double-enter the system row (whose canonical form is m00000).
+    if (!Number.isSafeInteger(rid) || rid < -1 || (m[1] === "-" && rid === 0)) return null;
     let row: EgressViewRow | null;
     try {
         const store = getStore();
@@ -1612,6 +1627,7 @@ interface EgressFlowRowView {
     rowType: "I" | "D" | "U";
     rid: number | null;
     msgid: string | null;
+    partNum: number | null;
     type: string | null;
     direction: string | null;
     createdAt: number;
@@ -1666,7 +1682,7 @@ export function buildEgressFlowPage(sessionId: string, afterSeq: number, limit: 
     }
     return {
         ok: true,
-        rows: page.rows.map((r) => ({ opSeq: r.opSeq, rowType: r.rowType, rid: r.rid, msgid: r.msgid, type: r.type, direction: r.direction, createdAt: r.createdAt })),
+        rows: page.rows.map((r) => ({ opSeq: r.opSeq, rowType: r.rowType, rid: r.rid, msgid: r.msgid, partNum: r.partNum, type: r.type, direction: r.direction, createdAt: r.createdAt })),
         total: page.total,
         nextAfter: page.nextAfter,
         hasMore: page.hasMore,

@@ -1405,10 +1405,15 @@ function toEgressFlowRow(r: EgressFlowRawRow): EgressFlowRow {
 }
 
 function egressFlowTotal(db: SqliteDatabase, sessionId: string): number {
+    // #9841: MAX, not COUNT — op_seq is dense per session (the write txn
+    // takes MAX+1, no holes, the only DELETE is whole-session, #7574), so
+    // MAX(op_seq) IS the row count — at O(log n) on the PK instead of an
+    // O(rows) index-range scan on EVERY page. The flow log is meant to be
+    // paged at hundreds of thousands of rows.
     const row = db
-        .prepare("SELECT COUNT(*) AS n FROM egress_flow WHERE session_id = ?")
-        .get(sessionId) as unknown as { n: number };
-    return row.n;
+        .prepare("SELECT MAX(op_seq) AS n FROM egress_flow WHERE session_id = ?")
+        .get(sessionId) as unknown as { n: number | null };
+    return row.n ?? 0;
 }
 
 /** #9841: forward keyset page — rows with op_seq > afterSeq, oldest first. */

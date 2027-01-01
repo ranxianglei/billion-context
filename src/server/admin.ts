@@ -1919,7 +1919,7 @@ async function sendWebSessionFlow(res: http.ServerResponse, url: string): Promis
     try {
         id = decodeURIComponent(u.pathname.slice(prefix.length, -SESSION_FLOW_PATH.length));
     } catch {
-        // malformed percent-encoding → unknown session below
+        // malformed percent-encoding → no session id → 400 below
     }
     if (!id) {
         res.writeHead(400, { "content-type": "application/json" });
@@ -1937,7 +1937,11 @@ async function sendWebSessionFlow(res: http.ServerResponse, url: string): Promis
         const result = buildEgressFlowOp(id, opSeq);
         if (!result.ok || !result.op) {
             const reason = result.reason ?? "unknown-op";
-            res.writeHead(404, { "content-type": "application/json" });
+            // A missing op is a 404; a store that cannot answer at all is a
+            // 503 — the same split the list path makes. A DB failure must
+            // not read as "no such op".
+            const status = reason === "unknown-op" ? 404 : 503;
+            res.writeHead(status, { "content-type": "application/json" });
             res.end(JSON.stringify({ error: reason, reason, session: id, opSeq }));
             return;
         }
