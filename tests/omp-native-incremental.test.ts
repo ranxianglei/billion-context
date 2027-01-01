@@ -131,6 +131,36 @@ describe("omp fetch-layer envelope (#9078 F2)", () => {
         }
     });
 
+    it("#9882: the delegation stamp rides the full-resend (non-envelope) path only when the knob is on", async () => {
+        // The compression channel needs the stamp on EVERY request, not just
+        // envelope turns. A full-resend turn (envelope off / bail) has no
+        // envelope branch to write the stamp back, so the fetch chokepoint must
+        // write it itself — otherwise the turn reaches the proxy anonymously and
+        // pluginCompressionProxyHeader (which requires the x-bili-plugin marker)
+        // drops the compression stamp. Knob OFF is the escape hatch: no stamp.
+        process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+        const makeBody = () => anthropicBody([wire("user", "hello"), wire("assistant", "hi there")], "sess-stamp");
+        try {
+            // knob ON: the stamp rides the full resend (the non-envelope path).
+            process.env.BILI_PLUGIN_COMPRESSION_PROXY = "1";
+            let sent = await send(makeBody());
+            assert.equal(sent.init.body, JSON.stringify(makeBody()), "envelope off ⇒ byte-identical full resend");
+            let headers = new Headers(sent.init.headers);
+            assert.equal(headers.get("x-bili-plugin"), "omp", "ownership marker rides the full resend");
+            assert.equal(headers.get("x-bili-plugin-conversation"), "sess-stamp", "conversation id rides the full resend");
+            assert.equal(headers.get("x-bili-plugin-compression"), "proxy", "the #9882 delegation stamp rides the full resend");
+            // knob OFF: escape hatch — no stamp, legacy behavior.
+            process.env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
+            sent = await send(makeBody());
+            headers = new Headers(sent.init.headers);
+            assert.equal(headers.get("x-bili-plugin-compression"), null, "knob off ⇒ no compression stamp");
+            assert.equal(headers.get("x-bili-plugin"), null, "knob off ⇒ no ownership marker either");
+        } finally {
+            process.env.BILI_ROLLOUT_EGRESS_PLANE = "1";
+            delete process.env.BILI_PLUGIN_COMPRESSION_PROXY;
+        }
+    });
+
     it("a rejected turn surfaces the fault; the next successful turn clears it", async () => {
         const messages = [wire("user", "hello"), { role: "assistant", content: [{ type: "text", text: "done " + anchor(3) }] }, wire("user", "next")];
         // Turn 1: shaped (markSent) then rejected — a 500 with no well-formed

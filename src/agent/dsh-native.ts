@@ -60,7 +60,7 @@ import { VERSION } from "../version.js";
 import { APIG_RESIGN_SCHEME, unresolvedRefusals } from "../apig-resign.js";
 import { adminRelayEnabled, loadConfigFile, resolveResignSettings } from "../config.js";
 import { decodeRequestBody } from "../content-encoding.js";
-import { dshContextTabEnabled, dshContextTabLabel, guardrailRepetition, limitsDecodedBytes } from "../knobs.js";
+import { dshContextTabEnabled, dshContextTabLabel, guardrailRepetition, limitsDecodedBytes, pluginCompressionProxyEnabled } from "../knobs.js";
 import { createIdenticalCallGuard } from "./tool-guardrails.js";
 import { MIN_ASSUMED_WINDOW_TOKENS } from "../util.js";
 import { markNativeHost, nativeAttachOrigin, nativeBootstrapGate, nativeProxyScriptPath, proxyEnvOrigin, singleFlight } from "./native-bootstrap.js";
@@ -71,7 +71,7 @@ import { bodyOverWindowDetail as sharedBodyOverWindowDetail, getDeclaredModelEnd
 import { matchModelEndpoint, loadDeclaredModelEndpoints } from "../model-endpoints.js";
 import { runOutsideFetchChain } from "./fetch-chain/index.js";
 import { installNativeWebSocketIntercept } from "./native-ws-intercept.js";
-import { asciiHeaderValue, fetchManifest, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, reportAttributionHealth, reportRuntimeInfo, waitForProxyVersion, type ManifestTool } from "./shared.js";
+import { asciiHeaderValue, fetchManifest, fetchManifestHeaders, fetchProxyManifestVersion, fetchProxyVersion, fetchStatus, fetchStatusLatest, forwardTool, manifestAdvertisesChannel, reportAttributionHealth, reportRuntimeInfo, waitForProxyVersion, type ManifestTool } from "./shared.js";
 import { createForkAdopter, sideShapedBody } from "./fork-adopt.js";
 import { detectWireFormat } from "acp-kernel/wire";
 import { coreAlignEnvelopeIds, laneMsgIdsForOpenAiWire, laneMsgIdsForResponsesWire, laneMsgIdsForWire } from "./pi-msgids.js";
@@ -261,9 +261,14 @@ type RegisterState = {
     // (a resurrected base stamps x-bili-plugin at a dead origin until the
     // next recovery tick).
     giveUpSeq: number;
+    // #9882: compression-channel verdict — the proxy advertises the channel
+    // and the wire injector serves the whole ACP toolset, so local tool
+    // registration is skipped entirely. Latched per activation
+    // (beginToolsOwner resets it); the knob is the escape hatch.
+    compressionChannel: boolean;
 };
 
-const register: RegisterState = { base: undefined, toolsReady: false, dead: false, retryAt: 0, pending: undefined, failStreak: 0, lastRegistrationError: undefined, giveUpSeq: 0 };
+const register: RegisterState = { base: undefined, toolsReady: false, dead: false, retryAt: 0, pending: undefined, failStreak: 0, lastRegistrationError: undefined, giveUpSeq: 0, compressionChannel: false };
 
 // #3278 parity: inline mode binds a pseudo-origin no browser can dial. The
 // browser-facing admin origin is the engine's loopback web listener (published
@@ -1193,6 +1198,9 @@ function beginToolsOwner(ctx: PluginContext): ToolsOwner {
     toolsOwner = owner;
     register.toolsReady = false;
     register.pending = undefined;
+    // #9882: a fresh activation re-probes the channel verdict — the proxy
+    // behind the new base may be newer (or older) than the last one.
+    register.compressionChannel = false;
     register.retryAt = 0;
     ctx.effect?.(() => () => {
         owner.closed = true;
@@ -1226,8 +1234,38 @@ async function registerTools(ctx: PluginContext): Promise<void> {
     if (owner === undefined || owner.closed || owner.ctx !== ctx) return;
     if (register.pending !== undefined) return register.pending;
     const base = register.base;
+    // #9882: the channel verdict replaces local registration — nothing to
+    // (re-)register while it holds (the recovery loop must not re-probe).
+    if (register.compressionChannel) return;
     if (toolsAreReady() || base === undefined) return;
     const pending = (async () => {
+        // #9882: compression-channel delegation. When the proxy advertises
+        // the channel, the wire injector serves the whole ACP toolset — a
+        // local registration would be dead weight (the proxy owns the tool
+        // loop; host-side copies never ride the wire). Probe FIRST so the
+        // channel path never fetches the tool manifest. A probe failure is
+        // NOT a verdict: it falls into the catch below, whose back-off keeps
+        // healing the lane (#2443 discipline — unknown stays retryable).
+        if (pluginCompressionProxyEnabled()) {
+            const headers = await fetchManifestHeaders(base);
+            if (owner !== toolsOwner || owner.closed || register.base !== base) return;
+            if (manifestAdvertisesChannel(headers)) {
+                register.compressionChannel = true;
+                // #9882 known asymmetry: channel mode leaves toolsReady=false
+                // (the toolset is delegated, not locally registered), so the
+                // toolsReady-gated incremental / envelope-msgid / fork-adoption
+                // paths stay closed and a channel-mode dsh session full-resends
+                // (pi/opencode/omp keep their incremental paths). The envelope
+                // msgid pin is server-gated on pluginMode — this lane is not
+                // pluginMode — so that path is moot here; the post-fold
+                // incremental-replay interaction is tracked in #9886. Align
+                // these paths when that lands.
+                register.failStreak = 0;
+                register.lastRegistrationError = undefined;
+                persistClientEvent("bili compression channel: the proxy serves the ACP toolset server-side (#9882) — no local tool registration");
+                return;
+            }
+        }
         const tools = await fetchManifest(base, "anthropic");
         if (owner !== toolsOwner || owner.closed || register.base !== base) return;
         owner.definitions = new Map(tools.map((tool) => [tool.name, toolDefinition(tool)]));
@@ -1313,6 +1351,13 @@ function maybeRetry(ctx: PluginContext): void {
     if (toolsOwner?.closed || toolsOwner?.ctx !== ctx) return;
     activeCtx = ctx;
     toolsAreReady();
+    // #9882: the channel verdict holds — the wire injector serves the
+    // toolset, the recovery loop has nothing to drive. Clear any timer
+    // armed before the verdict landed and stop here.
+    if (register.compressionChannel) {
+        if (recoveryTimer !== undefined) { clearInterval(recoveryTimer); recoveryTimer = undefined; }
+        return;
+    }
     // #3380: the base-less state heals through the RESPAWN branch below even
     // when toolsReady is true (registrations survive proxy death) — gating on
     // toolsReady alone would strand a given-up register with no driver left.
@@ -1369,7 +1414,10 @@ function registerArmed(): Promise<void> {
     return new Promise((resolve) => {
         const startedAt = Date.now();
         const poll = () => {
-            if (register.toolsReady || register.dead || Date.now() - startedAt > 2000) resolve();
+            // #9882: the compression channel counts as armed — the toolset
+            // is served from the wire, so waiting for a local registration
+            // would only burn the 2s budget.
+            if (register.toolsReady || register.dead || register.compressionChannel || Date.now() - startedAt > 2000) resolve();
             else setTimeout(poll, 25);
         };
         poll();
@@ -1989,7 +2037,11 @@ async function statusOutcome(ctx: PluginContext, invocation?: CommandInvocation)
     // down, so every model request rides bili WITHOUT identity headers
     // (anonymous zero-fold sessions, no compression). Say so in the panel the
     // user already looks at instead of letting it stay silent.
-    const wireNote = !register.toolsReady && !register.dead
+    // #9882: channel mode is NOT wire mode — the toolset is delegated
+    // server-side and the identity/delegation stamps ride every request
+    // (headersFor / maybeRecallBeforeSend are exempted for it), so the
+    // "no identity headers" warning must not fire there.
+    const wireNote = !register.toolsReady && !register.dead && !register.compressionChannel
         ? `⚠️ bili tools NOT registered — model requests ride bili WITHOUT identity headers (wire mode: no compression, anonymous sessions). Last error: ${register.lastRegistrationError ?? "unknown"}. Restart dsh to restore; retries continue in the background.\n\n`
         : "";
     // #1677: the command executor hands us the invoking session via the invocation —
@@ -2218,7 +2270,10 @@ function conversationRecallStatsLine(): string {
  * by the gate get the negotiated conversation header stamped atomically with
  * the body on the SAME init (#3370 discipline). */
 async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: RequestInit | undefined): Promise<void> {
-    if (!register.toolsReady || init === undefined) return;
+    // #9882: channel mode has no local registration (toolsReady stays false),
+    // but the negotiated identity stamp below must still fire — gate on
+    // channel OR toolsReady (same rationale as the headersFor gate).
+    if ((!register.toolsReady && !register.compressionChannel) || init === undefined) return;
     const attr = attributionOf(ctx);
     if (attr.state === "ok") {
         const body = await parsedBodyOnce(init);
@@ -2240,6 +2295,10 @@ async function maybeRecallBeforeSend(ctx: PluginContext, url: string, init: Requ
     const headers = new Headers(init.headers);
     headers.set("x-bili-plugin", "dsh");
     headers.set("x-bili-plugin-conversation", negotiated);
+    // #9882: delegation stamp — knob-gated, verdict-independent: an older
+    // proxy ignores the unknown header (legacy lane), a newer one executes
+    // the compression server-side and injects the toolset from the wire.
+    if (pluginCompressionProxyEnabled()) headers.set("x-bili-plugin-compression", "proxy");
     init.headers = headers;
 }
 
@@ -3091,7 +3150,12 @@ export async function apply(ctx: PluginContext): Promise<void> {
 
     state.headersFor = (_url) => {
         maybeRetry(ctx);
-        if (!register.toolsReady) return undefined;
+        // #9882: the channel verdict is an identity-ready state too — the proxy
+        // serves the whole ACP toolset server-side, so there is NO local
+        // registration to make toolsReady true, yet the identity (and the
+        // delegation stamp) MUST ride every request or the session degrades to
+        // the anonymous hermes wire lane. Gate on channel OR toolsReady.
+        if (!register.toolsReady && !register.compressionChannel) return undefined;
         const attr = attributionOf(ctx);
         if (attr.state !== "ok") return undefined;
         const sid = attr.sid;
@@ -3103,6 +3167,8 @@ export async function apply(ctx: PluginContext): Promise<void> {
         const target = sessionModelTargetOf(ctx) ?? globalModelTarget(modelInfo.services);
         refreshModelInfo(register.base, target);
         const headers: Record<string, string> = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid };
+        // #9882: delegation stamp (knob-gated; see the negotiated-stamp site).
+        if (pluginCompressionProxyEnabled()) headers["x-bili-plugin-compression"] = "proxy";
         // #6880: the declared purpose rides its own header (ASCII-gated like
         // the model header below — an odd value degrades to no header, and
         // the server falls back to its content heuristics). Post-#6883 this is
@@ -3831,8 +3897,8 @@ export function _nativeStateForTest(): NativeInterceptState {
 }
 
 /** Test hook (#3380): read-only snapshot of the registration lifecycle. */
-export function _registerStateForTest(): { base: string | undefined; toolsReady: boolean; dead: boolean; retryAt: number; failStreak: number; lastRegistrationError: string | undefined } {
-    return { base: register.base, toolsReady: register.toolsReady, dead: register.dead, retryAt: register.retryAt, failStreak: register.failStreak, lastRegistrationError: register.lastRegistrationError };
+export function _registerStateForTest(): { base: string | undefined; toolsReady: boolean; dead: boolean; retryAt: number; failStreak: number; lastRegistrationError: string | undefined; compressionChannel: boolean } {
+    return { base: register.base, toolsReady: register.toolsReady, dead: register.dead, retryAt: register.retryAt, failStreak: register.failStreak, lastRegistrationError: register.lastRegistrationError, compressionChannel: register.compressionChannel };
 }
 
 /** Test hook (#3380): the capped exponential registration back-off schedule. */

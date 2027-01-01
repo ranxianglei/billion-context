@@ -1126,11 +1126,13 @@ export function recordEgressFoldDelta(args: {
      *  carrier re-issue an in-flight number and reproduces the #9555 502.
      *  Optional only so the storage seam's direct tests can pin either side.
      *  Scope: covers the STORE frontier + every kernel-issued (ingress-
-     *  stamped) frontier — NOT a mid-stream speculative res tag
-     *  (mintEarlyDeferred, src/server/handoff-response.ts). Every current
-     *  fold trigger runs before the response exists or after res-done, so
-     *  no in-flight res mint is reachable at booking; a FUTURE mid-stream
-     *  fold trigger must reconcile with egressPendingFrontier first. */
+     *  stamped) frontier. #9886: the production caller (bookEgressCompressFold)
+     *  reconciles the mid-stream speculative res tag too — a turn that streamed
+     *  its first text chunk before the fold fired has minted a res rid onto the
+     *  wire (mintEarlyDeferred, src/server/handoff-response.ts ->
+     *  EgressPendingTurn.resRid); the floor takes the max with every in-flight
+     *  pending's resRid, so the carrier never re-issues a number the wire
+     *  already cites. */
     inflightRidFloor?: number;
     /** #9689 phase A: post-fold nudge JSON (the reset nudge applyFoldPressureReset
      *  left in session.state). Booked alongside the fold so the compressed turn's
@@ -1290,11 +1292,31 @@ export function recordEgressGenerationOrphanEx(args: {
     distinctGeneration?: boolean;
     /** Preserve projection order when an earlier part arrives after this RID was published. */
     beforeRid?: number;
+    /** #9886: book the row on THIS exact rid instead of the natural next
+     *  allocation — the speculative res rid the wire tag already cites
+     *  (mintEarlyDeferred, src/server/handoff-response.ts). The fold's carrier
+     *  yields to in-flight res mints (bookEgressCompressFold's inflightRidFloor),
+     *  so the number is free in the flow; the stamp pass's canonical-skip
+     *  (declared rid === op.rid && dir="res") then keeps the row's bytes
+     *  byte-identical to the tag already on the wire. A TAKEN number — a live
+     *  row already sitting on the cited rid — is refused loudly HERE, before the
+     *  upsert (the guard below): booking on it would silently U-bind over that
+     *  row's bytes, and the downstream one-shot guard (egressAppendTurnBody)
+     *  scans only I-ops, so it would not catch a U-bind. The reservation is free
+     *  by construction — mint → preFlush → carrier run synchronously (no
+     *  event-loop interleave) and the req side allocates from a dense frontier
+     *  below the reservation — so that throw is a self-enforcing safety net
+     *  (rule 0), not an expected path. */
+    rid?: number;
 }): { rid: number; tag: string | null } | null {
     const prev = args.store.egressStateView(args.sessionId);
     const built = buildEgressViewRows([{ ...args.message, orphan: true }], undefined);
     const orphanRow = built[0];
     if (orphanRow === undefined) return null;
+    // #9886: claim the cited rid BEFORE the upsert — the fresh-row path lets a
+    // stamped rid STAND when no live prev row and no pass-bound row carries it
+    // (#9021).
+    if (args.rid !== undefined) orphanRow.rid = args.rid;
     // Idempotent: a retry of save() must not duplicate the row. If this exact
     // orphan (same canonical id + content bytes) is already in the flow, skip.
     // #8856: tag-aware — the ledger's copy carries its record-time citation
@@ -1309,6 +1331,16 @@ export function recordEgressGenerationOrphanEx(args: {
     if (!args.distinctGeneration &&
         prev.some((r) => r.bytes === orphanRow.bytes || egressEchoContentEq(r.bytes, orphanRow.bytes))) {
         return null;
+    }
+    // #9886: self-enforcing taken-rid invariant — the cited rid must be FREE in
+    // the live view. A live row here means a concurrent writer landed it between
+    // mint and save(); booking on it would silently U-bind (overwrite) that row's
+    // bytes, and the downstream one-shot guard only scans I-ops (it would not
+    // catch a U-bind). Refuse loudly rather than rely on an argument (rule 0).
+    // Placed AFTER the idempotency skip so a same-content retry still returns null.
+    if (args.rid !== undefined && prev.some((row) => row.rid === args.rid)) {
+        throw new EgressStateCorruptError(args.sessionId,
+            `cited rid ${args.rid} is already a live row — the reservation was taken between mint and save(); refusing to U-bind over it`);
     }
     const before = args.beforeRid === undefined ? prev.length : prev.findIndex((row) => row.rid === args.beforeRid);
     if (before < 0) return null;

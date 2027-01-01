@@ -208,7 +208,12 @@ export function reconcilePluginFoldCallIds(session: Session, messages: CoreMessa
     const blocks = new Map<string, typeof session.state.blocks>();
     for (const block of session.state.blocks) {
         if (!block.active || !block.startRef || !block.endRef) continue;
-        const key = JSON.stringify([block.startRef, block.endRef]);
+        // #9883: identity keys on the range the call REQUESTED (its args), not
+        // the covered frontier — startRef/endRef now record actual coverage,
+        // which integrity withdrawal / carrier protection can shrink below the
+        // request. requestedStartRef/requestedEndRef preserve the request; legacy
+        // blocks fall back to startRef/endRef (which held the request pre-#9883).
+        const key = JSON.stringify([block.requestedStartRef ?? block.startRef, block.requestedEndRef ?? block.endRef]);
         const sameRange = blocks.get(key) ?? [];
         sameRange.push(block);
         blocks.set(key, sameRange);
@@ -1163,7 +1168,7 @@ export function handlePluginSessionName(payload: string, res: import("node:http"
 // arbitration; see tool-ring.ts). Wire-mode injection serves the kernel
 // constants directly, which never carried the param.
 
-export function handlePluginManifest(res: import("node:http").ServerResponse, config: Config, toolPrompts?: ToolPrompts): void {
+export function handlePluginManifest(res: import("node:http").ServerResponse, config: Config, toolPrompts?: ToolPrompts, injectToolEnabled?: boolean): void {
     // #1192: hosts register whatever the manifest serves verbatim (pi/omp/dsh/
     // opencode native plugins, MCP shims), so advertising an opt-in tool this
     // proxy's config leaves disabled guarantees a rejected call the moment the
@@ -1196,6 +1201,21 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
     // an idempotent local read, never a state mutation.
     const rescaleOn = imageRescaleEnabled();
     const externalSummary = externalSummaryEnabled(config);
+    // #9882 (review F1): the compression-channel advertisement (the
+    // `compression` header name below) is the signal the native hosts probe to
+    // decide whether to delegate compression to the proxy and SKIP their local
+    // tool registration. Wire-mode injection of that same toolset is gated on
+    // `compress.injectTool` (src/server/lane-run.ts shouldInject). Advertising
+    // the channel while injection is disabled would leave a plugin session with
+    // ZERO compression tools and no signal — the quiet-degradation class
+    // #1192 forbids. So advertise the channel only while injection is enabled;
+    // when it is off, hosts see no advertisement and stay on their local
+    // toolset (the legacy path), exactly as before this feature.
+    // `injectToolEnabled` is the env-resolved global boolean the caller already
+    // has (ProxyOptions.compress.injectTool); the kernel `config` here carries no
+    // injectTool field, so the caller passes it explicitly. Unset = enabled
+    // (matches the lane's default-on injection), so only an explicit false gates off.
+    const compressionChannelOn = injectToolEnabled !== false;
     // #3252: the manifest serves code-mode harnesses too (dsh registers the
     // dsh-bili plugin and its "PTC" preset renders these descriptions as the
     // run_code SDK docs). The binding note on the ACP entries teaches both
@@ -1221,7 +1241,7 @@ export function handlePluginManifest(res: import("node:http").ServerResponse, co
             openai: [...acpOpenai, ...(absorbTools ? [absorbTools.openai] : []), ...(rulesOn ? [RULE_TOOL_OPENAI] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_OPENAI] : []), ...(blockOps ? blockOps.openai : [])],
             responses: [...acpResponses, ...(absorbTools ? [absorbTools.responses] : []), ...(rulesOn ? [RULE_TOOL_RESPONSES] : []), ...(rescaleOn ? [READ_ORIGINAL_IMAGE_TOOL_RESPONSES] : []), ...(blockOps ? blockOps.responses : [])],
         },
-        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, compression: PLUGIN_COMPRESSION_HEADER },
+        headers: { agent: PLUGIN_AGENT_HEADER, conversation: PLUGIN_CONVERSATION_HEADER, contextWindow: PLUGIN_CONTEXT_WINDOW_HEADER, maxOutput: PLUGIN_MAX_OUTPUT_HEADER, model: PLUGIN_MODEL_HEADER, instructionsMutable: PLUGIN_INSTRUCTIONS_MUTABLE_HEADER, ...(compressionChannelOn ? { compression: PLUGIN_COMPRESSION_HEADER } : {}) },
         toolEndpoint: "/__bili/plugin/tool",
         statusEndpoint: "/__bili/plugin/status",
         runtimeInfoEndpoint: "/__bili/plugin/runtime-info",

@@ -83,14 +83,21 @@ interface InternalFallbackLane {
     readonly zcodeMemory: boolean;
     /** The plugin lane degraded to a zombie mid-demotion (#2155 self-heal). */
     readonly degraded: boolean;
-    /** Hermes proxy-compression channel (#4855). */
-    readonly compressionProxy: boolean;
 }
 
 /** The single entry point: any one lane carrying a non-session payload keeps
- *  the full-parse skip. */
+ *  the full-parse skip.
+ *
+ *  #9882 re-adjudication: the proxy-compression channel (#4855 — `x-bili-plugin-
+ *  compression: proxy`) is NO LONGER a fallback lane here. Its payload IS the
+ *  host's echoed conversation (shape-wise identical to the plugin lane — the
+ *  host merely defers the toolset server-side), so the #8854 pairing premise
+ *  holds and the lane now joins the armed list. The old conservative-unarmed
+ *  stance existed only because no plane-on replay-fidelity test pinned the
+ *  lane; tests/plugin-compression-proxy-egress-arm.test.ts now carries that
+ *  plane-on pin (plugin-protocol.test.ts pins the lane with the plane OFF). */
 export function isInternalFallbackLane(lane: InternalFallbackLane): boolean {
-    return isZcodeMemoryLane(lane) || isDegradedPluginLane(lane) || isCompressionProxyLane(lane);
+    return isZcodeMemoryLane(lane) || isDegradedPluginLane(lane);
 }
 
 /**
@@ -114,18 +121,6 @@ function isZcodeMemoryLane(lane: InternalFallbackLane): boolean {
  */
 function isDegradedPluginLane(lane: InternalFallbackLane): boolean {
     return lane.degraded;
-}
-
-/**
- * Hermes proxy-compression channel (#4855): the host defers its toolset
- * server-side. The payload is shape-wise the host's echoed conversation, but
- * no test pins its replay fidelity under a plane-on install (the plugin-
- * protocol suite runs this lane with the plane OFF), so it stays conservative
- * and unarmed. Re-adjudicate (move to the armed list) once a plane-on Hermes
- * e2e pins that the host faithfully replays the server-executed tool turns.
- */
-function isCompressionProxyLane(lane: InternalFallbackLane): boolean {
-    return lane.compressionProxy;
 }
 
 /**
@@ -398,6 +393,37 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
         // (role user), never bare reasoning items. Mirror: body-stream.ts
         // DiscardController.elementIsServerReply.
         if (el.type === "reasoning") return true;
+        return false;
+    } catch {
+        return false;
+    }
+}
+
+/** #9072-H1 (docstring look-alike): is this element a tool-result carrier —
+ *  openai role:"tool", an anthropic content[].type:"tool_result" block, a
+ *  google parts[].functionResponse, or a responses function_call_output /
+ *  custom_tool_call_output item? Tool output is where documentation echoes
+ *  literal <bili-anchor> examples (the egress-echo.ts docstring pins two
+ *  <bili-anchor rid="2"> samples in its text). A genuine compress receipt
+ *  anchor (#9076) is minted exactly once, so an AMBIGUOUS anchor riding a
+ *  tool-result carrier is always a quoted/documentation look-alike, never a
+ *  fork point. Mirrors the #9076 branch of anchorElementIsServerReply. */
+function anchorElementIsToolResultCarrier(body: IncrBodySource, span: RawSpan): boolean {
+    try {
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
+        if (el === null || typeof el !== "object") return false;
+        if (el.role === "tool") return true;
+        if (Array.isArray(el.content)) {
+            return el.content.some((block: unknown) =>
+                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+            );
+        }
+        if (Array.isArray(el.parts)) {
+            return el.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            );
+        }
+        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
         return false;
     } catch {
         return false;
@@ -795,7 +821,43 @@ export function probeFromScan(opts: {
     // Every gate below this line throws when the body carries an anchor: the
     // fork point is ambiguous or unusable, and the full parse would silently
     // drop a truncated conversation's ledger prefix (rule 0).
-    const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
+    // #9072-H1 docstring look-alike skip: a rid that appears MORE THAN ONCE in
+    // the anchor set is a quoted/echoed copy or a documentation look-alike —
+    // never a cut point. Tool-result carriers are where tool output echoes
+    // documentation (see anchorElementIsToolResultCarrier), and a genuine
+    // compress receipt anchor (#9076) is minted exactly once — so an ambiguous
+    // anchor riding a tool-result carrier is always a look-alike. Skip those
+    // and fork on the last anchor that is NOT an ambiguous tool-carrier anchor.
+    // Res-side / user-element anchors keep the existing gates below: a
+    // duplicated res-side or user rid still hard-rejects (#9072-H1, rule 0).
+    const ridCounts = new Map<number, number>();
+    for (const t of anchors) ridCounts.set(t.rid, (ridCounts.get(t.rid) ?? 0) + 1);
+    // #9072-H1 (collision fix): classify EVERY anchor once. An ambiguous rid
+    // (>1 in the anchor set) riding a tool-result carrier is a documentation /
+    // quoted look-alike — never a cut point. Share ONE verdict between the
+    // selection loop below and the same-rid gate further down: a look-alike is
+    // also excluded from the uniqueness count, so a real reply whose rid
+    // collides with a look-alike's rid no longer reads as "appears Nx".
+    const lookAlikePos = new Set<number>();
+    for (const t of anchors) {
+        if ((ridCounts.get(t.rid) ?? 0) <= 1) continue;
+        const idx = findElementIndex(view.messageSpans, t.pos);
+        if (idx >= 0 && anchorElementIsToolResultCarrier(body, view.messageSpans[idx])) {
+            lookAlikePos.add(t.pos);
+        }
+    }
+    let lastAnchor: AnchorTag | null = null;
+    for (let i = anchors.length - 1; i >= 0; i--) {
+        const cand = anchors[i];
+        if (lookAlikePos.has(cand.pos)) {
+            // Ambiguous rid on a tool-result carrier — a look-alike, never a cut
+            // point. Otherwise fall through and select it — the #9072-H1 gate
+            // below hard-rejects a duplicated res-side/user anchor.
+            continue;
+        }
+        lastAnchor = cand;
+        break;
+    }
     if (lastAnchor === null) {
         // #9758: passthrough shapes (a side server-tool utility / a dsh
         // compaction call) are one-shot requests, not conversation resends —
@@ -905,7 +967,13 @@ export function probeFromScan(opts: {
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
     let sameRid = 0;
-    for (const t of anchors) if (t.rid === anchorRid) sameRid++;
+    // #9072-H1 (collision fix): count only NON-look-alike anchors. A tool-carrier
+    // look-alike sharing the real anchor's rid is documentation, not a quoted
+    // copy of a real cut point — excluding it keeps a rid collision (real reply
+    // rid == look-alike rid) from falsely reading as ambiguous. Duplicated
+    // res-side / user anchors are NOT look-alikes, so they still count and still
+    // hard-reject (A#F2 / B#2, rule 0).
+    for (const t of anchors) if (t.rid === anchorRid && !lookAlikePos.has(t.pos)) sameRid++;
     // #9072-H1: an ambiguous anchor is a hard rejection, NOT a silent full
     // parse. The body carries an anchor — it may be a client-truncated
     // [anchor+delta] whose prefix lives only in the ledger; the full parse

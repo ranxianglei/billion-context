@@ -39,7 +39,7 @@ import { formatUpstreamError, getUpstreamConnectionStatus, proxyDispatcher, reco
 import { detectStaleInstall, getLastInstall } from "../update.js";
 import { getPlannedUpgrade, getUpdatePolicyState } from "../update-policy.js";
 import { PACKAGE_NAME, VERSION, BUILD_COMMIT } from "../version.js";
-import { buildBlockContent, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handleSummaryCredentialPut, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
+import { buildBlockContent, buildEgressFlowOp, buildEgressFlowPage, buildEgressFlowPageBefore, buildMessageContent, buildOverview, buildSessionDetail, buildSessionList, buildSessionPage, buildSessionTree, handleConfigGet, handleConfigPut, handlePackTemplatesGet, handleSummaryCredentialPut, handlePricingGet, handleUserPackDelete, handleUserPackGet, handleUserPackPut, hiddenEmptyCount, renderUI, type BlockContentView } from "../web/index.js";
 import { handleChangelogGet } from "../web/changelog.js";
 import { kickBlogRefresh } from "../web/blog-refresh.js";
 import { handleBlogAssetGet, handleBlogGet } from "../web/blogfeed.js";
@@ -276,6 +276,9 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // #3917: one folded message's text, addressed by its mNNNNN ref — the leaf
     // rows of the tier tree fetch their bytes one click at a time.
     if (req.method === "GET" && req.url !== undefined && isSessionMessagePath(req.url)) return sendWebSessionMessage(res, req.url);
+    // #9841: the egress_flow record's log view — keyset pages by op_seq
+    // (metadata only) plus one op's payload/bytes on click.
+    if (req.method === "GET" && req.url !== undefined && isSessionFlowPath(req.url)) return sendWebSessionFlow(res, req.url);
     if (req.method === "GET" && req.url === "/") {
         // Browser visits root → redirect to the web UI. curl / health probes
         // (Accept: */* or no Accept) still get the JSON health check so
@@ -534,7 +537,7 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
         // tool descriptions follow the top-level promptPack while per-request system prompts
         // may still honor deeper provider/model levels.
         const packSurface = resolveCompressSurfaceDetailed(opts.compress ?? {});
-        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts);
+        return handlePluginManifest(res, applyCompressSettings(config, opts.modelContextLimit, opts.compress, { ...agentProviderRecipes(), ...opts.namedProviders ?? {} }), packSurface.surface.toolPrompts, opts.compress?.injectTool);
     }
     if (req.method === "GET" && req.url?.split("?")[0] === "/__bili/plugin/snapshot") {
         return await handlePluginSnapshot(new URL(req.url, "http://localhost").searchParams.get("conversationId") ?? "", res);
@@ -1751,6 +1754,8 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
     let win = Number(u.searchParams.get("win") ?? "0");
     if (!Number.isFinite(win) || win < 0) win = 0;
     win = Math.min(Math.floor(win), 3600);
+    // Level filter — only "error" is supported; any other value is ignored.
+    const level = u.searchParams.get("level") === "error" ? "error" : undefined;
     const logFile = getLogPath() ?? defaultLogFile();
     // ONE enumeration shared with every other default reader: the active file
     // plus every immutable sealed generation, oldest first.
@@ -1794,7 +1799,7 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
         }
         return;
     }
-    const r = await queryLogFiles(existing, q, { ctx, winSec: win, n }, { onError: onReadError });
+    const r = await queryLogFiles(existing, q, { ctx, winSec: win, n, level }, { onError: onReadError });
     if (u.searchParams.get("raw") === "1") {
         res.writeHead(200, {
             "content-type": "text/plain; charset=utf-8",
@@ -1818,6 +1823,7 @@ async function sendWebLogs(res: http.ServerResponse, req: http.IncomingMessage):
         omitted: r.omitted,
         lines: r.lines,
         ...(r.isMatch ? { isMatch: r.isMatch } : {}),
+        ...(r.errFlags ? { errFlags: r.errFlags } : {}),
         // Non-empty means the answer covers only the readable generations; the
         // client must not present it as the whole retained history.
         ...(unreadable.length > 0 ? { unreadable } : {}),
@@ -1893,6 +1899,91 @@ async function sendWebBlockContent(res: http.ServerResponse, url: string): Promi
     if (!result.ok) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: result.reason, reason: result.reason, session: id, blockId }));
+        return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(result));
+}
+
+// #9841: `/__bili/sessions/<id>/flow` — the egress_flow record's log view:
+// keyset pages (metadata only) by op_seq, and one op's payload/bytes on
+// click (?opSeq=N).
+const SESSION_FLOW_PATH = "/flow";
+
+function isSessionFlowPath(url: string): boolean {
+    const q = url.indexOf("?");
+    const path = q === -1 ? url : url.slice(0, q);
+    return path.startsWith("/__bili/sessions/") && path.endsWith(SESSION_FLOW_PATH);
+}
+
+async function sendWebSessionFlow(res: http.ServerResponse, url: string): Promise<void> {
+    const u = new URL(url, "http://localhost");
+    const prefix = "/__bili/sessions/";
+    let id = "";
+    try {
+        id = decodeURIComponent(u.pathname.slice(prefix.length, -SESSION_FLOW_PATH.length));
+    } catch {
+        // malformed percent-encoding → no session id → 400 below
+    }
+    if (!id) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "missing session id" }));
+        return;
+    }
+    const opSeqParam = u.searchParams.get("opSeq");
+    if (opSeqParam !== null) {
+        const opSeq = Number(opSeqParam);
+        if (!Number.isSafeInteger(opSeq) || opSeq <= 0) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "bad opSeq", session: id }));
+            return;
+        }
+        const result = buildEgressFlowOp(id, opSeq);
+        if (!result.ok || !result.op) {
+            const reason = result.reason ?? "unknown-op";
+            // A missing op is a 404; a store that cannot answer at all is a
+            // 503 — the same split the list path makes. A DB failure must
+            // not read as "no such op".
+            const status = reason === "unknown-op" ? 404 : 503;
+            res.writeHead(status, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: reason, reason, session: id, opSeq }));
+            return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(result));
+        return;
+    }
+    const limitRaw = Number(u.searchParams.get("limit") ?? "200");
+    const limit = Number.isSafeInteger(limitRaw) && limitRaw > 0 ? limitRaw : 200;
+    // #9841 (owner ask): before=<opSeq> walks the log BACKWARDS (上一页);
+    // after=<opSeq> forwards; end=1 jumps to the last page. before wins when
+    // both are present (the client never sends both).
+    const beforeRaw = u.searchParams.get("before");
+    if (beforeRaw !== null) {
+        const before = Number(beforeRaw);
+        if (!Number.isSafeInteger(before) || before <= 0) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "bad before", session: id }));
+            return;
+        }
+        const back = buildEgressFlowPageBefore(id, before, limit);
+        if (!back.ok) {
+            const reason = back.reason ?? "unreadable";
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: reason, reason, session: id }));
+            return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(back));
+        return;
+    }
+    const afterRaw = Number(u.searchParams.get("after") ?? "0");
+    const after = Number.isSafeInteger(afterRaw) && afterRaw > 0 ? afterRaw : 0;
+    const result = buildEgressFlowPage(id, after, limit, u.searchParams.get("end") === "1");
+    if (!result.ok) {
+        const reason = result.reason ?? "unreadable";
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: reason, reason, session: id }));
         return;
     }
     res.writeHead(200, { "content-type": "application/json" });

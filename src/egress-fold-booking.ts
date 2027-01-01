@@ -126,12 +126,21 @@ export function egressOpLogSource(session: Session): CoreMessage[] | null {
  *  recordEgressFoldDelta advances the seq. The batch's baseSeq is still the
  *  turn-start one (the fold has not booked yet) → the CAS guard passes →
  *  the stamped rids land; the carrier then books above the (now-recorded)
- *  frontier with NO skipped numbers. The pending handle stays REGISTERED
- *  with its original batch: the res-done flush (save()/finalizeStream)
- *  later hits the CAS guard (the seq moved — by this pre-flush AND the fold
- *  booking) and is refused exactly like a fold turn's deferred batch was
- *  before (#9061 self-heal: the next turn's echo re-records). The CAS is
- *  therefore the double-write guard — the batch can land exactly once.
+ *  frontier with NO skipped numbers.
+ *
+ *  #9886: after the append SUCCEEDS, the pending is flagged reqFlushed —
+ *  the batch (block batch included) has landed exactly once. The handle stays
+ *  REGISTERED (resRid + the reanchor flags must survive for save()), but the
+ *  res-done flush (save()/finalizeStream) sees reqFlushed and books ONLY the
+ *  res rows on the current view: no stale-baseSeq re-flush (which the CAS
+ *  guard would refuse → the whole turn suppressed → the reply row lost — the
+ *  #9886 failure), no double-ride of the block batch. The ops stay on the
+ *  pending (NOT drained) so a concurrent re-append is still CAS-guarded
+ *  (#9756's double-write protection is untouched). A CAS REFUSAL leaves the
+ *  flag unset: save()'s flush then re-rides the stale baseSeq, is refused,
+ *  and the turn suppresses itself exactly like before (#9756/#9061 self-heal:
+ *  the next turn's echo re-records) — the CAS remains the double-write guard:
+ *  the batch can land exactly once.
  *
  *  Target selection: the caller's per-request handle when it has one (the
  *  wire/loop/JSON lanes plumb RewriteCtx.egressPendingHandle); otherwise
@@ -164,6 +173,11 @@ export function preFlushEgressPendingForFold(args: {
     if (!store) return;
     const targets = args.handle !== undefined ? [args.handle] : listEgressPendingForSession(args.sessionId);
     for (const pending of targets) {
+        // #9886 review: already landed by an earlier fold this turn (a turn can
+        // fold more than once) — re-appending would just CAS-refuse on the stale
+        // baseSeq and log a misleading "concurrent writer" warn. The batch landed
+        // exactly once; skip it.
+        if (pending.reqFlushed) continue;
         if (pending.ops.length === 0) continue;
         try {
             appendEgressTurnBatch({
@@ -176,6 +190,16 @@ export function preFlushEgressPendingForFold(args: {
                 ledger: pending.ledger,
                 nudgeJson: pending.nudgeJson,
             });
+            // #9886: the batch landed (block batch included) — flag the pending
+            // reqFlushed so the turn's res-done flush (save()/finalizeStream)
+            // books ONLY the res rows on the current view instead of re-riding
+            // the stale baseSeq CAS (refused → the whole turn suppressed → the
+            // reply row lost). The ops stay on the pending (NOT drained) so a
+            // concurrent re-append is still CAS-guarded (#9756's double-write
+            // protection is untouched — see tests/issue9756-rid-density). The
+            // handle stays registered: save() still takes it (resRid + reanchor
+            // flags) and removes it at res-done.
+            pending.reqFlushed = true;
         } catch (err) {
             if (err instanceof EgressConcurrentWriteError) {
                 // Symmetry note: NOT wrapped in egressPlaneGateOn() (unlike the
@@ -380,7 +404,20 @@ export function bookEgressCompressFold(args: {
     // skipped; the floor stays as the defense-in-depth for the CAS-
     // refused case (a skipped number then costs density, never reuse —
     // rids are never reused, so the carrier still can't collide).
-    const inflightRidFloor = highestUsedIndex(foldDelta.state.messageRefs);
+    // #9886 (the fold is the LATER allocation — 谁先进来谁保号,后进来的领新号):
+    // a turn that streamed its first text chunk BEFORE the fold fired
+    // (mid-stream compress trigger) has already minted a speculative res rid
+    // onto the wire (mintEarlyDeferred -> EgressPendingTurn.resRid; the wire
+    // tag cites it). The carrier must clear every number an in-flight turn's
+    // wire tag already cites — re-issuing one would make that turn's save()
+    // book the row on a DIFFERENT rid than its cited tag, failing the
+    // citation invariant. The registry holds exactly the unsettled turns
+    // (takeEgressPending removes an entry once its turn settled), so the
+    // floor spans the own-turn handle AND any concurrent turn's mint.
+    const inflightRidFloor = Math.max(
+        highestUsedIndex(foldDelta.state.messageRefs),
+        ...listEgressPendingForSession(session.id).map((p) => p.resRid ?? 0),
+    );
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level
     // full-duplicate assertion has no view to inspect and is

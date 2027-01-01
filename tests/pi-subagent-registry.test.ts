@@ -1,5 +1,6 @@
 import assert from "node:assert";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -274,6 +275,77 @@ async function firePiEvent(pi: FakePi, event: string, payload: unknown, ctx: unk
         await handler(payload, ctx);
     }
 }
+
+test("#9882: pi compression channel — an advertising manifest makes pi register nothing locally; legacy (no advertisement) registers the manifest toolset", async () => {
+    // The channel probe (fetchManifestHeaders + manifestAdvertisesChannel) decides
+    // whether pi delegates the ACP toolset to the proxy. On the channel verdict pi
+    // must register NOTHING locally (the wire injector serves the tools — a local copy
+    // would be a dead duplicate); on legacy it registers the manifest toolset. Mirrors
+    // the opencode/dsh channel tests; pi's probe lives in registerTools (pi.ts).
+    let advertise = true;
+    const server = http.createServer((req, res) => {
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/__bili/plugin/manifest") {
+            const body: Record<string, unknown> = {
+                version: "0.1.219",
+                tools: { anthropic: [{ name: "compress", description: "fold context", input_schema: { type: "object", properties: {} } }] },
+            };
+            if (advertise) body.headers = { compression: "x-bili-plugin-compression" };
+            res.end(JSON.stringify(body));
+            return;
+        }
+        // Any other proxy call (identity register, etc.) — answer 200 so nothing hangs.
+        res.statusCode = 200;
+        res.end("{}");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const prevProxy = process.env.BILLION_CONTEXT_PROXY;
+    const prevKnob = process.env.BILI_PLUGIN_COMPRESSION_PROXY;
+    const prevKill = process.env.BILLION_CONTEXT_PLUGIN;
+    process.env.BILLION_CONTEXT_PROXY = origin;
+    process.env.BILI_PLUGIN_COMPRESSION_PROXY = "1";
+    delete process.env.BILLION_CONTEXT_PLUGIN;
+
+    const fireRegistration = async (sid: string): Promise<number> => {
+        let registerCalls = 0;
+        const events = new Map<string, FakePiHandler[]>();
+        const pi: FakePi = {
+            events,
+            on: (event, handler) => { const list = events.get(event); if (list) list.push(handler); else events.set(event, [handler]); },
+            registerTool: () => { registerCalls += 1; },
+            registerCommand: () => {},
+            registerProvider: () => {},
+        };
+        createBiliPlugin("pi")(pi as never);
+        // before_agent_start awaits registerTools (pi.ts) — the manifest probe + the
+        // register/skip decision all happen inside this await.
+        await firePiEvent(pi, "before_agent_start", { type: "before_agent_start" }, {
+            sessionManager: { getSessionId: () => sid },
+            // api !== "anthropic-messages" keeps useFullAnthropicRequests a no-op; the
+            // non-/bili/ baseUrl + BILLION_CONTEXT_PROXY make proxyBaseForCtx resolve to the mock.
+            model: { api: "openai", baseUrl: "https://api.example.com/v1" },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return registerCalls;
+    };
+
+    try {
+        const channelCalls = await fireRegistration(uniqueSid());
+        assert.equal(channelCalls, 0, "channel mode: the proxy serves the ACP toolset — pi registers nothing locally");
+
+        advertise = false;
+        const legacyCalls = await fireRegistration(uniqueSid());
+        assert.equal(legacyCalls, 1, "legacy mode (no channel advertisement): pi registers the manifest toolset locally");
+    } finally {
+        if (prevProxy === undefined) delete process.env.BILLION_CONTEXT_PROXY; else process.env.BILLION_CONTEXT_PROXY = prevProxy;
+        if (prevKnob === undefined) delete process.env.BILI_PLUGIN_COMPRESSION_PROXY; else process.env.BILI_PLUGIN_COMPRESSION_PROXY = prevKnob;
+        if (prevKill === undefined) delete process.env.BILLION_CONTEXT_PLUGIN; else process.env.BILLION_CONTEXT_PLUGIN = prevKill;
+        server.closeAllConnections?.();
+        void server.close();
+    }
+});
 
 test("#2185: factory wiring — session_start self-registers, session_shutdown disposes", async () => {
     const prevProxy = process.env.BILLION_CONTEXT_PROXY;
