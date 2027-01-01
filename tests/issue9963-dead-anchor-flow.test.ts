@@ -39,7 +39,7 @@ import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
 import { planEgressTurn } from "../src/server/egress-turn-planner.ts";
 import { egressOpLogSource } from "../src/plugin.ts";
-import { ingressEgressRows } from "../src/server/egress-lane-io.ts";
+import { ingressEgressRows, resolveEgressAuthority, egressSwapConsume } from "../src/server/egress-lane-io.ts";
 import { bookEgressCompressFold } from "../src/egress-fold-booking.ts";
 import {
     assembleIncrementalView,
@@ -153,6 +153,9 @@ function setupFolded(): { st: EgressOpLogStore; sid: string; session: Session; c
     const session = {
         id: sid,
         metadata: { egressAuthority: true },
+        meta: {},
+        createdAt: 1_000,
+        lastSeen: 1_000,
         state: turnState,
         stats: { lastInputTokensSource: "usage", lastInputTokens: 800 },
         blockContents: new Map(),
@@ -251,7 +254,7 @@ test("#9963 positive: the dead anchor is served from the ledger's CURRENT view �
 });
 
 test("#9963 positive: the client's tail — never booked, unknown to the server — enters as NEW inbound rows after the served view", { timeout: 60_000 }, () => {
-    const { st, sid } = setupFolded();
+    const { st, sid, session } = setupFolded();
     const v = assembleIncrementalView({
         hit: deadAnchorTailHit(2, "u-new-after-the-fold-marker"),
         st,
@@ -265,6 +268,14 @@ test("#9963 positive: the client's tail — never booked, unknown to the server 
     assert.ok(last !== undefined);
     assert.equal(last.role, "user", "the client's tail is the newest inbound message");
     assert.ok(JSON.stringify(last).includes("u-new-after-the-fold-marker"), "the tail's content is preserved verbatim");
+    // The lane seam this core goes through next: the armed authority swap.
+    // Every seed row is a live ledger row, so the pairing is clean (no #9607
+    // misaligned reject) and the kernel eats exactly the tail.
+    const auth = resolveEgressAuthority({ session, st, sessionId: sid, core: v.core, log: () => {}, armed: true });
+    assert.ok(auth.swappedCore !== null, "the assembled core passes the authority probe — no misaligned reject");
+    const swap = egressSwapConsume({ swappedCore: auth.swappedCore!, tailFrom: auth.tailFrom, incrActive: true, incrSeedCount: v.seedCount, msgs: v.core });
+    assert.equal(swap.egTailFrom, v.seedCount, "the kernel pass starts exactly where the seed ends");
+    assert.equal(v.core.length - swap.egTailFrom, 1, "one tail message rides to the kernel");
 });
 
 test("#9963 positive: fires regardless of the issued anchor — equal to the dead rid, and undefined (pre-fix session)", { timeout: 60_000 }, () => {

@@ -1254,7 +1254,6 @@ export function readLastAnchorRid(sessionId: string): number | undefined {
     }
 }
 
-
 export function assembleIncrementalView(opts: {
     readonly hit: IncrProbeHit;
     readonly st: EgressOpLogStore;
