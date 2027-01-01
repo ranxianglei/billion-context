@@ -563,6 +563,25 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 const total = tagFilter.stats().dropCount;
                 if (total > 1) loggerLog("warn", `[tag-echo] stripped ${total} occurrence(s) total in this response`);
             };
+            // #10026: a same-round re-fetch replaces a dead attempt. When that
+            // dead attempt already put the response start framing on the
+            // client wire, the retry must not mint a second `response.created`
+            // for one logical turn (mirrors adapter-anthropic's
+            // messageStartForwarded), and its upstream output_index restarts
+            // at 0 — lift every distinct index onto the running cursor so the
+            // retried item lifecycle frames never collide with slots already
+            // sent on this turn. Round >= 2 framing is already suppressed by
+            // the firstRoundOnly gate.
+            const rewinding = round === 1 && createdForwarded;
+            const retryIndexMap = new Map<number, number>();
+            const retryIndexFor = (upstreamIndex: number): number => {
+                let index = retryIndexMap.get(upstreamIndex);
+                if (index === undefined) {
+                    index = outputIndex++;
+                    retryIndexMap.set(upstreamIndex, index);
+                }
+                return index;
+            };
             for await (const eventStr of iterSseEvents(upstream)) {
                 const explicitType = extractEventType(eventStr);
                 const dataLine = extractDataLine(eventStr);
@@ -581,9 +600,12 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                 if (!type) continue;
                 if (type.startsWith("response.reasoning")) sawReasoning = true;
                 const rawBuf = Buffer.from(eventStr + "\n\n", "utf8");
-                if (round === 1 && typeof obj.output_index === "number") {
+                if (!rewinding && round === 1 && typeof obj.output_index === "number") {
                     outputIndex = Math.max(outputIndex, obj.output_index + 1);
                 }
+                const rewindIndex = rewinding && typeof obj.output_index === "number" ? retryIndexFor(obj.output_index) : undefined;
+                const rewindObj = rewindIndex === undefined ? obj : { ...obj, output_index: rewindIndex };
+                const rewindBuf = rewindIndex === undefined ? rawBuf : rebuildResponsesEvent(type, rewindObj);
 
                 if (type === "response.created" || type === "response.in_progress") {
                     if (type === "response.created") {
@@ -594,7 +616,8 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         }
                         if (round === 1) createdForwarded = true;
                     }
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                    if (rewinding) continue;
+                    yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 } else if (type === "response.output_item.added") {
                     const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
@@ -614,10 +637,10 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             if (fcName.length === 0) {
                                 namelessFc.set(typeof item.id === "string" ? item.id : "", { callId: typeof item.call_id === "string" ? item.call_id : "", argsLen: 0, frags: 1 });
                             }
-                            yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                            yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: false } as ParsedStreamEvent;
                         }
                     } else if (item?.type === "custom_tool_call") {
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: false } as ParsedStreamEvent;
                     } else if (item?.type === "message" && round > 1 && !suppressTextLifecycle) {
                         const origId = typeof item.id === "string" ? item.id : "";
                         const mapped = { id: `${PROXY_MESSAGE_ID_PREFIX}${round}-${hashId(origId || String(outputIndex))}`, index: outputIndex++ };
@@ -631,7 +654,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // #9484: shape machine gated — disarmed ⇒ exact-grammar
                         // channels only (marker lines / bili artifacts), streaming parity.
                         const stripArmed = tagEchoStripArmed();
-                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(rewindObj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rewindBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (
@@ -646,22 +669,22 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // #9484: shape machine gated — disarmed ⇒ exact-grammar
                         // channels only (marker lines / bili artifacts), streaming parity.
                         const stripArmed = tagEchoStripArmed();
-                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(rewindObj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rewindBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.output_text.delta") {
                     const delta = typeof obj.delta === "string" ? obj.delta : "";
                     if (delta.length > 0) {
                         const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
-                        const outputIndex = typeof obj.output_index === "number" ? obj.output_index : 0;
+                        const frameIndex = rewindIndex ?? (typeof obj.output_index === "number" ? obj.output_index : 0);
                         const mapped = remapped.get(itemId);
-                        lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: mapped ? mapped.index : outputIndex, contentIndex: obj.content_index };
+                        lastTextRef = { itemId: mapped ? mapped.id : itemId, outputIndex: mapped ? mapped.index : frameIndex, contentIndex: obj.content_index };
                         const clean = tagFilter.push(delta);
                         if (clean.length > 0) {
                             if (mapped) {
-                                yield { kind: "text", delta: clean, raw: rewriteRefEvent(type, { ...obj, delta: clean }, mapped) } as ParsedStreamEvent;
+                                yield { kind: "text", delta: clean, raw: rewriteRefEvent(type, { ...rewindObj, delta: clean }, mapped) } as ParsedStreamEvent;
                             } else if (round === 1) {
-                                const raw = clean === delta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: clean });
+                                const raw = clean === delta ? rewindBuf : rebuildResponsesEvent(type, { ...rewindObj, delta: clean });
                                 yield { kind: "text", delta: clean, raw } as ParsedStreamEvent;
                             } else {
                                 yield { kind: "text", delta: clean } as ParsedStreamEvent;
@@ -679,7 +702,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     else {
                         const nf = namelessFc.get(itemId);
                         if (nf) { nf.argsLen += delta.length; nf.frags++; }
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: false } as ParsedStreamEvent;
                     }
                 } else if (type === "response.function_call_arguments.done") {
                     const itemId = typeof obj.item_id === "string" ? obj.item_id : "";
@@ -689,11 +712,11 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                     else {
                         const nf = namelessFc.get(itemId);
                         if (nf && args) { nf.argsLen = args.length; nf.frags++; }
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: false } as ParsedStreamEvent;
                     }
                 } else if (type === "response.custom_tool_call_input.delta" || type === "response.custom_tool_call_input.done") {
                     // #1864: forward every round like the function_call_arguments siblings (the catch-all drops them in re-request rounds).
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                    yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: false } as ParsedStreamEvent;
                 } else if (type === "response.output_item.done") {
                     const item = obj.item as Record<string, unknown> | undefined;
                     if (item?.type === "function_call") {
@@ -739,7 +762,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 nf.frags++;
                                 namelessFc.set(itemId, nf);
                             }
-                            yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                            yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: false } as ParsedStreamEvent;
                             toolCallsEmitted++;
                             yield {
                                 kind: "tool_call",
@@ -750,7 +773,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             } as ParsedStreamEvent;
                         }
                     } else if (item?.type === "custom_tool_call") {
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: false } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: false } as ParsedStreamEvent;
                         // #1862: a completed custom tool call IS executable output — count it
                         // like function_call so the degenerate-retry gate (calls.length === 0)
                         // does not treat a reasoning+custom-tool turn as an empty turn and
@@ -775,7 +798,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                             // #9484: shape machine gated — disarmed ⇒ exact-grammar
                             // channels only (marker lines / bili artifacts), streaming parity.
                             const stripArmed = tagEchoStripArmed();
-                            const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                            const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(rewindObj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rewindBuf;
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
                     } else if (item?.type !== "message" || !suppressTextLifecycle) {
@@ -786,7 +809,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         // #9484: shape machine gated — disarmed ⇒ exact-grammar
                         // channels only (marker lines / bili artifacts), streaming parity.
                         const stripArmed = tagEchoStripArmed();
-                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(obj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rawBuf;
+                        const chunk = ((stripArmed && (containsRenderTagText(eventStr) || containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr) || (absorbArmedLocal && containsToolCallEmissionText(eventStr)))) || (!stripArmed && (containsMarkerLineText(eventStr) || containsBiliInternalText(eventStr)))) ? rebuildResponsesEvent(type, stripResponsesText(rewindObj, absorbArmedLocal, shippedRequestText, !stripArmed)) : rewindBuf;
                         yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else if (type === "response.completed") {
@@ -842,7 +865,7 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                                 filter: createIdentityStreamFilter(),
                                 ref: {
                                     itemId: typeof obj.item_id === "string" ? obj.item_id : "",
-                                    outputIndex: typeof obj.output_index === "number" ? obj.output_index : 0,
+                                    outputIndex: rewindIndex ?? (typeof obj.output_index === "number" ? obj.output_index : 0),
                                     summaryIndex: typeof obj.summary_index === "number" ? obj.summary_index : 0,
                                 },
                             };
@@ -850,17 +873,17 @@ export function createResponsesAdapter(textProtocol?: boolean, projection?: Resp
                         }
                         const clean = entry.filter.push(rsDelta);
                         if (clean.length > 0) {
-                            const chunk = clean === rsDelta ? rawBuf : rebuildResponsesEvent(type, { ...obj, delta: clean });
+                            const chunk = clean === rsDelta ? rewindBuf : rebuildResponsesEvent(type, { ...rewindObj, delta: clean });
                             yield { kind: "meta", chunk, firstRoundOnly: true } as ParsedStreamEvent;
                         }
                     } else {
                         // Unified ACP invariant: non-delta reasoning-summary
                         // events (.done with whole text) are thinking channel —
                         // byte-verbatim, no strip pass.
-                        yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                        yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: true } as ParsedStreamEvent;
                     }
                 } else {
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                    yield { kind: "meta", chunk: rewindBuf, firstRoundOnly: true } as ParsedStreamEvent;
                 }
             }
             if (!terminalKind) {
