@@ -1691,6 +1691,7 @@ export function createTagEchoFilter(onDrop?: (snippet: string, duringDrain?: boo
                 const chunk = held;
                 held = "";
                 const r = process(chunk);
+                if (r.length > 0) lastEmitted = r[r.length - 1];
                 outputChars += r.length;
                 return r;
             }
