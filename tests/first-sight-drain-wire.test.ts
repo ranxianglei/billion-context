@@ -13,6 +13,8 @@ import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { _resetSessionsForTest } from "../src/session.ts";
+import { clientReplyFromProxy } from "./helpers/egress-echo.ts";
 
 // #2326: a pre-inflated history handed to bili (dsh plugin hand-off, CLI
 // resume, rollout adoption) is a first-sight mass. The nudge decision for a
@@ -93,6 +95,7 @@ async function startRig(): Promise<Rig> {
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
+    _resetSessionsForTest();
     _setStoreForTest(new SessionStore({ enabled: true }));
     setRegistryForTest({});
     const proxy = await startServer({
@@ -132,14 +135,25 @@ function url(rig: Rig): string {
     return `http://127.0.0.1:${rig.proxyPort}/bili/http://127.0.0.1:${rig.upstreamPort}/v1/messages`;
 }
 
-async function post(rig: Rig, session: string, messages: Array<{ role: string; content: string }>): Promise<void> {
+async function post(rig: Rig, session: string, messages: Array<{ role: string; content: string }>): Promise<string | null> {
     const r = await fetch(url(rig), {
         method: "POST",
         headers: { "content-type": "application/json", "x-acp-session": session },
         body: JSON.stringify({ model: MODEL, max_tokens: 1024, stream: true, messages }),
     });
     assert.equal(r.status, 200);
-    await r.text();
+    const raw = await r.text();
+    const reply = clientReplyFromProxy("anthropic", raw, true) as { content?: Array<{ thinking?: string; text?: string }> } | null;
+    for (const c of reply?.content ?? []) {
+        const m = /<bili-anchor rid="(\d+)"><\/bili-anchor>/.exec(c.thinking ?? c.text ?? "");
+        if (m) return `<bili-anchor rid="${m[1]}"></bili-anchor>`;
+    }
+    return null;
+}
+// Echo the proxy-stamped reply as the next turn's assistant message so the
+// incremental probe anchors on the booked reply (#9633 retired the full resend).
+function echoed(anchor: string | null): Array<{ role: string; content: string }> {
+    return [{ role: "assistant", content: anchor ? `ok ${anchor}` : "ok" }];
 }
 
 const DRAIN = "First-sight digestion";
@@ -162,13 +176,13 @@ test("wire: first-sight mass → batched-drain note forwarded, staged note suppr
         // r1: the whole backlog arrives (dsh hand-off shape). A brand-new
         // session sizes on 0 — no nudge yet; the fake upstream reports the
         // real input size in the SSE usage.
-        await post(rig, "fs-drain-1", bigConversation());
+        const a1 = await post(rig, "fs-drain-1", bigConversation());
         assert.ok(!rig.forwards[0]!.includes(NUDGE_HINT), "no nudge before any usage report");
 
         // r2: same full history resent, usage now usage-grade 95K/120K = 79%
         // (pressure band, below EMERGENCY), pending ~60K over the 50K cap,
         // fresh nudge state → band nudge + ' [first-sight mass]'.
-        await post(rig, "fs-drain-1", bigConversation());
+        await post(rig, "fs-drain-1", [...bigConversation(), ...echoed(a1)]);
         const fwd = rig.forwards[rig.forwards.length - 1]!;
         assert.ok(fwd.includes(NUDGE_HINT), "nudge fired on the usage report");
         assert.ok(fwd.includes(DRAIN), "batched-drain note rides the first-sight nudge");
@@ -183,15 +197,15 @@ test("wire: steady-state nudge (no first-sight marker) → legacy guidance, no d
     const rig = await startRig();
     try {
         // r1: backlog lands; r2: first-sight nudge (marker) — sets the stamp.
-        await post(rig, "fs-steady", bigConversation());
-        await post(rig, "fs-steady", bigConversation());
+        const s1 = await post(rig, "fs-steady", bigConversation());
+        const s2 = await post(rig, "fs-steady", [...bigConversation(), ...echoed(s1)]);
         assert.ok(rig.forwards[1]!.includes(DRAIN), "r2 was first-sight");
 
         // r3: same mass again, usage still pressure-band (79%) → nudge fires
         // again, but lastNudgeShownTokens > 0 and no fold re-armed it → no
         // first-sight marker → output must be the legacy shape: staged note
         // present (env set), drain note absent.
-        await post(rig, "fs-steady", bigConversation());
+        await post(rig, "fs-steady", [...bigConversation(), ...echoed(s1), ...echoed(s2)]);
         const fwd = rig.forwards[rig.forwards.length - 1]!;
         assert.ok(fwd.includes(NUDGE_HINT), "steady-state nudge still fires (pressure band)");
         assert.ok(!fwd.includes(DRAIN), "no batched-drain note outside the first-sight window");
@@ -233,8 +247,8 @@ test("wire: pressure from usage report but NO mass → nudge without the drain n
             { role: "assistant", content: "hi" },
             { role: "user", content: `Small tool result. ${"pad_x".repeat(3000)}` }, // ~6K chars, one small range
         ];
-        await post(rig, "fs-thin", small);
-        await post(rig, "fs-thin", small);
+        const t1 = await post(rig, "fs-thin", small);
+        await post(rig, "fs-thin", [...small, ...echoed(t1)]);
         const fwd = rig.forwards[rig.forwards.length - 1]!;
         if (fwd.includes(NUDGE_HINT)) {
             assert.ok(!fwd.includes(DRAIN), "no drain note when there is no mass to drain");
