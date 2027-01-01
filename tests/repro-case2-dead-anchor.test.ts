@@ -80,7 +80,7 @@ function closeStore(store: SessionStoreType, dir: string, db: Db | null): void {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* EBUSY */ }
 }
 
-test("case-2 repro: a compress fold retires the anchored res row, then the next incremental request hard-500s", async () => {
+test("case-2 repro: a compress fold retires the anchored res row, then the next incremental request re-anchors to the live view instead of hard-500ing (#9963)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "repro-case2-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -200,5 +200,46 @@ test("case-2 repro: a compress fold retires the anchored res row, then the next 
     } finally {
         closeStore(store, dir, db);
         rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
+
+test("#9963 cross-session scoping: a rid issued in session A is NOT legitimate in session B — egressFlowHasRid is session-scoped, so B hard-fails (no cross-session re-anchor)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "repro-xsession-"));
+    const store = openStore(dir);
+    let db: Db | null = null;
+    try {
+        const sidA = "xsession-A";
+        const sidB = "xsession-B";
+        const ctx = makeCtx(sidA);
+        ctx.session.metadata["egressAuthority"] = true;
+        const ustore = () => store.egressOpLogStore()!;
+
+        // Session A records a conversation -> issues rids (including res rows).
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sidA, prev: undefined, conversation: ctx.messages, systemText: "sys", nowMs: 1_000_000 }));
+        await store.writeNow(persistable(ctx, ctx.messages));
+        const resA = ustore().egressStateView(sidA).filter((r) => r.direction === "res" && typeof r.rid === "number");
+        assert.ok(resA.length > 0, "session A must have res rows");
+        const ridA = resA[resA.length - 1]!.rid as number;
+
+        // Sanity: the rid IS legitimate in session A (its birth I row is there).
+        assert.equal(ustore().egressFlowHasRid(sidA, ridA), true, "sanity: ridA is issued in session A");
+
+        // Session B cites session A's rid as its anchor. B's flow has NO birth row
+        // for ridA (the flow is session-scoped), so the anchor is illegitimate in B
+        // and must hard-fail — never a silent cross-session re-anchor (rule 0).
+        const hit = {
+            anchorRid: ridA, anchorIndex: 0, total: 1, arrayKey: "messages",
+            elementSpans: [], body: {} as never, imageProbeHit: true,
+            protocol: "anthropic", bodySystemText: "",
+        } as never;
+        let caught: unknown = null;
+        try {
+            assembleIncrementalView({ hit, st: ustore(), sessionId: sidB, log: (_l, _m) => {}, lastAnchorRid: ridA });
+        } catch (e) { caught = e; }
+        assert.ok(caught instanceof IncrementalResendError, "a cross-session rid must hard-fail in session B, got: " + String(caught));
+        // And directly: the rid is NOT legitimate in B (session-scoped flow lookup).
+        assert.equal(ustore().egressFlowHasRid(sidB, ridA), false, "ridA must not be legitimate in session B");
+    } finally {
+        closeStore(store, dir, db);
     }
 });

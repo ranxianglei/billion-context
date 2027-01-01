@@ -1381,8 +1381,10 @@ export function assembleIncrementalView(opts: {
             // #9963: the anchor is NOT a live egress_state row. Before hard-failing,
             // consult the append-only flow for legitimacy: a rid with a birth I row
             // in egress_flow WAS issued at some point (egress_state forgets it after
-            // a fold D-retires the row, but egress_flow is append-only and never
-            // physically deletes). A dead-but-legitimate anchor is re-anchored to
+            // a fold D-retires the row, but egress_flow's I rows survive every retire
+            // op — physical deletion happens only via deleteEgressOps, which empties
+            // egress_state in the same transaction). A dead-but-legitimate anchor is
+            // re-anchored to
             // the CURRENT live view — seed = the whole live view, cut after its last
             // row — instead of 500ing forever (the client keeps re-citing the dead
             // rid, so a hard fail is a permanent deadlock with no self-heal). This is
@@ -1401,11 +1403,23 @@ export function assembleIncrementalView(opts: {
                 // fail (rule 0: never a false resolution); the seed below could not
                 // rebuild anyway.
                 log("error", `[incr] anchor rid ${hit.anchorRid} is dead but the live view is empty — hard fail`);
-                throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is not a live ledger row in the egress ledger`);
+                throw new IncrementalResendError(`incremental resend: anchor rid ${hit.anchorRid} is dead but the live egress view is empty — there is no live row to re-anchor to (#9963)`);
             }
             log("warn", `[incr] anchor rid ${hit.anchorRid} is not a live ledger row but was legitimately issued (birth row in egress_flow) — re-anchoring to the current live view (last rid ${view[view.length - 1].rid}) and continuing instead of hard-failing (#9963)`);
             anchorRowIdx = view.length - 1;
             reanchored = true;
+            // #9963 review: a re-anchored anchor that sits BEHIND the last issued anchor
+            // cannot scope a #9301 reconcile retire (buildReconcileOps requires a LIVE
+            // anchor row), so rows booked after it stay live and are served beside the
+            // resent tail. That is the delivery-loss + fold compound: bounded and
+            // self-limiting (the next save() lands a fresh anchor), but it must not pass
+            // in silence — name the orphan band at error level so an operator can see it.
+            if (lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) {
+                const orphanRids = view.flatMap((r) => (typeof r.rid === "number" && r.rid > hit.anchorRid) ? [r.rid] : []);
+                if (orphanRids.length > 0) {
+                    log("error", `[incr] #9963 re-anchor: anchor rid ${hit.anchorRid} is behind the last issued anchor (${lastAnchorRid}) and ${orphanRids.length} live row(s) [${orphanRids.join(",")}] stay live beside the resent tail (a dead anchor cannot scope a #9301 retire) — if the client retry overlaps them the model may see duplicated content`);
+                }
+            }
         }
     }
     // #9076: staleness vs the last ISSUED anchor (lastAnchorRid), falling back to

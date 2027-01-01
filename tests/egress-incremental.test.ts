@@ -772,6 +772,119 @@ test("assemble: anchor rid is not a res row in the ledger -> throws IncrementalR
     );
 });
 
+// --- #9963: the dead-anchor legitimacy gate's NEGATIVE branches -----------------
+// The gate (src/server/egress-incremental.ts) re-anchors a dead-but-legitimate
+// anchor (its birth I row persists in the append-only egress_flow) but must HARD-FAIL
+// every way a rid can be illegitimate. A regression that flips the optional-method
+// shim default (?? false) to (?? true), drops the session_id filter, or drops
+// row_type = 'I' would silently accept a forged / foreign rid. These pin each
+// negative direction (AGENTS.md gate discipline: every gate ships both directions);
+// the positive direction (a dead-but-legitimate anchor re-anchors) is pinned by
+// tests/repro-case2-dead-anchor.test.ts, which also pins the cross-session scoping
+// against the real store.
+
+/** A store whose flow ledger reports an explicit issued-set for egressFlowHasRid. */
+function mockStoreWithFlow(rows: MockRow[], issued: (rid: number) => boolean): EgressOpLogStore {
+    return {
+        egressStateView: () => rows as never,
+        egressFlowHasRid: (_sid: string, rid: number) => issued(rid),
+    } as unknown as EgressOpLogStore;
+}
+
+test("assemble: #9963 — a NEVER-ISSUED (forged) anchor rid hard-fails even with a non-empty live view", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req", ),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    // The flow ledger explicitly reports rid 99 as never issued (no birth I row),
+    // while rid 2 (a live row) is issued — so only the cited anchor is illegitimate.
+    const st = mockStoreWithFlow(rows, (rid) => rid === 2);
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(99, "ghost") }, // the client cites a forged rid 99
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 99);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a forged rid (no birth row in the flow) must hard-fail — never a silent re-anchor (rule 0)",
+    );
+});
+
+test("assemble: #9963 — a dead-but-legitimate anchor with an EMPTY live view hard-fails (nothing to re-anchor to)", () => {
+    // Legitimate (the flow has a birth row for rid 2) but the live view is empty:
+    // there is no row to cut after, so a re-anchor would be a false resolution.
+    const st = mockStoreWithFlow([], (_rid) => true);
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(2, "world") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 2);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "a legitimate dead anchor with an empty live view must hard-fail (rule 0: never a false resolution)",
+    );
+});
+
+test("assemble: #9963 — a store WITHOUT egressFlowHasRid (shim) fails CLOSED on a dead anchor", () => {
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req", ),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    // mockStore implements ONLY egressStateView. The optional-method shim
+    // (st.egressFlowHasRid?.(...) ?? false) must fail closed — never silently
+    // re-anchor on a store that cannot attest legitimacy (the documented default
+    // on the EgressOpLogStore interface).
+    const st = mockStore(rows);
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(99, "ghost") },
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.throws(
+        () => assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() }),
+        IncrementalResendError,
+        "the ?? false shim default must hard-fail a dead anchor — never silently re-anchor",
+    );
+});
+
+test("assemble: #9963 — a dead-but-legitimate anchor re-anchors to a live view with NO compression carrier (generic, not fold-specific)", () => {
+    // The general case the fix must honor: the anchored row died from something
+    // OTHER than a compress fold, so the live view holds NO acp_summary carrier.
+    // Anchor legitimacy is a plain "was this rid ever issued" check against the
+    // append-only flow — nothing to do with compression. rid 5 was issued (a birth
+    // row exists in the flow) but is no longer live; the live view is just system +
+    // two content rows. The re-anchor must still succeed and seed the whole live
+    // view — proving no block ledger / coveredRanges / carrier is consulted on this
+    // path. (Pre-fix, a dead anchor hard-500ed here regardless of cause.)
+    const rows = [
+        systemRow("SYS"),
+        coreRow(1, "u1", "user", "hello", "req"),
+        coreRow(2, "a2", "assistant", "world", "res"),
+    ];
+    const st = mockStoreWithFlow(rows, (rid) => rid === 1 || rid === 2 || rid === 5);
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(5, "ghost") }, // the dead anchor rid 5
+        { role: "user", content: "third" },
+    ]);
+    const hit = hitFrom(body);
+    assert.equal(hit.anchorRid, 5);
+    const v = assembleIncrementalView({ hit, st, sessionId: "s", log: LOG() });
+    assert.ok(v !== null, "a dead-but-legitimate anchor must re-anchor on a carrier-less view, not throw");
+    const coreText = v.core.map((m) => m.text ?? "").join("\n");
+    assert.match(coreText, /hello/, "the re-anchored seed carries the live view's user row");
+    assert.match(coreText, /world/, "the re-anchored seed carries the live view's assistant row");
+});
+
 test("assemble: empty seed (anchor is the ledger's first content row) -> still assembles", () => {
     const rows = [
         systemRow("SYS"),
