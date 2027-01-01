@@ -8,6 +8,11 @@ import { getStore } from "../persist.js";
 import { recordEgressGenerationOrphanEx, updateEgressOrphanRowBytes, EgressInvariantFaultError, EgressStateCorruptError, appendEgressTurnBatch, mintEgressResTag, markEgressRecordingFault } from "../storage/egress-record.js";
 import { EgressConcurrentWriteError, EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
 import { clearEgressPending, egressPendingFrontier, hasEgressPendingRows, setEgressPendingResRid, takeEgressPending, type EgressPendingTurn } from "./egress-pending.js";
+// #9927 (#9886 residual): single in-memory rid dispenser. The speculative res
+// rid minted here is RESERVED so the frontier check (egress-state.ts) lets the
+// reply row land on it even after the fold carrier pushes the disk frontier
+// past it; the carrier booking avoids held rids (egress-fold-booking.ts).
+import { releaseEgressRid, reserveEgressRid } from "../egress-rid-dispenser.js";
 import { THREADS_REANCHOR_KEY } from "./threads-lane.js";
 import { RESPONSES_REANCHOR_KEY } from "./responses-delta-lane.js";
 import { egressPlaneGateOn } from "../knobs.js";
@@ -232,6 +237,11 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 earlyTag = tag;
                 earlyKey = key;
                 setEgressPendingResRid(egressPendingHandle, resRid);
+                // #9927: reserve the speculative res rid with the dispenser so the
+                // frontier check lets the reply row land on it at save() time even
+                // though the fold carrier (booked mid-turn) pushed the disk frontier
+                // past it. The carrier itself avoids held rids, so 13 stays ours.
+                reserveEgressRid(session.id, resRid);
                 deferredMint = true;
                 return earlyTag;
             }
@@ -555,10 +565,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                             // res row never books without its req flush — strand the
                             // turn's reply row, misaligning the next [anchor+delta]
                             // replay into a hard 500. The req half is done; book the
-                            // res half on the CURRENT view. The ledger is stable since
-                            // the early mint (the fold ran before the first text
-                            // chunk), so the speculative res rid the wire tag cites is
-                            // still the natural next allocation.
+                            // res half on the CURRENT view. NOTE: on the
+                            // text-before-compress edge the fold runs AFTER the
+                            // early mint, so the carrier has already moved the
+                            // frontier past the speculative res rid the wire tag
+                            // cites — the reservation taken at mint (#9927
+                            // reserveEgressRid) is what still lets the res row land
+                            // on that cited rid (the stamped r<earlyRid> id + the
+                            // held-rid frontier exemption), not a stable ledger.
                             deferredSettled = true;
                             if (pending.threadsReanchorClear) getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, false);
                             if (pending.responsesReanchorClear) getStore()?.setSessionExt(session.id, RESPONSES_REANCHOR_KEY, false);
@@ -678,8 +692,8 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                                     // canonical-skip (declared rid === op.rid &&
                                     // dir="res") then keeps it BYTE-IDENTICAL to
                                     // the tag already on the wire.
-                                    message: deferredFirst && key === earlyKey && earlyTag !== null && m.contentType === "text"
-                                        ? { ...m, id: base, orphan: true, text: `${earlyTag}\n${m.text ?? ""}` }
+                                    message: deferredFirst && key === earlyKey && earlyTag !== null && earlyRid !== null && m.contentType === "text"
+                                        ? { ...m, id: `r${earlyRid}`, orphan: true, text: `${earlyTag}\n${m.text ?? ""}` }
                                         : { ...m, id: base, orphan: true },
                                     nowMs,
                                     distinctGeneration: true,
@@ -794,6 +808,14 @@ export function createHandoffReply(session: Session, canSave: () => boolean = ()
                 // invisible. Log at warn so the degradation is observable; the
                 // reply path still never breaks (best-effort shadow lane).
                 loggerLog("warn", `[egress] reply capture degraded (session=${session.id}): ${err instanceof Error ? err.message : String(err)}`);
+            }
+            finally {
+                // #9927: release the speculative res rid whether the turn landed,
+                // was suppressed, or threw — a throw must not leak the reservation
+                // (takeEgressPending already removed the pending from the map, so
+                // clearEgressPending cannot release it either). Idempotent; a no-op
+                // when nothing was reserved (earlyRid stays null).
+                if (earlyRid !== null) releaseEgressRid(session.id, earlyRid);
             }
             // #8920 (early mint) safety net: if the early row was minted but the
             // loop did not adopt it — INCLUDING when the loop THREW mid-iteration

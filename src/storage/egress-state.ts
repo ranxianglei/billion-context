@@ -138,6 +138,12 @@
 import { randomInt } from "node:crypto";
 import type { SqliteDatabase } from "./driver.js";
 import { egressUsageForkCopy } from "./egress-usage.js";
+// #9927 (#9886 residual): the rid dispenser is the SINGLE source of truth for
+// "which rids are issued-but-not-yet-landed". The one-shot check below lets a
+// held rid through even when it sits below the disk frontier, so a reply whose
+// speculative res rid was already shipped on the wire (mintEarlyDeferred, #8920)
+// is not rejected after the fold carrier pushed the frontier past it.
+import { isEgressRidHeld } from "../egress-rid-dispenser.js";
 
 export class EgressStateCorruptError extends Error {
     constructor(readonly sessionId: string, readonly reason: string) {
@@ -1731,7 +1737,14 @@ export function egressAppendTurnBody(
     stampEgressWriteNonce(ops);
     const frontier = egressRowHighWater(db, sessionId);
     for (const op of ops) {
-        if (op.type === "I" && op.rid > 0 && op.rid <= frontier) {
+        // #9927: a rid the dispenser still holds is a LIVE reservation (the row
+        // is still coming — e.g. a reply whose speculative res rid was shipped on
+        // the wire before the fold carrier advanced the frontier), NOT a
+        // duplicate. Only reject a repeat of a rid that is neither held nor above
+        // the frontier. One-shot is preserved: the reservation is released once
+        // the row lands (save) or the turn is abandoned, after which this check
+        // rejects any repeat exactly as before.
+        if (op.type === "I" && op.rid > 0 && op.rid <= frontier && !isEgressRidHeld(sessionId, op.rid)) {
             throw new EgressStateCorruptError(
                 sessionId,
                 `duplicate row id ${op.rid} (msgid ${op.msgid}) — rids are one-shot; the flow has already issued up to ${frontier}`,

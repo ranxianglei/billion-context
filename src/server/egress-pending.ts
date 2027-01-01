@@ -1,6 +1,7 @@
 import type { EgressBlockLedgerInput } from "../storage/egress-block.js";
 import type { EgressOp, EgressViewRow } from "../storage/egress-state.js";
 import type { EgressOpLogStore } from "../storage/egress-record.js";
+import { releaseEgressRid } from "../egress-rid-dispenser.js";
 
 /**
  * #8970: deferred req booking — the in-memory pending registry.
@@ -107,13 +108,23 @@ export function registerEgressPending(sessionId: string, batch: EgressPendingBat
     // behind would let it reject a later legitimate resend of the same tail
     // forever.
     for (let i = list.length - 1; i >= 0; i--) {
-        if (list[i].tailKey === tailKey) { pendingByHandle.delete(list[i]); list.splice(i, 1); }
+        if (list[i].tailKey === tailKey) {
+            const stale = list[i];
+            // #9927: a stale concurrent attempt is dropped before it ever lands —
+            // give back any speculative res rid it reserved (mirror clearEgressPending).
+            if (stale.resRid !== null) releaseEgressRid(stale.sessionId, stale.resRid);
+            pendingByHandle.delete(stale); list.splice(i, 1);
+        }
     }
     list.push(turn);
     pendingByHandle.set(turn, turn);
     while (list.length > MAX_PENDING_PER_SESSION) {
         const evicted = list.shift();
-        if (evicted !== undefined) pendingByHandle.delete(evicted);
+        if (evicted !== undefined) {
+            // #9927: evicted before landing — give back its reserved rid.
+            if (evicted.resRid !== null) releaseEgressRid(evicted.sessionId, evicted.resRid);
+            pendingByHandle.delete(evicted);
+        }
     }
     return turn;
 }
@@ -193,6 +204,10 @@ export function clearEgressPending(handle: EgressPendingTurn | undefined): boole
         if (i >= 0) list.splice(i, 1);
         if (list.length === 0) pendingBySession.delete(p.sessionId);
     }
+    // #9927: this turn aborted and will never land its res row — give back its
+    // reserved rid so the reservation does not leak. Idempotent; echo re-record
+    // re-mints a fresh rid if the client re-sends.
+    if (p.resRid !== null) releaseEgressRid(p.sessionId, p.resRid);
     return true;
 }
 

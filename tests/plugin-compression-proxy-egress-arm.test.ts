@@ -348,10 +348,11 @@ test("the plugin compression channel is armed with the plane ON: server-side loo
 
 test("text-before-compress edge (#9886): the fold turn's reply row books even when the model emits text before the compress call in the same response", async () => {
     // The intermediate text streams first, so mintEarly fires on it BEFORE the
-    // fold moves the ledger. The fold's pre-flush still marks the req batch
-    // booked, and save() lands the reply on the CURRENT view — the speculative
-    // res rid the wire tag cites must stay the natural next allocation. Without
-    // the #9886 fix this turn's reply row strands and the next replay 500s.
+    // fold moves the ledger and reserves the speculative res rid (#9927). The
+    // fold's carrier floors above that reservation, and save() lands the reply
+    // ON the reserved rid — so the reply row sits exactly where the wire tag
+    // points, carrying one leading tag. Without the #9886/#9927 fix the reply
+    // strands or double-tags on a later rid.
     const h = await harness([textScript("first plain answer"), textThenCompressScript(), textScript("second plain answer")]);
     try {
         const r1 = await h.post(sizedHistory());
@@ -373,7 +374,16 @@ test("text-before-compress edge (#9886): the fold turn's reply row books even wh
             { role: "user", content: "follow-up question after the fold" },
         ]);
         assert.equal(r3.status, 200, `T3 -> ${r3.status}: ${r3.raw.slice(0, 300)}`);
-        assert.ok(h.rowsWith("second plain answer") >= 1, "the fold turn's reply row booked despite the intermediate text (#9886 edge)");
+        // #9886 / #9927: the fold turn's reply row must sit on the EXACT rid the
+        // wire tag cites (reserved at mint, carrier floors above it) carrying
+        // exactly one leading acp tag. A later rid, a stranded row, or a
+        // double-tag all fail here — this is the true regression pin.
+        const wireMatch = reply2.text.match(/dir="res"[^>]*>(m[0-9]+)</);
+        assert.ok(wireMatch, "the T2 response carries a res wire tag (#9886)");
+        const wireRid = Number(wireMatch[1].slice(1));
+        const replyRow = h.live().find((v) => v.rid === wireRid && String(v.bytes ?? "").includes("let me compress this range"));
+        assert.ok(replyRow, "the fold turn's reply row sits at the wire-cited rid (#9886)");
+        assert.equal(String(replyRow.bytes ?? "").split("<acp ").length - 1, 1, "the reply row carries exactly one leading acp tag — no double-tag (#9886)");
     } finally {
         await h.close();
     }

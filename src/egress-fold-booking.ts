@@ -20,6 +20,11 @@
  * with no import cycle.
  */
 import { type FoldDeltaResult, type CoreMessage, type CompressionState, type ProtectedRange, highestUsedIndex } from "acp-kernel";
+// #9927 (#9886 residual): held rids the dispenser still reserves (a speculative
+// reply res rid already shipped on the wire). The carrier floor must clear them
+// so the carrier never sits on a rid a reply is still owed — the reply lands on
+// its reserved rid (held, below the disk frontier) and the carrier lands above.
+import { heldEgressRids } from "./egress-rid-dispenser.js";
 import { getStore } from "./persist.js";
 import { rebuildCoreFromLog } from "./storage/egress-serve.js";
 import { appendEgressTurnBatch, EGRESS_SYSTEM_MSGID, recordEgressFoldDelta } from "./storage/egress-record.js";
@@ -389,7 +394,7 @@ export function bookEgressCompressFold(args: {
     // skipped; the floor stays as the defense-in-depth for the CAS-
     // refused case (a skipped number then costs density, never reuse —
     // rids are never reused, so the carrier still can't collide).
-    const inflightRidFloor = highestUsedIndex(foldDelta.state.messageRefs);
+    const inflightRidFloor = Math.max(highestUsedIndex(foldDelta.state.messageRefs), 0, ...heldEgressRids(session.id));
     // #9232: the booking lands the delta through the gated
     // append — the armed U-gate runs UNCHANGED; the view-level
     // full-duplicate assertion has no view to inspect and is
