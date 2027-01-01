@@ -188,11 +188,11 @@ export const WEB_CLIENT = `(function () {
     } catch (e) {}
     // #5319 (web half): resolved pack names from GET /__bili/packs — filled by
     // loadConfig(); empty until then and the picker falls back to default+lean.
-    // #5328: per-name provenance + the user-pack dir (server authority) so the
+    // #5328: per-name provenance + #9866 server-marked user ownership so the
     // panel knows which entries 新建/编辑/删除 may touch.
     let packNames = [];
     let packSources = {};
-    let packUserDir = "";
+    let packUserFlags = {};
     // #5328: indirections so the inventory refresher lives at panel scope
     // (loadConfig can call it before/after the quick-config block is built)
     // while DOM and selection handling stay where the elements exist.
@@ -204,8 +204,11 @@ export const WEB_CLIENT = `(function () {
             if (!p || !Array.isArray(p.packs)) return;
             packNames = p.packs.map((x) => String(x.name));
             packSources = {};
-            for (const x of p.packs) packSources[String(x.name)] = String(x.source || "");
-            if (p.userDir) packUserDir = String(p.userDir) + "/";
+            packUserFlags = {};
+            for (const x of p.packs) {
+                packSources[String(x.name)] = String(x.source || "");
+                packUserFlags[String(x.name)] = x.user === true;
+            }
         } catch (e) { }
         const prev = packSelEl ? packSelEl.value : "";
         // Option reconstruction never fires the change listener — restore a
@@ -5030,6 +5033,8 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         // server reported via GET /__bili/packs (userDir). Builtin/shipped
         // packs are read-only here; guidance says "override with a same-named
         // file" instead of pretending they can be edited in place.
+        // #9866: edit/delete eligibility comes from the server's explicit
+        // per-pack user ownership flag, not from parsing source paths.
         const pmRow = document.createElement("div");
         pmRow.style.cssText = "margin:4px 0 2px;display:flex;gap:8px;align-items:center;flex-wrap:wrap";
         const pmName = document.createElement("input");
@@ -5301,7 +5306,7 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
             pmStatus.style.color = isError ? "#cf222e" : "#57606a";
         }
         function selectedIsUserPack(name) {
-            return packUserDir !== "" && String(packSources[name] || "").startsWith(packUserDir);
+            return packUserFlags[name] === true;
         }
         pmNew.addEventListener("click", () => {
             editingPack = "";
