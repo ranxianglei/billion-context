@@ -56,7 +56,7 @@ function partText(v: unknown): string | undefined {
     return undefined;
 }
 
-function previewOf(messages: unknown[]): string | undefined {
+export function previewOfMessages(messages: unknown[]): string | undefined {
     if (!Array.isArray(messages) || messages.length === 0) return undefined;
     const objects = messages.filter((m): m is Record<string, unknown> => m !== null && typeof m === "object");
     const target = objects.find((m) => m.role === "user") ?? objects[0] ?? messages[0];
@@ -78,6 +78,7 @@ export function buildAnonymousProvenance(
     headers: Record<string, unknown>,
     messages: unknown[],
     remote?: string,
+    firstMsgOverride?: string,
 ): AnonymousProvenance {
     const h = headers ?? {};
     const names = Object.keys(h)
@@ -86,7 +87,7 @@ export function buildAnonymousProvenance(
         .slice(0, MAX_HEADER_NAMES);
     const ua = firstHeaderValue(h, "user-agent");
     const pluginAgent = firstHeaderValue(h, "x-bili-plugin");
-    const firstMsg = previewOf(messages);
+    const firstMsg = firstMsgOverride ?? previewOfMessages(messages);
     return {
         ...(ua !== undefined ? { ua: ua.slice(0, MAX_UA_CHARS) } : {}),
         headers: names,

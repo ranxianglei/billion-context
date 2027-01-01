@@ -52,6 +52,7 @@ import { BodyTooLargeError, isCountTokensRequest, headerValue } from "../server.
 import { BILI_HOP_HEADER } from "./context-window.js";
 import { isV1InternalPath } from "../v1internal.js";
 import { DecompressedTooLargeError, decodeRequestBody } from "../content-encoding.js";
+import { AffinityProductStream, SKETCH_MAX_DEPTH, type AffinityProducts } from "../prefix-affinity.js";
 import {
     limitsReceiveBytes as knobLimitsReceiveBytes,
     limitsDecodedBytes as knobLimitsDecodedBytes,
@@ -123,6 +124,8 @@ export class StreamSpanScanner {
     // mid-stream (slide targets + metadata pinning). Validity gating stays behind
     // result() — callers of the raw fields must tolerate a not-finished scan.
     readonly messageSpans: Array<{ start: number; end: number }> = [];
+    /** Number of duplicate top-level arrayKey occurrences that reset messageSpans (JSON.parse last-wins). */
+    arrayResets = 0;
     readonly fieldSpans = new Map<string, { start: number; end: number }>();
     private readonly stack: Frame[] = [];
 
@@ -225,7 +228,7 @@ export class StreamSpanScanner {
                     // every top-level occurrence of the array key must be an array
                     // (original throws otherwise); later occurrences reset element spans.
                     if (b !== 91) { this.fail(); return; }
-                    if (this.messagesSeen) this.messageSpans.length = 0;
+                    if (this.messagesSeen) { this.messageSpans.length = 0; this.arrayResets++; }
                     else this.messagesSeen = true;
                     this.valueStart = p;
                     this.stack.push({ kind: F_TOPARR, phase: P_AEMPTY, start: p });
@@ -758,6 +761,10 @@ class DiscardController {
     private readonly arrayKey: string;
     private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
     private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
+    /** #10031: called after each chunk's scan, BEFORE any slide, so the
+     *  affinity projection consumes each closed conversation element while its
+     *  bytes are still retained (a discarded prefix must not lose them). */
+    elementTee?: (scanner: StreamSpanScanner, read: (start: number, len: number) => Buffer | null) => void;
 
     constructor(protocol: WireProtocol) {
         this.arrayKey = incrArrayKey(protocol);
@@ -829,6 +836,7 @@ class DiscardController {
         this.starts.push(absStart);
         this.pinned.push(false);
         this.lastMs = scanner.messageSpans;
+        if (this.elementTee !== undefined) this.elementTee(scanner, (start, len) => this.readRetained(start, len));
 
         // Image latch: before activation => never activate; after => stop sliding
         // (the reserve assembler then sees every marker: slides stop the moment
@@ -1230,6 +1238,10 @@ export interface StreamedBody {
     /** The finished byte-level scan (view/anchor/image probe/top-level fields),
      *  computed inside streamReadBody so the inbound stream is traversed once. */
     readonly scan: StreamScanResult;
+    /** #10031: bounded affinity projection of the conversation array elements,
+     *  fed as each element closes — BEFORE any #8991 slide can drop its bytes,
+     *  so a discarded-prefix body yields the same products a full parse would. */
+    readonly affinity: AffinityProducts;
     materialize(): Promise<Buffer>;
     dispose(): void;
 }
@@ -1268,6 +1280,30 @@ export async function streamReadBody(
     const ctl = streamable
         ? new DiscardController(protocol)
         : null;
+
+    // #10031: affinity products accumulate per closed conversation element as
+    // the scan advances (ctl path: before each slide; non-streamable path: at
+    // EOF over the final Buffer). A duplicate arrayKey array resets the scanner
+    // spans (JSON.parse last-wins) and restarts the product stream the same way.
+    let affinityStream = new AffinityProductStream({ sketchCap: SKETCH_MAX_DEPTH });
+    let affinityCursor = 0;
+    let affinityResets = 0;
+    const drainAffinity = (sc: StreamSpanScanner, read: (start: number, len: number) => Buffer | null): void => {
+        if (sc.arrayResets !== affinityResets) {
+            affinityResets = sc.arrayResets;
+            affinityStream = new AffinityProductStream({ sketchCap: SKETCH_MAX_DEPTH });
+            affinityCursor = 0;
+        }
+        const spans = sc.messageSpans;
+        for (let i = affinityCursor; i < spans.length; i++) {
+            const sp = spans[i]!;
+            const raw = read(sp.start, sp.end - sp.start);
+            if (raw === null) throw new Error(`#10031 affinity tap: element ${i} bytes are no longer retained`);
+            affinityStream.push(JSON.parse(raw.toString("utf8")));
+        }
+        affinityCursor = spans.length;
+    };
+    if (ctl !== null) ctl.elementTee = (sc, read) => drainAffinity(sc, read);
 
     // Feed one decompressed chunk to the scanners + wire hash + artifact latch.
     const scanDec = (chunk: Buffer, absStart: number): void => {
@@ -1366,6 +1402,8 @@ export async function streamReadBody(
     }
 
     scanner.finish();
+    if (ctl === null) drainAffinity(scanner, (start, len) => finalBuf.subarray(start, Math.min(start + len, finalBuf.length)));
+    const affinity = affinityStream.finish();
     const topLevelFields = scanner.topLevelFields();
     let view = selectProbeView(scanner);
     // #9036: the probe's anchor — the LAST anchor candidate, resolved over the
@@ -1412,6 +1450,7 @@ export async function streamReadBody(
         residentBytes,
         body,
         scan,
+        affinity,
         materialize: () => body.materialize(),
         dispose,
     };

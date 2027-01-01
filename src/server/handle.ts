@@ -48,7 +48,7 @@ function onSessionResolveEvent(rawId: string, r: SessionOrderResolution): void {
     if (!r.action.startsWith("derived-")) return;
     loggerLog("warn", `[session-resolve] ${r.action}: ${rawId} -> ${r.key}${r.reason !== undefined ? ` (${r.reason})` : ""}`);
 }
-import { prefixAffinity, describeResumeMiss, type AnonymousAffinity } from "../prefix-affinity.js";
+import { prefixAffinity, computeAffinityProducts, describeResumeMiss, SKETCH_MAX_DEPTH, type AffinityProducts, type AnonymousAffinity } from "../prefix-affinity.js";
 import { buildAnonymousProvenance, type AnonymousProvenance } from "../anon-provenance.js";
 import { maybeAdoptForkBlocks, maybeAdoptResume, maybeAdoptDerivedFork } from "../fork-adoption.js";
 import { maybeAdoptLegacyForkLane } from "../legacy-fork-adopt.js";
@@ -133,6 +133,14 @@ export function withoutDshClientExtensions(parsed: unknown): unknown {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(rec)) if (!k.startsWith("dsh_")) out[k] = v;
     return out;
+}
+
+// #10031: the streamed affinity projection is only valid while the byte-level
+// scan stayed valid (scan.view !== null). A fail-closed scan (e.g. DEPTH_CAP)
+// leaves truncated products, so callers must fall back to the full parsed body.
+export function streamedAffinityProducts(streamed: StreamedBody | undefined): AffinityProducts | null {
+    if (streamed === undefined || streamed.scan.view === null) return null;
+    return streamed.affinity;
 }
 
 // #5243: warn-once per model when the live codex model table is unavailable and
@@ -2198,14 +2206,25 @@ async function handleRequest(
         // (empty / system-only) keep the explicit 400. With the egress plane
         // ON this whole lane is refused instead (owner ruling 2026-12-14,
         // gate below) — pfa-* ids cannot survive a restart under the plane.
-        // #1486: the conversation message list for hashing — extracted lazily
+        // #1486: the conversation's bounded affinity products — extracted lazily
         // once per request and shared by the anonymous resolver below and the
         // identified-session tracking / resume detection further down. Lazy on
         // purpose: an unparseable body must not be touched on paths that never
         // need it (the anonymous path keeps its exact historical behavior).
-        let affinityMessagesCache: unknown[] | null = null;
-        const affinityMessageList = (): unknown[] => {
-            if (affinityMessagesCache !== null) return affinityMessagesCache;
+        // #10031: a streamed body carries the products its pre-discard element
+        // tap computed (streamed.affinity) — no full-text re-materialization,
+        // and a discarded prefix still yields the full-body result. Only a scan
+        // that produced a probe view (view !== null) is trusted; a fail-closed
+        // scan (e.g. DEPTH_CAP) leaves truncated products and falls back to the
+        // full parsed body below.
+        let affinityProductsCache: AffinityProducts | null = null;
+        const affinityProducts = (): AffinityProducts => {
+            if (affinityProductsCache !== null) return affinityProductsCache;
+            const streamedAffinity = streamedAffinityProducts(streamed);
+            if (streamedAffinity !== null) {
+                affinityProductsCache = streamedAffinity;
+                return affinityProductsCache;
+            }
             let raw: unknown = protocol === "responses"
                 ? ((parsed as { input?: unknown }).input ?? [])
                 : protocol === "google"
@@ -2215,14 +2234,13 @@ async function handleRequest(
             // body whose message array is null when it arms on a rid-anchored
             // replay (the lane then decodes the delta tail from the ledger, not
             // the body). Resume detection still needs the REAL conversation
-            // message list, so fall back to the raw request body — which the
-            // non-streaming arm retains even on a probe hit (bodyText is only
-            // cleared when NOT deferred). A fork child replaying its parent's
-            // history is a NEW session, not an incremental resend of an
-            // established one, so its affinity list must come from the body,
-            // not the synth. Off-plane bodies carry a real array and never hit
-            // this branch.
-            if (bodyText !== undefined && (!Array.isArray(raw) || raw.length === 0)) {
+            // message list, so fall back to the raw request body — retained by
+            // both arms on a probe hit (bodyText is only cleared when NOT
+            // deferred). A fork child replaying its parent's history is a NEW
+            // session, not an incremental resend of an established one, so its
+            // affinity list must come from the body, not the synth. Off-plane
+            // bodies carry a real array and never hit this branch.
+            if ((!Array.isArray(raw) || raw.length === 0) && bodyText !== undefined) {
                 try {
                     const reparsed = JSON.parse(bodyText) as Record<string, unknown> | null;
                     if (reparsed !== null && typeof reparsed === "object") {
@@ -2230,10 +2248,10 @@ async function handleRequest(
                             : protocol === "google" ? reparsed.contents
                             : reparsed.messages;
                     }
-                } catch { /* unparseable body — leave raw non-array, cache stays [] */ }
+                } catch { /* unparseable body — leave raw non-array */ }
             }
-            affinityMessagesCache = Array.isArray(raw) ? raw : [];
-            return affinityMessagesCache;
+            affinityProductsCache = computeAffinityProducts(Array.isArray(raw) ? raw : [], { sketchCap: SKETCH_MAX_DEPTH });
+            return affinityProductsCache;
         };
         let anonAffinity: AnonymousAffinity | null = null;
         // #2879: captured on the MINT request only (see the else branch below)
@@ -2262,7 +2280,7 @@ async function handleRequest(
                     : { error: { type: "invalid_request_error", message: NO_IDENTITY_EGRESS_MESSAGE } }));
                 return;
             }
-            anonAffinity = prefixAffinity.resolve(affinityMessageList());
+            anonAffinity = prefixAffinity.resolveProducts(affinityProducts());
             if (!anonAffinity) {
                 // #6548: a single-shot server-tool-only Responses call (the
                 // pi-web-access xAI web search: string input, web_search /
@@ -2298,7 +2316,7 @@ async function handleRequest(
                 // producer exists — capture its fingerprint here or the pfa-*
                 // ledger is forever unattributable (H1/H2 could not be told
                 // apart from #2847's files). First-writer-wins downstream.
-                anonProvenance = buildAnonymousProvenance(req.headers, affinityMessageList(), req.socket?.remoteAddress);
+                anonProvenance = buildAnonymousProvenance(req.headers, [], req.socket?.remoteAddress, affinityProducts().firstMsg);
                 const provSuffix = `; ua=${JSON.stringify(anonProvenance.ua ?? "-")} plugin=${anonProvenance.pluginAgent ?? "-"} first=${JSON.stringify(anonProvenance.firstMsg ?? "-")}`;
                 const lineage = anonAffinity.lineage ? `; lineage=${anonAffinity.lineage.reason} of ${anonAffinity.lineage.parents.join(",")}` : "";
                 log("info", `[prefix-affinity] new anonymous session ${anonAffinity.sessionId} (depth=${anonAffinity.incomingDepth}, tail=${anonAffinity.tailHash.slice(0, 8)}${lineage}${provSuffix})`);
@@ -2511,7 +2529,7 @@ async function handleRequest(
             // /compact echo) intentionally does NOT update the chain: that
             // resume degrades to today's fresh-start behavior rather than
             // risking a side-request clobber.
-            const fp = prefixAffinity.chainFingerprint(affinityMessageList());
+            const fp = prefixAffinity.chainFingerprintProducts(affinityProducts());
             if (fp) {
                 const tracked = prefixAffinity.peekChain(sessionId);
                 // #2791: a pre-upgrade (raw-hash) entry is always
@@ -2759,10 +2777,10 @@ async function handleRequest(
                 }
             }
             if (!resume) {
-                const affinityList = affinityMessageList();
+                const affinity = affinityProducts();
                 const matched = derivedParent !== undefined
-                    ? prefixAffinity.findResumeParentWithin(derivedParent, affinityList, sessionId)
-                    : prefixAffinity.findResumeParent(affinityList, sessionId);
+                    ? prefixAffinity.findResumeParentWithinProducts(derivedParent, affinity, sessionId)
+                    : prefixAffinity.findResumeParentProducts(affinity, sessionId);
                 if (matched) {
                     resume = { sessionId: matched.sessionId, sharedDepth: matched.sharedDepth, via: `${matched.sharedDepth} msg(s) byte-exact prefix` };
                 } else {
@@ -2771,8 +2789,8 @@ async function handleRequest(
                     // different fixes, so name the closest near-miss.
                     // Diagnostics only: matching above is untouched.
                     const miss = derivedParent !== undefined
-                        ? prefixAffinity.diagnoseResumeMiss(affinityList, sessionId, derivedParent)
-                        : prefixAffinity.diagnoseResumeMiss(affinityList, sessionId);
+                        ? prefixAffinity.diagnoseResumeMissProducts(affinity, sessionId, derivedParent)
+                        : prefixAffinity.diagnoseResumeMissProducts(affinity, sessionId);
                     log(miss.best !== undefined ? "info" : "debug", `[${sessionId}] [resume-inheritance] miss: ${describeResumeMiss(miss)} (#4264)`);
                     // #5608: a miss starts FRESH state, so the first replay renders
                     // tags with new ref numbers, minted "now" times (or no times),
@@ -4423,7 +4441,7 @@ async function handleRequest(
                     // retries.
                     bodyBuffer = Buffer.alloc(0);
                     parsed = null;
-                    affinityMessagesCache = null;
+                    affinityProductsCache = null;
                     runPreparedPipeline = undefined;
                 };
                 try {
