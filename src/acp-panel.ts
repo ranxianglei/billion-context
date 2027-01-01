@@ -97,7 +97,7 @@ function messageText(content: unknown): string | undefined {
     return undefined;
 }
 
-export interface StripPanelOptions {
+interface StripPanelOptions {
     // #9941: the latest user turn is live input, not echoed history — never
     // splice it whole (the #5812 fail-open posture extended to the panel
     // class). History panels keep stripping.
