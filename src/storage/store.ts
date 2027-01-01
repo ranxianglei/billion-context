@@ -33,6 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
+    egressFlowCarriersAfter,
     egressFlowFoldWitness,
     egressStateRead,
     egressStateRowByRid,
@@ -3273,20 +3274,33 @@ export class UnifiedStore {
             visited.add(current);
             const witness = egressFlowFoldWitness(this.db, sessionId, current);
             if (witness === null) return null;
-            const blockId = witness.carrierMsgid.slice("acp_summary_".length);
-            const block = this.egressBlockView(sessionId).get(blockId);
-            if (block === undefined) return null;
-            const coveredRanges = block.coveredRanges ?? [];
-            const covered = coveredRanges.some((r) => current >= r.start && current <= r.end)
-                || block.effectiveMessageIds?.includes(`r${current}`) === true
-                || (witness.birthMsgid !== "" && block.effectiveMessageIds?.includes(witness.birthMsgid) === true);
-            if (!covered) return null;
-            const live = this.db
-                .prepare("SELECT rid FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY pos DESC LIMIT 1")
-                .get(sessionId, witness.carrierMsgid) as { rid?: number } | undefined;
-            if (typeof live?.rid === "number" && live.rid >= 1) return live.rid;
-            // The carrier row itself is not live — a LATER fold retired it.
-            current = witness.carrierRid;
+            const blocks = this.egressBlockView(sessionId);
+            // A single fold turn can create several blocks (multi-range fold):
+            // the carriers after the D run are a short RUN. Pick the carrier
+            // whose block DECLARES coverage of the rid — the only authoritative
+            // binding; "the first carrier after the D op" would mis-pair a
+            // multi-block fold.
+            const carriers = egressFlowCarriersAfter(this.db, sessionId, witness.retireSeq);
+            let next: number | null = null;
+            for (const c of carriers) {
+                const block = blocks.get(c.carrierMsgid.slice("acp_summary_".length));
+                if (block === undefined) continue;
+                const coveredRanges = block.coveredRanges ?? [];
+                const covered = coveredRanges.some((r) => current >= r.start && current <= r.end)
+                    || block.effectiveMessageIds?.includes(`r${current}`) === true
+                    || (witness.birthMsgid !== "" && block.effectiveMessageIds?.includes(witness.birthMsgid) === true);
+                if (!covered) continue;
+                const live = this.db
+                    .prepare("SELECT rid FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY pos DESC LIMIT 1")
+                    .get(sessionId, c.carrierMsgid) as { rid?: number } | undefined;
+                if (typeof live?.rid === "number" && live.rid >= 1) return live.rid;
+                // The carrier row itself is not live — a LATER fold retired it:
+                // continue the walk from the carrier's own birth rid.
+                next = c.carrierRid;
+                break;
+            }
+            if (next === null) return null;
+            current = next;
         }
         return null;
     }

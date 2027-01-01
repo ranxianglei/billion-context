@@ -1551,7 +1551,7 @@ export function egressFlowFoldWitness(
     db: SqliteDatabase,
     sessionId: string,
     rid: number,
-): { carrierMsgid: string; carrierRid: number; birthMsgid: string } | null {
+): { retireSeq: number; birthMsgid: string } | null {
     if (!Number.isSafeInteger(rid) || rid < 1) return null;
     const birth = db
         .prepare("SELECT op_seq, msgid FROM egress_flow WHERE session_id = ? AND rid = ? AND row_type = 'I' ORDER BY op_seq ASC LIMIT 1")
@@ -1571,21 +1571,43 @@ export function egressFlowFoldWitness(
             // through to null (loud upstream), never a guess.
             continue;
         }
-        if (typeof range.start === "number" && typeof range.end === "number" && rid >= range.start && rid <= range.end) {
+        // The D payload is the run's ENDPOINTS and they are NOT always
+        // ascending: a fold whose elements came out [11,10] books
+        // {"start":11,"end":10}. Run membership is the closed interval after
+        // normalizing the two ends.
+        if (typeof range.start === "number" && typeof range.end === "number"
+            && rid >= Math.min(range.start, range.end) && rid <= Math.max(range.start, range.end)) {
             retireSeq = d.op_seq;
             break;
         }
     }
     if (retireSeq < 0) return null;
-    const carrier = db
-        .prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND op_seq > ? AND msgid LIKE 'acp_summary_%' ORDER BY op_seq ASC LIMIT 1")
-        .get(sessionId, retireSeq) as { rid: number | null; msgid: string } | undefined;
-    if (!carrier || typeof carrier.rid !== "number" || carrier.rid < 1 || typeof carrier.msgid !== "string") return null;
     return {
-        carrierMsgid: carrier.msgid,
-        carrierRid: carrier.rid,
+        retireSeq,
         birthMsgid: typeof birth.msgid === "string" ? birth.msgid : "",
     };
+}
+
+/** #9963 (治本): the carrier I rows booked after a flow position, in op order.
+ *  ONE turn can create MORE than one block (a multi-range fold), so the
+ *  replacements for one retirement are a short run, not a single row — the
+ *  caller picks the one whose block DECLARES coverage of the rid (the only
+ *  authoritative binding), never "the first carrier after the D op". */
+export function egressFlowCarriersAfter(
+    db: SqliteDatabase,
+    sessionId: string,
+    afterOpSeq: number,
+): Array<{ carrierRid: number; carrierMsgid: string }> {
+    const rows = db
+        .prepare("SELECT rid, msgid FROM egress_flow WHERE session_id = ? AND row_type = 'I' AND op_seq > ? AND msgid LIKE 'acp_summary_%' ORDER BY op_seq ASC")
+        .all(sessionId, afterOpSeq) as unknown as Array<{ rid: number | null; msgid: string }>;
+    const out: Array<{ carrierRid: number; carrierMsgid: string }> = [];
+    for (const r of rows) {
+        if (typeof r.rid === "number" && r.rid >= 1 && typeof r.msgid === "string") {
+            out.push({ carrierRid: r.rid, carrierMsgid: r.msgid });
+        }
+    }
+    return out;
 }
 
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).

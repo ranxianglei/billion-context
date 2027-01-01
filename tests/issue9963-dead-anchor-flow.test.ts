@@ -97,7 +97,28 @@ function buildMsgs(): Array<Record<string, unknown>> {
  *  fold + booking — the fold retires rid1..rid5 (including rid 2, a res row
  *  whose flow msgid column is empty: the issue's rid-254 shape) and books the
  *  live carrier acp_summary_b1. */
-function setupFolded(): { st: EgressOpLogStore; sid: string } {
+function doFold(
+    st: EgressOpLogStore,
+    sid: string,
+    session: Session,
+    config: unknown,
+    ranges: Array<{ startRef: string; endRef: string; summary: string }>,
+): void {
+    const foldSrc = egressOpLogSource(session);
+    assert.ok(foldSrc && foldSrc.length > 0, "foldSrc extracted through the real egressOpLogSource");
+    const res = kernel.applyCompression({
+        messages: foldSrc as never,
+        state: session.state,
+        config: config as never,
+        ranges: ranges as never,
+        fold: { view: foldSrc as never, config: config as never },
+    });
+    assert.ok((res.result.blocksCreated ?? 0) > 0, "the fold created a block");
+    session.state = res.state;
+    bookEgressCompressFold({ session, foldSrc, fold: res.fold, receiptText: "folded receipt " });
+}
+
+function setupFolded(): { st: EgressOpLogStore; sid: string; session: Session; config: unknown } {
     const st = openStore();
     const sid = "s-9963-flow-" + ++storeSeq;
     const SYSTEM = "SYS-9963";
@@ -124,18 +145,9 @@ function setupFolded(): { st: EgressOpLogStore; sid: string } {
         stats: { lastInputTokensSource: "usage", lastInputTokens: 800 },
         blockContents: new Map(),
     } as unknown as Session;
-    const foldSrc = egressOpLogSource(session);
-    assert.ok(foldSrc && foldSrc.length > 0, "foldSrc extracted through the real egressOpLogSource");
-    const res = kernel.applyCompression({
-        messages: foldSrc as never,
-        state: turnState,
-        config,
-        ranges: [{ startRef: "m00001", endRef: "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) }],
-        fold: { view: foldSrc as never, config },
-    });
-    assert.ok((res.result.blocksCreated ?? 0) > 0, "the fold created a block");
-    session.state = res.state;
-    bookEgressCompressFold({ session, foldSrc, fold: res.fold, receiptText: "folded receipt " });
+    doFold(st, sid, session, config, [
+        { startRef: "m00001", endRef: "m00005", summary: "Folded summary of the early exchange: " + "S".repeat(120) },
+    ]);
 
     // The wedge precondition: rid 2 (a res row the client last received) is
     // RETIRED, the carrier acp_summary_b1 is LIVE.
@@ -147,7 +159,7 @@ function setupFolded(): { st: EgressOpLogStore; sid: string } {
     // the #8716 rid→msgid channel cannot resolve it — the flow's own I/D rows
     // must carry the resolution.
     assert.equal(st.egressFlowMsgidByRid?.(sid, 2) ?? null, null, "the retired res row carries no usable msgid (the #8716 channel is blind here)");
-    return { st, sid };
+    return { st, sid, session, config };
 }
 
 /** The probe hit shape of tests/egress-9301-reconcile.test.ts: the client
@@ -188,6 +200,73 @@ function deadAnchorTailHit(anchorRid: number, tailText: string) {
         protocol: "openai", bodySystemText: "",
     } as never;
 }
+
+const refOf = (rid: number): string => "m" + String(rid).padStart(5, "0");
+
+test("#9963 multi-block fold: a later block's carrier is never mis-paired with an earlier retirement", { timeout: 60_000 }, () => {
+    const { st, sid, session, config } = setupFolded();
+    const b1 = st.egressStateView(sid).find((r) => r.msgid === "acp_summary_b1");
+    assert.ok(b1 && typeof b1.rid === "number");
+    // A second, TWO-range fold (one turn, two carriers) after the first one.
+    const live = st.egressStateView(sid).map((r) => r.rid).filter((rid): rid is number => typeof rid === "number");
+    const r6 = live.includes(6) ? 6 : live[0]!;
+    const r7 = r6 + 1;
+    const r8 = r6 + 2;
+    const r9 = r6 + 3;
+    doFold(st, sid, session, config, [
+        { startRef: refOf(r6), endRef: refOf(r7), summary: "second fold left " + "T".repeat(120) },
+        { startRef: refOf(r8), endRef: refOf(r9), summary: "second fold right " + "U".repeat(120) },
+    ]);
+    // rid 2 was retired by the FIRST fold: its carrier is b1, not one of the
+    // second fold's two carriers (the "first carrier after the D op" bug).
+    assert.equal(st.egressFoldCarrierByRetiredRid?.(sid, 2), b1.rid, "the first fold's carrier still owns rid 2");
+    // The second fold's own rid resolves to one of its carriers.
+    for (const rid of [r6, r7, r8, r9]) {
+        assert.notEqual(st.egressFoldCarrierByRetiredRid?.(sid, rid), null, "second-fold rid " + rid + " resolves");
+    }
+});
+
+test("#9963 re-fold: a next fold that does NOT declare the retired carrier is never guessed — the loud fault stands", { timeout: 60_000 }, () => {
+    const { st, sid, session, config } = setupFolded();
+    const b1 = st.egressStateView(sid).find((r) => r.msgid === "acp_summary_b1");
+    assert.ok(b1 && typeof b1.rid === "number");
+    const b1Rid = b1.rid as number;
+    const resolve = (rid: number): number | null => st.egressFoldCarrierByRetiredRid?.(sid, rid) ?? null;
+    const live = st.egressStateView(sid).map((r) => r.rid).filter((rid): rid is number => typeof rid === "number");
+    const prev = live.filter((rid) => rid < b1Rid).sort((a, b) => a - b).at(-1);
+    assert.ok(typeof prev === "number", "there is a live row before the carrier");
+    // Fold the carrier itself (with the message just before it) into a second block.
+    doFold(st, sid, session, config, [
+        { startRef: refOf(prev), endRef: refOf(b1Rid), summary: "third fold over the carrier " + "V".repeat(120) },
+    ]);
+    const view = st.egressStateView(sid);
+    assert.ok(!view.some((r) => r.rid === b1Rid), "the first carrier was retired by the third fold");
+    const b2 = view.find((r) => r.msgid === "acp_summary_b2");
+    assert.ok(b2 && typeof b2.rid === "number", "the third fold booked its carrier");
+    // The next fold's block declares its OWN coverage (the record's block rows
+    // are the authority on what a fold consumed). If that declaration does not
+    // bind the retired carrier, there is no successor identity to serve — the
+    // resolution must return null and the caller keep its hard fault, never
+    // reconcile at an unproven carrier (rule 0: no silent wrong answer).
+    const b2DeclaresCarrier = (() => {
+        const snap = st.egressBlockView?.(sid)?.get("b2");
+        const cov = (snap?.coveredRanges ?? []) as Array<{ start: number; end: number }>;
+        const eff = (snap?.effectiveMessageIds ?? []) as string[];
+        return cov.some((r) => b1Rid >= r.start && b1Rid <= r.end) || eff.includes(`r${b1Rid}`);
+    })();
+    assert.equal(
+        resolve(2),
+        b2DeclaresCarrier ? b2.rid : null,
+        b2DeclaresCarrier ? "a declared successor resolves the chain" : "an undeclared successor is not guessed",
+    );
+    if (!b2DeclaresCarrier) {
+        assert.throws(
+            () => assembleIncrementalView({ hit: deadAnchorHit(2), st, sessionId: sid, log: () => {} }),
+            /not a live ledger row/,
+            "the wedge stays a loud fault rather than a silently wrong tail",
+        );
+    }
+});
 
 test("#9963 flow witness: the retired rid resolves to the live carrier through egress_flow; live/unissued rids do not", { timeout: 60_000 }, () => {
     const { st, sid } = setupFolded();
