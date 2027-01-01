@@ -222,6 +222,14 @@ interface PersistedSession {
         localInputEstimate?: number;
         lastUsagePayloadUpper?: number;
         lastUsageGradeTokens?: number;
+        // #9854: per-model anchor provenance, last clamp event, and estimate
+        // display evidence — buildRecord persists them via spread; buildSession
+        // restores them under the same validation discipline.
+        lastInputTokensModel?: string;
+        lastOutputClamp?: { raw: number; capped: number; window: number; planningInput: number; ledgerFloor: number; at: number };
+        overflowRearms?: number;
+        contextEstimateTokens?: number;
+        contextEstimateCalibrated?: boolean;
         calibratedEstimate?: number;
         calibratedEstimateOrigin?: string;
         calibratedEstimateModel?: string;
@@ -4324,6 +4332,27 @@ function restoreCalibrationRing(v: unknown): { origin: string; model?: string; v
     return { origin: ring.origin, ...(model === undefined ? {} : { model }), values: recent.map((e) => e.value), ...(provenances.some((p) => p !== undefined) ? { provenances } : {}) };
 }
 
+// #9854: restore-time validation for the last outgoing-budget clamp event.
+// Display-only evidence, but a malformed blob must not revive as a fake clamp.
+function restoreLastOutputClamp(v: unknown): { raw: number; capped: number; window: number; planningInput: number; ledgerFloor: number; at: number } | undefined {
+    if (!v || typeof v !== "object") return undefined;
+    const c = v as Record<string, unknown>;
+    const keys = ["raw", "capped", "window", "planningInput", "ledgerFloor", "at"] as const;
+    for (const k of keys) {
+        const x = c[k];
+        if (typeof x !== "number" || !Number.isFinite(x) || x < 0) return undefined;
+    }
+    if ((c.window as number) <= 0 || (c.at as number) <= 0) return undefined;
+    return {
+        raw: c.raw as number,
+        capped: c.capped as number,
+        window: c.window as number,
+        planningInput: c.planningInput as number,
+        ledgerFloor: c.ledgerFloor as number,
+        at: c.at as number,
+    };
+}
+
 function restoreBlockContents(entries: Iterable<readonly [string, unknown]>): Map<string, BlockContent> {
     const blockContents = new Map<string, BlockContent>();
     for (const [bid, content] of entries) {
@@ -4428,6 +4457,17 @@ function buildSession(parsed: PersistedSession): Session {
             // #1336: whole-block restore counter — round-trip so the long-run
             // count in acp_status survives restarts instead of silently resetting.
             wholeBlockRestores: stats.wholeBlockRestores ?? 0,
+            // #9854: buildRecord persists these six via spread but this whitelist
+            // dropped them, so every cold load lost per-model anchor evidence,
+            // reset OVER_WINDOW_REARM_BUDGET, and discarded clamp/estimate display
+            // evidence. Same validation discipline: corrupt values are rejected,
+            // legacy absence stays absent.
+            overflowRearms: typeof stats.overflowRearms === "number" && Number.isFinite(stats.overflowRearms) && stats.overflowRearms >= 0 ? stats.overflowRearms : undefined,
+            lastInputTokensModel: typeof stats.lastInputTokensModel === "string" && stats.lastInputTokensModel.trim().length > 0 ? stats.lastInputTokensModel : undefined,
+            lastUsagePayloadUpper: typeof stats.lastUsagePayloadUpper === "number" && Number.isFinite(stats.lastUsagePayloadUpper) && stats.lastUsagePayloadUpper > 0 ? stats.lastUsagePayloadUpper : undefined,
+            lastOutputClamp: restoreLastOutputClamp(stats.lastOutputClamp),
+            contextEstimateTokens: typeof stats.contextEstimateTokens === "number" && Number.isFinite(stats.contextEstimateTokens) && stats.contextEstimateTokens > 0 ? stats.contextEstimateTokens : undefined,
+            contextEstimateCalibrated: typeof stats.contextEstimateCalibrated === "boolean" ? stats.contextEstimateCalibrated : undefined,
             // #5303: the USD spend ledger (billing, #4899) — buildRecord persists
             // it via spread but this whitelist dropped it, so every cold load
             // (restart / LRU eviction) zeroed historical spend and the next save
