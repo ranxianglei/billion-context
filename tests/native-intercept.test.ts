@@ -2413,3 +2413,56 @@ test("#4566: dsh-compaction divert drops the stale hop like the other loopback s
     assert.deepEqual(sink.map((c) => c.url), ["http://127.0.0.1:41007/bili/https://api.deepseek.com/v1/chat/completions"]);
     assert.ok(!("proxy" in (sink[0].init ?? {})), "stale hop must not ride the diverted dispatch");
 });
+
+test("#8189: withHeaders preserves trusted stamps when input is a Request and init.headers is set", async () => {
+    // Under Fetch semantics, fetch(request, init) replaces the Request's
+    // headers with init.headers. Pre-fix, withHeaders rebuilt the Request
+    // with the merged headers (input.headers + extra) but returned the
+    // original init unchanged — so init.headers (without the stamps)
+    // replaced the stamped headers on the wire. The fix normalizes the
+    // effective headers from init.headers ?? input.headers, applies the
+    // trusted stamps to that effective set, and returns them in BOTH the
+    // rebuilt Request and init.headers.
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:41008",
+        ready: Promise.resolve("http://127.0.0.1:41008"),
+        headersFor: () => ({ "x-bili-test": "stamped" }),
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const request = new Request("http://127.0.0.1:8199/v1/messages", {
+            method: "POST",
+            headers: { "x-session-affinity": "original" },
+            body: "{}",
+        });
+        await fetch(request, {
+            headers: { "x-session-affinity": "different" },
+            method: "POST",
+        });
+    });
+    assert.equal(sink.length, 1);
+    // The trusted stamp must survive the fetch(Request, {headers}) call.
+    assert.equal(sink[0].headers["x-bili-test"], "stamped");
+    // init.headers wins over input.headers (Fetch semantics).
+    assert.equal(sink[0].headers["x-session-affinity"], "different");
+});
+
+test("#8189: withHeaders preserves trusted stamps when input is a Request and init.headers is absent", async () => {
+    // Negative control: the existing behavior (init.headers absent) must
+    // still work — the stamps ride the rebuilt Request's headers.
+    const state: NativeInterceptState = {
+        origin: "http://127.0.0.1:41009",
+        ready: Promise.resolve("http://127.0.0.1:41009"),
+        headersFor: () => ({ "x-bili-test": "stamped" }),
+    };
+    const { sink } = await withPatchRecording(state, async (fetch) => {
+        const request = new Request("http://127.0.0.1:8199/v1/messages", {
+            method: "POST",
+            headers: { "x-session-affinity": "original" },
+            body: "{}",
+        });
+        await fetch(request, { method: "POST" });
+    });
+    assert.equal(sink.length, 1);
+    assert.equal(sink[0].headers["x-bili-test"], "stamped");
+    assert.equal(sink[0].headers["x-session-affinity"], "original");
+});
