@@ -832,17 +832,28 @@ export function probeFromScan(opts: {
     // duplicated res-side or user rid still hard-rejects (#9072-H1, rule 0).
     const ridCounts = new Map<number, number>();
     for (const t of anchors) ridCounts.set(t.rid, (ridCounts.get(t.rid) ?? 0) + 1);
+    // #9072-H1 (collision fix): classify EVERY anchor once. An ambiguous rid
+    // (>1 in the anchor set) riding a tool-result carrier is a documentation /
+    // quoted look-alike — never a cut point. Share ONE verdict between the
+    // selection loop below and the same-rid gate further down: a look-alike is
+    // also excluded from the uniqueness count, so a real reply whose rid
+    // collides with a look-alike's rid no longer reads as "appears Nx".
+    const lookAlikePos = new Set<number>();
+    for (const t of anchors) {
+        if ((ridCounts.get(t.rid) ?? 0) <= 1) continue;
+        const idx = findElementIndex(view.messageSpans, t.pos);
+        if (idx >= 0 && anchorElementIsToolResultCarrier(body, view.messageSpans[idx])) {
+            lookAlikePos.add(t.pos);
+        }
+    }
     let lastAnchor: AnchorTag | null = null;
     for (let i = anchors.length - 1; i >= 0; i--) {
         const cand = anchors[i];
-        if ((ridCounts.get(cand.rid) ?? 0) > 1) {
-            // Ambiguous rid. Skip ONLY when it rides a tool-result carrier (a
-            // look-alike); otherwise fall through and select it — the #9072-H1
-            // gate below hard-rejects a duplicated res-side/user anchor.
-            const candIdx = findElementIndex(view.messageSpans, cand.pos);
-            if (candIdx >= 0 && anchorElementIsToolResultCarrier(body, view.messageSpans[candIdx])) {
-                continue;
-            }
+        if (lookAlikePos.has(cand.pos)) {
+            // Ambiguous rid on a tool-result carrier — a look-alike, never a cut
+            // point. Otherwise fall through and select it — the #9072-H1 gate
+            // below hard-rejects a duplicated res-side/user anchor.
+            continue;
         }
         lastAnchor = cand;
         break;
@@ -956,7 +967,13 @@ export function probeFromScan(opts: {
     const anchorRid = lastAnchor.rid;
     const anchorPos = lastAnchor.pos;
     let sameRid = 0;
-    for (const t of anchors) if (t.rid === anchorRid) sameRid++;
+    // #9072-H1 (collision fix): count only NON-look-alike anchors. A tool-carrier
+    // look-alike sharing the real anchor's rid is documentation, not a quoted
+    // copy of a real cut point — excluding it keeps a rid collision (real reply
+    // rid == look-alike rid) from falsely reading as ambiguous. Duplicated
+    // res-side / user anchors are NOT look-alikes, so they still count and still
+    // hard-reject (A#F2 / B#2, rule 0).
+    for (const t of anchors) if (t.rid === anchorRid && !lookAlikePos.has(t.pos)) sameRid++;
     // #9072-H1: an ambiguous anchor is a hard rejection, NOT a silent full
     // parse. The body carries an anchor — it may be a client-truncated
     // [anchor+delta] whose prefix lives only in the ledger; the full parse
