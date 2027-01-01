@@ -5747,6 +5747,19 @@ export async function pipePluginResponsesWithStrip(
         // it must still raise the truncation signal (#721).
         sawTerminal = false;
         responseStatus = undefined;
+        // #9940: the held done-family frames belong to items the client has
+        // ALREADY seen announced — added(itemN) went out before we knew this
+        // turn was degenerate (#1061 made that ordering non-optional). Dropping
+        // them here would leave the client's lifecycle entry for the last
+        // announced item open forever: the #9054 anchor's added(reasoning) at
+        // the retry's terminal then trips strict validators — opencode v2
+        // reports "started reasoning before the previous item ended" and kills
+        // the whole stream (provider.invalid-output). Flush them before the
+        // takeover, the same treatment the terminal path gives them. The echo
+        // concern that motivated the hold does not apply: hadEchoText rebuilds
+        // already stripped the payload at push time, and the empty-turn gate
+        // never counted held frames as visible text.
+        for (const held of heldEvents) await write(held);
         heldEvents = [];
         heldVisibleChars = 0;
         inRetry = true;
@@ -5981,10 +5994,12 @@ export async function pipePluginResponsesWithStrip(
                             }
                         }
                         if (await retryEmptyTurn(type === "response.completed" ? "completed" : undefined)) {
-                            // The retry took over: this attempt's held family and
-                            // its own completion frame are dropped together. Arg
-                            // streams are empty here by construction — a function
-                            // call would have blocked the retry via sawFunctionCall.
+                            // The retry took over: retryEmptyTurn already flushed
+                            // this attempt's held family to the client before the
+                            // takeover (#9940), so only the completion frame itself
+                            // is dropped here. Arg streams are empty by construction
+                            // — a function call would have blocked the retry via
+                            // sawFunctionCall.
                             for (const s of argStreams.values()) s.filter.flush();
                             argStreams.clear();
                             heldEvents = [];
