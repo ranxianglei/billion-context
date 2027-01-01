@@ -8,7 +8,6 @@
 // model request. Everything is wrapped: a missing proxy, a malformed payload or
 // a closed stdin all exit 0, exactly like the kimi/zcode hooks.
 
-import { resolveProxyOrigin } from "../mcp.js";
 import { reportRuntimeInfo, runSessionStartHook } from "../agent/shared.js";
 import { codexRouteOrigin } from "../codex-integration/route.js";
 
@@ -68,9 +67,7 @@ export async function main(): Promise<void> {
     try {
         const payload = await readStdinPayload();
         const origin =
-            process.env.BILI_CODEX_HOOK_ORIGIN ??
-            codexRouteOrigin(process.env) ??
-            resolveProxyOrigin();
+            process.env.BILI_CODEX_HOOK_ORIGIN ?? codexRouteOrigin(process.env);
         if (!(await waitForProxyHealthy(origin, HOOK_HEALTH_DEADLINE_MS))) return;
         const model =
             typeof payload.model === "string" && payload.model.length > 0

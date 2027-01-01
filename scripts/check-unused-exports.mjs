@@ -40,6 +40,7 @@ const ENTRY_FILES = new Set([
     "src/kimi/bootstrap-hook.ts",
     "src/zcode/mcp-entry.ts",
     "src/zcode/bootstrap-hook.ts",
+    "src/codex/bootstrap-hook.ts",
     "src/agent/dsh-native-client.ts",
 ]);
 

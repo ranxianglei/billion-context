@@ -420,7 +420,7 @@ export function resolveDshHome(env: NodeJS.ProcessEnv): string {
  *  already use (client-config.ts / plugin-install.ts `codexToml`). */
 export function resolveCodexHome(env: NodeJS.ProcessEnv): string {
     const h = os.homedir();
-    return nonEmpty(env.CODEX_HOME) ? env.CODEX_HOME!
+    return nonEmpty(env.CODEX_HOME) ? env.CODEX_HOME!.trim()
         : path.join(h, ".codex");
 }
 

@@ -228,6 +228,15 @@ entries:
     desc_en: "codex state handling: auto (shared db via CODEX_SQLITE_HOME on modern codex, legacy overlay copies otherwise), shared, or legacy. Shared mode runs up to 16 concurrent sessions, one per-session overlay slot each; legacy keeps one exclusive overlay at a time."
     desc_zh: "codex 状态处理方式：auto（新版 codex 走 CODEX_SQLITE_HOME 共享库，旧版回退 overlay 副本）、shared、legacy。shared 模式最多 16 个并发会话，每会话一个独立 overlay 槽位；legacy 保持一次仅一个独占 overlay。"
     desc_ja: "codex 状態の処理: auto（モダン codex では CODEX_SQLITE_HOME 経由の共有 DB、それ以外はレガシーオーバーレイコピー）、shared、または legacy。shared モードでは最大 16 個の並行セッションを処理し、それぞれに 1 つのセッション別オーバーレイスロットを使用する。legacy は同時に 1 つの排他オーバーレイを保持する。"
+  - key: BILI_CODEX_HOOK_ORIGIN
+    type: string
+    default: "(built-in)"
+    kind: env-only
+    audience: test
+    group: envonly
+    desc_en: "Override the origin the codex SessionStart bootstrap hook probes before reporting runtime info (default: the codex lane origin). Test and special-environment setups only."
+    desc_zh: "codex SessionStart 引导钩子上报前探测的 origin 覆盖(默认:codex 车道 origin)。仅供测试/特殊环境使用。"
+    desc_ja: "codex の SessionStart ブートストラップフックが報告前にプローブする origin の上書き(既定:codex レーン origin)。テスト/特殊環境専用。"
   - key: BILI_ATTACH_HEALTH_DEADLINE_MS
     type: number
     default: "(built-in)"

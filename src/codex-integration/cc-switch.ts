@@ -4,7 +4,7 @@ import path from "node:path";
 
 type CcSwitchMode = "direct" | "routing" | "aggregation" | "unknown";
 
-export interface CcSwitchDetection {
+interface CcSwitchDetection {
     discovered: boolean;
     mode: CcSwitchMode;
     compatibility: "unsupported" | "config-route-only";
@@ -50,7 +50,7 @@ function normalizeMode(value: string | undefined): CcSwitchMode {
     return "unknown";
 }
 
-export function detectCcSwitchFromText(
+function detectCcSwitchFromText(
     settingsText?: string,
     liveStateText?: string,
 ): CcSwitchDetection {
@@ -109,15 +109,5 @@ export function detectCcSwitch(home = os.homedir()): CcSwitchDetection {
         }
     });
     return detectCcSwitchFromText(contents[0], contents[1]);
-}
-
-export function isProxyManagedCredential(value: string): boolean {
-    return (
-        value
-            .trim()
-            .replace(/^Bearer\s+/i, "")
-            .trim()
-            .toUpperCase() === "PROXY_MANAGED"
-    );
 }
 

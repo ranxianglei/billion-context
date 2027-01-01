@@ -690,3 +690,43 @@ test("systemd leaves a unit it does not own untouched", async () => {
         fs.rmSync(directory, { recursive: true, force: true });
     }
 });
+
+test("systemd install with the DEFAULT task name still targets bili-proxy.service (#3178)", async () => {
+    const directory = fs.mkdtempSync(
+        path.join(os.tmpdir(), "bili-systemd-default-name-"),
+    );
+    const commands: TaskCommand[] = [];
+    const unitPath = path.join(directory, "bili-proxy.service");
+    const fake = fakeSystemctl(commands, { unitPath });
+    // NOTE: taskName deliberately omitted — the regression was that the task
+    // name ("Billion Context Proxy") leaked into every systemctl plan as the
+    // unit name, so enable/disable/status all missed the real unit file.
+    const config = {
+        platform: "linux" as NodeJS.Platform,
+        nodePath: "/usr/bin/node",
+        entryPath: "/opt/bili/dist/index.js",
+        port: 18787,
+        stateDirectory: directory,
+        unitPath,
+        runner: fake.runner,
+    };
+    try {
+        const installed = await installProxyService(config);
+        assert.equal(installed.action, "installed");
+        assert.ok(
+            commands.some(
+                (c) =>
+                    c.args.join(" ") ===
+                    "--user enable --now bili-proxy.service",
+            ),
+            "expected a plain bili-proxy.service enable, got: " + commands.map((c) => c.args.join(" ")).join(" | "),
+        );
+        for (const c of commands)
+            assert.ok(
+                !c.args.includes("Billion Context Proxy"),
+                "task name leaked into a systemctl plan: " + c.args.join(" "),
+            );
+    } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
+});

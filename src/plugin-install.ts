@@ -45,7 +45,8 @@ import { detectCcSwitch } from "./codex-integration/cc-switch.js";
 import { assertCodexConfigLoads, codexHooksEnabledNote, findBiliCodexHook, planCodexHook, stripCodexHook } from "./codex-integration/hooks.js";
 import { codexRouteOrigin, codexRouteRecordPath, desiredCodexRoute, planCodexRoute, readCodexRoute, readCodexRouteRecord, removeCodexRouteRecord, restoreCodexRoute, writeCodexRouteRecord } from "./codex-integration/route.js";
 import { codexSkillStatus, installCodexSkill, removeCodexSkill } from "./codex-integration/skill.js";
-import { installProxyService, removeProxyService } from "./proxy-service/service.js";
+import { inspectCodexIntegration, type CodexIntegrationReport } from "./codex-integration/status.js";
+import { defaultServiceRecordPath, installProxyService, removeProxyService } from "./proxy-service/service.js";
 import { stripBiliWrappers, vertexBaseUrlForLocation } from "./vertex.js";
 import { resolveClaudeNativePort } from "./config.js";
 import { isPidAlive, isProxyInstanceFile, lanePreferredPort, readProxyInstanceFile } from "./instance.js";
@@ -1268,9 +1269,17 @@ function codexHookSync(
  *  THIRD face next to mcp/hook, because a skill changes what the model does,
  *  not whether traffic is compressed. */
 function codexSkillSync(warn: (message: string) => void): { note: string; changed: boolean } {
-    const result = installCodexSkill(process.env);
-    if (result.state === "foreign") warn(`codex: ${result.note}`);
-    return { note: `skill: ${result.note}`, changed: result.written };
+    try {
+        const result = installCodexSkill(process.env);
+        if (result.state === "foreign") warn(`codex: ${result.note}`);
+        return { note: `skill: ${result.note}`, changed: result.written };
+    } catch (error) {
+        // Fail-soft like every other face: an unwritable skills dir must not
+        // take the mcp/route/hook faces down with it.
+        const message = error instanceof Error ? error.message : String(error);
+        warn(`codex: skill NOT installed (${message})`);
+        return { note: `skill: NOT installed (${message})`, changed: false };
+    }
 }
 
 /** Best-effort service hook for `bili plugin install|remove <agent>`.
@@ -1287,11 +1296,12 @@ function codexSkillSync(warn: (message: string) => void): { note: string; change
  *  caller degrades to a printed hint and the user starts the proxy by hand.
  *  That keeps this hook from turning a successful config install into a
  *  reported failure. */
-async function serviceSync(action: "install" | "remove"): Promise<{ note: string; warning?: string }> {
+async function serviceSync(action: "install" | "remove"): Promise<{ note: string; warning?: string; ok: boolean }> {
     try {
         const result = action === "install" ? await installProxyService() : await removeProxyService();
         if (result.ok)
             return {
+                ok: true,
                 note:
                     result.action === "already-installed"
                         ? "service: already registered"
@@ -1299,12 +1309,12 @@ async function serviceSync(action: "install" | "remove"): Promise<{ note: string
                             ? "service: registered for logon + started"
                             : "service: removed",
             };
-        if (result.action === "already-absent") return { note: "service: none registered" };
+        if (result.action === "already-absent") return { ok: false, note: "service: none registered" };
         if (result.action === "unsupported")
-            return { note: "service: not applicable", warning: `${result.message}; start the proxy yourself with \`bili start\`` };
-        return { note: "service: NOT registered", warning: `${result.message}; start the proxy yourself with \`bili start\`` };
+            return { ok: false, note: "service: not applicable", warning: `${result.message}; start the proxy yourself with \`bili start\`` };
+        return { ok: false, note: "service: NOT registered", warning: `${result.message}; start the proxy yourself with \`bili start\`` };
     } catch (error) {
-        return { note: "service: NOT registered", warning: `service registration failed (${error instanceof Error ? error.message : String(error)}); start the proxy yourself with \`bili start\`` };
+        return { ok: false, note: "service: NOT registered", warning: `service registration failed (${error instanceof Error ? error.message : String(error)}); start the proxy yourself with \`bili start\`` };
     }
 }
 
@@ -1313,20 +1323,35 @@ async function serviceSync(action: "install" | "remove"): Promise<{ note: string
  *  (and unit-testable without a live scheduler/bus); the CLI layer awaits this
  *  one and prints a single line. */
 export async function codexInstallWithService(): Promise<string> {
-    const base = codexInstall();
     const service = await serviceSync("install");
-    return service.warning !== undefined ? `${base}; ${service.note}\n  ! ${service.warning}` : `${base}; ${service.note}`;
+    // Gate the native faces on an actually-reachable proxy: the service just
+    // registered (systemd/schtasks starts it), or one already listening. The
+    // probe is inspectCodexIntegration's read-only health check — fail-open,
+    // so an unreachable lane simply reads as "not resident" (review #3178).
+    const probe = await inspectCodexIntegration();
+    const base = codexInstall(service.ok || probe.proxyHealthy);
+    // Read-only integration report (route ownership + proxy health + observed
+    // Codex evidence). Fail-open: every probe failure reads as "no evidence".
+    const report: CodexIntegrationReport = await inspectCodexIntegration();
+    const head =
+        service.warning !== undefined
+            ? `${base}; ${service.note}\n  ! ${service.warning}`
+            : `${base}; ${service.note}`;
+    return `${head}\n  integration: ${report.state} (${report.detail})`;
 }
 
 /** `bili plugin remove codex`: config faces plus service teardown, so an
  *  uninstall does not leave a proxy running behind the user's back. */
 export async function codexRemoveWithService(): Promise<string> {
     const base = codexRemove();
+    // Nothing of ours on this machine: leave a service the user registered
+    // standalone (`bili service install`) alone.
+    if (base.startsWith("codex: not installed")) return base;
     const service = await serviceSync("remove");
     return service.warning !== undefined ? `${base}; ${service.note}\n  ! ${service.warning}` : `${base}; ${service.note}`;
 }
 
-function codexInstall(): string {
+export function codexInstall(nativeRouting: boolean): string {
     const file = codexToml();
     const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
     const warnings: string[] = [];
@@ -1356,9 +1381,22 @@ function codexInstall(): string {
         next = text + (text.endsWith("\n") || text.length === 0 ? "" : "\n") + codexBlock();
         mcpNote = "mcp: installed [mcp_servers.bili]";
     }
-    const route = codexRouteSync(next, file);
+    // Native routing (model route + SessionStart hook) is only safe when a
+    // proxy is actually there to receive it. With no resident proxy — e.g.
+    // macOS, where no service backend exists — writing the route would point
+    // codex at a dead port, so keep the pre-#3178 MCP-only posture and say so.
+    const route = nativeRouting
+        ? codexRouteSync(next, file)
+        : {
+              text: next,
+              note: "model route: skipped (no resident proxy — start one with `bili start`, then re-run install)",
+              conflicted: false,
+              record: undefined,
+          };
     next = route.text;
-    const hook = codexHookSync(next, warn);
+    const hook = nativeRouting
+        ? codexHookSync(next, warn)
+        : { text: next, note: "hook: skipped (no resident proxy)", changed: false };
     next = hook.text;
     const skill = codexSkillSync(warn);
     // Single write exit: every renderer above emits "\n", so normalize once
@@ -1369,7 +1407,13 @@ function codexInstall(): string {
         return `codex: already installed (${file}) — ${mcpNote}; ${route.note}; ${hook.note}; ${skill.note}`;
     }
     writeConfigText(file, finalText);
-    if (route.record !== undefined) writeCodexRouteRecord(codexRouteRecordPath(file), route.record);
+    if (route.record !== undefined) {
+        try {
+            writeCodexRouteRecord(codexRouteRecordPath(file), route.record);
+        } catch (error) {
+            warn(`codex: route ownership record NOT written (${error instanceof Error ? error.message : String(error)}) — re-run install once the directory is writable`);
+        }
+    }
     const conflictNote = route.conflicted ? " (NOT routed — see note)" : "";
     const detail = `${mcpNote}; ${route.note}${conflictNote}; ${hook.note}; ${skill.note}`;
     const tail = warnings.length > 0 ? `\n${warnings.map((w) => `  ! ${w}`).join("\n")}` : "";
@@ -1378,10 +1422,15 @@ function codexInstall(): string {
     return `codex: refreshed -> ${file} — ${detail}${tail}`;
 }
 
-function codexRemove(): string {
+export function codexRemove(): string {
     const file = codexToml();
     const skill = removeCodexSkill(process.env);
-    if (!fs.existsSync(file)) return `codex: not installed (${file}) — skill: ${skill.note}`;
+    if (!fs.existsSync(file)) {
+        // The config is gone but the ownership sidecar may survive: clean it
+        // so a later install does not read a stale record.
+        removeCodexRouteRecord(codexRouteRecordPath(file));
+        return `codex: not installed (${file}) — skill: ${skill.note}`;
+    }
     const text = fs.readFileSync(file, "utf8");
     const routeRecordPath = codexRouteRecordPath(file);
     const routeRecord = readCodexRouteRecord(routeRecordPath);
@@ -1396,7 +1445,11 @@ function codexRemove(): string {
     if (start < 0) {
         if (stripped === text) return `codex: not installed (${file}) — ${faces.join("; ")}`;
         writeConfigText(file, stripped);
-        removeCodexRouteRecord(routeRecordPath);
+        try {
+            removeCodexRouteRecord(routeRecordPath);
+        } catch (error) {
+            faces.push(`route record: NOT removed (${error instanceof Error ? error.message : String(error)})`);
+        }
         return `codex: model route restored from ${file} (no MCP block present) — ${faces.join("; ")}`;
     }
     const lineStart = stripped.lastIndexOf("\n", start - 1) + 1;
@@ -1406,7 +1459,11 @@ function codexRemove(): string {
     const end = nextTable >= 0 ? start + firstNewline + 1 + nextTable : stripped.length;
     const cleaned = (stripped.slice(0, lineStart).replace(/\n+$/, "\n") + stripped.slice(end)).replace(/^\n+/, "");
     writeConfigText(file, cleaned);
-    removeCodexRouteRecord(routeRecordPath);
+    try {
+        removeCodexRouteRecord(routeRecordPath);
+    } catch (error) {
+        faces.push(`route record: NOT removed (${error instanceof Error ? error.message : String(error)})`);
+    }
     return `codex: removed from ${file} — ${faces.join("; ")}`;
 }
 
@@ -1422,7 +1479,8 @@ function codexStatus(): string {
     const skillState = codexSkillStatus(process.env);
     const skillText = skillState === "installed" ? "skill installed" : skillState === "outdated" ? "skill outdated (rerun install)" : skillState === "foreign" ? "skill not ours (left untouched)" : "skill not installed";
     if (!mcp && !route.routed && !hookInstalled && skillState !== "installed") return "not installed";
-    return `${mcp ? "mcp installed" : "mcp missing"}; ${routeText}; ${hookText}; ${skillText}`;
+    const serviceRegistered = fs.existsSync(defaultServiceRecordPath());
+    return `${mcp ? "mcp installed" : "mcp missing"}; ${routeText}; ${hookText}; ${skillText}; service ${serviceRegistered ? "registered" : "none"}`;
 }
 
 // — opencode ————————————————————————————————————————————————————————————
@@ -2898,7 +2956,7 @@ export function inspectLanePresence(agent: PluginAgent): LanePresence {
         } catch {
             return laneAbsent();
         }
-        if (!/^[ \t]*\[mcp_servers\.bili\][ \t]*(?:#.*)?$/m.test(text)) return laneAbsent();
+        if (codexStatus() === "not installed") return laneAbsent();
         const start = text.indexOf("[mcp_servers.bili]");
         const rest = text.slice(start);
         const nextSection = /^\[[^\]\n]+\]/m.exec(rest.slice(1));
@@ -3080,7 +3138,7 @@ export function pluginInstall(agent: PluginAgent, opts: { withMcp?: boolean; spe
             );
         }
     }
-    return agent === "pi" ? piInstall(opts.spec) : agent === "omp" ? ompInstall() : agent === "claude" ? claudeInstall() : agent === "codex" ? codexInstall() : agent === "dsh" ? dshInstall(opts.spec) : agent === "kimi" ? kimiInstall() : agent === "hermes" ? hermesInstall() : agent === "zcode" ? zcodeInstall() : agent === "workbuddy" ? workbuddyInstall() : opencodeInstall(opts.withMcp === true, opts.spec);
+    return agent === "pi" ? piInstall(opts.spec) : agent === "omp" ? ompInstall() : agent === "claude" ? claudeInstall() : agent === "codex" ? codexInstall(false) : agent === "dsh" ? dshInstall(opts.spec) : agent === "kimi" ? kimiInstall() : agent === "hermes" ? hermesInstall() : agent === "zcode" ? zcodeInstall() : agent === "workbuddy" ? workbuddyInstall() : opencodeInstall(opts.withMcp === true, opts.spec);
 }
 
 export function pluginRemove(agent: PluginAgent): string {

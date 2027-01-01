@@ -159,6 +159,12 @@ function spawnRunner(platform: NodeJS.Platform): TaskRunner {
         });
 }
 
+/** The lifecycle record under the DEFAULT state directory — `bili plugin
+ *  status` reports the service face from it without spawning a probe. */
+export function defaultServiceRecordPath(): string {
+    return serviceRecordPath();
+}
+
 function serviceRecordPath(directory = stateDir()): string {
     return path.join(directory, SERVICE_STATE_FILE);
 }
@@ -218,7 +224,7 @@ function resolveConfig(config: ProxyServiceConfig) {
     const entryPath =
         config.entryPath ??
         process.argv[1] ??
-        fileURLToPath(new URL("../index.js", import.meta.url));
+        fileURLToPath(new URL("./index.js", import.meta.url));
     return {
         taskName,
         nodePath: config.nodePath ?? process.execPath,
@@ -229,6 +235,7 @@ function resolveConfig(config: ProxyServiceConfig) {
         runner: config.runner ?? spawnRunner(platform),
         stateDirectory: config.stateDirectory ?? stateDir(),
         unitPath: config.unitPath ?? defaultUnitPath(),
+        unitName: path.basename(config.unitPath ?? defaultUnitPath()),
     };
 }
 
@@ -560,7 +567,10 @@ export async function removeProxyService(
     const end = await invoke(c.runner, planTaskEnd(c.taskName));
     if (
         end.exitCode !== 0 &&
-        !/not running|not currently running/i.test(`${end.stdout}\n${end.stderr}`)
+        !/not running|not currently running/i.test(`${end.stdout}\n${end.stderr}`) &&
+        // An already-gone task: schtasks /End reports "cannot find the file" —
+        // the normal already-absent case, not a failure.
+        !taskMissing(end)
     )
         return describeFailure("stop scheduled task instance", end);
     const result = await invoke(c.runner, planTaskDelete(c.taskName));
@@ -665,7 +675,10 @@ export async function restartProxyService(
     const end = await invoke(c.runner, planTaskEnd(c.taskName));
     if (
         end.exitCode !== 0 &&
-        !/not running|not currently running/i.test(`${end.stdout}\n${end.stderr}`)
+        !/not running|not currently running/i.test(`${end.stdout}\n${end.stderr}`) &&
+        // An already-gone task: schtasks /End reports "cannot find the file" —
+        // the normal already-absent case, not a failure.
+        !taskMissing(end)
     )
         return describeFailure("stop scheduled task instance", end);
     const run = await invoke(c.runner, planTaskRun(c.taskName));
@@ -739,7 +752,7 @@ async function requireSystemdBus(
 ): Promise<ProxyServiceResult | undefined> {
     const probe = await invoke(
         c.runner,
-        planSystemdIsEnabled({ unitName: c.taskName, unitPath: c.unitPath }),
+        planSystemdIsEnabled({ unitName: c.unitName, unitPath: c.unitPath }),
     );
     if (systemdUserBusUnavailable(probe))
         return {
@@ -755,7 +768,7 @@ async function requireSystemdBus(
 async function statusSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
     const probe = await invoke(
         c.runner,
-        planSystemdIsEnabled({ unitName: c.taskName }),
+        planSystemdIsEnabled({ unitName: c.unitName }),
     );
     if (systemdUserBusUnavailable(probe))
         return {
@@ -765,7 +778,7 @@ async function statusSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
             message:
                 "systemctl --user cannot reach a user manager (no systemd user bus in this session)",
         };
-    const unitName = c.taskName;
+    const unitName = c.unitName;
     const enabled = await querySystemdEnabled(c);
     if (enabled === undefined)
         return {
@@ -841,7 +854,7 @@ async function installSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
     ) {
         const active = await invoke(
             c.runner,
-            planSystemdIsActive({ unitName: c.taskName }),
+            planSystemdIsActive({ unitName: c.unitName }),
         );
         return {
             ok: true,
@@ -895,7 +908,7 @@ async function writeAndEnableSystemd(
     }
     const enable = await invoke(
         c.runner,
-        planSystemdEnableNow({ unitName: c.taskName }),
+        planSystemdEnableNow({ unitName: c.unitName }),
     );
     if (enable.exitCode !== 0) {
         restoreUnit(c.unitPath, priorText);
@@ -914,10 +927,10 @@ async function writeAndEnableSystemd(
     });
     const verifiedActive = await invoke(
         c.runner,
-        planSystemdIsActive({ unitName: c.taskName }),
+        planSystemdIsActive({ unitName: c.unitName }),
     );
     if (!systemdUnitActive(verifiedActive)) {
-        await invoke(c.runner, planSystemdDisable({ unitName: c.taskName }));
+        await invoke(c.runner, planSystemdDisable({ unitName: c.unitName }));
         restoreUnit(c.unitPath, priorText);
         await invoke(c.runner, planDaemonReload());
         if (previous !== undefined) writeRecord(file, previous);
@@ -954,7 +967,7 @@ async function querySystemdEnabled(
 ): Promise<boolean | undefined> {
     const result = await invoke(
         c.runner,
-        planSystemdIsEnabled({ unitName: c.taskName }),
+        planSystemdIsEnabled({ unitName: c.unitName }),
     );
     if (systemdUnitMissing(result)) return undefined;
     return systemdUnitEnabled(result);
@@ -980,13 +993,13 @@ async function removeSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
     }
     const disable = await invoke(
         c.runner,
-        planSystemdDisable({ unitName: c.taskName }),
+        planSystemdDisable({ unitName: c.unitName }),
     );
     if (disable.exitCode !== 0 && !systemdUnitMissing(disable))
         return describeFailure("disable systemd user unit", disable);
     const stop = await invoke(
         c.runner,
-        planSystemdStop({ unitName: c.taskName }),
+        planSystemdStop({ unitName: c.unitName }),
     );
     if (stop.exitCode !== 0 && !systemdUnitMissing(stop))
         return describeFailure("stop systemd user unit", stop);
@@ -1012,7 +1025,19 @@ async function removeSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
 }
 
 async function disableSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
-    if ((await querySystemdEnabled(c)) === undefined)
+    const file = serviceRecordPath(c.stateDirectory);
+    if (hasForeignBackendRecord(file, "systemd"))
+        return {
+            ok: false,
+            action: "error",
+            state: "unknown",
+            message:
+                "a Task Scheduler registration is recorded for this copy, not a systemd unit; left untouched",
+        };
+    if (
+        !hasOwnedUnit(file, c.unitPath) ||
+        (await querySystemdEnabled(c)) === undefined
+    )
         return {
             ok: false,
             action: "error",
@@ -1022,7 +1047,7 @@ async function disableSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
         };
     const result = await invoke(
         c.runner,
-        planSystemdDisable({ unitName: c.taskName }),
+        planSystemdDisable({ unitName: c.unitName }),
     );
     if (
         result.exitCode !== 0 &&
@@ -1031,7 +1056,7 @@ async function disableSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
         return describeFailure("disable systemd user unit", result);
     const stop = await invoke(
         c.runner,
-        planSystemdStop({ unitName: c.taskName }),
+        planSystemdStop({ unitName: c.unitName }),
     );
     if (
         stop.exitCode !== 0 &&
@@ -1048,7 +1073,19 @@ async function disableSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
 }
 
 async function enableSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
-    if ((await querySystemdEnabled(c)) === undefined)
+    const file = serviceRecordPath(c.stateDirectory);
+    if (hasForeignBackendRecord(file, "systemd"))
+        return {
+            ok: false,
+            action: "error",
+            state: "unknown",
+            message:
+                "a Task Scheduler registration is recorded for this copy, not a systemd unit; left untouched",
+        };
+    if (
+        !hasOwnedUnit(file, c.unitPath) ||
+        (await querySystemdEnabled(c)) === undefined
+    )
         return {
             ok: false,
             action: "error",
@@ -1058,7 +1095,7 @@ async function enableSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
         };
     const result = await invoke(
         c.runner,
-        planSystemdEnableNow({ unitName: c.taskName }),
+        planSystemdEnableNow({ unitName: c.unitName }),
     );
     if (result.exitCode !== 0)
         return describeFailure("enable systemd user unit", result);
@@ -1071,7 +1108,19 @@ async function enableSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
 }
 
 async function restartSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
-    if ((await querySystemdEnabled(c)) === undefined)
+    const file = serviceRecordPath(c.stateDirectory);
+    if (hasForeignBackendRecord(file, "systemd"))
+        return {
+            ok: false,
+            action: "error",
+            state: "unknown",
+            message:
+                "a Task Scheduler registration is recorded for this copy, not a systemd unit; left untouched",
+        };
+    if (
+        !hasOwnedUnit(file, c.unitPath) ||
+        (await querySystemdEnabled(c)) === undefined
+    )
         return {
             ok: false,
             action: "error",
@@ -1081,7 +1130,7 @@ async function restartSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
         };
     const stop = await invoke(
         c.runner,
-        planSystemdStop({ unitName: c.taskName }),
+        planSystemdStop({ unitName: c.unitName }),
     );
     if (
         stop.exitCode !== 0 &&
@@ -1091,7 +1140,7 @@ async function restartSystemd(c: ResolvedConfig): Promise<ProxyServiceResult> {
         return describeFailure("stop systemd user unit", stop);
     const start = await invoke(
         c.runner,
-        planSystemdStart({ unitName: c.taskName }),
+        planSystemdStart({ unitName: c.unitName }),
     );
     if (start.exitCode !== 0)
         return describeFailure("start systemd user unit", start);

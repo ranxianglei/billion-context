@@ -925,6 +925,10 @@ export async function main(): Promise<void> {
         if (pluginAction === "install") {
             try {
                 if (pluginHome !== undefined) applyProfileHome(pluginHome, process.env);
+                if (pluginAgent === "codex" && pluginSpec !== undefined)
+                    throw new Error(
+                        "codex: per-lane spec is not supported — this lane is PATH-BASED: it loads the dist/ of the ACTIVE global bili install (see #925); run `bili plugin install codex` without a spec",
+                    );
                 let spec: LaneInstallSpec | undefined;
                 if (pluginSpec !== undefined) {
                     const parsed = parseLaneSpec(pluginSpec);

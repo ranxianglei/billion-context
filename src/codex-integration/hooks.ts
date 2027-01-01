@@ -236,10 +236,17 @@ export function stripCodexHook(text: string): {
         const ours = readCodexHookCommands(region).find(isBiliCodexHookCommand);
         if (ours === undefined) continue;
         removed = true;
-        next = next
-            .replace(region, "")
-            .replace(/\n{3,}/g, "\n\n")
-            .replace(/^\n+/, "");
+        const at = next.indexOf(region);
+        if (at < 0) {
+            next = next.replace(region, "");
+        } else {
+            // Collapse only the seam-local blank lines: a file-wide squeeze
+            // would rewrite blank-line runs the user wrote elsewhere.
+            const head = next.slice(0, at).replace(/\n+$/, "");
+            const tail = next.slice(at + region.length).replace(/^\n+/, "");
+            next = head.length > 0 && tail.length > 0 ? `${head}\n\n${tail}` : head + tail;
+            if (head.length === 0) next = next.replace(/^\n+/, "");
+        }
         if (next.length > 0 && !next.endsWith("\n")) next = `${next}\n`;
     }
     return { text: next, removed };

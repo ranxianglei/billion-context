@@ -138,7 +138,16 @@ Codex 是唯一一个插件安装无法自给自足的客户端。接缝矩阵�
 |---|---|
 | `bili codex`(启动器) | 全功能零配置:自管 lane 代理(#1660 端口区,粘性口)+ 注入 codex 的证书 MITM env —— 工具与压缩兼得 |
 | `bili plugin install codex` + 在跑的 bili + 自行导出 `HTTPS_PROXY` | 自己管 env 的 power user:工具 + 压缩 |
-| 只装 `bili plugin install codex` | codex 里出现四个工具但没有对话被代理、无话可操作;全不可达时 `tools/list` 报 -32003(`bili proxy unreachable … — start bili or set BILI_MCP_PROXY`) |
+| 只装 `bili plugin install codex`(且无常驻代理) | codex 里出现四个工具但没有对话被代理;全不可达时 `tools/list` 报 -32003(`bili proxy unreachable … — start bili or set BILI_MCP_PROXY`)。这种状态下原生路由/钩子面**不会**写入——指向死端口的路由会弄坏直接敲 `codex`——所以这就是 #3178 之前的姿势;跑 `bili start` 或 `bili service install` 后重装即可获得 |
+
+**原生路由(#3178)。**`bili plugin install codex` 还会往同一份 `~/.codex/config.toml` 写入可逆的
+`openai_base_url` 模型路由(`http://127.0.0.1:<codex-lane-port>/bili/<上游>`)、
+`[[hooks.SessionStart]]` 仅附着钩子(codex ≥ 0.160)与 `bili` 技能,并登记每用户服务——
+Linux systemd user unit、Windows Task Scheduler 任务——让 lane 代理常驻,之后直接 `codex`
+即端到端代理。所有权按内容判定:用户或 CC Switch 自有的 `openai_base_url` 只报告冲突、绝不覆盖。
+路由/钩子面只在有常驻代理时写入(服务刚登记,或已有代理在听);两者皆无时(如今 macOS),
+安装保持上面的 MCP-only 姿势并明确说明。`bili service install|status|restart|enable|disable|remove`
+直接管理服务。
 
 **并发会话(#3203)。** 同一项目目录、同一 `CODEX_HOME` 下可以同时跑多个 `bili codex`:每次启动各取一个独立的每会话 overlay 槽位(`<CODEX_HOME>-bili-s<N>`,池上限 16)和各自的 lane 代理,路由、MCP 会话绑定、压缩状态互不串线。共享状态默认(codex ≥ 0.147.0)下,两个会话的历史都落在真实 home 的同一个活库上,退出顺序不影响保留 —— 见 configuration.md 的 `BILI_CODEX_STATE_MODE`。旧版二进制或 `BILI_CODEX_STATE_MODE=legacy` 保持每 home 一个独占 overlay:第二个并发启动会被 `BILI_OVERLAY_BUSY` 拒绝。
 

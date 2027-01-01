@@ -64,7 +64,7 @@ tools below ride along on the \`bili\` MCP server.
 
 ## Troubleshooting
 
-- Route check: \`bili doctor\` (look at \`codex model route\` and the CC Switch section).
+- Route check: \`bili plugin status\` (the codex row reports the mcp/route/hook/skill faces).
 - Install or refresh the integration: \`bili plugin install codex\`. Revert it with \`bili plugin remove codex\`.
 - CC Switch Direct mode installs a reversible route on the active provider's \`base_url\`. If CC Switch
   rewrites or re-syncs that provider, bili reports a conflict and leaves the field alone rather than
