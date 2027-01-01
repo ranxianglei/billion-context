@@ -3217,23 +3217,106 @@ const mergeBranch = (
           return { kind: "any" };
         }
         case "padStart": {
-          // Implemented exactly when the string is a decimal digit string
-          // (the ref-tag use). General int→str is a documented gap.
-          const w = isNum(args[0]) ? args[0].t : null;
-          const pad = isStr(args[1]) ? args[1].t : null;
-          if (!w || !pad) return { kind: "any" };
-          // len < w ? pad*(w-len) ++ s : s   — construct via extract of pad^N
-          let padded = recv.t;
-          const reps: Str[] = [];
-          for (let i = 0; i < 24; i++) reps.push(pad.power(num(ctx, i + 1)));
-          // choose the rep whose length equals w - len
-          let chosen: Str | null = null;
-          for (const rp of reps) {
-            const cond = lenR(rp).eq(w.sub(lenR(recv.t)));
-            chosen = chosen ? ctx.If(cond, rp, chosen) : rp;
+          // JS String.prototype.padStart semantics (#10074): targetLength =
+          // ToLength(arg0) (NaN→0, floor, clamp 0..2^53-1); targetLength <=
+          // len returns the receiver; padString = args[1] (undefined → " ");
+          // empty padString returns the receiver; otherwise fill = padString
+          // repeated and TRUNCATED to exactly (targetLength - len) chars
+          // (multi-char pad, partial last repeat) precedes the receiver.
+          const toLength = (n: number): number => {
+            if (Number.isNaN(n) || n <= 0) return 0;
+            if (n === Infinity) return Number.MAX_SAFE_INTEGER;
+            return Math.min(Math.floor(n), Number.MAX_SAFE_INTEGER);
+          };
+          const recvC = strConst.get(recv.t);
+          const padArg = args.length >= 2 ? args[1] : undefined;
+          let padC: string | undefined;
+          if (padArg === undefined || padArg.kind === "undef") padC = " ";
+          else if (padArg.kind === "str") padC = strConst.get(padArg.t);
+          else if (padArg.kind === "num") {
+            const c = numC(padArg.t);
+            if (c !== undefined) padC = String(c);
+          } else if (padArg.kind === "bool") {
+            const b = boolConst.get(padArg.t);
+            if (b !== undefined) padC = String(b);
+          } else if (padArg.kind === "null") padC = "null";
+          if (padC === undefined) {
+            degrade(st, at, "padStart non-constant padString");
+            return { kind: "any" };
           }
-          const need = w.sub(lenR(recv.t)).gt(num(ctx, 0));
-          return { kind: "str", t: ctx.If(need, chosen!.concat(recv.t), recv.t) };
+          if (padC.length === 0) return recv;
+          // fill[j] = pad repeated and truncated to exactly j UTF-16 units.
+          const fillStr = (j: number): string => padC!.repeat(Math.floor(j / padC!.length) + 1).slice(0, j);
+          // Self-contained JS ToNumber of a compile-time-constant SymVal
+          // (padStart must apply standalone on master, where the dept-only
+          // module-level constToNumber helper does not exist).
+          const constNumber = (v: SymVal | undefined): number | undefined => {
+            if (v === undefined) return undefined;
+            if (v.kind === "num") return numC(v.t);
+            if (v.kind === "bool") {
+              const b = boolConst.get(v.t);
+              return b === undefined ? undefined : (b ? 1 : 0);
+            }
+            if (v.kind === "str") {
+              const s = strConst.get(v.t);
+              return s === undefined ? undefined : Number(s);
+            }
+            if (v.kind === "null") return 0;
+            if (v.kind === "undef") return Number.NaN;
+            return undefined;
+          };
+          const MAX_FILL = 64;
+          const tArg = args.length >= 1 ? args[0] : undefined;
+          let targetConst: number | undefined;
+          let targetSym: Num | undefined;
+          if (tArg === undefined) targetConst = 0;
+          else {
+            const n = constNumber(tArg);
+            if (n !== undefined) targetConst = toLength(n);
+            else if (tArg.kind === "num") targetSym = tArg.t;
+            else {
+              degrade(st, at, "padStart non-numeric targetLength");
+              return { kind: "any" };
+            }
+          }
+          if (targetConst !== undefined) {
+            const w = targetConst;
+            if (recvC !== undefined) {
+              if (w <= recvC.length) return recv;
+              if (w > 4096) {
+                degrade(st, at, `padStart constant fold too large (targetLength ${w})`);
+                return { kind: "any" };
+              }
+              return { kind: "str", t: ctx.String.val(recvC.padStart(w, padC)) };
+            }
+            if (w <= 0) return recv;
+            if (w > MAX_FILL) {
+              degrade(st, at, `padStart targetLength ${w} exceeds model bound ${MAX_FILL}`);
+              return { kind: "any" };
+            }
+            // len(recv) >= 0 ⇒ need = w - len(recv) ∈ [1..w] when positive.
+            const need = num(ctx, w).sub(lenR(recv.t));
+            let fill: Str = ctx.String.val(fillStr(w));
+            for (let j = w - 1; j >= 1; j--) {
+              fill = ctx.If(need.eq(num(ctx, j)), ctx.String.val(fillStr(j)), fill);
+            }
+            return { kind: "str", t: ctx.If(need.gt(num(ctx, 0)), fill.concat(recv.t), recv.t) };
+          }
+          // Symbolic targetLength: ToLength = clamp(floor(t), 0, 2^53-1),
+          // modeled exactly under the explicit bound need <= MAX_FILL
+          // (outside it the assumption excludes the point; never a silent
+          // wrong constant).
+          const t = targetSym!;
+          const maxSafe = num(ctx, Number.MAX_SAFE_INTEGER);
+          const floorT = ctx.ToReal(ctx.ToInt(t) as never) as Num;
+          const tl = ctx.If(t.le(num(ctx, 0)), num(ctx, 0), ctx.If(t.ge(maxSafe), maxSafe, floorT));
+          const need = tl.sub(lenR(recv.t));
+          pushAsum(st, need.le(num(ctx, MAX_FILL)));
+          let fill: Str = ctx.String.val(fillStr(MAX_FILL));
+          for (let j = MAX_FILL - 1; j >= 1; j--) {
+            fill = ctx.If(need.eq(num(ctx, j)), ctx.String.val(fillStr(j)), fill);
+          }
+          return { kind: "str", t: ctx.If(need.gt(num(ctx, 0)), fill.concat(recv.t), recv.t) };
         }
         case "split": {
           // Concrete fast-path: str.split("") → the array of single chars
