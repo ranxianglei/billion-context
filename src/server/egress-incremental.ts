@@ -50,6 +50,7 @@ import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
 import { isServerToolUtilityCall } from "./side-request.js";
 import { isDshCompactionCallDecisive, DSH_COMPACTION_MARKER_SNIFFS } from "./dsh-compaction-guard.js";
+import { CODEX_COMPACT_ID_PREFIX, CODEX_COMPACT_SENTINEL, isBiliCompactionItem } from "../codex-compact.js";
 import { getStore } from "../persist.js";
 import { log as loggerLog } from "../logger.js";
 import { rekeyWindowCores } from "./fastpath.js";
@@ -676,6 +677,70 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
     return out;
 }
 
+/** #10088: byte/char offsets where a bili compaction marker literal occurs in
+ *  the body. Offsets are in the caller's IncrBodySource offset space (UTF-16
+ *  code units for the legacy string source, byte offsets for the streaming
+ *  source). Overflow latches when the cap is hit: the probe then declines
+ *  conservatively instead of growing an unbounded list. */
+export interface BiliEchoMarkerHits {
+    readonly positions: readonly number[];
+    readonly overflow: boolean;
+}
+
+export const BILI_ECHO_MARKER_CAP = 256;
+
+const BILI_ECHO_MARKERS: readonly string[] = [CODEX_COMPACT_ID_PREFIX, CODEX_COMPACT_SENTINEL];
+
+/** #10088: legacy-path marker scan over the full body text (no head window). */
+function collectBiliEchoMarkerHits(text: string): BiliEchoMarkerHits {
+    const positions: number[] = [];
+    let overflow = false;
+    for (const marker of BILI_ECHO_MARKERS) {
+        let from = 0;
+        for (;;) {
+            const at = text.indexOf(marker, from);
+            if (at < 0) break;
+            if (positions.length >= BILI_ECHO_MARKER_CAP) { overflow = true; break; }
+            positions.push(at);
+            from = at + marker.length;
+        }
+        if (overflow) break;
+    }
+    return { positions, overflow };
+}
+
+/**
+ * #10088: codex echoes bili's forged compaction item back in `input`
+ * (id `fc_bili_*` or encrypted_content `bili:acp:*`). The client entry's
+ * normalizeCodexEcho rewrites it into a summary handoff message, but the
+ * incremental probe synth-nulls `input`, blinding the entry — and an echo at
+ * the head is neither an anchor nor a model reply, so the probe bootstraps
+ * against a non-empty ledger (500) or forwards the raw fc_bili_ id upstream.
+ * Decline to the legacy full parse for these shapes (same gate-miss pattern as
+ * #9758 / #10009) so the entry normalizes the real input.
+ *
+ * Detection scans ALL conversation spans, not a fixed head window: the marker
+ * hit offsets narrow the candidate spans to those that literally contain a
+ * marker, and only those spans are decoded and checked structurally with
+ * isBiliCompactionItem. A marker quoted in user text parses to a non-item and
+ * does not decline. Discarded/unreadable and malformed candidate spans
+ * propagate (fail closed) rather than being swallowed into an armed probe.
+ */
+function isCodexBiliEchoShape(protocol: WireProtocol, view: ProbeScanView, body: IncrBodySource, hits: BiliEchoMarkerHits | undefined): boolean {
+    if (protocol !== "responses" || hits === undefined) return false;
+    if (hits.overflow) return true;
+    const checked = new Set<number>();
+    for (const pos of hits.positions) {
+        const idx = findElementIndex(view.messageSpans, pos);
+        if (idx < 0 || checked.has(idx)) continue;
+        checked.add(idx);
+        const sp = view.messageSpans[idx];
+        const element: unknown = JSON.parse(body.sliceText(sp.start, sp.end));
+        if (isBiliCompactionItem(element)) return true;
+    }
+    return false;
+}
+
 /**
  * #9758: cheaply recognise the PASSTHROUGH shapes the resend probe must NOT
  * arm. A side server-tool utility (web-search / web-fetch, #2500) and a dsh
@@ -774,6 +839,10 @@ export function probeFromScan(opts: {
     readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
     readonly imageProbeHit: boolean;
+    /** #10088: marker offsets for the codex bili-compaction echo gate (see
+     *  isCodexBiliEchoShape). Legacy path scans the body text; streaming path
+     *  carries the fused scanner's hits. */
+    readonly biliEcho?: BiliEchoMarkerHits;
 }): IncrProbeResult | null {
     const { gate, gateOn, view, anchors, body, imageProbeHit } = opts;
     if (!gateOn) return null;
@@ -807,6 +876,8 @@ export function probeFromScan(opts: {
     // Responses preamble declarations are lifted out of the body here and
     // handed to the lane decision alongside it (see IncrProbeHit.preambleToolItems).
     const preambleToolItems = collectPreambleToolItems(body, view.messageSpans, gate.protocol);
+
+    if (isCodexBiliEchoShape(gate.protocol, view, body, opts.biliEcho)) return null;
 
     // Anchor choice (#9051 server mirror): the LAST server-minted
     // `<bili-anchor>` ONLY. The res-tag split fallback is RETIRED: the client
@@ -1075,6 +1146,7 @@ export function probeIncrResend(opts: {
         anchors: scanAnchorTags(bodyText),
         body: legacyIncrBodySource(bodyText),
         imageProbeHit: true,
+        biliEcho: gate.protocol === "responses" ? collectBiliEchoMarkerHits(bodyText) : undefined,
     });
 }
 
