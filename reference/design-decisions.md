@@ -162,3 +162,5 @@ Full text: discussion #7064 §8；实现：本 PR（#6785）。
 **测试**：`tests/issue8949-acp-flow-retirement.test.ts`（新：四 codec 全 `""`、ClusterCounter 直通、assignRefs skip/legacy 不抛/h_ 仍抛、降级轮不炸）；`tests/egress-placeholder-8781.test.ts` 重切为数据形态/backstop（part 机制、view-row demotion、stamp 端到端 `""`→`r<rid>` + legacy 输入、迁移 backstop 含 ""-era 变体）；`tests/egress-orphan-reconcile.test.ts` #8953 point-3 重切为出生语义（doesNotThrow + 新 rid 入账）。
 
 **预存红（不在本条）**：`tests/server-issued-identity.test.ts`（10/11）、`tests/egress-kernel-no-h-8781.test.ts`（3 个）与 `tests/egress-idless-restart.test.ts`（1/2）在 master 基线以同一 h_ fault 形态红——#8953 h_ fault 落地时 fixture 未同步（fixture 显式 h_ id 进 record 腿被无条件拒绝），与本条无关，另行修复。egress 族全量扫描（46 文件）基线与本分支各 14 个预存红、失败清单逐字节相同（干净基线双臂对照，2026-12-20 评审验证）。
+
+**追加（2027-01-01，#9868）— #18 订正。** #18 所述「采集使能双门（env `BILI_IDENTITY_HARVEST` 或灰度键 `rollout.features.identityChannelHarvest` 任其一即可、均默认关 × 仅回环来源）」中「均默认关」已过时：rollout 键 `identityChannelHarvest` 现已 GA 默认 percent 100（GA #8279，见 `src/rollout.ts`），仅 env `BILI_IDENTITY_HARVEST` 仍为显式覆盖；双门其余语义（任其一即可 × 仅回环来源）不变。活文档以 AGENTS.md #18 与 docs/configuration.md 为准（#9859）。
