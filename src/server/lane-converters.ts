@@ -74,7 +74,7 @@ import { repairResponsesAssistantOrdering } from "./responses-ordering.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
-import { stampEgressRids } from "./egress-lane-io.js";
+import { egressAuthorityArmed, egressSwapConsume, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { codexCompactGate, codexCompactGatePre, codexCompactMode, hasCompactionTrigger, isCodexHost, stripBiliCompactionItems } from "../codex-compact.js";
 import { filterAbsentSummaries, markCodexForgeReanchor, readCodexHeadSections } from "./codex-forge.js";
 import { joinResponsesSystemSections } from "../responses-system-sections.js";
@@ -82,7 +82,7 @@ import { applyAbsorbView } from "../absorb.js";
 import { markDirty, snapshotMessages, type Session } from "../session.js";
 import { MSG_IDS_BODY_FIELD, MSG_SEQS_BODY_FIELD } from "../msgid-pin.js";
 import { EgressFullTableLoadError, type EgressViewRow } from "../storage/egress-state.js";
-import { EgressStoreMissingError, egressStoreMissingMessage } from "../storage/egress-record.js";
+import { EgressAuthorityRejectError, EgressIdentityFaultError, EgressStoreMissingError, egressStoreMissingMessage } from "../storage/egress-record.js";
 import type { ConversationIdentity } from "../session-id.js";
 import { conversationHeaderSource, resolveRelayAffinityPck } from "../session-id.js";
 import type { ProxyOptions } from "../config.js";
@@ -911,6 +911,14 @@ export function prepareResponsesCompact(
     const prevState = session.state;
     try {
         const projection = responsesToCore(forgeBody, { egressPlaneOn: egressPlaneActive });
+        if (egressPlaneActive) {
+            const armed = egressAuthorityArmed({ sideRequest: false, internalFallback: false });
+            const auth = resolveEgressAuthority({ session, st: egressOpLog!, sessionId: session.id, core: projection.msgs, log, armed });
+            if (armed && auth.swappedCore !== null) {
+                const swap = egressSwapConsume({ swappedCore: auth.swappedCore, tailFrom: auth.tailFrom, incrActive: false, incrSeedCount: -1, msgs: projection.msgs });
+                if (swap.consumed) projection.msgs = swap.msgs;
+            }
+        }
         // The forged handoff is one-shot with no tool channel: strip absorb so
         // no [ACP absorb] instruction bakes into the forged history, and run
         // the absorb view so absorbed pairs stay hidden in it (wire parity).
@@ -958,6 +966,8 @@ export function prepareResponsesCompact(
         session.state = prevState;
         // #9130 ruling: the full-table-load assertion is a hard fault — propagate, never degrade.
         if (err instanceof EgressFullTableLoadError) throw err;
+        // #10090 ruling: typed egress hard faults propagate; rule 0 forbids swallowing them into the #332 pass-through.
+        if (err instanceof EgressAuthorityRejectError || err instanceof EgressIdentityFaultError) throw err;
         // #332 contract, NOT a rule-0 fallback: a compaction we cannot answer
         // locally must reach upstream verbatim rather than be half-applied or
         // crash the turn. The forge is a pure local derivation over an already
