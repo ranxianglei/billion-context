@@ -2664,6 +2664,34 @@ export class SessionStore {
         }
     }
 
+    /** #sessions-list-perf: the SQL-paged web list's filter projection — egress-plane
+     *  instances ONLY (legacy-table instances keep the full-rebuild path),
+     *  authoritative baseline only. null → caller falls back. */
+    webListProbes(): import("./storage/store.js").WebListProbeRow[] | null {
+        if (this.webSummaryBaseline() !== "authoritative") return null;
+        const shadow = this.shadow;
+        if (!shadow) return null;
+        if (shadow.hasLegacyTables()) return null;
+        try {
+            return shadow.webListProbes();
+        } catch (e) {
+            loggerLog("warn", "[persist] webListProbes: " + String(e) + " — falling back to the full rebuild");
+            return null;
+        }
+    }
+
+    /** #sessions-list-perf: full rows by id — the paged list's ONE visible-page fetch. */
+    webSummaryRowsByIds(ids: readonly string[]): import("./storage/store.js").WebSummaryRow[] {
+        const shadow = this.shadow;
+        if (!shadow) return [];
+        try {
+            return shadow.webSummaryRows(ids);
+        } catch (e) {
+            loggerLog("warn", "[persist] webSummaryRowsByIds: " + String(e) + " — page rows unavailable");
+            return [];
+        }
+    }
+
     /** #2960 R2.1: durable identity lookup — (namespace, conversation id) →
      *  sessions row key. Null when unavailable or unclaimed. */
     lookupConversation(namespace: string, conversationId: string): string | null {
