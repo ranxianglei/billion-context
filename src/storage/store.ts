@@ -2607,6 +2607,7 @@ export class UnifiedStore {
     /** L1 witness probe: a sampled fingerprint of the FIRST live ids (the
      *  head of the id space is what survives rounds — the tail churns). */
     private snapWitnessProbe(sid: string): string {
+        if (!this.legacyTablesPresent) return sha256Hex("empty"); // KDD #25: missing legacy group = no message ids
         const rows = this.db
             .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq LIMIT 8")
             .all(sid) as { msg_id: string }[];
@@ -2629,6 +2630,7 @@ export class UnifiedStore {
         // the v1 identity map), so the answer is the sid itself and the
         // lookup is dropped entirely for those sessions.
         if (this.isEgressOnSession(sid)) return sid;
+        if (!this.legacyTablesPresent) return sid; // KDD #25: missing legacy group = no conversations binding
         return (
             (this.db.prepare("SELECT conversation_id FROM conversations WHERE session_id = ?").get(sid) as { conversation_id: string } | undefined)
                 ?.conversation_id ?? sid
@@ -2753,6 +2755,24 @@ export class UnifiedStore {
                 explainedGone: new Set<string>(),
             };
         }
+        if (!this.legacyTablesPresent) {
+            // KDD #25: a seven-table store has neither the legacy messages
+            // projection nor the l1_world ledger — there is no persisted
+            // element world to match, so every incoming id is new (anchor,
+            // no persistence; egress-on sessions returned above).
+            const now = Date.now();
+            return {
+                decision: {
+                    mode: "anchor",
+                    window: { tailIds: incoming.slice(-64), headIds: incoming.slice(0, 8), count: incoming.length, maxPos: incoming.length },
+                    newIdPos: incoming.map((id, i) => ({ id, pos: i + 1 })),
+                    goneIds: [],
+                    issuedAt: now,
+                    witness: `anchor: seven-table store, no legacy ledger (${incoming.length} ids)`,
+                },
+                explainedGone: new Set<string>(),
+            };
+        }
         const sessRaw = this.snapSessRawOf(sid);
         const now = Date.now();
         const l1 = snapL1Record(this.db, sessRaw, sid, this.snapWitnessProbe(sid), now);
@@ -2785,13 +2805,17 @@ export class UnifiedStore {
         // envelope head because a LIVE fold block covers them (the covered
         // messages stay in the ledger — compression deactivates the coverage,
         // not the rows). Pure ledger math, no per-row state table.
-        const goneRows = this.db
-            .prepare("SELECT m.msg_id FROM messages m JOIN blocks b ON b.session_id = m.session_id AND m.seq >= b.start_seq AND m.seq <= b.end_seq WHERE m.session_id = ? AND m.retired_at IS NULL AND b.active = 1")
-            .all(sid) as { msg_id: string }[];
+        const goneRows = this.legacyTablesPresent
+            ? (this.db
+                .prepare("SELECT m.msg_id FROM messages m JOIN blocks b ON b.session_id = m.session_id AND m.seq >= b.start_seq AND m.seq <= b.end_seq WHERE m.session_id = ? AND m.retired_at IS NULL AND b.active = 1")
+                .all(sid) as { msg_id: string }[])
+            : [];
         const explainedGone = new Set(goneRows.map((r) => r.msg_id));
         // The ledger frontier: the max live stamped seq (0 for an empty
         // ledger) — the M2 contiguity evidence anchors on it.
-        const maxSeq = (this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM messages WHERE session_id = ? AND retired_at IS NULL").get(sid) as { m: number }).m;
+        const maxSeq = this.legacyTablesPresent
+            ? (this.db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM messages WHERE session_id = ? AND retired_at IS NULL").get(sid) as { m: number }).m
+            : 0; // KDD #25: missing legacy group = no ledger frontier
         return stage0Decide({ db: this.db, sessRaw, ledgerId: sid, incoming, seqs: opts?.seqs ?? null, resync: opts?.resync, maxSeq, explainedGone, now, convBound: this.snapConvBound(sid) });
     }
 
@@ -2808,6 +2832,7 @@ export class UnifiedStore {
         // re-baselined by this path (the lane takes the legacy full path
         // this turn and the next pin re-anchors from the client's array).
         if (this.isEgressOnSession(sid)) return;
+        if (!this.legacyTablesPresent) return; // KDD #25: no l1_world ledger to reset
         const sessRaw = this.snapSessRawOf(sid);
         this.db
             .prepare("UPDATE l1_world SET tail_json = NULL, head_json = NULL, count = NULL, max_pos = NULL WHERE sess_raw = ?")
@@ -2824,6 +2849,7 @@ export class UnifiedStore {
         // EVERY session (conversation_id = session_id — a self-claim, not a
         // host identity). D2 applies only to HOST-namespace claims (the
         // agent registered a real conversation): namespace <> 'proxy'.
+        if (!this.legacyTablesPresent) return false; // KDD #25: missing legacy group = no host binding
         const row = this.db
             .prepare("SELECT 1 FROM conversations WHERE session_id = ? AND namespace <> 'proxy' LIMIT 1")
             .get(sid);
@@ -2837,6 +2863,7 @@ export class UnifiedStore {
      *  only stays stable when every presented id matches the ledger. Empty
      *  array = empty ledger (bootstrap: the full-list path must run). */
     snapMsgIdLiveIds(sid: string): string[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = empty ledger
         const rows = this.db
             .prepare("SELECT msg_id FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
             .all(sid) as { msg_id: string }[];
@@ -2886,6 +2913,7 @@ export class UnifiedStore {
             // READ-FALLBACK only (pre-migration latches stay readable until
             // that table is dropped — nothing NEW ever lands there).
             if (snapR3LatchedReadOnSession(this.db, sid)) return true;
+            if (!this.legacyTablesPresent) return false; // KDD #25: no l1_world legacy carrier
             return snapR3LatchedRead(this.db, this.snapSessRawOf(sid));
         } catch {
             return false; // schema/column edge: treat as unlatched, the in-memory breaker still fires
@@ -2904,7 +2932,7 @@ export class UnifiedStore {
         try {
             if (egressPlaneGateOn()) {
                 snapR3LatchWriteOnSession(this.db, sid, Date.now());
-            } else {
+            } else if (this.legacyTablesPresent) {
                 // egressPlane off → legacy l1 carrier, byte-identical to
                 // pre-migration: the l1 row is keyed by the SESSION RAW id
                 // (conversation id for conv-bound sessions), matching the
@@ -2933,7 +2961,7 @@ export class UnifiedStore {
             // dropped. Return non-null when EITHER carrier was latched — the
             // admin caller uses that to clear the in-memory breaker too.
             const fromSession = snapR3LatchClearOnSession(this.db, sessRaw);
-            const fromL1 = snapR3LatchClear(this.db, sessRaw);
+            const fromL1 = this.legacyTablesPresent ? snapR3LatchClear(this.db, sessRaw) : null; // KDD #25: no l1_world legacy carrier
             return fromSession ?? fromL1;
         } catch {
             return null;
@@ -2950,7 +2978,7 @@ export class UnifiedStore {
         try {
             const byRaw = new Map<string, { sessRaw: string; ledgerId: string; latchedAt: number }>();
             for (const r of snapR3LatchedListOnSessions(this.db)) byRaw.set(r.sessRaw, r);
-            for (const r of snapR3LatchedList(this.db)) {
+            for (const r of (this.legacyTablesPresent ? snapR3LatchedList(this.db) : [])) {
                 const have = byRaw.get(r.sessRaw);
                 if (!have || r.latchedAt > have.latchedAt) byRaw.set(r.sessRaw, r);
             }
@@ -2968,6 +2996,7 @@ export class UnifiedStore {
      *  while the breaker itself is keyed by the real sid. */
     snapSidOfRaw(sessRaw: string): string | null {
         if (sessRaw.length === 0) return null;
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no conversations binding
         try {
             return (this.db.prepare("SELECT session_id FROM conversations WHERE conversation_id = ? LIMIT 1").get(sessRaw) as { session_id: string } | undefined)
                 ?.session_id ?? null;
@@ -3929,6 +3958,9 @@ export class UnifiedStore {
      *  without resurrecting state.blocks. Idempotent; unknown ids no-op. */
     reapBlocks(sessionId: string, reapedIds: Set<string>, orphanContents: Map<string, { one: unknown; full: unknown }>): void {
         if (reapedIds.size === 0 && orphanContents.size === 0) return;
+        if (!this.legacyTablesPresent) {
+            throw new Error("[#9892] reapBlocks: the legacy blocks/orphan_blocks tables are absent on a seven-table store — nothing can be reaped");
+        }
         this.db.transaction(() => {
             for (const blockId of reapedIds) {
                 const row = this.db
@@ -4079,6 +4111,7 @@ export class UnifiedStore {
     /** #3928: zero-ref CAS garbage report — what `gc` / post-delete sweeps
      *  would release without running them (the gc dry-run plan row). */
     contentZeroRefReport(): { rows: number; bytesTotal: number } {
+        if (!this.legacyTablesPresent) return { rows: 0, bytesTotal: 0 }; // KDD #25: missing legacy group = no CAS rows
         const r = this.db
             .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(byte_len), 0) AS b FROM content WHERE refcount <= 0")
             .get() as { n: number; b: number };
@@ -4199,6 +4232,7 @@ export class UnifiedStore {
     archiveSession(sessionId: string, opts: { archiveDir: string }): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } {
         const row = this.getSessionRow(sessionId);
         if (!row) return { ok: false, reason: "not-found" };
+        if (!this.legacyTablesPresent) return { ok: false, reason: "seven-table store: no legacy projection to archive (messages/blocks/content/checkpoints are absent)" };
         // Identity consolidation (discussions/7591): the GC age-sweep excludes
         // egress-on sessions; the MANUAL paths (unifiedArchiveSession —
         // `bili sessions archive`) share this chokepoint and would otherwise
@@ -4288,6 +4322,7 @@ export class UnifiedStore {
      *  re-claims ON CONFLICT DO NOTHING (first claimant wins; the binding
      *  never left, so this is normally a no-op). */
     restoreArchived(sessionId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
+        if (!this.legacyTablesPresent) return { ok: false, reason: "seven-table store: archive restore needs the legacy projection tables (absent)" };
         const exportPath = join(opts.archiveDir, UnifiedStore.ARCHIVE_LOG_NAME);
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
         let dump: {
@@ -4433,6 +4468,7 @@ export class UnifiedStore {
      *  legitimate fold's covered rows always persist here (retire-don't-delete,
      *  #4390), so only a genuinely foreign block reads zero intersection. */
     allMessageIds(sessionId: string): string[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no messages
         const rows = this.db.prepare("SELECT msg_id FROM messages WHERE session_id = ?").all(sessionId) as Record<string, unknown>[];
         return rows.map((r) => r.msg_id as string);
     }
@@ -4445,6 +4481,7 @@ export class UnifiedStore {
      *  is preserved, not journaled-lossy. Idempotent: an already-absent block
      *  no-ops with reason 'not-found'. */
     archiveBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; exportPath?: string; reason?: string; contentRowsDeleted?: number } {
+        if (!this.legacyTablesPresent) return { ok: false, reason: "seven-table store: no legacy blocks/content tables to archive" };
         const row = this.db.prepare(
             "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json FROM blocks WHERE session_id = ? AND block_id = ?",
         ).get(sessionId, blockId) as Record<string, unknown> | undefined;
@@ -4484,6 +4521,7 @@ export class UnifiedStore {
      *  foreign key onto content; ON CONFLICT DO NOTHING stays as belt-and-
      *  braces behind the explicit twin probe. */
     restoreBlock(sessionId: string, blockId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {
+        if (!this.legacyTablesPresent) return { ok: false, reason: "seven-table store: block restore needs the legacy blocks/content tables (absent)" };
         const exportPath = join(opts.archiveDir, UnifiedStore.BLOCK_ARCHIVE_LOG_NAME);
         if (!existsSync(exportPath)) return { ok: false, reason: "export-missing" };
         let rawLines: string[];
@@ -4684,6 +4722,7 @@ export class UnifiedStore {
      *  contains `needle` (archive-gc tests use unique body texts; the CAS
      *  body is the full message JSON, so prefix matching would miss). */
     contentRefCountOfBody(needle: string): number {
+        if (!this.legacyTablesPresent) return 0; // KDD #25: missing legacy group = no CAS rows
         const row = this.db.prepare("SELECT refcount FROM content WHERE CAST(bytes AS TEXT) LIKE '%' || ? || '%'").get(needle) as { refcount: number } | undefined;
         return row ? row.refcount : 0;
     }
@@ -4704,6 +4743,9 @@ export class UnifiedStore {
         createdAt: number;
         stateJson: string;
     }): void {
+        if (!this.legacyTablesPresent) {
+            throw new Error("[#9892] insertCheckpoint: checkpoints are unavailable on a seven-table store (the legacy checkpoints/content tables are absent)");
+        }
         this.db.transaction(() => {
             const stateHash = this.putContent(cp.stateJson);
             this.db
@@ -4715,6 +4757,7 @@ export class UnifiedStore {
     }
 
     listCheckpoints(sessionId?: string): CheckpointRow[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         const cols = "cp_id, session_id, seq_at, block_set_hash, kind, created_at, pinned, label";
         return sessionId
             ? (this.db.prepare(`SELECT ${cols} FROM checkpoints WHERE session_id = ? ORDER BY created_at, cp_id`).all(sessionId) as CheckpointRow[])
@@ -4857,6 +4900,7 @@ export class UnifiedStore {
     }
 
     getCheckpoint(cpId: string): CheckpointRow | undefined {
+        if (!this.legacyTablesPresent) return undefined; // KDD #25: missing legacy group = no checkpoints
         return this.db
             .prepare("SELECT cp_id, session_id, seq_at, block_set_hash, kind, created_at, pinned, label FROM checkpoints WHERE cp_id = ?")
             .get(cpId) as CheckpointRow | undefined;
@@ -4865,6 +4909,9 @@ export class UnifiedStore {
     /** The frozen record blob (state_hash → CAS bytes). Throws if the row or
      *  the blob is missing — callers treat that as a corrupt checkpoint. */
     checkpointState(cpId: string): { stateJson: string; byteLen: number } {
+        if (!this.legacyTablesPresent) {
+            throw new Error(`[#9892] checkpointState: checkpoints are unavailable on a seven-table store (the legacy checkpoints/content tables are absent): ${cpId}`);
+        }
         const row = this.db.prepare("SELECT state_hash FROM checkpoints WHERE cp_id = ?").get(cpId) as
             | { state_hash: string }
             | undefined;
@@ -4879,6 +4926,9 @@ export class UnifiedStore {
     /** Drops a checkpoint row and releases its CAS refcount. Explicit delete
      *  overrides `pinned` — pinning protects against GC, not the operator. */
     deleteCheckpoint(cpId: string): boolean {
+        if (!this.legacyTablesPresent) {
+            throw new Error("[#9892] deleteCheckpoint: checkpoints are unavailable on a seven-table store (the legacy checkpoints/content tables are absent)");
+        }
         return this.db.transaction((): boolean => {
             const row = this.db.prepare("SELECT state_hash FROM checkpoints WHERE cp_id = ?").get(cpId) as
                 | { state_hash: string }
@@ -4952,6 +5002,12 @@ export class UnifiedStore {
     }
 
     counts(): Record<string, number> {
+        if (!this.legacyTablesPresent) {
+            // KDD #25: the core sessions table always exists; only the missing
+            // legacy projection group contributes zeros. Keep the same key shape.
+            const row = this.db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as { n: number };
+            return { sessions: row.n, messages: 0, refs: 0, blocks: 0, dead_refs: 0, content: 0, checkpoints: 0 };
+        }
         const out: Record<string, number> = {};
         for (const t of ["sessions", "messages", "refs", "blocks", "dead_refs", "content", "checkpoints"]) {
             const row = this.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number };
@@ -4961,6 +5017,7 @@ export class UnifiedStore {
     }
 
     contentDedupReport(): { rows: number; bytesTotal: number; refcounted: number } {
+        if (!this.legacyTablesPresent) return { rows: 0, bytesTotal: 0, refcounted: 0 }; // KDD #25: missing legacy group = no data
         const row = this.db
             .prepare("SELECT COUNT(*) AS n, COALESCE(SUM(byte_len),0) AS b, COALESCE(SUM(refcount),0) AS r FROM content")
             .get() as { n: number; b: number; r: number };
@@ -5021,6 +5078,7 @@ export class UnifiedStore {
      *  conversation id) pair to its sessions row key. Null when the pair was
      *  never claimed. */
     lookupConversation(namespace: string, conversationId: string): string | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no bindings
         const row = this.db
             .prepare("SELECT session_id FROM conversations WHERE namespace = ? AND conversation_id = ?")
             .get(namespace, conversationId) as { session_id: string } | undefined;
@@ -5030,6 +5088,7 @@ export class UnifiedStore {
     /** All identity bindings, optionally filtered by namespace (test/web
      *  consumption face). */
     listConversationBindings(namespace?: string): { namespace: string; conversationId: string; sessionId: string; claimedAt: number }[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         const rows = (namespace === undefined
             ? this.db.prepare("SELECT namespace, conversation_id, session_id, claimed_at FROM conversations ORDER BY namespace, conversation_id").all()
             : this.db
@@ -5051,9 +5110,12 @@ export class UnifiedStore {
      *  count, so a leading block with neither defers to the next block
      *  (the MySQL sibling query carries the same filter). */
     sessionSummaries(): SessionSummaryRow[] {
-        const rows = this.db
-            .prepare(
-                `WITH bl AS (
+        // KDD #25: a 7-table (egress) instance has no legacy blocks table.
+        // sessions is core, and the export list fast path treats [] as an
+        // authoritative empty list (not "unavailable"), so keep serving the
+        // sessions rows with the block-derived fields empty.
+        const sql = this.legacyTablesPresent
+            ? `WITH bl AS (
                      SELECT b.session_id, b.ord,
                             CASE WHEN json_valid(b.payload_json) THEN b.payload_json END AS payload
                      FROM blocks b
@@ -5073,9 +5135,13 @@ export class UnifiedStore {
                             AND (json_extract(bl.payload, '$.topic') IS NOT NULL
                                  OR json_extract(bl.payload, '$.summary') IS NOT NULL)
                           ORDER BY bl.ord LIMIT 1) AS firstSummary
-                   FROM sessions s`,
-            )
-            .all() as {
+                   FROM sessions s`
+            : `SELECT s.session_id AS sessionId, s.host_title AS hostTitle, s.title AS title, s.label AS label,
+                      s.protocol AS protocol, s.origin AS origin, s.namespace AS namespace, s.stats_json AS statsJson,
+                      s.status AS status, s.updated_at AS updatedAt,
+                      0 AS blocks, NULL AS latestBlockAt, NULL AS firstTopic, NULL AS firstSummary
+                 FROM sessions s`;
+        const rows = this.db.prepare(sql).all() as {
             sessionId: string;
             hostTitle: string | null;
             title: string | null;
@@ -5267,6 +5333,7 @@ export class UnifiedStore {
     }
 
     private getContent(hash: string): string | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no CAS rows
         const row = this.db.prepare("SELECT bytes FROM content WHERE hash = ?").get(hash) as
             | { bytes: Buffer }
             | undefined;
@@ -5277,6 +5344,7 @@ export class UnifiedStore {
     /** Scalar drift arbitration without reading or decoding block CAS views.
      *  Count rows even when the session header is absent, as getBlocks does. */
     activeBlockCount(sessionId: string): number {
+        if (!this.legacyTablesPresent) return 0; // KDD #25: missing legacy group = no data (0 never wins drift arbitration)
         const row = this.db.prepare("SELECT COUNT(*) AS n FROM blocks WHERE session_id = ? AND active = 1")
             .get(sessionId) as { n: number };
         return row.n;
@@ -5284,6 +5352,7 @@ export class UnifiedStore {
 
     /** Small arbitration fields for lazy reads; no serialized session surfaces. */
     getLoadHeader(sessionId: string): { requests: number; nextBlockId: number; activeBlockCount: number; mappedRefCount: number } | null {
+        if (!this.legacyTablesPresent) return null; // KDD #25: missing legacy group = no data
         const row = this.db.prepare(`
             SELECT next_block_id, stats_json,
                 (SELECT COUNT(*) FROM blocks WHERE session_id = ? AND active = 1) AS active_blocks,
@@ -5337,6 +5406,7 @@ export class UnifiedStore {
      *  decoding (storage-bounded-load / issue4739-storage-read-snapshot pin
      *  this shape). */
     getBlockContents(sessionId: string, opts: { limit: number; offset?: number }): Pick<BlockRow, "blockId" | "summary" | "one">[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no blocks
         const rows = this.db.prepare(`SELECT b.block_id, b.one_hash, COALESCE(b.summary_bytes, s.bytes) AS summary_bytes, o.bytes AS one_bytes
             FROM (SELECT block_id, ord, summary_hash, one_hash, summary_bytes FROM blocks
                 WHERE session_id = ? ORDER BY ord, block_id LIMIT ? OFFSET ?) b
@@ -5394,6 +5464,7 @@ export class UnifiedStore {
      *  stay on their legacy refs (kept honestly instead of re-bound wrongly). */
     /** #4316 PR3/3: live (non-retired) row count. */
     liveRowCount(sessionId: string): number {
+        if (!this.legacyTablesPresent) return 0; // KDD #25: missing legacy group = no messages
         const row = this.db
             .prepare("SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND retired_at IS NULL")
             .get(sessionId) as Record<string, unknown>;
@@ -5414,6 +5485,7 @@ export class UnifiedStore {
     }
 
     seqByRaw(sessionId: string): Map<string, number> {
+        if (!this.legacyTablesPresent) return new Map(); // KDD #25: missing legacy group = no messages
         const rows = this.db
             .prepare(
                 "SELECT msg_id, MIN(seq) AS seq, COUNT(*) AS n FROM messages WHERE session_id = ? AND retired_at IS NULL GROUP BY msg_id",
@@ -5603,6 +5675,7 @@ export class UnifiedStore {
      *  BYTES never ride the outbound — loading them per request is pure read
      *  amplification on big folded sessions. */
     messageIdRows(sessionId: string): { seq: number; msgId: string; ts: number | null }[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no data
         const rows = this.db
             .prepare("SELECT seq, msg_id, ts FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
             .all(sessionId) as Record<string, unknown>[];
@@ -5614,6 +5687,7 @@ export class UnifiedStore {
      *  are merged before querying the uncovered gaps in bounded batches.
      *  Empty interval list = every live row. */
     uncoveredRows(sessionId: string, intervals: readonly [number, number][]): (MessageRow & { contentHash: string })[] {
+        if (!this.legacyTablesPresent) return []; // KDD #25: missing legacy group = no rows
         const merged: [number, number][] = [];
         for (const [start, end] of [...intervals].sort((a, b) => a[0] - b[0])) {
             if (start > end) continue;
@@ -5658,6 +5732,7 @@ export class UnifiedStore {
      *  the metadata query separate avoids holding a whole history's BLOBs
      *  alongside all of its decoded strings. Hashes preserve row identity. */
     private *messageContents(rows: readonly Record<string, unknown>[]): Generator<readonly [Record<string, unknown>, string]> {
+        if (!this.legacyTablesPresent) return; // KDD #25: missing legacy group = no content rows
         const CHUNK = 500;
         for (let i = 0; i < rows.length; i += CHUNK) {
             const chunk = rows.slice(i, i + CHUNK);
@@ -5746,6 +5821,7 @@ export class UnifiedStore {
     /** #3762 test/ops helper: refcount of the content row holding exactly
      *  these media bytes. */
     mediaRefCount(bytes: string): number {
+        if (!this.legacyTablesPresent) return 0; // KDD #25: missing legacy group = no CAS rows
         const row = this.db.prepare("SELECT refcount FROM content WHERE CAST(bytes AS TEXT) = ?").get(bytes) as { refcount: number } | undefined;
         return row ? row.refcount : 0;
     }
