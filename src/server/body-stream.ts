@@ -1455,6 +1455,8 @@ export function probeStreamedBody(
     streamed: StreamedBody,
     protocol: WireProtocol,
     gate: IncrGate,
+    headers?: Record<string, string | string[] | undefined>,
+    stickyDsh?: () => boolean,
 ): IncrProbeResult | null {
     if (scan.view === null) return null;
     return probeFromScan({
@@ -1464,6 +1466,8 @@ export function probeStreamedBody(
         anchors: scan.anchors,
         body: streamed.body,
         imageProbeHit: scan.imageProbeHit,
+        headers,
+        stickyDsh,
     });
 }
 

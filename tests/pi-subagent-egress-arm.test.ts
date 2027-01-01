@@ -147,8 +147,12 @@ test("the pi-subagent fallback channel is armed: ack + latch + ledger-authority 
         // ---- turn 2: the child replays its history — with DRIFTED bytes on
         // the booked message. The ledger is the single content authority:
         // the paired slot must go out with the LEDGER's bytes, not the
-        // client's drifted replay.
-        const r2 = await h.post({ model: MODEL, stream: false, max_tokens: 1024, messages: [{ role: "system", content: CHILD_SYSTEM }, { role: "user", content: "CHILD-U0-DRIFT" }, { role: "assistant", content: "ok" }, { role: "user", content: "CHILD-U1" }], tools: [READ_TOOL] });
+        // client's drifted replay. The assistant turn echoes the turn-1
+        // response content verbatim (the #8920 res citation tag rides in it —
+        // the genuine-reply fork point the probe scans for).
+        const assistant1 = (JSON.parse(r1.body) as { choices: Array<{ message: { content: string } }> }).choices[0].message.content;
+        assert.match(assistant1, /<acp dir="res"[^>]*>m\d+<\/acp>/, "turn 1's response carries the res citation tag the child echoes");
+        const r2 = await h.post({ model: MODEL, stream: false, max_tokens: 1024, messages: [{ role: "system", content: CHILD_SYSTEM }, { role: "user", content: "CHILD-U0-DRIFT" }, { role: "assistant", content: assistant1 }, { role: "user", content: "CHILD-U1" }], tools: [READ_TOOL] });
         assert.equal(r2.status, 200, `turn 2 -> ${r2.status}: ${r2.body.slice(0, 300)}`);
         assert.match(r2.header("x-bili-ack") ?? "", /^\d+$/, "the booked turn acks again");
         await h.settle();
