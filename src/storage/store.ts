@@ -5119,6 +5119,8 @@ export class UnifiedStore {
                         s.protocol AS protocol, s.origin AS origin, s.status AS status, s.updated_at AS updatedAt,
                         s.stats_json AS statsJson, s.metadata_json AS metadataJson,
                         (SELECT COUNT(*) FROM bl WHERE bl.session_id = s.session_id) AS blocks,
+                        (SELECT COUNT(*) FROM egress_state es
+                          WHERE es.session_id = s.session_id AND es.msgid NOT IN ('egress-system', 'egress-tools')) AS egressRecords,
                         (SELECT json_extract(bl.payload, '$.topic') FROM bl
                           WHERE bl.session_id = s.session_id
                             AND (json_extract(bl.payload, '$.topic') IS NOT NULL
@@ -5148,6 +5150,7 @@ export class UnifiedStore {
                 firstTopic: string | null;
                 firstSummary: string | null;
                 activeCompressed: number | null;
+                egressRecords: number;
             }>;
         return rows.map((r) => ({
             sessionId: r.sessionId,
@@ -5164,7 +5167,11 @@ export class UnifiedStore {
             firstTopic: r.firstTopic,
             firstSummary: r.firstSummary,
             activeCompressedTokens: r.activeCompressed ?? 0,
-            egressRecords: 0,
+            // #9875: an upgrade install (legacy tables already present) takes
+            // this branch — hardcoding 0 here made every egress-on session an
+            // isEmptyStub() and hid it from the web list. Same head-row rule
+            // as the 7-table branch above (isEgressHeadRow: system + tools).
+            egressRecords: r.egressRecords ?? 0,
         }));
     }
 
