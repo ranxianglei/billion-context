@@ -41,6 +41,9 @@ interface LogQueryOptions {
     winSec: number;
     /** Max physical lines returned (the NEWEST part of the selection). */
     n: number;
+    /** Level filter — only "error" is supported today; selection keeps rows
+     *  whose level token is [error] (intersected with q when both are given). */
+    level?: "error";
 }
 
 interface LogQueryResult {
@@ -53,6 +56,9 @@ interface LogQueryResult {
     lines: string[];
     /** Present iff filtered: parallel to lines — true on actual hits. */
     isMatch?: boolean[];
+    /** Parallel to lines: true on [error] rows — present only when at least
+     *  one row carries the flag (the web viewer marks them red). */
+    errFlags?: boolean[];
 }
 
 // Bare local-time stamps (current format) and the older `Z` / offset forms all
@@ -64,6 +70,13 @@ function parseTs(line: string): number {
     if (!m) return NaN;
     const v = Date.parse(m[1]!);
     return Number.isFinite(v) ? v : NaN;
+}
+
+/** The level token sits right after the stamp ('<ts> [level] ...'); multi-line
+ *  events repeat ts+level on every physical row, so a per-line probe is exact. */
+function isErrorLine(line: string): boolean {
+    const m = TS_RE.exec(line);
+    return m !== null && /^\s*\[error\]/.test(line.slice(m[1]!.length));
 }
 
 /** Fixed-capacity ring of selected rows — memory is the answer size, however
@@ -149,9 +162,25 @@ export async function queryLogFiles(
     opts: LogQueryOptions,
     readOpts: ReadLogLinesOptions = {},
 ): Promise<LogQueryResult> {
+    const r = await selectLogFiles(files, q, opts, readOpts);
+    // Flag [error] rows for the viewer's red marking — only when at least one
+    // row carries the flag, so error-free answers keep the wire shape they had.
+    const errFlags = r.lines.map(isErrorLine);
+    return errFlags.some(Boolean) ? { ...r, errFlags } : r;
+}
+
+async function selectLogFiles(
+    files: readonly string[],
+    q: string,
+    opts: LogQueryOptions,
+    readOpts: ReadLogLinesOptions = {},
+): Promise<LogQueryResult> {
     const n = Math.max(1, Math.floor(opts.n));
     const qLower = q.toLowerCase();
-    const hitOf = (line: string): boolean => qLower.length > 0 && line.toLowerCase().includes(qLower);
+    const hitOf = (line: string): boolean => {
+        if (opts.level === "error" && !isErrorLine(line)) return false;
+        return qLower.length > 0 ? line.toLowerCase().includes(qLower) : opts.level === "error";
+    };
     if (readOpts.onError) {
         const onError = readOpts.onError;
         let failedFiles: Set<string> | undefined;
@@ -166,7 +195,7 @@ export async function queryLogFiles(
         };
     }
 
-    if (!qLower) {
+    if (!qLower && opts.level !== "error") {
         // Raw tail: no filter, no isMatch, no cap-related survivors beyond n.
         const tail = new Tail(n);
         let total = 0;

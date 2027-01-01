@@ -21,7 +21,7 @@ const MERGE: string[] = Array.from({ length: 9 }, (_, i) => mkLine(i, i === 2 ||
 /** Write `lines` as one generation file and query it through the real reader —
  *  the engine no longer accepts a materialized array, so every case exercises
  *  the streaming path end to end. */
-async function query(lines: string[], q: string, opts: { ctx: number; winSec: number; n: number }) {
+async function query(lines: string[], q: string, opts: { ctx: number; winSec: number; n: number; level?: "error" }) {
     const dir = mkdtempSync(path.join(tmpdir(), "logs-query-"));
     try {
         const file = path.join(dir, "bili.log");
@@ -224,4 +224,44 @@ test("time-window returns no context when rotation removes every hit between pas
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test("level=error: only error rows, tail-capped, isMatch aligned", async () => {
+    const lines = Array.from({ length: 10 }, (_, i) =>
+        `${new Date(T0 + i * 60_000).toISOString()} [${i % 3 === 0 ? "error" : i % 3 === 1 ? "warn" : "info"}] line-${i}`,
+    );
+    const r = await query(lines, "", { ctx: 0, winSec: 0, n: 100, level: "error" });
+    assert.equal(r.total, 4);
+    assert.deepEqual(r.lines, lines.filter((_, i) => i % 3 === 0));
+    assert.deepEqual(r.isMatch, [true, true, true, true]);
+    assert.deepEqual(r.errFlags, [true, true, true, true]);
+});
+
+test("level=error intersects a substring query", async () => {
+    const lines = [
+        `${new Date(T0).toISOString()} [error] boom-one`,
+        `${new Date(T0 + 60_000).toISOString()} [warn] boom-two`,
+        `${new Date(T0 + 120_000).toISOString()} [error] boom-three`,
+    ];
+    const r = await query(lines, "boom", { ctx: 0, winSec: 0, n: 100, level: "error" });
+    assert.equal(r.total, 2);
+    assert.deepEqual(r.lines, [lines[0], lines[2]]);
+});
+
+test("level=error with none present: empty result, no errFlags", async () => {
+    const r = await query(ALL, "", { ctx: 0, winSec: 0, n: 100, level: "error" });
+    assert.equal(r.total, 0);
+    assert.deepEqual(r.lines, []);
+    assert.equal(r.errFlags, undefined);
+});
+
+test("plain query flags error rows without filtering them", async () => {
+    const lines = [
+        `${new Date(T0).toISOString()} [info] fine`,
+        `${new Date(T0 + 60_000).toISOString()} [error] bad`,
+    ];
+    const r = await query(lines, "", { ctx: 0, winSec: 0, n: 100 });
+    assert.equal(r.total, 2);
+    assert.equal(r.isMatch, undefined);
+    assert.deepEqual(r.errFlags, [false, true]);
 });

@@ -6066,9 +6066,14 @@ function changelogCatOf(rawLine) {
         // Context expansion vs time window (window wins — it implies context).
         const winChk = $("log-win");
         const ctxChk = $("log-ctx");
-        if (winChk && winChk.checked) return "&win=120";
-        if (ctxChk && ctxChk.checked) return "&ctx=3";
-        return "";
+        let ex = "";
+        if (winChk && winChk.checked) ex = "&win=120";
+        else if (ctxChk && ctxChk.checked) ex = "&ctx=3";
+        // The error-only filter rides the same view extras so the filtered
+        // view and its download stay consistent.
+        const errChk = $("log-err-only");
+        if (errChk && errChk.checked) ex += "&level=error";
+        return ex;
     }
     async function loadLogs() {
         const qEl = $("log-search");
@@ -6091,9 +6096,9 @@ function changelogCatOf(rawLine) {
                 bodyEl.textContent = t("logs.empty");
             } else if (Array.isArray(d.isMatch)) {
                 // Filtered view: highlight hits, dim context/time-window rows.
-                bodyEl.innerHTML = rows.map(function (l, i) { return '<div class="' + (d.isMatch[i] ? "lm-hit" : "lm-ctx") + '">' + escapeHtml(l) + "</div>"; }).join("");
+                bodyEl.innerHTML = rows.map(function (l, i) { return '<div class="' + (d.isMatch[i] ? "lm-hit" : "lm-ctx") + (d.errFlags && d.errFlags[i] ? " lm-err" : "") + '">' + escapeHtml(l) + "</div>"; }).join("");
             } else {
-                bodyEl.textContent = rows.join("\\n");
+                bodyEl.innerHTML = rows.map(function (l, i) { return '<div class="' + (d.errFlags && d.errFlags[i] ? "lm-err" : "") + '">' + escapeHtml(l) + "</div>"; }).join("");
             }
             return true;
         } catch (e) { /* the log endpoint is best-effort; stay quiet */ lastErrMsg = friendlyMsg(e); return false; }
@@ -6201,7 +6206,7 @@ function changelogCatOf(rawLine) {
         if (lsearch) lsearch.addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(loadLogs, 400); });
         const llines = $("log-lines");
         if (llines) llines.addEventListener("change", loadLogs);
-        for (const id of ["log-ctx", "log-win"]) {
+        for (const id of ["log-ctx", "log-win", "log-err-only"]) {
             const control = $(id);
             if (control) control.addEventListener("change", loadLogs);
         }
