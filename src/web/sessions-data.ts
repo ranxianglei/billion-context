@@ -1194,10 +1194,15 @@ function tryBuildSessionPageEgress(query: SessionPageQuery): SessionPageResult |
             protocol: str(p.protocol),
             clientHint: str(p.pluginAgent) || str(p.metaClientHint) || "",
             parentSessionId: str(p.derivedFromSessionId) ?? str(p.derivedFromLegacy),
-            requests: Math.max(num(p.statsRequests), num(p.ledgerRequests)),
+            // The ledger side deliberately mirrors summaryOf's RAW JS coercion:
+            // the old path never num()'s cacheLedger.agg.requests, so a JSON
+            // string "3" counts as 3 there ("3" > 0, Math.max coercion) and
+            // flips stub hiding. Number() reproduces ToNumber for every
+            // JSON-representable value — keep the two paths byte-identical.
+            requests: Math.max(num(p.statsRequests), Number(p.ledgerRequests ?? 0)),
             contextTokens: Math.max(0, num(p.statsContextTokens)),
             blocks: 0,
-            hasLedger: num(p.ledgerRequests) > 0,
+            hasLedger: Number(p.ledgerRequests ?? 0) > 0,
             hasEgress: p.egressRecords > 0,
             live: false,
             restored: true,

@@ -58,6 +58,10 @@ const SEEDS: SeedRow[] = [
     { id: "sq-live", protocol: "anthropic", title: "live twin", updatedAt: T0 - 8 * HOUR, stats: { requests: 99, contextTokens: 9999 } },
     // Empty-string pluginAgent must fall through to clientHint (summaryOf semantics).
     { id: "sq-empty-agent", protocol: "openai", title: "empty agent", updatedAt: T0 - 9 * HOUR, stats: { requests: 2, contextTokens: 0 }, metadata: { pluginAgent: "", clientHint: "chrome" } },
+    // A JSON-STRING cacheLedger.agg.requests: the old path compares it raw
+    // ("3" > 0 is true, Math.max coerces), so it counts as 3 and stays
+    // visible — num() would zero it and silently flip stub hiding.
+    { id: "sq-strledger", protocol: "openai", title: "string ledger", updatedAt: T0 - 10 * HOUR, stats: { requests: 1, contextTokens: 0 }, metadata: { cacheLedger: { agg: { requests: "3" } } } },
 ];
 
 interface Q {
@@ -95,6 +99,25 @@ test("#sessions-list-perf: the SQL-paged list matches the full-rebuild path over
             "INSERT INTO egress_state (session_id, rid, msgid, part_num, pos, op_seq, tokens, type, direction, role, ts, sys_in, payload, bytes, created_at) VALUES (?, 1, 'm1', 0, 1, 1, 10, 'text', 'req', 'user', ?, 0, '', '{}', ?)",
         ).run("sq-egress", T0, T0);
 
+        // Non-vacuity gate: the fast path must actually run. If the dispatch
+        // gate bailed (non-authoritative baseline / legacy tables / degraded
+        // sidecar), both sides of the differential below would be the full
+        // rebuild and every comparison would pass without testing anything.
+        {
+            const original = store.webListProbes.bind(store);
+            let calls = 0;
+            store.webListProbes = () => {
+                calls++;
+                return original();
+            };
+            try {
+                await buildSessionPage({ pageSize: 3 });
+            } finally {
+                store.webListProbes = original;
+            }
+            assert.ok(calls > 0, "the SQL-paged path must be active for the differential matrix to mean anything");
+        }
+
         const queries: Q[] = [
             { pageSize: 3 },
             { page: 2, pageSize: 3 },
@@ -131,8 +154,8 @@ test("#sessions-list-perf: the SQL-paged list matches the full-rebuild path over
 
         // Direct edge assertions on the new path.
         const p1 = await buildSessionPage({ pageSize: 50 });
-        assert.equal(p1.unfilteredTotal, 8, "9 seeded, 1 empty stub hidden");
-        assert.equal(p1.total, 8);
+        assert.equal(p1.unfilteredTotal, 9, "10 seeded, 1 empty stub hidden");
+        assert.equal(p1.total, 9);
         assert.equal(hiddenEmptyCount(), 1);
         assert.ok(!p1.sessions.some((s) => s.id === "sq-stub"), "the empty stub stays hidden");
         assert.equal(p1.sessions[0].id, "sq-live", "the live session sorts first");
@@ -143,10 +166,13 @@ test("#sessions-list-perf: the SQL-paged list matches the full-rebuild path over
         assert.equal(eg?.hasEgress, true, "an egress record keeps a 1-request session visible");
         const led = p1.sessions.find((s) => s.id === "sq-ledger");
         assert.equal(led?.requests, 7, "cacheLedger.agg.requests counts even with stats.requests 0");
+        const str = p1.sessions.find((s) => s.id === "sq-strledger");
+        assert.equal(str?.requests, 3, "a JSON-string ledger count coerces like the old path (not zero)");
+        assert.equal(str?.hasLedger, true);
         assert.deepEqual(p1.protocols, ["anthropic", "openai"]);
         assert.deepEqual(p1.clients, ["chrome", "cursor", "vscode"]);
-        // Ordering: live, a, b, c, egress, ledger, dup, empty-agent (by updatedAt desc).
-        assert.deepEqual(p1.sessions.map((s) => s.id), ["sq-live", "sq-a", "sq-b", "sq-c", "sq-egress", "sq-ledger", "sq-dup", "sq-empty-agent"]);
+        // Ordering: live, a, b, c, egress, ledger, dup, empty-agent, strledger (updatedAt desc).
+        assert.deepEqual(p1.sessions.map((s) => s.id), ["sq-live", "sq-a", "sq-b", "sq-c", "sq-egress", "sq-ledger", "sq-dup", "sq-empty-agent", "sq-strledger"]);
         // The page fetch only ever asks for the visible ids.
         assert.deepEqual(store.webSummaryRowsByIds([]), [], "an empty id list short-circuits");
         const one = store.webSummaryRowsByIds(["sq-a"]);
