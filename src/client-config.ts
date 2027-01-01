@@ -1320,9 +1320,11 @@ export function readZedConfig(env: NodeJS.ProcessEnv = process.env): ZedConfig {
     const home = os.homedir();
     const file = path.join(nonEmpty(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME! : path.join(home, ".config"), "zed", "settings.json");
     try {
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as {
+        const errors: ParseError[] = [];
+        const parsed = parseJsonc(fs.readFileSync(file, "utf8"), errors, { allowTrailingComma: true }) as {
             language_models?: Record<string, Record<string, { api_url?: unknown }> | undefined>;
         };
+        if (errors.length > 0) return {};
         const baseUrls: string[] = [];
         for (const family of ["openai_compatible", "anthropic_compatible"]) {
             const providers = parsed.language_models?.[family] ?? {};
