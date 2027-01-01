@@ -94,7 +94,11 @@ test("#9885: above-frontier phantom clamp is NOT disturbed by the override", () 
     );
 });
 
-test("#9885: auto-split (one request → several blocks) → union min-start/max-end", () => {
+// Defensive union: the kernel normally mints ONE block per spec (applySingleRange),
+// so several foldedSpans sharing a requested range is a synthetic/forward-looking
+// shape (e.g. duplicate specs). The union min-start/max-end logic must still be
+// correct if it ever occurs — it is not a claim that auto-split creates multiple blocks.
+test("#9885: union across foldedSpans sharing a requested range → min-start/max-end", () => {
     assert.equal(
         effectiveCompressedDetail(
             [{ startRef: "m00005", endRef: "m00010" }],
@@ -184,6 +188,30 @@ test("#9885: whitespace-drifted ref still matches (trim both sides, N1)", () => 
             [{ requestedStartRef: " m00005 ", requestedEndRef: "m00010", startRef: "m00008", endRef: "m00010" }],
         ),
         "m00008–m00010",
+    );
+});
+
+test("#9885: highest=0 (empty ref map) → never invents a ceiling, requested display", () => {
+    assert.equal(
+        effectiveCompressedDetail(
+            [{ startRef: "m00005", endRef: "m00010" }],
+            0,
+            [],
+            [{ requestedStartRef: "m00005", requestedEndRef: "m00010", startRef: "m00008", endRef: "m00010" }],
+        ),
+        "m00005–m00010",
+    );
+});
+
+test("#9885: matched foldedSpan with a non-m-ref actual span → safe fallback to request", () => {
+    assert.equal(
+        effectiveCompressedDetail(
+            [{ startRef: "m00005", endRef: "m00010" }],
+            14,
+            [],
+            [{ requestedStartRef: "m00005", requestedEndRef: "m00010", startRef: "b2", endRef: "b3" }],
+        ),
+        "m00005–m00010",
     );
 });
 
