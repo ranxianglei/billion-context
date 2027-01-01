@@ -1301,69 +1301,105 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     if (ts.isBreakStatement(stmt)) { st.breakCond = bool(ctx, true); return; }
     if (ts.isContinueStatement(stmt)) { st.continueCond = bool(ctx, true); return; }
     if (ts.isSwitchStatement(stmt)) {
-      // Desugar to if-chain over case expressions (guarded code has small
-      // switches), with JS entry semantics: a clause's body runs when the
-      // discriminant matches (or `default` is reached with no prior match)
-      // AND no earlier entered clause broke out. Dead clauses (entry folds
-      // false) are never executed — eager execution of provably-dead bodies
-      // wasted terms and forced untranslatable code into the model.
       const disc = evalExpr(stmt.expression, frame, st, depth);
-      // Clauses must start from the SAME pre-switch state. Copying from the
-      // accumulated (already-merged) frame let each later arm see earlier
-      // arms' pushes — arm N's msgs.push landed at a DIFFERENT slot than
-      // arm N-1's, and the iteration merge then fused two arms' objects
-      // into one field-union ghost (anthropic parse: thinking msg merged
-      // with tool_use msg, text degraded to any).
-      const flat = (xs: readonly ts.Statement[]): ts.Statement[] => xs.flatMap(x => ts.isBlock(x) ? flat(x.statements) : [x]);
-      // Empty labels (`case "a": case "b": {…}`) are grouping, not fallthrough.
-      const hasFallthrough = stmt.caseBlock.clauses.some((c, ci) =>
-        ci < stmt.caseBlock.clauses.length - 1 && c.statements.length > 0 && !flat(c.statements).some(x => ts.isBreakStatement(x) || ts.isReturnStatement(x) || ts.isThrowStatement(x)));
-      if (hasFallthrough) degrade(st, stmt, "switch fallthrough (no break) not modeled");
-      const base: Frame = { vars: new Map(frame.vars) };
-      let matched = bool(ctx, false); // some earlier case compared equal
-      let stopped: Bool<"main"> | null = null; // an entered clause broke out
-      for (const clause of stmt.caseBlock.clauses) {
-        let enter: Bool<"main">;
-        if (ts.isCaseClause(clause)) {
-          const cv = evalExpr(clause.expression, frame, st, depth);
-          const eq = valEq(disc, cv);
-          if (eq === null) {
-            degrade(st, clause.expression, "case comparison degraded");
-            matched = bool(ctx, true); // unconstrained — conservative over-approx
-            enter = bool(ctx, true);
-          } else {
-            matched = orFold(matched, eq) ?? bool(ctx, false);
-            enter = eq ?? bool(ctx, true);
-          }
-        } else {
-          enter = notFold(matched);
+      const clauses = stmt.caseBlock.clauses;
+      const entries: { index: number; cond: Bool<"main"> }[] = [];
+      let matched = bool(ctx, false);
+      let defaultIndex = -1;
+      for (let ci = 0; ci < clauses.length; ci++) {
+        const clause = clauses[ci]!;
+        if (ts.isDefaultClause(clause)) {
+          defaultIndex = ci;
+          continue;
         }
-        if (stopped) enter = andFold(enter, notFold(stopped)) ?? enter;
-        const cf: Frame = { vars: new Map(base.vars) };
-        const cs: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations };
-        const enterC = constBool(enter);
-        if (enterC === false) continue; // dead clause: never executed
-        for (const inner of clause.statements) execStmt(inner, cf, cs, depth);
-        // JS semantics: `break` inside a switch exits the SWITCH, not the
-        // enclosing loop. The clause's breakCond is consumed here — only
-        // return/throw/continue propagate outward.
-        const broke = cs.breakCond;
-        cs.breakCond = null;
-        if (enterC === true) {
-          // Live clause: apply in-frame (no ITE wrapper needed).
-          for (const [k2, v] of cf.vars) frame.vars.set(k2, v);
-          const __cs_ret = cs.ret ?? st.ret; st.ret = __cs_ret as SymVal | null; st.hardRet = st.hardRet || cs.hardRet; 
-          st.thrown = cs.thrown ?? st.thrown;
-          st.breakCond = st.breakCond ? (orFold(st.breakCond, cs.breakCond ?? bool(ctx, false)) ?? null) : cs.breakCond;
-          st.continueCond = st.continueCond ? (orFold(st.continueCond, cs.continueCond ?? bool(ctx, false)) ?? null) : cs.continueCond;
-          st.pendingRets.push(...cs.pendingRets);
-          if (constBool(broke) === true) stopped = bool(ctx, true);
+        const search = notFold(matched);
+        const searchC = constBool(search);
+        let cv: SymVal;
+        if (searchC === false) {
+          cv = { kind: "any" };
+        } else if (searchC === true) {
+          cv = evalExpr(clause.expression, frame, st, depth);
+        } else {
+          const ef: Frame = { vars: new Map(frame.vars) };
+          const es: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations, pathCond: andFold(st.pathCond, search) };
+          cv = evalExpr(clause.expression, ef, es, depth);
+          mergeBranch(frame, st, search, ef, es, null, null);
+        }
+        let eq: Bool<"main">;
+        if (searchC === false) {
+          eq = bool(ctx, false);
+        } else {
+          const rawEq = valEq(disc, cv);
+          if (rawEq === null) {
+            degrade(st, clause.expression, "case comparison degraded");
+            eq = ctx.Bool.const(ctx.fresh("switch_case_eq"));
+          } else {
+            eq = rawEq;
+          }
+        }
+        const entry = andFold(search, eq) ?? bool(ctx, false);
+        if (constBool(entry) !== false) entries.push({ index: ci, cond: entry });
+        matched = orFold(matched, eq) ?? bool(ctx, false);
+      }
+      if (defaultIndex >= 0) {
+        const entry = notFold(matched);
+        if (constBool(entry) !== false) entries.push({ index: defaultIndex, cond: entry });
+      }
+      const base: Frame = { vars: new Map(frame.vars) };
+      const stopOf = (ps: RunState): Bool<"main"> | null => {
+        if (ps.hardRet) return bool(ctx, true);
+        let stop: Bool<"main"> | null = null;
+        if (ps.breakCond) stop = orFold(stop, ps.breakCond) ?? null;
+        if (ps.continueCond) stop = orFold(stop, ps.continueCond) ?? null;
+        if (ps.thrown) stop = orFold(stop, ps.thrown) ?? null;
+        for (const pr of ps.pendingRets) stop = orFold(stop, pr.cond) ?? null;
+        return stop;
+      };
+      for (const ent of entries) {
+        const cond = ent.cond;
+        const condC = constBool(cond);
+        if (condC === false) continue;
+        const pf: Frame = { vars: new Map(base.vars) };
+        const ps: RunState = {
+          ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null,
+          assumptions: st.assumptions, degradations: st.degradations, pathCond: andFold(st.pathCond, cond),
+        };
+        for (let ci = ent.index; ci < clauses.length; ci++) {
+          const clause = clauses[ci]!;
+          if (ci > ent.index) {
+            const stop = stopOf(ps);
+            const stopC = stop === null ? false : constBool(stop);
+            if (stopC === true) break;
+            if (stopC !== false) {
+              const cont = notFold(stop!);
+              const nf: Frame = { vars: new Map(pf.vars) };
+              const ns: RunState = {
+                ...ps, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null,
+                assumptions: ps.assumptions, degradations: ps.degradations, pathCond: andFold(ps.pathCond, cont),
+              };
+              execSeq(clause.statements, nf, ns, depth);
+              mergeBranch(pf, ps, cont, nf, ns, null, null);
+              continue;
+            }
+            ps.breakCond = null;
+            ps.continueCond = null;
+            ps.thrown = null;
+            ps.pendingRets = [];
+          }
+          execSeq(clause.statements, pf, ps, depth);
+        }
+        ps.breakCond = null;
+        if (condC === true) {
+          for (const [k, v] of pf.vars) frame.vars.set(k, v);
+          st.ret = ps.ret ?? st.ret;
+          st.hardRet = st.hardRet || ps.hardRet;
+          st.thrown = ps.thrown ?? st.thrown;
+          st.continueCond = st.continueCond ? (orFold(st.continueCond, ps.continueCond ?? bool(ctx, false)) ?? null) : ps.continueCond;
+          st.pendingRets.push(...ps.pendingRets);
           if (st.hardRet || constBool(st.thrown) === true) return;
           continue;
         }
-        if (broke) stopped = orFold(stopped ?? bool(ctx, false), andFold(enter, broke) ?? bool(ctx, false)) ?? bool(ctx, false);
-        mergeBranch(frame, st, enter, cf, cs, null, null);
-        if (st.hardRet || constBool(st.thrown) === true) return;
+        mergeBranch(frame, st, cond, pf, ps, null, null);
       }
       return;
     }
