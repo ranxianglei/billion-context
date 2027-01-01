@@ -4164,9 +4164,13 @@ if (d.keepalive) kv(parts, t("det.keepalive"), d.keepalive.tierLabel + " · " + 
         // the log) — every control is found by class inside the flow pane
         // instead of by id, so both copies bind.
         const paneRoot = logBox.closest(".det-pane") || document;
-        const navBtns = paneRoot.querySelectorAll<HTMLElement>("[data-flownav]");
-        const pageInputs = paneRoot.querySelectorAll<HTMLInputElement>(".flow-page-input");
-        const pagesSpans = paneRoot.querySelectorAll<HTMLElement>(".flow-pages");
+        // No TS generics here: WEB_CLIENT is a template string shipped to the
+        // browser verbatim — a generic call like querySelectorAll followed by
+        // a type argument parses as a comparison there (the variable would
+        // become false). Plain calls only.
+        const navBtns = paneRoot.querySelectorAll("[data-flownav]");
+        const pageInputs = paneRoot.querySelectorAll(".flow-page-input");
+        const pagesSpans = paneRoot.querySelectorAll(".flow-pages");
         const rangeHint = $("flow-range");
         const tabCount = $("flow-tab-count");
         const state = { loaded: false, page: 0, pages: 1, total: 0, loading: false };
