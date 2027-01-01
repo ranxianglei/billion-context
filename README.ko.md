@@ -481,6 +481,7 @@ bili --passthrough           # forward without compression (smoke-test mode)
 bili --config ~/my-bili.json # use a different config file
 bili -c dsh-test             # named config → ~/.config/billion-context/dsh-test.json (per-model files)
 bili update                  # check & install a newer version now (bypasses throttle)
+bili restart [--port N]      # move the running background proxy onto this build, same port: running requests finish, new ones wait instead of failing
 bili doctor --fix            # converge drifted dsh profile ledgers (manifest spec / lockfile record / bundle copy) to the on-disk version (#3496)
 bili --no-auto-update        # disable self-update for this run
 bili --auto-restart-on-update   # self-restart when a new version is installed (default off)
@@ -511,7 +512,7 @@ bili --bin /path/to/client   # launcher: spawn this exact client binary instead 
 
 ### 자체 업데이트
 
-프록시는 시작 시와 3분마다 npm을 확인합니다. 새 버전이 있으면 제자리에 설치하고 안내를 로그로 남깁니다 — **반영하려면 `bili`를 재시작하세요**. 단, 옵트인 자체 재시작(`--auto-restart-on-update` 플래그, 환경 변수 `ACP_AUTO_RESTART_ON_UPDATE=1`, 또는 설정의 `"autoRestartOnUpdate": true` — 기본값 OFF)을 켜면 다릅니다: 진행 중인 요청이 0개일 때 새 설치본을 검증하고, 연결 수락을 멈추고, 드레인한 뒤, 같은 포트에 대체 프로세스를 띄우고, 그 프로세스가 연결을 받기 시작하면 종료합니다(클라이언트는 자동으로 재연결하고 세션 상태는 디스크에 남습니다). 안전장치: 드레인 구간 내내 진행 중 요청 0개, 재실행 전 설치 정상성 검사, 그리고 문제 있는 버전이 재시작을 반복하지 못하게 하는 10분 쿨다운 마커. 어떤 실패든 원래 리스너를 재개하고 일반 안내로 대체합니다.
+프록시는 시작 시와 3분마다 npm을 확인합니다. 새 버전이 있으면 제자리에 설치하고 안내를 로그로 남깁니다 — **반영하려면 `bili`를 재시작하세요**(백그라운드 프록시는 `bili restart`로 재시작합니다). 단, 옵트인 자체 재시작(`--auto-restart-on-update` 플래그, 환경 변수 `ACP_AUTO_RESTART_ON_UPDATE=1`, 또는 설정의 `"autoRestartOnUpdate": true` — 기본값 OFF)을 켜면 다릅니다: 진행 중인 요청이 0개일 때 새 설치본을 검증하고, 연결 수락을 멈추고, 드레인한 뒤, 같은 포트에 대체 프로세스를 띄우고, 그 프로세스가 연결을 받기 시작하면 종료합니다(클라이언트는 자동으로 재연결하고 세션 상태는 디스크에 남습니다). 안전장치: 드레인 구간 내내 진행 중 요청 0개, 재실행 전 설치 정상성 검사, 그리고 문제 있는 버전이 재시작을 반복하지 못하게 하는 10분 쿨다운 마커. 어떤 실패든 원래 리스너를 재개하고 일반 안내로 대체합니다.
 
 **단계적 롤아웃(#3619):** 발견된 버전은 자동 업데이트에서 즉시 적용되지 않습니다. 각 인스턴스는 지연 구간(내장 기본값 **15분 – 48시간**) 안에서 무작위 시점 하나를 뽑아 그 시점이 되면 업그레이드합니다. 뽑힌 시점은 저장되므로 재시작해도 다시 뽑지 않습니다. 따라서 전체 업그레이드가 릴리스 후 몇 분 안에 끝나지 않고 구간에 걸쳐 분산되어, 롤아웃 도중에 나쁜 릴리스를 잡아낼 시간이 생깁니다(#3401/#3600/#3394). 구간과 긴급 제어는 공개 정책 파일(이 저장소의 `auto-update-policy.json`, ETag 캐싱으로 익명 조회)에 있습니다: `hold`는 전체 자동 업그레이드를 동결하고, `blocked`는 나열된 버전을 건너뛰며, `pinned`는 업그레이드 상한을 정합니다. 설계상 fail-open입니다 — 파일에 접근할 수 없거나 형식이 잘못되면 로컬 기본값으로 대체되며, 이 파일은 시점/건너뛰기/고정만 조정할 뿐 무엇을 설치할지는 결코 정하지 못합니다. 머신별 탈출구: 수동 `bili update`는 `hold`/단계적 지연을 우회하고(`blocked`/`pinned`는 여전히 따름), `"staggerMinDelayMs": 0` + `"staggerMaxDelayMs": 0`(또는 `BILI_UPDATE_STAGGER_MIN_MS`/`BILI_UPDATE_STAGGER_MAX_MS`)은 예전의 즉시 업그레이드를 되살리며, `ACP_AUTO_UPDATE=0`은 자동 업데이트를 완전히 끕니다. 전체 형식과 의미: [docs/configuration.md → `update`](docs/configuration.md#update).
 

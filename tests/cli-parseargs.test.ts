@@ -27,6 +27,16 @@ test("parseArgs: -F works for the start command too (#346)", () => {
     assert.equal(r.overrides.BILI_UPSTREAM_PROXY, "http://127.0.0.1:7897");
 });
 
+test("parseArgs: restart takes --port on either side of the verb", () => {
+    assert.equal(parseArgs(["restart"]).command, "restart");
+    assert.equal(parseArgs(["restart"]).overrides.ACP_PORT, undefined);
+    for (const argv of [["restart", "--port", "9000"], ["--port=9000", "restart"]]) {
+        const r = parseArgs(argv);
+        assert.equal(r.command, "restart");
+        assert.equal(r.overrides.ACP_PORT, "9000");
+    }
+});
+
 test("parseArgs: -F composes with other bili flags before the client (#346)", () => {
     const r = parseArgs(["--port", "9000", "-F", "http://127.0.0.1:7897", "pi"]);
     assert.equal(r.client, "pi");

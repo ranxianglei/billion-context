@@ -23,7 +23,7 @@ Get every copy of bili on a machine to the newest version without bricking anyth
 
 **Ledger convergence.** The desktop dsh profile is the one copy bili owns outright; its self-heal swaps `node_modules/billion-context` directly, so `convergeDshLedger` (`src/dsh-ledger.ts`) also moves the profile manifest's declared spec AND the lockfile's recorded resolution in the same operation (#3496) — a writer that moves only the copy manufactures the drift #3224 detects. Pre-existing drift converges on explicit demand only: `bili doctor --fix`. `plugin-install.ts` only drives the host's own channel (`dsh plugin add`), never installs a second copy beside it (#966).
 
-**Advisory & restart.** `advisory.ts` watches for critical defects and files an advisory (#1481 — a human acts, the machine never rolls back on its own); `update-notes.ts` carries tiered release notes (severe-only by default, #1870); `restart.ts` offers opt-in self-restart once newer code is on disk (#811).
+**Advisory & restart.** `advisory.ts` watches for critical defects and files an advisory (#1481 — a human acts, the machine never rolls back on its own); `update-notes.ts` carries tiered release notes (severe-only by default, #1870); `restart.ts` offers opt-in self-restart once newer code is on disk (#811); `hot-restart.ts` is `bili restart`: the replacement takes the port the moment the old listener closes, holds new connections until the old process has drained (at most the ~110 s shutdown limit, #3890) and exited, then serves them — clients wait instead of being refused, and the store never has two writers (#7156).
 
 ## Hard rules
 
@@ -31,7 +31,7 @@ Human-review tier (§7.4) — no auto-merge; changing `update.ts` requires a NO-
 
 ## Key entries
 
-`src/update.ts` (updater — load-bearing) · `src/update-pin.ts` · `src/advisory.ts` · `src/restart.ts` · `src/plugin-install.ts` · `src/dsh-ledger.ts` · `src/dsh-channel.ts` · `src/pi-channel.ts` · `src/launcher.ts`
+`src/update.ts` (updater — load-bearing) · `src/update-pin.ts` · `src/advisory.ts` · `src/restart.ts` · `src/hot-restart.ts` · `src/plugin-install.ts` · `src/dsh-ledger.ts` · `src/dsh-channel.ts` · `src/pi-channel.ts` · `src/launcher.ts`
 
 ## Related
 

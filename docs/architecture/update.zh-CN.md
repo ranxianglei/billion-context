@@ -23,7 +23,7 @@
 
 **三账收敛。** 桌面 dsh profile 是 bili 唯一完全自有的拷贝；它的自愈直接换 `node_modules/billion-context`，所以 `convergeDshLedger`（`src/dsh-ledger.ts`）同一操作里还要挪 profile manifest 的声明 spec 与 lockfile 的记录（#3496）——只挪拷贝的写者会亲手造出 #3224 检测的那种漂移。既有漂移只在显式要求时收敛：`bili doctor --fix`。`plugin-install.ts` 只驱动宿主自己的通道（`dsh plugin add`），绝不在旁边装第二份（#966）。
 
-**通告与重启。** `advisory.ts` 观察严重缺陷并开 advisory（#1481——人来处置，机器永不自行回滚）；`update-notes.ts` 承载分级 release notes（默认只 severe，#1870）；`restart.ts` 在新代码落盘后提供可选自重启（#811）。
+**通告与重启。** `advisory.ts` 观察严重缺陷并开 advisory（#1481——人来处置，机器永不自行回滚）；`update-notes.ts` 承载分级 release notes（默认只 severe，#1870）；`restart.ts` 在新代码落盘后提供可选自重启（#811）；`hot-restart.ts` 即 `bili restart`：旧监听器一关闭，替换进程立刻接管端口，先扣住新连接，等旧进程排空（最长即关停上限约 110 秒，#3890）并退出后再提供服务——客户端只是等待而不会被拒绝，会话存储也绝不会有两个写入者（#7156）。
 
 ## 硬规则
 
@@ -31,7 +31,7 @@
 
 ## 关键入口
 
-`src/update.ts`（更新器——承重件） · `src/update-pin.ts` · `src/advisory.ts` · `src/restart.ts` · `src/plugin-install.ts` · `src/dsh-ledger.ts` · `src/dsh-channel.ts` · `src/pi-channel.ts` · `src/launcher.ts`
+`src/update.ts`（更新器——承重件） · `src/update-pin.ts` · `src/advisory.ts` · `src/restart.ts` · `src/hot-restart.ts` · `src/plugin-install.ts` · `src/dsh-ledger.ts` · `src/dsh-channel.ts` · `src/pi-channel.ts` · `src/launcher.ts`
 
 ## 相关
 

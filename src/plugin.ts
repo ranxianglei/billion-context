@@ -2214,7 +2214,7 @@ export async function handlePluginFork(payload: string, res: ServerResponse): Pr
             child.lastMessages = structuredClone(child.pluginSnapshot);
             child.lastMessagesFolded = false;
             child.metadata.publicSnapshotTextComparable = true;
-            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
+            for (const key of ["pluginAgent", "lastModel", "effectiveConfig", "effectiveConfigEpoch", "effectiveContextLimit", "reservedContextLimit", "reportedWindow", "lastWindowSource", "systemPromptTokens", "egressAuthority"]) if (parent.metadata[key] !== undefined) child.metadata[key] = structuredClone(parent.metadata[key]);
             child.metadata.parentConversationId = request.parentConversationId;
             // #9676: birth-time pending-fork marker. The child row commits
             // (ledger copy + birth ingest) BEFORE the receipt is written —
