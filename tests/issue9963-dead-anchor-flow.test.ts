@@ -5,13 +5,21 @@
  * server 500s every time; no reply ever carries a fresher anchor tag because
  * the fold turn's reply never reached the client).
  *
- * The fix under test: the anchor rid is placed against the APPEND-ONLY
- * egress_flow record (its last op — any row type, D/U included), and the
- * conversation is REPLAYED to exactly that position. The seed becomes what the
- * client actually holds (every row before the fold, including the ones the fold
- * retired), never a fold replacement row: a turnaround consumes no identity
- * from the live state, so a fold that booked no summary carrier at all (the
- * tool-side channel) is served exactly like a proxy-side one.
+ * The fix under test: the retire D carries NO rid (it deletes a range), so a
+ * retired row's OWN flow rows keep naming its rid forever. The append-only
+ * egress_flow record is therefore asked one question — did this rid ever get
+ * issued? — and when it did, the client's view is simply BEHIND the ledger's:
+ *
+ *   - the turn is served from the ledger's CURRENT view (the content
+ *     authority, #9103), not replayed to the client's stale moment, and
+ *   - the client's tail (the rows after its dead anchor) enters as NEW inbound
+ *     messages at the end of it.
+ *
+ * The client adopts the served view this turn, so its next anchor comes from
+ * live rows and the two views line up again: there is no second re-sync, no
+ * stale rid survives, and no carrier is needed (a fold that booked no summary
+ * carrier — the tool-side channel — is served exactly like a proxy-side one).
+ * A rid the flow NEVER held was never booked: it keeps the loud fault.
  *
  * Ground truth: drive the REAL fold (bookEgressCompressFold — the production
  * booking chokepoint) over the 9555 harness shape, then assemble through the
@@ -37,7 +45,7 @@ import {
     assembleIncrementalView,
     IncrementalResendError,
 } from "../src/server/egress-incremental.ts";
-import { EGRESS_SYSTEM_MSGID } from "../src/storage/egress-state.ts";
+import { rebuildCoreFromLog } from "../src/storage/egress-serve.ts";
 import type { Session } from "../src/session.ts";
 
 process.env.BILI_PERSIST_ZSTD = "0";
@@ -160,8 +168,8 @@ function setupFolded(): { st: EgressOpLogStore; sid: string; session: Session; c
     assert.ok(!liveRids.includes(2), "rid 2 (the client's anchor) was retired by the fold");
     assert.ok(view.some((r) => r.msgid === "acp_summary_b1"), "the carrier row is live");
     // The issue's rid-254 shape: the retired res row's flow msgid is EMPTY, so
-    // the #8716 rid→msgid channel cannot resolve it — the flow's own I/D rows
-    // must carry the resolution.
+    // the #8716 rid→msgid channel cannot resolve it — the flow's own rows
+    // must answer whether the rid was ever issued.
     assert.equal(st.egressFlowMsgidByRid?.(sid, 2) ?? null, null, "the retired res row carries no usable msgid (the #8716 channel is blind here)");
     return { st, sid, session, config };
 }
@@ -205,36 +213,44 @@ function deadAnchorTailHit(anchorRid: number, tailText: string) {
     } as never;
 }
 
-const refOf = (rid: number): string => "m" + String(rid).padStart(5, "0");
+const tailMsg = { id: "", role: "user", contentType: "text", text: "u-new-after-the-fold-marker", direction: "req" } as never;
+const replyMsg = { id: "", role: "assistant", contentType: "text", text: "regenerated-after-fold", direction: "res" } as never;
 
-test("#9963 flow position: a retired rid resolves to its LAST egress_flow op; unknown rids do not", { timeout: 60_000 }, () => {
+/** The seed counts MESSAGE rows — rebuildCoreFromLog skips the system/tools head rows. */
+const messageCountOf = (st: EgressOpLogStore, sid: string): number =>
+    rebuildCoreFromLog(st.egressStateView(sid))!.length;
+
+const liveRidsOf = (st: EgressOpLogStore, sid: string): number[] =>
+    st.egressStateView(sid).map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1);
+
+test("#9963 flow record: a fold-retired rid is still ISSUED — the flow never forgets it; a rid never issued is not", { timeout: 60_000 }, () => {
     const { st, sid } = setupFolded();
-    const at = st.egressFlowLastOpSeqByRid?.(sid, 2) ?? null;
-    assert.ok(typeof at === "number" && at > 0, "the retired rid's last flow position is found");
-    assert.ok((st.egressFlowLastOpSeqByRid?.(sid, 6) ?? null) !== null, "a live rid has a flow position too (any row type counts)");
-    assert.equal(st.egressFlowLastOpSeqByRid?.(sid, 99999) ?? null, null, "a rid never issued has no position");
-    assert.equal(st.egressFlowLastOpSeqByRid?.(sid, 0) ?? null, null, "the system sentinel is never a message anchor");
-    // The replay at that position is the conversation as the client held it:
-    // rid 2 present, the fold's summary carrier absent.
-    const replayed = st.egressConversationAtOpSeq?.(sid, at!) ?? [];
-    assert.ok(replayed.some((r) => r.rid === 2), "the replayed conversation still holds the client's anchor row");
-    assert.ok(!replayed.some((r) => r.msgid === "acp_summary_b1"), "the fold's replacement is NOT part of that moment");
+    assert.equal(st.egressFlowRidIssued?.(sid, 2), true, "the retired rid was issued (its own flow rows name it)");
+    assert.equal(st.egressFlowRidIssued?.(sid, 6), true, "a live rid was issued too");
+    assert.equal(st.egressFlowRidIssued?.(sid, 99999), false, "a rid the flow never held was never issued — the caller keeps its loud fault");
+    assert.equal(st.egressFlowRidIssued?.(sid, 0), false, "the system sentinel is never a message anchor");
 });
 
-test("#9963 positive: the dead anchor is replayed — the seed is the conversation the client holds, not the fold's replacement", { timeout: 60_000 }, () => {
+test("#9963 positive: the dead anchor is served from the ledger's CURRENT view — the state is the content authority, not the client's stale copy", { timeout: 60_000 }, () => {
     const { st, sid } = setupFolded();
     const v = assembleIncrementalView({ hit: deadAnchorHit(2), st, sessionId: sid, log: () => {}, lastAnchorRid: 10 });
-    assert.equal(v.flowReplay, true, "the seed came from the egress_flow replay");
-    assert.equal(v.reconcile, false, "the state is not rewritten: the tail is booked, the fold stays");
-    assert.equal(v.reconcileAnchorRid, undefined, "no carrier: the record leg re-establishes, it does not scope-retire");
-    assert.ok(v.seed.some((m) => m.id === "r2"), "the retired row the client holds is back in the seed");
-    assert.ok(String(v.seed[1]?.text).includes("B".repeat(400)), "its content is the client's copy, verbatim");
-    assert.ok(!v.seed.some((m) => m.id === "acp_summary_b1"), "the fold summary the client never saw is NOT served");
+    const live = st.egressStateView(sid);
+    assert.equal(v.foldResynced, true, "the turn is the #9963 re-sync, not a hard fail");
+    assert.equal(v.reconcile, false, "nothing is retired: the tail only appends");
+    assert.equal(v.reconcileAnchorRid, undefined, "no scoped retire — no carrier is needed");
+    assert.equal(v.seedCount, messageCountOf(st, sid), "the seed is the ledger's current view (message rows)");
+    assert.ok(v.seed.some((m) => m.id === "acp_summary_b1"), "the fold summary IS served — the ledger's content wins");
+    assert.ok(!v.seed.some((m) => m.id === "r2"), "the retired row is not served back");
     assert.equal(v.tailCount, 0, "empty tail (pure re-ask) assembles clean");
-    assert.equal(v.seedCount, 2, "the conversation up to the client's anchor: r1 + r2, the fold's replacement nowhere");
+    // The alignment invariant: every row the client now holds is LIVE, so the
+    // next anchor it names cannot be dead again.
+    const liveRids = new Set(live.map((r) => r.rid));
+    for (const m of v.seed) {
+        if (/^r\d+$/.test(m.id)) assert.ok(liveRids.has(Number(m.id.slice(1))), `${m.id} in the served view is LIVE`);
+    }
 });
 
-test("#9963 positive: the client's tail — never booked, unknown to the server — enters as NEW inbound rows after the replayed anchor", { timeout: 60_000 }, () => {
+test("#9963 positive: the client's tail — never booked, unknown to the server — enters as NEW inbound rows after the served view", { timeout: 60_000 }, () => {
     const { st, sid } = setupFolded();
     const v = assembleIncrementalView({
         hit: deadAnchorTailHit(2, "u-new-after-the-fold-marker"),
@@ -243,7 +259,7 @@ test("#9963 positive: the client's tail — never booked, unknown to the server 
         log: () => {},
         lastAnchorRid: 10,
     });
-    assert.equal(v.flowReplay, true);
+    assert.equal(v.foldResynced, true);
     assert.equal(v.tailCount, 1, "the client's unrecognised tail rides in");
     const last = v.core[v.core.length - 1];
     assert.ok(last !== undefined);
@@ -254,51 +270,71 @@ test("#9963 positive: the client's tail — never booked, unknown to the server 
 test("#9963 positive: fires regardless of the issued anchor — equal to the dead rid, and undefined (pre-fix session)", { timeout: 60_000 }, () => {
     const { st, sid } = setupFolded();
     const v1 = assembleIncrementalView({ hit: deadAnchorHit(2), st, sessionId: sid, log: () => {}, lastAnchorRid: 2 });
-    assert.equal(v1.flowReplay, true);
+    assert.equal(v1.foldResynced, true);
     const v2 = assembleIncrementalView({ hit: deadAnchorHit(2), st, sessionId: sid, log: () => {} });
-    assert.equal(v2.flowReplay, true);
-    assert.equal(v2.seedCount, v1.seedCount, "the replay does not depend on the issued anchor");
+    assert.equal(v2.foldResynced, true);
+    assert.equal(v2.seedCount, v1.seedCount, "the re-sync does not depend on the issued anchor");
 });
 
 test("#9963 positive: a fold that booked NO summary carrier (the tool-side channel) is served exactly the same way", { timeout: 60_000 }, () => {
     const { st, sid, session, config } = setupFolded();
     // The #9740 plugin-channel shape: D ops retired the rows, no carrier was
-    // booked (the summary rides the tool result instead). The replay needs no
+    // booked (the summary rides the tool result instead). The re-sync needs no
     // replacement identity, so the wedge heals here too.
     doFold(st, sid, session, config, [
         { startRef: "m00006", endRef: "m00007", summary: "tool-side fold with no carrier " + "W".repeat(120) },
     ], { skipCarrier: true });
-    assert.ok(!st.egressStateView(sid).some((r) => r.rid === 6), "rid 6 was retired by the carrier-less fold");
+    assert.ok(!liveRidsOf(st, sid).includes(6), "rid 6 was retired by the carrier-less fold");
     const v = assembleIncrementalView({ hit: deadAnchorHit(6), st, sessionId: sid, log: () => {}, lastAnchorRid: 10 });
-    assert.equal(v.flowReplay, true, "no carrier is needed to place the row");
-    assert.ok(v.seed.some((m) => m.id === "r6"), "the retired row is back in the seed");
+    assert.equal(v.foldResynced, true, "no carrier is needed to re-sync");
+    assert.equal(v.seedCount, messageCountOf(st, sid), "the current view is served");
+    assert.ok(!v.seed.some((m) => m.id === "r6"), "the retired row stays retired");
 });
 
-test("#9963 positive: the record leg books ONLY the client's tail — the replayed seed is never re-booked (rids are one-shot)", { timeout: 60_000 }, () => {
+test("#9963 positive: the record leg books ONLY the client's tail + reply — the served view is never re-booked (rids are one-shot)", { timeout: 60_000 }, () => {
     const { st, sid } = setupFolded();
-    const carrierRid = st.egressStateView(sid).find((r) => r.msgid === "acp_summary_b1")?.rid;
-    assert.ok(typeof carrierRid === "number");
-    const before = st.egressStateView(sid).map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1);
-
+    const before = liveRidsOf(st, sid);
     const v = assembleIncrementalView({
         hit: deadAnchorTailHit(2, "u-new-after-the-fold-marker"),
-        st, sessionId: sid, log: () => {}, lastAnchorRid: carrierRid,
+        st, sessionId: sid, log: () => {}, lastAnchorRid: 10,
     });
-    assert.equal(v.flowReplay, true);
+    assert.equal(v.foldResynced, true);
     assert.equal(v.tailCount, 1);
-    // The lane records the served conversation minus the replayed seed (the
-    // client's tail + the regenerated reply). Production shape.
-    const conv = [...v.core, { id: "", role: "assistant", text: "regenerated-after-fold", direction: "res" }] as never;
+    // Production shape (core-pipeline: the kernel output IS the recorded view,
+    // the tail on the incremental pass): the lane records the tail + the reply.
     recordEgressTurn(planEgressTurn({
-        store: st, sessionId: sid, prev: undefined, conversation: (conv as unknown as unknown[]).slice(v.seedCount) as never,
+        store: st, sessionId: sid, prev: undefined,
+        conversation: [tailMsg, replyMsg] as never,
         systemText: "SYS-9963", nowMs: 1_005_000,
     }));
     const view = st.egressStateView(sid);
-    const live = view.map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1);
-    for (const rid of before) assert.ok(live.includes(rid), `the state row r${rid} is untouched (nothing retired)`);
-    assert.ok(view.some((r) => JSON.stringify(r.bytes).includes("regenerated-after-fold")), "the regenerated reply is booked");
+    for (const rid of before) assert.ok(liveRidsOf(st, sid).includes(rid), `the state row r${rid} is untouched (nothing retired)`);
+    assert.ok(view.some((r) => JSON.stringify(r.bytes).includes("regenerated-after-fold")), "the reply is booked");
     assert.ok(view.some((r) => JSON.stringify(r.bytes).includes("u-new-after-the-fold-marker")), "the client's tail is booked as a new inbound row");
 });
+
+test("#9963 positive: after ONE re-sync the client's anchor is live again — the next resend is a normal incremental view, not a second re-sync", { timeout: 60_000 }, () => {
+    const { st, sid } = setupFolded();
+    const v1 = assembleIncrementalView({
+        hit: deadAnchorTailHit(2, "u-new-after-the-fold-marker"),
+        st, sessionId: sid, log: () => {}, lastAnchorRid: 10,
+    });
+    assert.equal(v1.foldResynced, true);
+    recordEgressTurn(planEgressTurn({
+        store: st, sessionId: sid, prev: undefined,
+        conversation: [tailMsg, replyMsg] as never,
+        systemText: "SYS-9963", nowMs: 1_005_000,
+    }));
+    // The client adopts the served view; its last anchor is the reply's res rid.
+    const resRids = st.egressStateView(sid).filter((r) => r.direction === "res").map((r) => r.rid)
+        .filter((rid): rid is number => typeof rid === "number" && rid >= 1);
+    const anchor = Math.max(...resRids);
+    const v2 = assembleIncrementalView({ hit: deadAnchorHit(anchor), st, sessionId: sid, log: () => {}, lastAnchorRid: anchor });
+    assert.notEqual(v2.foldResynced, true, "a LIVE anchor is a normal assemble — no second re-sync");
+    assert.equal(v2.seedCount, messageCountOf(st, sid), "the seed is the ledger prefix up to the (last) anchor");
+    assert.ok(v2.seed.some((m) => JSON.stringify(m).includes("u-new-after-the-fold-marker")), "the tail booked by the re-sync turn is in the ledger and in the seed");
+});
+
 test("#9963 negative: an anchor rid the flow never issued still hard-fails — the loud fault keeps its identity (gate discipline, #3617)", { timeout: 60_000 }, () => {
     const { st, sid } = setupFolded();
     assert.throws(

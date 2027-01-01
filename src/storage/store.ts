@@ -33,7 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
-    egressFlowLastOpSeqByRid as egressFlowLastOpSeqByRidInDb,
+    egressFlowRidIssued as egressFlowRidIssuedInDb,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3244,13 +3244,12 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
-    /** #9963: the last flow position that ever carried this rid — the anchor a
-     *  serve-side replay starts from when a compress fold retired the row from
-     *  the live state. The flow is append-only, so a row the state forgot is
-     *  still addressable here; a rid the flow never saw returns null and the
-     *  caller keeps its loud fault. */
-    egressFlowLastOpSeqByRid(sessionId: string, rid: number): number | null {
-        return egressFlowLastOpSeqByRidInDb(this.db, sessionId, rid);
+    /** #9963: did the flow ever issue this rid? Retired rows keep their flow
+     *  rows (a retire D carries no rid), so a folded anchor is recognized here;
+     *  a rid the flow never saw returns false and the caller keeps its loud
+     *  fault. */
+    egressFlowRidIssued(sessionId: string, rid: number): boolean {
+        return egressFlowRidIssuedInDb(this.db, sessionId, rid);
     }
 
     /** #7398: delete the session's egress op-log rows (state AND flow AND

@@ -1525,28 +1525,29 @@ export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rid
     return out;
 }
 
-/** #9963: the LAST flow position at which this rid's row was written — the
- *  anchor a serve-side replay starts from when the LIVE state has forgotten the
- *  row (a compress fold retired it). The flow is append-only: the row may be
- *  gone from `egress_state` and still be addressable here, which is exactly
- *  what the issue's client needs ("这里永远认识 254"). Any row type counts —
- *  the rid is the identity, and a U of the row is still the row (a D carries no
- *  rid: it deletes a range).
+/** #9963: did the session's append-only record ever issue this rid? The flow
+ *  keeps every row the session ever wrote — including rows a compress fold
+ *  later retired (a retire D carries no rid, so the retired row's own I/U
+ *  rows keep naming it). The serve path uses it to distinguish "the client
+ *  holds a row a fold retired" (re-sync the client onto the ledger's current
+ *  view) from "the client names a rid that was never issued" (a loud fault:
+ *  the caller never guesses, rule 0).
  *
- *  Returns null when the rid was never issued (no flow row carries it): the
- *  caller keeps its loud fault — a rid the record does not know cannot be
- *  replayed, and rule 0 forbids guessing a position. */
-export function egressFlowLastOpSeqByRid(
+ *  Deliberately an EXISTENCE check, not a watermark: replaying to a position
+ *  needs a "birth" row (egressResolveForkOpSeq's I-row rule), and a
+ *  MAX(op_seq) watermark would leak a U edit that landed above later tail rows
+ *  into the seed (the #9302 review-B1 shape). Nothing here replays — the live
+ *  view is the seed — so there is no position to get wrong. */
+export function egressFlowRidIssued(
     db: SqliteDatabase,
     sessionId: string,
     rid: number,
-): number | null {
-    if (!Number.isSafeInteger(rid) || rid < 1) return null;
+): boolean {
+    if (!Number.isSafeInteger(rid) || rid < 1) return false;
     const row = db
-        .prepare("SELECT MAX(op_seq) AS seq FROM egress_flow WHERE session_id = ? AND rid = ?")
-        .get(sessionId, rid) as { seq: number | null } | undefined;
-    const seq = row?.seq;
-    return typeof seq === "number" && seq > 0 ? seq : null;
+        .prepare("SELECT 1 AS one FROM egress_flow WHERE session_id = ? AND rid = ? LIMIT 1")
+        .get(sessionId, rid) as { one: number } | undefined;
+    return row !== undefined;
 }
 
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).

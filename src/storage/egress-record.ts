@@ -388,21 +388,16 @@ export interface EgressOpLogStore {
      *  live view only (a retired rid then re-anchors — safe, never a false
      *  resolution); the production UnifiedStore implements it. */
     egressFlowMsgidByRid?(sessionId: string, rid: number): string | null;
-    /** #9963: the LAST flow position that ever carried this rid (any row type —
-     *  the rid is the identity; a D deletes a range and carries none). The
-     *  serve path replays the conversation to that position when a compress
-     *  fold retired the row from the live state, so a client anchor naming a
-     *  folded rid still resolves to the content the client actually holds.
-     *  null = the rid was never issued (the caller keeps its loud fault).
+    /** #9963: did the session's append-only record ever issue this rid? The
+     *  flow keeps every row the session ever wrote — including rows a compress
+     *  fold later retired (a retire D carries no rid, so the retired row's own
+     *  I/U rows keep naming it). The serve path uses it to distinguish "the
+     *  client holds a row a fold retired" (the turn re-syncs the client onto the
+     *  ledger's current view) from "the client names a rid that was never
+     *  issued" (a loud fault — the caller never guesses).
      *  Optional: a shim without it keeps the live-view-only behavior (a
-     *  retired rid hard-fails — never a guessed resolution). */
-    egressFlowLastOpSeqByRid?(sessionId: string, rid: number): number | null;
-    /** #9963: the conversation as the append-only flow held it at `watermark`
-     *  (every row written at or before it, replayed from the flow alone). The
-     *  serve path uses it to rebuild the seed the client still holds when the
-     *  live state has moved past it (a fold retired the client's rows).
-     *  Optional: a shim without it keeps the live-view-only behavior. */
-    egressConversationAtOpSeq?(sessionId: string, watermark: number): EgressViewRow[];
+     *  retired rid hard-fails). */
+    egressFlowRidIssued?(sessionId: string, rid: number): boolean;
     /** Renumber (2026-11-25): the client's raw system (A) from the latest
      *  system row's sysIn (null = not egress-recorded / no A). Optional:
      *  shims without it keep the legacy ext read. */

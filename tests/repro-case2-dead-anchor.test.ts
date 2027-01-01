@@ -139,13 +139,11 @@ test("case-2 (#9963): a compress fold retires the anchored res row — the dead 
         console.log("[post-fold] live res rids now:", liveResAfter.join(",") || "(none)");
         assert.equal(anchorAlive.length, 0, "PRECONDITION: the fold must have retired the anchored res row");
 
-        // ---- #9963: the dead anchor NO LONGER hard-500s. The APPEND-ONLY
-        // ---- egress_flow record knows the rid forever (birth I row, the fold's
-        // ---- retirement D op, the carrier I row the fold booked) — the dead rid
-        // ---- resolves to the fold's LIVE carrier row, the view cuts at the
-        // ---- carrier, and every live row after it (undelivered — the client's
-        // ---- last anchor tag predates the fold) is retired + regenerated like
-        // ---- #9301. The session continues instead of wedging.
+        // ---- #9963: the dead anchor NO LONGER hard-500s. The retire D carries
+        // ---- no rid, so the retired row's OWN flow rows keep naming it forever:
+        // ---- the append-only record still answers "this rid was issued". The
+        // ---- turn is served from the ledger's CURRENT view (the content
+        // ---- authority) and the client re-syncs onto it instead of wedging.
         const hit = {
             anchorRid, anchorIndex: 0, total: 1, arrayKey: "messages",
             elementSpans: [], body: {} as never, imageProbeHit: true,
@@ -159,12 +157,12 @@ test("case-2 (#9963): a compress fold retires the anchored res row — the dead 
         console.log("[assemble]", caught instanceof Error ? `${caught.name}: ${caught.message}` : "assembled (no throw)");
         assert.equal(caught, null, "the fold-retired anchor must resolve, not 500 (#9963)");
         assert.ok(v !== null, "the view assembles");
-        assert.equal(v!.flowReplay, true, "the dead anchor replays the conversation the client holds");
+        assert.equal(v!.foldResynced, true, "the dead anchor re-syncs the client onto the ledger's current view");
         assert.equal(v!.reconcile, false, "the state is not rewritten — only the new tail is booked");
-        assert.ok(v!.seed.some((m) => m.id === "r" + anchorRid), "the seed carries the anchored row the client holds");
+        assert.equal(v!.seedCount, rebuildCoreFromLog(view2)!.length, "the seed is the ledger's current view (message rows)");
         console.log("");
         console.log("=== #9963 FIXED ===");
-        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead anchor now replays the client's conversation and reconciles — no HTTP 500, the session continues.");
+        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead anchor now re-syncs the client onto the ledger's current view — no HTTP 500, the session continues.");
 
         // ---- gate discipline (#3617, both directions): an anchor the flow never
         // ---- issued (no birth I row) still hard-fails — the loud fault keeps its
