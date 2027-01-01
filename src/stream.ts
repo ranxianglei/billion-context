@@ -659,10 +659,15 @@ export function effectiveCompressedDetail(
             // of the request. Above-frontier ranges keep the #6855 clamp path
             // below; bN/block-ref, unmatched, and non-shrunk ranges keep the
             // requested display (worst case = the pre-fix receipt, never wrong).
-            // The requested number stays in `warnings` for correlation.
+            // NB: only the #6855 clamp warning re-states the requested number;
+            // withdrawal/carrier warnings do not carry it — the withdrawn residue
+            // stays visible via the nudge / acp_status compressible-ranges list.
             if (foldedSpans && s && e && highest > 0 && Number(e[1]) <= highest) {
                 const matching = foldedSpans.filter(
-                    (f) => f.requestedStartRef === rg.startRef.trim() && f.requestedEndRef === rg.endRef.trim(),
+                    // trim BOTH sides: a whitespace-drifted ref (" m00005 ") still
+                    // folds (refToIndex trims), and the block keeps the raw string,
+                    // so matching only the receipt side would silently miss (#9885 N1).
+                    (f) => f.requestedStartRef.trim() === rg.startRef.trim() && f.requestedEndRef.trim() === rg.endRef.trim(),
                 );
                 const parsed = matching.map((f) => ({ f, fs: M_REF_NUM_RE.exec(f.startRef), fe: M_REF_NUM_RE.exec(f.endRef) }));
                 if (matching.length > 0 && parsed.every((x) => x.fs && x.fe)) {

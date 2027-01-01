@@ -123,6 +123,70 @@ test("#9885: auto-split (one request → several blocks) → union min-start/max
     );
 });
 
+
+test("#9885: multi-range batch — one shrunk, one untouched → per-range display", () => {
+    assert.equal(
+        effectiveCompressedDetail(
+            [{ startRef: "m00005", endRef: "m00010" }, { startRef: "m00012", endRef: "m00014" }],
+            14,
+            [],
+            [
+                { requestedStartRef: "m00005", requestedEndRef: "m00010", startRef: "m00008", endRef: "m00010" },
+                { requestedStartRef: "m00012", requestedEndRef: "m00014", startRef: "m00012", endRef: "m00014" },
+            ],
+        ),
+        "m00008–m00010, m00012–m00014",
+    );
+});
+
+test("#9885: bN block-ref endpoints are never overridden by foldedSpans", () => {
+    assert.equal(
+        effectiveCompressedDetail(
+            [{ startRef: "b1", endRef: "b3" }],
+            14,
+            [],
+            [{ requestedStartRef: "b1", requestedEndRef: "b3", startRef: "m00002", endRef: "m00009" }],
+        ),
+        "b1–b3",
+    );
+});
+
+test("#9885: trailing-only shrinkage → headline names the actual end", () => {
+    assert.equal(
+        effectiveCompressedDetail(
+            [{ startRef: "m00005", endRef: "m00010" }],
+            14,
+            [],
+            [{ requestedStartRef: "m00005", requestedEndRef: "m00010", startRef: "m00005", endRef: "m00008" }],
+        ),
+        "m00005–m00008",
+    );
+});
+
+test("#9885: unmatched range (no foldedSpan for it) → requested display", () => {
+    assert.equal(
+        effectiveCompressedDetail(
+            [{ startRef: "m00005", endRef: "m00010" }],
+            30,
+            [],
+            [{ requestedStartRef: "m00020", requestedEndRef: "m00025", startRef: "m00020", endRef: "m00022" }],
+        ),
+        "m00005–m00010",
+    );
+});
+
+test("#9885: whitespace-drifted ref still matches (trim both sides, N1)", () => {
+    assert.equal(
+        effectiveCompressedDetail(
+            [{ startRef: " m00005 ", endRef: "m00010" }],
+            14,
+            [],
+            [{ requestedStartRef: " m00005 ", requestedEndRef: "m00010", startRef: "m00008", endRef: "m00010" }],
+        ),
+        "m00008–m00010",
+    );
+});
+
 // ---- integration: a real withdrawal fold through applyRanges ------------------
 
 function user(id: string): CoreMessage {
