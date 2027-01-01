@@ -50,6 +50,7 @@ import {
   hasHoleRefBetween,
   refNumber,
   screenRecommendedUnits,
+  type WarnSink,
 } from "./recommend.js";
 import type {
   CountTokensFn,
@@ -62,6 +63,32 @@ import type {
 function emptyProposal(): RecommendProposal {
   const contextRanges: ContextRanges = { compressible: [], protected: [] };
   return { ranges: [], contextRanges, mergedUnits: [] };
+}
+
+// Budgeted warn channel for the empty-anchor diagnostic (the #7791 silent-failure
+// guard). #7791's funnel-zero warn (compress.ts) requires mergedUnits>0, so a view
+// with NO visible turn anchor — every user turn folded/covered, leaving only
+// orphaned assistant/tool continuations — produced an empty proposal that the host
+// could only observe as "no ranges", with the degenerate state never named. This
+// closes that: the first NO_ANCHOR_WARN_BUDGET hits log verbatim, then every
+// NO_ANCHOR_WARN_STRIDE-th (propose runs every compression pass; a session whose
+// only user turn was folded stays anchor-less for many turns, so it must not flood).
+// Keyed by sink (WeakMap) so budgets are per-core, mirroring screenDropWarnCounts.
+const NO_ANCHOR_WARN_BUDGET = 5;
+const NO_ANCHOR_WARN_STRIDE = 50;
+const noAnchorWarnCounts = new WeakMap<WarnSink, number>();
+function warnNoVisibleAnchor(
+  warn: WarnSink | undefined,
+  msgCount: number,
+  tokens: number,
+): void {
+  if (!warn) return;
+  const n = (noAnchorWarnCounts.get(warn) ?? 0) + 1;
+  noAnchorWarnCounts.set(warn, n);
+  if (n > NO_ANCHOR_WARN_BUDGET && n % NO_ANCHOR_WARN_STRIDE !== 0) return;
+  warn(
+    `[acp-kernel] TurnStrategy: no visible turn anchor in view — ${msgCount} message(s) (~${tokens} tokens) are orphaned continuations (every user turn is folded/covered or steered). Reclaiming the whole view as ONE synthetic turn (#9825); the next real user message restores turn anchoring.`,
+  );
 }
 
 export class TurnStrategy implements RecommendStrategy {
@@ -141,8 +168,15 @@ export class TurnStrategy implements RecommendStrategy {
       // covered/dead holes, so an already-folded block is never straddled.
       let tokens = 0;
       for (const m of messages) if (m) tokens += countMessageTokens(m, countTokens);
-      if (messages.length > 0)
+      if (messages.length > 0) {
         turns.push({ start: 0, end: messages.length - 1, tokens });
+        // Explicit diagnostic for the empty-anchor scenario (#9825 follow-up):
+        // name the degenerate state instead of failing silently. #7791's
+        // funnel-zero warn cannot see this case (it requires mergedUnits>0, and
+        // the proposal is empty before this reclaim), so without this the host
+        // only ever saw "no ranges" and the cause stayed undiagnosable.
+        warnNoVisibleAnchor(input.warn, messages.length, tokens);
+      }
     } else {
       for (let k = 0; k < anchorIdx.length; k++) {
         const start = anchorIdx[k]!;

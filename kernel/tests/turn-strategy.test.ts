@@ -500,3 +500,102 @@ test("TurnStrategy: no-anchor orphan tail chunks under pressure (#9825)", () => 
       JSON.stringify(groups.map((r) => [r.startRef, r.endRef])),
   );
 });
+
+// --- #9825 follow-up: the empty-anchor scenario must be explicitly diagnosed.
+// Before this, the #7791 funnel-zero warn (compress.ts) was the ONLY channel that
+// named "the recommendation funnel produced nothing", and it requires mergedUnits>0.
+// A view with NO visible turn anchor (every user turn folded/covered) produced an
+// empty proposal whose mergedUnits is [] until the #9825 reclaim, so the host only
+// ever saw "no ranges" with the degenerate state never named — a silent failure.
+// TurnStrategy must now emit its own budgeted diagnostic naming the condition.
+
+test("TurnStrategy: empty-anchor scenario emits an explicit diagnostic instead of failing silently (#9825 follow-up)", () => {
+  // Three orphan assistants, no user message -> no visible turn anchor -> the
+  // #9825 synthetic-turn reclaim runs. The diagnostic must NAME this state.
+  const messages: CoreMessage[] = [
+    msg("a1", "x".repeat(30), "assistant"), // m00001
+    msg("a2", "y".repeat(30), "assistant"), // m00002
+    msg("a3", "z".repeat(30), "assistant"), // m00003
+  ];
+  const state = assignAll(messages);
+  const warnings: string[] = [];
+  const proposal = new TurnStrategy().propose({
+    view: { messages, blocks: [] },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+    warn: (m: string) => {
+      warnings.push(m);
+    },
+  });
+  const diag = warnings.filter((w) => w.includes("no visible turn anchor"));
+  assert.ok(
+    diag.length >= 1,
+    "empty-anchor view must emit an explicit diagnostic, got " +
+      JSON.stringify(warnings),
+  );
+  assert.ok(
+    diag[0].includes("#9825"),
+    "diagnostic must reference the #9825 synthetic-turn reclaim, got " + diag[0],
+  );
+  // Additive: the reclaim itself must still run (the diagnostic changes no behavior).
+  const groups = proposal.contextRanges.compressible;
+  assert.ok(
+    groups.length >= 1,
+    "empty-anchor reclaim must still produce ranges, got " +
+      JSON.stringify(groups.map((r) => [r.startRef, r.endRef])),
+  );
+});
+
+test("TurnStrategy: empty-anchor diagnostic is budgeted (first 5 verbatim, then every 50th)", () => {
+  // propose runs every compression pass; a session whose only user turn was folded
+  // stays anchor-less for many turns, so the diagnostic must not flood. Budget:
+  // hits 1..5 verbatim, 6..49 silent, hit 50 fires => 6 total across 55 calls.
+  const sink = (m: string) => {
+    diagSink.push(m);
+  };
+  const diagSink: string[] = [];
+  for (let i = 0; i < 55; i++) {
+    const msgs: CoreMessage[] = [
+      msg("a1", "x".repeat(30), "assistant"),
+      msg("a2", "y".repeat(30), "assistant"),
+      msg("a3", "z".repeat(30), "assistant"),
+    ];
+    const st = assignAll(msgs);
+    new TurnStrategy().propose({
+      view: { messages: msgs, blocks: [] },
+      state: st,
+      config: config({ turnAligned: true }),
+      countTokens: defaultCountTokens,
+      warn: sink,
+    });
+  }
+  const fired = diagSink.filter((w) => w.includes("no visible turn anchor")).length;
+  assert.equal(
+    fired,
+    6,
+    "budget: 5 verbatim + hit#50 = 6 diagnostics across 55 calls, got " + fired,
+  );
+});
+
+test("TurnStrategy: empty-anchor diagnostic does NOT fire when a turn anchor is visible", () => {
+  // fiveTurns() has user messages (anchors) -> the normal turn path runs, so the
+  // empty-anchor diagnostic must stay silent (no false positives on healthy views).
+  const messages = fiveTurns();
+  const state = assignAll(messages);
+  const warnings: string[] = [];
+  new TurnStrategy().propose({
+    view: { messages, blocks: [] },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+    warn: (m: string) => {
+      warnings.push(m);
+    },
+  });
+  assert.ok(
+    !warnings.some((w) => w.includes("no visible turn anchor")),
+    "anchored view must not emit the no-anchor diagnostic, got " +
+      JSON.stringify(warnings),
+  );
+});
