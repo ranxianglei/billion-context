@@ -135,42 +135,50 @@ interface RouteZcodeOptions {
     readonly policy?: ZcodeRoutePolicy;
 }
 
-// #1002 snapshot discipline: .bili-bak holds the state before bili's LATEST
-// write, re-snapshotted whenever the file changed since our previous write —
-// i.e. user edits made while native mode is active are never lost on restore.
+// #1002/#10000 snapshot discipline: .bili-bak holds the user's unrouted view
+// before bili's LATEST write, re-snapshotted whenever the file changed since
+// our previous write — user edits made while native mode is active are never
+// lost on restore, and bili's own /bili/ wrapper never enters the snapshot.
+// Only ENOENT means "no file yet" — every other errno (EACCES, EIO, EISDIR,
+// …) must surface loudly with snapshots untouched.
 function hashText(text: string): string {
     return crypto.createHash("sha256").update(text).digest("hex");
 }
 
-function snapshotAndWrite(file: string, text: string): void {
+function readTextIfExists(file: string): string | undefined {
+    try {
+        return fs.readFileSync(file, "utf8");
+    } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw err;
+    }
+}
+
+/** Snapshot the user's unrouted state before bili's write, then write nextText.
+ *  All reads happen before any write: an unreadable store or .bili-last throws
+ *  with the config file and both snapshots untouched. */
+function snapshotAndWrite(file: string, kind: ZcodeStoreKind, text: string): void {
     const bak = `${file}.bili-bak`;
     const last = `${file}.bili-last`;
-    if (fs.existsSync(file)) {
-        let cur: string;
-        try {
-            cur = hashText(fs.readFileSync(file, "utf8"));
-        } catch {
-            return;
+    const cur = readTextIfExists(file);
+    if (cur !== undefined) {
+        const prev = readTextIfExists(last)?.trim();
+        if (!(prev === hashText(cur) && fs.existsSync(bak))) {
+            fs.writeFileSync(bak, unrouteZcodeText(cur, kind).text);
         }
-        let prev: string | undefined;
-        try {
-            prev = fs.readFileSync(last, "utf8").trim();
-        } catch {}
-        if (!(prev === cur && fs.existsSync(bak))) fs.copyFileSync(file, bak);
     }
     fs.writeFileSync(file, text);
-    try {
-        fs.writeFileSync(last, `${hashText(text)}\n`);
-    } catch {}
+    fs.writeFileSync(last, `${hashText(text)}\n`);
 }
 
 function removeSnapshots(file: string): void {
-    try {
-        fs.rmSync(`${file}.bili-bak`, { force: true });
-    } catch {}
-    try {
-        fs.rmSync(`${file}.bili-last`, { force: true });
-    } catch {}
+    for (const snap of [`${file}.bili-bak`, `${file}.bili-last`]) {
+        try {
+            fs.rmSync(snap, { force: true });
+        } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+    }
 }
 
 /** Policy for entry points that don't thread a resolved policy through
@@ -246,10 +254,8 @@ export async function routeZcodeConfig(opts: RouteZcodeOptions): Promise<ZcodeRo
         log(SIGNING_BLOCK_MESSAGE);
         return undefined;
     }
-    let text: string;
-    try {
-        text = fs.readFileSync(file, "utf8");
-    } catch {
+    const text = readTextIfExists(file);
+    if (text === undefined) {
         log(`no ${file} — nothing to route`);
         return undefined;
     }
@@ -265,7 +271,7 @@ export async function routeZcodeConfig(opts: RouteZcodeOptions): Promise<ZcodeRo
         return undefined;
     }
     await withConfigLock(dataDir, () => {
-        snapshotAndWrite(file, applied.text);
+        snapshotAndWrite(file, kind, applied.text);
     });
     // Re-apply against the written text to catch self-apply corruption early
     // (must be a fixed point: same wrapped set, byte-stable output).
@@ -293,7 +299,7 @@ export async function activateZcodePluginMode(applied: ZcodeRouteApplied, opts: 
     const log = opts.log ?? defaultLog;
     const dataDir = opts.dataDir ?? resolveZcodeDataDir(env);
     await withConfigLock(dataDir, () => {
-        fs.writeFileSync(applied.file, stampZcodePluginHeader(fs.readFileSync(applied.file, "utf8"), applied.kind));
+        snapshotAndWrite(applied.file, applied.kind, stampZcodePluginHeader(fs.readFileSync(applied.file, "utf8"), applied.kind));
     });
     const info: RuntimeInfoReport = {
         agent: "zcode",
@@ -315,21 +321,15 @@ export function unrouteZcode(opts: { env?: NodeJS.ProcessEnv; dataDir?: string; 
     const env = opts.env ?? process.env;
     const log = opts.log ?? defaultLog;
     const dataDir = opts.dataDir ?? resolveZcodeDataDir(env);
-    try {
-        for (const kind of ["legacy", "new"] as const) {
-            for (const file of zcodeStoreCandidates(dataDir, kind, env)) {
-                try {
-                    const text = fs.readFileSync(file, "utf8");
-                    if (text.includes("/bili/")) {
-                        fs.writeFileSync(file, unrouteZcodeText(text, kind).text);
-                        log(`reverted ${path.basename(file)} to pre-native routing`);
-                    }
-                } catch {}
-                removeSnapshots(file);
+    for (const kind of ["legacy", "new"] as const) {
+        for (const file of zcodeStoreCandidates(dataDir, kind, env)) {
+            const text = readTextIfExists(file);
+            if (text !== undefined && text.includes("/bili/")) {
+                fs.writeFileSync(file, unrouteZcodeText(text, kind).text);
+                log(`reverted ${path.basename(file)} to pre-native routing`);
             }
+            removeSnapshots(file);
         }
-    } catch (err) {
-        log(`unroute failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 }
 
@@ -346,13 +346,20 @@ export function restoreZcodeBackup(opts: { env?: NodeJS.ProcessEnv; dataDir?: st
     let restoredAny = false;
     for (const kind of ["legacy", "new"] as const) {
         for (const file of zcodeStoreCandidates(dataDir, kind, env)) {
-            try {
-                const bak = fs.readFileSync(`${file}.bili-bak`, "utf8");
-                fs.writeFileSync(file, bak);
-                removeSnapshots(file);
-                log(`restored ${path.basename(file)} from the pre-install snapshot`);
-                restoredAny = true;
-            } catch {}
+            const bak = readTextIfExists(`${file}.bili-bak`);
+            if (bak === undefined) continue;
+            const current = readTextIfExists(file);
+            let target = bak;
+            if (current !== undefined) {
+                const last = readTextIfExists(`${file}.bili-last`)?.trim();
+                const unrouteCurrent = unrouteZcodeText(current, kind).text;
+                const edited = last !== undefined ? hashText(current) !== last : unrouteCurrent !== bak;
+                if (edited) target = unrouteCurrent;
+            }
+            fs.writeFileSync(file, target);
+            removeSnapshots(file);
+            log(`restored ${path.basename(file)} from the pre-install snapshot`);
+            restoredAny = true;
         }
     }
     if (!restoredAny) unrouteZcode(opts);
