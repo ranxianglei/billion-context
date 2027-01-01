@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { hammingHex, sketchForCanonical } from "./affinity-simhash.js";
-import { MAX_TURN_FRAGS, neutralTurnCanonical, neutralTurns, type NeutralTurn } from "./affinity-neutral.js";
+import { MAX_TURN_FRAGS, NeutralTurnStream, neutralTurnCanonical, neutralTurns, type NeutralTurn } from "./affinity-neutral.js";
+import { previewOfMessages } from "./anon-provenance.js";
 import { USER_IMAGE_PLACEHOLDER, normalizeMessageText } from "./fold-reconcile.js";
 
 /**
@@ -173,7 +174,7 @@ const ALIGN_TAIL_APPEND_MAX = 64;
  *  936) and only for chains seen in the last 24h (older chains keep
  *  exact-hash resolution only, which is what they have always had). */
 const SKETCH_MAX_CHAINS = 64;
-const SKETCH_MAX_DEPTH = 2048;
+export const SKETCH_MAX_DEPTH = 2048;
 const SKETCH_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** #2265 kill-switch: BILI_AFFINITY_SIMHASH=0 disables the simhash adoption
@@ -327,6 +328,143 @@ function chainHashes(messages: unknown[]): string[] {
  *  from index 0, and truncated-run detection strictly inside a stored chain. */
 function perItemHashes(messages: unknown[]): string[] {
     return messages.map((m) => sha256(canonicalForHash(m)));
+}
+
+// ---------------------------------------------------------------------------
+// #10031: bounded affinity products — the identity-relevant projection of a
+// conversation, computed INCREMENTALLY (one element per push) so a streamed
+// body whose prefix is discarded (#8991) yields the same products a full parse
+// of the whole body would. Nothing here retains a message: only the hash
+// chains (one 64B digest per element per domain), the capped sketch list, the
+// per-turn fragment hashes of the first MAX_STORED_ITEMS turns, and the final
+// neutral turn (the #2601 normalized-tail / #2807 tail-fragment input).
+// ---------------------------------------------------------------------------
+export interface AffinityProducts {
+    /** hasUserMessage over the message list (leading system run excluded). */
+    readonly hasUser: boolean;
+    /** Message count after the leading system/developer strip (v1 depth domain). */
+    readonly msgs: number;
+    /** Completed neutral turn count (v2 depth domain). */
+    readonly turns: number;
+    /** v1 (raw-wire) progressive chain hashes; [] below MIN_CANONICAL_BYTES. */
+    readonly v1Hashes: string[];
+    /** v1 position-independent per-item hashes (one per message). */
+    readonly v1Items: string[];
+    /** v2 (wire-neutral) progressive chain hashes; [] below MIN_CANONICAL_BYTES. */
+    readonly hashes: string[];
+    /** v2 position-independent per-item hashes (one per neutral turn). */
+    readonly itemHashes: string[];
+    /** #2265 per-position sketches, head-anchored, capped at the stream's sketchCap. */
+    readonly sketches: string[];
+    /** #2265 per-position user-role flags, aligned with itemHashes. */
+    readonly userFlags: boolean[];
+    /** #2807 fragment hashes of the FIRST MAX_STORED_ITEMS turns (the
+     *  append-continuation rung reads turn[depth-1] with depth ≤ MAX_STORED_ITEMS). */
+    readonly headFrags: Array<string[] | undefined>;
+    /** The final neutral turn (tail-hash / tail-fragment source); null when empty. */
+    readonly tailTurn: NeutralTurn | null;
+    /** #2879 provenance preview of the first user message (fallback: first
+     *  message) — captured at push time so no message is retained. */
+    readonly firstMsg?: string;
+}
+
+export class AffinityProductStream {
+    private readonly turnStream = new NeutralTurnStream();
+    private readonly sketchCap: number;
+    private skipLeading = true;
+    private hasUserMsg = false;
+    private msgs = 0;
+    private v1Prev = "";
+    private v1Bytes = 0;
+    private readonly v1Hashes: string[] = [];
+    private readonly v1Items: string[] = [];
+    private v2Prev = "v2";
+    private v2Bytes = 0;
+    private readonly hashes: string[] = [];
+    private readonly itemHashes: string[] = [];
+    private readonly sketches: string[] = [];
+    private readonly userFlags: boolean[] = [];
+    private readonly headFrags: Array<string[] | undefined> = [];
+    private tailTurn: NeutralTurn | null = null;
+    private firstUserPreview: string | undefined;
+    private firstObjectPreview: string | undefined;
+    private firstRawPreview: string | undefined;
+    private sawFirst = false;
+    private finished: AffinityProducts | null = null;
+
+    constructor(opts: { sketchCap?: number } = {}) {
+        this.sketchCap = opts.sketchCap ?? 0;
+    }
+
+    push(message: unknown): void {
+        if (this.finished !== null) throw new Error("affinity product stream already finished");
+        const isObject = message !== null && typeof message === "object";
+        if (!this.sawFirst) {
+            this.sawFirst = true;
+            if (!isObject) this.firstRawPreview = previewOfMessages([message]);
+        }
+        if (isObject) {
+            if (this.firstObjectPreview === undefined) this.firstObjectPreview = previewOfMessages([message]);
+            if (this.firstUserPreview === undefined && (message as { role?: unknown }).role === "user") {
+                this.firstUserPreview = previewOfMessages([message]);
+            }
+        }
+        if (this.skipLeading) {
+            const role = isObject ? (message as { role?: unknown }).role : undefined;
+            if (role === "system" || role === "developer") return;
+            this.skipLeading = false;
+        }
+        this.msgs++;
+        if (isObject && (message as { role?: unknown }).role === "user") this.hasUserMsg = true;
+        const canonical = canonicalForHash(message);
+        this.v1Bytes += canonical.length;
+        this.v1Prev = sha256(`${this.v1Prev}\u0000${canonical}`);
+        this.v1Hashes.push(this.v1Prev);
+        this.v1Items.push(sha256(canonical));
+        for (const turn of this.turnStream.push(message)) this.consumeTurn(turn);
+    }
+
+    finish(): AffinityProducts {
+        if (this.finished !== null) return this.finished;
+        for (const turn of this.turnStream.finish()) this.consumeTurn(turn);
+        const firstMsg = this.firstUserPreview ?? this.firstObjectPreview ?? this.firstRawPreview;
+        this.finished = {
+            hasUser: this.hasUserMsg,
+            msgs: this.msgs,
+            turns: this.itemHashes.length,
+            v1Hashes: this.v1Bytes >= MIN_CANONICAL_BYTES ? this.v1Hashes : [],
+            v1Items: this.v1Items,
+            hashes: this.v2Bytes >= MIN_CANONICAL_BYTES ? this.hashes : [],
+            itemHashes: this.itemHashes,
+            sketches: this.sketches,
+            userFlags: this.userFlags,
+            headFrags: this.headFrags,
+            tailTurn: this.tailTurn,
+            ...(firstMsg !== undefined ? { firstMsg } : {}),
+        };
+        return this.finished;
+    }
+
+    private consumeTurn(turn: NeutralTurn): void {
+        const canonical = neutralTurnCanonical(turn);
+        this.v2Bytes += canonical.length;
+        const h = sha256(`v2i\u0000${canonical}`);
+        this.v2Prev = sha256(`${this.v2Prev}\u0000${canonical}`);
+        this.hashes.push(this.v2Prev);
+        this.itemHashes.push(h);
+        if (this.sketches.length < this.sketchCap) this.sketches.push(sketchForCanonical(canonical, h));
+        this.userFlags.push(turn.kind === "user");
+        if (this.headFrags.length < MAX_STORED_ITEMS) this.headFrags.push(turn.frags);
+        this.tailTurn = turn;
+    }
+}
+
+/** Products of a complete in-memory message list — the reference computation
+ *  the streamed products must equal (same push sequence, same functions). */
+export function computeAffinityProducts(messages: unknown[], opts: { sketchCap?: number } = {}): AffinityProducts {
+    const stream = new AffinityProductStream(opts);
+    for (const message of messages) stream.push(message);
+    return stream.finish();
 }
 
 /** #2791: v1 (pre-upgrade) RAW-WIRE fingerprint of a message list — the
@@ -604,6 +742,14 @@ export class PrefixAffinityResolver {
      * (caller keeps the #286 explicit 400).
      */
     resolve(input: unknown[]): AnonymousAffinity | null {
+        // #10031: resolve(input) is the in-memory form of resolveProducts —
+        // the streamed-body lane feeds AffinityProductStream products computed
+        // per conversation element BEFORE any #8991 discard, so both lanes run
+        // the same judge over the same products.
+        return this.resolveProducts(computeAffinityProducts(input, { sketchCap: SKETCH_MAX_DEPTH }));
+    }
+
+    resolveProducts(products: AffinityProducts): AnonymousAffinity | null {
         // #2791: the identity chain hashes the WIRE-NEUTRAL projection of
         //  the transcript, so the same conversation resolves identically on
         //  every protocol (a stateless client switching openai ↔ anthropic
@@ -613,15 +759,13 @@ export class PrefixAffinityResolver {
         //  computed for exactly one purpose: matching pre-upgrade (hv1)
         //  entries — any hit re-notes the entry on the neutral products
         //  (hv2), so the v1 fallback rung decays away as sessions return.
-        if (!hasUserMessage(input)) return null;
-        const turns = neutralTurns(input);
+        if (!products.hasUser) return null;
         // #2824: sketches only where the adoption rung can read them — alignLen
         //  is bounded by the stored side's SKETCH_MAX_DEPTH, so deeper incoming
         //  positions are never compared and note() would slice them away.
-        const fingerprints = neutralFingerprints(turns, SKETCH_MAX_DEPTH);
-        const hashes = fingerprints.hashes;
+        //  The streamed products are built with SKETCH_MAX_DEPTH.
+        const hashes = products.hashes;
         const incomingDepth = hashes.length;
-        const messages = normalizeAffinityMessages(input);
         // v1 (raw-wire) products are consumable in exactly two situations:
         // a pre-#2791 chain is still tracked — identified or not (the
         // orphan-suspect scan at the new-session path also reads v1Hashes
@@ -630,27 +774,19 @@ export class PrefixAffinityResolver {
         // mint path's tailHash are anchored on the raw domain, so a
         // machinery-only request (user content the projection drops — client
         // markers, image placeholders, empty content) keeps its pre-#2791
-        // deterministic mint instead of flipping to the #286 400. In the
-        // steady state (incomingDepth > 0 without an hv1 chain) both the
-        // progressive chainHashes pass and the perItemHashes lineage pass
-        // are dead work — every consumer is guarded by v1Depth > 0 or by an
-        // hv1 entry existing — and skipping them is zero behavior change
-        // (those consumers take their exact v1Depth === 0 branch) instead of
-        // paying two O(n²)-bytes passes per anonymous request.
-        let hasHv1 = false;
-        for (const entry of this.trackedChains.values()) {
-            if (entry.hv === 1) { hasHv1 = true; break; }
-        }
-        const v1Hashes = (hasHv1 || incomingDepth === 0) ? chainHashes(messages) : [];
+        // deterministic mint instead of flipping to the #286 400.
+        // #10031: the products carry both domains unconditionally (a streamed
+        // body has no retained message array to re-derive them from).
+        const v1Hashes = products.v1Hashes;
         const v1Depth = v1Hashes.length;
         if (incomingDepth === 0 && v1Depth === 0) return null;
         const tailHash = incomingDepth > 0 ? hashes[incomingDepth - 1]! : v1Hashes[v1Depth - 1]!;
-        const incItemHashes = fingerprints.itemHashes;
-        const incSketches = fingerprints.sketches;
-        const incUserFlags = fingerprints.userFlags;
+        const incItemHashes = products.itemHashes;
+        const incSketches = products.sketches;
+        const incUserFlags = products.userFlags;
         const storedItemHashes = incItemHashes.slice(-MAX_STORED_ITEMS);
         const tracked = this.trackedChains;
-        const tailFragments = turns.length > 0 ? turns[turns.length - 1]!.frags : undefined;
+        const tailFragments = products.tailTurn !== null ? products.tailTurn.frags : undefined;
 
         // 1. Full-depth prefix match (the original radix-style resolution).
         //    #2791: each candidate is judged in the hash domain it was
@@ -731,7 +867,7 @@ export class PrefixAffinityResolver {
                     if (incItemHashes[i] !== entry.itemHashes[i]) { eq = false; break; }
                 }
                 if (!eq) continue;
-                const incFrags = turns[depth - 1]?.frags;
+                const incFrags = products.headFrags[depth - 1];
                 if (incFrags === undefined || incFrags.length <= storedFrags.length) continue;
                 let prefix = true;
                 for (let i = 0; i < storedFrags.length; i++) {
@@ -807,7 +943,7 @@ export class PrefixAffinityResolver {
         // v1Depth > 0 implies hasHv1 (chainHashes only ran then), so the raw
         // lineage scan has at least one hv1 chain to fork/truncate against.
         if (lineage === undefined && v1Depth > 0) {
-            lineage = this.lineageOf(perItemHashes(messages).slice(-MAX_STORED_ITEMS), v1Depth);
+            lineage = this.lineageOf(products.v1Items.slice(-MAX_STORED_ITEMS), v1Depth);
         }
         // Identified histories are diagnostic candidates only. Reuse the resume
         // evidence floor and require a unique full-prefix match in its hash domain;
@@ -987,22 +1123,24 @@ export class PrefixAffinityResolver {
      *  resume-fork detection. Null when the request is degenerate (below
      *  MIN_CANONICAL_BYTES, no user message). */
     chainFingerprint(messages: unknown[]): { depth: number; tailHash: string; itemHashes: string[]; normTailHash?: string; tailFrags?: string[] } | null {
-        if (!hasUserMessage(normalizeAffinityMessages(messages))) return null;
+        return this.chainFingerprintProducts(computeAffinityProducts(messages));
+    }
+
+    /** #10031: products-driven form of chainFingerprint — the streamed-body
+     *  lane has only the pre-discard products, never the message array. */
+    chainFingerprintProducts(products: AffinityProducts): { depth: number; tailHash: string; itemHashes: string[]; normTailHash?: string; tailFrags?: string[] } | null {
+        if (!products.hasUser) return null;
         // #2791: identified-session chains fingerprint in the WIRE-NEUTRAL
         //  domain — a CC resume-fork re-rendered across protocols (or a
         //  pre-upgrade raw entry re-noted here) still matches by prefix.
-        //  #2824: sketchCap 0 — identified entries never carry sketches
-        //  (note() below stores none), so computing them was pure waste on
-        //  every request of a long session.
-        const turns = neutralTurns(messages);
-        const fingerprints = neutralFingerprints(turns, 0);
-        if (fingerprints.hashes.length === 0) return null;
+        if (products.hashes.length === 0) return null;
+        const tail = products.tailTurn;
         return {
-            depth: turns.length,
-            tailHash: fingerprints.hashes[fingerprints.hashes.length - 1]!,
-            itemHashes: fingerprints.itemHashes.slice(-MAX_STORED_ITEMS),
-            normTailHash: neutralTailHashOf(turns),
-            ...(turns[turns.length - 1]?.frags ? { tailFrags: turns[turns.length - 1]!.frags } : {}),
+            depth: products.turns,
+            tailHash: products.hashes[products.hashes.length - 1]!,
+            itemHashes: products.itemHashes.slice(-MAX_STORED_ITEMS),
+            normTailHash: neutralTailHashOf(tail !== null ? [tail] : []),
+            ...(tail?.frags ? { tailFrags: tail.frags } : {}),
         };
     }
 
@@ -1022,20 +1160,23 @@ export class PrefixAffinityResolver {
      *  chain must be >= MIN_RESUME_PREFIX deep. Deepest match wins; ties go
      *  to the most recently seen. */
     findResumeParent(messages: unknown[], selfSessionId: string): { sessionId: string; sharedDepth: number } | null {
-        const msgs = normalizeAffinityMessages(messages);
-        if (!hasUserMessage(msgs)) return null;
+        return this.findResumeParentProducts(computeAffinityProducts(messages), selfSessionId);
+    }
+
+    /** #10031: products-driven form of findResumeParent. */
+    findResumeParentProducts(products: AffinityProducts, selfSessionId: string): { sessionId: string; sharedDepth: number } | null {
+        if (!products.hasUser) return null;
         // #2791: candidates are judged in the hash domain they were noted
         //  in (neutral for hv2 entries, raw-wire for pre-upgrade ones).
-        const turns = neutralTurns(messages);
-        const hashesV2 = neutralFingerprints(turns, 0).hashes; // #2824: hashes-only — no adoption rung here
-        const hashesV1 = chainHashes(msgs);
+        const hashesV2 = products.hashes;
+        const hashesV1 = products.v1Hashes;
         if (hashesV2.length < MIN_RESUME_PREFIX && hashesV1.length < MIN_RESUME_PREFIX) return null;
         let best: { sessionId: string; sharedDepth: number; lastSeen: number } | null = null;
         for (const [id, entry] of this.trackedChains) {
             if (id === selfSessionId) continue;
             if (entry.depth < MIN_RESUME_PREFIX) continue;
             const hashes = entry.hv === 2 ? hashesV2 : hashesV1;
-            const len = entry.hv === 2 ? turns.length : msgs.length;
+            const len = entry.hv === 2 ? products.turns : products.msgs;
             if (hashes.length < MIN_RESUME_PREFIX || len <= entry.depth) continue;
             if (hashes[entry.depth - 1] !== entry.tailHash) continue;
             if (!best || entry.depth > best.sharedDepth || (entry.depth === best.sharedDepth && entry.lastSeen > best.lastSeen)) {
@@ -1055,15 +1196,18 @@ export class PrefixAffinityResolver {
      * replay does not match — the caller then falls back to the read-only
      * derived link (#1333). */
     findResumeParentWithin(parentId: string, messages: unknown[], selfSessionId: string): { sessionId: string; sharedDepth: number } | null {
+        return this.findResumeParentWithinProducts(parentId, computeAffinityProducts(messages), selfSessionId);
+    }
+
+    /** #10031: products-driven form of findResumeParentWithin. */
+    findResumeParentWithinProducts(parentId: string, products: AffinityProducts, selfSessionId: string): { sessionId: string; sharedDepth: number } | null {
         if (parentId === selfSessionId) return null;
         const entry = this.trackedChains.get(parentId);
         if (entry === undefined || entry.depth < MIN_RESUME_PREFIX) return null;
-        const msgs = normalizeAffinityMessages(messages);
-        if (!hasUserMessage(msgs)) return null;
+        if (!products.hasUser) return null;
         // #2791: judge in the entry's hash domain (neutral hv2 / raw hv1).
-        const turns = neutralTurns(messages);
-        const hashes = entry.hv === 2 ? neutralFingerprints(turns, 0).hashes : chainHashes(msgs); // #2824: hashes-only
-        const len = entry.hv === 2 ? turns.length : msgs.length;
+        const hashes = entry.hv === 2 ? products.hashes : products.v1Hashes;
+        const len = entry.hv === 2 ? products.turns : products.msgs;
         if (hashes.length < MIN_RESUME_PREFIX) return null;
         if (len <= entry.depth) return null;
         if (hashes[entry.depth - 1] !== entry.tailHash) return null;
@@ -1083,16 +1227,16 @@ export class PrefixAffinityResolver {
      *  the per-item divergence scan runs ONCE on the single best near-miss,
      *  over its stored trailing window (≤ MAX_STORED_ITEMS compares). */
     diagnoseResumeMiss(messages: unknown[], selfSessionId: string, declaredParent?: string): ResumeMissReport {
-        const msgs = normalizeAffinityMessages(messages);
-        if (!hasUserMessage(msgs)) return { eligible: 0 };
+        return this.diagnoseResumeMissProducts(computeAffinityProducts(messages), selfSessionId, declaredParent);
+    }
+
+    /** #10031: products-driven form of diagnoseResumeMiss. */
+    diagnoseResumeMissProducts(products: AffinityProducts, selfSessionId: string, declaredParent?: string): ResumeMissReport {
+        if (!products.hasUser) return { eligible: 0 };
         // #2791: judge each candidate in the hash domain it was noted in —
-        // same dual-domain discipline as findResumeParent. #2824: hashes-only
-        // consumers pay nothing for sketches; itemHashes come from the same
-        // fused pass at no extra cost.
-        const turns = neutralTurns(messages);
-        const fp2 = neutralFingerprints(turns, 0);
-        const hashesV2 = fp2.hashes;
-        const hashesV1 = chainHashes(msgs);
+        // same dual-domain discipline as findResumeParent.
+        const hashesV2 = products.hashes;
+        const hashesV1 = products.v1Hashes;
         if (hashesV2.length === 0 && hashesV1.length === 0) return { eligible: 0 };
         type Candidate = { id: string; entry: ChainEntry; kind: ResumeMissCandidate["kind"]; rank: number };
         const cands: Candidate[] = [];
@@ -1102,7 +1246,7 @@ export class PrefixAffinityResolver {
             if (entry.depth < MIN_RESUME_PREFIX) return;
             const hv2 = entry.hv === 2;
             const hashes = hv2 ? hashesV2 : hashesV1;
-            const len = hv2 ? turns.length : msgs.length;
+            const len = hv2 ? products.turns : products.msgs;
             if (hashes.length < MIN_RESUME_PREFIX) return;
             let kind: ResumeMissCandidate["kind"];
             if (len < entry.depth) kind = "truncated";
@@ -1123,9 +1267,8 @@ export class PrefixAffinityResolver {
         const top = cands[0]!;
         const hv2 = top.entry.hv === 2;
         const depth = top.entry.depth;
-        const len = hv2 ? turns.length : msgs.length;
-        // Lazy v1 per-item pass: only paid when the winner is a legacy raw-wire entry.
-        const itemIncoming = hv2 ? fp2.itemHashes : perItemHashes(msgs);
+        const len = hv2 ? products.turns : products.msgs;
+        const itemIncoming = hv2 ? products.itemHashes : products.v1Items;
         const windowStart = Math.max(0, depth - top.entry.itemHashes.length);
         const end = Math.min(depth, len);
         let firstDivergence: number | null = null;

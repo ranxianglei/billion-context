@@ -188,14 +188,61 @@ function toolResultText(content: unknown): string {
     return content === undefined ? "" : canon(content);
 }
 
+/** Carry-over state of the projection across a streaming push boundary: the
+ *  pending (not yet flushed) assistant run and its fragment list. */
+interface NeutralTurnState {
+    asst: NeutralTurn | null;
+    asstFrags: string[];
+}
+
 /** Project a protocol message list onto wire-neutral turns. Pure: the same
  *  list always yields the same turn list (same-wire stability), and the
  *  same logical conversation yields the same list across wires. */
 export function neutralTurns(messages: unknown[]): NeutralTurn[] {
-    const list = stripLeadingSystemRun(messages);
     const turns: NeutralTurn[] = [];
-    let asst: NeutralTurn | null = null;
-    let asstFrags: string[] = [];
+    const state: NeutralTurnState = { asst: null, asstFrags: [] };
+    neutralTurnsInto(stripLeadingSystemRun(messages), state, (turn) => turns.push(turn), true);
+    return turns;
+}
+
+/** #10031: incremental form of neutralTurns — one conversation element per
+ *  push() call, completed turns emitted as they close. Same projection, same
+ *  order, same fragment hashes: neutralTurns() is this stream fed the whole
+ *  list, so a streamed body's turns are byte-identical to a full parse's
+ *  without retaining the message array. */
+export class NeutralTurnStream {
+    private readonly state: NeutralTurnState = { asst: null, asstFrags: [] };
+    private skipLeading = true;
+    private done = false;
+
+    push(message: unknown): NeutralTurn[] {
+        if (this.done) throw new Error("neutral turn stream already finished");
+        if (this.skipLeading) {
+            const role = message !== null && typeof message === "object" ? (message as { role?: unknown }).role : undefined;
+            if (role === "system" || role === "developer") return [];
+            this.skipLeading = false;
+        }
+        const out: NeutralTurn[] = [];
+        neutralTurnsInto([message], this.state, (turn) => out.push(turn), false);
+        return out;
+    }
+
+    finish(): NeutralTurn[] {
+        if (this.done) return [];
+        this.done = true;
+        const out: NeutralTurn[] = [];
+        neutralTurnsInto([], this.state, (turn) => out.push(turn), true);
+        return out;
+    }
+}
+
+/** `final` flushes the pending assistant run (only the end of the whole
+ *  conversation does — a mid-list flush would split a run that spans
+ *  consecutive assistant-side elements, diverging from neutralTurns()). */
+function neutralTurnsInto(messages: unknown[], state: NeutralTurnState, emit: (turn: NeutralTurn) => void, final: boolean): void {
+    const turns = { push: (turn: NeutralTurn): void => emit(turn) };
+    let asst: NeutralTurn | null = state.asst;
+    let asstFrags: string[] = state.asstFrags;
     const flushAssistant = (): void => {
         if (asst === null) return;
         if (asst.calls !== undefined && asst.calls.length === 0) {
@@ -215,7 +262,7 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
         turns.push({ kind, text, ...(frags ? { frags } : {}) });
     };
 
-    for (const message of list) {
+    for (const message of messages) {
         if (!message || typeof message !== "object") {
             turns.push({ kind: "raw", text: canon(message), frags: [fragmentHash("raw", canon(message), [])] });
             continue;
@@ -382,8 +429,9 @@ export function neutralTurns(messages: unknown[]): NeutralTurn[] {
         flushAssistant();
         turns.push({ kind: role, text: canon(m), frags: [fragmentHash(role, canon(m), [])] });
     }
-    flushAssistant();
-    return turns;
+    if (final) flushAssistant();
+    state.asst = asst;
+    state.asstFrags = asstFrags;
 }
 
 /** Canonical string of a neutral turn — the single hashing input for the
