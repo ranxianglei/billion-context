@@ -399,6 +399,37 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
     }
 }
 
+/** #9072-H1 (docstring look-alike): is this element a tool-result carrier —
+ *  openai role:"tool", an anthropic content[].type:"tool_result" block, a
+ *  google parts[].functionResponse, or a responses function_call_output /
+ *  custom_tool_call_output item? Tool output is where documentation echoes
+ *  literal <bili-anchor> examples (the egress-echo.ts docstring pins two
+ *  <bili-anchor rid="2"> samples in its text). A genuine compress receipt
+ *  anchor (#9076) is minted exactly once, so an AMBIGUOUS anchor riding a
+ *  tool-result carrier is always a quoted/documentation look-alike, never a
+ *  fork point. Mirrors the #9076 branch of anchorElementIsServerReply. */
+function anchorElementIsToolResultCarrier(body: IncrBodySource, span: RawSpan): boolean {
+    try {
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
+        if (el === null || typeof el !== "object") return false;
+        if (el.role === "tool") return true;
+        if (Array.isArray(el.content)) {
+            return el.content.some((block: unknown) =>
+                block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
+            );
+        }
+        if (Array.isArray(el.parts)) {
+            return el.parts.some((p: unknown) =>
+                p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
+            );
+        }
+        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
+        return false;
+    } catch {
+        return false;
+    }
+}
+
 /** #9506: does this element carry a genuine MODEL tool call — openai
  *  `tool_calls`, anthropic `content[].type:"tool_use"`, google
  *  `parts[].functionCall`, responses `type:"function_call"`? Tool-call replies
@@ -790,7 +821,32 @@ export function probeFromScan(opts: {
     // Every gate below this line throws when the body carries an anchor: the
     // fork point is ambiguous or unusable, and the full parse would silently
     // drop a truncated conversation's ledger prefix (rule 0).
-    const lastAnchor = anchors.length > 0 ? anchors[anchors.length - 1] : null;
+    // #9072-H1 docstring look-alike skip: a rid that appears MORE THAN ONCE in
+    // the anchor set is a quoted/echoed copy or a documentation look-alike —
+    // never a cut point. Tool-result carriers are where tool output echoes
+    // documentation (see anchorElementIsToolResultCarrier), and a genuine
+    // compress receipt anchor (#9076) is minted exactly once — so an ambiguous
+    // anchor riding a tool-result carrier is always a look-alike. Skip those
+    // and fork on the last anchor that is NOT an ambiguous tool-carrier anchor.
+    // Res-side / user-element anchors keep the existing gates below: a
+    // duplicated res-side or user rid still hard-rejects (#9072-H1, rule 0).
+    const ridCounts = new Map<number, number>();
+    for (const t of anchors) ridCounts.set(t.rid, (ridCounts.get(t.rid) ?? 0) + 1);
+    let lastAnchor: AnchorTag | null = null;
+    for (let i = anchors.length - 1; i >= 0; i--) {
+        const cand = anchors[i];
+        if ((ridCounts.get(cand.rid) ?? 0) > 1) {
+            // Ambiguous rid. Skip ONLY when it rides a tool-result carrier (a
+            // look-alike); otherwise fall through and select it — the #9072-H1
+            // gate below hard-rejects a duplicated res-side/user anchor.
+            const candIdx = findElementIndex(view.messageSpans, cand.pos);
+            if (candIdx >= 0 && anchorElementIsToolResultCarrier(body, view.messageSpans[candIdx])) {
+                continue;
+            }
+        }
+        lastAnchor = cand;
+        break;
+    }
     if (lastAnchor === null) {
         // #9758: passthrough shapes (a side server-tool utility / a dsh
         // compaction call) are one-shot requests, not conversation resends —
