@@ -557,7 +557,7 @@ test("#7658 T5: fork-then-compress — the child's fold books correctly in its o
     }
 });
 
-test("#9514 under #9740: a plugin-channel fold books no carrier — the fork identity path carries no carrier special case and forks-to-now stays clean", async () => {
+test("#9514 under #9740 + #9922: plugin-channel fold books no carrier — unfolded tail fork stays fork-to-now, folded tail point fork cuts pre-fold", async () => {
     // #9514 (pre-#9740): the summary carrier was a first-class member of the
     // reference space — the fold booked its flow row at compress time, the
     // record-time issuance bound byRaw[handle] = m<rid>, and a fork inherited
@@ -568,10 +568,11 @@ test("#9514 under #9740: a plugin-channel fold books no carrier — the fork ide
     // #9740 (owner ruling 2026-12-30): the plugin channel books NO carrier row
     // — the compress pair carries the summary (in a real session the call row
     // is the egress capture of the model's tool_call; the block ledger retains
-    // the summary text). This e2e now pins the other half of the #9514 lesson:
-    // the fork identity path has no carrier special case, and a folded
-    // plugin-channel conversation forks cleanly — child and grandchild flows
-    // copy verbatim with no acp_summary row anywhere.
+    // the summary text). With the carrier gone, the post-fold tail anchor is
+    // the same wire message as a pre-fold point anchor; #9922 settles that
+    // shape as a point cut (pre-fold prefix, no folded block inherited). The
+    // unfolded tail fork below remains the explicit fork-to-now positive case.
+    // Both directions are asserted; no carrier row appears anywhere.
     const logs: string[] = [];
     const SUM = "9514 folded summary: the child compressed its inherited prefix. " + "y".repeat(64);
     const h = await harness(logs);
@@ -587,6 +588,9 @@ test("#9514 under #9740: a plugin-channel fold books no carrier — the fork ide
             forkPoint: forkPointFor(snap, snap.orderedMessages.length),
         });
         assert.equal(forkStatus, 201);
+        // #9922 positive direction: an unfolded parent tail anchor is
+        // fork-to-now, so the child copies the whole parent flow verbatim.
+        assert.deepEqual(ustore.egressStateView("c9514"), parentView, "unfolded tail fork is fork-to-now: child flow equals parent flow verbatim");
 
         // The child compresses its OWN inherited middle cells through the real
         // tool channel — the fold books at compress time (D-run + block ledger).
@@ -610,10 +614,11 @@ test("#9514 under #9740: a plugin-channel fold books no carrier — the fork ide
         assert(!snapAfter.orderedMessages.some((om) => om.rawId.startsWith("acp_summary_")), "no carrier rides the ordered citation space (#9740)");
         assert(!snapAfter.messages.some((mm) => (mm.text ?? "").includes(SUM)), "the child snapshot carries no summary row (#9740)");
 
-        // A fork of the FOLDED child inherits the folded flow verbatim. The
-        // fold no longer books a rid above the tail cell, so fork-to-now
-        // anchors on the tail (the pre-#9740 test anchored on the carrier's
-        // own rid — the fold's only fresh row).
+        // #9922 negative direction: with #9740's carrier gone, a timestamped
+        // tail anchor on the folded child resolves to the anchor's birth op_seq
+        // (before the fold D-run) and is a point cut — not fork-to-now. The
+        // pre-#9740 expectation (verbatim copy of the folded child flow) flipped
+        // because the carrier row used to supply a fresher rid above the tail.
         const { status, body } = await postFork(h.origin, {
             parentConversationId: "c9514", childConversationId: "g9514", idempotencyKey: "fork:g9514",
             forkPoint: forkPointFor(snapAfter, snapAfter.orderedMessages.length),
@@ -622,8 +627,18 @@ test("#9514 under #9740: a plugin-channel fold books no carrier — the fork ide
         const snapGrand = await snapshotFull(h.origin, "g9514");
         assert(!snapGrand.orderedMessages.some((om) => om.rawId.startsWith("acp_summary_")), "the grandchild has no carrier row (#9740)");
         assert(!snapGrand.messages.some((mm) => (mm.text ?? "").includes(SUM)), "the grandchild snapshot carries no summary row (#9740)");
-        // #9302 fork-to-now: numbers, retired marks, op order — verbatim.
-        assert.deepEqual(ustore.egressStateView("g9514"), childView, "the grandchild inherits the folded child flow verbatim");
+        const grandInherited = (body.inheritedBlocks as Array<{ id: string; active: boolean }>) ?? [];
+        assert.equal(grandInherited.length, 0, `point-cut grandchild inherits no folded block (got ${JSON.stringify(grandInherited)})`);
+        const grand = peekSession("g9514");
+        assert(grand, "grandchild resident after point-cut fork");
+        assert.equal(grand.state.blocks.filter((b) => b.active).length, 0, "point-cut grandchild carries no active folded block");
+        const grandView = ustore.egressStateView("g9514");
+        assert.notDeepEqual(grandView, childView, "point-cut grandchild does not copy the folded child flow verbatim");
+        assert.ok(grandView.length > childView.length, `point-cut grandchild keeps the pre-fold cells live (grandchild ${grandView.length} > folded child ${childView.length})`);
+        const snapGrandTexts = snapGrand.messages.map((mm) => mm.text ?? "");
+        for (const back of [HISTORY[1]!, HISTORY[2]!]) {
+            assert(snapGrandTexts.some((t) => t.includes(back.content)), `point-cut grandchild resurrects pre-fold cell: ${back.content.slice(0, 24)}`);
+        }
 
         // Parent isolation holds through both forks.
         assert.deepEqual(ustore.egressStateView("p9514"), parentView, "parent flow untouched by the forks");
