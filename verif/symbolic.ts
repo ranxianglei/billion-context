@@ -2912,10 +2912,11 @@ const mergeBranch = (
           let acc = bool(ctx, m === "every");
           for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
+            if (constBool(g) === false) continue; // phantom slot: JS never visits it
             const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
             const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
             if (!r) { degrade(st, at, `${m} callback degraded`); return { kind: "any" }; }
-            const effective = g.and(r);
+            const effective = m === "every" ? ctx.If(g, r, bool(ctx, true)) : g.and(r);
             acc = m === "every" ? acc.and(effective) : acc.or(effective);
           }
           return { kind: "bool", t: acc };
