@@ -3270,11 +3270,13 @@ export class UnifiedStore {
     egressFoldCarrierByRetiredRid(sessionId: string, rid: number): number | null {
         let current = rid;
         const visited = new Set<number>();
+        // The block ledger is one read for the whole walk (this runs on the
+        // wedge-retry hot path — never reload it per chain step).
+        const blocks = this.egressBlockView(sessionId);
         while (!visited.has(current)) {
             visited.add(current);
             const witness = egressFlowFoldWitness(this.db, sessionId, current);
             if (witness === null) return null;
-            const blocks = this.egressBlockView(sessionId);
             // A single fold turn can create several blocks (multi-range fold):
             // the carriers after the D run are a short RUN. Pick the carrier
             // whose block DECLARES coverage of the rid — the only authoritative
@@ -3286,9 +3288,13 @@ export class UnifiedStore {
                 const block = blocks.get(c.carrierMsgid.slice("acp_summary_".length));
                 if (block === undefined) continue;
                 const coveredRanges = block.coveredRanges ?? [];
+                // Identity is the RID form only. The msgid-form branch that
+                // used to corroborate here is dropped: a msgid can recur (a
+                // client message re-sent after a reconcile and re-booked under a
+                // fresh rid), so matching on it could bind the dead rid to an
+                // UNRELATED later fold's carrier — a silent re-anchor (rule 0).
                 const covered = coveredRanges.some((r) => current >= r.start && current <= r.end)
-                    || block.effectiveMessageIds?.includes(`r${current}`) === true
-                    || (witness.birthMsgid !== "" && block.effectiveMessageIds?.includes(witness.birthMsgid) === true);
+                    || block.effectiveMessageIds?.includes(`r${current}`) === true;
                 if (!covered) continue;
                 const live = this.db
                     .prepare("SELECT rid FROM egress_state WHERE session_id = ? AND msgid = ? ORDER BY pos DESC LIMIT 1")
