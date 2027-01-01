@@ -80,7 +80,7 @@ function closeStore(store: SessionStoreType, dir: string, db: Db | null): void {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* EBUSY */ }
 }
 
-test("case-2 (#9963): a compress fold retires the anchored res row — the dead anchor resolves through egress_flow to the fold carrier and reconciles instead of hard-500ing", async () => {
+test("case-2 (#9963): a compress fold retires the anchored res row — the dead anchor is replayed from egress_flow (the conversation the client holds) instead of hard-500ing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "repro-case2-"));
     const store = openStore(dir);
     let db: Db | null = null;
@@ -159,14 +159,12 @@ test("case-2 (#9963): a compress fold retires the anchored res row — the dead 
         console.log("[assemble]", caught instanceof Error ? `${caught.name}: ${caught.message}` : "assembled (no throw)");
         assert.equal(caught, null, "the fold-retired anchor must resolve, not 500 (#9963)");
         assert.ok(v !== null, "the view assembles");
-        assert.equal(v!.reconcile, true, "the dead anchor cuts at the fold carrier and reconciles");
-        const carrier = view2.find((r) => r.type === "acp_summary");
-        assert.ok(carrier !== undefined && typeof carrier.rid === "number", "the fold's carrier row is live");
-        assert.equal(v!.reconcileAnchorRid, carrier!.rid, "the cut is scoped to the carrier's rid");
-        assert.ok(v!.seed.some((m) => m.id === carrier!.msgid), "the seed carries the fold summary");
+        assert.equal(v!.flowReplay, true, "the dead anchor replays the conversation the client holds");
+        assert.equal(v!.reconcile, false, "the state is not rewritten — only the new tail is booked");
+        assert.ok(v!.seed.some((m) => m.id === "r" + anchorRid), "the seed carries the anchored row the client holds");
         console.log("");
         console.log("=== #9963 FIXED ===");
-        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead anchor now resolves to the carrier (rid " + carrier!.rid + ") and reconciles — no HTTP 500, the session continues.");
+        console.log("fold retired the anchored res row (rid " + anchorRid + "); the dead anchor now replays the client's conversation and reconciles — no HTTP 500, the session continues.");
 
         // ---- gate discipline (#3617, both directions): an anchor the flow never
         // ---- issued (no birth I row) still hard-fails — the loud fault keeps its

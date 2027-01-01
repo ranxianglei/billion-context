@@ -33,8 +33,7 @@ import {
     egressFlowPage,
     egressFlowPageBefore,
     egressFlowBytesByRids,
-    egressFlowFoldCarriers,
-    egressFlowFoldWitness,
+    egressFlowLastOpSeqByRid as egressFlowLastOpSeqByRidInDb,
     egressStateRead,
     egressStateRowByRid,
     egressStateView,
@@ -3245,46 +3244,13 @@ export class UnifiedStore {
         return typeof row?.msgid === "string" && row.msgid !== "" ? row.msgid : null;
     }
 
-    /** #9963 (治本): resolve a message number RETIRED by a compress fold to
-     *  the rid of the fold's LIVE summary carrier, from the append-only
-     *  egress_flow record (the rid's birth I row + the parking D op) plus the
-     *  block's declared coverage.
-     *
-     *  Why the flow and not the state view: the state view is the fold's
-     *  OUTPUT (the folded rows are physically gone from it by design), so a
-     *  client anchor naming a folded rid is "not a live row" forever. The
-     *  flow is append-only and keeps the birth — that is the record the
-     *  issue asks the serve path to reconcile against ("这里永远认识 254").
-     *
-     *  Chain walk: the carrier itself may have been retired by a LATER fold
-     *  (a re-fold consumes an earlier carrier). Then the walk continues from
-     *  the carrier's own birth rid. A visited set bounds it (a cyclic ledger
-     *  resolves to null — loud upstream, never an infinite loop).
-     *
-     *  Flow order is the binding: one booking books one D op per folded range,
-     *  in range order, and then one carrier per block, in the SAME order, so
-     *  the position of the retiring D op (witness.runIndex) names its carrier.
-     *  Nothing outside the flow is consulted — no block declaration, no msgid
-     *  match. A retirement that booked no carrier after it (a non-fold delete:
-     *  orphan sweep, emergency truncation, the tool-side fold that deliberately
-     *  books none) resolves to null and the caller keeps its hard fault
-     *  (rule 0: never a silent re-anchor onto unrelated content). */
-    egressFoldCarrierByRetiredRid(sessionId: string, rid: number): number | null {
-        let current = rid;
-        const visited = new Set<number>();
-        while (!visited.has(current)) {
-            visited.add(current);
-            const witness = egressFlowFoldWitness(this.db, sessionId, current);
-            if (witness === null) return null;
-            const carriers = egressFlowFoldCarriers(this.db, sessionId, witness.retireSeq);
-            const next = carriers[witness.runIndex];
-            if (next === undefined) return null;
-            // Is the carrier itself still live? A later fold retires it, and
-            // then the walk continues from the carrier's own birth rid.
-            if (egressFlowFoldWitness(this.db, sessionId, next.carrierRid) === null) return next.carrierRid;
-            current = next.carrierRid;
-        }
-        return null;
+    /** #9963: the last flow position that ever carried this rid — the anchor a
+     *  serve-side replay starts from when a compress fold retired the row from
+     *  the live state. The flow is append-only, so a row the state forgot is
+     *  still addressable here; a rid the flow never saw returns null and the
+     *  caller keeps its loud fault. */
+    egressFlowLastOpSeqByRid(sessionId: string, rid: number): number | null {
+        return egressFlowLastOpSeqByRidInDb(this.db, sessionId, rid);
     }
 
     /** #7398: delete the session's egress op-log rows (state AND flow AND

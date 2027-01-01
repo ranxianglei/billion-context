@@ -140,6 +140,13 @@ export function recordEgressLaneTurn(args: {
      *  boundary: diffEgressView retires ONLY orphan rows booked after it, keeping
      *  the prefix the client still holds. Undefined on every other turn. */
     reconcileAnchorRid?: number;
+    /** #9963: set when the serve path rebuilt the seed by replaying the
+     *  append-only egress_flow record (the client's anchor rid was retired by a
+     *  compress fold). The replayed seed is the CLIENT's copy of rows the state
+     *  already retired — rids are one-shot, so those rows can never be booked
+     *  again; only the rows AFTER the seed (the client's tail) are new and must
+     *  be recorded. The value is the seed's row count. */
+    flowReplaySeedCount?: number;
     /** The kernel's OUTPUT this turn, in the shape recordEgressTurn expects
      *  (the caller applies withoutTurnSeparators when its core still carries
      *  turn separators; the responses core is pre-cleaned). */
@@ -157,7 +164,7 @@ export function recordEgressLaneTurn(args: {
     chainDeclared?: boolean;
     deferTo: EgressDeferHandler;
 }): EgressViewRow[] | null {
-    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, conversation, systemText, systemInput, toolsInput, chainDeclared, deferTo } = args;
+    const { st, sessionId, session, log, egressAuth, egressArmed, egressSwapApplied, incrementalResend, reanchor, reconcileAnchorRid, flowReplaySeedCount, conversation, systemText, systemInput, toolsInput, chainDeclared, deferTo } = args;
     if (egressAuth !== null && egressAuth.recordCore === null) return null;
     // #9606: PURE RESEND — the swap layer found ZERO fresh rows (tailFrom < 0
     // with no unpaired rows; #9607: the interleaved shape — a paired row after
@@ -181,7 +188,12 @@ export function recordEgressLaneTurn(args: {
     // the recording conversation here; the wire render (toWire) is a separate path and
     // still sees the carrier, and the per-turn delta never emits D so the booked row is
     // left untouched.
-    const recordConversation = conversation.filter((m) => !isFoldCarrierId(m.id));
+    // #9963: on a flow-replayed turn the conversation's first `flowReplaySeedCount`
+    // messages ARE the replayed seed — rows the state already retired (and that
+    // can never be re-booked: rids are one-shot). Only the client's tail after
+    // them is new; recording the seed again would fault on the spent rids.
+    const replayedSeed = flowReplaySeedCount !== undefined ? conversation.slice(flowReplaySeedCount) : conversation;
+    const recordConversation = replayedSeed.filter((m) => !isFoldCarrierId(m.id));
     const recorded = recordEgressTurnSafely(st, sessionId, {
         prev: egressAuth !== null && egressAuth.base.length > 0 ? egressAuth.base : undefined,
         baseSeq: egressAuth?.baseSeq ?? 0,

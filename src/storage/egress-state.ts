@@ -1525,110 +1525,28 @@ export function egressFlowBytesByRids(db: SqliteDatabase, sessionId: string, rid
     return out;
 }
 
-/** #9963 (治本): the FLOW-TABLE witness of one message number — the
- *  append-only record that knows every rid the session ever issued,
- *  including the ones a compress fold has since retired from the live
- *  state view.
+/** #9963: the LAST flow position at which this rid's row was written — the
+ *  anchor a serve-side replay starts from when the LIVE state has forgotten the
+ *  row (a compress fold retired it). The flow is append-only: the row may be
+ *  gone from `egress_state` and still be addressable here, which is exactly
+ *  what the issue's client needs ("这里永远认识 254"). Any row type counts —
+ *  the rid is the identity, and a U of the row is still the row (a D carries no
+ *  rid: it deletes a range).
  *
- *  The walk stays inside the flow's OWN alphabet (never the block ledger's
- *  declaration — #9120 coveredRanges is a kernel claim, the flow is the
- *  physical record):
- *    any row with the rid  the birth — the FIRST flow row carrying this rid,
- *                       of ANY row type (a U row can only follow the I row
- *                       it edits, so no type filter is needed or wanted);
- *                       #9013: the rid is the sole address, and a retired res
- *                       row may carry an empty msgid, so the msgid channel
- *                       cannot stand in;
- *    D{start,end}       the retirement — a fold deleted the rid's row;
- *    I(acp_summary_*)   the replacement — buildFoldDeltaOps emits the D-runs
- *                       FIRST (one D op per range, in range order) and the
- *                       fold's insertions (one carrier per block) after, in
- *                       the SAME order, inside ONE batch.
- *
- *  `runIndex` is the position of the retiring D op among the batch's
- *  contiguous D ops; the caller pairs it with the SAME-INDEXED carrier (a
- *  multi-range fold books several of each — flow order is the only binding).
- *
- *  Returns null when the rid was never issued, is still live (no D covers
- *  it), or was retired with no replacement booked AFTER it (a non-fold
- *  delete: the caller keeps its loud fault — rule 0, no silent re-anchor
- *  onto unrelated content). */
-export function egressFlowFoldWitness(
+ *  Returns null when the rid was never issued (no flow row carries it): the
+ *  caller keeps its loud fault — a rid the record does not know cannot be
+ *  replayed, and rule 0 forbids guessing a position. */
+export function egressFlowLastOpSeqByRid(
     db: SqliteDatabase,
     sessionId: string,
     rid: number,
-): { retireSeq: number; runIndex: number } | null {
+): number | null {
     if (!Number.isSafeInteger(rid) || rid < 1) return null;
-    const birth = db
-        .prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? AND rid = ? ORDER BY op_seq ASC LIMIT 1")
-        .get(sessionId, rid) as { op_seq: number } | undefined;
-    if (!birth) return null;
-    const dels = db
-        .prepare("SELECT op_seq, payload FROM egress_flow WHERE session_id = ? AND row_type = 'D' AND op_seq > ? ORDER BY op_seq ASC")
-        .all(sessionId, birth.op_seq) as unknown as Array<{ op_seq: number; payload: string }>;
-    let retireSeq = -1;
-    for (const d of dels) {
-        let range: { start?: unknown; end?: unknown };
-        try {
-            range = JSON.parse(d.payload) as { start?: unknown; end?: unknown };
-        } catch {
-            // An unparseable D payload cannot prove a retirement — skip it and
-            // keep scanning; a genuinely retired rid with no covering D falls
-            // through to null (loud upstream), never a guess.
-            continue;
-        }
-        // The D payload is the run's ENDPOINTS and they are NOT always
-        // ascending: a fold whose elements came out [11,10] books
-        // {"start":11,"end":10}. Run membership is the closed interval after
-        // normalizing the two ends.
-        if (typeof range.start === "number" && typeof range.end === "number"
-            && rid >= Math.min(range.start, range.end) && rid <= Math.max(range.start, range.end)) {
-            retireSeq = d.op_seq;
-            break;
-        }
-    }
-    if (retireSeq < 0) return null;
-    // Position of this D op inside its booking's contiguous D run. A session's
-    // flow numbers its ops consecutively, so a gap means another booking (or
-    // another turn) sits in between and this run is a batch of its own.
-    const prior = db
-        .prepare("SELECT op_seq FROM egress_flow WHERE session_id = ? AND row_type = 'D' AND op_seq <= ? ORDER BY op_seq DESC")
-        .all(sessionId, retireSeq) as unknown as Array<{ op_seq: number }>;
-    let runIndex = 0;
-    let expected = retireSeq;
-    for (const row of prior) {
-        if (row.op_seq !== expected) break;
-        expected -= 1;
-        runIndex += 1;
-    }
-    return { retireSeq, runIndex: runIndex - 1 };
-}
-
-/** #9963 (治本): the carrier I rows of ONE fold booking, in op order —
- *  positions correspond to the booking's D ops (see egressFlowFoldWitness
- *  `runIndex`). The booking is contiguous in the flow, so the scan stops at
- *  the first op that is not part of it: never read another booking's (or a
- *  later turn's) carrier, and never guess a replacement for a retirement that
- *  booked none. */
-export function egressFlowFoldCarriers(
-    db: SqliteDatabase,
-    sessionId: string,
-    retireSeq: number,
-): Array<{ carrierRid: number; carrierMsgid: string }> {
-    const rows = db
-        .prepare("SELECT op_seq, row_type, rid, msgid FROM egress_flow WHERE session_id = ? AND op_seq > ? ORDER BY op_seq ASC")
-        .all(sessionId, retireSeq) as unknown as Array<{ op_seq: number; row_type: string; rid: number | null; msgid: string | null }>;
-    const out: Array<{ carrierRid: number; carrierMsgid: string }> = [];
-    let expected = retireSeq + 1;
-    for (const row of rows) {
-        if (row.op_seq !== expected) break;
-        expected += 1;
-        if (row.row_type === "D") continue; // the booking's other D runs
-        if (row.row_type !== "I" || typeof row.msgid !== "string" || !row.msgid.startsWith("acp_summary_")) break;
-        if (typeof row.rid !== "number" || row.rid < 1) break;
-        out.push({ carrierRid: row.rid, carrierMsgid: row.msgid });
-    }
-    return out;
+    const row = db
+        .prepare("SELECT MAX(op_seq) AS seq FROM egress_flow WHERE session_id = ? AND rid = ?")
+        .get(sessionId, rid) as { seq: number | null } | undefined;
+    const seq = row?.seq;
+    return typeof seq === "number" && seq > 0 ? seq : null;
 }
 
 /** #9841: the point read of ONE flow op (session_id, op_seq is the PK).
