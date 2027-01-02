@@ -40,6 +40,7 @@ import {
 } from "./recommend.js";
 import { MessageRangeStrategy } from "./recommend-strategy.js";
 import { TurnStrategy } from "./turn-strategy.js";
+import { DefaultPlanStrategy } from "./plan-strategy.js";
 import {
   runPipeline,
   type PipelineContext,
@@ -2119,6 +2120,11 @@ const hideCompressCallsNode: PipelineNode = {
 // recommendation algorithms = swapping this instance.
 const messageRangeStrategy = new MessageRangeStrategy();
 const turnStrategy = new TurnStrategy();
+// #9963 ROOT FIX: recommendation and compression share ONE plan function. The
+// executor (src/stream.ts / src/server.ts) routes every submitted range through
+// DefaultPlanStrategy.plan; the recommender now filters its own offers through
+// the SAME instance so an advertised range can never be one the plan rejects.
+const recommendPlanGate = new DefaultPlanStrategy();
 
 const createRecommendNode = (warn: WarnSink): PipelineNode => ({
   name: "recommend",
@@ -2190,7 +2196,24 @@ const createRecommendNode = (warn: WarnSink): PipelineNode => ({
       warn,
     });
     const { contextRanges, mergedUnits } = proposal;
-    const recommendedRanges = proposal.ranges;
+    // #9963 ROOT FIX (user: "推荐和压缩用同一套算法甚至函数"): the offer is the
+    // plan's output, not a parallel eligibility guess. Run the strategy's
+    // candidate ranges through the SAME DefaultPlanStrategy.plan the executor
+    // runs, on the SAME array class applyCompression judges (#3236 screenArray)
+    // and the SAME state, and advertise ONLY what the plan accepts. The plan's
+    // summary-endpoint / mixed-endpoint doors then apply identically to offers
+    // and folds — a recommended range can no longer be one the fold refuses
+    // (the live m00247–m00307 no-op storm: the offer re-listed a carrier-start
+    // span the plan rejects). This removes the divergence by construction rather
+    // than patching the recovery hint. Valid raw-fold / block-distillation offers
+    // pass the plan unchanged, so legitimate recommendation is byte-identical.
+    const recommendedRanges = recommendPlanGate.plan({
+      candidates: proposal.ranges,
+      candidateProtectedRefs: new Set<string>(),
+      messages: screenArray,
+      state: io.state,
+      config: ctx.config,
+    }).ranges;
     const nothingToCompress = contextRanges.compressible.length === 0;
     // Production 2026-11-09 mega-turn incident: the funnel can zero out BELOW
     // the "nothing compressible" level — segments exist and hold messages, but
