@@ -3490,13 +3490,13 @@ const mergeBranch = (
       }
       case "add":
       case "set": {
-        const v = m === "set" && isObj(args[0]) === false
-          ? { kind: "obj" as const, fields: new Map([["key", args[0]], ["value", args[1] ?? { kind: "undef" }]]) }
-          : args[0];
         const entry = m === "set"
           ? { kind: "obj" as const, fields: new Map([["key", args[0]], ["value", args[1] ?? { kind: "undef" }]]) }
           : args[0];
-        void v;
+        // Existing-key overwrite: merged in place (JS Map.set keeps the
+        // first insertion position and the length). This merged array is
+        // the BASE for the slot write below — discarding it made a second
+        // set on the same key keep the first value.
         const elems = entriesArr.elems.map((e, k) => {
           const exists = m === "set"
             ? isObj(e) ? (valEq(e.fields.get("key") ?? { kind: "any" }, args[0]) ?? bool(ctx, false)) : bool(ctx, false)
@@ -3518,7 +3518,7 @@ const mergeBranch = (
         // position is ambiguous. Writing the entry into slot `len` via per-
         // slot ITEs is correct in every model (a slot past the unchanged
         // length is never observed by length-guarded reads).
-        const slotElems = entriesArr.elems.map((e, k) => iteVal(numEq(ctx, entriesArr.len, num(ctx, k)), entry, e));
+        const slotElems = elems.map((e, k) => iteVal(numEq(ctx, entriesArr.len, num(ctx, k)), entry, e));
         if (entriesArr.elems.length < N - 1) {
           // The phantom tail entry must keep its own guard: collapsing
           // ite(guard, entry, undef) via the undef-loses rule made the tail
@@ -3533,12 +3533,10 @@ const mergeBranch = (
         } else {
           degrade(st, at, "map/set add beyond bounded slots");
         }
-        elems.length = 0;
-        elems.push(...slotElems);
         const newLenV = iteVal(anyEq, { kind: "num", t: entriesArr.len }, { kind: "num", t: entriesArr.len.add(num(ctx, 1)) });
         const newLen: Num = newLenV.kind === "num" ? newLenV.t : entriesArr.len;
         const fields = new Map(recv.fields);
-        fields.set(recv.fields.has("__map_entries") ? "__map_entries" : "__set_values", { kind: "arr", elems, len: newLen });
+        fields.set(recv.fields.has("__map_entries") ? "__map_entries" : "__set_values", { kind: "arr", elems: slotElems, len: newLen });
         return { kind: "obj", fields };
       }
       case "size": {
