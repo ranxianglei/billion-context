@@ -2318,20 +2318,46 @@ const mergeBranch = (
       // property access — TS puts questionDotToken on the member chain node):
       // absent receiver/method reads as undefined (no throw)
       const optChain = call.questionDotToken !== undefined || (calleeExpr as unknown as { questionDotToken?: unknown }).questionDotToken !== undefined;
+      let mapSetAbsent: Bool<"main"> | undefined;
       if (optChain && !(input.options?.portImpls && ("__method_" + calleeExpr.name.text) in input.options.portImpls)) {
         const r0 = evalExpr(calleeExpr.expression, frame, st, depth);
         // the receiver itself absent (undef/null) or merged-away (nullUnder):
         // the whole optional chain short-circuits to undefined
         if (r0.kind === "undef" || r0.kind === "null") return { kind: "undef" };
         if (isObj(r0)) {
-          if ((r0 as { nullUnder?: unknown }).nullUnder) return { kind: "undef" };
-          const mv = r0.fields.get(calleeExpr.name.text);
-          if (mv === undefined || mv.kind === "undef" || mv.kind === "null") return { kind: "undef" };
+          // #10255 — Map/Set methods (get/has/set/add/size) are dispatched
+          // through mapSetOp, never stored as object fields: the missing
+          // field must not read as an absent method. A may-be-nullish
+          // receiver resolves through the absence ite around the call.
+          const mapSet = r0.fields.has("__map_entries") || r0.fields.has("__set_values");
+          if (mapSet) {
+            const absent = (r0 as { nullUnder?: Bool<"main"> }).nullUnder;
+            if (absent) {
+              const ac = constBool(absent);
+              if (ac === true) return { kind: "undef" };
+              if (ac !== false) mapSetAbsent = absent;
+            }
+          } else {
+            if ((r0 as { nullUnder?: unknown }).nullUnder) return { kind: "undef" };
+            const mv = r0.fields.get(calleeExpr.name.text);
+            if (mv === undefined || mv.kind === "undef" || mv.kind === "null") return { kind: "undef" };
+          }
         }
       }
       const recv = evalExpr(calleeExpr.expression, frame, st, depth);
       const m = calleeExpr.name.text;
-      return callMethod(recv, m, argVals, call, st, frame, depth);
+      const degBefore = st.degradations.length;
+      if (mapSetAbsent && isObj(recv) && (recv.fields.has("__map_entries") || recv.fields.has("__set_values"))) {
+        const res = callMethod(recv, m, argVals, call, st, frame, depth, false);
+        if ((m === "set" || m === "add") && isObj(res)) {
+          writeLValue(calleeExpr.expression, { ...res, nullUnder: mapSetAbsent } as SymVal, frame, st, depth);
+        }
+        if (res.kind === "any" && st.degradations.length === degBefore) degrade(st, call, `method .${m} returned opaque any`);
+        return iteStrict(notFold(mapSetAbsent), res, { kind: "undef" });
+      }
+      const res = callMethod(recv, m, argVals, call, st, frame, depth);
+      if (res.kind === "any" && st.degradations.length === degBefore) degrade(st, call, `method .${m} returned opaque any`);
+      return res;
     }
 
     // Plain identifier calls -------------------------------------------
@@ -2515,7 +2541,7 @@ const mergeBranch = (
 
   const callMethod = (
     recv: SymVal, m: string, args: SymVal[],
-    at: ts.CallExpression, st: RunState, frame: Frame, depth: number,
+    at: ts.CallExpression, st: RunState, frame: Frame, depth: number, rebind = true,
   ): SymVal => {
       // Map-entry array aliasing: `const l = m.get(k); l.push(...)` must be
       // visible through the map (JS shares the array object). mapSetOp "get"
@@ -3268,9 +3294,13 @@ const mergeBranch = (
     // ---- Map/Set methods ----
     if (isObj(recv) && (recv.fields.has("__map_entries") || recv.fields.has("__set_values"))) {
       const result = mapSetOp(recv, m, args, at, st);
-      if ((m === "add" || m === "set" || m === "delete") && isObj(result) && ts.isPropertyAccessExpression(at.expression)) {
-        const root = rootName(at.expression);
-        if (root && frame.vars.has(root)) frame.vars.set(root, result);
+      if (rebind && (m === "add" || m === "set" || m === "delete") && isObj(result) && ts.isPropertyAccessExpression(at.expression)) {
+        const target = at.expression.expression;
+        if (ts.isIdentifier(target)) {
+          if (frame.vars.has(target.text)) frame.vars.set(target.text, result);
+        } else {
+          writeLValue(target, result, frame, st, depth);
+        }
       }
       return result;
     }
