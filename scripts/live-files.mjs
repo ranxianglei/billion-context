@@ -221,6 +221,14 @@ export const LIVE_FILES = [
     // #9591: hash-guard CLI smoke spawns the guard script (zero deps, binds
     // no ports); zone band is belt-and-braces — the entry is for the tripwire
     "tests/egress-dupwrite-guard.test.ts",
+    // #10306: the three 2027-01-02 fix PRs (#10002/#9987/#9968) shipped
+    // process-spawning tests without registering them, and the SPAWN_RE
+    // tripwire then killed every shard before a single test ran. All three
+    // spawnSync one-shot python3 children (TOML/JSONC validation) — no ports,
+    // no servers, no daemons; zone band is belt-and-braces like the #3890 row.
+    "tests/codex-bili-header-comment.test.ts",
+    "tests/codex-config-bili-subtable.test.ts",
+    "tests/hermes-jsonc-config.test.ts",
 ];
 
 /** Band width per live file: the zone ladder drifts +1 per EADDRINUSE retry;
