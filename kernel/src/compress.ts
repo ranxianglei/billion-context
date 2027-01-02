@@ -3337,6 +3337,32 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
   // signal, percentages are not (#379 deletes the #238 gate).
   const t2CountReady = t2Count >= config.tiers.tier2Trigger;
   const t3CountReady = t3Count >= config.tiers.tier3Trigger;
+  // #10266 P4/P3: stranded-island backfill. A big fold leaves small old gaps;
+  // once the big content is folded the total pending drops below the benefit
+  // floor and the pressure nudge stops firing, stranding the gaps permanently
+  // (the rid126-181 leak: 8728 tok left between b1[2,124] and b10[182,202]).
+  // A compressible range entirely OLDER than the newest-covered region is a
+  // gap left behind by folds — backfill it under pressure even when the total
+  // pending is below the normal floor, so old islands never leak. Bounded:
+  // only fires in the pressure band, only for genuinely stranded mass that
+  // clears minCompressRange (the apply side would refuse anything smaller).
+  const refNumOf = (ref: string | undefined): number => {
+    const m = /(\d+)\s*$/.exec(ref ?? "");
+    return m ? Number.parseInt(m[1]!, 10) : 0;
+  };
+  const newestCoveredStart = activeBlocks(state)
+    .filter((b) => !b.retired)
+    .reduce((mx, b) => Math.max(mx, refNumOf(b.startRef)), 0);
+  const strandedT1Mass = (recommendation?.recommendedRanges ?? [])
+    .filter(
+      (r) => newestCoveredStart > 0 && refNumOf(r.endRef) < newestCoveredStart,
+    )
+    .reduce((s, r) => s + r.tokens, 0);
+  const strandedBackfillReady =
+    config.compress.minCompressRange > 0 &&
+    strandedT1Mass > 0 &&
+    strandedT1Mass >= config.compress.minCompressRange &&
+    usage >= config.nudge.minContextLimitPct;
   if (pressure) {
     // High pressure: pick the tier with the MAX pending so pressure can route
     // to distillation when that reclaims the most tokens. Gated on effective
@@ -3371,9 +3397,18 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
     // even a sub-threshold reclaim must fire instead of letting the session
     // explode in silence (the incident: EMERGENCY 140% with T2 3250 < 5000 was
     // suppressed). emergencyOverride only relabels; hardOverflow is the escape.
+    // #10266 P4: a stranded-island backfill targets T1 (the gaps are raw
+    // messages) even when the max-pending tier would route to distillation or
+    // the total pending is below the benefit floor. Only in the backfill-only
+    // case (below floor, not hard overflow) — normal pressure routing unchanged.
+    const backfillOnly =
+      strandedBackfillReady && !hardOverflow && bestPending < minPressureBenefit;
+    if (backfillOnly) {
+      best = 1;
+    }
     if (
       best !== null &&
-      (bestPending >= minPressureBenefit || hardOverflow) &&
+      (bestPending >= minPressureBenefit || hardOverflow || strandedBackfillReady) &&
       // #10215 Finding7: hard overflow overrides the estimate-grade hold too —
       // an over-window context must not wait out the (bounded) estimate-hold
       // streak before the escape nudge fires (matches the "hard-overflow
@@ -3387,8 +3422,9 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
         : emergencyOverride
           ? "EMERGENCY"
           : "OVER-LIMIT";
-      injectedReason =
-        best === 1
+      injectedReason = backfillOnly
+        ? `${label} T1 backfill: ${strandedT1Mass} tok of stranded old gaps left by earlier folds (below the ${minPressureBenefit} benefit floor), usage ${Math.round(usage * 100)}% — fold these oldest ranges so they do not leak`
+        : best === 1
           ? `${label} T1: max effective pending ${bestPending}, usage ${Math.round(usage * 100)}%`
           : `${label} T${best} distill: max pending ${bestPending} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
     }
