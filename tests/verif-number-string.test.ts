@@ -16,6 +16,7 @@ import { resolve } from "node:path";
 import { translateFunction } from "../verif/symbolic.js";
 import type { SymVal } from "../verif/symbolic.js";
 import { newCtx, smt2Of } from "../verif/terms.js";
+import * as fixture from "./fixtures/verif-number-string.js";
 
 const file = resolve(import.meta.dirname, "fixtures/verif-number-string.ts");
 
@@ -125,4 +126,95 @@ test("verif #10122: a symbolic number string can start with a minus sign", () =>
   const t = (r.ret as { kind: "bool"; t: Node }).t;
   assert.equal(t.c, undefined, "prefix check stays symbolic (not folded to false)");
   assert.match(String(t), /str\.prefixof/, "models the prefix test");
+});
+
+type EvalEnv = Record<string, string | number | boolean>;
+
+function evalStrTerm(t: Node, env: EvalEnv): string | number | boolean {
+  if (t.c !== undefined) return t.c;
+  if (t.kids.length === 0) {
+    if (t.op in env) return env[t.op]!;
+    throw new Error(`unbound term ${t.op}`);
+  }
+  if (t.op === "ite") {
+    return evalStrTerm(t.kids[0]!, env) ? evalStrTerm(t.kids[1]!, env) : evalStrTerm(t.kids[2]!, env);
+  }
+  const f = (t.kids[0]!.c ?? t.kids[0]!.op) as string;
+  if (t.op === "app1") {
+    const a = evalStrTerm(t.kids[1]!, env);
+    if (f === "not") return !a;
+    throw new Error(`app1 ${f}`);
+  }
+  if (t.op === "app2") {
+    const a = evalStrTerm(t.kids[1]!, env);
+    const b = evalStrTerm(t.kids[2]!, env);
+    switch (f) {
+      case "str.++": return String(a) + String(b);
+      case "=": return a === b;
+      case "distinct": return a !== b;
+      case "and": return Boolean(a) && Boolean(b);
+      case "or": return Boolean(a) || Boolean(b);
+      default: throw new Error(`app2 ${f}`);
+    }
+  }
+  throw new Error(`op ${t.op}`);
+}
+
+const boolParams = (name: string): ParamFactory => (ctx) => {
+  const params: Record<string, SymVal> = {};
+  params[name] = { kind: "bool", t: ctx.Bool.const(name) };
+  return params;
+};
+
+test("verif #10122: template interpolation honors conditional nullish tags", () => {
+  const fns: [string, (c: boolean) => string][] = [
+    ["templateTaggedNumberNull", fixture.templateTaggedNumberNull],
+    ["templateTaggedNumberUndef", fixture.templateTaggedNumberUndef],
+    ["templateTaggedStringUndef", fixture.templateTaggedStringUndef],
+  ];
+  for (const [fn, oracle] of fns) {
+    const { r, degradations } = probe(fn, boolParams("c"));
+    assert.deepEqual(degradations, [], `no degradations expected for ${fn} (got: ${degradations.join("; ")})`);
+    assert.ok(r.ret && r.ret.kind === "str", `${fn} returns a string term`);
+    const t = (r.ret as { kind: "str"; t: Node }).t;
+    assert.equal(typeof t.c, "undefined", `${fn} must not fold away the nullish arm (got ${String(t)})`);
+    for (const c of [true, false]) {
+      assert.equal(evalStrTerm(t, { c }), oracle(c), `${fn} c=${c}`);
+    }
+  }
+});
+
+test("verif #10122: string concatenation honors conditional nullish tags", () => {
+  const fns: [string, (c: boolean) => string][] = [
+    ["concatTaggedNumberLeft", fixture.concatTaggedNumberLeft],
+    ["concatTaggedNumberRight", fixture.concatTaggedNumberRight],
+  ];
+  for (const [fn, oracle] of fns) {
+    const { r, degradations } = probe(fn, boolParams("c"));
+    assert.deepEqual(degradations, [], `no degradations expected for ${fn} (got: ${degradations.join("; ")})`);
+    assert.ok(r.ret && r.ret.kind === "str", `${fn} returns a string term`);
+    const t = (r.ret as { kind: "str"; t: Node }).t;
+    for (const c of [true, false]) {
+      assert.equal(evalStrTerm(t, { c }), oracle(c), `${fn} c=${c}`);
+    }
+  }
+});
+
+test("verif #10122: String() honors conditional nullish tags", () => {
+  const { r, degradations } = probe("stringCallTaggedNumber", boolParams("c"));
+  assert.deepEqual(degradations, []);
+  assert.ok(r.ret && r.ret.kind === "str");
+  const t = (r.ret as { kind: "str"; t: Node }).t;
+  for (const c of [true, false]) {
+    assert.equal(evalStrTerm(t, { c }), fixture.stringCallTaggedNumber(c), `c=${c}`);
+  }
+});
+
+test("verif #10122: tagged object interpolation degrades loudly", () => {
+  const { r, degradations } = probe("templateTaggedObjectNull", boolParams("c"));
+  assert.ok(r.ret && r.ret.kind === "any", `expected degraded any, got ${r.ret?.kind}`);
+  assert.ok(
+    degradations.some((d) => d.includes("tagged obj")),
+    `expected a loud degradation for tagged object interpolation (got: ${degradations.join("; ")})`,
+  );
 });

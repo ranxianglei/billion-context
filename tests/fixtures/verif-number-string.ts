@@ -50,3 +50,38 @@ export function stringConcatNum(): string {
 export function startsWithMinus(x: number): boolean {
   return String(x).startsWith("-");
 }
+export function templateTaggedNumberNull(c: boolean): string {
+  let x: number | null = 5;
+  if (c) x = null;
+  return `v=${x}`;
+}
+export function templateTaggedNumberUndef(c: boolean): string {
+  let x: number | undefined = 7;
+  if (c) x = undefined;
+  return `v=${x}`;
+}
+export function concatTaggedNumberLeft(c: boolean): string {
+  let x: number | null = 5;
+  if (c) x = null;
+  return "v=" + x;
+}
+export function concatTaggedNumberRight(c: boolean): string {
+  let x: number | undefined = 5;
+  if (c) x = undefined;
+  return x + "!";
+}
+export function stringCallTaggedNumber(c: boolean): string {
+  let x: number | null = 5;
+  if (c) x = null;
+  return String(x);
+}
+export function templateTaggedStringUndef(c: boolean): string {
+  let s: string | undefined = "hi";
+  if (c) s = undefined;
+  return `v=${s}`;
+}
+export function templateTaggedObjectNull(c: boolean): string {
+  let o: { a: number } | null = { a: 1 };
+  if (c) o = null;
+  return `v=${o}`;
+}
