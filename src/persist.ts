@@ -3698,7 +3698,8 @@ export class SessionStore {
     }
 
     private runIdleSpill(session: Session): void {
-        if (session.inFlight > 0) return;
+        // A direct scheduleSave can queue newer resident data at the same epoch.
+        if (session.inFlight > 0 || this.hasPending(session.id)) return;
         // Disk-proof gate: durableRevision EQUAL to the live epoch means every
         // markDirty since the last disk proof has itself landed, so every
         // droppable field is reconstructable from disk via its narrow-read
@@ -3750,9 +3751,7 @@ export class SessionStore {
             if (!this.egressProjectionFrozen(session)) {
                 this.noteDurable(session.id, proofRevision); // #4788 D2: index-only build landed
                 this.lastSaveLanded.set(session.id, true);
-                this.foldResidentTail(session);
-                this.dropResidentBlockContents(session);
-                this.dropResidentMetadata(session);
+                this.runIdleSpill(session);
             } else {
                 // #7474 P2 (ruling 7439): the build above deliberately did NOT
                 // land in the unified store (the op log is the transcript
@@ -3783,9 +3782,7 @@ export class SessionStore {
         this.maybeCutForkBase(session);
         this.noteDurable(session.id, proofRevision);
         this.lastSaveLanded.set(session.id, true);
-        this.foldResidentTail(session);
-        this.dropResidentBlockContents(session);
-        this.dropResidentMetadata(session);
+        this.runIdleSpill(session);
         this.drainFlushWaiters(session.id, true);
     }
 
@@ -3801,16 +3798,13 @@ export class SessionStore {
      *
      *  Never throws — a failed flush leaves the round on the legacy egress
      *  path (the seam walk carries it) and the debounced retry is untouched.
-     *  On success the armed debounce is settled: our live build already
-     *  covers every mutation up to the epoch it captured, so the pending
-     *  timer is dropped (its build would be a byte-identical no-op); a
-     *  mutation that landed DURING the write's chain-run window re-arms via
-     *  the caller's end-of-prepare markDirty (the returned epoch lets it
-     *  distinguish "already saved" from "new state since").
+     *  Only retire the debounce this flush covered. scheduleSave replaces
+     *  the builder even when it reuses the timer and the epoch is unchanged.
      *  @returns { ok: write landed, epoch: revisionEpoch captured BEFORE the
      *  write (compare against session.revisionEpoch afterwards). */
     async flushSessionNow(session: Session): Promise<{ ok: boolean; epoch: number | undefined }> {
         const epoch = session.revisionEpoch;
+        const builder = this.saveBuilders.get(session.id);
         try {
             await this.writeNow(session);
         } catch (err) {
@@ -3823,13 +3817,13 @@ export class SessionStore {
             // it when the timer still exists).
             this.scheduleSave(session);
         } else {
-            const t = this.saveTimers.get(session.id);
-            if (t) {
-                clearTimeout(t);
+            if (builder && this.saveBuilders.get(session.id) === builder) {
+                const timer = this.saveTimers.get(session.id);
+                if (timer) clearTimeout(timer);
                 this.saveTimers.delete(session.id);
+                this.saveBuilders.delete(session.id);
             }
-            this.saveBuilders.delete(session.id);
-            this.writerOffPending.delete(session.id);
+            // writeNow consumed the previous writer-off microtask synchronously.
             this.runIdleSpillIfIdle(session.id);
         }
         return { ok: true, epoch };
