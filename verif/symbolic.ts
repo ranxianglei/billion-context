@@ -401,6 +401,10 @@ interface RunState {
   /** real source-level container writes (old→next) — replayed at call
    *  boundaries so callee mutations are caller-visible (JS references) */
   mutations?: { old: SymVal; next: SymVal }[];
+  /** direct identifier rebinds (name + previous binding) — lets call
+   *  boundaries distinguish mutating a parameter's object from reassigning
+   *  the parameter binding itself. */
+  rebinds?: { name: string; prev: SymVal | undefined }[];
   /** conjunction of branch arms / loop iterations the current state copy
    *  executed under (undefined = unconditional path). Writes on a guarded
    *  path must NOT push raw mutation pairs — the pair's `next` is the
@@ -994,6 +998,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     // mutation recorded on a branch/iteration copy must reach the function
     // state (and the call-boundary replay).
     mutations: [],
+    rebinds: [],
   });
 
   interface Scope {
@@ -1808,7 +1813,7 @@ const mergeBranch = (
             }
           }
           const newObj: SymVal = { kind: "obj", fields, presence, ...(symFields ? { symFields } : {}) };
-          writeLValue(t.expression, newObj, frame, st, depth);
+          writeLValue(t.expression, newObj, frame, st, depth, true);
           return { kind: "bool", t: bool(ctx, true) };
         }
       } else if (ts.isPropertyAccessExpression(t)) {
@@ -1828,7 +1833,7 @@ const mergeBranch = (
           const newObj: SymVal = { kind: "obj", fields, presence, ...(base.symFields ? { symFields: new Map(base.symFields) } : {}) };
           if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next: newObj });
           replaceAliasInFrame(frame, base, newObj);
-          writeLValue(t.expression, newObj, frame, st, depth);
+          writeLValue(t.expression, newObj, frame, st, depth, true);
           return { kind: "bool", t: bool(ctx, true) };
         }
       }
@@ -1971,12 +1976,13 @@ const mergeBranch = (
       }
     }
   };
-  const writeLValue = (target: ts.Expression, value: SymVal, frame: Frame, st: RunState, depth: number): boolean => {
-    if (ts.isNonNullExpression(target)) return writeLValue(target.expression, value, frame, st, depth);
+  const writeLValue = (target: ts.Expression, value: SymVal, frame: Frame, st: RunState, depth: number, memberWrite = false): boolean => {
+    if (ts.isNonNullExpression(target)) return writeLValue(target.expression, value, frame, st, depth, memberWrite);
     // (x as T).field = v / ((x)).field = v — unwrap casts and parens
-    if (ts.isParenthesizedExpression(target) || ts.isAsExpression(target)) return writeLValue(target.expression, value, frame, st, depth);
+    if (ts.isParenthesizedExpression(target) || ts.isAsExpression(target)) return writeLValue(target.expression, value, frame, st, depth, memberWrite);
     if (ts.isIdentifier(target)) {
       const prior = frame.vars.get(target.text);
+      if (prior !== value && !memberWrite) st.rebinds?.push({ name: target.text, prev: prior });
       // Record source-level container rebinds: a callee mutating a
       // container param must be observable at the call boundary (JS
       // reference semantics). Loop/merge machinery rebinds vars through
@@ -2011,7 +2017,7 @@ const mergeBranch = (
             return iteVal(numEq(ctx, idxV.t, num(ctx, k)), withField, e);
           });
           const newRoot: SymVal = { kind: "arr", elems, len: rootArr.len } as SymVal;
-          return writeLValue(eaInner.expression, newRoot, frame, st, depth);
+          return writeLValue(eaInner.expression, newRoot, frame, st, depth, true);
         }
       }
       const base = evalExpr(target.expression, frame, st, depth);
@@ -2030,7 +2036,7 @@ const mergeBranch = (
         // write must be visible through every container still holding base.
         st.mutations!.push({ old: base, next: newObj });
         replaceAliasInFrame(frame, base, newObj);
-        return writeLValue(target.expression, newObj, frame, st, depth);
+        return writeLValue(target.expression, newObj, frame, st, depth, true);
       }
       return false;
     }
@@ -2044,7 +2050,7 @@ const mergeBranch = (
         }
         // a[i] = v with i ≥ len grows the array to i+1
         const grown = iteVal(idx.t.gt(base.len), { kind: "num", t: idx.t.add(num(ctx, 1)) }, { kind: "num", t: base.len });
-        return writeLValue(target.expression, { kind: "arr", elems, len: (grown as { t: Num }).t } as never, frame, st, depth);
+        return writeLValue(target.expression, { kind: "arr", elems, len: (grown as { t: Num }).t } as never, frame, st, depth, true);
       }
       if (isObj(base) && isStr(idx)) {
         // Record write: obj[key] = v. Const keys (the common case — ids,
@@ -2075,7 +2081,7 @@ const mergeBranch = (
         // JS reference semantics: rec[k] = v must be visible through every
         // container still holding base (same rule as the member-write path).
         replaceAliasInFrame(frame, base, newObj);
-        return writeLValue(target.expression, newObj, frame, st, depth);
+        return writeLValue(target.expression, newObj, frame, st, depth, true);
       }
       return false;
     }
@@ -2549,7 +2555,43 @@ const mergeBranch = (
     const callCb = (cb: ts.Expression | undefined, args: SymVal[]): SymVal | null => {
       const node = cbNode(cb);
       if (!node) return null;
-      return invokeCallback(node, args, st, depth);
+      return invokeCallback(node, args, st, depth, frame, frame);
+    };
+    const invokeElemCb = (
+      cb: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration,
+      recv: Extract<SymVal, { kind: "arr" }>,
+      k: number,
+      visit?: Bool<"main">,
+    ): { r: SymVal; elem: SymVal } => {
+      const g = recv.len.gt(num(ctx, k));
+      const gb = constBool(g);
+      const orig = recv.elems[k]!;
+      const reach = visit ?? g;
+      const rb = constBool(reach);
+      if (rb === false) return { r: { kind: "undef" }, elem: orig };
+      // A slot whose runtime existence/reachability is not definitely true
+      // must not alias-mutate the receiver frame: pass a detached copy, skip
+      // all write-back, and degrade loudly if the callback attempts a write.
+      const detached = rb !== true;
+      const guarded: SymVal = !detached ? orig
+        : orig.kind === "obj"
+          ? { kind: "obj", fields: new Map(orig.fields), ...(orig.presence ? { presence: new Map(orig.presence) } : {}), ...(orig.symFields ? { symFields: new Map(orig.symFields) } : {}) }
+          : orig.kind === "arr"
+            ? { kind: "arr", elems: orig.elems.slice(), len: orig.len }
+            : orig;
+      const out: { finalParams?: (SymVal | undefined)[]; suppressWriteback?: boolean; sawWrite?: boolean } = {};
+      if (detached) out.suppressWriteback = true;
+      const r = invokeCallback(cb, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth, frame, frame, out);
+      if (detached) {
+        if (out.sawWrite) {
+          if (gb !== true) degrade(st, at, "callback element write on guarded/symbolic-length array");
+          else degrade(st, at, "callback element write under symbolic short-circuit reachability");
+        }
+        return { r, elem: orig };
+      }
+      const fin = out.finalParams?.[0];
+      if (fin === undefined || fin === orig) return { r, elem: orig };
+      return { r, elem: fin };
     };
     // ---- namespace objects ----
     if (isObj(recv) && m === "call" ) { degrade(st, at, "fn.call"); return { kind: "any" }; }
@@ -2872,21 +2914,18 @@ const mergeBranch = (
         case "map": {
           const cb = at.arguments[0];
           if (!cbNode(cb)) { degrade(st, at, "map without function literal"); return { kind: "any" }; }
-          const elems = recv.elems.map((e, k) => {
-            const guarded = iteVal(recv.len.gt(num(ctx, k)), e, { kind: "undef" });
-            const r = invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
-            return r;
-          });
+          const elems = recv.elems.map((_e, k) => invokeElemCb(cbNode(cb)!, recv, k).r);
           return { kind: "arr", elems, len: recv.len };
         }
         case "filter": {
           const cb = at.arguments[0];
           if (!cbNode(cb)) { degrade(st, at, "filter without function literal"); return { kind: "any" }; }
           // Unrolled two-pass: keep-slot[j] via counting.
-          const keep: Bool<"main">[] = recv.elems.map((e, k) => {
+          const elems = recv.elems.slice();
+          const keep: Bool<"main">[] = recv.elems.map((_e, k) => {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, e, { kind: "undef" });
-            const r = invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
+            const { r, elem } = invokeElemCb(cbNode(cb)!, recv, k);
+            elems[k] = elem;
             const t = truthy(ctx, r);
             if (!t) return g.not(); // out-of-length slots never keep
             return g.and(t);
@@ -2898,7 +2937,7 @@ const mergeBranch = (
             for (let k = recv.elems.length - 1; k >= 0; k--) {
               const before = countTrueBelow(keep, k);
               const cond = keep[k]!.and(before.eq(num(ctx, j)));
-              pick = iteVal(cond, recv.elems[k], pick);
+              pick = iteVal(cond, elems[k], pick);
             }
             outElems.push(pick);
           }
@@ -2910,13 +2949,25 @@ const mergeBranch = (
           const cb = at.arguments[0];
           if (!cb || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) { degrade(st, at, `${m} without function literal`); return { kind: "any" }; }
           let acc = bool(ctx, m === "every");
+          let live: Bool<"main"> = bool(ctx, true);
           for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
+            const visit = andFold(g, live) ?? bool(ctx, false);
+            if (constBool(visit) === false) {
+              if (constBool(live) === false) break; // short-circuited: JS never visits later slots
+              continue; // phantom slot: JS never visits it
+            }
+            const r = truthy(ctx, invokeElemCb(cbNode(cb)!, recv, k, visit).r);
             if (!r) { degrade(st, at, `${m} callback degraded`); return { kind: "any" }; }
-            const effective = g.and(r);
-            acc = m === "every" ? acc.and(effective) : acc.or(effective);
+            if (constBool(visit) === true) {
+              acc = m === "every" ? acc.and(r) : acc.or(r);
+            } else {
+              const effective = m === "every" ? ctx.If(visit, r, bool(ctx, true)) : visit.and(r);
+              acc = m === "every" ? acc.and(effective) : acc.or(effective);
+            }
+            const stop = andFold(visit, m === "some" ? r : notFold(r)) ?? bool(ctx, false);
+            live = andFold(live, notFold(stop)) ?? bool(ctx, false);
+            if (constBool(live) === false) break;
           }
           return { kind: "bool", t: acc };
         }
@@ -2928,13 +2979,24 @@ const mergeBranch = (
         case "find": {
           const cb = at.arguments[0];
           if (!cbNode(cb)) { degrade(st, at, "find without function literal"); return { kind: "any" }; }
+          const elems = recv.elems.slice();
           let acc: SymVal = { kind: "undef" };
-          for (let k = recv.elems.length - 1; k >= 0; k--) {
+          let live: Bool<"main"> = bool(ctx, true);
+          for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
+            const visit = andFold(g, live) ?? bool(ctx, false);
+            if (constBool(visit) === false) {
+              if (constBool(live) === false) break;
+              continue;
+            }
+            const { r: rv, elem } = invokeElemCb(cbNode(cb)!, recv, k, visit);
+            elems[k] = elem;
+            const r = truthy(ctx, rv);
             if (!r) { degrade(st, at, "find callback degraded"); return { kind: "any" }; }
-            acc = iteVal(g.and(r), recv.elems[k], acc);
+            const hit = andFold(visit, r) ?? bool(ctx, false);
+            acc = iteVal(hit, elems[k]!, acc);
+            live = andFold(live, notFold(hit)) ?? bool(ctx, false);
+            if (constBool(live) === false) break;
           }
           return acc;
         }
@@ -2942,12 +3004,20 @@ const mergeBranch = (
           const cb = at.arguments[0];
           if (!cbNode(cb)) { degrade(st, at, "findIndex without function literal"); return { kind: "any" }; }
           let acc: Num = num(ctx, -1);
-          for (let k = recv.elems.length - 1; k >= 0; k--) {
+          let live: Bool<"main"> = bool(ctx, true);
+          for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
+            const visit = andFold(g, live) ?? bool(ctx, false);
+            if (constBool(visit) === false) {
+              if (constBool(live) === false) break;
+              continue;
+            }
+            const r = truthy(ctx, invokeElemCb(cbNode(cb)!, recv, k, visit).r);
             if (!r) { degrade(st, at, "findIndex callback degraded"); return { kind: "any" }; }
-            acc = ctx.If(g.and(r), num(ctx, k), acc);
+            const hit = andFold(visit, r) ?? bool(ctx, false);
+            acc = ctx.If(hit, num(ctx, k), acc);
+            live = andFold(live, notFold(hit)) ?? bool(ctx, false);
+            if (constBool(live) === false) break;
           }
           return { kind: "num", t: acc };
         }
@@ -2998,9 +3068,7 @@ const mergeBranch = (
           const cb = at.arguments[0];
           if (!cbNode(cb)) { degrade(st, at, "forEach without function literal"); return { kind: "any" }; }
           for (let k = 0; k < recv.elems.length; k++) {
-            const g = recv.len.gt(num(ctx, k));
-            const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
+            invokeElemCb(cbNode(cb)!, recv, k);
           }
           return { kind: "undef" };
         }
@@ -3335,15 +3403,22 @@ const mergeBranch = (
     depth: number,
     env?: Frame,
     caller?: Frame,
+    out?: {
+      finalParams?: (SymVal | undefined)[];
+      suppressWriteback?: boolean;
+      sawWrite?: boolean;
+    },
   ): SymVal => {
     const inner: Frame = { vars: new Map((env ?? frame).vars) }; // lexical closure
+    const paramNames = new Set<string>();
     // bind parameters (earlier params visible to later default exprs)
     cb.parameters.forEach((prm, pi) => {
       const pv: SymVal | undefined = args[pi] ?? (prm.initializer ? evalExpr(prm.initializer, inner, innerState, depth + 1) : undefined);
       const pd: SymVal = pv === undefined ? { kind: "undef" } : pv;
-      if (ts.isIdentifier(prm.name)) inner.vars.set(prm.name.text, pd);
+      if (ts.isIdentifier(prm.name)) { paramNames.add(prm.name.text); inner.vars.set(prm.name.text, pd); }
       else if (ts.isArrayBindingPattern(prm.name)) prm.name.elements.forEach((el, j) => {
         if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) return;
+        paramNames.add(el.name.text);
         inner.vars.set(el.name.text, elementAccess(pd, { kind: "num", t: num(ctx, j) }, el, st));
       });
     });
@@ -3383,7 +3458,38 @@ const mergeBranch = (
     // `current` (assigned in the caller's frame) with the top-level `null`
     // snapshot, degrading current.blocks.push to "method .push on undef".
     const envSnapshot: Frame["vars"] | null = env ? env.vars : null;
+    const sameBinding = (old: SymVal, v: SymVal): boolean =>
+      (isNum(old) && isNum(v) && old.t.hash() === v.t.hash()) ||
+      (isStr(old) && isStr(v) && old.t.hash() === v.t.hash()) ||
+      (isBool(old) && isBool(v) && old.t.hash() === v.t.hash()) ||
+      (isArr(old) && isArr(v) && old.len.hash() === v.len.hash() && old.elems.length === v.elems.length && old.elems.every((e, i) => e === v.elems[i]));
+    const rebinds = innerState.rebinds ?? [];
+    if (out?.suppressWriteback) {
+      let wrote = (innerState.mutations?.length ?? 0) > 0;
+      if (!wrote) {
+        for (const rb of rebinds) {
+          if (paramNames.has(rb.name) || (envSnapshot?.has(rb.name) ?? false)) { wrote = true; break; }
+        }
+      }
+      if (!wrote) {
+        for (const [k, v] of inner.vars) {
+          if (paramNames.has(k)) continue;
+          const preEnv = envSnapshot !== null ? envSnapshot.get(k) : undefined;
+          if (envSnapshot !== null && preEnv === v) continue;
+          for (const tv of targets) {
+            const old = tv.get(k);
+            if (old === undefined || old === v || sameBinding(old, v)) continue;
+            wrote = true;
+            break;
+          }
+          if (wrote) break;
+        }
+      }
+      if (wrote) out.sawWrite = true;
+      return ret ?? { kind: "undef" };
+    }
     for (const [k, v] of inner.vars) {
+      if (paramNames.has(k)) continue; // callback params are local, not caller bindings
       // Read the PRE-CALL env value BEFORE any target write: when target0 IS
       // env.vars itself, its own set(k, v) would make later targets' skip
       // check see the updated map and skip the caller frame — the caller's
@@ -3393,14 +3499,44 @@ const mergeBranch = (
       for (const tv of targets) {
         const old = tv.get(k);
         if (old === undefined || old === v) continue;
-        const same =
-          (isNum(old) && isNum(v) && old.t.hash() === v.t.hash()) ||
-          (isStr(old) && isStr(v) && old.t.hash() === v.t.hash()) ||
-          (isBool(old) && isBool(v) && old.t.hash() === v.t.hash()) ||
-          (isArr(old) && isArr(v) && old.len.hash() === v.len.hash());
-        if (!same) tv.set(k, v);
+        if (!sameBinding(old, v)) tv.set(k, v);
       }
     }
+    // Param-final replay: the callback body's container writes rebuild the
+    // param binding in the inner frame (with branch guards intact via
+    // mergeBranch); propagate that FINAL value back to the caller frame's
+    // containers/aliases holding the argument identity (e.g. array elements
+    // mutated through the forEach/map callback parameter).
+    const home = callerFrame;
+    const finalParams: (SymVal | undefined)[] = [];
+    for (let pi = 0; pi < cb.parameters.length; pi++) {
+      const prm = cb.parameters[pi]!;
+      if (!ts.isIdentifier(prm.name)) { finalParams.push(undefined); continue; }
+      const prmName = prm.name.text;
+      const arg = args[pi];
+      if (!arg) { finalParams.push(undefined); continue; }
+      const fin = inner.vars.get(prmName);
+      let propagated: SymVal = arg;
+      if (arg.kind === "obj" || arg.kind === "arr") {
+        const prb = rebinds.filter((rb) => rb.name === prmName);
+        if (prb.length > 0) {
+          if (prb.some((rb) => rb.prev !== arg)) {
+            degrade(st, prm, "callback parameter reassigned after element mutation");
+          }
+          propagated = arg;
+        } else if (fin && fin !== arg && (fin.kind === "obj" || fin.kind === "arr")) {
+          propagated = fin;
+        }
+      }
+      if (propagated !== arg) {
+        for (const [vn, vv] of home.vars) if (vv === arg) home.vars.set(vn, propagated);
+        replaceAliasInFrame(home, arg, propagated);
+        for (const mut of st.mutations ?? []) if (mut.old === arg) mut.next = propagated;
+        st.mutations!.push({ old: arg, next: propagated });
+      }
+      finalParams.push(propagated);
+    }
+    if (out) out.finalParams = finalParams;
     return ret ?? { kind: "undef" };
   };
 
