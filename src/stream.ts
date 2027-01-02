@@ -2396,6 +2396,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // #9725: the gated commit at the top of the success path uses this
         // exact condition (willBookEgressFold) — single source of truth; the
         // two must never disagree, or the fold would be committed by nobody.
+        const receipt = compressResult(msg, foldOutcome, r.blocksCreated, undefined, r.tokensCompressed);
         if (willBookEgressFold) {
             // #9570: the fold's machine-readable outcome rides the block rows —
             // success/failure becomes a payload read (compressResult.code),
@@ -2420,7 +2421,7 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     tokensCompressed: r.tokensCompressed,
                     toolCallId: parsed.ranges[0]?.compressCallId,
                 });
-                msg = bookEgressCompressFold({
+                receipt.text = bookEgressCompressFold({
                     session: ctx.session,
                     foldSrc,
                     fold: res.fold,
@@ -2456,12 +2457,17 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
                     // session.state stays PRE-fold and the two planes agree.
                     unbookedState: res.state,
                 });
+                // Only the booking can issue a cut point. It returns the original
+                // receipt or appends one newline + the carrier tag. A fingerprint
+                // can quote an older tag, and an external partial can add a note
+                // AFTER this stamp, so don't search the finished receipt.
+                if (receipt.text !== msg) receipt.receiptAnchor = receipt.text.slice(msg.length + 1);
             } catch (bookErr) {
                 markEgressRecordingFault(bookErr);
                 throw bookErr;
             }
         }
-        return compressResult(msg, foldOutcome, r.blocksCreated, undefined, r.tokensCompressed);
+        return receipt;
     } catch (err) {
         // #9501 rule 0: an egress booking fault rethrows loudly (500) instead of
         // being converted into an in-band refused receipt + breaker arming

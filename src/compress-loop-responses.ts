@@ -14,6 +14,7 @@ import { MAX_LOOP_ROUNDS } from "./loop/index.js";
 import { stripResponsesText, tagEchoStripArmed } from "./loop/tag-echo-filter.js";
 import { fetchWithRetry, UpstreamHttpError } from "./fetch-util.js";
 import { proxyDispatcher } from "./upstream-proxy.js";
+import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { safePrefix, safeSuffix } from "./text-safe.js";
 
 interface CompressLoopResponsesCtx {
@@ -116,6 +117,7 @@ async function surfaceProxyJson(
             rawArgs = call.arguments;
             loggerLog("warn", `[acp-compress-args] ${call.name} JSON.parse failed (len=${call.arguments.length}, head=${safePrefix(call.arguments, 200)}, tail=${safeSuffix(call.arguments, 200)})`);
         }
+        let receipt: ProxyToolResult | undefined;
         let result: string;
         try {
             const toolResult = mutating
@@ -123,11 +125,12 @@ async function surfaceProxyJson(
                 : await executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal);
             result = toolResult.text;
             ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} → ${result.slice(0, 120).replace(/\n/g, " ")}]`);
+            receipt = toolResult;
         } catch (e) {
             result = `\u274c [ACP] ${call.name} FAILED: ${String(e)}`;
             ctx.log(`[acp-proxy: responses JSON ${call.name}${mutating ? "" : " (read-only)"} FAILED: ${String(e)}]`);
         }
-        if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, result));
+        if (ctx.visibilityMarkers !== false) markers.push(buildVisibilityMarker(call.name, receipt ?? { text: result }));
     }
     if (markers.length === 0) return current;
     const out = Array.isArray(current.output) ? [...(current.output as unknown[])] : [];
@@ -191,7 +194,8 @@ export async function compressLoopResponsesJson(
             }
                 const toolResult = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, args, ctx, call.callId, rawArgs, ctx.signal));
             ctx.log(`[acp-proxy: responses JSON ${call.name} → ${toolResult.text.slice(0, 120).replace(/\n/g, " ")}]`);
-            if (ctx.visibilityMarkers !== false) inputItems.push({ type: "message", role: "user", content: buildVisibilityMarker(call.name, toolResult.text) });
+            const marker = buildVisibilityMarker(call.name, toolResult, ctx.visibilityMarkers === false ? "warning" : "model");
+            if (marker) inputItems.push({ type: "message", role: "user", content: marker });
         }
         // #4166: no blanket re-voicing on this path. Everything bili pushes
         // above is born user; the resent client items keep their own voices —

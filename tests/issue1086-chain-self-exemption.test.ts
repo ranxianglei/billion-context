@@ -511,7 +511,13 @@ test("#1086 T5 liveness: plain-client chat session keeps compressing as it grows
             const bytes = Buffer.byteLength(body);
             state.bodies.push(body);
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-            const refIds = parseRefIds(body);
+            // The system prompt contains example refs and a folded range gets a
+            // new summary ref. Request folds only over this fixture's live turns.
+            const messages = JSON.parse(body).messages as Array<{ content?: string | null }>;
+            const refIds = messages.flatMap(({ content }) => {
+                if (!content || !/(?:turn [0-9]+: |reply [0-9]+ )/.test(content)) return [];
+                return parseRefIds(content);
+            });
             state.sinceDemand++;
             const noShrinkAfterDemand = state.sinceDemand <= 2 && bytes >= state.lastDemandBytes * 0.9;
             const shouldCompress = bytes > THRESHOLD && refIds.length >= 12 && !noShrinkAfterDemand;

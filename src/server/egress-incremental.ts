@@ -34,7 +34,7 @@
 //   google -> "contents"   responses -> "input"
 
 import { type CoreMessage, refToIndex } from "acp-kernel";
-import { scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
+import { renderAnchorTag, scanAnchorTags, type AnchorTag } from "./egress-anchor.js";
 import {
     anthropicToCore,
     extractSystem,
@@ -47,6 +47,7 @@ import {
 import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
 import type { EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
+import { LEADING_ACP_TAG_RE } from "../storage/egress-view.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
 import { isServerToolUtilityCall } from "./side-request.js";
 import { isDshCompactionCallDecisive, DSH_COMPACTION_MARKER_SNIFFS } from "./dsh-compaction-guard.js";
@@ -188,6 +189,7 @@ export function incrArrayKey(protocol: WireProtocol): string {
 export interface IncrProbeHit {
     /** The anchor rid (the server-issued message number of the last `<bili-anchor>`). */
     readonly anchorRid: number;
+    readonly replyAnchorRid?: number;
     /** Index (into elementSpans) of the top-level element carrying the anchor. */
     readonly anchorIndex: number;
     /** Total top-level conversation elements in the body. */
@@ -362,19 +364,19 @@ export interface IncrGate {
  *  otherwise steal the fork point and silently drop every message between the
  *  real reply and the quote (reviewer A#F2 / B#2). Require the anchored
  *  element's role to be the protocol's server-reply role OR a tool_result. */
-function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): boolean {
+function parseServerReplyElement(body: IncrBodySource, span: RawSpan, protocol: WireProtocol): Record<string, unknown> | undefined {
     try {
-        const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
-        if (el === null || typeof el !== "object") return false;
+        const el = JSON.parse(body.sliceText(span.start, span.end)) as Record<string, unknown>;
+        if (el === null || typeof el !== "object") return undefined;
         // Server reply: assistant (openai/anthropic/responses) or model (google)
-        if (el.role === (protocol === "google" ? "model" : "assistant")) return true;
+        if (el.role === (protocol === "google" ? "model" : "assistant")) return el;
         // #9076: tool_result element (anthropic) or tool message (openai)
-        if (el.role === "tool") return true;
+        if (el.role === "tool") return el;
         // #9076: anthropic tool_result block in content array
         if (Array.isArray(el.content)) {
             return el.content.some((block: unknown) =>
                 block !== null && typeof block === "object" && (block as { type?: unknown }).type === "tool_result"
-            );
+            ) ? el : undefined;
         }
         // #9076: google functionResponse part - a tool-result carrier on the
         // user side (role "user", parts not content); the receipt anchor rides
@@ -382,20 +384,20 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
         if (Array.isArray(el.parts)) {
             return el.parts.some((p: unknown) =>
                 p !== null && typeof p === "object" && (p as { functionResponse?: unknown }).functionResponse !== undefined
-            );
+            ) ? el : undefined;
         }
         // #9076: responses function_call_output / custom_tool_call_output - a
         // typed item with no role; the receipt anchor rides `output`.
-        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return true;
+        if (el.type === "function_call_output" || el.type === "custom_tool_call_output") return el;
         // #9470: responses reasoning item - the #9036 wire anchor rides a bare
         // reasoning item (no role; the summary_text carrier). A client echoes
         // the server's own reasoning items; user quotes ride message items
         // (role user), never bare reasoning items. Mirror: body-stream.ts
         // DiscardController.elementIsServerReply.
-        if (el.type === "reasoning") return true;
-        return false;
+        if (el.type === "reasoning") return el;
+        return undefined;
     } catch {
-        return false;
+        return undefined;
     }
 }
 
@@ -407,7 +409,7 @@ function anchorElementIsServerReply(body: IncrBodySource, span: RawSpan, protoco
  *  <bili-anchor rid="2"> samples in its text). A genuine compress receipt
  *  anchor (#9076) is minted exactly once, so an AMBIGUOUS anchor riding a
  *  tool-result carrier is always a quoted/documentation look-alike, never a
- *  fork point. Mirrors the #9076 branch of anchorElementIsServerReply. */
+ *  fork point. Mirrors the #9076 branch of parseServerReplyElement. */
 function anchorElementIsToolResultCarrier(body: IncrBodySource, span: RawSpan): boolean {
     try {
         const el = JSON.parse(body.sliceText(span.start, span.end)) as { role?: unknown; content?: unknown; parts?: unknown; type?: unknown };
@@ -998,10 +1000,25 @@ export function probeFromScan(opts: {
     // quoted into user/tool content is plain text, never a cut point. The body
     // may be truncated behind this position; fail loudly instead of dropping
     // the prefix (rule 0).
-    if (!anchorElementIsServerReply(body, view.messageSpans[anchorIndex], gate.protocol)) {
+    const element = parseServerReplyElement(body, view.messageSpans[anchorIndex], gate.protocol);
+    if (!element) {
         throw new IncrementalResendError(
             `incremental resend: probe rejected anchored body — anchor rid ${anchorRid} sits on a non-server-reply element (quoted into user/tool content); refusing silent full parse (#9072-H1)`,
         );
+    }
+
+    let replyAnchorRid: number | undefined;
+    if (gate.protocol === "openai" && element.role === "assistant" && typeof element.reasoning_content === "string"
+        && typeof element.content === "string" && element.content.includes(renderAnchorTag(anchorRid))) {
+        const reasoning = scanAnchorTags(element.reasoning_content);
+        const reply = reasoning.at(-1);
+        if (reply && element.reasoning_content.trimEnd().endsWith(renderAnchorTag(reply.rid))) {
+            const copies = anchors.filter((tag) => tag.rid === reply.rid && !lookAlikePos.has(tag.pos)).length;
+            if (copies > 1 || reasoning.filter((tag) => tag.rid === reply.rid).length > 1 || element.content.includes(renderAnchorTag(reply.rid))) {
+                throw new IncrementalResendError(`incremental resend: duplicate reply anchor rid ${reply.rid} on fold receipt (#9072-H1)`);
+            }
+            replyAnchorRid = reply.rid;
+        }
     }
 
     const tailCount = view.total - (anchorIndex + 1);
@@ -1035,6 +1052,7 @@ export function probeFromScan(opts: {
     return {
         hit: {
             anchorRid,
+            replyAnchorRid,
             anchorIndex,
             total: view.total,
             arrayKey,
@@ -1091,6 +1109,70 @@ function parseTailElements(body: IncrBodySource, spans: readonly RawSpan[], arra
     } catch {
         return null;
     }
+}
+
+/** Only the plain text projection is comparable one-to-one with ledger rows.
+ *  In particular, never discard tool calls travelling alongside the text. */
+function plainEchoText(value: unknown, role: "assistant" | "user"): string | undefined {
+    if (!value || typeof value !== "object") return undefined;
+    const wire = value as Record<string, unknown>;
+    if (wire.role !== role || typeof wire.content !== "string") return undefined;
+    for (const key of Object.keys(wire)) {
+        if (key === "role" || key === "content") continue;
+        if (key === "reasoning_content" && (wire[key] === "" || wire[key] == null)) continue;
+        return undefined;
+    }
+    if (role === "user") return wire.content;
+    // An unsuccessful fold can precede a normal answer without booking a row.
+    return wire.content.replace(/^\n(?:📦 \[ACP\] Compression no-op: |❌ \[ACP\] Compression FAILED(?:: | — ))[^\n]*\n/u, "");
+}
+
+/** #1086 / #9963: some OpenAI clients replay only delta.content. The visible
+ *  fold receipt then remains the last anchor for several turns. Advance both
+ *  cuts only across a contiguous echo of booked text. The first mismatch and
+ *  everything after it stay in the tail, even an edit on the receipt itself. */
+function contentOnlyFoldCut(hit: IncrProbeHit, view: readonly EgressViewRow[], carrier: number, issued: number) {
+    if (hit.protocol !== "openai" || hit.replyAnchorRid !== undefined) return undefined;
+    const first = parseServerReplyElement(hit.body, hit.elementSpans[hit.anchorIndex], hit.protocol);
+    if (first?.role !== "assistant" || typeof first.content !== "string" || first.reasoning_content) return undefined;
+    const content = first.content;
+    const stamp = `\n${renderAnchorTag(hit.anchorRid)}\n`;
+    const end = content.indexOf(stamp);
+    if (end < 0) return undefined;
+    const start = content.lastIndexOf("\n📦 [ACP] Compressed ", end);
+    if (start < 0 || content.indexOf("\n", start + 1) !== end) return undefined;
+    const text = content.slice(0, start) + content.slice(end + stamp.length);
+    const tag = LEADING_ACP_TAG_RE.exec(text);
+    if (!tag?.[0].includes('dir="res"')) return undefined;
+
+    // The carrier occupies the folded range's old position. Its write sequence
+    // identifies the first reply even if that reply reserved a smaller rid.
+    const foldSeq = view[carrier].opSeq;
+    if (foldSeq === undefined) return undefined;
+    const booked = view.findIndex((row, i) => i > carrier && (row.opSeq ?? 0) > foldSeq);
+    if (booked < 0 || booked > issued || view[booked].direction !== "res" || view[booked].type !== "text") return undefined;
+    const spans = hit.elementSpans.slice(hit.anchorIndex + 1, hit.anchorIndex + 1 + issued - booked);
+    const rest = parseTailElements(hit.body, spans, hit.arrayKey);
+    if (!rest) return undefined;
+    const messages = rebuildCoreFromLog(view.slice(booked, booked + rest.length + 1));
+    if (!messages || messages.length !== rest.length + 1) return undefined;
+    let cut = { row: booked - 1, tail: hit.anchorIndex };
+    for (const [i, message] of messages.entries()) {
+        const row = view[booked + i];
+        const reply = row.direction === "res";
+        const role = reply ? "assistant" : "user";
+        if (row.type !== "text" || message.role !== role) break;
+        const actual = plainEchoText(i === 0 ? { ...first, content: text } : rest[i - 1], role);
+        const stored = message.text ?? "";
+        const leading = LEADING_ACP_TAG_RE.exec(stored);
+        if (!leading || refToIndex(leading[1]) !== row.rid || stored[leading[0].length] !== "\n") return undefined;
+        // The ledger separates its stamp with one LF. OpenAI streams the res
+        // tag directly before the text and the client supplies plain user text.
+        const body = stored.slice(leading[0].length + 1);
+        if (actual !== (reply ? leading[0] + body : body)) break;
+        if (reply) cut = { row: booked + i, tail: hit.anchorIndex + i + 1 };
+    }
+    return cut;
 }
 
 /** Convert a decoded tail array into core messages for the protocol. The tail
@@ -1288,6 +1370,7 @@ export function assembleIncrementalView(opts: {
     // still tracked from res rows ONLY: it is the staleness fallback for pre-fix
     // sessions and must keep naming a server reply, never a req row.
     let anchorRowIdx = -1;
+    let anchorRid = hit.anchorRid;
     let lastResRid = -1;
     // #9963: a flow-issued dead anchor is a CONTINUATION boundary, not a delete
     // boundary — the seed becomes the whole current live view and the client tail
@@ -1301,7 +1384,7 @@ export function assembleIncrementalView(opts: {
     // (lastAnchorRid). Cutting there tiles seed++tail with no gap. There is NO
     // staleness / #9301 reconcile on this path (guarded below): the fork IS the
     // cut, so "behind / ahead of the issued anchor" does not apply.
-    let tailStartOffset = 1; // #9496 IMPORTANT-1: the tail's wire-start adjustment - 0 when the fork element itself is unrepresented content
+    let tailStartIdx = hit.anchorIndex + 1;
     if (hit.anchorLost === true) {
         // #9496 cut selection. The ISSUED anchor (lastAnchorRid) is the server's
         // own record of the reply's LAST booked row in wire order (save(),
@@ -1366,13 +1449,29 @@ export function assembleIncrementalView(opts: {
         // non-lossy choice, and the hard-fail paths above keep that corner loud).
         // fork===undefined (tool-call-only reply, no text stamp) keeps the documented
         // F6 crash-window behavior (offset 1 - including it there risks double-booking).
-        if (fork !== undefined && findRow(fork) < 0) tailStartOffset = 0;
+        if (fork !== undefined && findRow(fork) < 0) tailStartIdx = hit.anchorIndex;
     } else {
         for (let i = 0; i < view.length; i++) {
             const r = view[i];
             if (typeof r.rid === "number" && r.rid >= 1) {
                 if (r.direction === "res") lastResRid = r.rid;
                 if (r.rid === hit.anchorRid) anchorRowIdx = i;
+            }
+        }
+        if (view[anchorRowIdx]?.type === "acp_summary") {
+            const replyIndex = lastAnchorRid === undefined ? -1 : view.findIndex((row) => row.rid === lastAnchorRid && row.direction === "res");
+            const cut = replyIndex > anchorRowIdx ? contentOnlyFoldCut(hit, view, anchorRowIdx, replyIndex) : undefined;
+            if (cut) {
+                anchorRowIdx = cut.row;
+                anchorRid = view[cut.row].rid!;
+                tailStartIdx = cut.tail;
+                flowContinuation = cut.row === replyIndex;
+            } else if (replyIndex > anchorRowIdx && hit.replyAnchorRid === lastAnchorRid) {
+                anchorRowIdx = replyIndex;
+                flowContinuation = true;
+            } else if ((lastAnchorRid === undefined || hit.anchorRid > lastAnchorRid) && view.every((row) => (row.rid ?? 0) <= hit.anchorRid)) {
+                anchorRowIdx = view.length - 1;
+                flowContinuation = lastAnchorRid === undefined;
             }
         }
         if (anchorRowIdx < 0) {
@@ -1443,7 +1542,7 @@ export function assembleIncrementalView(opts: {
     // (owner decision) demoted it to a loud warn + serve (the arm below).
     let reconcile = false;
     let reconcileAnchorRid: number | undefined;
-    if (!flowContinuation && hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut; #9963: a flow continuation never reconciles (retire nothing)
+    if (!flowContinuation && hit.anchorLost !== true && lastAnchorRid !== undefined && anchorRid < lastAnchorRid) { // #9496: anchor-lost skips staleness/reconcile — the fork IS the cut; #9963: a flow continuation never reconciles (retire nothing)
         // Orphan band = the live rows strictly AFTER the client's anchor (the view
         // is op_seq ASC; the anchor sits at anchorRowIdx). These are the rows booked
         // after the last reply the client received — the lost reply's rows. The
@@ -1457,8 +1556,8 @@ export function assembleIncrementalView(opts: {
             if (typeof r.rid === "number" && r.rid >= 1) orphanRids.push(r.rid);
         }
         reconcile = true;
-        reconcileAnchorRid = hit.anchorRid;
-        log("warn", `[incr] anchor rid ${hit.anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
+        reconcileAnchorRid = anchorRid;
+        log("warn", `[incr] anchor rid ${anchorRid} is BEHIND the last issued anchor (${anchorSrc}; ledger last res rid=${lastResRid}) — a reply's delivery was lost; reconciling: regenerating from the client's anchor and retiring ${orphanRids.length} orphan row(s) [${orphanRids.join(",") || "none"}] (no hard fail — #9301)`);
     } else if (!flowContinuation && hit.anchorLost !== true && lastAnchorRid !== undefined && hit.anchorRid > lastAnchorRid) {
         // #9963 (owner decision, m00539): AHEAD anchor — the client carries one PAST
         // the last issued anchor (e.g. a fold receipt's carrier rid, booked above the
@@ -1480,7 +1579,6 @@ export function assembleIncrementalView(opts: {
         throw new IncrementalResendError("incremental resend: the egress ledger prefix did not rebuild into a usable seed");
     }
 
-    const tailStartIdx = hit.anchorIndex + tailStartOffset;
     const tailSpans = hit.elementSpans.slice(tailStartIdx);
     // #8994: tailSpans.length===0 = empty delta (the anchor is the last element) —
     // a valid continue/re-ask, served as the ledger seed with an empty tail. Only

@@ -284,6 +284,16 @@ its mode (`pm`) and prepare-responses logs one transition line with the reason
 are recorded — never the prompt body. No wire behavior changed: both projections
 stay exactly as before; the switch is now *recorded* instead of misattributed.
 
+## Fold receipts and incremental replay (#9963, #10197)
+
+A streaming fold can be the last event before disconnection. The receipt carries the newly booked summary row's anchor once, in the visible compression marker or, with `visibilityMarkers: false`, in reasoning. When that summary has the newest live row ID and is ahead of the last issued reply (or no reply was issued), replay keeps the whole live view. The summary sits at the folded range's position, so cutting there would lose later, unfolded messages.
+
+An OpenAI assistant can contain both a fold receipt in `content` and a final reply anchor in `reasoning_content`. JSON field order can put the receipt last. The server uses the same message's unique reasoning anchor when it matches the persisted reply and that reply is live after the summary. A reply ID reserved before the fold can be numerically smaller than the summary ID. An older anchor on a separate message still follows normal reconciliation.
+
+Some clients save only `delta.content`. Their last visible anchor can point to the same summary for many turns. For a stamped text reply on that receipt, replay uses the summary's write sequence to locate the first reply. It compares the intervening user text and tagged assistant text in order, up to the last issued reply. Each exact reply match advances both the ledger prefix and the wire offset. An edit or a tool call stays in the incoming tail. A failed compression or a no-op can add a notice before the answer without creating a new summary row.
+
+Internal model continuations drop the stamp added by the booking and retain any partial-fold warning. Plugin and one-shot tool results keep the client receipt. A tag quoted in a summary fingerprint cannot establish that a fold booked a row.
+
 ## The `/bili/` channel is directly addressable — the fallback when a host hook misses (#5907)
 
 The native-lane takeover works by patching `globalThis.fetch` in the host process and rewriting model URLs to `{proxy}/bili/{original-URL}`. That patch covers exactly ONE thing: calls through the current global fetch. A model client that captured a fetch reference before the plugin installed, uses a non-fetch transport (undici dispatcher, raw http, WebSocket), or runs its turns in another JS realm or process bypasses the patch entirely — and the bypass is invisible BY CONSTRUCTION: the request never reaches the proxy, so bili.log shows nothing for that turn (no session, no forward, no gate refusal). Assignment-based displacement by third parties is different and is NOT silent: since #1158 the guarded accessor logs every foreign install and re-chains it as downstream (logging caps past 16 installs; routing authority never leaves the guard). If the host property is non-configurable or `BILI_RECLAIM_FETCH_PATCH=0`, the classic direct install applies instead — that posture now logs a one-time warning naming the risk and the `/bili/` remedy (#5907).

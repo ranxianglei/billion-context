@@ -35,7 +35,8 @@ import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { recordCompressAttempt } from "../compress-result.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
 import { executeSearchContextTarget, resolveDecompress } from "../decompress-shared.js";
-import { toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
+import { modelToolText, toolFail, toolOk, type ProxyToolResult } from "../proxy-tool-result.js";
+import { ANCHOR_TAG_STRIP_RE } from "../server/egress-anchor.js";
 import { fetchWithRetry, UpstreamHttpError } from "../fetch-util.js";
 import { noteUpstreamThrottle429, noteUpstreamThrottleResolved, throttle429ModelScope } from "../upstream-throttle.js";
 import { classifyUpstreamFailure, type SkippedProxyInfo, type UpstreamFailureKind } from "../upstream-fail.js";
@@ -85,9 +86,15 @@ export function failedCallSignature(name: string, argsJson: string): string {
     return `${name}:${norm}`;
 }
 
-export function buildVisibilityMarker(toolName: string, result: string): string {
+export function buildVisibilityMarker(toolName: string, source: string | ProxyToolResult, target: "client" | "model" | "warning" = "client"): string {
+    const warning = typeof source === "string" ? undefined : source.externalSummaryWarning;
+    if (target === "warning") return warning ?? "";
+    const result = typeof source === "string" ? source : source.text;
     const lines = result.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
-    const failed = lines.some((l) =>
+    const compress = toolName === COMPRESS_TOOL_NAME;
+    const compressed = compress && lines[0]?.startsWith("[Compressed ");
+    const statusLines = compress ? lines.slice(0, 1) : lines;
+    const failed = !compressed && statusLines.some((l) =>
         l.includes("FAILED")
         || l.includes("not found")
         || l.includes("is required")
@@ -111,7 +118,8 @@ export function buildVisibilityMarker(toolName: string, result: string): string 
         return `\n${icon} [ACP] acp_status result:\n${STATUS_REPORT_OPEN}\n${result.trim()}\n${STATUS_REPORT_CLOSE}\n`;
     }
 
-    const inner = (lines[0] ?? "").replace(/^\[/, "").replace(/\]$/, "").trim();
+    const heading = (lines[0] ?? "").replace(/^\[/, "").replace(/\]$/, "").trim();
+    const inner = compress ? heading.replace(ANCHOR_TAG_STRIP_RE, "") : heading;
     // #9963 / #10014 (Bug C, visible receipt anchor): the compress fold receipt
     // carries a <bili-anchor> at the booked carrier's LIVE ledger rid — the
     // client's post-fold re-anchor cut point (#10014). It MUST ride the visible
@@ -120,12 +128,14 @@ export function buildVisibilityMarker(toolName: string, result: string): string 
     // reversed for COMPRESS receipts (owner directive 2027-01-02): without a
     // visible anchor a fold + restart wedges the session at a retired anchor
     // (permanent 500, #9963). Other tools' hidden wire tags stay out.
-    const anchorLine = toolName === COMPRESS_TOOL_NAME
-        ? lines.find((l) => /^<bili-anchor rid="\d{1,15}"><\/bili-anchor>$/.test(l))
-        : undefined;
-    return anchorLine
-        ? `\n${icon} [ACP] ${inner}\n${anchorLine}\n`
-        : `\n${icon} [ACP] ${inner}\n`;
+    let anchorLine: string | undefined;
+    if (target === "client" && compress && inner.startsWith("Compressed ")) {
+        anchorLine = typeof source === "string"
+            ? lines.findLast((line) => /^<bili-anchor rid="\d{1,15}"><\/bili-anchor>$/.test(line))
+            : source.receiptAnchor;
+    }
+    const marker = `\n${icon} [ACP] ${inner}${warning ? " " + warning : ""}\n`;
+    return anchorLine ? marker + anchorLine + "\n" : marker;
 }
 
 // #3302 (Ask 6): accumulate endpoint values from failed compress receipts and
@@ -213,7 +223,9 @@ function proxyToolResultFailed(result: string): boolean {
     // A successful compression receipt embeds the model-authored summary in later fingerprint
     // lines. That summary may legitimately quote an earlier FAILED tool result; only the status
     // line is authoritative for whether this tool call itself failed.
-    return (result.trimStart().split("\n", 1)[0] ?? "").includes("FAILED");
+    const status = result.trimStart().split("\n", 1)[0] ?? "";
+    // A partial success can also quote a rejected endpoint on that line.
+    return !status.startsWith("[Compressed ") && status.includes("FAILED");
 }
 
 // #1453 client-facing labels for transport failures that end the turn in-band.
@@ -470,7 +482,7 @@ export interface CompressLoopAdapter {
     // part, responses reasoning summary item, commandcode reasoning-delta).
     emitReasoning(delta: string): Buffer;
     emitToolCall(call: ToolCallEmit): Buffer;
-    emitMarker(toolName: string, result: string): Buffer;
+    emitMarker(toolName: string, result: string | ProxyToolResult): Buffer;
     emitCompletion(opts?: EmitCompletionOpts): Buffer;
     emitError(message: string): Buffer;
     extractTextTriggers?(text: string): ExtractedTextTriggers;
@@ -1507,7 +1519,7 @@ export async function* runCompressLoop(
 
             let realCalls = 0;
             const realToolCalls: ToolCallEmit[] = [];
-            const proxyResults: { name: string; callId: string; result: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
+            const proxyResults: { name: string; callId: string; result: string; marker?: string; arguments: string; wireArguments: string; signature?: string; image?: { base64: string; mediaType: string } }[] = [];
             // #5220: the marker lines ACTUALLY streamed to the client this round
             // (deduped, same order as the stream). On a failed-only round this IS
             // the recovery receipt the retry body must carry — reconstructing it
@@ -1539,33 +1551,26 @@ export async function* runCompressLoop(
                     }
                     const result = await withSessionLock(ctx.session, () => executeProxyToolAsync(call.name, parsedArgs, ctx, call.callId, rawArgs, signal));
                     proxyResults.push({ name: call.name, callId: call.callId, result: result.text, arguments: call.arguments, wireArguments: rawArgs === undefined ? call.arguments : MALFORMED_PROXY_TOOL_ARGS_REPLAY, signature: call.signature, ...(result.image ? { image: result.image } : {}) });
+                    const continuation = proxyResults[proxyResults.length - 1];
+                    if (result.receiptAnchor) continuation.result = modelToolText(result);
+                    if (!functionCallIds.has(call.callId)) {
+                        continuation.marker = buildVisibilityMarker(call.name, result, ctx.visibilityMarkers === false ? "warning" : "model");
+                    }
                     if (ctx.visibilityMarkers !== false) {
                         const markerKey = `${call.name}\u0000${result.text}`;
                         if (seenMarkers.has(markerKey)) {
                             ctx.log(`[acp-loop] suppressed duplicate ${call.name} status marker (identical failure repeated this request)`);
                         } else {
                             seenMarkers.add(markerKey);
-                            yield adapter.emitMarker(call.name, result.text);
-                            streamedMarkers.push(buildVisibilityMarker(call.name, result.text));
-                            // #9963 (Bug C): a fold receipt stamps a <bili-anchor>
-                            // at the booked carrier's LIVE ledger rid
-                            // (bookEgressCompressFold). The user-visible marker
-                            // keeps only the heading (B#1 — never leak the raw
-                            // anchor into the 📦 shell), so the anchor must ride
-                            // the REASONING channel — the SAME proven path as the
-                            // per-turn wire anchor (#9036/#9470 emitReasoning
-                            // below). The client persists it on reasoning (an
-                            // accepted findLastAnchorIndex cut element) and cuts
-                            // its next incremental resend at a live post-fold row
-                            // instead of the retired pre-fold anchor. Without this
-                            // the proxy/loop client never receives a post-fold cut
-                            // point and wedges on every resend. Client-only: not
-                            // added to coreMessages, never forwarded upstream.
-                            if (call.name === COMPRESS_TOOL_NAME) {
-                                const receiptAnchor = result.text.match(/<bili-anchor rid=\\?"\d{1,15}\\?"><\/bili-anchor>/);
-                                if (receiptAnchor) yield adapter.emitReasoning(receiptAnchor[0]);
-                            }
+                            yield adapter.emitMarker(call.name, result);
+                            streamedMarkers.push(buildVisibilityMarker(call.name, result));
                         }
+                    } else if (result.receiptAnchor) {
+                        // #10197: the visible marker already carries the anchor.
+                        // If hidden, send it on reasoning instead. A client can
+                        // echo both fields on ONE assistant element and the
+                        // incremental gate rejects two copies of the same rid.
+                        yield adapter.emitReasoning(result.receiptAnchor);
                     }
                 } else {
                     realToolCalls.push(call);
@@ -1730,12 +1735,12 @@ export async function* runCompressLoop(
                             coreMessages.push(carrierMsg);
                             if (threadContinue) threadDelta.push(carrierMsg);
                         }
-                    } else if (ctx.visibilityMarkers !== false) {
+                    } else if (pr.marker) {
                         coreMessages.push({
                             id: `acp_loop_r${round}_marker_${pr.callId}`,
                             role: "system",
                             contentType: "text",
-                            text: buildVisibilityMarker(pr.name, pr.result),
+                            text: pr.marker,
                         });
                         // #2701: visibility markers are CLIENT-side noise; they
                         // are streamed to the client (emitMarker) and deliberately

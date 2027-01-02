@@ -172,8 +172,9 @@ export async function applyConfiguredCompression(input: unknown, ctx: RewriteCtx
     // clear the plugin-channel flag here. The no-plan entry above keeps it — there
     // the model's own summary is in the args and a carrier WOULD double-record.
     const applied = applyRanges({ ...parsed, ranges: successful }, { ...ctx, skipCarrierBooking: undefined });
-    if (successful.length < parsed.ranges.length && (applied.blocksCreated ?? 0) > 0) return {
-        ...applied, outcome: "partial", text: `${applied.text}\n[External summary: ${parsed.ranges.length - successful.length} selected range(s) were not compressed.]`,
-    };
+    if (successful.length < parsed.ranges.length && (applied.blocksCreated ?? 0) > 0) {
+        const externalSummaryWarning = `[External summary: ${parsed.ranges.length - successful.length} selected range(s) were not compressed.]`;
+        return { ...applied, outcome: "partial", externalSummaryWarning, text: applied.text + "\n" + externalSummaryWarning };
+    }
     return applied;
 }
