@@ -32,24 +32,12 @@ export function maybeNullParam(x: string | null, fallback: string): string {
   return x ?? fallback;
 }
 
-export function maybeUndefChain(x: string | undefined, fallback: string | undefined): string | undefined {
-  return x ?? fallback;
-}
-
 export function maybeUndefUndefined(x: string | undefined, fallback: string | undefined): boolean {
   return (x ?? fallback) === undefined;
 }
 
-export function maybeUndefToNull(x: string | undefined): string | null {
-  return x ?? null;
-}
-
 export function maybeUndefToNullEqNull(x: string | undefined): boolean {
   return (x ?? null) === null;
-}
-
-export function maybeNullToUndefined(x: string | null): string | undefined {
-  return x ?? undefined;
 }
 
 export function maybeNullToUndefinedEqUndefined(x: string | null): boolean {
