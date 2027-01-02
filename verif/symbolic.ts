@@ -3550,33 +3550,107 @@ const mergeBranch = (
     }
   };
 
+  /** Constructor dedupe over a bounded slot vector (JS semantics): walk the
+   *  in-bounds slots in insertion order and keep only the first occurrence of
+   *  each key. Map keeps the first position with the LAST value winning; Set
+   *  keeps the first occurrence in insertion order. Phantom tail slots are
+   *  dropped. A symbolic length or unresolvable key equality has no static
+   *  answer — degrade LOUDLY instead of folding an over-count. */
+  const dedupeCtorSlots = (
+    init: Extract<SymVal, { kind: "arr" }>,
+    kind: "Set" | "Map",
+    at: ts.Node,
+    st: RunState,
+  ): SymVal[] | null => {
+    // Coverage gate BEFORE the slot loop: a symbolic or slot-exceeding length
+    // means the slot vector cannot witness the iterable (e.g. a zero-slot
+    // vector with a symbolic length must NOT fold an empty Set/Map).
+    const lenC = numC(init.len);
+    if (lenC === undefined || !Number.isInteger(lenC) || lenC < 0 || lenC > init.elems.length) {
+      degrade(st, at, `new ${kind} with symbolic-length iterable`);
+      return null;
+    }
+    const kept: SymVal[] = [];
+    const keptKeys: SymVal[] = [];
+    for (let k = 0; k < lenC; k++) {
+      const slot = init.elems[k];
+      if (slot === undefined) {
+        degrade(st, at, `new ${kind} with missing slot`);
+        return null;
+      }
+      let key: SymVal = slot;
+      let value: SymVal = { kind: "undef" };
+      if (kind === "Map") {
+        if (!isArr(slot)) {
+          degrade(st, at, "new Map with non-pair entry");
+          return null;
+        }
+        const keyIn = constBool(numGt(ctx, slot.len, num(ctx, 0)));
+        const valIn = constBool(numGt(ctx, slot.len, num(ctx, 1)));
+        if (keyIn === null || valIn === null) {
+          degrade(st, at, "new Map with symbolic-length pair");
+          return null;
+        }
+        if ((keyIn === true && slot.elems.length < 1) || (valIn === true && slot.elems.length < 2)) {
+          degrade(st, at, "new Map with phantom pair slot");
+          return null;
+        }
+        key = keyIn === true ? slot.elems[0]! : { kind: "undef" };
+        value = valIn === true ? slot.elems[1]! : { kind: "undef" };
+      }
+      let dupAt = -1;
+      for (let j = 0; j < keptKeys.length; j++) {
+        const eq = constBool(valEq(keptKeys[j]!, key));
+        if (eq === null) {
+          degrade(st, at, `new ${kind} with symbolic element equality`);
+          return null;
+        }
+        if (eq) { dupAt = j; break; }
+      }
+      if (dupAt >= 0) {
+        if (kind === "Map") kept[dupAt] = { kind: "obj", fields: new Map([["key", keptKeys[dupAt]!], ["value", value]]) };
+        continue;
+      }
+      keptKeys.push(key);
+      kept.push(kind === "Map" ? { kind: "obj", fields: new Map([["key", key], ["value", value]]) } : slot);
+    }
+    return kept;
+  };
+
   // new Map()/new Set()
   const evalNew = (call: ts.NewExpression, frame: Frame, st: RunState, depth: number): SymVal => {
     const name = ts.isIdentifier(call.expression) ? call.expression.text : "";
     if (name === "Set") {
-      // `new Set(iterable)` — seed the model from an array argument. Entries
-      // are copied slot-for-slot with the argument's (possibly symbolic)
-      // length; reads are len-guarded on the call side, so phantom slots
-      // behind a shorter concrete length never surface.
+      // `new Set(iterable)` — seed the model from an array argument, deduped
+      // with JS semantics (first occurrence kept, insertion order preserved).
       const a0 = call.arguments?.[0];
       const init = a0 ? evalExpr(a0, frame, st, depth) : undefined;
-      if (init && isArr(init)) {
-        return { kind: "obj", fields: new Map([["__set_values", { kind: "arr", elems: [...init.elems], len: init.len }]]) };
+      if (init === undefined || init.kind === "undef" || init.kind === "null") {
+        return { kind: "obj", fields: new Map([["__set_values", arrOf([])]]) };
       }
-      return { kind: "obj", fields: new Map([["__set_values", arrOf([])]]) };
+      if (!isArr(init)) {
+        degrade(st, call, "new Set with non-array iterable");
+        return { kind: "any" };
+      }
+      const entries = dedupeCtorSlots(init, "Set", call, st);
+      if (entries === null) return { kind: "any" };
+      return { kind: "obj", fields: new Map([["__set_values", arrOf(entries)]]) };
     }
     if (name === "Map") {
-      // `new Map(entries)` — seed from a [[k, v], ...] array argument.
+      // `new Map(entries)` — seed from a [[k, v], ...] array argument,
+      // deduped by key (first position kept, last value wins).
       const a0 = call.arguments?.[0];
       const init = a0 ? evalExpr(a0, frame, st, depth) : undefined;
-      if (init && isArr(init)) {
-        const entries: SymVal[] = init.elems.map((p) => {
-          if (!isArr(p) || p.elems.length < 2) return { kind: "obj", fields: new Map([["key", { kind: "undef" }], ["value", { kind: "undef" }]]) };
-          return { kind: "obj", fields: new Map([["key", p.elems[0]!], ["value", p.elems[1]!]]) };
-        });
-        return { kind: "obj", fields: new Map([["__map_entries", { kind: "arr", elems: entries, len: init.len }]]) };
+      if (init === undefined || init.kind === "undef" || init.kind === "null") {
+        return { kind: "obj", fields: new Map([["__map_entries", arrOf([])]]) };
       }
-      return { kind: "obj", fields: new Map([["__map_entries", arrOf([])]]) };
+      if (!isArr(init)) {
+        degrade(st, call, "new Map with non-array iterable");
+        return { kind: "any" };
+      }
+      const entries = dedupeCtorSlots(init, "Map", call, st);
+      if (entries === null) return { kind: "any" };
+      return { kind: "obj", fields: new Map([["__map_entries", arrOf(entries)]]) };
     }
     if (name === "RegExp") {
       // regex carried as an object; .test/.replace on it use the anchored-
