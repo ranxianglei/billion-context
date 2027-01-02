@@ -500,3 +500,141 @@ test("TurnStrategy: no-anchor orphan tail chunks under pressure (#9825)", () => 
       JSON.stringify(groups.map((r) => [r.startRef, r.endRef])),
   );
 });
+
+// --- #9825 follow-up: the empty-anchor scenario must be explicitly diagnosed.
+// Before this, the #7791 funnel-zero warn (compress.ts) was the ONLY channel that
+// named "the recommendation funnel produced nothing", and it requires mergedUnits>0.
+// A view with NO visible turn anchor (every user turn folded/covered) produced an
+// empty proposal whose mergedUnits is [] until the #9825 reclaim, so the host only
+// ever saw "no ranges" with the degenerate state never named — a silent failure.
+// TurnStrategy must now emit its own budgeted diagnostic naming the condition.
+
+test("TurnStrategy: empty-anchor scenario emits an explicit diagnostic instead of failing silently (#9825 follow-up)", () => {
+  // Three orphan assistants, no user message -> no visible turn anchor -> the
+  // #9825 synthetic-turn reclaim runs. The diagnostic must NAME this state.
+  const messages: CoreMessage[] = [
+    msg("a1", "x".repeat(30), "assistant"), // m00001
+    msg("a2", "y".repeat(30), "assistant"), // m00002
+    msg("a3", "z".repeat(30), "assistant"), // m00003
+  ];
+  const state = assignAll(messages);
+  const warnings: string[] = [];
+  const proposal = new TurnStrategy().propose({
+    view: { messages, blocks: [] },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+    warn: (m: string) => {
+      warnings.push(m);
+    },
+  });
+  const diag = warnings.filter((w) => w.includes("no visible turn anchor"));
+  assert.ok(
+    diag.length >= 1,
+    "empty-anchor view must emit an explicit diagnostic, got " +
+      JSON.stringify(warnings),
+  );
+  assert.ok(
+    diag[0].includes("#9825"),
+    "diagnostic must reference the #9825 synthetic-turn reclaim, got " + diag[0],
+  );
+  // Additive: the reclaim itself must still run (the diagnostic changes no behavior).
+  const groups = proposal.contextRanges.compressible;
+  assert.ok(
+    groups.length >= 1,
+    "empty-anchor reclaim must still produce ranges, got " +
+      JSON.stringify(groups.map((r) => [r.startRef, r.endRef])),
+  );
+});
+
+test("TurnStrategy: empty-anchor diagnostic is budgeted (first 5 verbatim, then every 50th)", () => {
+  // propose runs every compression pass; a session whose only user turn was folded
+  // stays anchor-less for many turns, so the diagnostic must not flood. Budget:
+  // hits 1..5 verbatim, 6..49 silent, hit 50 fires. Assert the EXACT placement,
+  // not just the aggregate count, so a wrong boundary that fires on hits 1..6
+  // (and would also total 6) is caught — the 5/50 boundary is the substance here.
+  const diagSink: string[] = [];
+  const warn = (m: string) => {
+    diagSink.push(m);
+  };
+  const firedAt: number[] = [];
+  for (let i = 0; i < 55; i++) {
+    const msgs: CoreMessage[] = [
+      msg("a1", "x".repeat(30), "assistant"),
+      msg("a2", "y".repeat(30), "assistant"),
+      msg("a3", "z".repeat(30), "assistant"),
+    ];
+    const st = assignAll(msgs);
+    const before = diagSink.length;
+    new TurnStrategy().propose({
+      view: { messages: msgs, blocks: [] },
+      state: st,
+      config: config({ turnAligned: true }),
+      countTokens: defaultCountTokens,
+      warn,
+    });
+    if (diagSink.length > before) firedAt.push(i);
+  }
+  assert.deepEqual(
+    firedAt,
+    [0, 1, 2, 3, 4, 49],
+    "budget must fire at hits 1..5 and hit 50 (0-based call idx 0..4,49), got " +
+      JSON.stringify(firedAt),
+  );
+});
+
+test("TurnStrategy: empty-anchor diagnostic budget is per-sink, not shared (#8016)", () => {
+  // The budget counter is keyed by sink (WeakMap) precisely so two cores in one
+  // process do not share — and starve each other's — budget (the #8016 regression:
+  // a module-global counter made a busy core exhaust the budget and silence a
+  // sibling core). Two INDEPENDENT sinks each run 55 calls; each must get its own
+  // full budget of 6. A shared/global counter would starve the second sink.
+  const runOnce = (): number => {
+    const sink: string[] = [];
+    const warn = (m: string) => {
+      sink.push(m);
+    };
+    for (let i = 0; i < 55; i++) {
+      const msgs: CoreMessage[] = [
+        msg("a1", "x".repeat(30), "assistant"),
+        msg("a2", "y".repeat(30), "assistant"),
+        msg("a3", "z".repeat(30), "assistant"),
+      ];
+      const st = assignAll(msgs);
+      new TurnStrategy().propose({
+        view: { messages: msgs, blocks: [] },
+        state: st,
+        config: config({ turnAligned: true }),
+        countTokens: defaultCountTokens,
+        warn,
+      });
+    }
+    return sink.filter((w) => w.includes("no visible turn anchor")).length;
+  };
+  const a = runOnce();
+  const b = runOnce();
+  assert.equal(a, 6, "first sink must get its own full budget, got " + a);
+  assert.equal(b, 6, "second sink must NOT be starved by the first, got " + b);
+});
+
+test("TurnStrategy: empty-anchor diagnostic does NOT fire when a turn anchor is visible", () => {
+  // fiveTurns() has user messages (anchors) -> the normal turn path runs, so the
+  // empty-anchor diagnostic must stay silent (no false positives on healthy views).
+  const messages = fiveTurns();
+  const state = assignAll(messages);
+  const warnings: string[] = [];
+  new TurnStrategy().propose({
+    view: { messages, blocks: [] },
+    state,
+    config: config({ turnAligned: true }),
+    countTokens: defaultCountTokens,
+    warn: (m: string) => {
+      warnings.push(m);
+    },
+  });
+  assert.ok(
+    !warnings.some((w) => w.includes("no visible turn anchor")),
+    "anchored view must not emit the no-anchor diagnostic, got " +
+      JSON.stringify(warnings),
+  );
+});
