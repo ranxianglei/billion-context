@@ -44,9 +44,9 @@ export type Num = Arith;
 type Str = Seq;
 
 export type SymVal =
-  | { kind: "num"; t: Num; undefUnder?: Bool<"main"> }
-  | { kind: "bool"; t: Bool<"main">; undefUnder?: Bool<"main"> }
-  | { kind: "str"; t: Str; undefUnder?: Bool<"main"> }
+  | { kind: "num"; t: Num; undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> }
+  | { kind: "bool"; t: Bool<"main">; undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> }
+  | { kind: "str"; t: Str; undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> }
   // nullUnder: set on obj/arr values that came out of a STRICT branch merge
   // with null/undefined on the other arm — the value is the obj/arr only
   // when nullUnder is FALSE (JS truthiness/field-access must respect it).
@@ -203,20 +203,27 @@ function constBool(t: Bool<"main"> | null | undefined): boolean | null {
 
 
 function truthy(ctx: Z3, v: SymVal): Bool<"main"> | null {
-  // undefUnder: a scalar that is `return undefined` on some path is falsy
-  // on that path — the guard condition must survive truthiness reads.
-  const uuNum = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
-  if (uuNum) {
-    const core = truthyCore(ctx, v);
-    if (core === null) return null;
-    const tc = boolConst.get(uuNum);
-    const uuOk = tc === undefined ? uuNum.not() : bool(ctx, !tc);
-    // inline and-fold (module scope has no andFold)
-    const okC = boolConst.get(uuOk), coreC = boolConst.get(core);
-    if (okC === true) return core;
-    if (okC === false || coreC === false) return bool(ctx, false);
-    if (coreC === true) return uuOk;
-    return uuOk.and(core);
+  // undefUnder/nullUnder: a scalar that is `return undefined` / null on some
+  // path is falsy on that path — the guard condition must survive truthiness
+  // reads (#10126).
+  const tags: Array<Bool<"main"> | undefined> = (v.kind === "num" || v.kind === "str" || v.kind === "bool")
+    ? [(v as { undefUnder?: Bool<"main"> }).undefUnder, (v as { nullUnder?: Bool<"main"> }).nullUnder]
+    : [];
+  if (tags.some((t) => t !== undefined)) {
+    let out = truthyCore(ctx, v);
+    if (out === null) return null;
+    for (const tag of tags) {
+      if (tag === undefined) continue;
+      const tc = boolConst.get(tag);
+      const ok = tc === undefined ? tag.not() : bool(ctx, !tc);
+      // inline and-fold (module scope has no andFold)
+      const okC = boolConst.get(ok), outC = boolConst.get(out);
+      if (okC === true) continue;
+      if (okC === false || outC === false) return bool(ctx, false);
+      if (outC === true) out = ok;
+      else out = ok.and(out);
+    }
+    return out;
   }
   return truthyCore(ctx, v);
 }
@@ -664,6 +671,34 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     return mergeVal(cond, a, b);
   };
 
+  // #10231: scalar-vs-scalar merges must PRESERVE undefUnder/nullUnder
+  // presence tags — multi-slot fans (array symbolic index / object dynamic
+  // key) chain iteStrict/iteVal layers, and dropping the tag on the second
+  // layer turned `a[i] === undefined`, `??` and truthiness into wrong
+  // constants. Each arm's tag is gated by its own liveness condition (exact
+  // ite semantics, not an ungated or-chain: an ungated union polluted
+  // downstream guards with write-path conditions, #3805).
+  const mergeScalarTags = (
+    cond: Bool<"main">,
+    a: SymVal,
+    b: SymVal,
+  ): { nullUnder?: Bool<"main">; undefUnder?: Bool<"main"> } => {
+    const mergeTag = (
+      ta: Bool<"main"> | undefined,
+      tb: Bool<"main"> | undefined,
+    ): Bool<"main"> | undefined => {
+      if (!ta && !tb) return undefined;
+      const at = ta ? andFold(cond, ta) : undefined;
+      const bt = tb ? andFold(notFold(cond), tb) : undefined;
+      const tag = orFold(at, bt);
+      return tag === undefined || constBool(tag) === false ? undefined : tag;
+    };
+    return {
+      nullUnder: mergeTag((a as { nullUnder?: Bool<"main"> }).nullUnder, (b as { nullUnder?: Bool<"main"> }).nullUnder),
+      undefUnder: mergeTag((a as { undefUnder?: Bool<"main"> }).undefUnder, (b as { undefUnder?: Bool<"main"> }).undefUnder),
+    };
+  };
+
   const mergeVal = (cond: Bool<"main">, a: SymVal, b: SymVal): SymVal => {
     // Identity merge: the same SymVal on both arms is the same value under
     // both paths — returning it PRESERVES object identity across
@@ -705,42 +740,36 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       case "num": {
         const bb = b as Extract<SymVal, { kind: "num" }>;
         const ac = numC(a.t), bc = numC(bb.t);
-        const au = (a as { undefUnder?: Bool<"main"> }).undefUnder, bu = (bb as { undefUnder?: Bool<"main"> }).undefUnder;
-        // the maybe-undefined tag must SURVIVE value-vs-value merges: the
-        // miss arm of a fan chain carries undefUnder, and merging it with
-        // the next slot's real value dropped the tag — `map.get(k) ===
-        // undefined` then folded to const-false and the PHANTOM hit value
-        // leaked through every subsequent comparison.
-        // Tagged maybe-undefined scalars merging value-vs-value: the tag
-        // must NOT be re-attached as a plain or-chain here. Empirically this
-        // polluted downstream guards with write-path conditions (the #3805
-        // render guard folded to write-guard soup). The fan/get sites attach
-        // exact nullness themselves (acc-chain); tagged-eq consults it.
-        if (au === undefined && bu === undefined) {
-          if (ac !== undefined && ac === bc) return a; // same constant: no ITE
-          return { kind: "num", t: ctx.If(cond, a.t, bb.t) };
-        }
-        return { kind: "num", t: ctx.If(cond, a.t, bb.t) };
+        const tags = mergeScalarTags(cond, a, bb);
+        if (tags.undefUnder === undefined && tags.nullUnder === undefined && ac !== undefined && ac === bc) return a; // same constant: no ITE
+        const out: Record<string, unknown> = { kind: "num", t: ctx.If(cond, a.t, bb.t) };
+        if (tags.undefUnder !== undefined) out.undefUnder = tags.undefUnder;
+        if (tags.nullUnder !== undefined) out.nullUnder = tags.nullUnder;
+        return out as unknown as SymVal;
       }
       case "bool": {
         const bb = b as Extract<SymVal, { kind: "bool" }>;
-        const auB = (a as { undefUnder?: Bool<"main"> }).undefUnder, buB = (bb as { undefUnder?: Bool<"main"> }).undefUnder;
-        if (auB === undefined && buB === undefined) {
+        const tags = mergeScalarTags(cond, a, bb);
+        if (tags.undefUnder === undefined && tags.nullUnder === undefined) {
           const ac = boolConst.get(a.t), bc = boolConst.get(bb.t);
           if (ac !== undefined && ac === bc) return a;
-          return { kind: "bool", t: ctx.If(cond, a.t, bb.t) };
         }
-        return { kind: "bool", t: ctx.If(cond, a.t, bb.t) };
+        const out: Record<string, unknown> = { kind: "bool", t: ctx.If(cond, a.t, bb.t) };
+        if (tags.undefUnder !== undefined) out.undefUnder = tags.undefUnder;
+        if (tags.nullUnder !== undefined) out.nullUnder = tags.nullUnder;
+        return out as unknown as SymVal;
       }
       case "str": {
         const bb = b as Extract<SymVal, { kind: "str" }>;
-        const auS = (a as { undefUnder?: Bool<"main"> }).undefUnder, buS = (bb as { undefUnder?: Bool<"main"> }).undefUnder;
-        if (auS === undefined && buS === undefined) {
+        const tags = mergeScalarTags(cond, a, bb);
+        if (tags.undefUnder === undefined && tags.nullUnder === undefined) {
           const ac = strConst.get(a.t), bc = strConst.get(bb.t);
           if (ac !== undefined && ac === bc) return a;
-          return { kind: "str", t: ctx.If(cond, a.t, bb.t) };
         }
-        return { kind: "str", t: ctx.If(cond, a.t, bb.t) };
+        const out: Record<string, unknown> = { kind: "str", t: ctx.If(cond, a.t, bb.t) };
+        if (tags.undefUnder !== undefined) out.undefUnder = tags.undefUnder;
+        if (tags.nullUnder !== undefined) out.nullUnder = tags.nullUnder;
+        return out as unknown as SymVal;
       }
       case "null": case "undef": return a;
       case "fn": return a; // closures are immutable; identical node survives
@@ -914,39 +943,104 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     return mergeVal(cond, a, b);
   };
 
+  /** JS && / || value semantics: the selected operand's VALUE (not a
+   *  boolean coercion) is returned; incompatible kinds are unrepresentable
+   *  in the single-kind SymVal model and degrade loudly. In boolean context
+   *  only truthiness is observable, so fold truthy(a) op truthy(b). */
+  const logicalCtx: { at: ts.Node; st: RunState }[] = [];
+  const withLogicalCtx = <T>(at: ts.Node, st: RunState, fn: () => T): T => {
+    logicalCtx.push({ at, st });
+    try { return fn(); } finally { logicalCtx.pop(); }
+  };
+  const requireLogicalCtx = (): { at: ts.Node; st: RunState } => {
+    const c = logicalCtx[logicalCtx.length - 1];
+    if (!c) throw new Error("logical &&/|| evaluated outside evalExpr binary context");
+    return c;
+  };
+  const isBooleanContext = (node: ts.Node): boolean => {
+    let cur: ts.Node = node;
+    for (;;) {
+      const p = cur.parent;
+      if (!p) return false;
+      if (ts.isParenthesizedExpression(p) && p.expression === cur) { cur = p; continue; }
+      if (ts.isIfStatement(p) && p.expression === cur) return true;
+      if ((ts.isWhileStatement(p) || ts.isDoStatement(p)) && p.expression === cur) return true;
+      if (ts.isForStatement(p) && p.condition === cur) return true;
+      if (ts.isConditionalExpression(p) && p.condition === cur) return true;
+      if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
+      if (ts.isBinaryExpression(p)
+        && (p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken || p.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+        && (p.left === cur || p.right === cur)) { cur = p; continue; }
+      return false;
+    }
+  };
+  const logicalSelect = (cond: Bool<"main">, keep: SymVal, alt: SymVal, st: RunState, at: ts.Node, op: string): SymVal => {
+    if (keep.kind === "any" || alt.kind === "any") return { kind: "any" };
+    if (keep.kind !== alt.kind) {
+      degrade(st, at, `${op} across incompatible operand kinds (${keep.kind}/${alt.kind})`);
+      return { kind: "any" };
+    }
+    return iteVal(cond, keep, alt);
+  };
+
   /** JS ?: on symbolic values. */
   const jsOr = (a: SymVal, b: () => SymVal): SymVal => {
+    const { at, st } = requireLogicalCtx();
+    const boolCtx = isBooleanContext(at);
     const t = truthy(ctx, a);
-    if (t === null) return { kind: "any" };
+    if (t === null) { degrade(st, at, "|| on unknown truthiness"); return { kind: "any" }; }
     // JS || short-circuits: provably-true left → a (right never evaluated).
     const tf = constBool(t);
-    if (tf === true) return a.kind === "bool" ? { kind: "bool", t } : a;
+    if (boolCtx) {
+      if (tf === true) return { kind: "bool", t };
+      if (tf === false) {
+        const tbv = truthy(ctx, b());
+        return tbv === null ? { kind: "any" } : { kind: "bool", t: tbv };
+      }
+      const tbv = truthy(ctx, b());
+      if (tbv === null) return { kind: "any" };
+      return { kind: "bool", t: orFold(t, tbv) ?? bool(ctx, true) };
+    }
+    if (tf === true) return a;
     if (tf === false) return b();
-    const av = a;
     const bv = b();
-    // (a || b): if a truthy → a else b
-    return iteVal(t, av.kind === "bool" ? { kind: "bool", t: t } : av, bv);
+    // Pure boolean operands: `a || b` is exactly truthy(a) ∨ truthy(b).
+    if (a.kind === "bool" && bv.kind === "bool") {
+      const tbv = truthy(ctx, bv);
+      if (tbv !== null) return { kind: "bool", t: orFold(t, tbv) ?? bool(ctx, true) };
+    }
+    // Value context: JS a || b yields a when a is truthy, else b.
+    return logicalSelect(t, a, bv, st, at, "||");
   };
   const jsAnd = (a: SymVal, b: () => SymVal): SymVal => {
+    const { at, st } = requireLogicalCtx();
+    const boolCtx = isBooleanContext(at);
     const t = truthy(ctx, a);
-    if (t === null) return { kind: "any" };
+    if (t === null) { degrade(st, at, "&& on unknown truthiness"); return { kind: "any" }; }
     // JS && short-circuits: a provably-false left operand must NOT evaluate
     // the right (the whole reason dead guards like Array.isArray(x) && x.some(...)
     // stay translatable without touching the right side's degradations).
-    const tf = t === null ? null : constBool(t);
-    if (tf === false) return a.kind === "bool" ? a : iteVal(t as never, a, a);
+    const tf = constBool(t);
+    if (boolCtx) {
+      if (tf === false) return { kind: "bool", t };
+      if (tf === true) {
+        const tbv = truthy(ctx, b());
+        return tbv === null ? { kind: "any" } : { kind: "bool", t: tbv };
+      }
+      const tbv = truthy(ctx, b());
+      if (tbv === null) return { kind: "any" };
+      return { kind: "bool", t: andFold(t, tbv) ?? bool(ctx, false) };
+    }
+    if (tf === false) return a;
     if (tf === true) return b();
-    if (t !== null) {
-      const bb = b();
-      // Prefer exact truthiness when both sides coerce: `(a && b)` in a
-      // boolean context is `truthy(a) ∧ truthy(b)`. Operand-identity
-      // (`a && b` evaluating to `a` when falsy) is only observable via
-      // value-equality/aliasing patterns absent from the guarded subset.
+    const bb = b();
+    // Pure boolean operands: `a && b` is exactly truthy(a) ∧ truthy(b).
+    if (a.kind === "bool" && bb.kind === "bool") {
       const tbv = truthy(ctx, bb);
       if (tbv !== null) return { kind: "bool", t: andFold(t, tbv) ?? bool(ctx, false) };
-      return iteVal(t, bb, a.kind === "bool" ? { kind: "bool", t: t } : a);
     }
-    return iteVal(t, b(), a.kind === "bool" ? { kind: "bool", t: t } : a);
+    // Value context: JS a && b yields a when a is falsy, else b.
+    return logicalSelect(t, bb, a, st, at, "&&");
   };
 
   const evalBinary = (expr: ts.BinaryExpression, frame: Frame, st: RunState, depth: number): SymVal => {
@@ -974,15 +1068,64 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       return jsOr(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
     }
     if (expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
-      return jsNullish(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth));
+      return jsNullish(evalExpr(expr.left, frame, st, depth), () => evalExpr(expr.right, frame, st, depth), expr, st);
     }
     const l = evalExpr(expr.left, frame, st, depth);
     const r = evalExpr(expr.right, frame, st, depth);
     return applyBinop(expr.operatorToken.kind, l, r, expr, st);
   };
 
-  const jsNullish = (a: SymVal, b: () => SymVal): SymVal =>
-    iteVal(a.kind === "null" || a.kind === "undef" ? bool(ctx, true) : bool(ctx, false), b(), a);
+  const absenceOf = (v: SymVal): Bool<"main"> | undefined => {
+    const uu = (v as { undefUnder?: Bool<"main"> }).undefUnder;
+    const nn = (v as { nullUnder?: Bool<"main"> }).nullUnder;
+    if (!uu && !nn) return undefined;
+    return orFold(uu ?? null, nn ?? null);
+  };
+
+  const stripAbsence = (v: SymVal): SymVal => {
+    switch (v.kind) {
+      case "num": return { kind: "num", t: v.t };
+      case "bool": return { kind: "bool", t: v.t };
+      case "str": return { kind: "str", t: v.t };
+      case "obj": return { kind: "obj", fields: v.fields, ...(v.symFields ? { symFields: v.symFields } : {}), ...(v.presence ? { presence: v.presence } : {}) };
+      case "arr": return { kind: "arr", elems: v.elems, len: v.len, ...(v.aliasEntries ? { aliasEntries: v.aliasEntries } : {}) };
+      default: return v;
+    }
+  };
+
+  const jsNullish = (a: SymVal, b: () => SymVal, at: ts.Node, st: RunState): SymVal => {
+    if (a.kind === "null" || a.kind === "undef") return b();
+    if (a.kind === "any") {
+      degrade(st, at, "?? on degraded value");
+      return { kind: "any" };
+    }
+    const missing = absenceOf(a);
+    if (!missing) return a;
+    const mc = constBool(missing);
+    if (mc === true) return b();
+    if (mc === false) return a;
+    const bv = b();
+    if (bv.kind === "any") return { kind: "any" };
+    if (bv.kind === "null" || bv.kind === "undef") {
+      const base = stripAbsence(a);
+      if (base.kind === "obj" || base.kind === "arr") {
+        return bv.kind === "null" ? { ...base, nullUnder: missing } : { ...base, undefUnder: missing };
+      }
+      if (base.kind === "num" || base.kind === "bool" || base.kind === "str") {
+        return (bv.kind === "null"
+          ? { ...base, nullUnder: missing }
+          : { ...base, undefUnder: missing }) as SymVal;
+      }
+      return base;
+    }
+    const bUu = (bv as { undefUnder?: Bool<"main"> }).undefUnder;
+    const bNn = (bv as { nullUnder?: Bool<"main"> }).nullUnder;
+    const merged = mergeVal(missing, stripAbsence(bv), stripAbsence(a));
+    if (merged.kind === "any") return merged;
+    const outUu = bUu ? andFold(missing, bUu) : undefined;
+    const outNn = bNn ? andFold(missing, bNn) : undefined;
+    return { ...merged, ...(outUu ? { undefUnder: outUu } : {}), ...(outNn ? { nullUnder: outNn } : {}) } as SymVal;
+  };
 
   /* ---------------- statements ---------------- */
 
@@ -1631,7 +1774,7 @@ const mergeBranch = (
       if (expr.operator === ts.SyntaxKind.PlusToken) return evalExpr(expr.operand, frame, st, depth);
       bad(expr, `prefix ${ts.SyntaxKind[expr.operator]}`);
     }
-    if (ts.isBinaryExpression(expr)) return evalBinary(expr, frame, st, depth);
+    if (ts.isBinaryExpression(expr)) return withLogicalCtx(expr, st, () => evalBinary(expr, frame, st, depth));
     if (ts.isConditionalExpression(expr)) {
       const c = truthy(ctx, evalExpr(expr.condition, frame, st, depth));
       if (!c) { degrade(st, expr, "ternary condition degraded"); return { kind: "any" }; }
