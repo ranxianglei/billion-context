@@ -2534,22 +2534,22 @@ const mergeBranch = (
       };
       // named function references as callbacks (filter(isSuspectedEvent)):
     // resolve Identifier -> fn SymVal (frame binding or module fn decl)
-    const cbNode = (cb: ts.Expression | undefined): ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration | null => {
+    const cbTarget = (cb: ts.Expression | undefined): { node: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration; env?: Frame } | null => {
       if (!cb) return null;
-      if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) return cb;
+      if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) return { node: cb };
       if (ts.isIdentifier(cb)) {
         const fv = frame.vars.get(cb.text);
-        if (fv && fv.kind === "fn") return fv.node;
+        if (fv && fv.kind === "fn") return { node: fv.node, env: fv.env };
         const mi2 = curInfo();
         const md = mi2.functions.get(cb.text) ?? info.functions.get(cb.text);
-        if (md && md.body) return md;
+        if (md && md.body) return { node: md };
       }
       return null;
     };
     const callCb = (cb: ts.Expression | undefined, args: SymVal[]): SymVal | null => {
-      const node = cbNode(cb);
-      if (!node) return null;
-      return invokeCallback(node, args, st, depth);
+      const t = cbTarget(cb);
+      if (!t) return null;
+      return invokeCallback(t.node, args, st, depth, t.env, frame);
     };
     // ---- namespace objects ----
     if (isObj(recv) && m === "call" ) { degrade(st, at, "fn.call"); return { kind: "any" }; }
@@ -2871,22 +2871,24 @@ const mergeBranch = (
         }
         case "map": {
           const cb = at.arguments[0];
-          if (!cbNode(cb)) { degrade(st, at, "map without function literal"); return { kind: "any" }; }
+          const cbT = cbTarget(cb);
+          if (!cbT) { degrade(st, at, "map without function literal"); return { kind: "any" }; }
           const elems = recv.elems.map((e, k) => {
             const guarded = iteVal(recv.len.gt(num(ctx, k)), e, { kind: "undef" });
-            const r = invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
+            const r = invokeCallback(cbT.node, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth, cbT.env, frame);
             return r;
           });
           return { kind: "arr", elems, len: recv.len };
         }
         case "filter": {
           const cb = at.arguments[0];
-          if (!cbNode(cb)) { degrade(st, at, "filter without function literal"); return { kind: "any" }; }
+          const cbT = cbTarget(cb);
+          if (!cbT) { degrade(st, at, "filter without function literal"); return { kind: "any" }; }
           // Unrolled two-pass: keep-slot[j] via counting.
           const keep: Bool<"main">[] = recv.elems.map((e, k) => {
             const g = recv.len.gt(num(ctx, k));
             const guarded = iteVal(g, e, { kind: "undef" });
-            const r = invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
+            const r = invokeCallback(cbT.node, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth, cbT.env, frame);
             const t = truthy(ctx, r);
             if (!t) return g.not(); // out-of-length slots never keep
             return g.and(t);
@@ -2913,7 +2915,7 @@ const mergeBranch = (
           for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
             const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
+            const r = truthy(ctx, invokeCallback(cb, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth, undefined, frame));
             if (!r) { degrade(st, at, `${m} callback degraded`); return { kind: "any" }; }
             const effective = g.and(r);
             acc = m === "every" ? acc.and(effective) : acc.or(effective);
@@ -2927,12 +2929,13 @@ const mergeBranch = (
         }
         case "find": {
           const cb = at.arguments[0];
-          if (!cbNode(cb)) { degrade(st, at, "find without function literal"); return { kind: "any" }; }
+          const cbT = cbTarget(cb);
+          if (!cbT) { degrade(st, at, "find without function literal"); return { kind: "any" }; }
           let acc: SymVal = { kind: "undef" };
           for (let k = recv.elems.length - 1; k >= 0; k--) {
             const g = recv.len.gt(num(ctx, k));
             const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
+            const r = truthy(ctx, invokeCallback(cbT.node, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth, cbT.env, frame));
             if (!r) { degrade(st, at, "find callback degraded"); return { kind: "any" }; }
             acc = iteVal(g.and(r), recv.elems[k], acc);
           }
@@ -2940,12 +2943,13 @@ const mergeBranch = (
         }
         case "findIndex": {
           const cb = at.arguments[0];
-          if (!cbNode(cb)) { degrade(st, at, "findIndex without function literal"); return { kind: "any" }; }
+          const cbT = cbTarget(cb);
+          if (!cbT) { degrade(st, at, "findIndex without function literal"); return { kind: "any" }; }
           let acc: Num = num(ctx, -1);
           for (let k = recv.elems.length - 1; k >= 0; k--) {
             const g = recv.len.gt(num(ctx, k));
             const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            const r = truthy(ctx, invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth));
+            const r = truthy(ctx, invokeCallback(cbT.node, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth, cbT.env, frame));
             if (!r) { degrade(st, at, "findIndex callback degraded"); return { kind: "any" }; }
             acc = ctx.If(g.and(r), num(ctx, k), acc);
           }
@@ -2975,7 +2979,7 @@ const mergeBranch = (
                 rank = rank.add(ctx.If(realJ.and(bool(ctx, j < i)), num(ctx, 1), num(ctx, 0)) as Num);
                 continue;
               }
-              const r = invokeCallback(cbFn.node, [recv.elems[i]!, recv.elems[j]!], st, depth, cbFn.env);
+              const r = invokeCallback(cbFn.node, [recv.elems[i]!, recv.elems[j]!], st, depth, cbFn.env, frame);
               if (!isNum(r)) { degrade(st, at, "sort comparator non-numeric"); return { kind: "any" }; }
               const less = r.t.lt(num(ctx, 0)).and(realJ);
               const tie = r.t.eq(num(ctx, 0)).and(realJ).and(bool(ctx, j < i));
@@ -2996,11 +3000,12 @@ const mergeBranch = (
         }
         case "forEach": {
           const cb = at.arguments[0];
-          if (!cbNode(cb)) { degrade(st, at, "forEach without function literal"); return { kind: "any" }; }
+          const cbT = cbTarget(cb);
+          if (!cbT) { degrade(st, at, "forEach without function literal"); return { kind: "any" }; }
           for (let k = 0; k < recv.elems.length; k++) {
             const g = recv.len.gt(num(ctx, k));
             const guarded = iteVal(g, recv.elems[k], { kind: "undef" });
-            invokeCallback(cbNode(cb)!, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth);
+            invokeCallback(cbT.node, [guarded, { kind: "num", t: num(ctx, k) }, recv], st, depth, cbT.env, frame);
           }
           return { kind: "undef" };
         }
@@ -3336,7 +3341,14 @@ const mergeBranch = (
     env?: Frame,
     caller?: Frame,
   ): SymVal => {
-    const inner: Frame = { vars: new Map((env ?? frame).vars) }; // lexical closure
+    const callerFrame = caller ?? frame;
+    const inner: Frame = { vars: new Map((env ?? callerFrame).vars) }; // lexical closure
+    // A branch copy of the declaring scope holds the current path's values:
+    // overlay the call-site frame so the callback reads/writes the branch's
+    // bindings rather than the live top-level frame (#10130).
+    if (env && env.vars !== callerFrame.vars) {
+      for (const [k, v] of callerFrame.vars) if (env.vars.has(k)) inner.vars.set(k, v);
+    }
     // bind parameters (earlier params visible to later default exprs)
     cb.parameters.forEach((prm, pi) => {
       const pv: SymVal | undefined = args[pi] ?? (prm.initializer ? evalExpr(prm.initializer, inner, innerState, depth + 1) : undefined);
@@ -3347,6 +3359,7 @@ const mergeBranch = (
         inner.vars.set(el.name.text, elementAccess(pd, { kind: "num", t: num(ctx, j) }, el, st));
       });
     });
+    const before = new Map(inner.vars);
     const innerState = runState0();
     if (cb.body && ts.isBlock(cb.body)) execStmt(cb.body, inner, innerState, depth + 1);
     else if (cb.body) innerState.ret = evalExpr(cb.body, inner, innerState, depth + 1);
@@ -3374,22 +3387,21 @@ const mergeBranch = (
     // caller = the frame the call site runs in (may be a branch COPY of the
     // declaring frame); without it, closure writes inside `if (...) flush()`
     // land only in the live frame and the branch merge resurrects stale state.
-    const callerFrame = caller ?? frame;
-    const targets = env && env.vars !== callerFrame.vars ? [env.vars, callerFrame.vars] : [env ? env.vars : callerFrame.vars];
     // Only keys the closure body actually MUTATED propagate (inner value
-    // differs from the declaring frame's snapshot). Writing untouched
-    // bindings would push the ENV's stale values into branch copies of the
-    // caller — `...cc(m.id)` as a call ARGUMENT used to clobber
-    // `current` (assigned in the caller's frame) with the top-level `null`
-    // snapshot, degrading current.blocks.push to "method .push on undef".
-    const envSnapshot: Frame["vars"] | null = env ? env.vars : null;
+    // differs from the post-param snapshot). Writing untouched bindings
+    // would push stale values into the caller — `...cc(m.id)` as a call
+    // ARGUMENT used to clobber `current` (assigned in the caller's frame)
+    // with the top-level `null` snapshot, degrading current.blocks.push to
+    // "method .push on undef".
     for (const [k, v] of inner.vars) {
-      // Read the PRE-CALL env value BEFORE any target write: when target0 IS
-      // env.vars itself, its own set(k, v) would make later targets' skip
-      // check see the updated map and skip the caller frame — the caller's
-      // stale copy then wins the next merge and the closure's write is lost.
-      const preEnv = envSnapshot !== null ? envSnapshot.get(k) : undefined;
-      if (envSnapshot !== null && preEnv === v) continue; // untouched by the closure
+      if (!before.has(k) || before.get(k) === v) continue; // new local or untouched
+      // Writes land in the CALL-SITE frame (a branch copy when the call runs
+      // inside if/else, so mergeBranch folds them under the branch condition
+      // — mutating the live declaring frame would corrupt its pre-branch
+      // baseline). The declaring env frame is written only for bindings the
+      // call site does not hold (outer-scope closures).
+      const targets: Map<string, SymVal>[] = [callerFrame.vars];
+      if (env && env.vars !== callerFrame.vars && !callerFrame.vars.has(k)) targets.push(env.vars);
       for (const tv of targets) {
         const old = tv.get(k);
         if (old === undefined || old === v) continue;
