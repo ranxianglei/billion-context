@@ -28,6 +28,7 @@ import {
     type IncrProbeHit,
 } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
+import { DSH_AUTO_REVIEW_SYSTEM_PREFIX, DSH_TITLE_SYSTEM_PREFIX, OPENCODE_TITLE_FRAME_PREFIXES } from "../src/server/side-request.ts";
 import { DSH_COMPACTION_INSTRUCTION_PREFIXES, DSH_CODEX_SHARED_WORDING_INDEX } from "../src/server/dsh-compaction-guard.ts";
 import { egressAppendTurn, egressStateRead } from "../src/storage/egress-state.ts";
 import { recordEgressTurn, type EgressOpLogStore } from "../src/storage/egress-record.ts";
@@ -377,6 +378,139 @@ test("probe: #9758 a responses-wire codex shared wording is NOT declined (#9389)
     const r = probeIncrResend({ gate: baseGate({ protocol: "responses" }), bodyText: body, gateOn: true });
     assert.ok(r !== null && r.hit.bootstrap === true,
         "the responses 0.3.0 wording is byte-identical to codex's compact template -> not decisive (#9389) -> bootstrap arms");
+});
+
+// --- #9844: side requests DECLINE the egress probe ---------------------------
+// With the egress plane on (default), probeIncrResend arms BEFORE handle.ts's
+// side classifiers and hands them a synth whose conversation array is
+// null-marked — every entry-reading clause (dsh title / claude title / mcode
+// one-shot / goose single-shot / opencode title) went blind, so the side body
+// entered the main kernel pipeline and booked its session's egress ledger; the
+// next main turn then 500'd (bootstrap hit against a NON-EMPTY ledger). The
+// probe now runs handle.ts's OWN side ladder (isSideRequestLike) over the
+// scanned element spans and declines a side body (gate miss -> legacy parse ->
+// #388 side passthrough). Plain conversation traffic keeps the #9604 ruling.
+
+const sideShapes = (): Array<[string, Proto, string, Record<string, string>]> => [
+    ["dsh title", "openai", openaiBody([
+        { role: "system", content: DSH_TITLE_SYSTEM_PREFIX + " from the supplied human messages." },
+        { role: "user", content: "fix the flaky test" },
+    ], { max_completion_tokens: 4096, stream: false }), { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv-1" }],
+    ["mcode one-shot", "openai", openaiBody([
+        { role: "user", content: "Suggest a concise follow-up question to the user." },
+    ], { stream: false }), { "x-mavis-session-id": "mc-1" }],
+    ["goose single-shot", "openai", openaiBody([
+        { role: "system", content: "You name conversations. Reply with a short title." },
+        { role: "user", content: "debug the wifi reconnect loop" },
+    ], { stream: false }), { "agent-session-id": "gs-1" }],
+    ["opencode title", "openai", openaiBody([
+        { role: "system", content: "You name conversations. Be concise." },
+        { role: "user", content: OPENCODE_TITLE_FRAME_PREFIXES[0] + "\n\n<message>\nfix the flaky test\n</message>\n\nReply with only the title." },
+    ], { stream: false }), { "user-agent": "opencode/dev/2.3.0/opencode" }],
+    ["claude title", "anthropic", anthropicBody([
+        { role: "user", content: [{ type: "text", text: "\x3csession\x3efix the flaky test\x3c/session\x3e" }] },
+    ], { max_tokens: 4096 }), { "x-claude-code-session-id": "cc-1" }],
+];
+
+test("probe: #9844 a side request shape declines the probe — not a bootstrap", () => {
+    for (const [name, proto, body, headers] of sideShapes()) {
+        assert.equal(probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true, headers }), null,
+            name + " must decline the probe (gate miss -> side passthrough), never arm a bootstrap");
+    }
+    const plain = openaiBody([{ role: "user", content: "hello" }]);
+    assert.equal(probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: plain, gateOn: true,
+        headers: { "x-grok-session-id": "gk-1" } }), null,
+        "grok aux (session id without the turn index) declines via the header clause");
+});
+
+test("probe: #9844 the same shapes WITHOUT the client's lane signal keep the #9604 bootstrap ruling", () => {
+    for (const [name, proto, body] of sideShapes()) {
+        const r = probeIncrResend({ gate: baseGate({ protocol: proto }), bodyText: body, gateOn: true, headers: {} });
+        assert.ok(r !== null && r.hit.bootstrap === true, name + " without its lane signal -> bootstrap arms (#9604 untouched)");
+    }
+    const ocTitle = sideShapes().find(([name]) => name === "opencode title")![2];
+    const rCurl = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: ocTitle, gateOn: true, headers: { "user-agent": "curl/8.5.0" } });
+    assert.ok(rCurl !== null && rCurl.hit.bootstrap === true, "a non-opencode UA is not the opencode lane -> bootstrap arms");
+});
+
+test("probe: #9844 a tool-carrying main turn under the lane header still arms (no false decline)", () => {
+    const gooseMain = openaiBody([
+        { role: "system", content: "You are Goose." },
+        { role: "user", content: "read the manifest" },
+    ], { max_completion_tokens: 8192, stream: false, tools: [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object" } } }] });
+    const rg = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: gooseMain, gateOn: true, headers: { "agent-session-id": "gs-main" } });
+    assert.ok(rg !== null && rg.hit.bootstrap === true, "the #546 tools veto marks a main turn -> probe still arms");
+    const dshMain = openaiBody([
+        { role: "system", content: "MAIN OPERATING SYSTEM" },
+        { role: "user", content: "read the manifest" },
+    ], { max_completion_tokens: 8192, stream: false, tools: [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object" } } }] });
+    const rd = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: dshMain, gateOn: true, headers: { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv-main" } });
+    assert.ok(rd !== null && rd.hit.bootstrap === true, "a dsh main turn (tools, no agent header) is not a one-shot sidecar -> probe arms");
+});
+
+// --- #9844-B: the sticky dsh binding arms the probe's side screen too ---------
+// An UNSTAMPED dsh auto-review / single-shot request (no x-bili-plugin header)
+// on a session already bound to dsh (session.metadata.pluginAgent === "dsh") is
+// a sidecar in handle.ts's LANE phase (sticky leg) — but the probe runs BEFORE
+// the session is resolved, so the probe's side screen only saw the live header
+// and armed a bootstrap; the lane phase then read the synth-null array and went
+// blind too, booking the sidecar into the ledger (next main turn: 500). The
+// probe now takes a lazy sticky-dsh signal and declines these shapes as well.
+// The sticky leg covers review/single-shot ONLY (dsh title stays live-header).
+
+const stickyDshBodies = (): Array<[string, string]> => [
+    ["dsh auto-review", openaiBody([
+        { role: "system", content: DSH_AUTO_REVIEW_SYSTEM_PREFIX + " in this conversation." },
+        { role: "user", content: "pending tool call: bash rm -rf /tmp/x" },
+    ], { stream: false })],
+    ["dsh single-shot", openaiBody([
+        { role: "system", content: "You are dsh prompt-enhance. Rewrite the user prompt." },
+        { role: "user", content: "rewrite this prompt" },
+    ], { max_completion_tokens: 4096, stream: false })],
+];
+
+test("probe: #9844-B an unstamped dsh review/single-shot on a sticky dsh session declines the probe", () => {
+    for (const [name, body] of stickyDshBodies()) {
+        const rSticky = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: body, gateOn: true,
+            headers: { "x-acp-session": "conv-sticky" }, stickyDsh: () => true });
+        assert.equal(rSticky, null, name + " on a sticky dsh session must decline (gate miss -> side passthrough)");
+        const rLive = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: body, gateOn: true,
+            headers: { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv-live" } });
+        assert.equal(rLive, null, name + " under the live dsh header declines (the live leg, unchanged)");
+    }
+});
+
+test("probe: #9844-B the sticky leg needs the sticky binding AND the shape (never a shape-only decline)", () => {
+    for (const [name, body] of stickyDshBodies()) {
+        const rNotSticky = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: body, gateOn: true,
+            headers: { "x-acp-session": "conv-plain" }, stickyDsh: () => false });
+        assert.ok(rNotSticky !== null && rNotSticky.hit.bootstrap === true, name + " on a non-dsh session -> bootstrap arms");
+        const rNoCallback = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: body, gateOn: true, headers: { "x-acp-session": "conv-plain" } });
+        assert.ok(rNoCallback !== null && rNoCallback.hit.bootstrap === true, name + " with no sticky signal -> bootstrap arms");
+    }
+    const dshTitle = openaiBody([
+        { role: "system", content: DSH_TITLE_SYSTEM_PREFIX + " from the supplied human messages." },
+        { role: "user", content: "fix the flaky test" },
+    ], { max_completion_tokens: 4096, stream: false });
+    const rTitle = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: dshTitle, gateOn: true,
+        headers: { "x-acp-session": "conv-sticky" }, stickyDsh: () => true });
+    assert.equal(rTitle, null, "a sticky dsh session also matches the single-shot clause of the lane phase -> declines");
+    const rTitlePlain = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: dshTitle, gateOn: true,
+        headers: { "x-acp-session": "conv-plain" }, stickyDsh: () => false });
+    assert.ok(rTitlePlain !== null && rTitlePlain.hit.bootstrap === true, "without the sticky binding the title shape keeps the #9604 bootstrap ruling");
+    const reviewMain = openaiBody([
+        { role: "system", content: DSH_AUTO_REVIEW_SYSTEM_PREFIX + " in this conversation." },
+        { role: "user", content: "pending tool call" },
+    ], { stream: false, tools: [{ type: "function", function: { name: "read_file", description: "read", parameters: { type: "object" } } }] });
+    const rTools = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: reviewMain, gateOn: true,
+        headers: { "x-acp-session": "conv-sticky" }, stickyDsh: () => true });
+    assert.ok(rTools !== null && rTools.hit.bootstrap === true, "a tool-carrying main turn is vetoed by the tools check -> still arms");
+    let calls = 0;
+    const plain = openaiBody([{ role: "user", content: "hello" }]);
+    const rPlain = probeIncrResend({ gate: baseGate({ protocol: "openai" }), bodyText: plain, gateOn: true,
+        headers: { "x-acp-session": "conv-sticky" }, stickyDsh: () => { calls += 1; return true; } });
+    assert.ok(rPlain !== null && rPlain.hit.bootstrap === true, "a plain conversation body still arms");
+    assert.equal(calls, 0, "the sticky signal is only consulted after the cheap shape screen matches (no per-request session read)");
 });
 
 test("probe: identity is NOT a probe gate — an anchored body arms with no identity at all (#9633 retires #7857)", () => {

@@ -6,6 +6,8 @@ import { type ResolvedImageBilling } from "../image-tokens.js";
 import { ACP_TOOL_NAMES, ABSORB_TOOL_NAME, BLOCK_OP_TOOL_NAMES, RULE_TOOL_NAME } from "acp-kernel";
 import { READ_ORIGINAL_IMAGE_TOOL_NAME } from "../compress-tool.js";
 import { dshCarrierRawMarkers } from "../durable-message-guards.js";
+import { claudeAnthropicPersonaOrderApplies } from "../session-id.js";
+import { detectAcpArtifacts } from "./chain-artifacts.js";
 import { outputBudgetField, readOutputBudget, writeOutputBudget, type OutputBudgetField } from "./budget.js";
 
 // #6752: the output-budget field plumbing lives in budget.ts now (generic wire
@@ -790,6 +792,121 @@ export function isAuxiliarySidecarByHeaders(headers: Record<string, string | str
     // calls). Main-conversation purposes never emit these values, so this is
     // sidecar-specific. (#8982)
     if (isCodebuddyAuxPurpose(headers)) return true;
+    return false;
+}
+
+function sideHeaderValue(headers: Record<string, string | string[] | undefined>, name: string): string | undefined {
+    const v = headers[name];
+    const s = typeof v === "string" ? v : Array.isArray(v) ? v[0] : undefined;
+    const t = s?.trim();
+    return t && t.length > 0 ? t : undefined;
+}
+
+function sideNonEmptyHeader(headers: Record<string, string | string[] | undefined>, name: string): boolean {
+    const v = headers[name];
+    if (typeof v === "string") return v.length > 0;
+    if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
+    return false;
+}
+
+function sideArrayKeyOf(protocol: WireProtocol | null): "messages" | "input" | "contents" {
+    return protocol === "responses" ? "input" : protocol === "google" ? "contents" : "messages";
+}
+
+// #9844: the side-request classification ladder as ONE shared predicate.
+// handle.ts classifies the full parsed body; the egress-incremental resend
+// probe (#9633) arms on a synth whose conversation array is null-marked — every
+// entry-reading clause (dsh title / dsh auto-review / dsh single-shot / claude
+// title / mcode one-shot / goose single-shot / opencode title / leaked-bili
+// artifacts) goes blind on that synth, so the side body armed the probe and
+// entered the main kernel pipeline instead of the #388 side passthrough.
+// Probe callers pass a lazy `withEntries` (materialized from the scanned
+// element spans); the cheap header/tools screen below decides whether the
+// elements are ever decoded at all.
+interface SideRequestLikeSignals {
+    readonly protocol: WireProtocol | null;
+    readonly headers: Record<string, string | string[] | undefined>;
+    /** Top-level body fields; the conversation array may be nulled (probe synth) or the real array. */
+    readonly parsed: unknown;
+    /** Conversation element count; defaults to the conversation array length. */
+    readonly elementCount?: number;
+    /** Returns parsed with the conversation array materialized; defaults to parsed. */
+    readonly withEntries?: () => Record<string, unknown>;
+    readonly rawBody?: Buffer;
+    readonly countTokens?: boolean;
+    readonly responsesCompact?: boolean;
+    /** #9844 B: the lane phase's dsh sticky-binding leg (session.metadata.pluginAgent
+     *  === "dsh") for a request arriving without the live x-bili-plugin header.
+     *  Lazy — called only after a dsh review / single-shot shape already matched
+     *  (the probe runs before session resolution). */
+    readonly stickyDsh?: () => boolean;
+    /** Body system text the probe already decoded (the synth nulls the
+     *  conversation array, so systemCarrierTexts cannot see a messages[0] system). */
+    readonly systemText?: string;
+}
+
+export function isSideRequestLike(s: SideRequestLikeSignals): boolean {
+    const { protocol, headers } = s;
+    if (s.countTokens || s.responsesCompact || protocol === null) return false;
+    const body = s.parsed !== null && typeof s.parsed === "object" && !Array.isArray(s.parsed)
+        ? s.parsed as Record<string, unknown>
+        : {};
+    const pluginAgent = sideHeaderValue(headers, "x-bili-plugin");
+    const sideAgent = pluginAgent !== undefined ? sideHeaderValue(headers, "x-bili-plugin-agent") : undefined;
+    const rawDeclaredPurpose = pluginAgent !== undefined ? sideHeaderValue(headers, "x-bili-plugin-purpose") : undefined;
+    const declaredPurpose = rawDeclaredPurpose === "conversation" ? undefined : rawDeclaredPurpose;
+    const declaredPiMainTurn = rawDeclaredPurpose === "conversation" && pluginAgent === "pi";
+
+    const arrayKey = sideArrayKeyOf(protocol);
+    const rawEntries = body[arrayKey];
+    const elementCount = s.elementCount ?? (Array.isArray(rawEntries) ? rawEntries.length : 0);
+    const cheap: Record<string, unknown> = Array.isArray(rawEntries)
+        ? body
+        : { ...body, [arrayKey]: new Array(elementCount) };
+
+    const grokAuxSidecar = sideNonEmptyHeader(headers, "x-grok-session-id")
+        && !sideNonEmptyHeader(headers, "x-grok-turn-idx");
+    const mcodeLane = sideNonEmptyHeader(headers, "x-mavis-session-id");
+    const gooseLane = sideNonEmptyHeader(headers, "agent-session-id");
+    const codebuddyCompactionSidecar = sideNonEmptyHeader(headers, "x-compaction");
+    const codebuddyAuxSidecar = isCodebuddyAuxPurpose(headers);
+    const zcodeAuxSidecar = isZcodeAuxRequest(headers);
+    const opencodeLane = typeof headers["user-agent"] === "string" && headers["user-agent"].startsWith("opencode/");
+    const claudeLane = claudeAnthropicPersonaOrderApplies(headers);
+
+    if (isSideRequest(cheap, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)) return true;
+    if (mcodeLane && isMcodeTitleRequest(cheap)) return true;
+    if (grokAuxSidecar || codebuddyCompactionSidecar || codebuddyAuxSidecar || zcodeAuxSidecar) return true;
+
+    const toolsPresent = Array.isArray(cheap.tools) && cheap.tools.length > 0;
+    const ccTitleCandidate = sideAgent !== "main" && claudeLane && elementCount === 1;
+    const dshCandidate = pluginAgent === "dsh" && sideAgent !== "main";
+    // #9844 B: mirror of the lane phase's sticky dsh leg — an unstamped review /
+    // single-shot on a sticky dsh session (no title: the lane's title clause is
+    // live-header-only). Cheap shape screen first; stickyDsh() is consulted only
+    // once the full-body shape matched.
+    const stickyDshCandidate = !dshCandidate && sideAgent !== "main" && !toolsPresent
+        && s.stickyDsh !== undefined
+        && (hasSingleShotBudget(cheap)
+            || systemCarrierTexts(cheap).some(isDshAutoReviewPolicy)
+            || (s.systemText !== undefined && isDshAutoReviewPolicy(s.systemText)));
+    const leakedCandidate = pluginAgent !== undefined && sideAgent !== "main"
+        && headers["x-bili-ws-lane"] === undefined
+        && hasLeakedBiliToolsOnly(cheap);
+    const needEntries = ccTitleCandidate || leakedCandidate
+        || (!toolsPresent && (dshCandidate || stickyDshCandidate || mcodeLane || gooseLane || opencodeLane));
+    if (!needEntries) return false;
+    const full = s.withEntries !== undefined ? s.withEntries() : body;
+    if (ccTitleCandidate && isClaudeCodeTitleRequest(protocol, full)) return true;
+    if (dshCandidate && (isDshTitleRequest(full) || isDshAutoReviewRequest(protocol, full)
+        || (hasSingleShotBudget(cheap) && isDshSingleShotSidecar(protocol, full)))) return true;
+    if (stickyDshCandidate && (isDshAutoReviewRequest(protocol, full)
+        || (hasSingleShotBudget(cheap) && isDshSingleShotSidecar(protocol, full)))
+        && s.stickyDsh!()) return true;
+    if (mcodeLane && isMcodeOneShotAuxRequest(protocol, full)) return true;
+    if (gooseLane && isDshSingleShotSidecar(protocol, full)) return true;
+    if (opencodeLane && isOpencodeTitleRequest(protocol, full)) return true;
+    if (leakedCandidate && detectAcpArtifacts(s.rawBody ?? Buffer.alloc(0), full) === null) return true;
     return false;
 }
 

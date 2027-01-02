@@ -72,7 +72,7 @@ import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoMo
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_EGRESS_MESSAGE, NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
-import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isAuxiliarySidecarByHeaders, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
+import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isAuxiliarySidecarByHeaders, isClaudeCodeTitleRequest, isCodebuddyAuxPurpose, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isSideRequestLike, isStructuredOutputCall, isZcodeAuxRequest, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
 import { DSH_COMPACT_HEADER, DSH_COMPACTION_SHAPE_MSGS, DSH_REFUSAL_STORM_LOG_EVERY, detectPassthroughDshCompactionCall, dshCompactionRefusal, dshCompactHeaderDeclared, dshPassthroughGuardStats, isDshCompactionCallDecisive } from "./dsh-compaction-guard.js";
 import { buildDshCompactionForgeBody, renderDshAuthoredCheckpoint } from "./dsh-authored-compaction.js";
 import { artifactSeedHit, detectAcpArtifacts } from "./chain-artifacts.js";
@@ -956,6 +956,17 @@ async function handleRequest(
     // lane prepare so it can decode only the delta tail instead of the whole
     // re-sent conversation. Undefined => legacy full parse.
     let incrHit: IncrProbeHit | undefined;
+    // #9844 B: the lane phase's dsh sticky leg (session.metadata.pluginAgent ===
+    // "dsh") resolves after the probe (getSessionAsync below); hand the probe's
+    // side gate a lazy equivalent. The header-derived conversation id is the
+    // session key for an unstamped review (no persona split without the live dsh
+    // header). Called only after a dsh review / single-shot shape matched.
+    const stickyDshProbe = (): boolean => {
+        const candidate = clientConversationHeader(req.headers) ?? headerValue(req, opts.sessionHeader);
+        if (candidate === undefined || candidate.length === 0) return false;
+        const sess = peekSession(candidate) ?? getStore().loadSync(candidate, { protocol: protocol ?? undefined, upstreamOrigin });
+        return sess !== null && sess.metadata.pluginAgent === "dsh";
+    };
     if (protocol && bodyLen > 0) {
         if (streamed) {
             // #8966 direction 1/4: the streaming arm. scanStreamed ran after
@@ -967,7 +978,7 @@ async function handleRequest(
                     protocol,
                     pfOwned: false,
                     responsesCompact: false,
-                })
+                }, req.headers, stickyDshProbe)
                 : null;
             if (incrResult !== null) {
                 incrHit = incrResult.hit;
@@ -1031,6 +1042,8 @@ async function handleRequest(
                 },
                 bodyText,
                 gateOn: egressPlaneGateOn(),
+                headers: req.headers,
+                stickyDsh: stickyDshProbe,
             });
             if (incrResult !== null) {
                 incrHit = incrResult.hit;
@@ -1855,50 +1868,14 @@ async function handleRequest(
         // CodeBuddy's x-compaction above. Per-value evidence: the
         // isZcodeAuxRequest doc comment in src/server/side-request.ts.
         const zcodeAuxSidecar = isZcodeAuxRequest(req.headers);
-        const sideRequestLike = !countTokens && !responsesCompact && protocol !== null
-            && (isSideRequest(parsed, declaredPiMainTurn ? "main" : sideAgent, declaredPurpose)
-                // #2503: dsh title sidecar — its output budget grew past the
-                // <=200 heuristic on dsh 0.2.1-alpha.2 (preset 64 -> 4096);
-                // recognize it by system text so it keeps the raw key instead
-                // of forking onto a persisted |sub: ghost (#2241 scenario A).
-                 || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
-                     && isDshTitleRequest(parsed))
-                 // #4438: dsh auto-review sidecar (classifyRisk). Live-stamp gate
-                 // like the title clause: an UNSTAMPED review already keys verbatim
-                 // here (dshPersona is false without the header), so this disjunct
-                 // only matters for STAMPED reviews — it keeps them on the raw key
-                 // instead of forking onto a persisted |sub:<fp> lane (#1916 path,
-                 // superseded by the stateless passthrough). The LANE-side clause
-                 // below carries the sticky-binding leg that covers the unstamped
-                 // incident topology.
-                 || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
-                     && isDshAutoReviewRequest(protocol, parsed))
-                 // #5656/#5584: the generic dsh single-shot sidecar — no action
-                 // surface + one-shot body, ANY system text. The per-feature
-                 // pins above stay; this closes the structural hole that let
-                 // every NEW sidecar (prompt-enhance in #5656) claim the raw-key
-                 // anchor before the first main turn and exile the real
-                 // conversation onto a persisted `|sub:<fp>` ghost.
-                 || (pluginAgentHeader(req.headers) === "dsh" && sideAgent !== "main"
-                     && hasSingleShotBudget(parsed)
-                     && isDshSingleShotSidecar(protocol, parsed))
-                 // #5135: the claude code title sidecar stays off the raw-key
-                 // anchor claim and off the kernel pipeline entirely.
-                 || ccTitleSidecar
-                 // #6884: the wire-client auxiliary sidecars (clause evidence
-                 // above) — same raw-key/anchor discipline as ccTitleSidecar:
-                 // verbatim passthrough, kernel state untouched, no |sub: fork.
-                 || grokAuxSidecar
-                 || mcodeTitleSidecar || mcodeOneShotSidecar
-                 || gooseSingleShotSidecar
-                 || codebuddyCompactionSidecar
-                 || codebuddyAuxSidecar
-                 || opencodeTitleSidecar
-                 || zcodeAuxSidecar
-                 || (pluginAgentHeader(req.headers) !== undefined && sideAgent !== "main"
-                     && req.headers["x-bili-ws-lane"] === undefined
-                     && hasLeakedBiliToolsOnly(parsed)
-                     && detectAcpArtifacts(bodyBuffer, parsed) === null));
+        const sideRequestLike = isSideRequestLike({
+            protocol,
+            headers: req.headers,
+            parsed,
+            countTokens,
+            responsesCompact,
+            rawBody: bodyBuffer,
+        });
         // #1916/#1307/#1314: the dsh persona fingerprint — dsh stamps ONE
         // conversation id on every model request of a session, INCLUDING the
         // auto-review classifyRisk() calls (fixed REVIEW_POLICY system + a
@@ -2997,7 +2974,30 @@ async function handleRequest(
         // channel flips, per request (stateless: whitelist changes self-heal).
         // Like the #2155 degrade above it only ever demotes plugin→proxy, so the
         // two signals compose conjunctively below.
-        const subagentFallback = pluginAgent === "pi" ? piSubagentChannelFallback(bodyBuffer, parsed) : { present: false as const };
+        // #9844 A: the probe synth null-marks the conversation array, so the
+        // child marker in a messages[0]/input[] system entry is not a carrier on
+        // it — hand the detector the body system text the probe decoded plus a
+        // lazy conversation materializer (screened on the marker prefix so a
+        // plain pi turn never re-parses the body).
+        const piFallbackExtra = incrHit !== undefined
+            ? {
+                systemText: incrHit.bodySystemText,
+                withConversation: (): Record<string, unknown> | undefined => {
+                    if (bodyText === undefined || !bodyText.includes("\x3cactive_agent name=\"")) return undefined;
+                    if (parsed === null || typeof parsed !== "object") return undefined;
+                    try {
+                        const entries: unknown[] = [];
+                        for (const span of incrHit.elementSpans) {
+                            entries.push(JSON.parse(incrHit.body.sliceText(span.start, span.end)));
+                        }
+                        return { ...(parsed as Record<string, unknown>), [incrHit.arrayKey]: entries };
+                    } catch {
+                        return undefined;
+                    }
+                },
+            }
+            : undefined;
+        const subagentFallback = pluginAgent === "pi" ? piSubagentChannelFallback(bodyBuffer, parsed, piFallbackExtra) : { present: false as const };
         if (subagentFallback.present) {
             if (session.metadata.subagentFallbackNotified !== true) {
                 session.metadata.subagentFallbackNotified = true;

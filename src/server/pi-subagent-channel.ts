@@ -132,17 +132,39 @@ export function exposesBiliInjectableTool(tools: unknown): boolean {
     return exposesInjectableInList(tools, 0);
 }
 
+/** #9844 A: extra carriers for the probe-synth body (its conversation array is
+ *  null-marked, so detectInParsed cannot see a messages[0]/input[] system
+ *  entry). systemText is the body system text the probe already decoded;
+ *  withConversation lazily materializes the entries (called only when the cheap
+ *  carriers found nothing and the tools screen passed). */
+interface PiSubagentFallbackExtra {
+    readonly systemText?: string;
+    readonly withConversation?: () => Record<string, unknown> | undefined;
+}
+
 /** Full gate: pi-subagents child marker present in a system carrier AND the
  *  role allowlist exposes no bili-injectable tool name. Caller additionally
  *  requires pluginAgent==="pi". Reuses the caller's parsed body when available
  *  (no double parse on the hot path). */
-export function piSubagentChannelFallback(bodyBuffer: Buffer, parsed: unknown): PiSubagentChildSignal {
+export function piSubagentChannelFallback(bodyBuffer: Buffer, parsed: unknown, extra?: PiSubagentFallbackExtra): PiSubagentChildSignal {
     let signal: PiSubagentChildSignal;
     let tools: unknown;
     if (typeof parsed === "object" && parsed !== null) {
         const rec = parsed as Record<string, unknown>;
-        signal = detectInParsed(rec);
         tools = rec.tools;
+        // A bili-injectable grant in the allowlist pins the channel to plugin
+        // mode whatever the marker says — screen it before any carrier scan.
+        if (exposesBiliInjectableTool(tools)) return { present: false };
+        signal = detectInParsed(rec);
+        if (!signal.present && extra !== undefined) {
+            if (extra.systemText !== undefined && extra.systemText.length > 0) {
+                signal = signalFromText(extra.systemText);
+            }
+            if (!signal.present && extra.withConversation !== undefined) {
+                const full = extra.withConversation();
+                if (full !== undefined) signal = detectInParsed(full);
+            }
+        }
     } else {
         signal = detectPiSubagentChildSignal(bodyBuffer);
     }

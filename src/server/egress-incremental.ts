@@ -48,7 +48,7 @@ import { responsesToCoreWithToolImages } from "../responses-tool-output.js";
 import type { EgressOpLogStore } from "../storage/egress-record.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { scanMessagesSpans, type FastpathScanResult, type RawSpan } from "./fastpath-scan.js";
-import { isServerToolUtilityCall } from "./side-request.js";
+import { isSideRequestLike, isServerToolUtilityCall } from "./side-request.js";
 import { isDshCompactionCallDecisive, DSH_COMPACTION_MARKER_SNIFFS } from "./dsh-compaction-guard.js";
 import { getStore } from "../persist.js";
 import { log as loggerLog } from "../logger.js";
@@ -698,7 +698,8 @@ function synthFromScan(body: IncrBodySource, view: ProbeScanView, arrayKey: stri
  * legacy full parse + classification serve it through the normal side /
  * compaction channel.
  */
-function isResendProbePassthroughShape(protocol: WireProtocol, view: ProbeScanView, synth: Record<string, unknown>, arrayKey: string, body: IncrBodySource): boolean {
+function isResendProbePassthroughShape(protocol: WireProtocol, view: ProbeScanView, synth: Record<string, unknown>, arrayKey: string, body: IncrBodySource, headers: Record<string, string | string[] | undefined> | undefined, systemText: string | undefined, stickyDsh: (() => boolean) | undefined): boolean {
+    if (headers !== undefined && isResendProbeSideRequest(protocol, view, synth, arrayKey, body, headers, systemText, stickyDsh)) return true;
     // Server-tool utility (web_search / web_fetch, #2500): the detector reads
     // ONLY the conversation LENGTH, so a length-1 placeholder stands in for the
     // synth-null array; view.total is the REAL element count (a multi-message
@@ -725,6 +726,45 @@ function isResendProbePassthroughShape(protocol: WireProtocol, view: ProbeScanVi
         }
     }
     return false;
+}
+
+// #9844: a side request (#388) must never arm the probe. The synth null-marks
+// the conversation array, so handle.ts's side-request classifiers (which read
+// the entries) went blind once the probe armed — the side body then entered the
+// main kernel pipeline and booked its session's egress ledger instead of the
+// verbatim side passthrough. Classify here through the SAME ladder handle.ts
+// uses (isSideRequestLike), materializing the entries from the scanned spans
+// ONLY when the cheap header/tools screen says an entry-reading clause may
+// fire: plain conversation traffic pays nothing, and a side body declines the
+// probe (gate miss → the caller's legacy parse + side classification serve it).
+function isResendProbeSideRequest(
+    protocol: WireProtocol,
+    view: ProbeScanView,
+    synth: Record<string, unknown>,
+    arrayKey: string,
+    body: IncrBodySource,
+    headers: Record<string, string | string[] | undefined>,
+    systemText: string | undefined,
+    stickyDsh: (() => boolean) | undefined,
+): boolean {
+    let materialized: Record<string, unknown> | undefined;
+    const withEntries = (): Record<string, unknown> => {
+        if (materialized === undefined) {
+            const entries: unknown[] = [];
+            for (const span of view.messageSpans) {
+                entries.push(JSON.parse(body.sliceText(span.start, span.end)));
+            }
+            materialized = { ...synth, [arrayKey]: entries };
+        }
+        return materialized;
+    };
+    try {
+        return isSideRequestLike({ protocol, headers, parsed: synth, elementCount: view.total, withEntries, systemText, stickyDsh });
+    } catch {
+        // an undecodable element span is simply not a recognised side shape —
+        // fall through to the untouched probe ruling
+        return false;
+    }
 }
 
 /**
@@ -774,6 +814,11 @@ export function probeFromScan(opts: {
     readonly anchors: readonly AnchorTag[];
     readonly body: IncrBodySource;
     readonly imageProbeHit: boolean;
+    /** Request headers — the probe's side-request gate (#9844) reads them. */
+    readonly headers?: Record<string, string | string[] | undefined>;
+    /** #9844 B: lazy sticky dsh binding (session.metadata.pluginAgent === "dsh") —
+     *  the probe runs before session resolution, so the caller supplies it. */
+    readonly stickyDsh?: () => boolean;
 }): IncrProbeResult | null {
     const { gate, gateOn, view, anchors, body, imageProbeHit } = opts;
     if (!gateOn) return null;
@@ -802,6 +847,17 @@ export function probeFromScan(opts: {
             `incremental resend: probe rejected body for protocol ${gate.protocol} — top-level fields did not synthesize (malformed document); refusing silent full parse (#9633)`,
         );
     }
+
+    // #9758/#9844: passthrough shapes (a side server-tool utility, a dsh
+    // compaction call, a #388 side request) are not conversation resends —
+    // decline them HERE (a gate miss) so the caller's full parse +
+    // classification routes them to the side / compaction lanes instead of
+    // arming the probe. Runs before the anchor ruling so a side body that
+    // echoes history anchors still declines instead of booking a ledger row.
+    // The body system text is decoded up front: the side gate's dsh review
+    // screen needs it (openai's leading system run is not in the synth).
+    const bodySystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
+    if (isResendProbePassthroughShape(gate.protocol, view, synth, arrayKey, body, opts.headers, bodySystemText ?? undefined, opts.stickyDsh)) return null;
 
     // #5527 × #9633: the synth null-marks the conversation array, so the
     // Responses preamble declarations are lifted out of the body here and
@@ -859,14 +915,6 @@ export function probeFromScan(opts: {
         break;
     }
     if (lastAnchor === null) {
-        // #9758: passthrough shapes (a side server-tool utility / a dsh
-        // compaction call) are one-shot requests, not conversation resends —
-        // decline them HERE (a gate miss) so the caller's full parse +
-        // classification routes them to the side / compaction lanes instead of
-        // the bootstrap booking path. Runs before extractBodySystemText so a
-        // side/compaction body whose system is not extractable is not rejected
-        // as #9496 first. Everything else keeps the #9604 / anchor-lost ruling.
-        if (isResendProbePassthroughShape(gate.protocol, view, synth, arrayKey, body)) return null;
         // #9496: ANCHOR-LOST. The body carries no <bili-anchor>, but that alone
         // is NOT "the client stripped it" (issue #9496 requirement 1: a first
         // turn, a context reset, an id-reused fresh session, or a #9359 whole
@@ -1025,7 +1073,6 @@ export function probeFromScan(opts: {
     // stale and double-inject). The body carries an anchor and may be truncated —
     // an undecodable system is a hard rejection, not a legacy fallthrough
     // (#9072-H1, rule 0).
-    const bodySystemText = extractBodySystemText(gate.protocol, body, view.messageSpans, synth);
     if (bodySystemText === null) {
         throw new IncrementalResendError(
             `incremental resend: probe rejected anchored body — body system text not extractable for protocol ${gate.protocol} (anchor rid ${anchorRid}); refusing silent full parse (#9072-H1)`,
@@ -1058,6 +1105,8 @@ export function probeIncrResend(opts: {
     readonly gate: IncrGate;
     readonly bodyText: string;
     readonly gateOn: boolean;
+    readonly headers?: Record<string, string | string[] | undefined>;
+    readonly stickyDsh?: () => boolean;
 }): IncrProbeResult | null {
     const { gate, bodyText, gateOn } = opts;
     if (!gateOn) return null;
@@ -1075,6 +1124,8 @@ export function probeIncrResend(opts: {
         anchors: scanAnchorTags(bodyText),
         body: legacyIncrBodySource(bodyText),
         imageProbeHit: true,
+        headers: opts.headers,
+        stickyDsh: opts.stickyDsh,
     });
 }
 
