@@ -308,11 +308,24 @@ type SlotSpec =
  *  item inside the budget re-stamps the owner's id, and the first fc item
  *  of a call-only entry (no text item preceded it) consumes the asst
  *  candidate itself. */
+/** #9770: optional flags shared across the positional lane walkers. */
+interface WalkOpts {
+    /** Envelope path (#6525): stamp merged multi-part tool_result elements with
+     *  their group-head id (1 per wire element) instead of K flattened ids. */
+    elementAligned?: boolean;
+    /** Permit unconsumed trailing branch candidates after every wire element has
+     *  matched 1:1 (e.g. pi's CacheWarmer replaying the previous turn's exact
+     *  wire after the assistant reply — and any completed toolResults — have
+     *  already landed on the session branch). Default false preserves the strict
+     *  #8098 leftover-entry bail for all forward turns. */
+    allowTrailingBranch?: boolean;
+}
+
 function walkSlots(
     wire: Record<string, unknown>[],
     cands: Candidate[],
     classify: (el: Record<string, unknown>, i: number) => SlotSpec,
-    opts?: { elementAligned?: boolean },
+    opts?: WalkOpts,
 ): string[] | undefined {
     const slots: (string | null)[] = [];
     const srvCounts = new Map<string, number>(); // #IR-CB: disambiguate byte-identical opaque items
@@ -432,7 +445,7 @@ function walkSlots(
     // anthropic wires DO carry the synthesized tool element, so the candidate
     // is consumed positionally and never reaches this check. Only a REAL
     // (non-synthetic) leftover candidate is structural drift.
-    if (p < cands.length && cands.slice(p).some((c) => !c.synthetic)) return undefined;
+    if (!opts?.allowTrailingBranch && p < cands.length && cands.slice(p).some((c) => !c.synthetic)) return undefined;
     return slots as string[];
 }
 
@@ -454,7 +467,8 @@ function isSysdevRole(r: unknown): boolean {
  *  tool_result element with its GROUP HEAD id only (1 per wire element);
  *  the server's wire-groups pin derives the sibling ids (#7439 follow-up).
  *  Default (core-aligned) is the #4491 pin-lane contract — unchanged. */
-export function laneMsgIdsForWire(wire: unknown, branch: unknown, opts?: { elementAligned?: boolean }): string[] | undefined {
+// TEST:issue9770-pi-cache-warm-msgids.test.ts[laneMsgIdsForWire]
+export function laneMsgIdsForWire(wire: unknown, branch: unknown, opts?: WalkOpts): string[] | undefined {
     if (!Array.isArray(wire) || wire.length === 0) return undefined;
     // Anthropic converter (anthropic-messages.js): a thinking block survives
     // when (non-empty thinking) OR (signature) — even a thinking-only entry
@@ -502,7 +516,12 @@ export function lanePinnableContent(content: unknown): boolean {
  *  old fingerprint bails are gone), tool elements consume toolres
  *  candidates, and a mid-body system/developer element (no journal
  *  source) still bails. */
-export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[] | undefined {
+// TEST:issue9770-pi-cache-warm-msgids.test.ts[laneMsgIdsForOpenAiWire]
+export function laneMsgIdsForOpenAiWire(
+    wire: unknown,
+    branch: unknown,
+    opts?: Pick<WalkOpts, "allowTrailingBranch">,
+): string[] | undefined {
     if (!Array.isArray(wire) || wire.length === 0) return undefined;
     // #8098 (T1 review finding 6): a non-object element is a structurally
     // unalignable wire — bail to "no ids this turn" instead of throwing a
@@ -523,7 +542,7 @@ export function laneMsgIdsForOpenAiWire(wire: unknown, branch: unknown): string[
         if (role === "user") return { kind: "norm", cls: "user", k: 1 };
         if (role === "assistant") return { kind: "norm", cls: "asst", k: 1 };
         return { kind: "skip" }; // no journal source for other roles
-    });
+    }, opts);
 }
 
 /* ------------------------------------------------------------------ */
@@ -564,7 +583,12 @@ function isInjectedSystemReminderItem(it: Record<string, unknown>): boolean {
     return wireItemText(it).trimStart().startsWith("<system-reminder>");
 }
 
-export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): string[] | undefined {
+// TEST:issue9770-pi-cache-warm-msgids.test.ts[laneMsgIdsForResponsesWire]
+export function laneMsgIdsForResponsesWire(
+    input: unknown,
+    branch: unknown,
+    opts?: Pick<WalkOpts, "allowTrailingBranch">,
+): string[] | undefined {
     if (!Array.isArray(input) || input.length === 0) return undefined;
     // #8098 (T1 review finding 6): non-object items are structurally
     // unalignable — bail instead of throwing out of the walker.
@@ -643,7 +667,7 @@ export function laneMsgIdsForResponsesWire(input: unknown, branch: unknown): str
         }
         return { kind: "skip" }; // unknown item type → structural drift, bail (unchanged)
     };
-    return walkSlots(items, cands, classify);
+    return walkSlots(items, cands, classify, opts);
 }
 
 /* ------------------------------------------------------------------ */
