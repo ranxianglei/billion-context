@@ -47,11 +47,12 @@ export type SymVal =
   | { kind: "num"; t: Num; undefUnder?: Bool<"main"> }
   | { kind: "bool"; t: Bool<"main">; undefUnder?: Bool<"main"> }
   | { kind: "str"; t: Str; undefUnder?: Bool<"main"> }
-  // nullUnder: set on obj/arr values that came out of a STRICT branch merge
-  // with null/undefined on the other arm — the value is the obj/arr only
-  // when nullUnder is FALSE (JS truthiness/field-access must respect it).
-  | { kind: "arr"; elems: SymVal[]; len: Num; nullUnder?: Bool<"main">; aliasEntries?: { entry: { fields: Map<string, SymVal> }; match: Bool<"main"> }[] }
-  | { kind: "obj"; fields: Map<string, SymVal>; symFields?: Map<Term, { g: Bool<"main">; v: SymVal }>; nullUnder?: Bool<"main">; presence?: Map<string, Bool<"main">> }
+  // nullUnder/undefUnder: set on obj/arr values that came out of a STRICT
+  // branch merge or conditional presence read with null/undefined on the
+  // other arm — the value is the obj/arr only when that tag is FALSE (JS
+  // truthiness, field access, typeof and strict equality must respect both).
+  | { kind: "arr"; elems: SymVal[]; len: Num; nullUnder?: Bool<"main">; undefUnder?: Bool<"main">; aliasEntries?: { entry: { fields: Map<string, SymVal> }; match: Bool<"main"> }[] }
+  | { kind: "obj"; fields: Map<string, SymVal>; symFields?: Map<Term, { g: Bool<"main">; v: SymVal }>; nullUnder?: Bool<"main">; undefUnder?: Bool<"main">; presence?: Map<string, Bool<"main">> }
   | { kind: "fn"; node: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration; env: Frame }
   | { kind: "null" }
   | { kind: "undef" }
@@ -202,6 +203,18 @@ function constBool(t: Bool<"main"> | null | undefined): boolean | null {
 }
 
 
+function combinedAbsence(ctx: Z3, v: SymVal): Bool<"main"> | undefined {
+  const nn = (v as { nullUnder?: Bool<"main"> }).nullUnder;
+  const uu = (v as { undefUnder?: Bool<"main"> }).undefUnder;
+  if (!nn) return uu;
+  if (!uu) return nn;
+  const nc = boolConst.get(nn), uc = boolConst.get(uu);
+  if (nc === false) return uu;
+  if (uc === false) return nn;
+  if (nc === true || uc === true) return bool(ctx, true);
+  return nn.or(uu);
+}
+
 function truthy(ctx: Z3, v: SymVal): Bool<"main"> | null {
   // undefUnder: a scalar that is `return undefined` on some path is falsy
   // on that path — the guard condition must survive truthiness reads.
@@ -236,15 +249,10 @@ function truthyCore(ctx: Z3, v: SymVal): Bool<"main"> | null {
     }
     case "null":
     case "undef": return bool(ctx, false);
-    case "arr": {
-      const tag = (v as { nullUnder?: Bool<"main"> }).nullUnder;
-      if (!tag) return bool(ctx, true); // arrays are truthy
-      const tc = boolConst.get(tag);
-      return tc === undefined ? tag.not() : bool(ctx, !tc);
-    }
+    case "arr":
     case "obj": {
-      const tag = (v as { nullUnder?: Bool<"main"> }).nullUnder;
-      if (!tag) return bool(ctx, true);
+      const tag = combinedAbsence(ctx, v);
+      if (!tag) return bool(ctx, true); // arrays/objects are truthy
       const tc = boolConst.get(tag);
       return tc === undefined ? tag.not() : bool(ctx, !tc);
     }
@@ -633,15 +641,20 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
     const nullish = b.kind === "null" || b.kind === "undef" ? b : a.kind === "null" || a.kind === "undef" ? a : null;
     if (objSide && nullish) {
       const aIsObj = a === objSide;
-      // value is the obj when nullUnder is false:
-      //   mergeValStrict(cond, obj, null) → nullUnder = ¬cond
-      //   mergeValStrict(cond, null, obj) → nullUnder = cond
+      // null and undefined arms keep SEPARATE tags: strict `=== undefined`
+      // consults only the undefined arm, `=== null` only the null arm.
+      // Existing tags are gated by the obj-live arm so chained merges keep
+      // the two tags mutually exclusive.
+      const objLive = aIsObj ? cond : notFold(cond);
       const side = aIsObj ? notFold(cond) : cond;
-      const prev = (objSide as { nullUnder?: Bool<"main"> }).nullUnder;
-      const tag = prev ? orFold(prev, side) : side;
+      const isNullTag = nullish.kind === "null";
+      const prevN = objSide.nullUnder ? andFold(objLive, objSide.nullUnder) : undefined;
+      const prevU = objSide.undefUnder ? andFold(objLive, objSide.undefUnder) : undefined;
+      const nTag = isNullTag ? (prevN ? orFold(prevN, side) : side) : prevN;
+      const uTag = isNullTag ? prevU : (prevU ? orFold(prevU, side) : side);
       return objSide.kind === "obj"
-        ? { kind: "obj", fields: objSide.fields, presence: objSide.presence, nullUnder: tag }
-        : { kind: "arr", elems: objSide.elems, len: objSide.len, nullUnder: tag };
+        ? { kind: "obj", fields: objSide.fields, presence: objSide.presence, ...(nTag ? { nullUnder: nTag } : {}), ...(uTag ? { undefUnder: uTag } : {}) }
+        : { kind: "arr", elems: objSide.elems, len: objSide.len, ...(nTag ? { nullUnder: nTag } : {}), ...(uTag ? { undefUnder: uTag } : {}) };
     }
     // SCALAR-vs-undef/null: TAG instead of drop. `rec[k]` fan reads are
     // ite(match, v, {undef}) — the undefined-ness IS the key-match guard
@@ -654,10 +667,14 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         const scalarIsA = a === scalarSide;
         const side = scalarIsA ? notFold(cond) : cond; // undefined exactly when side
         const isNullTag = nullish.kind === "null";
-        const prev = isNullTag ? (scalarSide as { nullUnder?: Bool<"main"> }).nullUnder : (scalarSide as { undefUnder?: Bool<"main"> }).undefUnder;
-        const tag = prev ? orFold(prev, side) : side;
+        const oN = (scalarSide as { nullUnder?: Bool<"main"> }).nullUnder;
+        const oU = (scalarSide as { undefUnder?: Bool<"main"> }).undefUnder;
+        const otherSide = notFold(side);
+        const nullTag = orFold(isNullTag ? side : undefined, oN ? andFold(otherSide, oN) : undefined);
+        const undefTag = orFold(isNullTag ? undefined : side, oU ? andFold(otherSide, oU) : undefined);
         const base: Record<string, unknown> = { kind: scalarSide.kind, t: scalarSide.t };
-        base[isNullTag ? "nullUnder" : "undefUnder"] = tag;
+        if (nullTag !== undefined) base.nullUnder = nullTag;
+        if (undefTag !== undefined) base.undefUnder = undefTag;
         return base as unknown as SymVal;
       }
     }
@@ -870,6 +887,31 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       case "obj": case "arr": return iteStrict(cond, v, { kind: "null" });
       default: return v;
     }
+  };
+
+  // A field present only under `g` reads as its value when `g` holds and as
+  // `undefined` otherwise. Existing maybe-null/maybe-undefined tags on the
+  // value are only meaningful on the present arm, so they are gated by `g`;
+  // the absent arm contributes an undefined tag. Kinds without tag support
+  // (null/fn) degrade loudly instead of folding to a wrong constant.
+  const applyPresence = (g: Bool<"main">, v: SymVal, at: ts.Node, st: RunState): SymVal => {
+    const gc = constBool(g);
+    if (gc === true) return v;
+    if (gc === false) return { kind: "undef" };
+    if (v.kind === "any" || v.kind === "undef") return v;
+    if (v.kind === "null" || v.kind === "fn") {
+      degrade(st, at, `property presence on ${v.kind} value`);
+      return { kind: "any" };
+    }
+    const absent = notFold(g);
+    const oldU = (v as { undefUnder?: Bool<"main"> }).undefUnder;
+    const oldN = (v as { nullUnder?: Bool<"main"> }).nullUnder;
+    const uTag = orFold(absent, oldU ? andFold(g, oldU) : undefined);
+    const nTag = oldN ? andFold(g, oldN) : undefined;
+    const out: Record<string, unknown> = { ...(v as object) };
+    if (uTag !== undefined && constBool(uTag) !== false) out.undefUnder = uTag; else delete out.undefUnder;
+    if (nTag !== undefined && constBool(nTag) !== false) out.nullUnder = nTag; else delete out.nullUnder;
+    return out as unknown as SymVal;
   };
 
   const neutralFor = (v: SymVal): SymVal => {
@@ -1610,7 +1652,7 @@ const mergeBranch = (
     }
     if (ts.isTypeOfExpression(expr)) {
       const v = evalExpr(expr.expression, frame, st, depth);
-      const uu = (v.kind === "num" || v.kind === "str" || v.kind === "bool") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
+      const uu = (v.kind === "num" || v.kind === "str" || v.kind === "bool" || v.kind === "obj" || v.kind === "arr") ? (v as { undefUnder?: Bool<"main"> }).undefUnder : undefined;
       const base = v.kind === "str" ? "string" : v.kind === "num" ? "number" : v.kind === "bool" ? "boolean"
         : v.kind === "obj" || v.kind === "null" || v.kind === "arr" ? "object"
         : v.kind === "fn" ? "function" : "undefined";
@@ -1883,13 +1925,14 @@ const mergeBranch = (
       return { kind: "any" };
     }
     if (isObj(obj)) {
-      // A merged-away object (nullUnder) must not hand out its surviving
-      // side's fields unconditionally — gate every read by ¬nullUnder.
-      const nu = (obj as { nullUnder?: Bool<"main"> }).nullUnder;
-      if (nu) {
-        const raw = member({ ...obj, nullUnder: undefined } as SymVal, name, at, st);
+      // A merged-away object (nullUnder/undefUnder) must not hand out its
+      // surviving side's fields unconditionally — gate every read by the
+      // absence tag.
+      const absent = combinedAbsence(ctx, obj);
+      if (absent) {
+        const raw = member({ ...obj, nullUnder: undefined, undefUnder: undefined } as SymVal, name, at, st);
         if (raw.kind === "any") return raw;
-        return iteVal(nu.not()!, raw, { kind: "undef" });
+        return applyPresence(notFold(absent), raw, at, st);
       }
       // Map/Set .size (property, not method)
       if (name === "size" && (obj.fields.has("__map_entries") || obj.fields.has("__set_values"))) {
@@ -1897,10 +1940,10 @@ const mergeBranch = (
         if (e && isArr(e)) return { kind: "num", t: e.len };
       }
       const v = obj.fields.get(name);
-      // missing field reads as `undefined` in JS (NOT unknown/any) —
-      // `!!message.toolName` on a field-less message must fold to false,
-      // not poison the condition
-      return v ?? { kind: "undef" };
+      if (v === undefined) return { kind: "undef" };
+      const g = obj.presence?.get(name);
+      if (g !== undefined) return applyPresence(g, v, at, st);
+      return v;
     }
     if (obj.kind === "null" || obj.kind === "undef") return { kind: "undef" };
     return bad(at, `member on ${obj.kind}`);
@@ -1930,7 +1973,10 @@ const mergeBranch = (
       let acc: SymVal = { kind: "undef" };
       const fanLayer = (c: Bool<"main">, v: SymVal, accv: SymVal): SymVal => iteStrict(c, v, accv);
       for (const [key, v] of obj.fields) {
-        acc = fanLayer(strEqF(ctx, idx.t, ctx.String.val(key)), v, acc);
+        const match = strEqF(ctx, idx.t, ctx.String.val(key));
+        const g = obj.presence?.get(key);
+        const guard = g ? (andFold(match, g) ?? bool(ctx, false)) : match;
+        acc = fanLayer(guard, v, acc);
       }
       if (obj.symFields) {
         for (const [kt, e] of obj.symFields) {
@@ -2203,14 +2249,15 @@ const mergeBranch = (
       const taggedSide = scalar ?? objSide;
       const other = taggedSide === l ? r : l;
       if (taggedSide && (other.kind === "undef" || other.kind === "null")) {
-        const uu = (taggedSide as { undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> }).undefUnder
-          ?? (taggedSide as { nullUnder?: Bool<"main"> }).nullUnder;
-        if (uu) {
-          const kindMatch = other.kind === "undef" ? (taggedSide as { undefUnder?: unknown }).undefUnder !== undefined : (taggedSide as { nullUnder?: unknown }).nullUnder !== undefined;
-          if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
-            return { kind: "bool", t: kindMatch ? uu : bool(ctx, false) };
+        const vu = (taggedSide as { undefUnder?: Bool<"main"> }).undefUnder;
+        const vn = (taggedSide as { nullUnder?: Bool<"main"> }).nullUnder;
+        if (vu || vn) {
+          const loose = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+          const eq = (loose ? orFold(vu, vn) : other.kind === "undef" ? vu : vn) ?? bool(ctx, false);
+          if (op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken) {
+            return { kind: "bool", t: eq };
           }
-          return { kind: "bool", t: kindMatch ? notFold(uu) : bool(ctx, true) };
+          return { kind: "bool", t: notFold(eq) };
         }
       }
     }
