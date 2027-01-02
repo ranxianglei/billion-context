@@ -1008,13 +1008,25 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
   const execSeq = (stmts: readonly ts.Statement[], frame: Frame, st: RunState, depth: number): void => {
     for (let i = 0; i < stmts.length; i++) {
       if (process.env.VERIF_SEQ_DEBUG) console.log(`[seq] line=${sf.getLineAndCharacterOfPosition(stmts[i]!.getStart(sf)).line + 1} kind=${ts.SyntaxKind[stmts[i]!.kind]} pr=${st.pendingRets.length} hard=${st.hardRet}`);
+      const prBefore = st.pendingRets.length;
       execStmt(stmts[i]!, frame, st, depth);
       const bc = st.breakCond;
       const cc = st.continueCond;
       const bcT = bc !== null && constBool(bc) !== false;
       const ccT = cc !== null && constBool(cc) !== false;
-      if (bcT || ccT) {
-        const stopCond = (bc && cc ? orFold(bc as Bool<"main">, cc as Bool<"main">) : ((bc ?? cc) as Bool<"main">)) as Bool<"main">;
+      let retStop: Bool<"main"> | null = null;
+      for (let pi = prBefore; pi < st.pendingRets.length; pi++) {
+        const rc = st.pendingRets[pi]!.cond;
+        if (constBool(rc) !== false) retStop = orFold(retStop, rc) ?? null;
+      }
+      if (bcT || ccT || retStop !== null) {
+        // #10193: a conditional return stops the block too — the remaining
+        // statements belong to the not-returned path only.
+        let stopCond: Bool<"main"> | null = null;
+        if (bcT) stopCond = orFold(stopCond, bc) ?? null;
+        if (ccT) stopCond = orFold(stopCond, cc) ?? null;
+        if (retStop !== null) stopCond = orFold(stopCond, retStop) ?? null;
+        if (stopCond === null) break;
         if (process.env.VERIF_SEQ_DEBUG) console.log(`[seq-stop] after line=${sf.getLineAndCharacterOfPosition(stmts[i]!.getStart(sf)).line + 1} stopConst=${constBool(stopCond)} rest=${stmts.length - i - 1} hard=${st.hardRet} thrownTrue=${constBool(st.thrown) === true} bcTerm=${(stopCond as unknown as { c?: unknown }).c ?? (stopCond as unknown as { op?: unknown }).op} ccT=${ccT}`);
         if (i + 1 < stmts.length && constBool(stopCond) !== true) {
           const f2: Frame = { vars: new Map(frame.vars) };
