@@ -775,9 +775,9 @@ function truncateSummaryToLimit(text: string, maxChars: number, minChars: number
     return out.length <= maxChars && out.trim().length >= minChars ? out : null;
 }
 
-// #4740: merge away poison fragments — chunks whose char mass is below
-// the kernel's minCompressRange gate. applyCompression counts msg.text
-// chars and rejects such a range ATOMICALLY, so folding it wastes a whole
+// #4740: merge away poison fragments — chunks whose reclaimable mass is below
+// the kernel's minCompressRange gate. applyCompression counts visible chars +
+// reasoning sidecar (#10284) and rejects a sub-floor range ATOMICALLY, so folding it wastes a whole
 // round (and in the batch lane, one span per range, the range never folds
 // at all). Extend the FOLLOWING chunk to swallow the fragment; a trailing
 // fragment folds into the previous chunk instead. Budget discipline is
@@ -2497,7 +2497,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
         // rounds and misreports "N viable ranges tried"; with them gone the
         // empty-list path below can reach the #330 soft-zone relaxation.
         const viable = viableRanges(turn.nudge?.compressibleRanges ?? []);
-        const aboveMin = viable.filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars);
+        const aboveMin = viable.filter((r) => minChars <= 0 || ((r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4) >= minChars);
         // #2638: spans whose previews returned a structural "no new compressible
         // messages" verdict can never fold through plain refs — the kernel keeps
         // advertising them, so without this filter every round re-walks and
@@ -2577,7 +2577,7 @@ export async function preflightCompress(deps: PreflightDeps, messages: CoreMessa
                         renderTags: "text-only",
                     });
                     // #2638: structural verdicts hold under relax too (coverage-based, zone-independent) — dead mass cannot close the gap either.
-                    const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || (r.chars ?? r.tokens * 4) >= minChars));
+                    const relaxedRanges = filterDeadRanges(deps.session, viableRanges(probe.nudge?.compressibleRanges ?? []).filter((r) => minChars <= 0 || ((r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4) >= minChars));
                     const relaxedPotential = resolvableMass(relaxedRanges);
                     if (imageSavingBound(relaxedRanges, probe.messages) > 0 || calibrateFoldMass(relaxedPotential) * FUTILITY_SLACK >= deficit) {
                         activeConfig = relaxedConfig(deps.config);

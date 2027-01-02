@@ -470,7 +470,7 @@ export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalati
     // cycle) — this early-advertising arm must not re-arm against the same
     // bad reading. Hand-built decisions without the bit keep pre-fix semantics.
     if ((nudge.breakdown?.pressureDeferredNoSample ?? 0) === 1) return false;
-    if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || (r.chars ?? r.tokens * 4) >= minCompressRange)) return false;
+    if (!nudge.compressibleRanges.some((r) => minCompressRange <= 0 || ((r.chars ?? r.tokens * 4) + (r.reasoningTokens ?? 0) * 4) >= minCompressRange)) return false;
     const b = nudge.breakdown;
     const minBenefit = b?.minPressureBenefit;
     return !(typeof minBenefit === "number" && Number.isFinite(minBenefit) && minBenefit > 0 && (b.maxPending ?? 0) < minBenefit);
