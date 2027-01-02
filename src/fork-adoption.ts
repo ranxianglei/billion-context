@@ -213,6 +213,30 @@ function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (leve
     log("info", `[fork-adoption] ${copied ? "copied" : "no rows to copy for"} parent ${parent.id} egress ledger → ${child.id} (fork-to-now)`);
 }
 
+/** #10005: egress r<rid> ids are a per-session number space. A derived child
+ *  only shares the parent's rid space when its egress ledger was forked from
+ *  the parent (copyEgressLedgerForAdoption / egressForkAtOpSeq), which copies
+ *  the parent's block ledger along with the flow. Match a parent block against
+ *  the child's OWN ledger snapshot (id + summary + effective ids) so a raw-id
+ *  collision with an independent derived session cannot adopt it. */
+function egressInheritedBlockIds(parent: Session, child: Session): Set<string> {
+    const ledger = getStore()?.egressOpLogStore();
+    if (!ledger) return new Set();
+    const view = ledger.egressBlockView(child.id);
+    const inherited = new Set<string>();
+    for (const b of parent.state.blocks) {
+        const snap = view.get(b.blockId);
+        if (!snap) continue;
+        if (snap.summaryText !== b.summary) continue;
+        const eff = snap.effectiveMessageIds;
+        if (eff === null || eff === undefined) continue;
+        if (eff.length !== b.effectiveMessageIds.length) continue;
+        if (!eff.every((id, i) => id === b.effectiveMessageIds[i])) continue;
+        inherited.add(b.blockId);
+    }
+    return inherited;
+}
+
 /** Decide which of the parent's blocks survive into the fork. Pure: reads
  *  the parent, returns a plan, mutates nothing.
  *  opts.seedAllRefs (#1486): seed EVERY ref whose raw id is present in the
@@ -224,7 +248,7 @@ function copyEgressLedgerForAdoption(parent: Session, child: Session, log: (leve
 export function planForkAdoption(
     parent: Session,
     incomingIds: Set<string>,
-    opts?: { seedAllRefs?: boolean; includeBlocks?: boolean },
+    opts?: { seedAllRefs?: boolean; includeBlocks?: boolean; allowedBlockIds?: ReadonlySet<string> },
 ): ForkAdoptionPlan {
     const includeBlocks = opts?.includeBlocks ?? true;
     const byId = new Map<string, CompressionBlock>();
@@ -240,6 +264,7 @@ export function planForkAdoption(
             // tier consumption remain inactive, as in kernel syncBlocks.
             if (b.expanded || consumed.has(b.blockId)) continue;
             if (b.effectiveMessageIds.length === 0) continue;
+            if (opts?.allowedBlockIds !== undefined && !opts.allowedBlockIds.has(b.blockId)) continue;
             if (b.effectiveMessageIds.every((id) => incomingIds.has(id))) active.push(b);
             else straddled++;
         }
@@ -723,7 +748,18 @@ export async function reconcileDerivedLineage(
         }
 
         try {
-            const plan = planForkAdoption(parent, incomingIds, { seedAllRefs: true });
+            const egressLinked = parent.metadata?.["egressAuthority"] === true && egressPlaneGateOn();
+            let plan;
+            if (egressLinked) {
+                const inherited = egressInheritedBlockIds(parent, s);
+                if (inherited.size === 0) {
+                    log("info", `[lineage-reconcile] ${s.id}: egress rid space is per-session and child ledger does not carry parent ${parentId}'s blocks; skipping (#10005)`);
+                    continue;
+                }
+                plan = planForkAdoption(parent, incomingIds, { seedAllRefs: true, allowedBlockIds: inherited });
+            } else {
+                plan = planForkAdoption(parent, incomingIds, { seedAllRefs: true });
+            }
             if (plan.adoptedActive === 0) {
                 // Nothing fully present. Do NOT set the marker: in a multi-hop
                 // lineage P→C→G the sweep may not have reached C yet, and a
