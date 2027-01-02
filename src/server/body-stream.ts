@@ -708,6 +708,22 @@ const V_SKIP = 2;
 const V_BLOCKED = 3;
 
 /**
+ * Mid-stream evidence for the CALLER's slide gate (#10119 N1): COMPLETED
+ * top-level field values and COMPLETED conversation elements, read out of the
+ * retained window. `undefined` means "not decoded yet OR absent" — the two are
+ * indistinguishable while the body streams, so a guard MUST treat it as
+ * unprovable and retain the bytes.
+ */
+export interface DiscardSnapshot {
+    /** Completed top-level field value (JSON-decoded), by field name. */
+    field(name: string): { value: unknown } | undefined;
+    /** Completed conversation element, 0-based index into the wire array. */
+    element(index: number): { value: unknown } | undefined;
+    /** Number of COMPLETED conversation elements. */
+    readonly elementCount: number;
+}
+
+/**
  * DiscardController — rolling prefix retention for the streamable codings (#8991).
  *
  * The probe only ever reads: (a) every top-level field value (synth + pck),
@@ -758,8 +774,12 @@ class DiscardController {
     private readonly arrayKey: string;
     private readonly pinLeading: boolean; // openai: bodySystemText reads the leading run
     private readonly serverReplyRole: string; // mirror anchorElementIsServerReply
+    // #10119 N1: the caller's recoverability gate (undefined = no gate, the
+    // pre-#10119 behavior the unit tests pin). See maybeActivate/slide site.
+    private readonly guard: ((snapshot: DiscardSnapshot) => boolean) | undefined;
+    private guardAllowed = false;
 
-    constructor(protocol: WireProtocol) {
+    constructor(protocol: WireProtocol, guard?: (snapshot: DiscardSnapshot) => boolean) {
         this.arrayKey = incrArrayKey(protocol);
         // responses: the `input[].type === "additional_tools"` preamble items sit
         // at the head (before the conversation's first message) and carry the
@@ -771,6 +791,7 @@ class DiscardController {
         // (pasted transcripts, side-request context) must never trigger a
         // discard the probe will reject.
         this.serverReplyRole = protocol === "google" ? "model" : "assistant";
+        this.guard = guard;
     }
 
     get residentBytes(): number {
@@ -886,8 +907,17 @@ class DiscardController {
                 // skipped slide degrades to full retention (safe: the legacy path
                 // still parses); a later server-reply anchor slides normally.
                 if (this.elementIsServerReply(sp)) {
-                    this.maybeActivate();
-                    if (this.activated) this.slide(sp.start, scanner);
+                    // #10119 N1: only drop the prefix when the CALLER can prove
+                    // the request's session is already booked in the egress
+                    // ledger — against an empty ledger the bootstrap path needs
+                    // the whole conversation (the discarded prefix is exactly
+                    // what it would re-book). An unprovable verdict retains
+                    // (bounded-memory degradation, never a 400); the sticky
+                    // `true` keeps a booked session to a single store read.
+                    if (this.guardAllows(scanner)) {
+                        this.maybeActivate();
+                        if (this.activated) this.slide(sp.start, scanner);
+                    }
                 }
             }
             // Still open: elements close in order - retry on a later chunk.
@@ -928,6 +958,40 @@ class DiscardController {
         const rid = Number(m[1]);
         if (rid < 1 || !Number.isSafeInteger(rid)) return V_SKIP;
         return V_TAG;
+    }
+
+    /** The guard verdict for a slide attempt: no guard => allow (pre-#10119);
+     *  an allow is sticky for the whole read (the ledger cannot un-book itself
+     *  mid-body), a deny is re-asked on the next anchor element close. */
+    private guardAllows(scanner: StreamSpanScanner): boolean {
+        if (this.guard === undefined || this.guardAllowed) return true;
+        const snapshot: DiscardSnapshot = {
+            elementCount: scanner.messageSpans.length,
+            field: (name) => this.retainedField(scanner, name),
+            element: (index) => this.retainedElement(scanner, index),
+        };
+        if (this.guard(snapshot)) this.guardAllowed = true;
+        return this.guardAllowed;
+    }
+
+    private retainedField(scanner: StreamSpanScanner, name: string): { value: unknown } | undefined {
+        const span = scanner.fieldSpans.get(name);
+        return span === undefined ? undefined : this.parseRetained(span.start, span.end);
+    }
+
+    private retainedElement(scanner: StreamSpanScanner, index: number): { value: unknown } | undefined {
+        const span = scanner.messageSpans[index];
+        return span === undefined ? undefined : this.parseRetained(span.start, span.end);
+    }
+
+    private parseRetained(start: number, end: number): { value: unknown } | undefined {
+        const raw = this.readRetained(start, Math.max(0, end - start));
+        if (raw === null) return undefined;
+        try {
+            return { value: JSON.parse(raw.toString("utf8")) as unknown };
+        } catch {
+            return undefined;
+        }
     }
 
     private maybeActivate(): void {
@@ -1237,7 +1301,14 @@ export interface StreamedBody {
 export async function streamReadBody(
     protocol: WireProtocol,
     req: IncomingMessage,
-    opts: { decodingSignal: AbortSignal; admission: { observe(bytes: number): void } },
+    opts: {
+        decodingSignal: AbortSignal;
+        admission: { observe(bytes: number): void };
+        /** #10119 N1: recoverability gate for the prefix discard (undefined =
+         *  no gate — retain-then-slide exactly as before). Consulted at every
+         *  slide attempt with mid-stream evidence; `false` retains the bytes. */
+        discardGuard?: (snapshot: DiscardSnapshot) => boolean;
+    },
 ): Promise<StreamedBody> {
     const rawHeader = (headerValue(req, "content-encoding") ?? "").trim().toLowerCase();
     const codings = rawHeader.split(",").map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0 && s !== "identity" && s !== "none");
@@ -1266,7 +1337,7 @@ export async function streamReadBody(
     // advance. Non-streamable codings (deflate/zstd/multi-coding) hand over ONE
     // Buffer at the end — nothing to slide — and keep whole-body retention.
     const ctl = streamable
-        ? new DiscardController(protocol)
+        ? new DiscardController(protocol, opts.discardGuard)
         : null;
 
     // Feed one decompressed chunk to the scanners + wire hash + artifact latch.
