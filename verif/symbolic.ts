@@ -3058,6 +3058,17 @@ const mergeBranch = (
           const a0 = isStr(args[0]) ? args[0].t : null;
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
+          if (args.length >= 2) {
+            const pos = strMatchPosArg(args[1]);
+            if (pos === null) { degrade(st, at, "includes with non-numeric position"); return { kind: "any" }; }
+            if (rc !== undefined && ac !== undefined && pos.kind !== "sym") {
+              return { kind: "bool", t: bool(ctx, pos.kind === "default" ? rc.includes(ac) : rc.includes(ac, pos.n)) };
+            }
+            const LI = recv.t.length() as Term;
+            const startI = strMatchStartI(ctx, pos, LI);
+            if (startI === null) return { kind: "bool", t: recv.t.contains(a0) };
+            return { kind: "bool", t: recv.t.extract(startI, strMatchSubI(ctx, LI, startI)).contains(a0) };
+          }
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.includes(ac)) };
           return { kind: "bool", t: recv.t.contains(a0) };
         }
@@ -3065,6 +3076,17 @@ const mergeBranch = (
           const a0 = isStr(args[0]) ? args[0].t : null;
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
+          if (args.length >= 2) {
+            const pos = strMatchPosArg(args[1]);
+            if (pos === null) { degrade(st, at, "startsWith with non-numeric position"); return { kind: "any" }; }
+            if (rc !== undefined && ac !== undefined && pos.kind !== "sym") {
+              return { kind: "bool", t: bool(ctx, pos.kind === "default" ? rc.startsWith(ac) : rc.startsWith(ac, pos.n)) };
+            }
+            const LI = recv.t.length() as Term;
+            const startI = strMatchStartI(ctx, pos, LI);
+            if (startI === null) return { kind: "bool", t: recv.t.prefixOf(a0) };
+            return { kind: "bool", t: strEqF(ctx, recv.t.extract(startI, a0.length() as Term), a0) };
+          }
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.startsWith(ac)) };
           return { kind: "bool", t: recv.t.prefixOf(a0) };
         }
@@ -3072,6 +3094,22 @@ const mergeBranch = (
           const a0 = isStr(args[0]) ? args[0].t : null;
           if (!a0) return { kind: "any" };
           const rc = strConst.get(recv.t), ac = strConst.get(a0);
+          if (args.length >= 2) {
+            const pos = strMatchPosArg(args[1]);
+            if (pos === null) { degrade(st, at, "endsWith with non-numeric endPosition"); return { kind: "any" }; }
+            if (rc !== undefined && ac !== undefined && pos.kind !== "sym") {
+              return { kind: "bool", t: bool(ctx, pos.kind === "default" ? rc.endsWith(ac) : rc.endsWith(ac, pos.n)) };
+            }
+            if (pos.kind === "default") return { kind: "bool", t: recv.t.suffixOf(a0) };
+            const LI = recv.t.length() as Term;
+            const endI = strMatchEndI(ctx, pos, LI);
+            const slen = a0.length() as Term;
+            const guard = strMatchLeI(ctx, slen, endI);
+            if (guard.c === false) return { kind: "bool", t: bool(ctx, false) };
+            const off = strMatchMaxI(ctx, ctx.Int.val(0), strMatchSubI(ctx, endI, slen));
+            const eq = strEqF(ctx, recv.t.extract(off, slen), a0);
+            return { kind: "bool", t: andFold(guard, eq)! };
+          }
           if (rc !== undefined && ac !== undefined) return { kind: "bool", t: bool(ctx, rc.endsWith(ac)) };
           return { kind: "bool", t: recv.t.suffixOf(a0) };
         }
@@ -3664,4 +3702,116 @@ const mergeBranch = (
       ctx: input.ctx as import("./terms.js").Context,
     }),
   };
+}
+
+type StrMatchPosArg = { kind: "default" } | { kind: "const"; n: number } | { kind: "sym"; t: Num };
+
+/** JS ToIntegerOrInfinity classification for the position/endPosition argument
+ *  of String startsWith/endsWith/includes: absent/undefined keeps the default,
+ *  null→0, constant bool/string convert via ToNumber, symbolic numbers stay
+ *  symbolic; anything else is not statically known (null → loud degradation). */
+function strMatchPosArg(raw: SymVal | undefined): StrMatchPosArg | null {
+  if (raw === undefined || raw.kind === "undef") return { kind: "default" };
+  if (raw.kind === "null") return { kind: "const", n: 0 };
+  if (raw.kind === "num") {
+    const c = numC(raw.t);
+    if (c === undefined) return { kind: "sym", t: raw.t };
+    if (Number.isNaN(c)) return { kind: "const", n: 0 };
+    const tr = Math.trunc(c);
+    return { kind: "const", n: tr === 0 ? 0 : tr };
+  }
+  if (raw.kind === "bool") {
+    const b = boolConst.get(raw.t);
+    return b === undefined ? null : { kind: "const", n: b ? 1 : 0 };
+  }
+  if (raw.kind === "str") {
+    const s = strConst.get(raw.t);
+    if (s === undefined) return null;
+    const n = Number(s);
+    if (Number.isNaN(n)) return { kind: "const", n: 0 };
+    const tr = Math.trunc(n);
+    return { kind: "const", n: tr === 0 ? 0 : tr };
+  }
+  return null;
+}
+
+function strMatchLeI(ctx: Z3, a: Term, b: Term): Bool<"main"> {
+  const av = typeof a.c === "number" ? a.c : undefined;
+  const bv = typeof b.c === "number" ? b.c : undefined;
+  if (av !== undefined && bv !== undefined) return bool(ctx, av <= bv);
+  return ctx.app2("<=", a, b, "Bool") as Bool<"main">;
+}
+
+function strMatchLtI(ctx: Z3, a: Term, b: Term): Bool<"main"> {
+  const av = typeof a.c === "number" ? a.c : undefined;
+  const bv = typeof b.c === "number" ? b.c : undefined;
+  if (av !== undefined && bv !== undefined) return bool(ctx, av < bv);
+  return ctx.app2("<", a, b, "Bool") as Bool<"main">;
+}
+
+function strMatchAddI(ctx: Z3, a: Term, b: Term): Term {
+  const av = typeof a.c === "number" ? a.c : undefined;
+  const bv = typeof b.c === "number" ? b.c : undefined;
+  if (av !== undefined && bv !== undefined) return ctx.Int.val(av + bv);
+  if (av === 0) return b;
+  if (bv === 0) return a;
+  return ctx.app2("+", a, b, "Int");
+}
+
+function strMatchSubI(ctx: Z3, a: Term, b: Term): Term {
+  const av = typeof a.c === "number" ? a.c : undefined;
+  const bv = typeof b.c === "number" ? b.c : undefined;
+  if (av !== undefined && bv !== undefined) return ctx.Int.val(av - bv);
+  if (bv === 0) return a;
+  if (a === b) return ctx.Int.val(0);
+  return ctx.app2("-", a, b, "Int");
+}
+
+function strMatchMinI(ctx: Z3, a: Term, b: Term): Term {
+  const c = strMatchLeI(ctx, a, b);
+  if (c.c === true) return a;
+  if (c.c === false) return b;
+  return ctx.If(c, a, b);
+}
+
+function strMatchMaxI(ctx: Z3, a: Term, b: Term): Term {
+  const c = strMatchLeI(ctx, a, b);
+  if (c.c === true) return b;
+  if (c.c === false) return a;
+  return ctx.If(c, b, a);
+}
+
+/** Truncate a symbolic Real position toward zero into an Int term. */
+function strMatchTruncI(ctx: Z3, raw: Num): Term {
+  const floorI = ctx.ToInt(raw) as Term;
+  const floorT = ctx.ToReal(floorI as never) as Num;
+  const ceilI = ctx.If(floorT.eq(raw), floorI, strMatchAddI(ctx, floorI, ctx.Int.val(1)));
+  return ctx.If(raw.ge(num(ctx, 0)), floorI, ceilI);
+}
+
+/** Clamp ToIntegerOrInfinity(position) into [0, len] for startsWith/includes;
+ *  null means the effective start is 0 (position-less SMT form unchanged). */
+function strMatchStartI(ctx: Z3, pos: StrMatchPosArg, LI: Term): Term | null {
+  if (pos.kind === "default") return null;
+  if (pos.kind === "const") {
+    if (pos.n <= 0) return null;
+    if (!Number.isFinite(pos.n)) return LI;
+    return strMatchMinI(ctx, ctx.Int.val(pos.n), LI);
+  }
+  const truncI = strMatchTruncI(ctx, pos.t);
+  const nonNeg = ctx.If(strMatchLtI(ctx, truncI, ctx.Int.val(0)), ctx.Int.val(0), truncI);
+  return strMatchMinI(ctx, nonNeg, LI);
+}
+
+/** Clamp ToIntegerOrInfinity(endPosition) into [0, len] for endsWith. */
+function strMatchEndI(ctx: Z3, pos: StrMatchPosArg, LI: Term): Term {
+  if (pos.kind === "default") return LI;
+  if (pos.kind === "const") {
+    if (pos.n <= 0) return ctx.Int.val(0);
+    if (!Number.isFinite(pos.n)) return LI;
+    return strMatchMinI(ctx, ctx.Int.val(pos.n), LI);
+  }
+  const truncI = strMatchTruncI(ctx, pos.t);
+  const nonNeg = ctx.If(strMatchLtI(ctx, truncI, ctx.Int.val(0)), ctx.Int.val(0), truncI);
+  return strMatchMinI(ctx, nonNeg, LI);
 }
