@@ -4409,6 +4409,18 @@ export function recordToLegacyView(record: unknown): LegacySessionLike | null {
 
 function buildSession(parsed: PersistedSession): Session {
     const blockContents = restoreBlockContents(Object.entries(parsed.blockContents ?? {}));
+    const state = mergeState(parsed.state);
+    // A reaped block can outlive the layout that allocated its ID. Reserve
+    // restored originals here, before the next fold can overwrite them.
+    if (blockContents.size > 0) {
+        const owned = new Set(state.blocks.map(block => block.blockId));
+        for (const id of blockContents.keys()) {
+            if (owned.has(id) || !/^b[1-9][0-9]*$/.test(id)) continue;
+            const next = Number(id.slice(1)) + 1;
+            // allocateBlockId increments the cursor again when it issues this ID.
+            if (next > state.nextBlockId && Number.isSafeInteger(next + 1)) state.nextBlockId = next;
+        }
+    }
     // Read grouped shape (v2+); fall back to flat fields for v1 files.
     const meta = parsed.meta ?? {};
     const stats = parsed.stats ?? {};
@@ -4504,7 +4516,7 @@ function buildSession(parsed: PersistedSession): Session {
             costUsd: validCostUsd(stats.costUsd),
         },
         metadata: parsed.metadata ?? {},
-        state: mergeState(parsed.state),
+        state,
         createdAt: parsed.createdAt ?? Date.now(),
         // #404: lastSeen reflects the on-disk savedAt (the last real
         // activity), NOT the restore moment — a restart must not fabricate
