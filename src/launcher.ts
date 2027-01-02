@@ -5107,6 +5107,8 @@ async function rotateStalePredecessor(
     resolveTargetPort: () => number | undefined,
     opts: LaunchOptions,
     foreignLanes: readonly string[],
+    codeFingerprint: string | undefined,
+    watchPid: number,
     fetchHealthInfoNoReuse: (origin: string) => Promise<HealthInfo | undefined>,
     now: () => number,
     sleep: (ms: number) => Promise<void>,
@@ -5119,24 +5121,47 @@ async function rotateStalePredecessor(
     // #4811: BUSY candidates carry no health (probe silent) — their version is
     // unverifiable, so they are never rotation targets; the type guard drops
     // them here and keeps `stale` narrowed to real HealthInfo below.
-    const stale = probed.filter(
-        (c): c is { inst: ProxyInstanceFile; health: HealthInfo } =>
-            c.health !== undefined
-            && !isUserZoneInstance(c.inst)
-            && c.health.watchdog?.armed === true
-            && instanceShapeMismatch(c.inst, opts, foreignLanes) === undefined
-            && c.health.version !== undefined
-            && isVersionNewer(VERSION, c.health.version));
+    // Rotation candidates come in exactly two flavours, and NOTHING else is
+    // ever touched here:
+    //   (1) #3544 strictly older generation — `isVersionNewer` below;
+    //   (2) a REBUILT TWIN: same version, same lane, different code bytes
+    //       (in-place rebuild of a host-managed copy — a dev tree, a patched
+    //       profile), reported by a healthy armed watchdog whose every
+    //       registered watcher is OUR OWN owner pid. Nothing in the launcher
+    //       ever drains that twin: it is not attachable (fingerprint differs),
+    //       not strictly older (so never rotated), and healthy (so the
+    //       quiesce gate lets it run) — the spawn ladder drifts to another port
+    //       and both processes keep committing the SAME sessions directory
+    //       (#394 split-brain on every resident session). We are its only
+    //       owner: rotating it is the same supervised drain+exit as (1).
+    //       A twin with ANY other registered watcher belongs to a live peer
+    //       host and is left alone (#4125: never adopt on equal versions).
+    const rotationReason = (inst: ProxyInstanceFile, health: HealthInfo): "older" | "rebuilt-twin" | undefined => {
+        if (isUserZoneInstance(inst) || health.watchdog?.armed !== true) return undefined;
+        if (instanceShapeMismatch(inst, opts, foreignLanes) !== undefined) return undefined;
+        if (health.version === undefined) return undefined;
+        if (isVersionNewer(VERSION, health.version)) return "older";
+        if (health.version !== VERSION) return undefined;
+        if (inst.codeFingerprint === undefined || inst.codeFingerprint === codeFingerprint) return undefined;
+        if (opts.lane === undefined || inst.lane !== opts.lane) return undefined;
+        const watchers = health.watchdog.watchers;
+        if (watchers === undefined || watchers.length === 0) return undefined;
+        return watchers.every((w) => w === watchPid) ? "rebuilt-twin" : undefined;
+    };
+    const stale = probed
+        .map((c) => (c.health === undefined ? undefined : { inst: c.inst, health: c.health, reason: rotationReason(c.inst, c.health) }))
+        .filter((c): c is { inst: ProxyInstanceFile; health: HealthInfo; reason: "older" | "rebuilt-twin" } => c !== undefined && c.reason !== undefined);
     if (stale.length === 0) return;
     const targetPort = resolveTargetPort();
     if (targetPort === undefined) return;
     const candidate = stale.find((c) => c.inst.port === targetPort);
     if (!candidate) return;
-    const running = candidate.health.version;
-    if (running === undefined || !isVersionNewer(VERSION, running)) return;
     console.error(
-        `bili: rotating stale proxy ${candidate.inst.origin} (pid ${candidate.inst.pid}, running v${running}) — ours is v${VERSION}; ` +
-        `requesting graceful shutdown before taking over port ${targetPort}`,
+        candidate.reason === "older"
+            ? `bili: rotating stale proxy ${candidate.inst.origin} (pid ${candidate.inst.pid}, running v${candidate.health.version}) — ours is v${VERSION}; ` +
+              `requesting graceful shutdown before taking over port ${targetPort}`
+            : `bili: rotating rebuilt twin ${candidate.inst.origin} (pid ${candidate.inst.pid}, same v${VERSION}, different build, owned only by pid ${watchPid}) — ` +
+              `requesting graceful shutdown before taking over port ${targetPort}`,
     );
     const asked = await requestShutdown(candidate.inst.origin);
     if (!asked) {
@@ -5975,6 +6000,8 @@ export async function ensureProxyRunning(
             resolveTargetPort,
             opts,
             foreignLanes,
+            codeFingerprint,
+            watchPid,
             deps?.fetchHealthInfoNoReuse ?? ((origin: string) => fetchHealthInfoDefault(origin, { noKeepAlive: true })),
             now,
             sleepImpl,
