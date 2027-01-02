@@ -6,17 +6,23 @@ import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage, CompressionState } from "../src/types.js";
 
 // #7596: one range whose fresh-fold integrity withdrawal leaves it with
-// NOTHING foldable (a tool turn astride the protected-zone boundary: the
-// fold keeps the visible call's reasoning + results, which strands the rest,
-// so the whole range is withdrawn) must be a NO-OP SUCCESS with a warning —
-// not a fatal that, under the atomic batch contract, rolled back every
-// sibling range that would have folded fine. The field shape: a session whose
-// newest turn is reasoning + tool calls with some results already protected
-// (last-N visible + #2886 pair symmetry), and a submitted range covering the
-// turn's reasoning + calls only. Before the fix the batch returned
-// "Batch rejected before folding any range — 1 of 3 requested range(s)
-// failed during application: range m00017..m00021: Range would split 1
-// turn(s) at the protected-zone boundary..." with blocksCreated 0.
+// NOTHING foldable (a tool turn astride a protected boundary: the fold keeps
+// the visible call's reasoning + results, which strands the rest, so the whole
+// range is withdrawn) must be a NO-OP SUCCESS with a warning — not a fatal
+// that, under the atomic batch contract, rolled back every sibling range that
+// would have folded fine.
+//
+// #9792 (owner-directed 2026-12-31) removed the automatic recent zone, so the
+// field shape's "results already protected" half now requires an explicit
+// protectedMessageIds set (the mechanism recommend/report still thread): the
+// submitted range covers the turn's reasoning + calls while the results stay
+// protected, the #684 gate withdraws the split, and the batch must survive it.
+// (Without any protection the pair-boundary widening folds calls+results
+// together and the split never arises — pinned by the sibling geometry below.)
+// Before the #7596 fix the batch returned "Batch rejected before folding any
+// range — 1 of 3 requested range(s) failed during application: range
+// m00017..m00021: Range would split 1 turn(s) at the protected-zone boundary..."
+// with blocksCreated 0.
 function config(overrides: Partial<Config> = {}): Config {
   return {
     tiers: { enabled: true, tier2Trigger: 5, tier3Trigger: 10 },
@@ -69,6 +75,10 @@ test("a split-doomed range is a no-op and its siblings still fold (#7596)", () =
   const core = createCore();
   const { state, messages } = buildState();
   const refOf = (id: string) => state.messageRefs.byRaw[id]!;
+  // Post-#9792 the protection half of the field shape is explicit: the four
+  // bash results (t0..t3) stay protected while the range aims at the
+  // reasoning + calls (r1..c3) — the #684 gate withdraws the split.
+  const protectedResults = new Set(["t0", "t1", "t2", "t3"].map((id) => refOf(id)));
 
   const result = core.applyCompression({
     ranges: [
@@ -79,17 +89,18 @@ test("a split-doomed range is a no-op and its siblings still fold (#7596)", () =
     messages,
     state,
     config: config(),
+    protectedMessageIds: protectedResults,
   });
 
   // SIBLINGS FOLD — the batch is no longer killed by the doomed middle range.
-  // Exact geometry: b1 = u0..a3; b2 = u4..a6, because m00015 (u7) is the
-  // last-user anchor (protected) and #3953 keeps its reply a7 visible too.
+  // Exact geometry: b1 = u0..a3; b2 = u4..a7 IN FULL — #9792 removed the
+  // last-user anchor carve, so nothing in the sibling spans stays visible.
   assert.equal(result.result.blocksCreated, 2);
   assert.deepEqual(result.result.errors, []);
   assert.equal(result.state.blocks.length, 2);
   const direct = result.state.blocks.map((b) => [...b.directMessageIds].sort());
   assert.deepEqual(direct[0], ["a0", "a1", "a2", "a3", "u0", "u1", "u2", "u3"]);
-  assert.deepEqual(direct[1], ["a4", "a5", "a6", "u4", "u5", "u6"]);
+  assert.deepEqual(direct[1], ["a4", "a5", "a6", "a7", "u4", "u5", "u6", "u7"]);
 
   // The doomed range reports NO-OP with an accurate warning: no error text,
   // and the model is told not to resend it (no phantom ref it can copy).
@@ -114,12 +125,14 @@ test("a lone split-doomed range is a no-op success, not a batch rejection (#7596
   const core = createCore();
   const { state, messages } = buildState();
   const refOf = (id: string) => state.messageRefs.byRaw[id]!;
+  const protectedResults = new Set(["t0", "t1", "t2", "t3"].map((id) => refOf(id)));
 
   const result = core.applyCompression({
     ranges: [{ startRef: refOf("r1"), endRef: refOf("c3"), summary: "the long command turn" }],
     messages,
     state,
     config: config(),
+    protectedMessageIds: protectedResults,
   });
 
   assert.equal(result.result.blocksCreated, 0);

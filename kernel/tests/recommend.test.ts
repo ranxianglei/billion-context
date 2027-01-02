@@ -8,7 +8,6 @@ import { createCore } from "../src/compress.js";
 import { createInitialState } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage } from "../src/types.js";
-import { defaultCountTokens } from "../src/tokenize.js";
 
 function config(overrides: Partial<Config> = {}): Config {
   return {
@@ -64,18 +63,40 @@ function assignAll(
 
 // ─── computeProtectedRefs ─────────────────────────────────────────────────────
 
-test("computeProtectedRefs: last user message is protected when preserveRecentMessages > 0", () => {
-  const messages = [msg("a", "x"), msg("b", "y", "assistant")];
+test("computeProtectedRefs yields the EMPTY set under every recency configuration (#9792)", () => {
+  // #9792 (owner-directed 2026-12-31) REMOVED the recent soft-protection zone:
+  // Rule 1 (last-N messages), Rule 2 (last-N tokens), Rule 3 (last visible
+  // user message), the #2886 recency-zone pair symmetry, and the tokenizer
+  // that sized the token zone are all gone. computeProtectedRefs now yields
+  // the empty set for every caller — parameters are retained only for
+  // signature compatibility. This test pins that contract across the same
+  // configuration dimensions the removed rules used to vary; rule-based
+  // protection lives in protected.ts / unit-projection.ts and is pinned there.
+  const messages = [
+    msg("a", "x".repeat(1200)),
+    msg("b", "y".repeat(1200)),
+    msg("c", "z".repeat(1200)),
+  ];
   const state = assignAll(messages);
-  const refs = computeProtectedRefs(
-    messages,
-    state,
+  const configs: Config[] = [
     config({ preserveRecentMessages: 5 }),
-  );
-  assert.ok(
-    refs.has("m00001"),
-    "last user message (a) protected by Rule 3 when recent protection is on",
-  );
+    config({ preserveRecentMessages: 2 }),
+    config({ preserveRecentTokens: 500 }),
+    config({ preserveRecentMessages: 1, preserveRecentTokens: 500 }),
+    config({ preserveRecentTokens: 100, preserveRecentMessages: 0 }),
+  ];
+  for (const cfg of configs) {
+    const refs = computeProtectedRefs(messages, state, cfg);
+    assert.equal(
+      refs.size,
+      0,
+      `empty set under preserveRecentMessages=${cfg.preserveRecentMessages}, preserveRecentTokens=${cfg.preserveRecentTokens}`,
+    );
+  }
+  // The injected tokenizer no longer sizes any zone (the parameter is inert).
+  const cjkAware = (t: string): number => t.length;
+  const refs = computeProtectedRefs(messages, state, config({ preserveRecentTokens: 100 }), cjkAware);
+  assert.equal(refs.size, 0, "empty set even with an injected CJK-aware countTokens");
 });
 
 test("computeProtectedRefs: last user message is NOT protected when preserveRecentMessages = 0 (full opt-out)", () => {
@@ -86,56 +107,6 @@ test("computeProtectedRefs: last user message is NOT protected when preserveRece
     !refs.has("m00001"),
     "Rule 3 follows preserveRecentMessages — 0 opts out of all recent protection",
   );
-});
-
-test("computeProtectedRefs: preserves last N messages by count", () => {
-  const messages = [msg("a", "x"), msg("b", "y"), msg("c", "z")];
-  const state = assignAll(messages);
-  const refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentMessages: 2 }),
-  );
-  assert.ok(refs.has("m00002"));
-  assert.ok(refs.has("m00003"));
-  assert.ok(!refs.has("m00001"));
-});
-
-test("computeProtectedRefs: preserves last N tokens expanding backward", () => {
-  const messages = [
-    msg("a", "x".repeat(1200)),
-    msg("b", "y".repeat(1200)),
-    msg("c", "z".repeat(1200)),
-  ];
-  const state = assignAll(messages);
-  const refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentTokens: 500 }),
-  );
-  assert.ok(refs.has("m00003"));
-  assert.ok(refs.has("m00002"));
-  assert.ok(!refs.has("m00001"), "a is outside the 500-token window");
-});
-
-test("computeProtectedRefs: respects injected countTokens for the preserveRecentTokens zone (CJK-aware)", () => {
-  // Regression guard: threshold 150 → chars/4 (25/msg) protects {a,b,c},
-  // CJK-aware (100/msg) protects {b,c}. The zone must follow the injected tokenizer.
-  const messages = [
-    msg("a", "文".repeat(100)),
-    msg("b", "文".repeat(100)),
-    msg("c", "文".repeat(100)),
-  ];
-  const state = assignAll(messages);
-  const refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentTokens: 150 }),
-    defaultCountTokens,
-  );
-  assert.ok(refs.has("m00003"), "c is always within the recent-token zone");
-  assert.ok(refs.has("m00002"), "b is within the CJK-aware token budget");
-  assert.ok(!refs.has("m00001"), "a falls outside the CJK-aware token budget");
 });
 
 test("buildCompressibleRanges: range tokens follow injected countTokens (feeds pendingByTier)", () => {
@@ -158,23 +129,6 @@ test("buildCompressibleRanges: range tokens follow injected countTokens (feeds p
     1400,
     "range.tokens must follow injected countTokens, not chars/4",
   );
-});
-
-test("computeProtectedRefs: combines count + token rules (union)", () => {
-  const messages = [
-    msg("a", "x".repeat(1200)),
-    msg("b", "y".repeat(1200)),
-    msg("c", "z".repeat(1200)),
-  ];
-  const state = assignAll(messages);
-  const refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentMessages: 1, preserveRecentTokens: 500 }),
-  );
-  assert.ok(refs.has("m00003"));
-  assert.ok(refs.has("m00002"));
-  assert.ok(!refs.has("m00001"));
 });
 
 // ─── buildCompressibleRanges ─────────────────────────────────────────────────
@@ -512,43 +466,6 @@ test("buildCompressibleRanges: default countTokens is the production estimator (
   );
 });
 
-test("computeProtectedRefs: injected countTokens sizes the recent-token zone", () => {
-  // Sizes chosen so the zone DIFFERS under chars/4 vs CJK-aware: chars/4 → all
-  // three fit in 100 tokens (zone {a,b,c}); CJK-aware (1 tok/char) → b alone
-  // blows past 100 (zone {b,c}). If countTokens were ignored, both calls would
-  // protect a and the cjk assertion below would fail.
-  const messages = [
-    msg("a", "x".repeat(200)),
-    msg("b", "x".repeat(200)),
-    msg("c", "y"),
-  ];
-  const state = assignAll(messages);
-  const chars4 = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentTokens: 100, preserveRecentMessages: 0 }),
-  );
-  assert.equal(
-    chars4.has("m00001"),
-    true,
-    "chars/4: a (50 tok) fits within 100-token zone",
-  );
-  assert.equal(
-    chars4.has("m00003"),
-    true,
-    "chars/4: c is most recent, in zone",
-  );
-  const cjk = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentTokens: 100, preserveRecentMessages: 0 }),
-    (t) => t.length,
-  );
-  assert.equal(
-    cjk.has("m00001"),
-    false,
-    "cjk: a excluded (b alone exceeds 100-token budget)",
-  );
-  assert.equal(cjk.has("m00002"), true, "cjk: b in zone");
-  assert.equal(cjk.has("m00003"), true, "cjk: c most recent, in zone");
-});
+// (The former "injected countTokens sizes the recent-token zone" row is gone
+// with #9792: the tokenizer no longer sizes any zone. The inert-parameter
+// contract is pinned by the consolidated EMPTY-set test above.)

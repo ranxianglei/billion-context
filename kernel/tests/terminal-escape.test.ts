@@ -25,13 +25,14 @@ function stateWithRefs(messages: CoreMessage[]): CompressionState {
   return state;
 }
 
-/** #452 shape: irreducible floor (system prompt) exceeds the limit; every
- *  other message is tiny, below minCompressRange, and inside the recent-5
- *  protected zone — nothing compressible above the benefit floor, nothing
- *  truncatable. */
+/** #452 shape: irreducible floor exceeds the limit; every message is tiny,
+ *  below minCompressRange (5000 chars), so no effective compressible range
+ *  exists and nothing is truncatable — the turn is stuck. (#9792 removed the
+ *  recent-zone; the system message is now below minCompressRange like the rest,
+ *  leaving compression nothing to act on.) */
 function floorSession(limit = 100000) {
   const messages: CoreMessage[] = [
-    msg("sys", "S".repeat(80000), "system"),
+    msg("sys", "S".repeat(100), "system"),
     msg("u1", "small request"),
     msg("a1", "ok", "assistant"),
   ];

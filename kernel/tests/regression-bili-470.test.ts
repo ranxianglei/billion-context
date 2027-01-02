@@ -207,11 +207,15 @@ test("protected-exclusion warning tells the model not to re-target excluded refs
     nextIndex: 1,
   }).map;
 
+  // #9792 removed the automatic recent zone, so the tail protection is
+  // supplied explicitly (the mechanism recommend/report still thread); the
+  // advisory warning shape is unchanged.
   const result = core.applyCompression({
     ranges: [{ startRef: "m00002", endRef: "m00008", summary: "recap" }],
     messages,
     state,
     config: config({ preserveRecentMessages: 2, preserveRecentTokens: 0 }),
+    protectedMessageIds: new Set(["m00007", "m00008"]),
   });
 
   assert.equal(result.result.blocksCreated, 1);

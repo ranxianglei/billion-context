@@ -408,11 +408,13 @@ test("nudge: full growth cycle — baseline → growth → nudge → compress �
 
 test("nudge: tier distillation fires when lower-tier blocks accumulate enough", () => {
   const core = createCore();
-  // Preserve recent messages so pendingT1 (raw compressible) stays below
-  // threshold — we want to isolate the T2 distillation path, not T1.
+  // Post-#9792 the recent-zone is gone, so pendingT1 is no longer suppressed by
+  // preserveRecentMessages. Instead we cover EVERY message with a T1 block
+  // (coveredMessageIds → excluded from compressible ranges) so pendingT1 is
+  // empty and the T2 distillation path is isolated — the same scenario the
+  // preserveRecentMessages construction used to build.
   const config = buildConfig({
     tiers: { enabled: true, tier2Trigger: 3, tier3Trigger: 10 },
-    preserveRecentMessages: 30,
   });
   const messages = makeMessages(30);
   let state = createInitialState();
@@ -435,8 +437,8 @@ test("nudge: tier distillation fires when lower-tier blocks accumulate enough", 
       summary: `tier-1 summary block ${i} with substantial content `.repeat(
         1200,
       ),
-      directMessageIds: [`m${i}`],
-      effectiveMessageIds: [`m${i}`],
+      directMessageIds: Array.from({ length: 10 }, (_, j) => `m${i * 10 + j}`),
+      effectiveMessageIds: Array.from({ length: 10 }, (_, j) => `m${i * 10 + j}`),
       directBlockIds: [],
       compressedTokens: 5000,
       createdAt: Date.now(),
@@ -492,9 +494,16 @@ test("nudge: production config (preserveRecentMessages > 0) computes compressibl
     turn.nudge.compressibleRanges.length > 0,
     "compressible ranges reported",
   );
-  for (const range of turn.nudge.compressibleRanges) {
-    assert.ok(!range.startRef.startsWith("m0001"), "preserved tail excluded");
-  }
+  const rangeDesc = turn.nudge.compressibleRanges.map((r) => `${r.startRef}-${r.endRef}`).join(", ");
+  // #9792 removed the recent-message protection zone, so the tail is no longer
+  // carved out of the compressible ranges — they extend through the final
+  // message. (The previous assertion checked the now-removed "preserved tail
+  // excluded" behavior: that no range started inside the recent zone.)
+  const lastEndRef = turn.nudge.compressibleRanges[turn.nudge.compressibleRanges.length - 1].endRef;
+  assert.ok(
+    lastEndRef === "m00015",
+    `compressible ranges should extend to the conversation tail m00015 (#9792 removed the recent-zone): ${rangeDesc}`,
+  );
 });
 
 test("nudge: compressible ranges exclude messages covered by active blocks", () => {
@@ -603,7 +612,6 @@ test("arbitration: non-emergency T2 >= 1.5x threshold AND > T1 effective → tie
       maxSummaryLength: 0,
       minSummaryLength: 0,
     },
-    preserveRecentMessages: 9,
   });
   const messages = makeMessages(10);
   let state = createInitialState();
@@ -613,10 +621,20 @@ test("arbitration: non-emergency T2 >= 1.5x threshold AND > T1 effective → tie
     config,
     tokenCount: 50000,
   }).state;
-  // Two T1 blocks anchored to real messages (m1, m2) with ~6K-token summaries
-  // each → T2 ~12K >= 9000 (1.5x); T1 effective is ~0 (preserve + blocks cover
-  // all visible messages).
-  state = { ...state, blocks: t1Blocks([["m1"], ["m2"]], 24000) };
+  // Two T1 blocks covering all 10 messages with ~6K-token summaries each →
+  // T2 ~12K >= 9000 (1.5x); full coverage leaves no compressible range, so T1
+  // effective is 0. (#9792 removed the recent-zone that preserve relied on;
+  // block coverage is the replacement isolation mechanism.)
+  state = {
+    ...state,
+    blocks: t1Blocks(
+      [
+        ["m0", "m1", "m2", "m3", "m4"],
+        ["m5", "m6", "m7", "m8", "m9"],
+      ],
+      24000,
+    ),
+  };
   const turn = core.processTurn({ messages, state, config, tokenCount: 60000 });
   assert.equal(turn.nudge.shouldInject, true);
   assert.equal(
@@ -669,13 +687,12 @@ test("tier thresholds: lowered t2 fires T2 below the derived 1.5x mass", () => {
       maxSummaryLength: 0,
       minSummaryLength: 0,
     },
-    // Preserve 9 → only m0 (~5000 tokens) is T1-effective, below the T1 bar.
-    preserveRecentMessages: 9,
   });
   const messages = makeMessages(10);
 
-  // One tier-1 block, summary 28000 chars → T2 mass 7000: above T1 effective
-  // (5000) but BELOW the derived 9000 → default config must not inject.
+  // One tier-1 block covering all 10 messages, summary 28000 chars → T2 mass
+  // 7000: BELOW the derived 9000; T1 effective is 0 (full coverage). Default
+  // config must not inject.
   let state = createInitialState();
   state = core.processTurn({
     messages,
@@ -683,7 +700,13 @@ test("tier thresholds: lowered t2 fires T2 below the derived 1.5x mass", () => {
     config: base,
     tokenCount: 50000,
   }).state;
-  state = { ...state, blocks: t1Blocks([["m1"]], 28000) };
+  state = {
+    ...state,
+    blocks: t1Blocks(
+      [["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"]],
+      28000,
+    ),
+  };
   const defaultTurn = core.processTurn({
     messages,
     state,
@@ -708,7 +731,14 @@ test("tier thresholds: lowered t2 fires T2 below the derived 1.5x mass", () => {
     config: lowered,
     tokenCount: 50000,
   }).state;
-  state = { ...state, blocks: t1Blocks([["m1"]], 28000) };
+  // Full coverage → T1 effective = 0; T2 mass 7000 >= pinned 6000 → tier 2.
+  state = {
+    ...state,
+    blocks: t1Blocks(
+      [["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"]],
+      28000,
+    ),
+  };
   const turn = core.processTurn({
     messages,
     state,
@@ -779,7 +809,6 @@ test("tier thresholds: pinning one tier leaves the others on derived defaults", 
       maxSummaryLength: 0,
       minSummaryLength: 0,
     },
-    preserveRecentMessages: 9,
     // Only t1 pinned (high); t2 stays on its derived 1.5x threshold.
     nudge: { ...buildConfig().nudge, tierGrowthTokens: { t1: 100000 } },
   });
@@ -791,8 +820,19 @@ test("tier thresholds: pinning one tier leaves the others on derived defaults", 
     config,
     tokenCount: 50000,
   }).state;
-  // Two tier-1 blocks → T2 mass 12000 >= derived 9000 and > T1 effective.
-  state = { ...state, blocks: t1Blocks([["m1"], ["m2"]], 24000) };
+  // Two tier-1 blocks covering ALL 10 messages → T2 mass 12000 >= derived 9000
+  // and T1 effective = 0 (full coverage; #9792 removed the recent-zone that
+  // preserveRecentMessages used to provide).
+  state = {
+    ...state,
+    blocks: t1Blocks(
+      [
+        ["m0", "m1", "m2", "m3", "m4"],
+        ["m5", "m6", "m7", "m8", "m9"],
+      ],
+      24000,
+    ),
+  };
   const turn = core.processTurn({
     messages,
     state,
@@ -907,7 +947,6 @@ test("arbitration: T2 boundary — must NOT fire when pending ∈ [nudgeGrowthTo
       maxSummaryLength: 0,
       minSummaryLength: 0,
     },
-    preserveRecentMessages: 10,
   });
   const messages = makeMessages(10);
   let state = createInitialState();
@@ -917,9 +956,16 @@ test("arbitration: T2 boundary — must NOT fire when pending ∈ [nudgeGrowthTo
     config,
     tokenCount: 10000,
   }).state;
-  // preserveRecentMessages:10 → no compressible msgs → T1 effective = 0.
-  // 1 T1 block, summary 'x'.repeat(30000) → 7500 tokens ∈ [6000, 9000).
-  state = { ...state, blocks: t1Blocks([["m0"]], 30000) };
+  // 1 T1 block covering ALL 10 messages, summary 'x'.repeat(30000) → 7500
+  // tokens ∈ [6000, 9000). Full coverage → T1 effective = 0 (#9792 removed the
+  // recent-zone that preserveRecentMessages used to provide).
+  state = {
+    ...state,
+    blocks: t1Blocks(
+      [["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"]],
+      30000,
+    ),
+  };
   const turn = core.processTurn({ messages, state, config, tokenCount: 35000 });
   assert.equal(
     turn.nudge.shouldInject,
@@ -938,7 +984,6 @@ test("arbitration: non-emergency T3 >= 1.5× threshold AND > T2 AND > T1 effecti
       maxSummaryLength: 0,
       minSummaryLength: 0,
     },
-    preserveRecentMessages: 10,
   });
   const messages = makeMessages(10);
   let state = createInitialState();
@@ -948,12 +993,19 @@ test("arbitration: non-emergency T3 >= 1.5× threshold AND > T2 AND > T1 effecti
     config,
     tokenCount: 10000,
   }).state;
-  // T1 effective = 0 (preserveRecentMessages:10).
+  // T1 effective = 0 (the T1 block covers ALL 10 messages — #9792 removed the
+  // recent-zone that preserveRecentMessages used to provide).
   // T2 pending: 1 small T1 block, summary 4000 chars → 1000 tokens (< 9000).
   // T3 pending: 2 T2 blocks × 20000-char summaries → 5000 tokens each = 10000 (>= 9000).
   state = {
     ...state,
-    blocks: [...t1Blocks([["m0"]], 4000), ...t2Blocks(2, 20000, ["m0"])],
+    blocks: [
+      ...t1Blocks(
+        [["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"]],
+        4000,
+      ),
+      ...t2Blocks(2, 20000, ["m0"]),
+    ],
   };
   const turn = core.processTurn({ messages, state, config, tokenCount: 35000 });
   assert.equal(turn.nudge.shouldInject, true);
@@ -1382,7 +1434,6 @@ test("arbitration: count-triggered T3 fires below the old usage band when explic
   const core = createCore();
   const config = buildConfig({
     tiers: { enabled: true, tier2Trigger: 2, tier3Trigger: 3 },
-    preserveRecentMessages: 30,
   });
   const messages = makeMessages(30);
   let state = core.processTurn({
@@ -1391,11 +1442,21 @@ test("arbitration: count-triggered T3 fires below the old usage band when explic
     config,
     tokenCount: 25_000,
   }).state;
+  // 5 tier-2 blocks covering ALL 30 messages (full coverage → T1 effective = 0;
+  // #9792 removed the recent-zone that preserveRecentMessages used to provide).
+  // The count path (5 tier-2 blocks >= tier3Trigger 3) fires on pure count.
   state = {
     ...state,
-    blocks: t1Blocks([["m1"], ["m2"], ["m3"], ["m4"], ["m5"]], 400).map(
-      (b) => ({ ...b, tier: 2 }),
-    ),
+    blocks: t1Blocks(
+      [
+        ["m0", "m1", "m2", "m3", "m4", "m5"],
+        ["m6", "m7", "m8", "m9", "m10", "m11"],
+        ["m12", "m13", "m14", "m15", "m16", "m17"],
+        ["m18", "m19", "m20", "m21", "m22", "m23"],
+        ["m24", "m25", "m26", "m27", "m28", "m29"],
+      ],
+      400,
+    ).map((b) => ({ ...b, tier: 2 })),
   };
   // 40k / 100k = 40% < the old minContextLimitPct 45% band; growth 15k >=
   // floor 6000. With the #238 usage gate deleted, explicit count triggers
@@ -1416,7 +1477,7 @@ test("arbitration: count-triggered T3 fires below the old usage band when explic
 
 test("arbitration: T2 fires on tier-1 block COUNT (tier2Trigger) even when summary tokens are small", () => {
   const core = createCore();
-  const config = buildConfig({ preserveRecentMessages: 30 });
+  const config = buildConfig();
   const messages = makeMessages(30);
   let state = core.processTurn({
     messages,
@@ -1424,12 +1485,22 @@ test("arbitration: T2 fires on tier-1 block COUNT (tier2Trigger) even when summa
     config,
     tokenCount: 50000,
   }).state;
-  // 5 blocks x ~100-token summaries = ~500 pending tokens, far below the
-  // 9000 token gate — only the count path (5 >= tier2Trigger 5) can fire,
-  // and raw T1 is fully preserved so t1Eff cannot dominate.
+  // 5 blocks x ~100-token summaries = ~500 pending tokens, far below the 9000
+  // token gate — only the count path (5 >= tier2Trigger 5) can fire. Full
+  // coverage → T1 effective = 0 (#9792 removed the recent-zone that
+  // preserveRecentMessages used to provide), so t1Eff cannot dominate.
   state = {
     ...state,
-    blocks: t1Blocks([["m1"], ["m2"], ["m3"], ["m4"], ["m5"]], 400),
+    blocks: t1Blocks(
+      [
+        ["m0", "m1", "m2", "m3", "m4", "m5"],
+        ["m6", "m7", "m8", "m9", "m10", "m11"],
+        ["m12", "m13", "m14", "m15", "m16", "m17"],
+        ["m18", "m19", "m20", "m21", "m22", "m23"],
+        ["m24", "m25", "m26", "m27", "m28", "m29"],
+      ],
+      400,
+    ),
   };
   const turn = core.processTurn({ messages, state, config, tokenCount: 60000 });
   assert.equal(turn.nudge.shouldInject, true, `reason: ${turn.nudge.reason}`);
@@ -1440,7 +1511,7 @@ test("arbitration: T2 fires on tier-1 block COUNT (tier2Trigger) even when summa
 
 test("arbitration: below tier2Trigger count and below token gate -> no T2 nudge", () => {
   const core = createCore();
-  const config = buildConfig({ preserveRecentMessages: 30 });
+  const config = buildConfig();
   const messages = makeMessages(30);
   let state = core.processTurn({
     messages,
@@ -1448,7 +1519,21 @@ test("arbitration: below tier2Trigger count and below token gate -> no T2 nudge"
     config,
     tokenCount: 50000,
   }).state;
-  state = { ...state, blocks: t1Blocks([["m1"], ["m2"], ["m3"], ["m4"]], 400) };
+  // 4 blocks (< tier2Trigger 5) covering ALL 30 messages → full coverage makes
+  // T1 effective = 0 (#9792 removed the recent-zone preserveRecentMessages used
+  // to provide). maxPending = T2 mass 4×100 = 400 < threshold 6000 → no nudge.
+  state = {
+    ...state,
+    blocks: t1Blocks(
+      [
+        ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+        ["m8", "m9", "m10", "m11", "m12", "m13", "m14", "m15"],
+        ["m16", "m17", "m18", "m19", "m20", "m21", "m22", "m23"],
+        ["m24", "m25", "m26", "m27", "m28", "m29"],
+      ],
+      400,
+    ),
+  };
   const turn = core.processTurn({ messages, state, config, tokenCount: 60000 });
   assert.equal(turn.nudge.shouldInject, false, `reason: ${turn.nudge.reason}`);
   assert.match(
@@ -1491,7 +1576,7 @@ test("arbitration: count-triggered T2 does not preempt ready T1 raw compression"
 
 test("arbitration: count-triggered T2 still respects the growthFloor cadence", () => {
   const core = createCore();
-  const config = buildConfig({ preserveRecentMessages: 30 });
+  const config = buildConfig();
   const messages = makeMessages(30);
   let state = core.processTurn({
     messages,
@@ -1499,9 +1584,22 @@ test("arbitration: count-triggered T2 still respects the growthFloor cadence", (
     config,
     tokenCount: 50000,
   }).state;
+  // 5 blocks covering ALL 30 messages → full coverage → T1 effective = 0 (#9792
+  // removed the recent-zone preserveRecentMessages used to provide). Count path
+  // (5 >= tier2Trigger 5) fires T2 on the first turn; growthFloor cadence blocks
+  // the second.
   state = {
     ...state,
-    blocks: t1Blocks([["m1"], ["m2"], ["m3"], ["m4"], ["m5"]], 400),
+    blocks: t1Blocks(
+      [
+        ["m0", "m1", "m2", "m3", "m4", "m5"],
+        ["m6", "m7", "m8", "m9", "m10", "m11"],
+        ["m12", "m13", "m14", "m15", "m16", "m17"],
+        ["m18", "m19", "m20", "m21", "m22", "m23"],
+        ["m24", "m25", "m26", "m27", "m28", "m29"],
+      ],
+      400,
+    ),
   };
   const first = core.processTurn({
     messages,
@@ -1526,7 +1624,7 @@ test("arbitration: count-triggered T2 still respects the growthFloor cadence", (
 
 test("arbitration: T3 fires on tier-2 block COUNT (tier3Trigger) even when summary tokens are small", () => {
   const core = createCore();
-  const config = buildConfig({ preserveRecentMessages: 30 });
+  const config = buildConfig();
   const messages = makeMessages(30);
   let state = core.processTurn({
     messages,
@@ -1536,9 +1634,20 @@ test("arbitration: T3 fires on tier-2 block COUNT (tier3Trigger) even when summa
   }).state;
   // 2 tier-1 blocks (below tier2Trigger) + 10 tier-2 blocks with ~100-token
   // summaries: t3Pen ~1000 << 9000 token gate — only the count path fires.
+  // #9792 removed the recent-zone; the 2 tier-1 blocks now cover ALL 30
+  // messages so T1 effective = 0 and the T3 count path is the only trigger.
   state = {
     ...state,
-    blocks: [...t1Blocks([["m1"], ["m2"]], 400), ...t2Blocks(10, 400, ["m3"])],
+    blocks: [
+      ...t1Blocks(
+        [
+          ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12", "m13", "m14"],
+          ["m15", "m16", "m17", "m18", "m19", "m20", "m21", "m22", "m23", "m24", "m25", "m26", "m27", "m28", "m29"],
+        ],
+        400,
+      ),
+      ...t2Blocks(10, 400, ["m3"]),
+    ],
   };
   const turn = core.processTurn({ messages, state, config, tokenCount: 60000 });
   assert.equal(turn.nudge.shouldInject, true, `reason: ${turn.nudge.reason}`);
@@ -1551,7 +1660,6 @@ test("arbitration: tiers disabled -> count trigger cannot fire T2", () => {
   const core = createCore();
   const config = buildConfig({
     tiers: { enabled: false, tier2Trigger: 5, tier3Trigger: 10 },
-    preserveRecentMessages: 30,
   });
   const messages = makeMessages(30);
   let state = core.processTurn({
@@ -1560,10 +1668,21 @@ test("arbitration: tiers disabled -> count trigger cannot fire T2", () => {
     config,
     tokenCount: 50000,
   }).state;
+  // #9792 removed the recent-zone; the 7 tier-1 blocks now cover ALL 30
+  // messages so T1 effective = 0. tiers.enabled=false disables the count
+  // trigger, so with no token mass the nudge must stay off (tier null).
   state = {
     ...state,
     blocks: t1Blocks(
-      [["m1"], ["m2"], ["m3"], ["m4"], ["m5"], ["m6"], ["m7"]],
+      [
+        ["m0", "m1", "m2", "m3", "m4"],
+        ["m5", "m6", "m7", "m8", "m9"],
+        ["m10", "m11", "m12", "m13"],
+        ["m14", "m15", "m16", "m17"],
+        ["m18", "m19", "m20", "m21"],
+        ["m22", "m23", "m24", "m25"],
+        ["m26", "m27", "m28", "m29"],
+      ],
       400,
     ),
   };

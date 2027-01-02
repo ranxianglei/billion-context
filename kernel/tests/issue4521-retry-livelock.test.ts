@@ -169,16 +169,21 @@ test("#4521: startId above highest allocated ref keeps the hard refusal (real ta
   assert.notEqual(r.result.noop, true, "not the no-op class — the guidance matters here");
 });
 
-test("#4521: a range entirely inside the protected zone is a no-op, not a batch failure", () => {
+test("#4521: a range entirely inside an explicitly protected set is a no-op, not a batch failure", () => {
   const core = createCore();
   const messages = [text("u0", "user"), text("a1", "assistant"), text("a2", "assistant"), text("a3", "assistant")];
   const state = seed(messages);
 
+  // #9792 removed the automatic recent zone; the #4521 no-op class survives
+  // for caller-supplied protectedMessageIds (the mechanism recommend/report
+  // still thread). A range entirely covered by that set folds nothing and is
+  // a no-op success, not a failure.
   const r = core.applyCompression({
     ranges: [{ startRef: "m00001", endRef: "m00004", summary: "newest work" }],
     messages,
     state,
     config: config({ preserveRecentMessages: 4 }),
+    protectedMessageIds: new Set(["m00001", "m00002", "m00003", "m00004"]),
   });
 
   assert.equal(r.result.errors.length, 0, r.result.errors.join("; "));

@@ -99,9 +99,12 @@ function assignAll(messages: CoreMessage[]): CompressionState {
 }
 
 /** The live shape: a head that folds first, then a residual turn whose result
- *  half sits inside the protected zone. `preserveRecentMessages: 4` protects
- *  m00005..m00008, leaving the turn's reasoning (m00003) and call (m00004)
- *  compressible while its result (m00005) is not. */
+ *  half sits inside the protected zone. Since #9792 the automatic recent-zone
+ *  is gone (computeProtectedRefs returns the empty set), so the zone is
+ *  reconstructed with an EXPLICIT protected set {m00005..m00008} — the same
+ *  classification `preserveRecentMessages: 4` used to produce — leaving the
+ *  turn's reasoning (m00003) and call (m00004) compressible while its result
+ *  (m00005) is not. */
 function splitTurnFixture(): {
   messages: CoreMessage[];
   state: CompressionState;
@@ -133,18 +136,32 @@ function recommend(
   messages: CoreMessage[],
   state: CompressionState,
   cfg: Config,
+  protectedRefs?: Set<string>,
 ): CompressibleRange[] {
-  const protectedRefs = computeProtectedRefs(messages, state, cfg);
-  const ranges = buildCompressibleRanges(messages, state, cfg, protectedRefs);
+  const refs = protectedRefs ?? computeProtectedRefs(messages, state, cfg);
+  const ranges = buildCompressibleRanges(messages, state, cfg, refs);
   return mergeRangesToThreshold(
     ranges.compressible,
     cfg.compress.minCompressRange,
   );
 }
 
+/** Refs of the given raw message ids (assignRefs assigns m00001.. in order). */
+function refsOf(state: CompressionState, ids: string[]): Set<string> {
+  return new Set(ids.map((id) => state.messageRefs.byRaw[id]!));
+}
+
 test("recommended ranges are foldable: a turn split by the protected zone is not advertised", () => {
   const { messages, state, config: cfg } = splitTurnFixture();
-  const recommended = recommend(messages, state, cfg);
+  // #9792 removed the automatic recent-zone; the split-turn geometry is
+  // reconstructed with the explicit protected set the old
+  // `preserveRecentMessages: 4` zone used to produce (m00005..m00008).
+  const recommended = recommend(
+    messages,
+    state,
+    cfg,
+    refsOf(state, ["t1", "a1", "u1", "a2"]),
+  );
 
   // Every range acp_status advertises must compress without error. Before the
   // integrity-aware filter this range was m00003-m00004 and the fold withdrew
@@ -182,10 +199,12 @@ test("recommended ranges are foldable: a wholly compressible turn is still adver
     userMsg("u1", "next"),
     textMsg("a2", "reply", "assistant"),
   ];
-  // Zone protects only the last two messages: the whole turn stays compressible.
+  // #9792 removed the automatic recent-zone; reconstruct the old
+  // `preserveRecentMessages: 2` classification explicitly: the last two
+  // messages stay protected, the whole turn (m00003..m00006) stays compressible.
   const cfg = config({ preserveRecentMessages: 2 });
   const state = assignAll(messages);
-  const recommended = recommend(messages, state, cfg);
+  const recommended = recommend(messages, state, cfg, refsOf(state, ["u1", "a2"]));
 
   assert.ok(
     recommended.length > 0,

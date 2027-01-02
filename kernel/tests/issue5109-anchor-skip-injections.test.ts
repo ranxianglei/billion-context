@@ -1,11 +1,14 @@
-// #5109: hosts like dsh splice machine reminders (clock readings, progress
-// rules) into the user channel AFTER the real request, so the literal "last
-// user message" is often an injection. Pinning the injection strands the real
-// request outside the protected recent zone, where an intra-turn fold drops
-// it and the model answers from history instead of the live ask. The fix:
-// the Rule-3 anchor skips host-declared injection carriers
-// (virtualToolPathOf) — refusal of the anchor role ONLY, foldability is
-// untouched.
+// #5109 history: hosts like dsh splice machine reminders (clock readings,
+// progress rules) into the user channel AFTER the real request, so the literal
+// "last user message" is often an injection. The original fix made the Rule-3
+// anchor skip host-declared injection carriers (virtualToolPathOf). #9792
+// (owner-directed 2026-12-31) then REMOVED Rule 3 and the whole recent zone —
+// computeProtectedRefs yields the empty set (pinned below), so there is no
+// zone-refusal role left for the anchor to skip INTO. lastUserAnchor itself is
+// unchanged and still skips injections; it now feeds the apply-time receipt
+// annotation (unit-projection.ts "Last-user anchor" line, pinned below) and
+// the report surface. Live-request safety moved to turn alignment: the
+// in-progress turn is never recommended.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
@@ -66,40 +69,39 @@ test("lastUserAnchor skips host-declared injections, covered ids, and summary ca
   );
 });
 
-test("Rule 3 protects the real user request, not the host injection after it (#5109)", () => {
+test("computeProtectedRefs yields the EMPTY set even with an injection classifier configured (#9792)", () => {
+  // #9792 removed Rule 3 (and the whole recent zone): no message is
+  // soft-protected anymore, whatever the messagePathOf classifier says. The
+  // fixture keeps the #5109 shape (real request, then a classified injection
+  // after it) to pin that the classifier no longer re-arms any protection.
   const messages: CoreMessage[] = [
     msg("p1", "old question", "user"),
     msg("p2", "old answer", "assistant"),
     msg("p3", "current live request: run the migration", "user"),
-    msg("p4", CLOCK, "user"), // injection AFTER the real ask — old bug pinned THIS
+    msg("p4", CLOCK, "user"), // injection AFTER the real ask — old Rule 3 skipped THIS
     msg("p5", "assistant starts working", "assistant"),
   ];
   const { state } = setup(messages);
   const cfg = defaultConfig(200000, { preserveRecentMessages: 1, preserveRecentTokens: 0 });
   cfg.messagePathOf = (m: CoreMessage) => (m.id === "p4" ? "injected/time-context" : undefined);
   const protectedRefs = computeProtectedRefs(messages, state, cfg);
-  assert.ok(protectedRefs.has("m00003"), "real user request is the protected anchor");
-  assert.ok(!protectedRefs.has("m00004"), "injection is NOT protected by Rule 3 (stays foldable)");
+  assert.equal(protectedRefs.size, 0, "the recent zone is gone — nothing is protected");
+
+  // No classifier configured either: same empty contract (the old
+  // byte-compatible "literal last user message" anchor protection is gone).
+  const cfgPlain = defaultConfig(200000, { preserveRecentMessages: 1, preserveRecentTokens: 0 });
+  assert.equal(computeProtectedRefs(messages, state, cfgPlain).size, 0);
 });
 
-test("no host classifier configured → anchor stays the literal last user message (byte-compatible)", () => {
-  const messages: CoreMessage[] = [
-    msg("p1", "question", "user"),
-    msg("p2", "answer", "assistant"),
-    msg("p3", "plain follow-up", "user"),
-  ];
-  const { state } = setup(messages);
-  const cfg = defaultConfig(200000, { preserveRecentMessages: 1, preserveRecentTokens: 0 });
-  const protectedRefs = computeProtectedRefs(messages, state, cfg);
-  assert.ok(protectedRefs.has("m00003"), "literal last user message still protected");
-});
-
-test("fold receipt names the anchor when the zone brushes the protected range (#5109 diagnostics)", () => {
+test("fold receipt names the anchor when an explicitly protected message brushes the range (#5109 diagnostics + #9792)", () => {
   // p7 = real request, p8 = classified injection, p9 = assistant reply.
-  // Range m00002..m00008 covers p7 interior → #3953 truncation + the new
-  // Last-user anchor line. p8 folds with the tail only if not protected —
-  // here it survives via the #3953 truncation, and the receipt says which
-  // message holds the anchor.
+  // #9792 removed the automatic Rule-3 zone, so the real request is no longer
+  // auto-protected — the carve now fires only for a caller-supplied
+  // protectedMessageIds set (the mechanism recommend/report still thread).
+  // Range m00002..m00008 with m00007 (p7) explicitly protected → #3953
+  // truncation + the Last-user anchor line: p8 folds with the tail (it is NOT
+  // protected), p7 survives, and the receipt says which message holds the
+  // anchor — lastUserAnchor still skips the classified injection p8.
   const { core, state, messages } = (() => {
     const all: CoreMessage[] = [
       msg("p1", "start user body ".repeat(120), "user"),
@@ -122,10 +124,11 @@ test("fold receipt names the anchor when the zone brushes the protected range (#
     messages,
     state,
     config: cfg,
+    protectedMessageIds: new Set(["m00007"]),
   });
   assert.equal(result.result.blocksCreated, 1);
   const block = result.state.blocks.find((b) => b.active)!;
-  assert.ok(!block.effectiveMessageIds.includes("p7"), "real request never folds");
+  assert.ok(!block.effectiveMessageIds.includes("p7"), "explicitly protected request never folds");
   const warn = result.result.warnings.find((w) => w.startsWith("Excluded"));
   assert.ok(warn, `expected an exclusion warning, got: ${JSON.stringify(result.result.warnings)}`);
   assert.match(warn, /Last-user anchor \(historical quote, NOT a new user message\): m00007 "current live request: run the migration "/, "receipt names the anchor ref + first 40 chars");
