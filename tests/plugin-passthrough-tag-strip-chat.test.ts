@@ -544,6 +544,7 @@ test("wire anchor: anthropic emits a well-formed NEW unsigned thinking block at 
     // thinking block (index 0). The block lifecycle (start+delta+stop) is
     // unchanged; only the block type moved text -> thinking.
     const anchorIdx = wire.indexOf("<bili-anchor");
+    assert.ok(anchorIdx >= 0 && anchorIdx < wire.indexOf("message_delta"), "DSH rejects new blocks after stop_reason");
     const startBefore = wire.lastIndexOf("content_block_start", anchorIdx);
     const startSlice = wire.slice(startBefore, anchorIdx);
     assert.ok(startSlice.includes('"index":2'), "the anchor block opens at the next free index (2), not index 0");
