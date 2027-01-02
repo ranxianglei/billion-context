@@ -198,6 +198,39 @@ test("discovery: an empty scan is re-probed when the DB appears later (fresh mac
     }
 });
 
+for (const [initialName, laterName] of [["opencode.db", "opencode-beta.db"], ["opencode-beta.db", "opencode.db"]]) {
+    test(`discovery: ${laterName} appears after ${initialName} was already used`, () => {
+        const fixture = mkFixture([["ses_existing", "ses_existing_parent"]], initialName);
+        withFixture(fixture, () => {
+            assert.equal(opencodeForkParent("ses_existing"), "ses_existing_parent");
+            const db = new DatabaseSync(path.join(fixture.dataDir, "opencode", laterName));
+            try {
+                db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, fork_session_id TEXT)");
+                db.prepare("INSERT INTO session_v2 (id, fork_session_id) VALUES (?, ?)").run("ses_new_channel", "ses_new_parent");
+            } finally {
+                db.close();
+            }
+            assert.equal(opencodeForkParent("ses_new_channel"), "ses_new_parent");
+            assert.equal(opencodeForkParent("ses_existing"), "ses_existing_parent");
+        });
+    });
+}
+
+test("discovery: a later unrelated SQLite file is not a channel database", () => {
+    const fixture = mkFixture([["ses_existing", "ses_existing_parent"]]);
+    withFixture(fixture, () => {
+        assert.equal(opencodeForkParent("ses_existing"), "ses_existing_parent");
+        const db = new DatabaseSync(path.join(fixture.dataDir, "opencode", "backup.db"));
+        try {
+            db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, fork_session_id TEXT)");
+            db.prepare("INSERT INTO session_v2 (id, fork_session_id) VALUES (?, ?)").run("ses_backup", "ses_backup_parent");
+        } finally {
+            db.close();
+        }
+        assert.equal(opencodeForkParent("ses_backup"), undefined);
+    });
+});
+
 test("degradation: a corrupt DB file degrades to no lineage (never throws)", () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-opencode-corrupt-"));
     fs.writeFileSync(path.join(dataDir, "opencode.db"), "this is not a sqlite database");

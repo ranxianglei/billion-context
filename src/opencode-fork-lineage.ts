@@ -54,12 +54,9 @@ function opencodeDataDir(): string {
 
 // Candidate DB paths: OPENCODE_DB (explicit) first, then the data dir's
 // opencode.db + opencode-<channel>.db variants (the CLI picks the file by
-// channel; we cannot know it, so try every candidate). An EMPTY result is
-// not cached: the DB may not exist yet at first probe (fresh machine, proxy
-// started before opencode's first run) and must be re-probed next session.
-let candidatePaths: string[] | undefined;
+// channel; we cannot know it, so try every candidate). Scan for each uncached
+// session: another channel can create its DB while the proxy stays running.
 function candidateDbPaths(): string[] {
-    if (candidatePaths !== undefined) return candidatePaths;
     const paths: string[] = [];
     const explicit = process.env.OPENCODE_DB;
     if (explicit && explicit !== ":memory:") paths.push(explicit);
@@ -73,7 +70,6 @@ function candidateDbPaths(): string[] {
     } catch {
         // data dir absent — no candidates
     }
-    if (paths.length > 0) candidatePaths = paths;
     return paths;
 }
 
@@ -115,11 +111,10 @@ export function opencodeForkParent(sessionId: string): string | undefined {
     return cacheAndReturn(sessionId, undefined);
 }
 
-/** Test seam: clear the per-process caches (candidate DB paths, per-session
- *  fork-parent results, the node:sqlite probe) so a test can repoint
+/** Test seam: clear the per-process caches (per-session fork-parent results,
+ *  the node:sqlite probe) so a test can repoint
  *  XDG_DATA_HOME / OPENCODE_DB and re-probe. */
 export function _resetOpencodeForkLineageForTest(): void {
     forkParentCache.clear();
-    candidatePaths = undefined;
     sqliteModule = null;
 }
