@@ -1228,15 +1228,15 @@ export function sideRequestGuard(
 // client-specific markers. The verdict is recorded on the session
 // (metadata.pluginSource) so later requests can read the category from the
 // store first.
-export type PluginSource = "conversation" | "title" | "utility";
+type PluginSource = "conversation" | "title" | "utility";
 
 /** omp's title-gen stamps a FIXED 1024 output budget (#1897: verified in
  *  oh-my-pi source; its main turns carry the model's max output instead).
  *  Client-scoped because the value is omp's own contract, not a general
  *  side-request budget (that stays SIDE_REQUEST_MAX_TOKENS). */
-export const OMP_TITLE_MAX_TOKENS = 1024;
+const OMP_TITLE_MAX_TOKENS = 1024;
 
-export interface PluginSourceSignals {
+interface PluginSourceSignals {
     /** x-bili-plugin-agent header value (pluginRequestAgentHeader). */
     requestAgent?: string;
     /** #6880 declared purpose header (pre-gated behind x-bili-plugin). */
