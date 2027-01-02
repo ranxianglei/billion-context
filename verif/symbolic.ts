@@ -1808,9 +1808,16 @@ const mergeBranch = (
             }
           }
           const newObj: SymVal = { kind: "obj", fields, presence, ...(symFields ? { symFields } : {}) };
+          // JS reference semantics — a delete mutates the object in place:
+          // every alias binding and container still holding `base` must see
+          // the slot vanish (same rule as the member-write path).
+          if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next: newObj });
+          rebindAliasBindings(frame, base, newObj);
           writeLValue(t.expression, newObj, frame, st, depth);
           return { kind: "bool", t: bool(ctx, true) };
         }
+        degrade(st, expr, `delete on ${base.kind} with ${idx.kind} index`);
+        return { kind: "bool", t: bool(ctx, true) };
       } else if (ts.isPropertyAccessExpression(t)) {
         const base = evalExpr(t.expression, frame, st, depth);
         if (isObj(base)) {
@@ -1827,10 +1834,13 @@ const mergeBranch = (
           // them (identity-based pair replay missed the fresh slot objs).
           const newObj: SymVal = { kind: "obj", fields, presence, ...(base.symFields ? { symFields: new Map(base.symFields) } : {}) };
           if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next: newObj });
-          replaceAliasInFrame(frame, base, newObj);
+          rebindAliasBindings(frame, base, newObj);
           writeLValue(t.expression, newObj, frame, st, depth);
           return { kind: "bool", t: bool(ctx, true) };
         }
+        degrade(st, expr, `delete on ${base.kind}`);
+      } else {
+        degrade(st, expr, "delete of non-member target");
       }
       return { kind: "bool", t: bool(ctx, true) };
     }
@@ -1970,6 +1980,16 @@ const mergeBranch = (
         if (hit) frame.vars.set(vn, { kind: "obj", fields: nf, presence: vv.presence, ...(vv.symFields ? { symFields: new Map(vv.symFields) } : {}) } as SymVal);
       }
     }
+  };
+  // JS reference semantics: a container mutation must be visible through
+  // every binding still holding the same value (`const b = a`) and through
+  // containers holding it as a slot/field — rebinding only the written name
+  // left every alias with the stale contents/length.
+  const rebindAliasBindings = (frame: Frame, base: SymVal, next: SymVal): void => {
+    for (const [vn, vv] of frame.vars) {
+      if (vv === base) frame.vars.set(vn, next);
+    }
+    replaceAliasInFrame(frame, base, next);
   };
   const writeLValue = (target: ts.Expression, value: SymVal, frame: Frame, st: RunState, depth: number): boolean => {
     if (ts.isNonNullExpression(target)) return writeLValue(target.expression, value, frame, st, depth);
