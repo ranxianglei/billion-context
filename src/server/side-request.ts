@@ -1088,7 +1088,16 @@ export function restoreOutputBudget(
     // it must not seed the high-water as if it were proven health.
     const collapsed = dshLane === true && ceiling !== undefined && value < ceiling;
     if (value > SIDE_REQUEST_MAX_TOKENS && !collapsed) {
-        session.metadata.outputBudgetHighWater = value;
+        // #9596: never let a healthy value ABOVE a known output ceiling re-seed an
+        // over-bound high-water. DSH sends above-ceiling budget values on healthy
+        // turns; recording one verbatim makes the starved/collapsed branch below
+        // correct it back to the ceiling on the next turn, only for the next
+        // healthy turn to re-poison it — the warn repeats on every cycle
+        // (observed 57x in one session) and a later turn with no ceiling source
+        // could restore the stale over-bound value verbatim. Capping the stored
+        // scalar at the known ceiling keeps it stable; below-ceiling and
+        // ceiling-less values stay verbatim.
+        session.metadata.outputBudgetHighWater = ceiling !== undefined ? Math.min(value, ceiling) : value;
         // #2904: a healthy (non-starved) budget means the client's own estimate
         // recovered — the active no-ceiling pin for THIS model is gone, so drop
         // its marker (other models' markers are untouched).

@@ -527,6 +527,48 @@ test("restoreOutputBudget: a KNOWN ceiling with value >= ceiling is healthy — 
     assert.equal(midBandWarns(), 1, "no ceiling -> the warn still fires exactly once");
 });
 
+// #9596: the stored output-budget high-water must never be re-poisoned above a
+// KNOWN model output ceiling by a healthy client value. Incident: DSH alternates
+// healthy above-ceiling values (429042, 431152, ... > ceiling 256000) with
+// collapsed below-ceiling values (65536) in the same session. Before the fix:
+//   healthy turn: outputBudgetHighWater = value (above ceiling, verbatim)
+//   collapsed turn: highWater > ceiling -> corrected to ceiling + WARN
+//   next healthy turn: high-water re-poisoned -> WARN repeats on every cycle
+// bili.log showed 57 such warns in session-2299 (20:28:48–22:30:21) and 16 in
+// session-c8a6. Capping the stored scalar at the known ceiling keeps it stable.
+test("restoreOutputBudget: healthy value above known ceiling caps the stored high-water (#9596)", () => {
+    const s = metaSession("9596-cap");
+    const tools = [{ name: "t" }];
+    const healthy: { max_tokens: number; tools: unknown[]; model: string } = { max_tokens: 429_042, tools, model: "deepseek/deepseek-v4.1-flash-fast" };
+    restoreOutputBudget(healthy, s, noopLog, 256_000, true);
+    assert.equal(healthy.max_tokens, 429_042, "the healthy request's own value still passes verbatim (#4501)");
+    assert.equal(s.metadata.outputBudgetHighWater, 256_000, "over-ceiling healthy value is stored capped at the known ceiling, not verbatim");
+});
+
+test("restoreOutputBudget: alternating healthy/collapsed turns do not repeat the ceiling correction (#9596)", () => {
+    const warns: string[] = [];
+    const log = (lvl: string, msg: string): void => { if (lvl === "warn") warns.push(msg); };
+    const s = metaSession("9596-osc");
+    const tools = [{ name: "t" }];
+    for (const value of [429_042, 65_536, 431_152, 65_536, 434_857, 65_536]) {
+        const body: { max_tokens: number; tools: unknown[]; model: string } = { max_tokens: value, tools, model: "deepseek/deepseek-v4.1-flash-fast" };
+        restoreOutputBudget(body, s, log, 256_000, true);
+        const expected = value >= 256_000 ? value : 256_000;
+        assert.equal(body.max_tokens, expected, `value ${value} -> ${expected}`);
+        assert.equal(s.metadata.outputBudgetHighWater, 256_000, "the stored high-water stays capped at the ceiling");
+    }
+    assert.equal(warns.filter((w) => w.includes("exceeds")).length, 0, "no repeated high-water-exceeds-ceiling warnings");
+});
+
+test("restoreOutputBudget: ceiling-less and below-ceiling learning stays verbatim (#9596 negative)", () => {
+    const s = metaSession("9596-no-ceil");
+    restoreOutputBudget({ max_tokens: 429_042, model: "prov/no-ceiling" }, s, noopLog);
+    assert.equal(s.metadata.outputBudgetHighWater, 429_042, "no ceiling known -> value recorded verbatim as before");
+    const s2 = metaSession("9596-below");
+    restoreOutputBudget({ max_tokens: 50_000, model: "prov/ceiling" }, s2, noopLog, 131_072);
+    assert.equal(s2.metadata.outputBudgetHighWater, 50_000, "below-ceiling value recorded verbatim as before");
+});
+
 test("resolveKnownOutputCeiling: runtime-info > launcher > declared > registry rank order (#1840)", () => {
     _resetPluginStateForTest();
     setRegistryForTest({ "stepfun/step-5-preview": { limit: { context: 1_000_000, output: 1_000_000 } } });
