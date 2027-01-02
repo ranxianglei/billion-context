@@ -3096,8 +3096,7 @@ const mergeBranch = (
           pushAsum(st, t.le(lenR(recv.t).sub(lenR(a0))));
           return { kind: "num", t: t };
         }
-        case "slice":
-        case "substring": {
+        case "slice": {
           // known string + full-range slice is the identity (keeps JSON.parse
           // of `raw.slice(raw.indexOf("{"))` concrete)
           const rcFold = strConst.get(recv.t);
@@ -3125,6 +3124,73 @@ const mergeBranch = (
           // seq.extract is Int-indexed; our numbers are Real.
           pushAsum(st, ctx.IsInt(start)); pushAsum(st, ctx.IsInt(len));
           return { kind: "str", t: recv.t.extract(ctx.ToInt(start), ctx.ToInt(len)) };
+        }
+        case "substring": {
+          // JS semantics: ToIntegerOrInfinity on each index (NaN→0, ±Infinity
+          // clamp into [0, length], otherwise truncate toward zero), clamp to
+          // [0, length], then swap when start > end (unlike slice there is no
+          // negative wrap-around). Modeled in Int with NO domain assumptions:
+          // fractional/negative Real inputs stay in the domain, and SMT
+          // to_int (= floor) clamped to >= 0 equals trunc(x) clamped, since
+          // every x < 0 maps to 0 either way. The upper clamp needs no ITE:
+          // str.substr truncates at the string end exactly like JS substring.
+          if (args.length === 0) return recv;
+          if (args.length >= 1 && !isNum(args[0])) { degrade(st, at, "substring with non-numeric start"); return { kind: "any" }; }
+          if (args.length >= 2 && !isNum(args[1])) { degrade(st, at, "substring with non-numeric end"); return { kind: "any" }; }
+          const rcFold = strConst.get(recv.t);
+          if (rcFold !== undefined) {
+            const c0 = isNum(args[0]) ? numC(args[0].t) : 0;
+            const c1 = args.length >= 2 && isNum(args[1]) ? numC(args[1].t) : undefined;
+            if (c0 !== undefined && (args.length < 2 || c1 !== undefined)) {
+              const cut = args.length >= 2 ? rcFold.substring(c0, c1) : rcFold.substring(c0);
+              return { kind: "str", t: ctx.String.val(cut) };
+            }
+          }
+          const LI = recv.t.length() as Term;
+          const zeroI = ctx.Int.val(0);
+          const leI = (a: Term, b: Term): Bool<"main"> => {
+            const av = typeof a.c === "number" ? a.c : undefined;
+            const bv = typeof b.c === "number" ? b.c : undefined;
+            if (av !== undefined && bv !== undefined) return bool(ctx, av <= bv);
+            return ctx.app2("<=", a, b, "Bool") as Bool<"main">;
+          };
+          const minI = (a: Term, b: Term): Term => {
+            if (a === b) return a;
+            const c = leI(a, b);
+            if (c.c === true) return a;
+            if (c.c === false) return b;
+            return ctx.If(c, a, b);
+          };
+          const maxI = (a: Term, b: Term): Term => {
+            if (a === b) return a;
+            const c = leI(a, b);
+            if (c.c === true) return b;
+            if (c.c === false) return a;
+            return ctx.If(c, b, a);
+          };
+          const subI = (a: Term, b: Term): Term => {
+            const av = typeof a.c === "number" ? a.c : undefined;
+            const bv = typeof b.c === "number" ? b.c : undefined;
+            if (av !== undefined && bv !== undefined) return ctx.Int.val(av - bv);
+            if (bv === 0) return a;
+            if (a === b) return zeroI;
+            return ctx.app2("-", a, b, "Int");
+          };
+          const idxI = (raw: Num): Term => {
+            const c = numC(raw);
+            if (c !== undefined) {
+              const tr = Number.isNaN(c) ? 0 : Math.trunc(c);
+              if (tr <= 0) return zeroI;
+              if (!Number.isFinite(tr)) return LI; // +Infinity clamps to length
+              return ctx.Int.val(tr);
+            }
+            return maxI(ctx.ToInt(raw), zeroI);
+          };
+          const cStart = isNum(args[0]) ? idxI(args[0].t) : zeroI;
+          const cEnd = args.length >= 2 && isNum(args[1]) ? idxI(args[1].t) : LI;
+          const start = minI(cStart, cEnd);
+          const end = maxI(cStart, cEnd);
+          return { kind: "str", t: recv.t.extract(start, subI(end, start)) };
         }
         case "charCodeAt": {
           const a0 = isNum(args[0]) ? args[0].t : null;
