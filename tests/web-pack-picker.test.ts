@@ -92,15 +92,19 @@ test("#5319 web half: GET /__bili/packs lists resolved packs with provenance", a
         await waitReady(port);
         const r = await get(port, "/__bili/packs");
         assert.equal(r.status, 200);
-        const data = JSON.parse(r.body) as { packs?: Array<{ name: string; version: string | null; description: string | null; source: string }> };
+        const data = JSON.parse(r.body) as { packs?: Array<{ name: string; version: string | null; description: string | null; source: string; user: boolean }> };
         assert.ok(Array.isArray(data.packs) && data.packs.length > 0, "pack list present");
         const byName = new Map(data.packs.map((p) => [p.name, p]));
         assert.equal(byName.get("default")?.source, "builtin:default");
+        assert.equal(byName.get("default")?.user, false, "#9866 builtin pack is read-only");
         assert.equal(byName.get("lean")?.source, "builtin:lean");
+        assert.equal(byName.get("lean")?.user, false, "#9866 builtin pack is read-only");
         assert.equal(byName.get("chat")?.source, "shipped:chat", "#5320 shipped builtin listed");
+        assert.equal(byName.get("chat")?.user, false, "#9866 shipped pack is read-only");
         const zz = byName.get("zz-test");
         assert.ok(zz, "user-dir file pack listed");
         assert.ok(zz.source.startsWith("file:"), `user pack source is a file origin, got ${zz.source}`);
+        assert.equal(zz.user, true, "#9866 user-dir pack flagged editable by server");
     } finally {
         proxy.close();
     }

@@ -80,6 +80,15 @@ interface AdminCtx {
     bootReady: () => boolean;
 }
 
+// #9866: a pack belongs to the user dir only when its `file:` provenance IS
+// exactly `<userDir>/<name>.json` (path-normalized, so Windows separators are
+// handled and a sibling dir sharing a prefix cannot match).
+export function isUserPackFile(name: string, source: string, userDir: string): boolean {
+    if (!source.startsWith("file:")) return false;
+    const expected = path.resolve(path.join(userDir, `${name}.json`));
+    return path.resolve(source.slice("file:".length)) === expected;
+}
+
 // #1537: reduce a Host-header value or a URL hostname to its bare lowercase
 // name — strip a trailing :port and the [..] brackets around an IPv6 literal.
 // Returns undefined for empty/unparseable input. The admin-origin gate uses it
@@ -371,12 +380,21 @@ export async function handleAdminRoute(req: http.IncomingMessage, res: http.Serv
     // the project > user > shipped > builtin chain, first-wins per name.
     // Read-only; every /__bili/ URL already passed the loopback/origin gates.
     if (req.method === "GET" && req.url === "/__bili/packs") {
+        const userDir = path.join(configDir(), "packs");
         const packs = listResolvedPacks()
-            .map((p) => ({ name: p.name, version: p.version ?? null, description: p.description ?? null, source: p.source }));
+            .map((p) => ({
+                name: p.name,
+                version: p.version ?? null,
+                description: p.description ?? null,
+                source: p.source,
+                user: isUserPackFile(p.name, p.source, userDir),
+            }));
         // #5328: the panel needs the user-pack dir to decide which listed
         // entries it may edit/delete; the server is the authority on it.
+        // #9866: `user` is the authoritative ownership flag, so the browser
+        // never has to parse source paths.
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ packs, userDir: path.join(configDir(), "packs") }));
+        res.end(JSON.stringify({ packs, userDir }));
         return;
     }
     // #5344: base texts for the guided pack-editor form (tri-state resolved
