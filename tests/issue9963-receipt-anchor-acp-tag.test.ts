@@ -213,7 +213,7 @@ test("#9963: the gated filter (explicit skipCarrierBooking: true) books no carri
     assert.equal(carriers.length, 0, "the plugin channel lands no carrier row");
 });
 
-test("#9963 (B#1): the appended stamp PRESERVES the user-visible marker — buildVisibilityMarker still renders the 'Compressed …' heading, never the raw anchor", { timeout: 60_000 }, () => {
+test("#9963 (B#1 reversed, owner 2027-01-02): the compress marker carries the VISIBLE receipt anchor — buildVisibilityMarker renders the 'Compressed …' heading AND the <bili-anchor> post-fold cut point", { timeout: 60_000 }, () => {
     const s = setup("s-9963-marker");
     const heading = "[Compressed m00001–m00005 → 1 block(s), ~69575 tokens saved.] folded at 2027-01-01 20:54:05";
     const receipt = bookEgressCompressFold({
@@ -227,7 +227,11 @@ test("#9963 (B#1): the appended stamp PRESERVES the user-visible marker — buil
     const marker = buildVisibilityMarker("compress", receipt);
     assert.ok(marker.startsWith("\n📦 [ACP] "), "the marker keeps the 📦 [ACP] shell");
     assert.ok(marker.includes("Compressed m00001–m00005"), "the marker shows the 'Compressed …' heading (B#1)");
-    assert.ok(!marker.includes("<bili-anchor"), "the marker never leaks the raw anchor (B#1)");
+    // B#1 REVERSED (owner 2027-01-02, #10014/#9963): the compress receipt anchor
+    // is the client's post-fold re-anchor cut point and MUST be visible on the 📦
+    // marker — without it a fold + restart wedges at a retired anchor (500 loop).
+    assert.ok(marker.includes("<bili-anchor"), "the marker carries the visible receipt anchor (B#1 reversed)");
+    assert.match(marker, /<bili-anchor rid="\d{1,15}"><\/bili-anchor>/, "the visible anchor is a well-formed live-rid cut point");
 });
 
 test("#9963 (A#1): a later PLUGIN fold on a session that already holds a carrier is NOT stamped with that stale carrier — only THIS fold's booked carriers count", { timeout: 60_000 }, () => {
