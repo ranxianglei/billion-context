@@ -48,6 +48,7 @@ import {
   buildCompressibleRange,
   computeProtectedRefs,
   hasHoleRefBetween,
+  isSyntheticOrPruned,
   refNumber,
   screenRecommendedUnits,
 } from "./recommend.js";
@@ -383,6 +384,19 @@ function buildSpanRanges(
     // holeRefNums. Skipping it (rather than accumulating it) is what lets the
     // hasHoleRefBetween split below open a fresh sub-range on the far side.
     if (refNum !== null && holeRefNums.has(refNum)) continue;
+    // #10296 (funnel stranding): a rendered summary carrier (acp_summary_bN) is
+    // never compressible, and the plan door rejects any range endpointing on it
+    // (summary-endpoint). buildCompressibleRanges skips it via
+    // isSyntheticOrPruned; buildSpanRanges must do the same, or the carrier
+    // becomes the START ref of the range behind it and that whole region is
+    // rejected wholesale — stranding it (live case: the region head folded to
+    // nothing while only the post-carrier tail was offered). Close the open
+    // range so the next range begins at the first real message after the carrier.
+    if (isSyntheticOrPruned(m, covered)) {
+      flush();
+      openedAfterHole = true;
+      continue;
+    }
     // A hole strictly between the last accumulated ref and this one → close the
     // current sub-range; the next one opens after the hole (noMergeBefore).
     if (lastRefNum !== null && refNum !== null) {
