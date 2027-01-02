@@ -232,13 +232,23 @@ function foldArith(ctx: Context, op: string, a: Term, b: Term, sign: number, mul
 }
 
 function foldCmp(ctx: Context, op: string, a: Term, b: Term): Term {
+  if (a === b) {
+    if (op === "=" || op === "<=" || op === ">=") return lit(ctx, "true", "Bool", true);
+    if (op === "distinct" || op === "<" || op === ">") return lit(ctx, "false", "Bool", false);
+  }
   const av = typeof a.c === "number" ? a.c : undefined;
   const bv = typeof b.c === "number" ? b.c : undefined;
   if (av !== undefined && bv !== undefined) {
-    const v = op === "<" ? av < bv : op === "<=" ? av <= bv : op === ">" ? av > bv : av >= bv;
-    return lit(ctx, String(v), "Bool", v);
+    const v =
+      op === "=" ? av === bv :
+      op === "distinct" ? av !== bv :
+      op === "<" ? av < bv :
+      op === "<=" ? av <= bv :
+      op === ">" ? av > bv :
+      op === ">=" ? av >= bv :
+      undefined;
+    if (v !== undefined) return lit(ctx, String(v), "Bool", v);
   }
-  if (a === b && (op === "<=" || op === ">=")) return lit(ctx, "true", "Bool", true);
   return ctx.app2(op, a, b, "Bool");
 }
 
