@@ -1043,23 +1043,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         const init0 = d.initializer ? evalExpr(d.initializer, frame, st, depth) : { kind: "undef" as const };
         if (init0 === undefined) console.log("[INIT-UNDEFINED] line", lineOf(d), ts.isIdentifier(d.name) ? d.name.text : "pattern");
         const init: SymVal = init0 === undefined ? { kind: "any" } : init0;
-        if (ts.isIdentifier(d.name)) {
-          frame.vars.set(d.name.text, init);
-        } else if (ts.isObjectBindingPattern(d.name)) {
-          for (const el of d.name.elements) {
-            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
-            const propName = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
-            frame.vars.set(el.name.text, member(init, propName, el, st));
-          }
-        } else if (ts.isArrayBindingPattern(d.name)) {
-          const arrV = init.kind === "arr" ? init : { kind: "any" as const };
-          if (arrV.kind === "arr") d.name.elements.forEach((el, j) => {
-            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) return;
-            frame.vars.set(el.name.text, elementAccess(arrV, { kind: "num", t: num(ctx, j) }, el, st));
-          });
-        } else {
-          bad(stmt, "non-identifier declaration");
-        }
+        bindPattern(d.name, init, frame, st, depth);
       }
       return;
     }
@@ -1119,7 +1103,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         iter = vals.kind === "arr" ? vals : ({ kind: "arr", elems: [], len: num(ctx, 0) } as SymVal);
       }
       if (!isArr(iter)) { degrade(st, stmt, "for-of over non-array"); return; }
-      bindForVar(stmt.initializer, { kind: "undef" }, frame);
+      bindForVar(stmt.initializer, { kind: "undef" }, frame, st, depth, true);
       // Dead-slot pruning: when the array length is a KNOWN constant, skip
       // slots beyond it entirely — executing dead iterations would pollute
       // live state with out-of-bounds degradations and any-values.
@@ -1137,7 +1121,7 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
         const prBefore = st.pendingRets.length;
         const elemFrame: Frame = { vars: new Map(frame.vars) };
         const elemState: RunState = { ...st, ret: null, pendingRets: [], hardRet: false, thrown: null, breakCond: null, continueCond: null, assumptions: st.assumptions, degradations: st.degradations };
-        bindForVar(stmt.initializer, iter.elems[k], elemFrame);
+        bindForVar(stmt.initializer, iter.elems[k], elemFrame, elemState, depth);
         execStmt(stmt.statement, elemFrame, elemState, depth);
         mergeBranch(frame, st, guard, elemFrame, elemState, null, null);
         st.continueCond = null; // continue ends only this iteration
@@ -1177,9 +1161,8 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
       if (stmt.initializer) {
         if (ts.isVariableDeclarationList(stmt.initializer)) {
           for (const d of stmt.initializer.declarations) {
-            if (ts.isIdentifier(d.name)) {
-              frame.vars.set(d.name.text, d.initializer ? evalExpr(d.initializer, frame, st, depth) : { kind: "undef" });
-            }
+            const v = d.initializer ? evalExpr(d.initializer, frame, st, depth) : { kind: "undef" as const };
+            bindPattern(d.name, v, frame, st, depth);
           }
         } else {
           evalExpr(stmt.initializer, frame, st, depth);
@@ -1393,29 +1376,261 @@ export function translateFunction(input: TranslateInput): { exec: () => ExecOut 
   };
 
 
-  const bindForVar = (init: ts.ForInitializer, value: SymVal, frame: Frame): void => {
-    if (ts.isVariableDeclarationList(init)) {
-      for (const d of init.declarations) {
-        if (ts.isIdentifier(d.name)) frame.vars.set(d.name.text, value);
-        else if (ts.isObjectBindingPattern(d.name)) {
-          // property destructuring with rename: `const { blockId, seqs: blockSeqs } of seeds`
-          // (#4052 follow-up: anchor synthesis iterates blockSeeds this way)
-          for (const el of d.name.elements) {
-            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
-            const propName = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
-            frame.vars.set(el.name.text, member(value, propName, el, st));
-          }
-        }
-        else if (ts.isArrayBindingPattern(d.name)) {
-          // positional destructuring: `[a, b] = pairArray`
-          for (let j = 0; j < d.name.elements.length; j++) {
-            const el = d.name.elements[j];
-            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
-            const v: SymVal = isArr(value) ? (value.elems[j] ?? { kind: "undef" }) : { kind: "undef" };
-            frame.vars.set(el.name.text, v);
-          }
+  const bindPatternAny = (name: ts.BindingName, frame: Frame): void => {
+    if (ts.isIdentifier(name)) { frame.vars.set(name.text, { kind: "any" }); return; }
+    const els: readonly (ts.BindingElement | ts.OmittedExpression)[] = name.elements;
+    for (const el of els) {
+      if (ts.isOmittedExpression(el)) continue;
+      bindPatternAny(el.name, frame);
+    }
+  };
+
+  const declarePatternBindings = (name: ts.BindingName, frame: Frame): void => {
+    if (ts.isIdentifier(name)) { frame.vars.set(name.text, { kind: "undef" }); return; }
+    const els: readonly (ts.BindingElement | ts.OmittedExpression)[] = name.elements;
+    for (const el of els) {
+      if (ts.isOmittedExpression(el)) continue;
+      declarePatternBindings(el.name, frame);
+    }
+  };
+
+  const resolveBindingPropertyKey = (el: ts.BindingElement): { ok: true; key: string } | { ok: false; why: string } => {
+    const pn = el.propertyName;
+    if (!pn) {
+      if (ts.isIdentifier(el.name)) return { ok: true, key: el.name.text };
+      return { ok: false, why: "destructuring binding key" };
+    }
+    if (ts.isIdentifier(pn)) return { ok: true, key: pn.text };
+    if (ts.isStringLiteral(pn) || ts.isNoSubstitutionTemplateLiteral(pn)) return { ok: true, key: pn.text };
+    if (ts.isNumericLiteral(pn)) return { ok: true, key: String(Number(pn.text.replace(/_/g, ""))) };
+    if (ts.isComputedPropertyName(pn)) return { ok: false, why: "destructuring computed property name" };
+    return { ok: false, why: "destructuring property name" };
+  };
+
+  const readDestructuredProp = (obj: Extract<SymVal, { kind: "obj" }>, key: string): SymVal => {
+    let v: SymVal | undefined = obj.fields.get(key);
+    let present: Bool<"main"> | undefined = obj.presence?.get(key);
+    if (obj.symFields) {
+      for (const [kt, e] of obj.symFields) {
+        const match = andFold(strEqF(ctx, kt, ctx.String.val(key)), e.g);
+        if (!match) continue;
+        const mc = constBool(match);
+        if (mc === false) continue;
+        v = v === undefined ? e.v : iteStrict(match, e.v, v);
+        present = present === undefined ? match : orFold(present, match);
+      }
+    }
+    if (v === undefined) return { kind: "undef" };
+    if (present !== undefined) {
+      const pc = constBool(present);
+      if (pc === false) return { kind: "undef" };
+      if (pc !== true) return iteStrict(present, v, { kind: "undef" });
+    }
+    return v;
+  };
+
+  const clearUndefTag = (v: SymVal): SymVal => {
+    if (v.kind !== "num" && v.kind !== "bool" && v.kind !== "str") return v;
+    const copy: Record<string, unknown> = { ...(v as object) };
+    delete copy.undefUnder;
+    return copy as unknown as SymVal;
+  };
+
+  const applyPatternDefault = (
+    val: SymVal,
+    initializer: ts.Expression | undefined,
+    at: ts.Node,
+    frame: Frame,
+    st: RunState,
+    depth: number,
+  ): SymVal => {
+    if (!initializer) return val;
+    if (val.kind === "undef") return evalExpr(initializer, frame, st, depth);
+    if (val.kind === "any") {
+      degrade(st, at, "destructuring default on degraded value");
+      return { kind: "any" };
+    }
+    const uu = (val.kind === "num" || val.kind === "bool" || val.kind === "str")
+      ? (val as { undefUnder?: Bool<"main"> }).undefUnder
+      : undefined;
+    const nn = (val as { nullUnder?: Bool<"main"> }).nullUnder;
+    if (val.kind === "obj" || val.kind === "arr") {
+      if (nn) {
+        const nc = constBool(nn);
+        if (nc !== false) {
+          degrade(st, at, "destructuring default on possibly-nullish object");
+          return { kind: "any" };
         }
       }
+      return val;
+    }
+    if (uu && nn) {
+      degrade(st, at, "destructuring default on possibly-nullish value");
+      return { kind: "any" };
+    }
+    if (uu) {
+      const uc = constBool(uu);
+      if (uc === true) return evalExpr(initializer, frame, st, depth);
+      if (uc === false) return clearUndefTag(val);
+      const def = evalExpr(initializer, frame, st, depth);
+      const base = clearUndefTag(val);
+      if (def.kind === "any" || base.kind === "any") {
+        degrade(st, at, "destructuring default on degraded value");
+        return { kind: "any" };
+      }
+      if (def.kind !== base.kind) {
+        degrade(st, at, "destructuring default merges unlike kinds");
+        return { kind: "any" };
+      }
+      return iteVal(uu, def, base);
+    }
+    return val;
+  };
+
+  const buildObjectRest = (
+    src: Extract<SymVal, { kind: "obj" }>,
+    excluded: Set<string>,
+    at: ts.Node,
+    st: RunState,
+  ): SymVal => {
+    if (src.symFields && src.symFields.size > 0) {
+      degrade(st, at, "object rest over symbolic-key fields");
+      return { kind: "any" };
+    }
+    const fields = new Map<string, SymVal>();
+    const presence = new Map<string, Bool<"main">>();
+    for (const [k, v] of src.fields) {
+      if (excluded.has(k)) continue;
+      const g = src.presence?.get(k);
+      if (g !== undefined) {
+        const gc = constBool(g);
+        if (gc === false) continue;
+        if (gc !== true) presence.set(k, g);
+      }
+      fields.set(k, v);
+    }
+    return { kind: "obj", fields, ...(presence.size ? { presence } : {}) };
+  };
+
+  const bindObjectPattern = (
+    pat: ts.ObjectBindingPattern,
+    value: SymVal,
+    frame: Frame,
+    st: RunState,
+    depth: number,
+  ): void => {
+    if (!isObj(value)) {
+      degrade(st, pat, `object destructuring of ${value.kind}`);
+      for (const el of pat.elements) bindPatternAny(el.name, frame);
+      return;
+    }
+    const nu = value.nullUnder;
+    if (nu && constBool(nu) !== false) {
+      degrade(st, pat, "object destructuring of possibly-nullish object");
+      for (const el of pat.elements) bindPatternAny(el.name, frame);
+      return;
+    }
+    const excluded = new Set<string>();
+    let unmodelable = false;
+    for (const el of pat.elements) {
+      if (el.dotDotDotToken) {
+        if (el.initializer) {
+          degrade(st, el, "object rest with default");
+          bindPatternAny(el.name, frame);
+        } else if (unmodelable) {
+          degrade(st, el, "object rest after unmodelable binding");
+          bindPatternAny(el.name, frame);
+        } else {
+          const restVal = buildObjectRest(value, excluded, el, st);
+          bindPattern(el.name, restVal, frame, st, depth);
+        }
+        continue;
+      }
+      const keyRes = resolveBindingPropertyKey(el);
+      if (!keyRes.ok) {
+        degrade(st, el, keyRes.why);
+        unmodelable = true;
+        bindPatternAny(el.name, frame);
+        continue;
+      }
+      excluded.add(keyRes.key);
+      const raw = readDestructuredProp(value, keyRes.key);
+      const bound = applyPatternDefault(raw, el.initializer, el, frame, st, depth);
+      bindPattern(el.name, bound, frame, st, depth);
+    }
+  };
+
+  const bindArrayPattern = (
+    pat: ts.ArrayBindingPattern,
+    value: SymVal,
+    frame: Frame,
+    st: RunState,
+    depth: number,
+  ): void => {
+    if (!isArr(value)) {
+      degrade(st, pat, `array destructuring of ${value.kind}`);
+      for (const el of pat.elements) {
+        if (ts.isBindingElement(el)) bindPatternAny(el.name, frame);
+      }
+      return;
+    }
+    const nu = value.nullUnder;
+    if (nu && constBool(nu) !== false) {
+      degrade(st, pat, "array destructuring of possibly-nullish array");
+      for (const el of pat.elements) {
+        if (ts.isBindingElement(el)) bindPatternAny(el.name, frame);
+      }
+      return;
+    }
+    for (let j = 0; j < pat.elements.length; j++) {
+      const el = pat.elements[j]!;
+      if (ts.isOmittedExpression(el)) continue;
+      if (el.dotDotDotToken) {
+        const lenC = numC(value.len);
+        const ceil = lenC !== undefined && Number.isInteger(lenC) ? Math.max(0, lenC) : undefined;
+        if (ceil === undefined || ceil > value.elems.length) {
+          degrade(st, el, "array rest with unmodeled length");
+          bindPatternAny(el.name, frame);
+          return;
+        }
+        const rest: Extract<SymVal, { kind: "arr" }> = {
+          kind: "arr",
+          elems: value.elems.slice(j, ceil),
+          len: num(ctx, Math.max(0, ceil - j)),
+        };
+        bindPattern(el.name, rest, frame, st, depth);
+        return;
+      }
+      const slot = elementAccess(value, { kind: "num", t: num(ctx, j) }, el, st);
+      const bound = applyPatternDefault(slot, el.initializer, el, frame, st, depth);
+      bindPattern(el.name, bound, frame, st, depth);
+    }
+  };
+
+  const bindPattern = (
+    name: ts.BindingName,
+    value: SymVal,
+    frame: Frame,
+    st: RunState,
+    depth: number,
+  ): void => {
+    if (ts.isIdentifier(name)) { frame.vars.set(name.text, value); return; }
+    if (ts.isObjectBindingPattern(name)) { bindObjectPattern(name, value, frame, st, depth); return; }
+    bindArrayPattern(name, value, frame, st, depth);
+  };
+
+  const bindForVar = (
+    init: ts.ForInitializer,
+    value: SymVal,
+    frame: Frame,
+    st: RunState,
+    depth: number,
+    declareOnly = false,
+  ): void => {
+    if (!ts.isVariableDeclarationList(init)) return;
+    for (const d of init.declarations) {
+      if (declareOnly) declarePatternBindings(d.name, frame);
+      else bindPattern(d.name, value, frame, st, depth);
     }
   };
 
@@ -2434,17 +2649,13 @@ const mergeBranch = (
     const home: Frame = callerFrame ?? frame;
     try {
     const inner: Frame = { vars: new Map(home.vars) }; // lexical closure
+    const innerState: RunState = runState0();
     // bind parameters (earlier params visible to later default exprs)
     fn.parameters.forEach((prm, pi) => {
-      const pv: SymVal | undefined = args[pi] ?? (prm.initializer ? evalExpr(prm.initializer, inner, innerState, depth + 1) : undefined);
-      const pd: SymVal = pv === undefined ? { kind: "undef" } : pv;
-      if (ts.isIdentifier(prm.name)) inner.vars.set(prm.name.text, pd);
-      else if (ts.isArrayBindingPattern(prm.name)) prm.name.elements.forEach((el, j) => {
-        if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) return;
-        inner.vars.set(el.name.text, elementAccess(pd, { kind: "num", t: num(ctx, j) }, el, st));
-      });
+      const pv: SymVal = args[pi] ?? { kind: "undef" };
+      const pd = applyPatternDefault(pv, prm.initializer, prm, inner, innerState, depth + 1);
+      bindPattern(prm.name, pd, inner, innerState, depth + 1);
     });
-    const innerState: RunState = runState0();
     const body = ts.isFunctionDeclaration(fn) ? fn.body : fn.body;
     if (!body) return { kind: "any" };
     if (ts.isBlock(body)) {
@@ -3337,17 +3548,13 @@ const mergeBranch = (
     caller?: Frame,
   ): SymVal => {
     const inner: Frame = { vars: new Map((env ?? frame).vars) }; // lexical closure
+    const innerState = runState0();
     // bind parameters (earlier params visible to later default exprs)
     cb.parameters.forEach((prm, pi) => {
-      const pv: SymVal | undefined = args[pi] ?? (prm.initializer ? evalExpr(prm.initializer, inner, innerState, depth + 1) : undefined);
-      const pd: SymVal = pv === undefined ? { kind: "undef" } : pv;
-      if (ts.isIdentifier(prm.name)) inner.vars.set(prm.name.text, pd);
-      else if (ts.isArrayBindingPattern(prm.name)) prm.name.elements.forEach((el, j) => {
-        if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) return;
-        inner.vars.set(el.name.text, elementAccess(pd, { kind: "num", t: num(ctx, j) }, el, st));
-      });
+      const pv: SymVal = args[pi] ?? { kind: "undef" };
+      const pd = applyPatternDefault(pv, prm.initializer, prm, inner, innerState, depth + 1);
+      bindPattern(prm.name, pd, inner, innerState, depth + 1);
     });
-    const innerState = runState0();
     if (cb.body && ts.isBlock(cb.body)) execStmt(cb.body, inner, innerState, depth + 1);
     else if (cb.body) innerState.ret = evalExpr(cb.body, inner, innerState, depth + 1);
     const pushAll2 = <T,>(dst: T[], src: T[]): void => { if (src !== dst) for (const x of src) dst.push(x); };
@@ -3645,9 +3852,14 @@ const mergeBranch = (
   // initializers (JS semantics — defaults may reference earlier params) or
   // bind undefined. Without this, later params are simply unbound.
   for (const p of decl.parameters) {
-    if (!ts.isIdentifier(p.name)) continue;
-    if (frame.vars.has(p.name.text)) continue;
-    frame.vars.set(p.name.text, p.initializer ? evalExpr(p.initializer, frame, st, 0) : { kind: "undef" });
+    if (ts.isIdentifier(p.name)) {
+      if (frame.vars.has(p.name.text)) continue;
+      const pv: SymVal = p.initializer ? evalExpr(p.initializer, frame, st, 0) : { kind: "undef" };
+      frame.vars.set(p.name.text, pv);
+    } else {
+      const pv: SymVal = p.initializer ? evalExpr(p.initializer, frame, st, 0) : { kind: "undef" };
+      bindPattern(p.name, pv, frame, st, 0);
+    }
   }
   execStmt(decl.body!, frame, st, 0);
   let finalRet = st.ret;
