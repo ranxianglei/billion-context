@@ -156,6 +156,23 @@ function isBool(v: SymVal | undefined): v is { kind: "bool"; t: Bool<"main"> } {
 function isStr(v: SymVal | undefined): v is { kind: "str"; t: Str } {
   return v !== undefined && v.kind === "str";
 }
+/** JS ToNumber of a compile-time-constant SymVal, or undefined when the
+ *  value is symbolic / not exactly known. */
+function constToNumber(v: SymVal | undefined): number | undefined {
+  if (v === undefined) return undefined;
+  if (v.kind === "num") return numC(v.t);
+  if (v.kind === "bool") {
+    const b = boolConst.get(v.t);
+    return b === undefined ? undefined : (b ? 1 : 0);
+  }
+  if (v.kind === "str") {
+    const s = strConst.get(v.t);
+    return s === undefined ? undefined : Number(s);
+  }
+  if (v.kind === "null") return 0;
+  if (v.kind === "undef") return Number.NaN;
+  return undefined;
+}
 function isArr(v: SymVal | undefined): v is Extract<SymVal, { kind: "arr" }> {
   return v !== undefined && v.kind === "arr";
 }
@@ -2272,7 +2289,39 @@ const mergeBranch = (
         degrade(st, call, "Array.isArray on degraded value");
         return { kind: "any" };
       }
-      if (ns === "String" && meth === "fromCharCode") return { kind: "str", t: ctx.String.val("") }; // degraded, content-neutral
+      if (ns === "String" && (meth === "fromCharCode" || meth === "fromCodePoint")) {
+        const nums: number[] = [];
+        let exact = !call.arguments.some((a) => ts.isSpreadElement(a));
+        for (const v of argVals) {
+          const n = exact ? constToNumber(v) : undefined;
+          if (n === undefined) { exact = false; break; }
+          nums.push(n);
+        }
+        if (!exact || nums.length !== call.arguments.length) {
+          degrade(st, call, `String.${meth} with non-constant arguments`);
+          return { kind: "any" };
+        }
+        if (meth === "fromCharCode") {
+          // JS ToUint16 per argument (NaN/±Infinity → 0, truncate, mod 2^16).
+          const units = nums.map((n) => {
+            if (!Number.isFinite(n)) return 0;
+            const t = Math.trunc(n) % 0x10000;
+            return t < 0 ? t + 0x10000 : t;
+          });
+          return { kind: "str", t: ctx.String.val(String.fromCharCode(...units)) };
+        }
+        // JS fromCodePoint: ToNumber each arg; non-integer or out of
+        // [0, 0x10FFFF] raises RangeError before any result is produced.
+        let out = "";
+        for (const n of nums) {
+          if (!Number.isInteger(n) || n < 0 || n > 0x10ffff) {
+            st.thrown = bool(ctx, true);
+            return { kind: "any" };
+          }
+          out += String.fromCodePoint(n);
+        }
+        return { kind: "str", t: ctx.String.val(out) };
+      }
       if (ns === "JSON") {
         // JSON.parse of a KNOWN string is pure and deterministic — run the
         // real implementation and convert. Degraded args still degrade.
