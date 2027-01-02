@@ -805,6 +805,10 @@ export function createGoogleAdapter(
                 }
 
                 const callIndexes: number[] = [];
+                // #9957: index just past the part that proved the bleed; parts
+                // after it belong to the hallucinated turn and must not ride in
+                // any wire frame.
+                let bleedCut = parts.length;
                 // Whether THIS chunk carries a functionCall part anywhere, not
                 // only before the part being forwarded: a chunk that will be
                 // replayed whole at settle must not also hand the client its
@@ -867,7 +871,10 @@ export function createGoogleAdapter(
                         clean = part.text;
                     } else {
                         const fed = bleed.feed(part.text);
-                        if (fed.bled) turnBled = true;
+                        if (fed.bled) {
+                            turnBled = true;
+                            bleedCut = i + 1;
+                        }
                         clean = tagFilter.push(fed.emit);
                     }
                     if (clean !== part.text) {
@@ -885,11 +892,18 @@ export function createGoogleAdapter(
                 const storedParsed = editedParts || finishReason
                     ? cloneChunk(parsed, { ...(editedParts ? { parts: editedParts } : {}), dropFinishReason: true })
                     : parsed;
+                // #9957: a chunk whose functionCall sibling was dropped with the
+                // bleed tail has no settle replay (callIndexes stays empty), so
+                // its pre-bleed prose still owns a raw frame — built from the
+                // pre-bleed parts only so the dropped sibling never rides along.
+                const frameParsed = turnBled && hasCallPart && callIndexes.length === 0
+                    ? cloneChunk(storedParsed, { parts: (editedParts ?? parts).slice(0, bleedCut) })
+                    : storedParsed;
                 if (callIndexes.length > 0) {
                     rawCallChunks.push({ json: storedParsed === parsed ? json : JSON.stringify(storedParsed), parsed: storedParsed, callIndexes });
-                } else if (!hasCallPart && nonCallPartsOf(storedParsed).length > 0) {
-                    if (partEvents.length === 0 && standaloneSigParts(parsed).length > 0) yield* flushFilter();
-                    const raw = storedParsed === parsed ? rawBuf : sseFrame(storedParsed);
+                } else if ((!hasCallPart || turnBled) && nonCallPartsOf(frameParsed).length > 0) {
+                    if (partEvents.length === 0 && standaloneSigParts(frameParsed).length > 0) yield* flushFilter();
+                    const raw = frameParsed === parsed ? rawBuf : sseFrame(frameParsed);
                     // A frame carrying prose is visible for the loop's retry
                     // gate even when its first part is a signed thought.
                     const carrier = partEvents.find(event => event.kind === "text") ?? partEvents[0];
@@ -902,7 +916,7 @@ export function createGoogleAdapter(
                 // above now owns their wire bytes; record the signatures once
                 // for the proxy-tool rebuild as well.
                 if (callIndexes.length === 0) {
-                    const sigParts = standaloneSigParts(parsed);
+                    const sigParts = standaloneSigParts(frameParsed);
                     if (sigParts.length > 0) {
                         for (const sp of sigParts) {
                             yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
