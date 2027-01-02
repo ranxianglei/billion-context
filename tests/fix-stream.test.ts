@@ -6,9 +6,11 @@ import { createCore, createInitialState } from "acp-kernel";
 import type { Session } from "../src/session.ts";
 import { acquireInFlight, releaseInFlight, getSession } from "../src/session.ts";
 import { runCompressLoop, createResponsesAdapter } from "../src/loop/index.ts";
-import { buildCompressSystemPrompt } from "../src/compress-tool.ts";
+import { ACP_STATUS_OPEN, ACP_STATUS_CLOSE, buildCompressSystemPrompt } from "../src/compress-tool.ts";
 
 function makeCtx(): {
+    protocol?: "responses";
+    textProtocol?: boolean;
     core: ReturnType<typeof createCore>;
     config: Config;
     messages: CoreMessage[];
@@ -69,7 +71,7 @@ async function drainSig(
         ctx,
         { model: "gpt-4o", input: [], stream: true },
         { url: "http://mock", headers: {} },
-        createResponsesAdapter(),
+        createResponsesAdapter(ctx.textProtocol),
         signal,
     )) {
         chunks.push(chunk);
@@ -102,6 +104,40 @@ function reRequestRound(): string {
         COMPLETED,
     ].join("");
 }
+
+test("Responses failed, incomplete and cut turns never dispatch a buffered proxy tool", async t => {
+    const fetch = t.mock.method(globalThis, "fetch", async () => new Response(COMPLETED));
+    const call = fcEvents(0, "call_status", "acp_status", "{}");
+    for (const terminal of [
+        sse("response.failed", { response: { status: "failed", error: { message: "failed" } } }),
+        sse("response.incomplete", { response: { status: "incomplete" } }),
+        sse("error", { type: "error", message: "provider error" }),
+        "data: [DONE]\n\n",
+        "",
+    ]) {
+        const out = await drainSig(new Response(call + terminal).body!, { ...makeCtx(), protocol: "responses" }, undefined);
+        assert.equal(fetch.mock.callCount(), 0, terminal || "EOF");
+        assert.doesNotMatch(out, /response\.completed/);
+    }
+    const trigger = sse("response.output_text.delta", { delta: ACP_STATUS_OPEN + ACP_STATUS_CLOSE });
+    const failed = sse("response.failed", { response: { status: "failed", error: { message: "rejected" } } });
+    const textCtx = { ...makeCtx(), protocol: "responses" as const, textProtocol: true };
+    const out = await drainSig(new Response(trigger + failed).body!, textCtx, undefined);
+    assert.equal(fetch.mock.callCount(), 0);
+    assert.match(out, /rejected/);
+    assert.ok(!out.includes(ACP_STATUS_OPEN));
+});
+
+test("Responses abort interrupts a blocked read", { timeout: 2000 }, async () => {
+    let cancelled = false;
+    const pending = new ReadableStream<Uint8Array>({ cancel() { cancelled = true; } });
+    const abort = new AbortController();
+    const drain = drainSig(pending, { ...makeCtx(), protocol: "responses" }, abort.signal);
+    setImmediate(() => abort.abort());
+    assert.equal(await drain, "");
+    assert.ok(cancelled);
+    assert.equal(pending.locked, false);
+});
 
 test("client-abort: signal aborted during a re-request stops further re-requests", async () => {
     const ac = new AbortController();

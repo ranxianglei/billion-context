@@ -76,7 +76,7 @@ import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
 import { rewriteV1InternalPathToGoogle, v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
 import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
 import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
-import { observeResponsesTerminalState } from "../stream-terminal.js";
+import { boundResponsesBody, observeResponsesTerminalState } from "../stream-terminal.js";
 import { rewriteJsonResponseAsync, type RewriteCtx } from "../stream.js";
 import { safePrefix, safeSuffix, scrubLoneSurrogatesOnWire } from "../text-safe.js";
 import { clearUpstreamAlertsForHost, noteCircuitFailFastLog, recordUpstreamAlert, recordUpstreamCircuitFailure, recordUpstreamCircuitSuccess, upstreamCircuitBlockReason, upstreamCircuitLastFailureKind, upstreamCircuitRetryAfterSeconds, upstreamCircuitSkippedProxy } from "../upstream-alerts.js";
@@ -2571,6 +2571,9 @@ async function forwardCapturedInner(
     let targetOrigin: string | undefined;
     try { targetOrigin = new URL(upstreamUrl).origin; } catch { targetOrigin = undefined; }
     let dumpRaw: Promise<void> | undefined;
+    const responsesSse = prepared
+        ? prepared.protocol === "responses" && prepared.stream && !prepared.commandcode && !prepared.zed && !prepared.sidePassthrough
+        : inferWireProtocol(req.url ?? "") === "responses" && upstream.headers.get("content-type")?.includes("text/event-stream");
     // #7666: three-level resolved degenerate-retry budget (global → provider →
     // model), shared by every plugin strip pipe below (plugin-mode streamed,
     // reset-after-success, title-gen).
@@ -2605,6 +2608,11 @@ async function forwardCapturedInner(
         let clearFakeRetryTimer: (() => void) | undefined;
         try {
             let pluginBody = upstream.body as ReadableStream<Uint8Array>;
+            // The strip pipe bounds its own reader, but a dump sibling or a
+            // fake-completion buffer must see EOF independently of the pipe.
+            if (responsesSse && (opts.dumpSse || maxFakeCompletionRetries() > 0)) {
+                pluginBody = boundResponsesBody(pluginBody);
+            }
             // #1295: the JSONL wire has no fake-completion shape to detect —
             // its finish event IS the terminal frame.
             if (prepared.stream && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
@@ -2779,6 +2787,10 @@ async function forwardCapturedInner(
     // response (any turn, not just compress-injected). Buffering is required:
     // the retry re-requests before the client sees the fake completion.
     let responseBody: ReadableStream<Uint8Array> = upstream.body;
+    // Bound the common source before it can split into independent readers
+    // (dump / native compact observer) or be buffered for a fake-turn retry.
+    const useRewriter = prepared !== null && prepared.compressInjected && prepared.processedMessages.length > 0;
+    if (responsesSse && (!useRewriter || opts.dumpSse || maxFakeCompletionRetries() > 0)) responseBody = boundResponsesBody(responseBody);
     let clearFakeRetryTimer: (() => void) | undefined;
     // #411: every body-consuming path below must clear the upstream idle timer
     // even when it throws (client abort / upstream cut) — previously an abort
@@ -2793,7 +2805,7 @@ async function forwardCapturedInner(
             // never the raw client body: upstream may have rejected those raw
             // bytes earlier in this session, and a 400'd hint would present the
             // fake completion instead of a corrected turn.
-            const resolved = await resolveFakeCompletion(upstream.body, {
+            const resolved = await resolveFakeCompletion(responseBody, {
                 protocol: prepared.protocol,
                 wireBody,
                 wrapBody: v1Active ? v1Wrap : undefined,
@@ -2834,10 +2846,6 @@ async function forwardCapturedInner(
     // enter the compress loop — but their chat SSE still gets render-tag
     // echo stripping (#460) below, so history-borne tags echoed in model
     // prose cannot leak to the client and amplify via its replay.
-    const useRewriter =
-        prepared !== null &&
-        prepared.compressInjected &&
-        prepared.processedMessages.length > 0;
     if (!useRewriter || prepared === null) {
         // #2328: pipes cite the first upstream response's HTTP identity.
         const upstreamMeta: UpstreamMeta = {
@@ -3680,7 +3688,8 @@ async function resolveFakeCompletion(
                     opts.log("warn", `[${sid}] fake-completion retry rejected (HTTP ${r.response.status}); presenting original`);
                     break;
                 }
-                const retried = await bufferStreamIfFits(r.response.body, fakeBufCap());
+                const retryBody = opts.protocol === "responses" ? boundResponsesBody(r.response.body) : r.response.body;
+                const retried = await bufferStreamIfFits(retryBody, fakeBufCap());
                 if (!Buffer.isBuffer(retried)) {
                     handedOff = true;
                     return { body: retried, clearTimer: r.clearTimer };

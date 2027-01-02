@@ -31,6 +31,7 @@ import { executeReadOriginalImage } from "../image-rescale.js";
 import { recordThreadTail } from "../server/thread-tracking.js";
 import { recordResponsesWireTail } from "../server/responses-delta-lane.js";
 import { applyRanges } from "../stream.js";
+import { boundResponsesBody } from "../stream-terminal.js";
 import { applyConfiguredCompression } from "../external-summary-compress.js";
 import { recordCompressAttempt } from "../compress-result.js";
 import { executeAcpRetire, executeAcpRestore, executeAcpRewrite, effectiveBlockOpsConfig } from "../acp-block-ops.js";
@@ -353,7 +354,7 @@ export type ParsedStreamEvent =
     // rawHandled: the adapter carries this delta in another event's complete
     // frame (or buffers that frame until tool settlement). Keep accounting it,
     // but do not synthesize a second client frame in continuation rounds.
-    | { kind: "text"; delta: string; raw?: Buffer; rawHandled?: boolean; rawGooglePart?: GooglePart }
+    | { kind: "text"; delta: string; raw?: Buffer; rawHandled?: boolean; rawGooglePart?: GooglePart; startMessage?: boolean }
     // round2-hold: withheld marks a reasoning PAYLOAD the adapter kept off the
     // client wire (bili-owned round ≥ 2 on a signing upstream — see
     // ParseStreamOpts.upstreamSignsThinking). It still feeds the loop's
@@ -430,7 +431,13 @@ export interface ExtractedTextTriggers {
  * has no signature contract to violate.
  */
 export interface ParseStreamOpts {
+    /** Interrupt a pending upstream read when the downstream client leaves. */
+    signal?: AbortSignal;
     upstreamSignsThinking?: boolean;
+    /** Responses must withhold exactly the function calls this session executes. */
+    isProxyTool?: (name: string) => boolean;
+    /** Round one consumes a response to an already-sent body, before buildRequest. */
+    historyCallIds?: ReadonlySet<string>;
 }
 
 export interface CompressLoopAdapter {
@@ -753,6 +760,7 @@ export async function* runCompressLoop(
         activeClearTimer = respResult.clearTimer;
         if (ctx.dumpSse && body) {
             loopFetchSeq += 1;
+            if (ctx.protocol === "responses") body = boundResponsesBody(body);
             const sid = (ctx.session.id ?? "unknown").replace(/[^a-zA-Z0-9_-]/g, "_");
             const [read, dump] = body.tee();
             try {
@@ -805,6 +813,17 @@ export async function* runCompressLoop(
     // computed once; the per-attempt side (a signature_delta seen while
     // streaming) is tracked with the other attempt state below.
     const historyHasSignedThinking = bodyHasSignedThinking(requestBody);
+    const historyCallIds = new Set<string>();
+    if (ctx.protocol === "responses") {
+        for (const message of coreMessages) {
+            if (message.toolCallId) historyCallIds.add(message.toolCallId);
+        }
+        if (Array.isArray(requestBody.input)) {
+            for (const item of requestBody.input) {
+                if (typeof item?.call_id === "string") historyCallIds.add(item.call_id);
+            }
+        }
+    }
     // round2-hold: two evidence scopes, because the adapter must decide BEFORE
     // it knows how this attempt ends.
     //  - attempt: bars the re-fetch once an unsigned block is on the wire
@@ -1018,13 +1037,18 @@ export async function* runCompressLoop(
                 // stateful bytes. Tell the adapter whether this upstream is known to
                 // sign thinking, so it can keep round-2 thinking off the wire until
                 // the signature makes it valid (see ParseStreamOpts).
-                const parseOpts: ParseStreamOpts = { upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn };
+                const parseOpts: ParseStreamOpts = {
+                    signal,
+                    upstreamSignsThinking: historyHasSignedThinking || sawSignedThinkingThisTurn,
+                    isProxyTool: name => isProxyToolFor(name, ctx.session, ctx.config),
+                    historyCallIds,
+                };
                 for await (const ev of adapter.parseStream(currentUpstream, round, parseOpts)) {
                     if (signal?.aborted) break;
                     if (ev.kind === "text") {
                         assistantText += ev.delta;
                         let tp = roundParts[roundParts.length - 1];
-                        if (!tp || tp.kind !== "text" || tp.rawGooglePart !== undefined || ev.rawGooglePart !== undefined) {
+                        if (ev.startMessage || !tp || tp.kind !== "text" || tp.rawGooglePart !== undefined || ev.rawGooglePart !== undefined) {
                             tp = { kind: "text", text: "", ...(ev.rawGooglePart ? { rawGooglePart: ev.rawGooglePart } : {}) };
                             roundParts.push(tp);
                         }
@@ -1134,6 +1158,7 @@ export async function* runCompressLoop(
                 // this attempt before a retry replaces currentUpstream. A dump
                 // tee can still own its sibling, so do not await cancellation.
                 void currentUpstream.cancel().catch(() => {});
+                if (signal?.aborted) return;
 
                 // #2701: threads acceptance. This round's response started ⇔
                 // the tail advanced past the id the sent body continued from ⇔
@@ -1475,11 +1500,24 @@ export async function* runCompressLoop(
             }
             let resolvedText = assistantText;
             let allCalls = calls;
+            // A complete-looking payload can precede a failed or cut terminal.
+            // Gate both structured and text-extracted calls on the same
+            // success condition as persisting the reply.
+            const turnSucceeded = sawDone && !truncatedDone && streamError === undefined &&
+                finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error";
             if (ctx.textProtocol && assistantText.length > 0 && adapter.extractTextTriggers) {
                 const extracted = adapter.extractTextTriggers(assistantText);
                 resolvedText = extracted.clean;
                 allCalls = [...calls, ...extracted.calls];
+                // The private trigger already replays as a real call/result pair.
+                // Its text must not become a second command in the continuation.
+                if (ctx.protocol === "responses" && resolvedText !== assistantText) {
+                    roundParts.splice(0, roundParts.length, { kind: "text", text: resolvedText });
+                }
             }
+            // An item may close before a failed or incomplete Responses terminal.
+            // Its arguments must not trigger side effects or a continuation.
+            if (ctx.protocol === "responses" && finishReason !== "completed") allCalls = [];
             // #906: gate on allCalls (structured + text-extracted), not just
             // structured calls — an extracted trigger executes identically, so
             // its result must ride back as a real tool-call/tool-result pair;
@@ -1504,6 +1542,7 @@ export async function* runCompressLoop(
             const streamedMarkers: string[] = [];
 
             for (const call of allCalls) {
+                if (signal?.aborted) return;
                 if (call.name.length === 0) {
                     // #1484: upstream emitted a tool_call whose function.name never arrived. No
                     // conforming client can render or execute a nameless call, and forwarding a
@@ -1512,7 +1551,8 @@ export async function* runCompressLoop(
                     loggerLog("warn", `[acp-loop] round ${round}: dropping nameless tool call (session ${ctx.session.id}, id=${call.callId || "-"}, argsLen=${call.arguments.length}) (#1484)`);
                     continue;
                 }
-                if (isProxyToolFor(call.name, ctx.session, ctx.config)) {
+                if (!(ctx.protocol === "responses" && call.passthrough) && isProxyToolFor(call.name, ctx.session, ctx.config)) {
+                    if (!turnSucceeded) continue;
                     let parsedArgs: Record<string, unknown>;
                     let rawArgs: string | undefined;
                     try {
@@ -1787,7 +1827,7 @@ export async function* runCompressLoop(
                 // #8920: save() folds the FULL reply into the early-minted row
                 // (same rid the wire already carries); the tag went out in real
                 // time at the first text frame — nothing left to flush here.
-                if (!truncatedDone && streamError === undefined && finishReason !== "failed" && finishReason !== "incomplete" && finishReason !== "error" && !signal?.aborted) ctx.reply?.save();
+                if (turnSucceeded && !signal?.aborted) ctx.reply?.save();
                 // #9036: mint the wire anchor from the row save() JUST booked —
                 // the ledger's last res row for this reply, ANY content type. A
                 // reply ending on a tool-call / reasoning part books rows the

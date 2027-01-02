@@ -65,6 +65,12 @@ Claude Code 没有进程内扩展点,所以 `bili plugin install claude` 往 `~/
 
 bili 永不拥有用户数据:每个被启动的客户端都跑在**真实 home** 上,运行期写入落在用户预期的位置。把客户端指向代理时,启动器按优先级选择——**优先 env 变量**(hermes/dsh/codex 的代理/CA env;pi/omp 的 `BILI_PROVIDER_REWRITES` URL 清单,由扩展加载时经 `registerProvider` 消费),其次 **CLI 参数或扩展 API**(codex `-c key=value`、opencode 插件),最后才是**生成文件**——目前仅剩 opencode 的临时 `opencode.json`(退出即删)和 dsh 的回环例外:dsh 的 fetch 栈对回环目标无条件绕过代理 env,所以本地上游保留持久 `~/.dsh-bili` overlay 改写,直到 dsh 提供 settings-path env 或上游支持回环 opt-out。旧版本创建的 overlay 目录原地保留,绝不合并回真实 home。
 
+## Responses 工具续发与流结束
+
+输出槽位有时比条目 ID、调用 ID 或参数先到。适配器结合新增条目、增量、完成条目和最终快照匹配调用。每次本地函数调用都要有独立的调用与结果配对。已有调用 ID 唯一时沿用，缺失或冲突时仅为内部续发分配新 ID。客户端工具保留原调用和参数。待回放的推理项跟随对应的调用，并保持与说明文本的相对顺序。
+
+单个条目关闭还不足以执行工具。解析循环在收到有效的成功终帧时结束本轮。失败、不完整、状态冲突或截断时，保留可见输出并阻止内部工具执行。原始流转发在有效终帧后保留 250 毫秒接收尾帧，兼容跨块的 CRLF。预读量达到 64 KiB 后，在同一时限内按需读取。客户端断开时取消等待读取。回归用例见 `tests/responses-private-continuation.test.ts` 和 `tests/stream-terminal.test.ts`。
+
 ## 两种压缩模式 —— 谁执行 `compress`
 
 代理有两种工作模式,**模式决定谁来执行 `compress`,进而决定摘要以什么形式("载体")到达模型**。这一区分是 #377 的根源。

@@ -1,3 +1,111 @@
+import { createSseFramer, sseEventData, sseEventName } from "./sse-util.js";
+
+function isObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isResponsesTerminalName(type: unknown): type is "response.completed" | "response.failed" | "response.incomplete" | "response.error" | "error" {
+    return type === "response.completed" || type === "response.failed" || type === "response.incomplete" || type === "response.error" || type === "error";
+}
+
+/** A terminal authorizes closing the transport and, on success, dispatching
+ * buffered calls. Neither an event line alone nor a conflicting status does. */
+export function isResponsesTerminal(type: unknown, event: unknown): boolean {
+    if (!isResponsesTerminalName(type) || !isObject(event)) return false;
+    if (event.type !== undefined && event.type !== type) return false;
+    const response = event.response;
+    if (type === "error" || type === "response.error") {
+        return isObject(event.error) || (isObject(response) && isObject(response.error)) || typeof event.message === "string";
+    }
+    if (!isObject(response)) return false;
+    if (type === "response.completed" && (event.error != null || event.incomplete_details != null ||
+        response.error != null || response.incomplete_details != null)) return false;
+    return response.status === undefined || response.status === type.slice("response.".length);
+}
+
+// A gateway may send usage and [DONE] in subsequent packets, then keep the
+// transport open. Allow a bounded tail even behind a slow tee consumer. Never
+// extend the deadline on heartbeats or duplicate terminals.
+const TAIL_MS = 250;
+const TAIL_BYTES = 64 * 1024;
+
+/** End the raw wire before dumps, buffers and passthrough readers fork. The
+ * parsed loop stops directly on a typed terminal and needs no grace period. */
+export function boundResponsesBody(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const framer = createSseFramer();
+    let closed = false;
+    let timer: NodeJS.Timeout | undefined;
+    let deadline = 0;
+    let remaining = TAIL_BYTES;
+
+    function release(cancel: boolean, reason?: unknown) {
+        if (closed) return;
+        closed = true;
+        clearTimeout(timer);
+        // Cancelling one branch of a tee can wait indefinitely for its peer.
+        if (cancel) void reader.cancel(reason).catch(() => {});
+        reader.releaseLock();
+    }
+
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            const finish = () => {
+                if (closed) return;
+                release(true);
+                controller.close();
+            };
+            try {
+                do {
+                    const { done, value } = await reader.read();
+                    if (closed) return;
+                    if (done) {
+                        release(false);
+                        controller.close();
+                        return;
+                    }
+                    controller.enqueue(value);
+                    if (timer) remaining -= value.byteLength;
+                    for (const frame of framer.push(decoder.decode(value, { stream: true }))) {
+                        if (!/\[DONE\]|response\.(?:completed|failed|incomplete)|error|\\u/.test(frame)) continue;
+                        const data = sseEventData(frame)?.trim();
+                        const sentinel = data === "[DONE]";
+                        if (!sentinel) {
+                            if (!data || timer) continue;
+                            let event;
+                            try { event = JSON.parse(data); } catch { continue; }
+                            if (!isResponsesTerminal(sseEventName(frame) ?? event?.type, event)) continue;
+                        }
+                        if (!timer) {
+                            deadline = performance.now() + TAIL_MS;
+                            timer = setTimeout(finish, TAIL_MS);
+                        }
+                        if (sentinel) {
+                            // A split CRLF must stay byte-exact on the raw wire.
+                            if (value.at(-1) === 13) {
+                                const next = await reader.read();
+                                if (!closed && next.value?.[0] === 10) controller.enqueue(next.value.subarray(0, 1));
+                            }
+                            finish();
+                            return;
+                        }
+                    }
+                    if (timer && performance.now() >= deadline) finish();
+                    // Limit speculative reads. A consumer can still pull trailing
+                    // usage and [DONE] before the same absolute deadline.
+                } while (timer && !closed && remaining > 0);
+            } catch (error) {
+                if (closed) return;
+                release(false);
+                if (timer) controller.close();
+                else controller.error(error);
+            }
+        },
+        cancel(reason) { release(true, reason); },
+    });
+}
+
 // #321 PR-C: terminal-state observer for native-compaction responses. The
 // rebase marker may only fire on "completed": a failed/incomplete/truncated
 // stream means the client kept its history, and rebasing on a compaction that
@@ -77,7 +185,7 @@ async function observeSseTerminalState(stream: ReadableStream<Uint8Array>): Prom
             consumeText(decoder.decode(value, { stream: true }));
             if (state !== "unknown") {
                 // Release this tee branch; the client branch keeps draining the source.
-                await reader.cancel().catch(() => {});
+                void reader.cancel().catch(() => {});
                 break;
             }
         }
@@ -123,7 +231,7 @@ async function observeJsonTerminalState(stream: ReadableStream<Uint8Array>): Pro
     }
     if (typeof body !== "object" || body === null) return "unknown";
     const rec = body as Record<string, unknown>;
-    if (rec.error !== undefined && rec.error !== null) return "failed";
+    if (rec.error != null || rec.incomplete_details != null) return "failed";
     if (rec.status === "failed" || rec.status === "incomplete" || rec.status === "cancelled") return "failed";
     if (rec.status !== undefined && rec.status !== "completed") return "unknown";
     if (Array.isArray(rec.output)) return "completed";
