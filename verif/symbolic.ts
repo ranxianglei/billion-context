@@ -1795,17 +1795,18 @@ const mergeBranch = (
             const g = andFold(presence.get(key), notFold(idx.t.eq(ctx.String.val(key))));
             if (g !== undefined) presence.set(key, g);
           }
-          // symbolic-key delete: drop symFields entries whose key matches the
-          // index term (structural identity) — the merge machinery then folds
-          // the removal into the enclosing path guard.
+          // symbolic-key delete: an entry for key term kt is killed exactly
+          // when the deleted index equals kt (`delete o[k]` after `o[k1]=v`).
           let symFields: Map<Term, { g: Bool<"main">; v: SymVal }> | undefined;
           if (base.symFields) {
-            symFields = new Map(base.symFields);
-            for (const kt of [...symFields.keys()]) {
-              if (kt === idx.t || (kt.hash !== undefined && idx.t.hash !== undefined && kt.hash() === idx.t.hash())) {
-                symFields.delete(kt);
-              }
+            const kept = new Map<Term, { g: Bool<"main">; v: SymVal }>();
+            for (const [kt, e] of base.symFields) {
+              if (kt === idx.t || (kt.hash !== undefined && idx.t.hash !== undefined && kt.hash() === idx.t.hash())) continue;
+              const g = andFold(e.g, notFold(strEqF(ctx, kt, idx.t)));
+              if (g === undefined || constBool(g) === false) continue;
+              kept.set(kt, { g, v: e.v });
             }
+            if (kept.size > 0) symFields = kept;
           }
           const newObj: SymVal = { kind: "obj", fields, presence, ...(symFields ? { symFields } : {}) };
           writeLValue(t.expression, newObj, frame, st, depth);
@@ -1825,7 +1826,8 @@ const mergeBranch = (
           // Rebinding only the local alias left the mutation invisible to
           // the caller's array slots once loop-iteration merges rebuilt
           // them (identity-based pair replay missed the fresh slot objs).
-          const newObj: SymVal = { kind: "obj", fields, presence, ...(base.symFields ? { symFields: new Map(base.symFields) } : {}) };
+          const symFields = shadowSymFieldsForField(base.symFields, t.name.text);
+          const newObj: SymVal = { kind: "obj", fields, presence, ...(symFields ? { symFields } : {}) };
           if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next: newObj });
           replaceAliasInFrame(frame, base, newObj);
           writeLValue(t.expression, newObj, frame, st, depth);
@@ -1869,6 +1871,94 @@ const mergeBranch = (
     return { kind: "str", t: strs.reduce((a, b) => a.concat(b)) };
   };
 
+  // Static member read on an object carrying symbolic-key bindings
+  // (symFields): the concrete fields entry alone misses `o[k] = v; o.a`.
+  // Merge each symFields layer (guarded by `key === name ∧ writeGuard`) into
+  // the accumulated value. Only scalar arms with representable absence tags
+  // merge exactly; any other shape returns null so the caller degrades
+  // LOUDLY instead of folding a wrong constant.
+  type SymKeyNullishArm = { nullish: "undef" | "null" };
+  type SymKeyScalarArm = { kind: "num" | "str" | "bool"; t: Term; u?: Bool<"main">; n?: Bool<"main"> };
+  type SymKeyArm = SymKeyNullishArm | SymKeyScalarArm;
+  const isNullishArm = (a: SymKeyArm): a is SymKeyNullishArm => "nullish" in a;
+  const symKeyScalarArm = (v: SymVal): SymKeyArm | null => {
+    if (v.kind === "undef") return { nullish: "undef" };
+    if (v.kind === "null") return { nullish: "null" };
+    if (v.kind !== "num" && v.kind !== "str" && v.kind !== "bool") return null;
+    const raw = v as { undefUnder?: Bool<"main">; nullUnder?: Bool<"main"> };
+    const u = raw.undefUnder && constBool(raw.undefUnder) !== false ? raw.undefUnder : undefined;
+    const n = raw.nullUnder && constBool(raw.nullUnder) !== false ? raw.nullUnder : undefined;
+    if (u && constBool(u) === true) return n && constBool(n) === true ? null : { nullish: "undef" };
+    if (n && constBool(n) === true) return { nullish: "null" };
+    if (u && n) return null;
+    return { kind: v.kind, t: v.t as Term, ...(u ? { u } : {}), ...(n ? { n } : {}) };
+  };
+  const symKeyTaggedScalar = (
+    kind: "num" | "str" | "bool",
+    t: Term,
+    u: Bool<"main"> | undefined,
+    n: Bool<"main"> | undefined,
+  ): SymVal | null => {
+    const uc = u ? constBool(u) : null;
+    const nc = n ? constBool(n) : null;
+    if (uc === true || nc === true) return null;
+    const uu = u && uc !== false ? u : undefined;
+    const nn = n && nc !== false ? n : undefined;
+    if (uu && nn) return null;
+    const out: Record<string, unknown> = { kind, t };
+    if (uu) out.undefUnder = uu;
+    if (nn) out.nullUnder = nn;
+    return out as unknown as SymVal;
+  };
+  const mergeSymKeyRead = (guard: Bool<"main">, thenVal: SymVal, elseVal: SymVal): SymVal | null => {
+    const gc = constBool(guard);
+    if (gc === true) return thenVal;
+    if (gc === false) return elseVal;
+    const ta = symKeyScalarArm(thenVal);
+    const ea = symKeyScalarArm(elseVal);
+    if (ta === null || ea === null) return null;
+    const notG = notFold(guard);
+    if (isNullishArm(ta) && isNullishArm(ea)) {
+      if (ta.nullish !== ea.nullish) return null;
+      return { kind: ta.nullish };
+    }
+    if (isNullishArm(ta) || isNullishArm(ea)) {
+      const thenNullish = isNullishArm(ta);
+      const s = (thenNullish ? ea : ta) as SymKeyScalarArm;
+      const lit = (thenNullish ? ta : ea) as SymKeyNullishArm;
+      const live = thenNullish ? notG : guard;
+      const absent = thenNullish ? guard : notG;
+      const u = orFold(lit.nullish === "undef" ? absent : undefined, s.u ? andFold(live, s.u) : undefined);
+      const n = orFold(lit.nullish === "null" ? absent : undefined, s.n ? andFold(live, s.n) : undefined);
+      return symKeyTaggedScalar(s.kind, s.t, u, n);
+    }
+    const sa = ta as SymKeyScalarArm;
+    const sb = ea as SymKeyScalarArm;
+    if (sa.kind !== sb.kind) return null;
+    if (!sa.u && !sa.n && !sb.u && !sb.n) return iteStrict(guard, thenVal, elseVal);
+    const u = orFold(sa.u ? andFold(guard, sa.u) : undefined, sb.u ? andFold(notG, sb.u) : undefined);
+    const n = orFold(sa.n ? andFold(guard, sa.n) : undefined, sb.n ? andFold(notG, sb.n) : undefined);
+    const t = sa.t === sb.t ? sa.t : ctx.If(guard, sa.t, sb.t);
+    return symKeyTaggedScalar(sa.kind, t, u, n);
+  };
+
+  // A concrete field write/delete shadows every symbolic-key binding that
+  // could address the same slot: the binding stays live for other read names
+  // but its guard is false when the key term equals the written field name.
+  const shadowSymFieldsForField = (
+    symFields: Map<Term, { g: Bool<"main">; v: SymVal }> | undefined,
+    name: string,
+  ): Map<Term, { g: Bool<"main">; v: SymVal }> | undefined => {
+    if (!symFields || symFields.size === 0) return undefined;
+    const out = new Map<Term, { g: Bool<"main">; v: SymVal }>();
+    for (const [kt, e] of symFields) {
+      const g = andFold(e.g, notFold(strEqF(ctx, kt, ctx.String.val(name))));
+      if (g === undefined || constBool(g) === false) continue;
+      out.set(kt, { g, v: e.v });
+    }
+    return out.size > 0 ? out : undefined;
+  };
+
   const member = (obj: SymVal, name: string, at: ts.Node, st: RunState): SymVal => {
     if (isArr(obj)) {
       if (name === "length") return { kind: "num", t: obj.len };
@@ -1900,7 +1990,19 @@ const mergeBranch = (
       // missing field reads as `undefined` in JS (NOT unknown/any) —
       // `!!message.toolName` on a field-less message must fold to false,
       // not poison the condition
-      return v ?? { kind: "undef" };
+      let acc: SymVal = v ?? { kind: "undef" };
+      if (obj.symFields && obj.symFields.size > 0) {
+        for (const [kt, e] of obj.symFields) {
+          const guard = andFold(strEqF(ctx, kt, ctx.String.val(name)), e.g)!;
+          const merged = mergeSymKeyRead(guard, e.v, acc);
+          if (merged === null) {
+            degrade(st, at, `symbolic-key read .${name} with unrepresentable value shape`);
+            return { kind: "any" };
+          }
+          acc = merged;
+        }
+      }
+      return acc;
     }
     if (obj.kind === "null" || obj.kind === "undef") return { kind: "undef" };
     return bad(at, `member on ${obj.kind}`);
@@ -2006,7 +2108,8 @@ const mergeBranch = (
             if (isObj(e)) {
               const p = e.presence ? new Map(e.presence) : undefined;
               p?.delete(fname);
-              withField = { kind: "obj", fields: new Map([...e.fields, [fname, value]]), ...(p ? { presence: p } : {}), ...(e.symFields ? { symFields: new Map(e.symFields) } : {}) } as SymVal;
+              const sf = shadowSymFieldsForField(e.symFields, fname);
+              withField = { kind: "obj", fields: new Map([...e.fields, [fname, value]]), ...(p ? { presence: p } : {}), ...(sf ? { symFields: sf } : {}) } as SymVal;
             }
             return iteVal(numEq(ctx, idxV.t, num(ctx, k)), withField, e);
           });
@@ -2020,7 +2123,8 @@ const mergeBranch = (
         fields.set(target.name.text, value);
         const p = base.presence ? new Map(base.presence) : undefined;
         p?.delete(target.name.text);
-        const newObj = { kind: "obj", fields, ...(p ? { presence: p } : {}), ...(base.symFields ? { symFields: new Map(base.symFields) } : {}) } as SymVal;
+        const sf = shadowSymFieldsForField(base.symFields, target.name.text);
+        const newObj = { kind: "obj", fields, ...(p ? { presence: p } : {}), ...(sf ? { symFields: sf } : {}) } as SymVal;
         // JS reference semantics: the same object is reachable from its
         // containers (`const host = msgs[k]` / find()) — a field write must
         // be visible through every array (and one level of object field)
@@ -2059,6 +2163,7 @@ const mergeBranch = (
         if (typeof idxC === "string" && idx.t.sort === "String" && (idx.t.kids?.length ?? 0) === 0) {
           fields.set(idxC, value);
           p?.delete(idxC);
+          symFields = shadowSymFieldsForField(base.symFields, idxC);
         } else {
           for (const key of [...fields.keys()]) {
             fields.set(key, iteVal(strEqF(ctx, idx.t, ctx.String.val(key)), value, fields.get(key)!));
