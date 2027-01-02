@@ -871,11 +871,15 @@ export function buildReconcileOps(
     if (anchorPos < 0) {
         throw new Error(`buildReconcileOps: anchor rid ${anchorRid} is not a live ledger row — cannot scope the retire`);
     }
-    // The orphan band = the non-system rows AFTER the anchor (the view is op_seq ASC and
-    // rids rise with it, so these all carry rid > anchorRid). One D+range over
-    // [firstOrphan.rid, last.rid] retires exactly that span; the system row (rid 0) and
-    // the prefix are outside it and survive. Retired rids interleaved in the span are
-    // already gone and do not widen the deletion (mirrors buildCreateReanchorOps).
+    // The orphan band = the non-head rows AFTER the anchor in VIEW POSITION. #10137:
+    // the live view is ORDER BY pos ASC, and a fold splices its carrier mid-view at the
+    // current MAX rid, so rid does NOT ascend with position — the D range endpoints are
+    // rid LABELS whose POSITIONS bound the span (both consumers resolve rid→position
+    // before ranging: egressReplay / applyOpsToState), so start.rid > end.rid is legal
+    // for a mid-view carrier. One D+range over [firstOrphan.rid, last.rid] retires
+    // exactly that positional span; the system row (rid 0) and the prefix are outside
+    // it and survive. Retired rids interleaved in the span are already gone and do not
+    // widen the deletion (mirrors buildCreateReanchorOps).
     const firstOrphan = prev.slice(anchorPos + 1).find((r) => !isEgressHeadRow(r.msgid));
     const lastRow = prev.length > 0 ? prev[prev.length - 1] : undefined;
     if (firstOrphan !== undefined && lastRow !== undefined
@@ -949,8 +953,18 @@ export function upsertEgressRows(
     // instead of after the ledger. Fresh rows with no bound-row anchor (last is
     // null/0) fall back to this frontier.
     let prevFrontierRid: number | undefined;
+    // #10137: the head frontier — the LAST head row (system rid 0 / tools rid -1) in
+    // pos order. When the kept prefix is head-ONLY (an empty flow cut reconciles
+    // against the system sentinel), there is no message frontier; a fresh tail row
+    // must still chain AFTER the head, never after:null (which inserts at the FRONT
+    // and displaces the system prompt to the end of the persisted view).
+    let prevHeadFrontierRid: number | undefined;
     for (const r of prev) {
-        if (!isEgressHeadRow(r.msgid) && typeof r.rid === "number" && r.rid >= 1) prevFrontierRid = r.rid;
+        if (isEgressHeadRow(r.msgid)) {
+            if (typeof r.rid === "number") prevHeadFrontierRid = r.rid;
+        } else if (typeof r.rid === "number" && r.rid >= 1) {
+            prevFrontierRid = r.rid;
+        }
     }
     const prevByRid = new Map<number, EgressViewRow>();
     for (const r of prev) {
@@ -1108,7 +1122,10 @@ export function upsertEgressRows(
         // has rows, anchor after the ledger frontier so a tail-append lands AFTER
         // the existing flow, not after a head row. #9801: a head sentinel must not
         // become the anchor (it would insert the new message before the history).
-        const anchorRid: number | null = (last !== null && last > 0) ? last : (prevFrontierRid ?? last);
+        // #10137: fall back to the head frontier when there is no message frontier
+        // (head-only kept prefix) so a fresh row chains after the system/tools head
+        // instead of after:null (FRONT). With no head at all, after:null is correct.
+        const anchorRid: number | null = (last !== null && last > 0) ? last : (prevFrontierRid ?? prevHeadFrontierRid ?? last);
         const ins: InsertOp = { type: "I", rid: insRid, msgid: r.msgid, after: anchorRid, tokens: r.tokens, typeTag: r.type, direction: r.direction ?? "req", bytes: r.bytes };
         if (r.role !== undefined) ins.role = r.role;
         if (r.partNum !== undefined) ins.partNum = r.partNum;

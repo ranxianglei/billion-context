@@ -180,3 +180,59 @@ test("#9301 reconcile on a chain-declared session: reanchor=true exempts the #87
         rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
 });
+
+// #10137 symptom 3 (RECORD leg): an EMPTY flow cut reconciles against the system
+// sentinel (reconcileAnchorRid=0), so buildReconcileOps keeps ONLY the system head
+// (keptPrev=[system]). When the regenerated turn OMITS the system row — the #9275
+// declare-once omission turn, systemText="" on an established armed session — the
+// fresh tail must STILL chain AFTER the system head. Pre-fix upsert's prevFrontierRid
+// (non-head rows only) was undefined for a head-only keptPrev, so the first fresh row
+// anchored after:null → inserted at the FRONT → the system prompt was displaced to the
+// END of the persisted live view (data-integrity corruption in exactly the new
+// empty-seed scenario). The invariant: the system head stays at pos0 regardless of
+// whether the regenerated turn carries a system row.
+test("#10137 empty-cut reconcile: the system head stays at the FRONT when the regenerated turn omits the system row", () => {
+    const dir = mkdtempSync(join(tmpdir(), "10137-emptycut-"));
+    const store = openStore(dir);
+    let db: Db | null = null;
+    try {
+        const sid = "10137-emptycut";
+        const ustore = () => store.egressOpLogStore()!;
+
+        // ---- turn 1: book [sys(0), u1(1), a2(2)] ----
+        const turn1 = [
+            { id: "r1", role: "user", text: "first" },
+            { id: "r2", role: "assistant", text: "second", direction: "res" },
+        ] as unknown as CoreMessage[];
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: turn1, systemText: "SYS", nowMs: 1_000_000 }));
+        const view1 = ustore().egressStateView(sid);
+        assert.equal(view1[0].msgid, EGRESS_SYSTEM_MSGID, "turn1: the system head is at pos0");
+
+        // ---- the dead anchor's flow cut is EMPTY (a fold covered everything below the
+        // ---- earliest anchor): the assembler scopes the reconcile to the system sentinel
+        // ---- (reconcileAnchorRid=0). The regenerated turn carries ONLY the fresh tail and
+        // ---- OMITS the system row (systemText="" — the declare-once omission turn). ----
+        const regen = [
+            { id: "u3", role: "user", text: "third" },
+            { id: "a3", role: "assistant", text: "reply", direction: "res" },
+        ] as unknown as CoreMessage[];
+        recordEgressTurn(planEgressTurn({ store: ustore(), sessionId: sid, prev: undefined, conversation: regen, systemText: "", nowMs: 1_005_000, reanchor: true, incrementalResend: true, reconcileAnchorRid: 0 }));
+
+        const view2 = ustore().egressStateView(sid);
+        const order2 = view2.map((r) => r.rid);
+        console.log("[empty-cut reconcile] persisted view rids =", order2.join(","));
+        // The system head MUST remain at pos0 — the fresh tail chains AFTER it, never after:null.
+        assert.equal(view2[0].msgid, EGRESS_SYSTEM_MSGID, "the system head stays at the FRONT after an empty-cut reconcile (no after:null displacement)");
+        assert.equal(view2[0].rid, 0, "the system head keeps sentinel rid 0 at pos0");
+        // The orphan band below the empty cut (rid1, rid2) is retired; the tail entered fresh.
+        const live2 = view2.map((r) => r.rid).filter((rid): rid is number => typeof rid === "number" && rid >= 1);
+        assert.ok(!live2.includes(1) && !live2.includes(2), "the orphan band below the empty cut is retired");
+        assert.ok(live2.some((rid) => rid > 2), "the regenerated tail entered fresh above the frontier");
+        const sysPos = view2.findIndex((r) => r.msgid === EGRESS_SYSTEM_MSGID);
+        const tailPos = view2.findIndex((r) => typeof r.rid === "number" && r.rid > 2);
+        assert.ok(sysPos >= 0 && tailPos >= 0 && sysPos < tailPos, "the system head precedes the regenerated tail in the persisted view");
+    } finally {
+        closeStore(store, dir, db);
+        rmSync(hermetic, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+});
