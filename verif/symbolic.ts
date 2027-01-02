@@ -3617,7 +3617,28 @@ const mergeBranch = (
       case "max": return { kind: "num", t: a.reduce((x, y) => maxOf(x, y)) };
       case "abs": return { kind: "num", t: ctx.If(a[0].lt(num(ctx, 0)), a[0].neg(), a[0]) };
       case "round": {
-        // JS Math.round = floor(x + 0.5); stays Real-sorted (numbers are Real)
+        const rc = numC(a[0]);
+        if (rc !== undefined) {
+          // Fold constants with JS Math.round: x + 0.5 in double arithmetic
+          // lands on the wrong side of the half boundary (0.49999999999999994)
+          // and onto the next integer at >= 2^52 (4503599627370497).
+          const r = Math.round(rc);
+          if (!Number.isFinite(r)) {
+            degrade(st, at, `Math.round non-finite argument ${rc}`);
+            return { kind: "any" };
+          }
+          if (!Number.isSafeInteger(r)) {
+            degrade(st, at, `Math.round result ${r} outside the exact safe-integer range`);
+            return { kind: "any" };
+          }
+          // JS Math.round(-0.5) is -0; SMT Real has no signed zero and -0 === 0.
+          return { kind: "num", t: num(ctx, r === 0 ? 0 : r) };
+        }
+        // Rounding an Int-sorted value is the identity.
+        if (a[0].sort === "Int") return { kind: "num", t: ctx.ToReal(a[0]) as Num };
+        // Symbolic Real: to_int(x + 0.5) is JS Math.round's exact-real
+        // definition (ties toward +inf); only double arithmetic could cross a
+        // boundary, and constants never reach this path.
         return { kind: "num", t: ctx.ToReal(ctx.ToInt(a[0].add(num(ctx, 0.5))) as never) as Num };
       }
       case "floor": return { kind: "num", t: ctx.ToReal(ctx.ToInt(a[0]) as never) as Num };
