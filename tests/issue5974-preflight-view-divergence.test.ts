@@ -6,6 +6,13 @@ import test from "node:test";
 process.env.NODE_ENV = "test";
 
 import { createCore, defaultConfig, defaultPrompts, type CoreMessage } from "acp-kernel";
+// Isolate this suite from the egress plane: with the plane ON (the default)
+// every session latches egress-on and preflightCompressIfNeeded skips the
+// fold gate unconditionally (#9103/#9568 owner ruling), so the fold/preflight
+// paths this suite exercises never run. The egress skip has its own
+// dedicated coverage (tests/preflight-egress-skip.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { preflightCompress, estimateCoreMessages, type PreflightDeps } from "../src/preflight.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { getSession } from "../src/session.ts";

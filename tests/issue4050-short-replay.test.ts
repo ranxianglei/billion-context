@@ -12,6 +12,13 @@ process.env.BILI_ROLLOUT_SNAPSHOT_RENDER = "0";
 process.env.BILI_REPLAY_RETRY_MAX = "1";
 
 import { createCore, defaultConfig, type Config } from "acp-kernel";
+// Isolate this suite from the egress plane: with the plane ON (the default)
+// every session latches egress-on and preflightCompressIfNeeded skips the
+// fold gate unconditionally (#9103/#9568 owner ruling), so the fold/preflight
+// paths this suite exercises never run. The egress skip has its own
+// dedicated coverage (tests/preflight-egress-skip.test.ts).
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
 import { startServer } from "../src/server.ts";
 import { type CompressSettings, type ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
