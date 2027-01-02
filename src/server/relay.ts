@@ -23,7 +23,7 @@ const isEgressPlaneFault = (err: unknown): boolean =>
     err instanceof EnvelopeRejectError;
 import { checkOutboundBody, OutboundBodyTooLargeError } from "../request-body-budget.js";
 import { activeBlockCoveredIds, maybeRunInvariantJudge } from "../invariant-judge.js";
-import { repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
+import { bindResponsesWireItems, repairResponsesAssistantOrdering, reanchorSeparatorManifest, separatorManifestAnchored, type SeparatorSlot } from "./responses-ordering.js";
 // #1440 P2 cut 4: upstream relay zone (forward) extracted verbatim from src/server.ts — pure move, zero behavior change.
 
 import http from "node:http";
@@ -3132,7 +3132,8 @@ async function forwardCapturedInner(
                         // baseline (renderBaseline) and the re-rendered view (dropped) must
                         // share an id space or the run map never matches. Under eg-on both
                         // are r<rid>; under eg-off both are h_ (renderBaseline===originalMessages).
-                        const ordered = repairResponsesAssistantOrdering(dropped, renderBaseline);
+                        const view = bindResponsesWireItems(dropped, renderBaseline, prepared.responsesProjection?.msgs);
+                        const ordered = repairResponsesAssistantOrdering(view.core, view.original ?? renderBaseline, turn.state);
                         // #564/#2627: the round-2+ body is built from THIS array, so
                         // re-minted separator positions must travel with it or the
                         // continuity judge reads a newly added marker as a mid-insertion.

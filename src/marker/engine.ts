@@ -20,7 +20,7 @@ import { MARKER_LINE, stripMarkerLines } from "../loop/tag-echo-filter.js";
 import type { WireProtocol } from "../util.js";
 import { isNudgeEchoText } from "./anchors.js";
 import { consumeAcpStatusBody, type StatusBodyResult } from "./status-body.js";
-import { ANCHOR_OPEN, ANCHOR_TAG_STRIP_RE } from "../server/egress-anchor.js";
+import { ANCHOR_OPEN, ANCHOR_TAG_STRIP_RE, renderAnchorTag, scanAnchorTags } from "../server/egress-anchor.js";
 
 export interface RawStripCounts {
     panels: number;
@@ -63,7 +63,7 @@ function countMarkerLines(text: string): number {
 // user message, so total blanking means the user pasted a marker-shaped line
 // (a bug report) — fail open to the original bytes rather than hand the model
 // a single space.
-function stripTextSlot(text: string, counts: RawStripCounts, opts?: { latestUserTurn?: boolean }): string {
+function stripTextSlot(text: string, counts: RawStripCounts, opts?: { latestUserTurn?: boolean; responses?: string; annotated?: boolean }): string {
     let t = text;
     // #9036: the egress anchor is a bili wire artifact that rides in echoed
     // assistant history. The incremental path never decodes it (seed = ledger
@@ -84,6 +84,7 @@ function stripTextSlot(text: string, counts: RawStripCounts, opts?: { latestUser
     if (t.includes(ANCHOR_OPEN)) {
         t = t.replace(ANCHOR_TAG_STRIP_RE, "");
     }
+    if (opts?.annotated) return t;
     if (!opts?.latestUserTurn) {
         const body: StatusBodyResult = consumeAcpStatusBody(t);
         if (body.bodies > 0) {
@@ -98,14 +99,15 @@ function stripTextSlot(text: string, counts: RawStripCounts, opts?: { latestUser
     // resent bytes with the regex every turn (measured: ~6.5ms → ~1.5ms over
     // a 23MiB / 12,846-slot anthropic body).
     if (t.includes("[ACP]")) {
-        const out = stripMarkerLines(t);
+        const receipts = opts?.responses ? stripProxyReceiptLines(t, opts.responses === "assistant") : undefined;
+        const out = receipts?.text ?? stripMarkerLines(t);
         if (out !== t) {
             const stripped = out.trim();
             // #5812: a latest-user-turn slot that collapses to whitespace was the
             // user's only content (a pasted marker-shaped error line) — restore the
             // original instead of blanking it. Nothing is counted as stripped.
             if (stripped.length === 0 && opts?.latestUserTurn) return text;
-            counts.markerLines += countMarkerLines(t);
+            counts.markerLines += receipts?.removed ?? countMarkerLines(t);
             t = stripped.length > 0 ? out : " ";
         }
     }
@@ -306,6 +308,75 @@ function stripGoogleContents(parsed: unknown, counts: RawStripCounts): void {
     }
 }
 
+// Older proxy receipts may already own refs. Keep their slots in the
+// projection, but suppress them on the wire by raw-item identity only.
+const proxyReceiptItems = new WeakSet<object>();
+
+export function isProxyReceiptItem(raw: unknown): boolean {
+    return typeof raw === "object" && raw !== null && proxyReceiptItems.has(raw);
+}
+
+// Only the producer's receipt grammar can hide a preceding opaque reason.
+// In particular, the shared streaming filter is not evidence of ownership:
+// quoted lines and arbitrary emoji-prefixed labels can carry ordinary data.
+function isProxyReceiptLine(icon: string, body: string): boolean {
+    switch (icon) {
+        case "📦": return /^Compressed [mb]\d+(?:[–-][mb]\d+)?(?:, [mb]\d+[–-][mb]\d+)* → (?:b\d+|\d+ block\(s\), ~[\d,]+ tokens saved\.(?:.*\] folded at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d)?)$/.test(body);
+        case "📤": return /^Block b\d+ content — \d+ item\(s\)(?:, full)?(?: · read-only from derived session .+)?$/.test(body);
+        case "🔍": return /^Found \d+ (?:summary )?block\(s\) for ".*".*:$/.test(body);
+        case "🗄": return /^acp_retire: b\d+(?:, b\d+)* (?:already )?retired(?:; |$)/.test(body);
+        case "♻": return /^acp_restore: b\d+(?:, b\d+)* (?:restored|already active)(?:; |$)/.test(body);
+        case "✂": return /^acp_rewrite: b\d+ summary replaced \(\d+ → \d+ chars\)(?:; |$)/.test(body);
+        case "🫧": return /^absorbed m\d+ \(~[\d,.KM]+ tokens → summary ~[\d,.KM]+\)(?:\. The original tool output |$)/.test(body);
+        default: return /^(?:Compression|compress|decompress|search_context|acp_retire|acp_restore|acp_rewrite|absorb) FAILED: /.test(body);
+    }
+}
+
+function stripProxyReceiptLines(text: string, assistant: boolean): { text: string; removed: number } {
+    let removed = 0;
+    const clean = text.replace(/^([📦📤🔍🗄♻✂🫧❌])\uFE0F? \[ACP\] ([^\r\n]+)\r?\n?/gmu, (line, icon: string, body: string) => {
+        if (!assistant && line.startsWith(icon + "\uFE0F")) return line;
+        if (!isProxyReceiptLine(icon, body)) return line;
+        removed++;
+        return "";
+    });
+    return { text: clean, removed };
+}
+
+function hasAnnotations(part: Record<string, unknown>): boolean {
+    return part.annotations != null && (!Array.isArray(part.annotations) || part.annotations.length > 0);
+}
+
+function rememberProxyReceipt(item: Record<string, unknown>, previous: unknown): void {
+    if (hasAnnotations(item)) return;
+    let text = item.content;
+    if (Array.isArray(text)) {
+        if (!text.every(part => isPlainRecord(part) && !hasAnnotations(part) && typeof part.text === "string"
+            && (part.type === "text" || part.type === "input_text" || part.type === "output_text"))) return;
+        text = text.map(part => part.text).join("\n");
+    }
+    if (typeof text !== "string" || !text.includes("[ACP]")) return;
+    // #9963: some histories retain the receipt's final ledger stamp. Match
+    // one canonical line before normal anchor stripping loses its position.
+    let candidate = text;
+    const pos = text.indexOf(ANCHOR_OPEN);
+    if (pos >= 0) {
+        if (text[pos - 1] !== "\n") return;
+        const stamp = text.slice(pos).trimEnd();
+        const tag = scanAnchorTags(stamp)[0];
+        if (!tag || stamp !== renderAnchorTag(tag.rid)) return;
+        candidate = text.slice(0, pos);
+    }
+    if (stripProxyReceiptLines(consumeAcpStatusBody(candidate).text, true).text.trim()) return;
+    // The codec otherwise normalizes a type-less EasyInputMessage by copy.
+    item.type ??= "message";
+    proxyReceiptItems.add(item);
+    if (!isPlainRecord(previous) || previous.type !== "reasoning" || hasAnnotations(previous)
+        || typeof previous.encrypted_content !== "string" || !previous.encrypted_content) return;
+    const empty = (parts: unknown) => parts == null || (Array.isArray(parts) && parts.length === 0);
+    if (empty(previous.summary) && empty(previous.content)) proxyReceiptItems.add(previous);
+}
+
 // Responses `input` walk: message items (plus the type-less omp wire form).
 function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
     if (!Array.isArray(input)) return;
@@ -332,9 +403,10 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
         if (type !== "message" && type !== undefined) continue;
         const role = typeof rec.role === "string" ? rec.role : "";
         if (role !== "user" && role !== "assistant") continue;
-        const latestUserTurn = i === lastUserIdx;
+        if (role === "assistant") rememberProxyReceipt(rec, input[i - 1]);
+        const slotOpts = { latestUserTurn: i === lastUserIdx, responses: role, annotated: hasAnnotations(rec) };
         if (typeof rec.content === "string") {
-            rec.content = stripTextSlot(rec.content, counts, { latestUserTurn });
+            rec.content = stripTextSlot(rec.content, counts, slotOpts);
             if (role === "user" && isNudgeEchoText(rec.content as string)) {
                 input.splice(i, 1);
                 counts.nudges++;
@@ -345,7 +417,7 @@ function stripResponsesInput(input: unknown, counts: RawStripCounts): void {
                 // KDD #10 symmetry with the anthropic/openai walk: signed
                 // reasoning rides byte-for-byte, never through the strip walk.
                 if (part.type === "thinking" || part.type === "redacted_thinking" || part.type === "reasoning") continue;
-                if (typeof part.text === "string") part.text = stripTextSlot(part.text, counts, { latestUserTurn });
+                if (typeof part.text === "string") part.text = stripTextSlot(part.text, counts, hasAnnotations(part) ? { ...slotOpts, annotated: true } : slotOpts);
             }
         }
     }

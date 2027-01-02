@@ -50,10 +50,15 @@
  * carrier-shape check is validation of a claim, never evidence of ownership.
  */
 
-import type { BiliMessage, ResponseInputItem } from "acp-kernel/wire";
+import { FLOW_PLACEHOLDER_RE, type BiliMessage, type ResponseInputItem } from "acp-kernel/wire";
+import { baseIdOf, coveredMessageIds, coveredRangesOf, isCovered, type CompressionState, type CoreMessage } from "acp-kernel";
+import { hasForeignWireData, isVisibleResponsesMessage } from "../responses-tool-output.js";
+import { rebuiltRowRid } from "../storage/egress-serve.js";
+import { EGRESS_H_ROOT_RE, EGRESS_R_ROOT_RE } from "../storage/egress-state.js";
+import { egressStripLeadingTagText } from "../storage/egress-view.js";
+import { responsesToolPairEnds } from "../tool-pair-order.js";
 import { RESPONSES_TURN_SEPARATOR_ID_PREFIX } from "../turn-separator.js";
 import { isSeparatorCarrier, RESPONSES_TURN_SEPARATOR } from "./responses-separator.js";
-import { CoreMessage } from "acp-kernel";
 
 /**
  * One marker the producer actually inserted: the exact object identities that
@@ -111,6 +116,103 @@ export interface SeparatorManifest {
   body: string;
 }
 
+function sameResponsesRow(row: BiliMessage, wire: BiliMessage): boolean {
+    if (hasForeignWireData(row) || hasForeignWireData(wire)) return false;
+    // A current, independently carried item must agree with the projection.
+    // A ledger copy, in contrast, is never evidence of a current wire item.
+    if (row.rawResponsesItem !== undefined && wire.rawResponsesItem !== undefined && row.rawResponsesItem !== wire.rawResponsesItem
+        && rebuiltRowRid(row) === undefined && JSON.stringify(row.rawResponsesItem) !== JSON.stringify(wire.rawResponsesItem)) return false;
+    return row.role === wire.role && row.contentType === wire.contentType
+        && row.toolName === wire.toolName && row.toolCallId === wire.toolCallId
+        && row.imagePart === wire.imagePart && row.imageBase64 === wire.imageBase64 && row.imageMediaType === wire.imageMediaType
+        // #8856 never tags call arguments. A tag-shaped prefix there is data.
+        && (row.text === wire.text || (row.contentType !== "tool-call"
+            && egressStripLeadingTagText(row.text ?? "") === egressStripLeadingTagText(wire.text ?? "")));
+}
+
+function uniqueRowsById(rows: readonly BiliMessage[]): Map<string, BiliMessage | undefined> {
+    const byId = new Map<string, BiliMessage | undefined>();
+    for (const row of rows) {
+        if (row.id) byId.set(row.id, byId.has(row.id) ? undefined : row);
+    }
+    return byId;
+}
+
+function withWireItem(row: BiliMessage, rawResponsesItem: unknown): BiliMessage {
+    return row.rawResponsesItem === rawResponsesItem ? row : { ...row, rawResponsesItem };
+}
+
+// Incremental CREATE gets the call from the lane-neutral ledger and only
+// its result from the client. Match occurrences before pruning, ignoring
+// wire type for this pass: the fresh result is the evidence of that type.
+function bindIncrementalCustomCalls(original: BiliMessage[]): void {
+    if (!original.some(row => (row.rawResponsesItem as ResponseInputItem | undefined)?.type === "custom_tool_call_output")) return;
+    const ends = responsesToolPairEnds(original, row => {
+        if (row.role === "assistant" && row.contentType === "tool-call") return { type: "function_call", call_id: row.toolCallId };
+        if (row.role === "tool" && row.contentType === "tool-result") return { type: "function_call_output", call_id: row.toolCallId };
+    });
+    for (const [start, end] of ends) {
+        const call = original[start]!;
+        const result = original[end]!.rawResponsesItem as ResponseInputItem | undefined;
+        if (result?.type !== "custom_tool_call_output" || result.call_id !== call.toolCallId
+            || rebuiltRowRid(call) === undefined || call.rawResponsesItem !== undefined
+            || !call.toolName || typeof call.text !== "string") continue;
+        original[start] = withWireItem(call, {
+            type: "custom_tool_call", call_id: call.toolCallId, name: call.toolName, input: call.text,
+        });
+    }
+}
+
+// The authority swap pairs client slots one-to-one, then appends ledger-only
+// carriers. Bind the current wire items at those positions BEFORE pruning.
+// Only a unique stamped row id can rejoin a survivor: a call_id may be reused
+// on a later turn. No rehydrated bytes are recorded back to the ledger.
+export function bindResponsesWireItems(
+    core: BiliMessage[], baseline: readonly BiliMessage[] | undefined, wire: readonly BiliMessage[] | undefined, tailFrom = 0,
+): { core: BiliMessage[]; original?: BiliMessage[] } {
+    let offset = 0;
+    if (!baseline && wire?.every(row => row.id)) baseline = wire;
+    if (!baseline) {
+        // Direct adapter calls may only have the full view or the exact
+        // CONTINUE tail. Reject partial matches against a folded view.
+        if (!wire) return { core };
+        offset = wire.length === core.length ? 0 : tailFrom;
+        if (offset < 0 || wire.length + offset !== core.length || !wire.every((row, i) => sameResponsesRow(core[i + offset]!, row))) return { core };
+        baseline = core;
+    }
+    const stampedIds = new Map<number, string>();
+    const original = baseline.map((row, index) => {
+        const rid = rebuiltRowRid(row);
+        if (rid !== undefined) stampedIds.set(rid, stampedIds.has(rid) ? "" : row.id);
+        // Only a fresh incremental tail carries its own wire item. A sidecar
+        // parsed from old ledger JSON cannot prove receipt ownership.
+        const item = wire ? wire[index - offset] : rid === undefined ? row : undefined;
+        const raw = item && (!item.id || item.id === row.id) && sameResponsesRow(row, item) ? item.rawResponsesItem : undefined;
+        return withWireItem(row, raw);
+    });
+    if (!wire && tailFrom === 0 && stampedIds.size) bindIncrementalCustomCalls(original);
+    // The same ledger row may still have its pre-stamp id on the serve leg.
+    // Only an actual read of the same rid can bridge it, never a text search.
+    const resolved = stampedIds.size ? core.map(row => {
+        const rid = rebuiltRowRid(row);
+        const id = rid !== undefined ? stampedIds.get(rid) : undefined;
+        if (!id || id === row.id) return row;
+        const root = baseIdOf(row.id);
+        return !root || EGRESS_H_ROOT_RE.test(root) || FLOW_PLACEHOLDER_RE.test(root) ? { ...row, id, rawResponsesItem: undefined } : row;
+    }) : core;
+    const byId = uniqueRowsById(original);
+    const survivors = uniqueRowsById(resolved);
+    const rebound = resolved.map(row => {
+        if (!byId.has(row.id) && rebuiltRowRid(row) === undefined) return row;
+        const source = byId.get(row.id);
+        // Repeated private slots must all be filtered before serialization.
+        const canBind = source && (survivors.get(row.id) || !isVisibleResponsesMessage(source));
+        const raw = canBind && sameResponsesRow(row, source) ? source.rawResponsesItem : undefined;
+        return withWireItem(row, raw);
+    });
+    return { core: rebound, original };
+}
+
 // #564: folding + stripKernelSummaries can merge two assistant turns into one
 // run, which Responses rejects (run order reasoning* -> message* ->
 // function_call*, <=1 reasoning). Rebuild boundaries from the ORIGINAL history
@@ -124,14 +226,18 @@ export interface SeparatorManifest {
 //
 // Returns the repaired array and the markers minted while building it.
 export function repairResponsesAssistantOrdering(
-    folded: CoreMessage[],
-    original: CoreMessage[],
+    folded: BiliMessage[],
+    original: BiliMessage[],
+    state?: CompressionState,
 ): { messages: CoreMessage[]; slots: SeparatorSlot[] } {
+    folded = folded.filter(isVisibleResponsesMessage);
+    if (state?.blocks.some(block => block.active)) folded = restoreSharedReasoning(folded, original, state);
     const runOf = new Map<string, number>();
     const runHasBody = new Map<number, boolean>();
     let run = 0;
     let inRun = false;
     for (const m of original) {
+        if (!isVisibleResponsesMessage(m)) continue;
         if (m.role === "assistant") {
             if (!inRun) { run++; inRun = true; }
             runOf.set(m.id, run);
@@ -145,11 +251,20 @@ export function repairResponsesAssistantOrdering(
         const r = m.role === "assistant" ? runOf.get(m.id) : undefined;
         if (r !== undefined) survivorCount.set(r, (survivorCount.get(r) ?? 0) + 1);
     }
+    const pairEnds = responsesToolPairEnds(folded, m => {
+        if (m.contentType !== "tool-call" && m.contentType !== "tool-result") return;
+        const raw = m.rawResponsesItem as ResponseInputItem | undefined;
+        if (raw && raw.call_id !== m.toolCallId) return;
+        const type = raw?.type ?? (m.contentType === "tool-call" ? "function_call" : "function_call_output");
+        return { type, call_id: m.toolCallId };
+    });
 
     const out: CoreMessage[] = [];
     const slots: SeparatorSlot[] = [];
     let phase = -1;
     let seenReasoning = false;
+    let nativeReasoningRun: number | undefined;
+    let pairedThrough = -1;
     let sepSeq = 0;
     const pushSeparator = (): void => {
         sepSeq++;
@@ -179,24 +294,79 @@ export function repairResponsesAssistantOrdering(
         slots.push({ id, core: marker, carrier });
         phase = -1;
         seenReasoning = false;
+        nativeReasoningRun = undefined;
+        pairedThrough = -1;
     };
-    for (const m of folded) {
+    for (const [position, m] of folded.entries()) {
         if (m.role !== "assistant") {
             out.push(m);
             phase = -1;
             seenReasoning = false;
+            nativeReasoningRun = undefined;
+            pairedThrough = -1;
             continue;
         }
         const kind = m.contentType === "reasoning" ? "reasoning" : m.contentType === "tool-call" ? "tool-call" : "message";
         const r = runOf.get(m.id);
         if (kind === "reasoning" && r !== undefined && runHasBody.get(r) && survivorCount.get(r) === 1) continue;
-        if ((kind === "reasoning" && (phase > 0 || seenReasoning)) || (kind === "message" && phase === 2)) pushSeparator();
+        // #766 hoists progress trapped inside an answered call group before
+        // its calls. A user separator there would strand the native reason.
+        const willHoist = r !== undefined && r === nativeReasoningRun && position < pairedThrough;
+        if ((kind === "reasoning" && (phase > 0 || seenReasoning)) || (kind === "message" && phase === 2 && !willHoist)) pushSeparator();
         out.push(m);
-        if (kind === "reasoning") { phase = Math.max(phase, 0); seenReasoning = true; }
-        else if (kind === "message") phase = Math.max(phase, 1);
-        else phase = Math.max(phase, 2);
+        if (kind === "reasoning") {
+            phase = 0;
+            seenReasoning = true;
+            if ((m.rawResponsesItem as ResponseInputItem | undefined)?.type === "reasoning") nativeReasoningRun = r;
+        } else if (kind === "message") {
+            phase = Math.max(phase, 1);
+        } else {
+            phase = 2;
+            if (r !== undefined && r === nativeReasoningRun) {
+                pairedThrough = Math.max(pairedThrough, pairEnds.get(position) ?? -1);
+            }
+        }
     }
     return { messages: out, slots };
+}
+
+// Responses puts each sibling call in its own wire slot. Removing the first
+// slot can make the generic orphan pass drop their shared reasoning. Restore
+// the original item once, only across that gap and before the first surviving
+// body item of the same run. A new reasoning or any non-assistant ends it.
+function restoreSharedReasoning(folded: BiliMessage[], original: BiliMessage[], state: CompressionState): BiliMessage[] {
+    const survivors = uniqueRowsById(folded);
+    const sources = uniqueRowsById(original);
+    const covered = new Set(Array.from(coveredMessageIds(state), baseIdOf));
+    const ranges = state.blocks.filter(block => block.active).flatMap(coveredRangesOf);
+    const before = new Map<string, BiliMessage>();
+    for (const [i, reason] of original.entries()) {
+        if (reason.contentType !== "reasoning" || (reason.rawResponsesItem as ResponseInputItem | undefined)?.type !== "reasoning"
+            || !sources.get(reason.id) || survivors.has(reason.id) || !isVisibleResponsesMessage(reason) || isCovered(reason.id, covered)) continue;
+        // #9493 synchronizes ids only onto the projection, so an egress
+        // message can have the server row id without its ledgerSeq stamp.
+        const base = baseIdOf(reason.id);
+        const seq = reason.ledgerSeq ?? (EGRESS_R_ROOT_RE.test(base) ? Number(base.slice(1)) : undefined);
+        if (seq !== undefined && ranges.some(range => seq >= range.start && seq <= range.end)) continue;
+        let first: string | undefined;
+        for (let j = i + 1; j < original.length; j++) {
+            const sibling = original[j]!;
+            if (sibling.role !== "assistant" || (sibling.contentType !== "text" && sibling.contentType !== "tool-call")) break;
+            const kept = survivors.get(sibling.id);
+            if (!survivors.has(sibling.id)) continue;
+            if (j === i + 1 || !kept || !sources.get(sibling.id) || !sameResponsesRow(kept, sibling)) break;
+            first ??= sibling.id;
+            if (sibling.contentType !== "tool-call") continue;
+            const raw = sibling.rawResponsesItem as ResponseInputItem | undefined;
+            if ((raw?.type === "function_call" || raw?.type === "custom_tool_call") && kept.rawResponsesItem === raw) before.set(first, reason);
+            break;
+        }
+    }
+    if (!before.size) return folded;
+    return folded.flatMap(m => {
+        const reason = before.get(m.id);
+        return reason ? [reason, m] : [m];
+    });
 }
 
 

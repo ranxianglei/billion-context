@@ -14,6 +14,14 @@ When a 400/413 reports a complete, consistent token split and the input fits, th
 
 Fork adoption judges retained compression blocks against the child replay, rather than the source's last `active` flags. A short source request may temporarily deactivate a fold whose complete original span returns in the child. Fully present retained spans are copied as active blocks; explicitly expanded blocks, consumed tier children, and spans crossing the fork boundary are not independently activated. Tier children accompany an adopted ancestor as inactive records. Planning and adoption never mutate the source session.
 
+## Replaying Responses tools across a fold
+
+Keep request-only Responses items paired with their own stamped rows. Bind the current projection before pruning and match surviving rows by unique identity, content and protocol. A ledger read can bridge an older empty or hash id by its original row number. Omit unsigned ledger reasoning when the current wire item cannot be recovered (#9718). Its display text may be a summary or opaque hash. Preserve foreign reasoning with its own protocol metadata and untagged cross-lane text. The binding lives only for this request and never rewrites ledger bytes. A snapshot that misses an uncovered prefix occurrence falls back to rendering the client view.
+
+Match each call to its output by occurrence before moving intervening text. A later turn can reuse a completed call ID. Concurrent uses of the same ID are ambiguous. In an incremental CREATE, a fresh custom tool result can identify its unique preceding ledger call as a custom tool. Use the original name and input bytes from that row.
+
+When a parallel call survives a fold, keep its uncovered shared reasoning item in front of the surviving assistant group. A new reasoning item or a non-assistant row ends the group. Suppress historical proxy-only markers on replay while preserving their local slots for refs and incremental cuts. Only an exact assistant receipt may suppress the immediately preceding opaque reasoning item with no visible content. Annotations, tool payloads and genuine reasoning summaries retain their own wire representation.
+
 ## Native plugin lifecycle (Option 1)
 
 At load the plugin **spawns its own proxy** (or attaches to a healthy

@@ -1,7 +1,28 @@
 import type { CoreMessage } from "acp-kernel";
 import { coreToResponses, patchResponsesInput, responsesToCore, type BiliMessage, type ResponseContentPart, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
-import { isRenderedSummaryMessage } from "acp-kernel";
+import { baseIdOf, isRenderedSummaryMessage } from "acp-kernel";
 import { systemToUser } from "./util.js";
+import { isProxyReceiptItem } from "./marker/engine.js";
+import { rebuiltRowRid } from "./storage/egress-serve.js";
+import { EGRESS_R_ROOT_RE } from "./storage/egress-state.js";
+import { egressDeclaredRid } from "./storage/egress-view.js";
+
+export function hasForeignWireData(row: BiliMessage): boolean {
+    return row.rawAnthropicBlock !== undefined || row.rawAnthropicMessage !== undefined || row.anthropicThinking === true
+        || row.thinkingSignature !== undefined || row.rawGoogleParts !== undefined || row.googleThoughtSignature !== undefined
+        || row.rawOpenaiContent !== undefined || row.rawOpenaiContentParts !== undefined || row.reasoningContent !== undefined;
+}
+
+// #9718: an unsigned ledger reason can contain a display summary or a hash
+// of an opaque item. Neither is assistant speech. Only suppress it at the
+// wire boundary, after matching current items and counting the tail cut.
+export function isVisibleResponsesMessage(message: BiliMessage): boolean {
+    if (isProxyReceiptItem(message.rawResponsesItem)) return false;
+    if (message.role !== "assistant" || message.contentType !== "reasoning"
+        || message.rawResponsesItem != null || hasForeignWireData(message)) return true;
+    return rebuiltRowRid(message) === undefined && !EGRESS_R_ROOT_RE.test(baseIdOf(message.id))
+        && egressDeclaredRid(message.text ?? "") === undefined;
+}
 
 const responsesPartBinding = Symbol("responsesPartBinding");
 type PartBoundMessage = CoreMessage & {
@@ -263,7 +284,12 @@ function rekeyProjectionLayout(projection: ResponsesProjection): ResponsesProjec
 }
 
 export function patchResponsesInputWithToolImages(projection: ResponsesProjection, messages: CoreMessage[]): string | ResponseInputItem[] {
-    const voiced = systemToUser(messages, (m) => isRenderedSummaryMessage(m));
+    // A swapped prefix can be idless while the suffix already has server
+    // ids. Patching that layout would replay the old slots a second time,
+    // including folded rows, on a round-2 request.
+    if (projection.msgs.some(message => !message.id)) return coreToResponsesWithToolImages(messages);
+    const visible = messages.filter(isVisibleResponsesMessage);
+    const voiced = systemToUser(visible, (m) => isRenderedSummaryMessage(m));
     const input = patchResponsesInput(boundProjection(rekeyProjectionLayout(projection), voiced), voiced);
     if (typeof input === "string") return input;
     const byOriginal = new Map<unknown, ResponseInputItem>();
@@ -277,6 +303,22 @@ export function patchResponsesInputWithToolImages(projection: ResponsesProjectio
     return mergeAdjacentConfigurationUpdates(input.map((item) => byOriginal.get(item) ?? byCall.get(`${item.type}:${item.call_id ?? ""}`) ?? item));
 }
 
+// The bare kernel codec flattens assistant annotations and infers result
+// type from a global call-id set. Prefer the matching occurrence's own item
+// when available, including if another turn reused the same call id.
+function replayAssistantOrResult(message: BiliMessage): ResponseInputItem | undefined {
+    const raw = message.rawResponsesItem as ResponseInputItem | undefined;
+    if (!raw) return undefined;
+    if (message.role === "assistant" && message.contentType === "text" && raw.role === "assistant") {
+        const text = Array.isArray(raw.content) ? raw.content.map(part => part.text ?? "").join("\n") : raw.content;
+        return text === message.text ? raw : undefined;
+    }
+    if (message.role !== "tool" || raw.call_id !== message.toolCallId
+        || (raw.type !== "function_call_output" && raw.type !== "custom_tool_call_output")) return undefined;
+    const text = typeof raw.output === "string" ? raw.output : JSON.stringify(raw.output);
+    return text === message.text ? raw : { ...raw, output: message.text ?? "" };
+}
+
 // #1999: same pre-codec re-voicing as patchResponsesInputWithToolImages above.
 // #4166: carriers only — client-origin mid system/developer stays verbatim.
 export function coreToResponsesWithToolImages(messages: CoreMessage[], customToolCallIds: Set<string> = new Set()): ResponseInputItem[] {
@@ -288,6 +330,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
         pending = [];
     };
     for (const message of systemToUser(messages, (m) => isRenderedSummaryMessage(m))) {
+        if (!isVisibleResponsesMessage(message)) continue;
         const bound = message as PartBoundMessage;
         if (bound[responsesPartBinding] && message.role === "user" && !isRenderedSummaryMessage(message)) {
             if (pending.length && pending[0]![responsesPartBinding]!.source !== bound[responsesPartBinding].source) flush();
@@ -295,7 +338,7 @@ export function coreToResponsesWithToolImages(messages: CoreMessage[], customToo
             continue;
         }
         flush();
-        const rebuilt = rebuildToolImages(message);
+        const rebuilt = rebuildToolImages(message) ?? replayAssistantOrResult(message);
         out.push(...(rebuilt ? [rebuilt] : coreToResponses([message], customToolCallIds)));
     }
     flush();

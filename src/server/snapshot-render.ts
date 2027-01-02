@@ -1,4 +1,6 @@
-import type { BiliMessage } from "acp-kernel/wire";
+import { coveredMessageIds, isRenderedSummaryMessage } from "acp-kernel";
+import type { BiliMessage, ResponseInputItem } from "acp-kernel/wire";
+import { isVisibleResponsesMessage } from "../responses-tool-output.js";
 import { getStore } from "../persist.js";
 import { featureEnabled } from "../rollout.js";
 import { listSessions, type Session } from "../session.js";
@@ -529,6 +531,37 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
     return { ok: true, view: merged, tailStart: merged.length - tailMsgs.length };
 }
 
+// A valid backward seam can still skip an interior call, or bind two
+// same-text tools to the wrong outputs. Prove each uncovered Responses
+// prefix occurrence against a distinct, ordered row. The copied tail needs
+// no proof. A display signature alone does not identify opaque reasoning.
+function snapshotKeepsResponsesPrefix(session: Session, client: BiliMessage[], view: BiliMessage[], tailStart: number): boolean {
+    const prefixEnd = client.length - (view.length - tailStart);
+    if (!client.some(m => m.rawResponsesItem !== undefined)) return true;
+    const covered = coveredMessageIds(session.state);
+    let cursor = 0;
+    for (let i = 0; i < prefixEnd; i++) {
+        const item = client[i]!;
+        if (covered.has(item.id)) continue;
+        // Receipt suppression is tied to the client's original object.
+        if (!isVisibleResponsesMessage(item)) return false;
+        const signature = identitySig(item);
+        const raw = item.rawResponsesItem as ResponseInputItem | undefined;
+        let found = false;
+        while (cursor < tailStart) {
+            const row = view[cursor++]!;
+            if (isRenderedSummaryMessage(row) || row.toolCallId !== item.toolCallId || identitySig(row) !== signature) continue;
+            const stored = row.rawResponsesItem as ResponseInputItem | undefined;
+            if (raw?.type === "reasoning" && (stored?.type !== "reasoning" || stored.id !== raw.id
+                || stored.encrypted_content !== raw.encrypted_content)) continue;
+            found = true;
+            break;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
     // #4241: the judge reads this to know whether THIS turn's outbound prefix is
     // server-rendered. Clear unconditionally so presence ⟺ this call rendered a
@@ -562,6 +595,9 @@ export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], d
     const r = buildView(session, clientMsgs);
     if (live) {
         if (!r.ok) return legacyFor(session, deps, clientMsgs, r.reason);
+        if (!snapshotKeepsResponsesPrefix(session, clientMsgs, r.view, r.tailStart)) {
+            return legacyFor(session, deps, clientMsgs, "snapshot-prefix-gap");
+        }
         delete session.metadata["snapshotRenderDegradeReason"];
         session.metadata["snapshotRenderTailStart"] = r.tailStart;
         noteRender(session, deps);

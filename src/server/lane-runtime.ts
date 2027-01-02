@@ -98,6 +98,8 @@ export interface CacheMarksOutcome {
  *  the lane only places it (google merges the trailing user turn, the rest append). */
 export interface ToWireArgs {
     core: BiliMessage[];
+    /** Stamped, pre-fold rows for binding request-only wire metadata by row id. */
+    wireBaseline?: readonly BiliMessage[];
     /** #9229/#9376 flow-authority: the ONE system head for this turn, as a
      *  string — the flow table's system row when the table served the turn
      *  (the lane renders it as the whole system head; the table is the
@@ -174,6 +176,8 @@ export interface BuildToolsArgs {
 export interface DecideSideBodyArgs {
     parsed: Record<string, unknown>;
     core: BiliMessage[];
+    laneState?: unknown;
+    wireBaseline?: readonly BiliMessage[];
     tools: unknown;
     systemText: string;
     promptText: string;

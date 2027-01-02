@@ -79,6 +79,38 @@ function assertDegraded(session: Session, reason: string, view: BiliMessage[], c
     assert.equal(view, client, "degrade must return the client view untouched (same reference)");
 }
 
+test("Responses snapshot refuses a missing, reused or edited prefix row despite a matching seam", () => {
+    const old = msg("old", "folded");
+    const prompt = msg("prompt", "run");
+    const raw = { type: "reasoning", id: "rs_original", encrypted_content: "opaque", summary: [] };
+    const reasoning: BiliMessage = { ...msg("reason", "display", "assistant"), contentType: "reasoning", rawResponsesItem: raw };
+    const call: BiliMessage = { ...msg("call", "{}", "assistant"), contentType: "tool-call", toolName: "exec", toolCallId: "a" };
+    const result: BiliMessage = { ...msg("result", "ok", "tool"), contentType: "tool-result", toolCallId: "a" };
+    const blocks = [{ blockId: "b1", active: true, effectiveMessageIds: [old.id] }];
+    const rows = [old, prompt, reasoning, call, result];
+    const tail = msg("next", "continue");
+    const client = [...rows, tail];
+    for (const stored of [
+        [old, prompt, reasoning, result],
+        [old, prompt, call, result],
+        [old, { ...prompt, text: "previous" }, reasoning, call, result],
+        [old, prompt, reasoning, { ...call, toolCallId: "other" }, result],
+        ...[{ id: "rs_other" }, { encrypted_content: "different" }].map(change =>
+            [old, prompt, { ...reasoning, rawResponsesItem: { ...raw, ...change } }, call, result]),
+    ]) {
+        const { session, view } = render(blocks, client, stored);
+        assertDegraded(session, "snapshot-prefix-gap", view, client);
+        assert.equal(session.metadata.snapshotRenderTailStart, undefined);
+    }
+    const repeated = [old, prompt, { ...prompt, id: "another" }, reasoning, call, result, tail];
+    const duplicate = render(blocks, repeated, rows);
+    assertDegraded(duplicate.session, "snapshot-prefix-gap", duplicate.view, repeated);
+    const healthy = render(blocks, [old, { ...prompt, id: "new-key" }, reasoning, call, result, tail], rows);
+    assertRendered(healthy.session);
+    assert.deepEqual(healthy.view.map(m => m.id), ["acp_summary_b1", "prompt", "reason", "call", "result", "next"]);
+    assert.equal(healthy.view.at(-1), tail);
+});
+
 test("#4052: new message colliding with a COVERED row rides the tail — never vanishes", () => {
     // The issue's exact replay shape: mF is a fresh message whose
     // role|contentType|text equals folded row r2 (different id).

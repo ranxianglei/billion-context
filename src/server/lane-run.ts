@@ -53,7 +53,7 @@ import { EgressAuthorityRejectError, egressStoreMissingMessage, EgressInvariantF
 import { readFlowSystem, readFlowTools } from "../storage/egress-serve.js";
 import { withoutTurnSeparators } from "../turn-separator.js";
 import type { Prepared } from "../server.js";
-import type { CacheMarksOutcome, LaneArgs, LanePreparedExtra, LaneRelayDecision } from "./lane-runtime.js";
+import type { CacheMarksOutcome, DecideSideBodyArgs, LaneArgs, LanePreparedExtra, LaneRelayDecision } from "./lane-runtime.js";
 
 // #9376: the two decisions of the system-head seam, extracted as pure
 // functions so the contract is directly pinnable without a full lane run
@@ -530,6 +530,13 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 try { const t = render(); if (t !== undefined) { nudgeText = t; nudgeOutcome = "injected"; } else nudgeOutcome = "skipped"; }
                 catch (err) { log("warn", "[" + sessionId + "] [acp-nudge] renderNudgeText failed (" + outbound + ") — nudge injection skipped: " + (err instanceof Error ? err.message : String(err))); nudgeOutcome = "skipped"; }
             } else if (useDecide) {
+                // Both side requests must use the wire items from this turn,
+                // even when the passive summary is rendered after the verdict.
+                const adapter = CONVERTERS[outbound];
+                const outA = {
+                    buildDecideSideBody: (args: DecideSideBodyArgs) =>
+                        adapter.buildDecideSideBody?.({ ...args, laneState, wireBaseline: originalMessages }),
+                };
                 const ranges = turn.nudge.compressibleRanges ?? [];
                 // #9436: strictEchoArmed/log/sessionId ride along so the
                 // openai/responses adapters can apply the side-call mirror repair
@@ -654,7 +661,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, storedToolsInput: recorded !== null ? (readFlowTools(recorded) ?? establishedToolsFor(sessionId)) : establishedToolsFor(sessionId), cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], wireBaseline: originalMessages, flowSystem, storedToolsInput: recorded !== null ? (readFlowTools(recorded) ?? establishedToolsFor(sessionId)) : establishedToolsFor(sessionId), cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {
