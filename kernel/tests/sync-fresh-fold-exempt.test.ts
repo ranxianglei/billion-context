@@ -94,3 +94,74 @@ test("control: a non-compress tool-call is not a fresh-fold witness", () => {
   assert.equal(result.state.blocks[0]!.active, false);
   assert.deepEqual(result.deactivated, ["b1"]);
 });
+
+// #10286 (the incident's exact shape): a t2 distillation's NEW block —
+// created by the compress call currently folding, therefore OUTSIDE
+// preFoldBlockIds — has all three presence signals structurally absent
+// (its covered ids were retired by the earlier fold, its carrier acp_summary_b2
+// has never been rendered, and no ledgerSeq stamp survives inside its ranges).
+// On the proxy channel the compress exchange is ephemeral by design, so
+// freshFold never fires and the pre-fix code deactivated the block at birth:
+// the D op retired the old carrier while the new summary never reached the
+// flow table. With preFoldBlockIds set, a block outside the set is exempt.
+test("#10286: a fold's NEW block (outside preFoldBlockIds) survives with no presence signal and no compress call", () => {
+  const state = createInitialState();
+  state.blocks.push(
+    // b1: the pre-existing t1 block the distillation consumes.
+    makeBlock({ blockId: "b1", tier: 1, effectiveMessageIds: ["gone1", "gone2"] }),
+    // b2: the distillation's output — direct ids empty (block-boundary fold),
+    // effective ids inherited from b1 (all gone from the view), consumed b1.
+    makeBlock({
+      blockId: "b2",
+      tier: 2,
+      effectiveMessageIds: ["gone1", "gone2"],
+      directBlockIds: ["b1"],
+    }),
+  );
+
+  const result = syncBlocks([msg("q")], state, {
+    preFoldBlockIds: new Set(["b1"]),
+  });
+  const byId = new Map(result.state.blocks.map((b) => [b.blockId, b]));
+  assert.equal(
+    byId.get("b2")!.active,
+    true,
+    "the new block's absence is structural (its carrier is THIS pass's product), not evidence it no longer exists",
+  );
+  assert.equal(byId.get("b1")!.active, false, "the consumed block is still retired");
+  // The consumed branch retires without recording a stillPresent deactivation
+  // — the exemption must not add b2 to the list either.
+  assert.deepEqual(result.deactivated, [], "the new block is not recorded as deactivated");
+});
+
+// Control: a block INSIDE preFoldBlockIds (pre-existing, not created by the
+// compress call currently folding) with no presence signal still deactivates —
+// the truncation-fork protection is untouched by the exemption.
+test("#10286 control: a pre-existing block inside preFoldBlockIds with no presence signal still deactivates", () => {
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({ blockId: "b1", effectiveMessageIds: ["gone1", "gone2"] }),
+  );
+
+  const result = syncBlocks([msg("q")], state, {
+    preFoldBlockIds: new Set(["b1"]),
+  });
+  assert.equal(result.state.blocks[0]!.active, false);
+  assert.deepEqual(result.deactivated, ["b1"]);
+});
+
+// Control: a block whose covered ids ARE present in the view stays active
+// through the same opts — the exemption never resurrects a deactivated
+// (expanded/retired) block, it only guards the stillPresent branch.
+test("#10286 control: presence still wins — a new block whose covered messages are still in the view stays active", () => {
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({ blockId: "b2", tier: 2, effectiveMessageIds: ["here1"] }),
+  );
+
+  const result = syncBlocks([msg("here1"), msg("q")], state, {
+    preFoldBlockIds: new Set(["b1"]),
+  });
+  assert.equal(result.state.blocks[0]!.active, true);
+  assert.deepEqual(result.deactivated, []);
+});

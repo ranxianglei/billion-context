@@ -48,7 +48,7 @@ export {
   isRenderedSummaryMessage,
   summaryBlockIdOf,
 } from "./prune.js";
-export { syncBlocks } from "./sync.js";
+export { syncBlocks, type SyncBlocksOptions } from "./sync.js";
 export {
   resolveBoundaries,
   parseBoundary,
