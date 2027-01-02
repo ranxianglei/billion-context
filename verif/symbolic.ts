@@ -2032,6 +2032,21 @@ const mergeBranch = (
         replaceAliasInFrame(frame, base, newObj);
         return writeLValue(target.expression, newObj, frame, st, depth);
       }
+      if (isArr(base) && target.name.text === "length") {
+        const lenC = numC(base.len);
+        const nextLen = isNum(value) ? numC(value.t) : undefined;
+        if (lenC !== undefined && nextLen !== undefined && Number.isInteger(nextLen) && nextLen >= 0 && nextLen <= N) {
+          const elems = base.elems.slice(0, Math.min(nextLen, lenC));
+          while (elems.length < nextLen) elems.push({ kind: "undef" });
+          const next: SymVal = { kind: "arr", elems, len: num(ctx, nextLen) } as SymVal;
+          if (pathIsUnconditional(st.pathCond)) st.mutations!.push({ old: base, next });
+          replaceAliasInFrame(frame, base, next);
+          return writeLValue(target.expression, next, frame, st, depth);
+        }
+        degrade(st, target, "unsupported lvalue write: array length assignment requires constant integer length within modeled capacity and constant current length");
+        return false;
+      }
+      degrade(st, target, `unsupported lvalue write: property .${target.name.text} on ${base.kind} base`);
       return false;
     }
     if (ts.isElementAccessExpression(target)) {
@@ -2077,8 +2092,10 @@ const mergeBranch = (
         replaceAliasInFrame(frame, base, newObj);
         return writeLValue(target.expression, newObj, frame, st, depth);
       }
+      degrade(st, target, `unsupported lvalue write: element assignment on ${base.kind} base with ${idx.kind} key`);
       return false;
     }
+    degrade(st, target, `unsupported lvalue write: ${ts.SyntaxKind[target.kind]} target`);
     return false;
   };
 
