@@ -797,6 +797,9 @@ interface Rig {
     /** When set, side requests get this status + JSON body instead of okSse. */
     sideErrorStatus: number | null;
     sideErrorBody: string | null;
+    /** Per-rig store + temp dir created when no explicit store was passed. */
+    store?: SessionStore;
+    storeDir?: string;
 }
 
 // modelContextLimit alone is NOT enough to shrink the effective window: per-
@@ -806,6 +809,12 @@ interface Rig {
 // both so tests can pin the exact window the guard sees.
 async function startRig(opts?: { modelContextLimit?: number; compressModelContextLimit?: number; store?: SessionStore; routeModels?: Record<string, { context?: number; output?: number }> }): Promise<Rig> {
     const modelContextLimit = opts?.modelContextLimit ?? 200_000;
+    // #10217: every rig gets its own store directory — the previous shared
+    // process-wide dir let persisted rows (sticky metadata.pluginAgent from
+    // #1699, and the #1486 resume-inheritance parent chain) reload into later
+    // rigs after _resetSessionsForTest cleared only memory.
+    const storeDir = opts?.store === undefined ? mkdtempSync(join(tmpdir(), "bili-side-rig-")) : undefined;
+    const store = opts?.store ?? new SessionStore({ dir: storeDir, enabled: true });
     const rig: Rig = { proxyPort: 0, upstreamPort: 0, proxy: null as unknown as http.Server, upstream: null as unknown as http.Server, sideScript: null, lastBody: null, upstreamHits: 0, sideErrorStatus: null, sideErrorBody: null };
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -833,7 +842,7 @@ async function startRig(opts?: { modelContextLimit?: number; compressModelContex
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
 
-    _setStoreForTest(opts?.store ?? new SessionStore({ enabled: true }));
+    _setStoreForTest(store);
     setRegistryForTest({});
     _resetSessionsForTest();
     const proxy = await startServer({
@@ -865,6 +874,7 @@ mitm: { enabled: false, domains: [] },
     await once(proxy, "listening");
     const proxyPort = (proxy.address() as { port: number }).port;
     rig.proxy = proxy; rig.upstream = upstream; rig.proxyPort = proxyPort; rig.upstreamPort = upstreamPort;
+    rig.store = store; rig.storeDir = storeDir;
     return rig;
 }
 
@@ -875,6 +885,10 @@ async function closeRig(rig: Rig): Promise<void> {
     rig.upstream.close();
     rig.upstream.closeIdleConnections?.();
     await once(rig.upstream, "close");
+    if (rig.storeDir !== undefined) {
+        rig.store?.closeQuietly();
+        rmrf(rig.storeDir);
+    }
 }
 
 test("e2e: opencode v2 title-gen is classified by intent, not token budget (#1699)", async () => {
@@ -1511,7 +1525,9 @@ test("e2e: google-lane dsh side request resolves verbatim — no kernel state, n
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const upstreamPort = (upstream.address() as { port: number }).port;
-    _setStoreForTest(new SessionStore({ enabled: true }));
+    const storeDir = mkdtempSync(join(tmpdir(), "bili-side-google-"));
+    const store = new SessionStore({ dir: storeDir, enabled: true });
+    _setStoreForTest(store);
     setRegistryForTest({});
     _resetSessionsForTest();
     const proxy = await startServer({
@@ -1570,6 +1586,8 @@ test("e2e: google-lane dsh side request resolves verbatim — no kernel state, n
         upstream.close();
         upstream.closeIdleConnections?.();
         await once(upstream, "close");
+        store.closeQuietly();
+        rmrf(storeDir);
     }
 });
 
