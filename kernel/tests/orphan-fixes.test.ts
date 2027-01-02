@@ -253,7 +253,13 @@ test("prune: keeps tool-result when tool-call is OUTSIDE compression range", () 
 
 // ─── Protection tests ─────────────────────────────────────────────────────────
 
-test("computeProtectedRefs: last visible user message is protected when preserveRecentMessages > 0", () => {
+test("computeProtectedRefs yields the EMPTY set — the recent zone is gone (#9792)", () => {
+  // #9792 (owner-directed 2026-12-31) removed Rule 1/2/3 (last-N messages,
+  // last-N tokens, last visible user message): computeProtectedRefs now yields
+  // the empty set for every caller. These two fixture shapes — the Rule-3
+  // "last user message far from the tail" shape and the Rule-2 "first message
+  // inside a big token zone" shape — pinned the removed rules; they now pin
+  // the empty-set contract instead.
   const messages: CoreMessage[] = [
     { id: "u0", role: "user", contentType: "text", text: "first user" },
     ...makeMessages(20),
@@ -282,28 +288,20 @@ test("computeProtectedRefs: last visible user message is protected when preserve
     },
   };
 
-  // Rule 3 follows preserveRecentMessages: with it > 0 the last user message
-  // is protected regardless of distance from the tail.
   const config = buildConfig({
     preserveRecentMessages: 5,
     preserveRecentTokens: 0,
   });
 
   const protected_ = computeProtectedRefs(messages, state, config);
+  assert.equal(protected_.size, 0, "Rule 3 is gone — the last user message is not protected");
 
-  assert.ok(
-    protected_.has("m00024"),
-    "last user message is protected when preserveRecentMessages > 0",
-  );
-});
-
-test("computeProtectedRefs: first user message also gets protected by token zone when close", () => {
-  const messages: CoreMessage[] = [
+  // The Rule-2 shape (first message inside a big token zone) is empty too.
+  const smallMessages: CoreMessage[] = [
     { id: "u0", role: "user", contentType: "text", text: "first" },
     { id: "a0", role: "assistant", contentType: "text", text: "reply" },
   ];
-
-  const state: CompressionState = {
+  const smallState: CompressionState = {
     ...createInitialState(),
     blocks: [],
     messageRefs: {
@@ -312,13 +310,12 @@ test("computeProtectedRefs: first user message also gets protected by token zone
       nextNum: 3,
     },
   };
-
-  const config = buildConfig({ preserveRecentTokens: 5000 });
-
-  const protected_ = computeProtectedRefs(messages, state, config);
-
-  assert.ok(protected_.has("m00001"), "first user message protected");
-  assert.ok(protected_.has("m00002"), "assistant message protected");
+  const smallConfig = buildConfig({ preserveRecentTokens: 5000 });
+  assert.equal(
+    computeProtectedRefs(smallMessages, smallState, smallConfig).size,
+    0,
+    "Rule 2 is gone — the token zone does not protect the head either",
+  );
 });
 
 test("prune: first user message pruned when covered (no duplication)", () => {

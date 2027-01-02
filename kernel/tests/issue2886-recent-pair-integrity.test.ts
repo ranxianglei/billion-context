@@ -5,14 +5,16 @@ import { createInitialState } from "../src/state.js";
 import { assignRefs } from "../src/refs.js";
 import type { Config, CoreMessage } from "../src/types.js";
 
-// #2886: neverPreserveRecentTools drops big-result tools (read/bash/...) from
-// the recent-zone `visible` set, so a matching tool-result can never enter the
-// zone while its paired tool-call (an unmatched name) can. computeProtectedRefs
-// must therefore stay SYMMETRIC per (tool-call, tool-result) pair: if either
-// half lands in the protected zone, both do. Otherwise the advisory carve (and
-// the plugin-mode recommendations built off the same set) keep the call visible
-// while folding the result, stranding an orphan function_call that strict
-// Responses validators reject with HTTP 400 invalid_request_error.
+// #2886 history: neverPreserveRecentTools used to drop big-result tools from
+// the recent-zone `visible` set, so computeProtectedRefs kept (tool-call,
+// tool-result) pairs SYMMETRIC per zone membership. #9792 (owner-directed
+// 2026-12-31) REMOVED the recent zone entirely — there is no zone left to
+// pair within, and computeProtectedRefs yields the empty set for every shape
+// (pinned below). The orphan-safety concern that motivated the pairing (a
+// result folding while its call stays visible → strict Responses validators
+// reject with HTTP 400) is now handled at APPLY time by the #684 turn-integrity
+// gate (unit-projection.ts), which withdraws orphan function_calls regardless
+// of any protection set — pinned by the applyCompression row below.
 
 function msg(
   id: string,
@@ -78,68 +80,46 @@ function seededState(messages: CoreMessage[]) {
   return state;
 }
 
-test("computeProtectedRefs protects the tool-result when its paired call is in the recent zone (#2886)", async () => {
+test("the #2886 recent-zone pairing is gone with #9792 — no co-protection for any pair shape", async () => {
   const { computeProtectedRefs } = await import("../src/recommend.js");
-  // m00002 is an assistant call whose name ("pwsh") is NOT in the built-in
-  // neverPreserve list → it is visible and enters the last-2 window. m00003 is
-  // its paired result whose name ("read") IS in the list → excluded from
-  // `visible`, so it could never reach the zone on its own. The pair shares
-  // toolCallId c1.
-  const messages: CoreMessage[] = [
-    msg("a", "old alpha context"),
-    toolCall("b", "pwsh", "c1"),
-    toolResult("c", "read", "x".repeat(200), "c1"),
-    msg("d", "latest user intent gamma"),
+  // Three shapes the removed zone-pairing used to co-protect:
+  // (a) call in the last-2 window, paired result excluded by name list;
+  // (b) reverse direction — only the tail result inside a last-1 window;
+  // (c) unnamed result (lost backfill) paired by toolCallId alone.
+  const shapes: CoreMessage[][] = [
+    [
+      msg("a", "old alpha context"),
+      toolCall("b", "pwsh", "c1"),
+      toolResult("c", "read", "x".repeat(200), "c1"),
+      msg("d", "latest user intent gamma"),
+    ],
+    [
+      msg("a", "old alpha context"),
+      msg("x", "older assistant beta"),
+      toolCall("b", "custom_tool", "c1"),
+      toolResult("c", "custom_tool", "y".repeat(200), "c1"),
+    ],
+    [
+      msg("a", "old alpha context"),
+      toolCall("b", "grep", "c1"),
+      toolResult("c", undefined, "z".repeat(200), "c1"),
+    ],
   ];
-  const state = seededState(messages);
-  const refs = computeProtectedRefs(messages, state, config({ preserveRecentMessages: 2 }));
-
-  assert.ok(refs.has("m00002"), "the call in the recent zone is protected");
-  assert.ok(
-    refs.has("m00003"),
-    "its paired read result is co-protected (was orphaned before the fix)",
-  );
-  assert.ok(refs.has("m00004"), "last user message still protected by Rule 3");
-  assert.ok(!refs.has("m00001"), "older message outside the zone stays unprotected");
-});
-
-test("computeProtectedRefs protects the call when only its paired result is in the recent zone (#2886)", async () => {
-  const { computeProtectedRefs } = await import("../src/recommend.js");
-  // Both halves named "custom_tool" (not in the list) → both visible. With
-  // preserveRecentMessages=1 only the tail result m00004 is inside the window;
-  // the call m00003 sits just before it and reaches the zone ONLY via pairing.
-  const messages: CoreMessage[] = [
-    msg("a", "old alpha context"),
-    msg("x", "older assistant beta"),
-    toolCall("b", "custom_tool", "c1"),
-    toolResult("c", "custom_tool", "y".repeat(200), "c1"),
-  ];
-  const state = seededState(messages);
-  const refs = computeProtectedRefs(messages, state, config({ preserveRecentMessages: 1 }));
-
-  assert.ok(refs.has("m00004"), "the result at the tail of the zone is protected");
-  assert.ok(
-    refs.has("m00003"),
-    "its paired call is co-protected via toolCallId linkage (reverse direction)",
-  );
-});
-
-test("pair-awareness binds by toolCallId even when the result lost its backfilled name (#2886)", async () => {
-  const { computeProtectedRefs } = await import("../src/recommend.js");
-  // A function_call_output whose paired call was not earlier in the array gets
-  // no backfilled toolName (wire/responses.ts). An unnamed result is treated as
-  // visible, so it can sit in the recent zone while its named call does not.
-  // Pairing must still hold via toolCallId, independent of toolName.
-  const messages: CoreMessage[] = [
-    msg("a", "old alpha context"),
-    toolCall("b", "grep", "c1"),
-    toolResult("c", undefined, "z".repeat(200), "c1"),
-  ];
-  const state = seededState(messages);
-  const refs = computeProtectedRefs(messages, state, config({ preserveRecentMessages: 1 }));
-
-  assert.ok(refs.has("m00003"), "unnamed result in the zone is protected");
-  assert.ok(refs.has("m00002"), "its paired call is co-protected despite no shared name");
+  const windowSizes = [2, 1, 1];
+  for (let i = 0; i < shapes.length; i++) {
+    const messages = shapes[i]!;
+    const state = seededState(messages);
+    const refs = computeProtectedRefs(
+      messages,
+      state,
+      config({ preserveRecentMessages: windowSizes[i]! }),
+    );
+    assert.equal(
+      refs.size,
+      0,
+      `shape ${i + 1}: the recent zone is gone — no pair co-protection`,
+    );
+  }
 });
 
 test("does NOT over-protect: an older pair outside the recent zone stays fully compressible (#2886)", async () => {
@@ -163,11 +143,15 @@ test("does NOT over-protect: an older pair outside the recent zone stays fully c
   assert.ok(!refs.has("m00002"), "aged-out read result stays compressible");
 });
 
-test("applyCompression does not strand an orphan function_call at the recent boundary (#2886)", () => {
+test("applyCompression does not strand an orphan function_call — the pair folds atomically (#2886/#9792)", () => {
   const core = createCore();
-  // Bulk head that genuinely folds, then an asymmetric recent pair: the call's
-  // name ("pwsh") is protectable, the result's name ("read") is excluded from
-  // the zone. Range ends at the result so the trailing user msg is outside it.
+  // Bulk head that genuinely folds, then an asymmetric pair: the call's name
+  // ("pwsh") was protectable, the result's name ("read") was excluded from the
+  // old zone. #9792 removed the zone, so there is no co-protection carve: the
+  // range folds the WHOLE span — call and result fold TOGETHER, which is
+  // orphan-free by construction. (The reverse shape — a range covering the
+  // result but not its call — is caught at apply time by the #684
+  // turn-integrity gate, which withdraws the orphan call.)
   const messages: CoreMessage[] = [
     msg("bulk1", "first detailed work item alpha content"),
     msg("bulk2", "second detailed work item beta content"),
@@ -196,7 +180,9 @@ test("applyCompression does not strand an orphan function_call at the recent bou
     !(folded.has("result") && !folded.has("call")),
     "orphan: result was folded while its paired call stayed visible",
   );
-  // With the fix both halves are co-protected, so neither is folded here.
-  assert.ok(!folded.has("call"), "recent call stays visible");
-  assert.ok(!folded.has("result"), "recent result is co-protected and stays visible");
+  // Post-#9792 the whole range folds: both halves move together…
+  assert.ok(folded.has("call"), "the call folds with the range");
+  assert.ok(folded.has("result"), "the result folds with the range — pair intact");
+  // …and the message outside the range stays visible.
+  assert.ok(!folded.has("last"), "message outside the range stays visible");
 });

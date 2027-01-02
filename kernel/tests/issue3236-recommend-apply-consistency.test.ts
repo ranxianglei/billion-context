@@ -66,6 +66,26 @@ function mk(
   };
 }
 
+// #4166 shape: a mid-conversation system message whose openai sidecar keeps
+// structured content blocks (tool_addition) — not plain text, so
+// hasUnrecoverableMediaPayload pins it: folding would destroy the block
+// bytes with no restore path behind (#1188/#2609).
+function mkDshSystem(id: string): CoreMessage {
+  return {
+    id,
+    role: "system",
+    contentType: "text",
+    text: "declared tools:",
+    rawOpenaiMessage: {
+      role: "system",
+      content: [
+        { type: "text", text: "declared tools:" },
+        { type: "tool_addition", name: "web_search", spec: { enabled: true } },
+      ],
+    },
+  } as CoreMessage;
+}
+
 interface Scenario {
   state: CompressionState;
   all: CoreMessage[];
@@ -436,38 +456,60 @@ test("#3236: acp_status uncompressed rows keep spans visible, flag only what sta
 
 // #3617 gate discipline: the doom flag must be pinned in BOTH directions.
 // The re-pin above only asserts the unflagged direction (#5751 made those
-// spans foldable), so keep one genuinely un-foldable row — the whole tail
-// inside the soft-protected zone — and assert the flag still fires.
+// spans foldable), so keep one genuinely un-foldable row and assert the flag
+// still fires. #9792 retired the automatic recent-zone, so the old trigger
+// ("the whole tail inside the soft-protected zone") is unreachable from this
+// view: report.ts feeds projectUnit the computeProtectedRefs set, which is
+// now always empty, so the zone fatality can never fire here. The surviving
+// genuinely un-foldable class the ranges view can still show is unrecoverable
+// media (#1188/#2609): a mid-conversation system message whose raw sidecar
+// carries structured (#4166-style) content blocks is dropped by
+// filterProtectedToolMessages at projection time, so its row folds to
+// nothing — flagged here, never advertised by the recommend side, and the
+// apply side rejects a manual submit of it too.
 test("#3236: acp_status doom flag still fires for a genuinely doomed row", () => {
   const core = createCore();
   const cfg = config();
   const { state, all } = buildHeadFold(core, cfg);
+  // Three unrecoverable-media rows, then a healthy tail: the user-split rule
+  // (a user message starts a new segment once the current holds >= 3 items)
+  // isolates the media trio into their own range row.
   all.push(
-    mk("X1", "user", "text", undefined, undefined, 200),
-    mk("X2", "assistant", "text", undefined, undefined, 200),
+    mkDshSystem("DSH1"),
+    mkDshSystem("DSH2"),
+    mkDshSystem("DSH3"),
+    mk("U1", "user", "text", undefined, undefined, 200),
+    mk("A1", "assistant", "text", undefined, undefined, 200),
   );
   state.messageRefs = assignRefs(all, {
     existing: state.messageRefs,
     nextIndex: 3,
   }).map;
 
-  // Both tail messages sit in the soft-protected zone, so no projection of
-  // their row can fold — the doom flag must fire.
-  const zoned = { ...cfg, preserveRecentMessages: 2 };
   const report = buildStatusReport(state, all, defaultCountTokens, {
     scope: "uncompressed",
     view: "ranges",
-    config: zoned,
+    config: cfg,
     originalMessages: all,
   });
   const lines = report.split("\n");
-  for (const id of ["X1", "X2"]) {
-    const ref = state.messageRefs.byRaw[id]!;
-    const line = lines.find((l) => l.includes(ref));
-    assert.ok(line, `${id} row must stay listed`);
-    assert.ok(
-      line!.includes("\u26a0 not foldable"),
-      `zoned ${id} row must carry the doom flag: ${line}`,
-    );
-  }
+  const mediaLine = lines.find(
+    (l) =>
+      l.includes(state.messageRefs.byRaw["DSH1"]!) &&
+      l.includes(state.messageRefs.byRaw["DSH3"]!),
+  );
+  assert.ok(mediaLine, "media row must stay listed");
+  assert.ok(
+    mediaLine!.includes("\u26a0 not foldable"),
+    `unrecoverable-media row must carry the doom flag: ${mediaLine}`,
+  );
+  // The flag is row-scoped: the healthy tail after the media trio stays
+  // unflagged (the #5751 direction, pinned again at this geometry).
+  const tailLine = lines.find((l) =>
+    l.includes(state.messageRefs.byRaw["U1"]!),
+  );
+  assert.ok(
+    tailLine !== undefined && !tailLine.includes("\u26a0"),
+    `healthy tail must stay unflagged: ${tailLine}`,
+  );
 });

@@ -5,7 +5,13 @@
 // position, i.e. BEFORE the question it answers. The fix truncates the fold
 // at the first protected message: everything from that position on stays
 // visible, causality intact. A protected message at the range TAIL (the
-// advisory recent-zone brush this carve was built for) is unaffected.
+// advisory brush this carve was built for) is unaffected.
+//
+// #9792 (owner-directed 2026-12-31) removed the automatic recent zone, so the
+// protected set only exists when the caller supplies protectedMessageIds
+// explicitly (the mechanism recommend/report still thread). These rows pin the
+// carve mechanics through that explicit set — the truncation and advisory
+// shapes are unchanged.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore } from "../src/compress.js";
@@ -34,15 +40,17 @@ function setup(n: number, role: (i: number) => CoreMessage["role"] = (i) => (i %
 }
 
 test("#3953: interior protected message truncates the fold at the boundary, replies stay visible after it", () => {
-    // p7 = most recent user message (interior protection), p8..p10 = replies.
-    // p7 = most recent USER message; p8..p10 are all assistant replies, so
-    // the last-user protection pins p7 INTERIOR to a range that reaches p9.
+    // m00007 (p7, the most recent user message) sits INTERIOR to a range that
+    // reaches m00009; p8..p10 are assistant replies. Post-#9792 the protection
+    // comes from the explicit set (the automatic last-user rule is gone): with
+    // m00007 protected, the fold truncates at it and the replies stay visible.
     const { core, state, messages } = setup(10, (i) => (i > 7 ? "assistant" : i % 2 === 1 ? "user" : "assistant"));
     const result = core.applyCompression({
         ranges: [{ startRef: "m00002", endRef: "m00009", summary: "A long enough summary body to satisfy the minimum summary length gate of fifty characters." }],
         messages,
         state,
         config: defaultConfig(200000, { preserveRecentMessages: 1, preserveRecentTokens: 0 }),
+        protectedMessageIds: new Set(["m00007"]),
     });
     assert.equal(result.result.blocksCreated, 1);
     const block = result.state.blocks.find((b) => b.active)!;
@@ -61,12 +69,14 @@ test("#3953: tail-only protected brush keeps the byte-identical advisory carve (
     // Protected ids sit at the range TAIL (m00007..m00008 of m00002..m00008)
     // — the bili-470 advisory shape. Nothing follows them inside the range,
     // so truncation must be a no-op and the warning must stay byte-identical.
+    // Post-#9792 the protected set is supplied explicitly (same carve path).
     const { core, state, messages } = setup(8);
     const result = core.applyCompression({
         ranges: [{ startRef: "m00002", endRef: "m00008", summary: "A long enough summary body to satisfy the minimum summary length gate of fifty characters." }],
         messages,
         state,
         config: defaultConfig(200000, { preserveRecentMessages: 2, preserveRecentTokens: 0 }),
+        protectedMessageIds: new Set(["m00007", "m00008"]),
     });
     assert.equal(result.result.blocksCreated, 1);
     const block = result.state.blocks.find((b) => b.active)!;

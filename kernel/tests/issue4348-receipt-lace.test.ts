@@ -168,15 +168,22 @@ test("#4348 control: the newest compress exchanges keep the hard-coded exemption
   // The lace turns aged out; the three newest tail exchanges did not.
   for (const n of [10, 11, 12]) assert.ok(aged.has(`tc${n}`), `tc${n} must be aged`);
   for (const n of [20, 21, 22]) assert.ok(!aged.has(`tc${n}`), `tc${n} must stay protected`);
-  // And a fold over the newest exchanges is still refused: the blanket
-  // exemption holds for them (protected-tool filter + zone).
+  // #9792 removed the tail zone, so the blanket refusal is gone: a range over
+  // the newest exchanges now folds the INTERLEAVED PLAIN FILLER (post20 /
+  // post21) while the compress exchanges themselves stay intact — the
+  // surviving enforcement is rule-based (ALWAYS_PROTECTED_TOOLS + the aging
+  // exemption via filterProtectedToolMessages, plus the #684 gate withdrawing
+  // reasoning runs whose calls stay visible). In production turn alignment
+  // keeps the in-progress tail out of the recommended ranges entirely; this
+  // row pins the executor-level guarantee: the working-memory exchanges never
+  // enter a block, and the engine still pushes back on the attempt.
   const byRaw = state.messageRefs.byRaw;
   const res = core.applyCompression({
     ranges: [
       {
         startRef: byRaw["t20"]!,
         endRef: byRaw["t22"]!,
-        summary: "attempting to fold the newest compress exchanges must fail because they keep the hard-coded exemption from folding",
+        summary: "attempting to fold the newest compress exchanges must not fold them — they keep the hard-coded exemption from folding",
         topic: "recent-exchanges",
       },
     ],
@@ -184,8 +191,17 @@ test("#4348 control: the newest compress exchanges keep the hard-coded exemption
     state,
     config: defaultConfig(),
   });
-  const folded = res.state.blocks.find((b) => b.topic === "recent-exchanges");
-  assert.ok(!folded?.active, "newest exchanges must not fold");
+  const coveredIds = new Set(
+    res.state.blocks.flatMap((b) => [...b.directMessageIds, ...b.effectiveMessageIds]),
+  );
+  for (const n of [20, 21, 22]) {
+    for (const prefix of ["r", "c", "t"]) {
+      assert.ok(
+        !coveredIds.has(`${prefix}${n}`),
+        `${prefix}${n}: the newest compress exchanges keep the exemption — they must not fold`,
+      );
+    }
+  }
   assert.ok(
     (res.result.errors ?? []).length > 0 || (res.result.warnings ?? []).length > 0,
     "engine must push back on folding the newest exchanges",

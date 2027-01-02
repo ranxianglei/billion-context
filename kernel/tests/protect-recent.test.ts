@@ -64,29 +64,31 @@ const EIGHT = [
   msg("h", "eighth detailed message body content theta"),
 ];
 
-test("applyCompression no-ops when the range is ENTIRELY within the recent zone", () => {
+test("applyCompression #4521 no-op class: an explicitly protected range folds nothing", () => {
   const core = createCore();
   const messages = [...EIGHT];
   const state = seededState(messages);
   const cfg = config({ preserveRecentMessages: 3 });
 
-  // m00006..m00008 are the last 3 → entirely protected. After filtering there
-  // is nothing left to compress. #4521: that is the idempotent no-op class —
-  // the range was legal to request (it aimed at the newest tail, exactly the
-  // messages the model just produced), so refusing it whole-batch only fed
-  // retry livelocks. Zero blocks, zero errors, guidance in warnings[].
+  // #9792 removed the automatic recent-zone, so the protected set now only
+  // exists when a caller passes it explicitly (recommend/report still thread
+  // it through). m00006..m00008 are fully covered by the explicit set → after
+  // filtering there is nothing left to compress. #4521: that is the idempotent
+  // no-op class — the range was legal to request, so refusing it whole-batch
+  // only fed retry livelocks. Zero blocks, zero errors, guidance in warnings[].
   const result = core.applyCompression({
     ranges: [
       {
         startRef: "m00006",
         endRef: "m00008",
-        summary: "trying to compress the recent zone",
+        summary: "trying to compress the protected tail",
         topic: "bad",
       },
     ],
     messages,
     state,
     config: cfg,
+    protectedMessageIds: new Set(["m00006", "m00007", "m00008"]),
   });
 
   assert.equal(result.result.blocksCreated, 0, "no block created");
@@ -100,27 +102,30 @@ test("applyCompression no-ops when the range is ENTIRELY within the recent zone"
   assert.match(result.result.warnings.join(" "), /do not resend this range/);
 });
 
-test("applyCompression excludes protected tail and compresses the rest (partial overlap)", () => {
+test("applyCompression excludes an explicitly protected tail and compresses the rest (partial overlap)", () => {
   const core = createCore();
   const messages = [...EIGHT];
   const state = seededState(messages);
   const cfg = config({ preserveRecentMessages: 3 });
 
-  // m00005 is outside the zone, m00006..m00007 are inside. The unprotected
-  // head (m00005) must still be compressed; the protected tail is excluded
-  // and surfaced as a warning rather than failing the whole range.
+  // #9792 removed the automatic recent-zone; protection now exists only when
+  // the caller passes it explicitly. m00005 is outside the set, m00006..m00007
+  // are inside. The unprotected head (m00005) must still be compressed; the
+  // protected tail is excluded and surfaced as a warning rather than failing
+  // the whole range.
   const result = core.applyCompression({
     ranges: [
       {
         startRef: "m00005",
         endRef: "m00007",
-        summary: "overlapping the recent zone",
+        summary: "overlapping the protected tail",
         topic: "partial",
       },
     ],
     messages,
     state,
     config: cfg,
+    protectedMessageIds: new Set(["m00006", "m00007"]),
   });
 
   assert.equal(
@@ -151,10 +156,12 @@ test("applyCompression excludes protected tail and compresses the rest (partial 
   );
 });
 
-test("applyCompression excludes the most recent user message and compresses the rest", () => {
+test("applyCompression folds the most recent user message too — Rule 3 removed (#9792)", () => {
   const core = createCore();
-  // Preserve only 1 recent message; the last user message (m00003) is still
-  // protected by Rule 3. The assistant message m00002 is compressible.
+  // #9792 (owner-directed 2026-12-31) removed the recent soft-protection zone,
+  // including Rule 3 (last visible user message). Without an explicit
+  // protectedMessageIds set, NOTHING is auto-protected: the assistant message
+  // m00002 AND the latest user message m00003 both fold.
   const messages = [
     msg("a", "u1 text alpha", "user"),
     msg("b", "assistant reply beta", "assistant"),
@@ -168,7 +175,7 @@ test("applyCompression excludes the most recent user message and compresses the 
       {
         startRef: "m00002",
         endRef: "m00003",
-        summary: "grabbing the last user msg",
+        summary: "folding the last user msg too",
         topic: "partial",
       },
     ],
@@ -180,14 +187,20 @@ test("applyCompression excludes the most recent user message and compresses the 
   assert.equal(
     result.result.blocksCreated,
     1,
-    "assistant msg still compressed",
+    "the whole range folds — no recent-zone carve",
   );
   assert.equal(result.result.errors.length, 0);
-  assert.equal(result.result.warnings.length, 1);
-  assert.match(result.result.warnings[0]!, /Excluded.*protected.*m00003/i);
+  assert.equal(
+    result.result.warnings.length,
+    0,
+    "no protected-zone warning — the zone is gone",
+  );
   const block = result.state.blocks[result.state.blocks.length - 1]!;
   assert.ok(block.directMessageIds.includes("b"), "m00002 compressed");
-  assert.ok(!block.effectiveMessageIds.includes("c"), "m00003 stays visible");
+  assert.ok(
+    block.effectiveMessageIds.includes("c"),
+    "m00003 folds too (Rule 3 removed)",
+  );
 });
 
 test("applyCompression still allows compressing messages strictly before the recent zone", () => {
@@ -224,11 +237,11 @@ test("applyCompression still allows compressing messages strictly before the rec
   );
 });
 
-test("applyCompression no-ops by default when the whole range is protected (no explicit set)", () => {
-  // No explicit protectedMessageIds passed — applyCompression must compute the
-  // soft-protected zone itself (recent-N + last user message). When the entire
-  // range falls in that zone it folds nothing — #4521 no-op class, not a
-  // failure (the zone always stays visible; refusing it fed retry loops).
+test("applyCompression applies NO automatic protection without an explicit set (#9792)", () => {
+  // #9792 (owner-directed 2026-12-31): applyCompression no longer computes a
+  // soft-protected zone itself — with no explicit protectedMessageIds the
+  // requested range folds in full, including the recent tail. The #4521 no-op
+  // class only survives for caller-supplied sets (pinned above).
   const core = createCore();
   const messages = [
     msg("a", "old user msg alpha", "user"),
@@ -243,7 +256,7 @@ test("applyCompression no-ops by default when the whole range is protected (no e
       {
         startRef: "m00002",
         endRef: "m00003",
-        summary: "should be refused by default protection",
+        summary: "folds in full — no automatic protection",
         topic: "bad",
       },
     ],
@@ -255,12 +268,12 @@ test("applyCompression no-ops by default when the whole range is protected (no e
 
   assert.equal(
     result.result.blocksCreated,
-    0,
-    "default protection applies without explicit set",
+    1,
+    "the range folds — no automatic zone to refuse it",
   );
   assert.equal(result.result.errors.length, 0);
-  assert.equal(result.result.noop, true);
-  assert.match(result.result.warnings.join(" "), /protected zone/i);
+  assert.equal(result.result.noop, undefined);
+  assert.equal(result.result.warnings.length, 0);
 });
 
 // --- decompress results are excluded from the recent-protected zone ---
@@ -281,9 +294,12 @@ function toolResult(
   };
 }
 
-test("computeProtectedRefs excludes decompress tool results from the recent zone", async () => {
-  // A decompress tool result sits at the tail. Without the NEVER_PRESERVE_RECENT
-  // exclusion it would occupy the recent-N window and become un-compressible.
+test("computeProtectedRefs yields the EMPTY set for any tail shape (#9792)", async () => {
+  // #9792 (owner-directed 2026-12-31): the recent soft-protection zone is
+  // REMOVED — computeProtectedRefs now yields the empty set for every caller,
+  // regardless of the tail shape (a decompress result, the last user message,
+  // preserveRecentMessages/Tokens knobs). This test pins that contract: rule-
+  // based protection lives in protected.ts / unit-projection.ts, not here.
   const { computeProtectedRefs } = await import("../src/recommend.js");
   const messages: CoreMessage[] = [
     msg("a", "old alpha", "user"),
@@ -295,13 +311,13 @@ test("computeProtectedRefs excludes decompress tool results from the recent zone
   const cfg = config({ preserveRecentMessages: 3 });
 
   const protectedRefs = computeProtectedRefs(messages, state, cfg);
-  // m00004 is the decompress result — must NOT be in the protected zone.
-  assert.ok(
-    !protectedRefs.has("m00004"),
-    "decompress result not protected by recent zone",
+  assert.equal(
+    protectedRefs.size,
+    0,
+    "the recent zone is gone — nothing is soft-protected",
   );
-  // The last USER message (m00003) is still protected by Rule 3.
-  assert.ok(protectedRefs.has("m00003"), "last user message still protected");
+  assert.ok(!protectedRefs.has("m00004"), "decompress result not protected");
+  assert.ok(!protectedRefs.has("m00003"), "last user message not protected");
 });
 
 test("applyCompression can compress a decompress tool result in the recent tail", () => {
@@ -354,12 +370,12 @@ test("warnings accumulate across multiple ranges in one batch", () => {
   const state = seededState(messages);
   const cfg = config({ preserveRecentMessages: 3 });
 
-  // Two ranges: the second now ends inside the recent zone, which under the
-  // #3939 all-or-nothing contract would reject the whole batch (a fully-
-  // protected range is a fatal apply error, pinned in issue3939-fold-boundary-
-  // pins.test.ts), so it instead OVERLAPS the first range's span — overlap
-  // warn+skip keeps the batch valid while still exercising multi-range
-  // warning accumulation.
+  // Two overlapping ranges: the second overlaps the first's span, so the
+  // parseRanges overlap gate (earliest wins) skips it with a warning while
+  // the first range folds — warn+skip keeps the batch valid while still
+  // exercising multi-range warning accumulation. (#9792 removed the automatic
+  // recent-zone, so the only warning left in this shape is the overlap skip;
+  // the zone-exclusion warnings this batch used to accumulate are gone.)
   const result = core.applyCompression({
     ranges: [
       {
@@ -382,9 +398,17 @@ test("warnings accumulate across multiple ranges in one batch", () => {
 
   assert.ok(
     result.result.blocksCreated >= 1,
-    "at least the unprotected head compresses",
+    "the earlier range compresses in full",
   );
-  assert.ok(result.result.warnings.length >= 2, "warnings surfaced");
+  assert.ok(
+    result.result.warnings.length >= 1,
+    "the overlap skip is surfaced",
+  );
+  assert.match(
+    result.result.warnings.join(" "),
+    /overlaps an earlier range/i,
+    `warning should name the overlap skip, got: ${JSON.stringify(result.result.warnings)}`,
+  );
 });
 
 // --- neverPreserveRecentTools is configurable (billion-context#1277) ---
@@ -429,7 +453,11 @@ test("isNeverPreserveRecent honors an explicit pattern list (glob suffix include
   assert.equal(isNeverPreserveRecent(readResult, ["read*"]), true);
 });
 
-test("computeProtectedRefs flips recent-zone membership per configured list", async () => {
+test("computeProtectedRefs ignores the exclusion-list knobs — empty set under every list (#9792)", async () => {
+  // #9792 removed the recent zone, so neverPreserveRecentTools (default /
+  // explicit without read / explicit with read / empty) no longer flips any
+  // membership: the set is empty under every list. The list semantics that
+  // still exist live in isNeverPreserveRecent (pinned above).
   const { computeProtectedRefs } = await import("../src/recommend.js");
   const messages: CoreMessage[] = [
     msg("a", "old alpha", "user"),
@@ -440,57 +468,31 @@ test("computeProtectedRefs flips recent-zone membership per configured list", as
   ];
   const state = seededState(messages);
 
-  // Default (field unset): read stays out of the zone → compressible in place.
-  let refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentMessages: 3 }),
-  );
-  assert.ok(
-    !refs.has("m00004"),
-    "default list keeps the read result outside the zone",
-  );
-
-  // Explicit list WITHOUT read: the replacement drops read's exclusion, so the
-  // fresh read result is back inside the zone (this is the #1198 trade-off
-  // users opt into).
-  refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentMessages: 3, neverPreserveRecentTools: ["bash"] }),
-  );
-  assert.ok(
-    refs.has("m00004"),
-    "explicit list without read gives the read result recent-zone protection",
-  );
-
-  // Explicit list WITH read: same as default for this message.
-  refs = computeProtectedRefs(
-    messages,
-    state,
-    config({
-      preserveRecentMessages: 3,
-      neverPreserveRecentTools: ["read", "bash"],
-    }),
-  );
-  assert.ok(
-    !refs.has("m00004"),
-    "explicit list containing read keeps it compressible",
-  );
-
-  // Empty list: nothing excluded → the fresh read result sits IN the zone.
-  refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentMessages: 3, neverPreserveRecentTools: [] }),
-  );
-  assert.ok(
-    refs.has("m00004"),
-    "empty list gives the fresh read result full recent-zone protection",
-  );
+  for (const neverPreserveRecentTools of [
+    undefined,
+    ["bash"],
+    ["read", "bash"],
+    [] as string[],
+  ]) {
+    const refs = computeProtectedRefs(
+      messages,
+      state,
+      config({
+        preserveRecentMessages: 3,
+        ...(neverPreserveRecentTools === undefined
+          ? {}
+          : { neverPreserveRecentTools }),
+      }),
+    );
+    assert.equal(
+      refs.size,
+      0,
+      `empty set under neverPreserveRecentTools=${JSON.stringify(neverPreserveRecentTools)}`,
+    );
+  }
 });
 
-test("applyCompression A/B: empty list protects a fresh read result; default reclaims it immediately", () => {
+test("a fresh read result folds under ANY exclusion list — the recent zone is gone (#9792/#1198)", () => {
   const core = createCore();
   const messages: CoreMessage[] = [
     msg("a", "first message alpha", "user"),
@@ -500,52 +502,33 @@ test("applyCompression A/B: empty list protects a fresh read result; default rec
     msg("e", "fourth message epsilon", "assistant"),
     msg("f", "fifth message zeta", "user"),
   ];
-  // With preserveRecentMessages=3 and nothing excluded, visible tail = d,e,f
-  // → m00004 is inside the protected zone under the empty list.
-  // #4521: zone-only range = idempotent no-op (0 blocks, 0 errors, warning)
-  // — still "protected with empty exclusion list", just not a failure.
-  const refused = core.applyCompression({
-    ranges: [
-      {
-        startRef: "m00004",
-        endRef: "m00004",
-        summary: "should be refused while in the recent zone",
-        topic: "fresh",
-      },
-    ],
-    messages,
-    state: seededState(messages),
-    config: config({ preserveRecentMessages: 3, neverPreserveRecentTools: [] }),
-  });
-  assert.equal(
-    refused.result.blocksCreated,
-    0,
-    "fresh read result protected with empty exclusion list",
-  );
-  assert.equal(refused.result.errors.length, 0);
-  assert.equal(refused.result.noop, true);
-  assert.match(refused.result.warnings.join(" "), /protected zone/i);
-
-  // Same session shape under the default list: read is out of the zone → reclaimable now.
-  const allowed = core.applyCompression({
-    ranges: [
-      {
-        startRef: "m00004",
-        endRef: "m00004",
-        summary: "reclaiming the spent read result",
-        topic: "reclaim",
-      },
-    ],
-    messages,
-    state: seededState(messages),
-    config: config({ preserveRecentMessages: 3 }),
-  });
-  assert.equal(
-    allowed.result.blocksCreated,
-    1,
-    "default list still reclaims the read result immediately",
-  );
-  assert.equal(allowed.result.errors.length, 0);
+  // #9792 (owner-directed 2026-12-31): the recent soft-protection zone is
+  // removed, so the neverPreserveRecentTools list no longer decides whether a
+  // fresh read result is protectable — it folds in place under any list. The
+  // #1198 A/B trade-off this test used to pin is moot; both arms fold.
+  for (const neverPreserveRecentTools of [[], ["read"]] as string[][]) {
+    const folded = core.applyCompression({
+      ranges: [
+        {
+          startRef: "m00004",
+          endRef: "m00004",
+          summary: "reclaiming the spent read result",
+          topic: "reclaim",
+        },
+      ],
+      messages,
+      state: seededState(messages),
+      config: config({ preserveRecentMessages: 3, neverPreserveRecentTools }),
+    });
+    assert.equal(
+      folded.result.blocksCreated,
+      1,
+      `fresh read result folds under neverPreserveRecentTools=${JSON.stringify(neverPreserveRecentTools)}`,
+    );
+    assert.equal(folded.result.errors.length, 0);
+    assert.equal(folded.result.noop, undefined);
+    assert.equal(folded.result.warnings.length, 0);
+  }
 });
 
 test("empty list: a read result ages OUT of the recent zone and becomes compressible again", () => {
@@ -611,7 +594,12 @@ test("validateConfig rejects a non-string-array neverPreserveRecentTools", () =>
 
 // --- preserveRecentTools: positive-facing subtraction knob (#1198/#1277) ----
 
-test("preserveRecentTools subtracts from the built-in list without restating it", async () => {
+test("preserveRecentTools no longer yields zone protection (#9792)", async () => {
+  // #9792 removed the recent zone, so the positive-facing subtraction knob
+  // (config.preserveRecentTools) no longer produces protection for ANY tool —
+  // the set is empty with or without preserveRecentTools:["read"]. The
+  // subtraction semantics that survive live in isNeverPreserveRecent (pinned
+  // above); this row pins that the knob no longer re-arms the zone.
   const { computeProtectedRefs } = await import("../src/recommend.js");
   const messages = [
     msg("a", "first message alpha"),
@@ -623,49 +611,29 @@ test("preserveRecentTools subtracts from the built-in list without restating it"
   ];
   const state = seededState(messages);
 
-  // Default: read is excluded from the zone → not protected.
   let refs = computeProtectedRefs(
     messages,
     state,
     config({ preserveRecentMessages: 3 }),
   );
-  assert.ok(
-    !refs.has("m00004"),
-    "default list keeps the fresh read result compressible",
-  );
+  assert.equal(refs.size, 0, "default list: empty set");
 
-  // One-entry positive override: protect read, rest of the built-in untouched.
   refs = computeProtectedRefs(
     messages,
     state,
     config({ preserveRecentMessages: 3, preserveRecentTools: ["read"] }),
   );
-  assert.ok(
-    refs.has("m00004"),
-    'preserveRecentTools:["read"] gives the read result zone protection',
-  );
-
-  // A bash result at the same position stays excluded — only read was subtracted.
-  const bashMessages = [
-    msg("a", "first message alpha"),
-    msg("b", "second message beta"),
-    msg("c", "third message gamma"),
-    toolResult("d", "bash", "command output " + "x".repeat(200)),
-    msg("e", "fourth message epsilon"),
-    msg("f", "fifth message zeta"),
-  ];
-  refs = computeProtectedRefs(
-    bashMessages,
-    seededState(bashMessages),
-    config({ preserveRecentMessages: 3, preserveRecentTools: ["read"] }),
-  );
-  assert.ok(
-    !refs.has("m00004"),
-    "bash stays excluded — the subtraction is per-tool",
+  assert.equal(
+    refs.size,
+    0,
+    'preserveRecentTools:["read"] yields no protection — the zone is gone',
   );
 });
 
-test("preserveRecentTools combines with an explicit neverPreserveRecentTools list", async () => {
+test("preserveRecentTools combines with an explicit neverPreserveRecentTools list — still empty (#9792)", async () => {
+  // Same contract pin as the row above, different config shape: an explicit
+  // neverPreserveRecentTools list plus preserveRecentTools:["read"] yields no
+  // protection either — the recent zone is gone (#9792).
   const { computeProtectedRefs } = await import("../src/recommend.js");
   const messages = [
     msg("a", "first message alpha"),
@@ -682,17 +650,18 @@ test("preserveRecentTools combines with an explicit neverPreserveRecentTools lis
     preserveRecentTools: ["read"],
   });
   const refs = computeProtectedRefs(messages, state, cfg);
-  assert.ok(
-    refs.has("m00004"),
-    "read protected: subtracted from the explicit list",
-  );
-  assert.ok(
-    !refs.has("m00005"),
-    "bash still excluded: not in preserveRecentTools",
+  assert.equal(
+    refs.size,
+    0,
+    "combined lists yield no protection — the zone is gone",
   );
 });
 
-test("preserveRecentTools supports glob suffixes and tolerates empty/no-match", async () => {
+test("preserveRecentTools glob suffixes / no-match / empty all stay empty (#9792)", async () => {
+  // Same contract pin, glob-shaped configs: preserveRecentTools:["bash*"],
+  // a no-match pattern, and [] all yield the empty set — the recent zone is
+  // gone (#9792). Glob matching itself is pinned by the matchToolPattern and
+  // isNeverPreserveRecent rows above.
   const { computeProtectedRefs } = await import("../src/recommend.js");
   const messages = [
     msg("a", "first message alpha"),
@@ -703,38 +672,21 @@ test("preserveRecentTools supports glob suffixes and tolerates empty/no-match", 
     msg("f", "fifth message zeta"),
   ];
   const state = seededState(messages);
-  let refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentMessages: 3, preserveRecentTools: ["bash*"] }),
-  );
-  assert.ok(
-    refs.has("m00004"),
-    "glob pattern bash* removes the built-in bash entry",
-  );
-
-  refs = computeProtectedRefs(
-    messages,
-    state,
-    config({
-      preserveRecentMessages: 3,
-      preserveRecentTools: ["nonexistent_tool"],
-    }),
-  );
-  assert.ok(!refs.has("m00004"), "no-match preserve pattern is a no-op");
-
-  refs = computeProtectedRefs(
-    messages,
-    state,
-    config({ preserveRecentMessages: 3, preserveRecentTools: [] }),
-  );
-  assert.ok(
-    !refs.has("m00004"),
-    "empty preserve array is a no-op, not protect-everything",
-  );
+  for (const preserveRecentTools of [["bash*"], ["nonexistent_tool"], []]) {
+    const refs = computeProtectedRefs(
+      messages,
+      state,
+      config({ preserveRecentMessages: 3, preserveRecentTools }),
+    );
+    assert.equal(
+      refs.size,
+      0,
+      `preserveRecentTools=${JSON.stringify(preserveRecentTools)} yields no protection`,
+    );
+  }
 });
 
-test('applyCompression: preserveRecentTools ["read"] is the one-line #1198 remedy', () => {
+test('applyCompression: the #1198 subtraction remedy is moot post-#9792 — the fresh read folds anyway', () => {
   const core = createCore();
   const messages: CoreMessage[] = [
     msg("a", "first message alpha"),
@@ -744,7 +696,12 @@ test('applyCompression: preserveRecentTools ["read"] is the one-line #1198 remed
     msg("e", "fourth message epsilon"),
     msg("f", "fifth message zeta"),
   ];
-  const refused = core.applyCompression({
+  // #9792 (owner-directed 2026-12-31) removed the recent zone, so the #1198
+  // one-line remedy (preserveRecentTools:["read"] protecting fresh read
+  // results) no longer has anything to protect: the range folds in full, with
+  // no no-op warning. This pins that the knob stayed inert rather than
+  // re-arming a protection path.
+  const folded = core.applyCompression({
     ranges: [
       {
         startRef: "m00004",
@@ -761,14 +718,13 @@ test('applyCompression: preserveRecentTools ["read"] is the one-line #1198 remed
     }),
   });
   assert.equal(
-    refused.result.blocksCreated,
-    0,
-    "fresh read result protected by the subtraction knob",
+    folded.result.blocksCreated,
+    1,
+    "fresh read result folds — the subtraction knob is inert",
   );
-  // #4521: protection verdict lives in warnings (no-op class), not errors.
-  assert.equal(refused.result.errors.length, 0);
-  assert.equal(refused.result.noop, true);
-  assert.match(refused.result.warnings.join(" "), /protected zone/i);
+  assert.equal(folded.result.errors.length, 0);
+  assert.equal(folded.result.noop, undefined);
+  assert.equal(folded.result.warnings.length, 0);
 });
 
 test("validateConfig checks preserveRecentTools shape and accepts []", () => {
