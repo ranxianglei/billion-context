@@ -3603,18 +3603,15 @@ const mergeBranch = (
     const nums = args.map((a) => (isNum(a) ? a.t : null));
     if (nums.some((n) => n === null)) {
       if (meth === "min" || meth === "max") {
-        // Math.min(x, y ?? inf) patterns: treat nulls as identity (skip)
-        const present = nums.filter((n): n is Num => n !== null);
-        if (present.length === 0) return { kind: "any" };
-        return { kind: "num", t: present.reduce((a, b) => (meth === "min" ? minOf(a, b) : maxOf(a, b))) };
+        return minMaxCall(meth, args, at, st);
       }
       degrade(st, at, `Math.${meth} degraded arg`);
       return { kind: "any" };
     }
     const a = nums as Num[];
     switch (meth) {
-      case "min": return { kind: "num", t: a.reduce((x, y) => minOf(x, y)) };
-      case "max": return { kind: "num", t: a.reduce((x, y) => maxOf(x, y)) };
+      case "min":
+      case "max": return minMaxCall(meth, args, at, st);
       case "abs": return { kind: "num", t: ctx.If(a[0].lt(num(ctx, 0)), a[0].neg(), a[0]) };
       case "round": {
         // JS Math.round = floor(x + 0.5); stays Real-sorted (numbers are Real)
@@ -3636,6 +3633,43 @@ const mergeBranch = (
   };
   const minOf = (a: Num, b: Num): Num => ctx.If(a.le(b), a, b);
   const maxOf = (a: Num, b: Num): Num => ctx.If(a.ge(b), a, b);
+  const minMaxCall = (meth: "min" | "max", args: SymVal[], at: ts.Node, st: RunState): SymVal => {
+    if (args.length === 0) {
+      // JS Math.min() = +Infinity, Math.max() = -Infinity; SMT Real cannot represent either.
+      degrade(st, at, `Math.${meth}() returns ${meth === "min" ? "+Infinity" : "-Infinity"} (unrepresentable)`);
+      return { kind: "any" };
+    }
+    const vals: Num[] = [];
+    for (const arg of args) {
+      if (isNum(arg)) {
+        vals.push(arg.t);
+        continue;
+      }
+      let n: number | undefined;
+      if (arg.kind === "bool") {
+        const b = boolConst.get(arg.t);
+        n = b === undefined ? undefined : b ? 1 : 0;
+      } else if (arg.kind === "str") {
+        const s = strConst.get(arg.t);
+        n = s === undefined ? undefined : Number(s);
+      } else if (arg.kind === "null") {
+        n = 0;
+      } else if (arg.kind === "undef") {
+        n = Number.NaN;
+      }
+      if (n === undefined) {
+        degrade(st, at, `Math.${meth} non-numeric argument`);
+        return { kind: "any" };
+      }
+      if (!Number.isFinite(n)) {
+        // ToNumber yields NaN/±Infinity — none is representable in SMT Real.
+        degrade(st, at, `Math.${meth} non-finite argument ${n}`);
+        return { kind: "any" };
+      }
+      vals.push(num(ctx, n));
+    }
+    return { kind: "num", t: vals.reduce((x, y) => (meth === "min" ? minOf(x, y) : maxOf(x, y))) };
+  };
 
   /* ---------------- run ---------------- */
 
