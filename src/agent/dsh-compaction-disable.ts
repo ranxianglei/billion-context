@@ -79,10 +79,10 @@ export function nativeCompactionEnabled(env: Record<string, string | undefined> 
  *  Coexistence with the upstream plugin is safe: its service name differs and
  *  both overlays are idempotent (disabled:true twice = disabled:true). */
 export const BILI_COMPACTION_DISABLE_SERVICE = "biliBasicCompactionPolicy";
-/** The four Web agent presets the overlay must reach (dsh-web-app roster;
- *  preset-minimal ships no compaction group today — the row is a no-op there
- *  and future-proofs it if one lands). */
-const DSH_WEB_PRESET_IDS = ["preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"] as const;
+/** The five Web agent presets the overlay must reach (dsh-web-app roster;
+ *  preset-chat joined in dsh 0.4.0, preset-minimal ships no compaction group
+ *  today — the row is a no-op there and future-proofs it if one lands). */
+const DSH_WEB_PRESET_IDS = ["preset-chat", "preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"] as const;
 
 /** The bundle-patch rows gating each Web preset on the overlay service — the
  *  single source of truth shared by the launcher overlay string and pinned
@@ -312,8 +312,7 @@ export function disableRuntimePresetCompaction(definition: unknown): unknown {
  * (Symbol-for mark); degrades silently when the host exposes no registry —
  * a host without it cannot runtime-register presets, so nothing is uncovered.
  */
-export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
-    const registry = presetRegistryOf(ctx);
+function wrapPresetRegistry(registry: PresetRegistry | undefined): void {
     if (registry === undefined || typeof registry.register !== "function") return;
     if ((registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] === true) return;
     const original = registry.register;
@@ -321,6 +320,25 @@ export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
     (registry as Record<PropertyKey, unknown>)[PRESET_REGISTER_WRAP_MARK] = true;
     noteRuntimeWrapped();
 }
+
+export function installRuntimePresetCoverage(ctx: CompactionDisableHost): void {
+    const registry = presetRegistryOf(ctx);
+    if (registry !== undefined) {
+        wrapPresetRegistry(registry);
+        return;
+    }
+    // #9588: dsh 0.4.0 constructs agentPresets asynchronously (its Service.init
+    // awaits sessionProjections), so a host that activates this entry before
+    // the registry exists must wait for the injected service instead of
+    // giving up on runtime coverage.
+    ctx.inject?.(["agentPresets"], (inner) => {
+        wrapPresetRegistry(presetRegistryOf(inner));
+    });
+}
+
+type CompactionInjectChild = CompactionDisableHost & {
+    loader?: { entries?: () => Iterable<unknown> };
+};
 
 export type CompactionDisableHost = {
     on?: (event: string, listener: (raw: unknown, next: () => unknown) => unknown, options?: { global?: boolean }) => void;
@@ -331,6 +349,8 @@ export type CompactionDisableHost = {
     // #7190: cordis' generic service accessor (returns undefined for a
     // non-provided service, per dsh's own tool-subagent usage).
     get?: (name: string) => unknown;
+    // #9588: wait for a service before installing the runtime wrap.
+    inject?: (deps: string[], callback: (inner: CompactionInjectChild) => void) => unknown;
 };
 type MiddlewareSelf = { entry?: { options?: { name?: unknown } } | undefined };
 

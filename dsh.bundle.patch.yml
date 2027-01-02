@@ -45,6 +45,8 @@
 # #3354: keep in sync with writeDshAcpPatch in src/launcher.ts — entry inject
 # lists are REPLACED by patches, not concatenated; if a future dsh ships its
 # own inject list on these entries, merge manually in BOTH layers.
+- id: preset-chat
+  inject: [biliBasicCompactionPolicy]
 - id: preset-standard
   inject: [biliBasicCompactionPolicy]
 - id: preset-ptc
