@@ -337,8 +337,8 @@ describe("tool-pair integrity", () => {
       `summary rendered: ${JSON.stringify(viewIds)}`,
     );
     assert.ok(
-      summaryIndex < viewIds.indexOf("m2"),
-      `summary must precede the turn it starts inside of: ${JSON.stringify(viewIds)}`,
+      summaryIndex === viewIds.length - 1,
+      `#10137 arrival-order: the summary appends at the tail: ${JSON.stringify(viewIds)}`,
     );
     assert.ok(
       !splitsAssistantRun(view.messages),

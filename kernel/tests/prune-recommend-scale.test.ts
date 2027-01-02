@@ -96,6 +96,10 @@ function unansweredToolCalls(messages: CoreMessage[]): string[] {
 }
 
 describe("prune anchor pairing — exact placement (#498)", () => {
+  // #10137 (owner ruling): carriers now book in ARRIVAL order at the TAIL of
+  // the view, so the #498 pair-safe anchor moves below are moot — the tail is
+  // after every message and therefore never splits a tool_call/result pair.
+  // The arrays below assert the arrival-order output; pair integrity still holds.
   it("moves a multi-step chain: crossing one result exposes a farther call", () => {
     // Anchor at index 2 must move 2 → 5 (past ta's result) → 7 (past tb's
     // result, whose call sits between the original anchor and the first move).
@@ -114,7 +118,7 @@ describe("prune anchor pairing — exact placement (#498)", () => {
     const out = prune(messages, state);
     assert.deepEqual(
       out.map((m) => m.id),
-      ["u0", "c1", "c3", "o4", "u5", "o6", "acp_summary_b1", "u7"],
+      ["u0", "c1", "c3", "o4", "u5", "o6", "u7", "acp_summary_b1"],
     );
   });
 
@@ -131,7 +135,7 @@ describe("prune anchor pairing — exact placement (#498)", () => {
     const out = prune(messages, state);
     assert.deepEqual(
       out.map((m) => m.id),
-      ["u0", "c1", "acp_summary_b1", "o3", "u4"],
+      ["u0", "c1", "o3", "u4", "acp_summary_b1"],
     );
   });
 
@@ -166,7 +170,7 @@ describe("prune anchor pairing — exact placement (#498)", () => {
     const out = prune(messages, state);
     assert.deepEqual(
       out.map((m) => m.id),
-      ["u0", "acp_summary_b1", "c2", "c3", "o4", "o5"],
+      ["u0", "c2", "c3", "o4", "o5", "acp_summary_b1"],
     );
   });
 });

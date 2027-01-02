@@ -127,10 +127,12 @@ test("prune removes covered messages and injects summary at anchor", () => {
 
   assert.equal(result.length, 3);
   assert.equal(result[0]!.id, "m1");
-  assert.equal(result[1]!.id, "acp_summary_b1");
-  assert.ok(result[1]!.text!.startsWith(SUMMARY_HEADER));
-  assert.ok(result[1]!.text!.includes("the summary"));
-  assert.equal(result[2]!.id, "m4");
+  // #10137 arrival order: the carrier appends at the TAIL, not at the folded
+  // content's original position.
+  assert.equal(result[1]!.id, "m4");
+  assert.equal(result[2]!.id, "acp_summary_b1");
+  assert.ok(result[2]!.text!.startsWith(SUMMARY_HEADER));
+  assert.ok(result[2]!.text!.includes("the summary"));
 });
 
 test("prune: a block carrying carrierRid stamps its carrier with ledgerSeq (#9004)", () => {
@@ -273,9 +275,10 @@ test("prune covers plain base id when block recorded sub-id projections (#231)",
   const messages = [msg("h_pre"), msg("h_abc"), msg("h_post")];
   const result = prune(messages, state);
 
+  // #10137 arrival order: carrier appends at the tail.
   assert.deepEqual(
     result.map((m) => m.id),
-    ["h_pre", "acp_summary_b1", "h_post"],
+    ["h_pre", "h_post", "acp_summary_b1"],
   );
 });
 
@@ -338,11 +341,12 @@ test("prune anchors summary at base id when block recorded sub-ids (#231)", () =
   const messages = [msg("h_pre"), msg("h_abc"), msg("h_post")];
   const result = prune(messages, state);
 
+  // #10137 arrival order: carrier appends at the tail.
   assert.deepEqual(
     result.map((m) => m.id),
-    ["h_pre", "acp_summary_b1", "h_post"],
+    ["h_pre", "h_post", "acp_summary_b1"],
   );
-  assert.ok(result[1]!.text!.includes("anchored"));
+  assert.ok(result[2]!.text!.includes("anchored"));
 });
 
 test("prune orders multiple summaries by their anchor position", () => {
@@ -359,11 +363,15 @@ test("prune orders multiple summaries by their anchor position", () => {
   const result = prune(messages, state);
 
   assert.equal(result[0]!.id, "u");
-  assert.equal(result[1]!.id, "acp_summary_b2");
-  assert.ok(result[1]!.text!.includes("earlier"));
-  assert.equal(result[2]!.id, "acp_summary_b1");
-  assert.ok(result[2]!.text!.includes("later"));
-  assert.equal(result[3]!.id, "z");
+  // #10137 arrival order: both carriers move to the TAIL of the view. Their
+  // relative order still follows anchor position (b2 "earlier" before b1
+  // "later") because collectSummaryAnchors sorts by insertAt and the tail
+  // re-sort in rebuildMessages is stable.
+  assert.equal(result[1]!.id, "z");
+  assert.equal(result[2]!.id, "acp_summary_b2");
+  assert.ok(result[2]!.text!.includes("earlier"));
+  assert.equal(result[3]!.id, "acp_summary_b1");
+  assert.ok(result[3]!.text!.includes("later"));
 });
 
 // ─── #421: id-less host-shaped messages must not crash the pipeline ────────
@@ -395,12 +403,12 @@ test("processTurn tolerates id-less host-shaped messages (pre-#233 lenience, #42
   assert.equal(turn.state.blocks.length, 0, "no blocks from a crash-free pass");
 });
 
-// #3641/#3640: unresolved summary anchors — the covered substrate is off the
-// wire (host-native compaction, truncation, offload churn) — must never park
-// at the very tail riding AFTER the user's newest question. The insertion
-// point is the renovation zone (messages every upcoming turn rewrites
-// anyway), so cache is unharmed, and the model answers the question first.
-test("#3640: unresolved anchor parks BEFORE the newest user message, never at the tail", () => {
+// #3641/#3640/#10137: unresolved summary anchors — the covered substrate is
+// off the wire (host-native compaction, truncation, offload churn). #3640 used
+// to park such a carrier BEFORE the newest user question; the owner REVERTED
+// that with #10137 (arrival-order booking): the carrier now appends at the
+// TAIL like every other carrier, so the rid stays increasing along the view.
+test("#10137 (owner ruling 2027-01-02, reverts #3640): unresolved anchor appends at the TAIL in arrival order", () => {
   const state = createInitialState();
   state.blocks.push(
     makeBlock({ blockId: "b1", summary: "orphaned history summary", effectiveMessageIds: ["gone1", "gone2"] }),
@@ -414,7 +422,11 @@ test("#3640: unresolved anchor parks BEFORE the newest user message, never at th
   const anchorIdx = result.findIndex((m) => m.id === "acp_summary_b1");
   const qIdx = result.findIndex((m) => m.id === "q");
   assert.ok(anchorIdx >= 0, "the orphaned summary still renders (snapshot survives)");
-  assert.ok(qIdx > anchorIdx, `summary (idx ${anchorIdx}) must precede the newest user turn (idx ${qIdx})`);
+  // #3640 used to park this carrier BEFORE the newest user turn. #10137
+  // (owner ruling) reverted that: the carrier books in arrival order, so it
+  // appends at the tail — after every message, the newest question included.
+  assert.equal(anchorIdx, result.length - 1, "the carrier appends at the tail (arrival order)");
+  assert.ok(qIdx < anchorIdx, `newest user turn (idx ${qIdx}) precedes the tail carrier (idx ${anchorIdx})`);
 });
 
 test("#3641: no user turn on the wire → legacy tail placement preserved", () => {

@@ -400,7 +400,7 @@ test("promote-after-prune: retrying an m-ref of directly-compressed content stil
   );
 });
 
-test("promote-after-prune: m-ref range spanning a pruned region consumes the block without leaking synthetic ids", () => {
+test("promote-after-prune: m-ref range spanning a pruned region leaves the pruned block active (arrival-order summary) without leaking synthetic ids", () => {
   const core = createCore();
   const cfg = config({ preserveRecentMessages: 0 });
   const messages = [
@@ -441,13 +441,16 @@ test("promote-after-prune: m-ref range spanning a pruned region consumes the blo
   assert.equal(applied.result.blocksCreated, 1);
 
   const newBlock = applied.state.blocks[applied.state.blocks.length - 1]!;
-  // The block under the summary is consumed via its summary anchor…
-  assert.deepEqual(newBlock.directBlockIds, ["b2"]);
-  // …and its raw coverage is inherited, while the synthetic id never leaks.
+  // #10137: the fold summary now appends in ARRIVAL order (tail of the view),
+  // so it no longer sits inside the raw-2..raw-7 span. blockVisibleInRange keys
+  // consumption on the summary anchor (or an in-range raw id); raw-3/raw-4 were
+  // pruned from the view, so b2 is NOT consumed here. That is the intended
+  // arrival-order outcome: the pruned region's coverage is preserved by b2
+  // staying ACTIVE, not by the new block inheriting it.
+  assert.deepEqual(newBlock.directBlockIds, []);
+  // The new block covers exactly the visible (non-pruned) messages of the span.
   assert.deepEqual(newBlock.effectiveMessageIds.sort(), [
     "raw-2",
-    "raw-3",
-    "raw-4",
     "raw-5",
     "raw-6",
     "raw-7",
@@ -464,10 +467,16 @@ test("promote-after-prune: m-ref range spanning a pruned region consumes the blo
   ]) {
     assert.ok(!isSummaryMessageId(id), `synthetic id leaked into block: ${id}`);
   }
-  assert.equal(
-    applied.state.blocks.find((b) => b.blockId === "b2")!.active,
-    true,
-    "b2 is referenced (directBlockIds + inherited coverage) but stays ACTIVE — a raw fold never retires a same-tier block (#9800 re-fold ruling)",
+  // The pruned block stays ACTIVE and still carries the pruned region; the
+  // union of the two coverages is the full raw-2..raw-7 span (no coverage gap).
+  // A raw fold never retires a same-tier block (#9800 re-fold ruling).
+  const b2 = applied.state.blocks.find((b) => b.blockId === "b2")!;
+  assert.equal(b2.active, true, "b2 must stay ACTIVE");
+  assert.deepEqual(b2.effectiveMessageIds.sort(), ["raw-3", "raw-4"]);
+  assert.deepEqual(
+    [...newBlock.effectiveMessageIds, ...b2.effectiveMessageIds].sort(),
+    ["raw-2", "raw-3", "raw-4", "raw-5", "raw-6", "raw-7"],
+    "the span's full coverage must be preserved across the new block + b2",
   );
 });
 

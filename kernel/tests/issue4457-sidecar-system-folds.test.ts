@@ -154,9 +154,13 @@ test("#4457: fold around the never-fold system applies clean; backstop heals the
   assert.ok(sidecarInView, "the never-fold sidecar must survive the fold");
   const anchorIdx = view.findIndex((m) => m.id.startsWith("acp_summary_"));
   assert.ok(anchorIdx >= 0, "the fold anchor must be present");
+  // #10137 (owner ruling): the fold anchor appends at the TAIL in arrival
+  // order (it no longer lands before the sidecar). The #4457 guarantee — no
+  // orphaned system in the wire format — is carried by the orphanSystems === []
+  // check and the backstop heal asserted below, not by anchor position.
   assert.ok(
-    anchorIdx < view.findIndex((m) => m.id === sidecarInView!.id),
-    "anchor lands before the surviving sidecar (#4457 layout)",
+    anchorIdx === view.length - 1,
+    `#10137 arrival-order: the fold anchor appends at the tail: ${view.map((m) => m.id).join(",")}`,
   );
   const out = coreToAnthropic(view);
   assert.deepEqual(orphanSystems(out), [], JSON.stringify(out));

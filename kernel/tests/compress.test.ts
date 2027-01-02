@@ -106,11 +106,13 @@ test("prune after applyCompression removes covered messages and injects summary"
   });
 
   const pruned = prune(messages, after);
+  // #10137 (owner ruling): the fold summary appends at the TAIL in arrival
+  // order, not at the covered range's old anchor position.
   assert.deepEqual(
     pruned.map((m) => m.id),
-    ["u", "acp_summary_b1", "c", "d"],
+    ["u", "c", "d", "acp_summary_b1"],
   );
-  assert.ok(pruned[1]!.text!.includes("intro recap"));
+  assert.ok(pruned[pruned.length - 1]!.text!.includes("intro recap"));
 });
 
 test("resolveBoundaries normalizes reversed refs and records a transparency note", () => {

@@ -521,27 +521,20 @@ function rebuildMessages(
         ? pairSafeAnchorIndex(messages, anchor.insertAt, ix)
         : anchor.insertAt,
     }))
-    // #2733: a summary may NEVER precede the session's first user message.
-    // The pin is the provider prefix-cache head; a block whose range roots
-    // at (or before) the pinned message would otherwise flush its summary
-    // ahead of the pin — the first history item changes and the cached
-    // prefix collapses for every subsequent request. Anchors resolve against
-    // baseIndexById BEFORE the pin logic runs here, so this clamp is the
-    // single choke point that guarantees pin-first ordering. Handoff views
-    // (headAnchors) have no prefix cache at stake and keep chronological
-    // head placement for summaries of older, absent material.
+    // #10137 (owner ruling 2027-01-02): a summary carrier is booked in
+    // ARRIVAL order — it lands at the TAIL of the view, never spliced back to
+    // the folded content's original position. The carrier is booked with the
+    // ledger's freshly-issued (maximum) rid, so any position but last would
+    // park a high rid mid-view and break the rid-increasing-along-pos
+    // invariant the egress anchor positioning relies on (#9014 worked around
+    // the symptom; this removes the cause). The #2733 first-user pin and the
+    // #498 pair-safety above are structurally satisfied at the tail (after
+    // every message), so both are intentionally bypassed here. Handoff views
+    // (headAnchors) have no ledger and keep chronological head placement for
+    // summaries of older, absent material.
     .map((anchor) => ({
       ...anchor,
-      // #2733/#3642: a summary may NEVER precede the pinned opening wire
-      // message — now measured to the END of the opening core run
-      // (firstUserPinEnd), so an anchor can never land between the opening
-      // message's split parts either.
-      insertAt: headAnchors
-        ? anchor.insertAt
-        : Math.max(
-            anchor.insertAt,
-            anchor.unresolved === true ? firstUserIndex : firstUserPinEnd,
-          ),
+      insertAt: headAnchors ? anchor.insertAt : messages.length,
     }))
     .sort((left, right) => left.insertAt - right.insertAt);
   const result: CoreMessage[] = [];
