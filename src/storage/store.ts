@@ -1755,11 +1755,14 @@ export class UnifiedStore {
                 const resolve = this.db.prepare(
                     "SELECT seq, content_hash, retired_at, ref FROM messages WHERE session_id = ? AND msg_id = ? AND identity = ?",
                 );
+                const newIdentities = new Set<string>();
+                const refBackfills: { seq: number; ref: string; refNum: number }[] = [];
                 const mapped: { m: MessageRow; abs: number }[] = [];
                 let anchored = 0;
                 for (const m of input.messages) {
                     if (!m.contentHash) return false;
-                    const row = resolve.get(s.sessionId, m.msgId, m.identity ?? identityOfStoredContent(m.content)) as
+                    const identity = m.identity ?? identityOfStoredContent(m.content);
+                    const row = resolve.get(s.sessionId, m.msgId, identity) as
                         | { seq: number; content_hash: string; retired_at: number | null; ref: string | null }
                         | undefined;
                     if (row) {
@@ -1772,22 +1775,30 @@ export class UnifiedStore {
                         // bytes at the same seq. Never keep the stale
                         // generation silently.
                         if (row.content_hash !== m.contentHash) return false;
-                        // #6947: minted-ref backfill at first join (the
-                        // IS NULL re-check keeps it idempotent).
                         if (m.ref !== null && m.ref !== "BLOCKED" && m.refNum !== null && row.ref === null) {
-                            this.db
-                                .prepare("UPDATE messages SET ref = ?, ref_num = ? WHERE session_id = ? AND seq = ? AND ref IS NULL")
-                                .run(m.ref, m.refNum, s.sessionId, row.seq);
+                            refBackfills.push({ seq: row.seq, ref: m.ref, refNum: m.refNum });
                         }
                         mapped.push({ m, abs: row.seq });
                         anchored++;
                     } else {
+                        // Let the full planner intern repeated new identities.
+                        // A second new seq for the same key can be ignored by
+                        // SQLite while the corresponding tail slot survives.
+                        const identityKey = `${m.msgId}\u0000${identity}`;
+                        if (newIdentities.has(identityKey)) return false;
+                        newIdentities.add(identityKey);
                         mapped.push({ m, abs: ++nextSeq });
                     }
                 }
                 // Nothing anchored (first save / unknown session) — the full
                 // path establishes the rows.
                 if (anchored === 0) return false;
+                // Returning false commits the transaction. Defer ref backfills until the whole window passes.
+                for (const b of refBackfills) {
+                    this.db
+                        .prepare("UPDATE messages SET ref = ?, ref_num = ? WHERE session_id = ? AND seq = ? AND ref IS NULL")
+                        .run(b.ref, b.refNum, s.sessionId, b.seq);
+                }
                 messages = mapped.map((x) => ({ ...x.m, seq: x.abs }));
                 // tailSeqs = the window's absolute seqs in ENVELOPE order —
                 // exactly the shape the full path writes for a window plan;

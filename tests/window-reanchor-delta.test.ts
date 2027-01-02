@@ -25,12 +25,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { UnifiedStore } from "../src/storage/store.ts";
-import { planIngest, planIngestDelta, planIngestReanchor, type LegacySessionLike } from "../src/storage/ingest.ts";
+import type { SqliteDatabase } from "../src/storage/driver.ts";
+import { loadLegacyView, planIngest, planIngestDelta, planIngestReanchor, type LegacySessionLike } from "../src/storage/ingest.ts";
 import type { CoreMessage } from "../kernel/src/types.js";
 
 const hermetic = fs.mkdtempSync(path.join(os.tmpdir(), "bili-reanchor-hermetic-"));
 process.env.BILI_CONFIG_FILE = path.join(hermetic, "no-config.json");
 process.env.BILI_STORAGE_UNIFIED = "full";
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 function tmpdir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -216,5 +218,61 @@ test("#7474: re-anchor refuses with nothing to anchor and with tombstoned window
     } finally {
         store.close();
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* win */ }
+    }
+});
+
+function assertRefusedWithoutWrites(store: UnifiedStore, window: LegacySessionLike): void {
+    const plan = planIngestReanchor(window)!;
+    const tailJson = plan.session.tailJson;
+    const mark = store.ingestWatermark(window.id)!;
+    const { db } = store as unknown as { db: SqliteDatabase };
+    const changes = db.prepare("SELECT total_changes() AS n");
+    const before = changes.get();
+    assert.equal(store.ingestSession(plan, undefined, undefined, { trustedTailSeqs: mark.tailSeqs }), false);
+    assert.deepEqual(changes.get(), before, "even an earlier anchor's ref backfill must wait");
+    assert.equal(plan.session.tailJson, tailJson);
+    assert.deepEqual(store.ingestWatermark(window.id), mark);
+}
+
+test("folded re-anchor refuses repeated new identities before backfill and full ingest replays both image slots", () => {
+    const dir = tmpdir("bili-reanchor-repeat-");
+    const store = UnifiedStore.open(path.join(dir, "index.db"));
+    try {
+        const sid = "sess-repeat";
+        const seed = mkRaw(sid, 4);
+        seed.state.messageRefs = { byRaw: {}, byRef: {} };
+        assert.ok(store.ingestSession(planIngest(seed)));
+        assert.equal(store.getMessages(sid)[3].ref, null);
+
+        const window = mkWindow(sid, 3, 5, true);
+        const image = { ...msg(4), imageBase64: "YWJj" };
+        window.lastMessages = [msg(3), image, msg(5), { ...image }];
+        assertRefusedWithoutWrites(store, window);
+        // Position changes the stored bytes but leaves the logical identity intact.
+        const shifted = { ...image, wireIndex: 9 };
+        assertRefusedWithoutWrites(store, { ...window, lastMessages: [msg(3), image, shifted] });
+
+        assert.ok(store.ingestSession(planIngest(window), undefined, { completeLog: false }));
+        assert.deepEqual(store.ingestWatermark(sid), { seq: 4, tailSeqs: [3, 4, 5, 4] });
+        const messages = store.getMessages(sid);
+        assert.equal(messages.length, 6);
+        assert.equal(messages[3].ref, refToken(3));
+        const view = loadLegacyView({
+            session: store.getSessionRow(sid)!,
+            messages,
+            blocks: store.getBlocks(sid),
+            refs: store.getRefs(sid),
+            deadRefs: store.getDeadRefs(sid),
+        });
+        assert.equal(view.tailGaps, 0);
+        assert.deepEqual(view.lastMessages, window.lastMessages);
+        const { db } = store as unknown as { db: SqliteDatabase };
+        const media = db.prepare("SELECT seq, refcount FROM message_media JOIN content ON hash = media_hash WHERE session_id = ?")
+            .all(sid) as { seq: number; refcount: number }[];
+        assert.equal(media.length, 1);
+        assert.deepEqual({ ...media[0] }, { seq: 4, refcount: 1 });
+    } finally {
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
