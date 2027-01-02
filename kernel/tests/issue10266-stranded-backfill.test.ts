@@ -43,8 +43,9 @@ function msg(id: string, role: CoreMessage["role"], chars: number): CoreMessage 
   return { id, role, contentType: "text", text: "x".repeat(chars) };
 }
 
-// 14 old messages (~5950 tok total: >= minCompressRange 5000, < floor 10000)
-// + 6 newest messages covered by the latest fold.
+// 14 old messages (1700 chars each = 23800 chars ≈ 5950 tok; minCompressRange
+// is a CHAR threshold so 23800 chars >= 5000, while total pending ~5950 tok <
+// floor 10000) + 6 newest messages covered by the latest fold.
 function makeMessages(): CoreMessage[] {
   const out: CoreMessage[] = [];
   for (let i = 1; i <= 20; i++) {
@@ -89,7 +90,7 @@ test("#10266 P4: stranded old gaps below the benefit floor still fire a T1 backf
   assert.equal(
     turn.nudge.shouldInject,
     true,
-    "stranded old gaps (~5950 tok >= minCompressRange 5000) must backfill even below the 10000 floor",
+    "stranded old gaps (23800 chars >= minCompressRange 5000 chars) must backfill even below the 10000-tok floor",
   );
   assert.equal(turn.nudge.tier, 1, "backfill targets T1 (raw gaps)");
   assert.match(turn.nudge.reason, /backfill/i);
@@ -128,4 +129,66 @@ test("#10266 P4: below minContextLimitPct the backfill does not fire (no low-usa
   // usage 40% < minContextLimitPct 45% and below pressure band → no backfill.
   const turn = core.processTurn({ messages, state, config, tokenCount: 400000 });
   assert.equal(turn.nudge.shouldInject, false, "below pressure + below minContextLimitPct → quiet");
+});
+
+test("#10266 P4 (review A3): stranded mass BELOW minCompressRange under pressure → no backfill (apply side would refuse it)", () => {
+  const core = createCore();
+  const config = buildConfig();
+  // 14 old messages × 300 chars = 4200 chars < minCompressRange 5000 → the
+  // apply gate would refuse this island, so the backfill must not offer it.
+  const messages: CoreMessage[] = [];
+  for (let i = 1; i <= 20; i++) {
+    const id = `m${String(i).padStart(5, "0")}`;
+    messages.push(msg(id, i % 2 === 1 ? "user" : "assistant", i <= 14 ? 300 : 1700));
+  }
+  let state = createInitialState();
+  state = core.processTurn({ messages, state, config, tokenCount: 10000 }).state;
+  state = { ...state, blocks: [newestBlock(messages)] };
+  const turn = core.processTurn({ messages, state, config, tokenCount: 950000 });
+  assert.equal(turn.nudge.breakdown.overLimit, 1, "still in the pressure band");
+  assert.equal(turn.nudge.shouldInject, false, "4200 chars < minCompressRange 5000 → no sub-threshold backfill");
+});
+
+test("#10266 P4 (review A2/A3): minCompressRange=0 guard disables backfill (no #198 zero-yield sub-floor spam)", () => {
+  const core = createCore();
+  const config = buildConfig({ compress: { minCompressRange: 0, maxSummaryLength: 0, minSummaryLength: 0 } });
+  const messages = makeMessages();
+  let state = createInitialState();
+  state = core.processTurn({ messages, state, config, tokenCount: 10000 }).state;
+  state = { ...state, blocks: [newestBlock(messages)] };
+  // With minCompressRange=0 the recommend funnel emits arbitrarily small
+  // islands; without the >0 guard any stranded crumb would fire a sub-floor
+  // pressure nudge (the #198 zero-yield loop). The guard keeps it quiet.
+  const turn = core.processTurn({ messages, state, config, tokenCount: 950000 });
+  assert.equal(turn.nudge.shouldInject, false, "minCompressRange=0 → backfill guard off, sub-floor pending stays suppressed");
+});
+
+test("#10266 P4 (review B1): a pure b-ref distillation block still resolves its m-span — stranded gaps backfill", () => {
+  const core = createCore();
+  const config = buildConfig();
+  const messages = makeMessages();
+  let state = createInitialState();
+  state = core.processTurn({ messages, state, config, tokenCount: 10000 }).state;
+  // Tier-2 distillation block keeps a b-ref startRef ("b9"); its m-span must be
+  // derived from effectiveMessageIds (resolveBlockSpan), NOT refNumOf("b9")=9
+  // which would conflate block numbers with message numbers and hide the gap.
+  const ids = messages.slice(14).map((m) => m.id); // m00015..m00020
+  const bRefBlock: CompressionBlock = {
+    ...newestBlock(messages),
+    blockId: "b9",
+    tier: 2,
+    startRef: "b9",
+    endRef: "b9",
+    directMessageIds: ids,
+    effectiveMessageIds: ids,
+  };
+  state = { ...state, blocks: [bRefBlock] };
+  const turn = core.processTurn({ messages, state, config, tokenCount: 950000 });
+  assert.equal(
+    turn.nudge.shouldInject,
+    true,
+    "b-ref block resolves to m00015 start → old gaps (endRef m00014) are stranded → backfill fires",
+  );
+  assert.equal(turn.nudge.tier, 1);
+  assert.match(turn.nudge.reason, /backfill/i);
 });

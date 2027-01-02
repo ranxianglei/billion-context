@@ -3350,18 +3350,32 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
     const m = /(\d+)\s*$/.exec(ref ?? "");
     return m ? Number.parseInt(m[1]!, 10) : 0;
   };
-  const newestCoveredStart = activeBlocks(state)
-    .filter((b) => !b.retired)
-    .reduce((mx, b) => Math.max(mx, refNumOf(b.startRef)), 0);
-  const strandedT1Mass = (recommendation?.recommendedRanges ?? [])
-    .filter(
-      (r) => newestCoveredStart > 0 && refNumOf(r.endRef) < newestCoveredStart,
-    )
-    .reduce((s, r) => s + r.tokens, 0);
+  // #10266 review B1: use the RESOLVED m-ref span (activeBlockSpans →
+  // resolveBlockSpan), not the raw stored startRef. Pure bN..bM distillation
+  // blocks keep a b-ref startRef; refNumOf("b9")=9 would conflate block numbers
+  // with message numbers (false-stranded / missed-stranded). activeBlockSpans
+  // derives the m-span from effectiveMessageIds for those blocks.
+  const newestCoveredStart = activeBlockSpans(state).reduce(
+    (mx, s) => Math.max(mx, refNumOf(s.startRef)),
+    0,
+  );
+  const strandedRanges = (recommendation?.recommendedRanges ?? []).filter(
+    (r) => newestCoveredStart > 0 && refNumOf(r.endRef) < newestCoveredStart,
+  );
+  const strandedT1Mass = strandedRanges.reduce((s, r) => s + r.tokens, 0);
+  // #10266 review A1: minCompressRange is a CHAR threshold — the apply gate
+  // sums raw chars (evaluateCompressRangeGate totalRangeChars) and the T1
+  // effective filter uses (r.chars ?? r.tokens*4). Compare stranded mass in
+  // CHARS so the backfill offers exactly what the apply side would accept; a
+  // token comparison was ~4x too strict and left [5000 chars, 5000 tok) gaps
+  // stranded (the leak class only partially closed).
+  const strandedChars = strandedRanges.reduce(
+    (s, r) => s + (r.chars ?? r.tokens * 4),
+    0,
+  );
   const strandedBackfillReady =
     config.compress.minCompressRange > 0 &&
-    strandedT1Mass > 0 &&
-    strandedT1Mass >= config.compress.minCompressRange &&
+    strandedChars >= config.compress.minCompressRange &&
     usage >= config.nudge.minContextLimitPct;
   if (pressure) {
     // High pressure: pick the tier with the MAX pending so pressure can route
@@ -3423,7 +3437,7 @@ function decideNudge(input: NudgeInput): NudgeDecisionResult {
           ? "EMERGENCY"
           : "OVER-LIMIT";
       injectedReason = backfillOnly
-        ? `${label} T1 backfill: ${strandedT1Mass} tok of stranded old gaps left by earlier folds (below the ${minPressureBenefit} benefit floor), usage ${Math.round(usage * 100)}% — fold these oldest ranges so they do not leak`
+        ? `${label} T1 backfill: ${strandedT1Mass} tok of stranded old gaps left by earlier folds (below the ${minPressureBenefit} benefit floor), usage ${Math.round(usage * 100)}% — fold the listed ranges so the stranded old gaps do not leak`
         : best === 1
           ? `${label} T1: max effective pending ${bestPending}, usage ${Math.round(usage * 100)}%`
           : `${label} T${best} distill: max pending ${bestPending} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
