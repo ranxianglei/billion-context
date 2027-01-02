@@ -1,3 +1,10 @@
+// #9882 toolset-drift pin: the hosts skip local ACP tool registration when
+// the proxy advertises the compression channel (DEFAULT-ON since #9882), so
+// this harness — which pins fork adoption against the locally-registered
+// toolset manifest — keeps the legacy registration path via the documented
+// escape hatch. The server-served toolset default is pinned by
+// tests/plugin-compression-proxy-egress-arm.test.ts.
+process.env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";

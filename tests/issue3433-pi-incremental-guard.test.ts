@@ -1,3 +1,10 @@
+// #9882 toolset-drift pin: the hosts skip local ACP tool registration when
+// the proxy advertises the compression channel (DEFAULT-ON since #9882), so
+// this harness — which pins the pi conversion guard on the locally-registered
+// toolset — keeps the legacy registration path via the documented escape
+// hatch. The server-served toolset default is pinned by
+// tests/plugin-compression-proxy-egress-arm.test.ts.
+process.env.BILI_PLUGIN_COMPRESSION_PROXY = "0";
 // #3433: pi (and pi-native, which inherits this wiring by design) must apply
 // the same anthropic-wire guard as omp/opencode before converting an outgoing
 // payload onto the incremental lane — pi supports openai/responses/google
