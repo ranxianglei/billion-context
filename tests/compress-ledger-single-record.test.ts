@@ -5,8 +5,11 @@
 // ("重复压缩记录重复存储"), every served request paid the full summary a second
 // time, and the rows accumulated forever (covered ranges never retire them).
 // This test pins the ledger + wire shape: one fold = exactly one summary copy
-// (the acp_summary carrier), no compress tool-call/tool-result rows, the no-op
-// receipt booked once, and the wire never carries the summary twice.
+// (the acp_summary carrier), no compress tool-call/tool-result rows booked, the
+// no-op receipt booked once, and the wire never ACCUMULATES the summary — the
+// fold round's own re-request legitimately carries it twice (booked carrier +
+// the model's ephemeral compress tool-call arguments riding on top, #9882's
+// contract), every later served body carries it at most once.
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -143,12 +146,22 @@ test("one compress fold stores the summary exactly once (no tool-call frame rows
     const noopRows = view.filter((r) => r.bytes.includes("Compression no-op"));
     assert.equal(noopRows.length, 1, `no-op receipt must be stored once; found in rids: ${noopRows.map((r) => r.rid).join(", ")}`);
 
-    // --- Wire shape: no served request ever carries the summary twice. ---
-    const dupWire: string[] = [];
+    // --- Wire shape (#10297, frames ride ephemerally, never booked). ---
+    // The fold round's OWN re-request legitimately carries the summary twice: the
+    // booked carrier plus the model's compress tool-call arguments riding on top
+    // (#9882: "the re-request carries the executed compress tool_result"). Every
+    // OTHER served body must carry it at most once, and the LAST body must carry
+    // it at most once — that is the accumulation net: booking the frames (the
+    // #10210 shape this PR removes) would make every body from the fold onward
+    // carry the summary twice, forever.
+    const doubleWire: number[] = [];
     for (let i = 0; i < captured.length; i++) {
         const ms = (JSON.parse(captured[i]!) as { messages: unknown[] }).messages;
         const hits = ms.filter((m) => JSON.stringify(m).includes(SUMMARY_TEXT)).length;
-        if (hits > 1) dupWire.push(`body[${i}] carries the fold summary ${hits}× (n=${ms.length})`);
+        if (hits > 1) doubleWire.push(i);
     }
-    assert.equal(dupWire.length, 0, `wire carried the summary more than once:\n${dupWire.join("\n")}`);
+    assert.ok(doubleWire.length <= 1, `more than one served body carried the summary twice (frames leaking into the steady view?): bodies ${doubleWire.join(", ")}`);
+    const lastMs = (JSON.parse(captured[captured.length - 1]!) as { messages: unknown[] }).messages;
+    const lastHits = lastMs.filter((m) => JSON.stringify(m).includes(SUMMARY_TEXT)).length;
+    assert.ok(lastHits <= 1, `the last served body still carries the summary ${lastHits}× — frames are accumulating across turns (booked again?)`);
 });
