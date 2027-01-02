@@ -2318,19 +2318,89 @@ const mergeBranch = (
       // property access — TS puts questionDotToken on the member chain node):
       // absent receiver/method reads as undefined (no throw)
       const optChain = call.questionDotToken !== undefined || (calleeExpr as unknown as { questionDotToken?: unknown }).questionDotToken !== undefined;
-      if (optChain && !(input.options?.portImpls && ("__method_" + calleeExpr.name.text) in input.options.portImpls)) {
-        const r0 = evalExpr(calleeExpr.expression, frame, st, depth);
+      const m = calleeExpr.name.text;
+      const portMethod = !!input.options?.portImpls && ("__method_" + m) in input.options.portImpls;
+      const recv0 = evalExpr(calleeExpr.expression, frame, st, depth);
+      const mapSetRecv = isObj(recv0) && (recv0.fields.has("__map_entries") || recv0.fields.has("__set_values"));
+      let recv = recv0;
+      if (!mapSetRecv) {
+        // #10254 — method calls must respect the receiver's absence tags:
+        // optional calls guard the call result with undefined on the absent
+        // arm; plain calls on a possibly-nullish receiver degrade loudly.
+        const tags = recv0 as { nullUnder?: Bool<"main">; undefUnder?: Bool<"main"> };
+        for (const raw of [tags.nullUnder, tags.undefUnder] as unknown[]) {
+          if (raw === undefined) continue;
+          if (typeof raw !== "object" || raw === null || typeof (raw as { not?: unknown }).not !== "function") {
+            degrade(st, call, "method call unreadable absence tag");
+            return { kind: "any" };
+          }
+        }
+        if (recv0.kind === "null" || recv0.kind === "undef") {
+          if (optChain) return { kind: "undef" };
+          degrade(st, call, "method call on possibly nullish receiver");
+          return { kind: "any" };
+        }
+        const nn = tags.nullUnder;
+        const uu = tags.undefUnder;
+        let absent: Bool<"main"> | undefined;
+        if (!nn) absent = uu;
+        else if (!uu) absent = nn;
+        else {
+          const nc = constBool(nn);
+          const uc = constBool(uu);
+          if (nc === false) absent = uu;
+          else if (uc === false) absent = nn;
+          else if (nc === true || uc === true) absent = bool(ctx, true);
+          else absent = nn.or(uu);
+        }
+        if (absent) {
+          const ac = constBool(absent);
+          if (ac !== false) {
+            if (!optChain) {
+              degrade(st, call, "method call on possibly nullish receiver");
+              return { kind: "any" };
+            }
+            if (ac === true) return { kind: "undef" };
+            const present: SymVal = (() => {
+              switch (recv0.kind) {
+                case "num": return { kind: "num", t: recv0.t };
+                case "bool": return { kind: "bool", t: recv0.t };
+                case "str": return { kind: "str", t: recv0.t };
+                case "obj": return { kind: "obj", fields: recv0.fields, ...(recv0.symFields ? { symFields: recv0.symFields } : {}), ...(recv0.presence ? { presence: recv0.presence } : {}) };
+                case "arr": return { kind: "arr", elems: recv0.elems, len: recv0.len, ...(recv0.aliasEntries ? { aliasEntries: recv0.aliasEntries } : {}) };
+                default: return recv0;
+              }
+            })();
+            if (isObj(present)) {
+              const mv = present.fields.get(m);
+              if (mv === undefined || mv.kind === "undef" || mv.kind === "null") return { kind: "undef" };
+            }
+            const rawRes = callMethod(present, m, argVals, call, st, frame, depth);
+            if (rawRes.kind === "any") return rawRes;
+            return iteStrict(absent, { kind: "undef" }, rawRes);
+          }
+          recv = (() => {
+            switch (recv0.kind) {
+              case "num": return { kind: "num", t: recv0.t };
+              case "bool": return { kind: "bool", t: recv0.t };
+              case "str": return { kind: "str", t: recv0.t };
+              case "obj": return { kind: "obj", fields: recv0.fields, ...(recv0.symFields ? { symFields: recv0.symFields } : {}), ...(recv0.presence ? { presence: recv0.presence } : {}) };
+              case "arr": return { kind: "arr", elems: recv0.elems, len: recv0.len, ...(recv0.aliasEntries ? { aliasEntries: recv0.aliasEntries } : {}) };
+              default: return recv0;
+            }
+          })();
+        }
+      }
+      if (optChain && !portMethod) {
         // the receiver itself absent (undef/null) or merged-away (nullUnder):
         // the whole optional chain short-circuits to undefined
-        if (r0.kind === "undef" || r0.kind === "null") return { kind: "undef" };
-        if (isObj(r0)) {
-          if ((r0 as { nullUnder?: unknown }).nullUnder) return { kind: "undef" };
-          const mv = r0.fields.get(calleeExpr.name.text);
+        if (recv.kind === "undef" || recv.kind === "null") return { kind: "undef" };
+        if (isObj(recv)) {
+          if ((recv as { nullUnder?: unknown }).nullUnder) return { kind: "undef" };
+          const mv = recv.fields.get(m);
           if (mv === undefined || mv.kind === "undef" || mv.kind === "null") return { kind: "undef" };
         }
       }
-      const recv = evalExpr(calleeExpr.expression, frame, st, depth);
-      const m = calleeExpr.name.text;
       return callMethod(recv, m, argVals, call, st, frame, depth);
     }
 
