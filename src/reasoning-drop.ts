@@ -1,4 +1,4 @@
-import type { BiliMessage } from "acp-kernel/wire";
+import type { BiliMessage, ResponseInputItem } from "acp-kernel/wire";
 import { isMcpBiliCompress } from "./config.js";
 
 /** [#651] Drop oversized reasoning (thinking) from closed-round `compress`
@@ -104,6 +104,16 @@ export function dropCompressReasoningIds(messages: BiliMessage[], cfg?: Compress
         const harvest = (i: number): void => {
             const idx = runBefore(i);
             if (idx === null) return;
+            // The default compress-only policy cannot discard the original
+            // reasoning shared by a parallel public Responses tool.
+            const raw = messages[i]!.rawResponsesItem as ResponseInputItem | undefined;
+            if (!tail && raw?.type === "function_call") {
+                for (let p = i + 1; p <= last; p++) {
+                    const next = messages[p]!;
+                    if (next.role !== "assistant" || next.contentType === "reasoning") break;
+                    if (next.contentType === "tool-call" && !isMcpBiliCompress(next.toolName ?? "")) return;
+                }
+            }
             let total = 0;
             for (const k of idx) total += (messages[k]!.text ?? "").length;
             if (total > threshold) for (const k of idx) ids.add(messages[k]!.id);

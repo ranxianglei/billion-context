@@ -32,7 +32,6 @@ import {
     coreToAnthropic,
     coreToGoogle,
     coreToOpenai,
-    coreToResponses,
     extractSystem,
     googleToCore,
     healAnthropicSystemPositions,
@@ -66,11 +65,13 @@ import { anthropicToolsCarryCacheControl, clientCacheControlsFromSidecars, compu
 import type { WireProtocol } from "../util.js";
 import { FORCE_TEXT_PROTOCOL, injectGoogleTool, injectOpenaiTool, injectResponsesTool, injectTool } from "./inject.js";
 import {
+    coreToResponsesWithToolImages as coreToResponses,
+    isVisibleResponsesMessage,
     mergeAdjacentConfigurationUpdates,
     patchResponsesInputWithToolImages as patchResponsesInput,
     responsesToCoreWithToolImages as responsesToCore,
 } from "../responses-tool-output.js";
-import { repairResponsesAssistantOrdering } from "./responses-ordering.js";
+import { bindResponsesWireItems, repairResponsesAssistantOrdering } from "./responses-ordering.js";
 import { hoistTrappedToolItems } from "../tool-pair-order.js";
 import { rebuildCoreFromLog } from "../storage/egress-serve.js";
 import { getStore } from "../persist.js";
@@ -555,6 +556,15 @@ interface ResponsesLaneState {
     originalMessages: BiliMessage[];
 }
 
+function responsesWireView(a: ToWireArgs | DecideSideBodyArgs, tailFrom?: number) {
+    const lane = a.laneState as ResponsesLaneState | undefined;
+    // The incremental lane supplies its raw tail on the baseline itself.
+    // A direct CONTINUE conversion may instead supply just the parsed input.
+    const wire = !lane && !a.wireBaseline && tailFrom !== undefined && Array.isArray(a.parsed.input)
+        ? responsesToCore(a.parsed as ResponsesRequestBody, { egressPlaneOn: true }).msgs : lane?.originalMessages;
+    return bindResponsesWireItems(a.core, a.wireBaseline, wire, tailFrom);
+}
+
 const responsesAdapter: WireLaneAdapter = {
     protocol: "responses",
     dialect: "function",
@@ -637,38 +647,19 @@ const responsesAdapter: WireLaneAdapter = {
         // #9121 ordering repair: re-mint the OUTBOUND-ONLY turn separators
         // against the original wire core (the record leg booked the pre-repair
         // core, so the separators live only on the wire view).
-        let core = a.core;
+        const view = responsesWireView(a, isContinue ? delta.tailFrom : undefined);
+        let core = view.core;
         if (isContinue) {
-            core = (a.core as BiliMessage[]).slice(delta!.tailFrom);
-        } else if (laneState?.originalMessages) {
-            core = repairResponsesAssistantOrdering(a.core, laneState.originalMessages).messages;
+            // The ledger cut counts hidden receipt slots too.
+            core = core.slice(delta!.tailFrom).filter(isVisibleResponsesMessage);
+        } else if (view.original) {
+            core = repairResponsesAssistantOrdering(core, view.original, a.session.state).messages;
         }
-        // core -> responses wire input (projection rebuild, or the bare form).
-        // #9438: when the egress plane is on, responsesToCore was built with
-        // egressPlaneOn=true, so deriveCanonicalMessageId returned "" for every
-        // projection message (the flow owns the ids, not the client body).
-        // patchResponsesInput then cannot match the egress-stamped core
-        // (r<rid>) against the idless projection and emits the conversation
-        // TWICE — the inserted core plus the layout slots. The doubled body
-        // scrambles the ref order the client reads back and breaks fold. Detect
-        // the idless projection and render straight from core (the flow
-        // authority) instead of patching a projection that cannot align.
-        const idlessProjection = projection != null
-            && projection.msgs.length > 0
-            && projection.msgs.every((m) => !m.id);
-        // #9556: the egress-plane path renders straight from core (no
-        // projection), and a summary carrier/anchor is a role:"system" core
-        // message. coreToResponses would render a mid-history system message as
-        // a mid-history developer item, which a strict upstream rejects (system/
-        // developer must lead). Re-voice the rendered summary carrier to user
-        // first — the same policy the chat wire applies via systemToUser after
-        // coreToOpenai, and the gate-OFF path applies inside
-        // patchResponsesInputWithToolImages — so the carrier rides legally.
-        // isRenderedSummaryMessage matches ONLY our own acp_summary carriers,
-        // never a client's own system/developer message.
-        let rebuiltInput: string | ResponseInputItem[] = projection && !idlessProjection
+        // The shared renderers handle idless slots (#9438) and re-voice
+        // summary carriers (#9556) identically here and on the fold loop.
+        let rebuiltInput: string | ResponseInputItem[] = projection
             ? patchResponsesInput(projection, core)
-            : coreToResponses(systemToUser(core, (m) => isRenderedSummaryMessage(m)), new Set<string>());
+            : coreToResponses(core);
         if (typeof rebuiltInput === "string") {
             rebuiltInput = [{ type: "message", role: "user", content: rebuiltInput }];
         }
@@ -807,7 +798,7 @@ const responsesAdapter: WireLaneAdapter = {
 
     buildDecideSideBody(a: DecideSideBodyArgs): Record<string, unknown> {
         const src = a.parsed as Record<string, unknown>;
-        const base = coreToResponses(a.core, new Set<string>());
+        const base = coreToResponses(responsesWireView(a).core);
         const promptItem = { type: "message", role: "user", content: a.promptText } as ResponseInputItem;
         const input = typeof base === "string" ? [promptItem] : [...base, promptItem];
         const sideBody: Record<string, unknown> = { ...src, input, tools: a.tools, stream: false, max_output_tokens: a.maxTokens };
@@ -939,7 +930,7 @@ export function prepareResponsesCompact(
             return base;
         }
         const viewed = applyAbsorbView(turn.messages, turn.state, compactConfig, usageGradeInputBaseline(session));
-        const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs).messages;
+        const processed = repairResponsesAssistantOrdering(viewed, stampedMsgs, turn.state).messages;
         let output = patchResponsesInput(projection, processed);
         if (typeof output === "string") {
             session.state = prevState;

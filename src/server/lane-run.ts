@@ -534,7 +534,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                 // #9436: strictEchoArmed/log/sessionId ride along so the
                 // openai/responses adapters can apply the side-call mirror repair
                 // — the protocol detail stays in the adapters, not in this spine.
-                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model, strictEchoArmed, log, sessionId });
+                const sideBody = outA.buildDecideSideBody?.({ parsed, core: serveCore, laneState, wireBaseline: originalMessages, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText: buildDecisionPrompt(ranges), maxTokens: decide!.maxTokens, model, strictEchoArmed, log, sessionId });
                 const outcome = sideBody !== undefined ? await runNudgeDecision({ req, opts, protocol: outbound, sideBody, session, log }) : { kind: "failed" as const, detail: "no decide side-body" };
                 if (outcome.kind === "yes") {
                     const span = resolveDecisionRange(outcome, ranges);
@@ -563,7 +563,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
                                 // BEFORE the foldSrc capture inside, so the fold's
                                 // input view carries the turn's stamped rows.
                                 egressPendingHandle: preparedEgressHandle,
-                                buildSideBody: (promptText, maxTokens) => outA.buildDecideSideBody?.({ parsed, core: serveCore, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText, maxTokens, model, strictEchoArmed, log, sessionId }),
+                                buildSideBody: (promptText, maxTokens) => outA.buildDecideSideBody?.({ parsed, core: serveCore, laneState, wireBaseline: originalMessages, tools: toolsOut, systemText: outboundSystem ?? clientSystem, promptText, maxTokens, model, strictEchoArmed, log, sessionId }),
                             });
                             nudgeOutcome = pc.ok ? "injected" : "skipped";
                             if (!pc.ok) log("info", "[" + sessionId + "] [acp-passive] passive compress skipped: " + (pc.detail ?? "?"));
@@ -654,7 +654,7 @@ export async function runLane(inbound: WireProtocol, outbound: WireProtocol, a: 
     }
 
     // —— OUTPUT CONVERSION: core (+ system/tools/nudge) -> complete wire body (outbound adapter) ——
-    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], flowSystem, storedToolsInput: recorded !== null ? (readFlowTools(recorded) ?? establishedToolsFor(sessionId)) : establishedToolsFor(sessionId), cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
+    const rebuilt = outA.toWire({ core: (processedMessages.length > 0 ? processedMessages : originalMessages) as BiliMessage[], wireBaseline: originalMessages, flowSystem, storedToolsInput: recorded !== null ? (readFlowTools(recorded) ?? establishedToolsFor(sessionId)) : establishedToolsFor(sessionId), cacheMarks, nudgeText, model, tools: toolsOut as unknown[] | undefined, parsed, session, stream, opts, config, upstreamOrigin, strictEchoArmed, log, laneState, relay: relayDecision, headers: req.headers, billingUpstream: a.billingUpstream, identity: a.identity });
     if (outA.clampPath) {
         const path = outA.clampPath(parsed);
         if (path !== undefined) {

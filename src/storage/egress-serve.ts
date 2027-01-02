@@ -30,6 +30,15 @@ import { EGRESS_TOOLS_MSGID, type EgressViewRow } from "./egress-state.js";
 
 const CORE_ROLES = ["system", "developer", "user", "assistant", "tool"] as const;
 
+// A legacy bytes.id can be empty or a content hash. The ingress stamp may
+// replace it in place while the next ledger read still yields the old id.
+// Keep the source row number out of message bytes and kernel ledgerSeq.
+const rebuiltRids = new WeakMap<BiliMessage, number>();
+
+export function rebuiltRowRid(message: BiliMessage): number | undefined {
+    return rebuiltRids.get(message);
+}
+
 /** Lane-neutral core rebuild: replayed view rows → core BiliMessage[]
  * (system rows excluded — the system block is built live by every lane,
  * never stored in the log). Returns null when ANY row cannot be rebuilt
@@ -52,7 +61,9 @@ export function rebuildCoreFromLog(view: readonly EgressViewRow[]): BiliMessage[
         if (typeof m !== "object" || m === null) return null;
         const c = m as { id?: unknown; role?: unknown; [k: string]: unknown };
         if (typeof c.id !== "string" || typeof c.role !== "string" || !(CORE_ROLES as readonly string[]).includes(c.role)) return null;
-        msgs.push(m as BiliMessage);
+        const message = m as BiliMessage;
+        if (typeof r.rid === "number" && r.rid > 0) rebuiltRids.set(message, r.rid);
+        msgs.push(message);
     }
     return msgs;
 }
