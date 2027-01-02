@@ -1628,7 +1628,36 @@ const mergeBranch = (
         const v = evalExpr(expr.operand, frame, st, depth);
         return isNum(v) ? { kind: "num", t: v.t.neg() } : { kind: "any" };
       }
-      if (expr.operator === ts.SyntaxKind.PlusToken) return evalExpr(expr.operand, frame, st, depth);
+      if (expr.operator === ts.SyntaxKind.PlusToken) {
+        const v = evalExpr(expr.operand, frame, st, depth);
+        const unknownNum = (why: string): SymVal => {
+          degrade(st, expr, why);
+          return { kind: "num", t: ctx.Real.const(ctx.fresh("tonum")) };
+        };
+        const vv = v as { undefUnder?: Bool<"main"> };
+        if (v.kind === "num") {
+          if (vv.undefUnder) return unknownNum("unary + on conditionally undefined number");
+          return v;
+        }
+        if (v.kind === "str") {
+          if (vv.undefUnder) return unknownNum("unary + on conditionally undefined string");
+          const s = strConst.get(v.t);
+          if (s === undefined) return unknownNum("unary + on symbolic string");
+          const n = Number(s);
+          if (!Number.isFinite(n)) return unknownNum(`unary + on non-numeric string ${JSON.stringify(s)}`);
+          return { kind: "num", t: num(ctx, n) };
+        }
+        if (v.kind === "bool") {
+          if (vv.undefUnder) return unknownNum("unary + on conditionally undefined boolean");
+          const b = boolConst.get(v.t);
+          if (b !== undefined) return { kind: "num", t: num(ctx, b ? 1 : 0) };
+          return { kind: "num", t: ctx.If(v.t, num(ctx, 1), num(ctx, 0)) };
+        }
+        if (v.kind === "null") return { kind: "num", t: num(ctx, 0) };
+        if (v.kind === "undef") return unknownNum("unary + on undefined (NaN)");
+        if (v.kind === "any") return unknownNum("unary + on degraded value");
+        return unknownNum(`unary + on ${v.kind} (ToPrimitive unrepresentable)`);
+      }
       bad(expr, `prefix ${ts.SyntaxKind[expr.operator]}`);
     }
     if (ts.isBinaryExpression(expr)) return evalBinary(expr, frame, st, depth);
