@@ -1,10 +1,13 @@
 /**
- * #10234 regression: bili mints the same compress receipt anchor twice on ONE
- * assistant element — the visible receipt marker content line AND the
- * reasoning channel copy (both contracts stay). The incremental probe must
- * treat repeated copies of one rid inside the SAME server-reply element as one
- * logical anchor, while every other duplicate/quoted/look-alike still rejects
- * loudly and signed reasoning bytes are never rewritten.
+ * #10234 / #10247 regression: bili mints the same compress receipt anchor
+ * twice on ONE assistant element — the visible receipt marker content line AND
+ * the reasoning channel copy (both contracts stay). The incremental probe must
+ * treat that REAL pair (exactly one content copy + exactly one reasoning copy
+ * on one server-reply element) as one logical anchor, while every other
+ * repeat/quoted/look-alike shape still rejects loudly (#10247 narrowing:
+ * same channel twice, >2 copies overall, copies split across elements, copies
+ * on an unattributable carrier field, copies on non-server-reply elements) and
+ * signed reasoning bytes are never rewritten.
  */
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.NODE_ENV = "test";
@@ -27,6 +30,9 @@ import { _resetSessionsForTest, peekSession } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { probeIncrResend, type IncrGate } from "../src/server/egress-incremental.ts";
 import { renderAnchorTag } from "../src/server/egress-anchor.ts";
+import { probeStreamedBody, scanStreamed, streamReadBody } from "../src/server/body-stream.ts";
+import type { IncomingMessage } from "node:http";
+import { Readable } from "node:stream";
 
 const MODEL = "claude-test";
 const CONV = "issue10234-conv";
@@ -283,7 +289,20 @@ function responsesBody(input: unknown[]): string {
     return JSON.stringify({ model: "test-model", input });
 }
 
-test("#10234 probe: same rid on both channels of one assistant element counts once across all four wires", () => {
+async function streamProbe(protocol: IncrGate["protocol"], body: string) {
+    const bytes = Buffer.from(body, "utf8");
+    const req = Readable.from([bytes.subarray(0, 7), bytes.subarray(7)]) as unknown as IncomingMessage;
+    req.headers = { "content-length": String(bytes.length) };
+    req.method = "POST";
+    req.url = protocol === "anthropic" ? "/v1/messages" : "/v1/chat/completions";
+    const streamed = await streamReadBody(protocol, req, {
+        decodingSignal: new AbortController().signal,
+        admission: { observe: () => undefined },
+    });
+    return probeStreamedBody(scanStreamed(streamed), streamed, protocol, gate(protocol));
+}
+
+test("#10247 probe: the REAL dual channel (one content + one reasoning copy) on one server-reply element arms", () => {
     const rid = 13;
     const anchor = renderAnchorTag(rid);
     const bodies: Array<{ protocol: IncrGate["protocol"]; body: string }> = [
@@ -292,7 +311,7 @@ test("#10234 probe: same rid on both channels of one assistant element counts on
             body: openaiBody([
                 { role: "user", content: "hello" },
                 // reasoning_content serialized BEFORE content puts the receipt copy
-                // last in scan order (#10234 case b) — still one assistant element.
+                // last in scan order — still one assistant element, two channels.
                 { role: "assistant", reasoning_content: anchor, content: resContent(rid, "visible") },
             ]),
         },
@@ -316,22 +335,138 @@ test("#10234 probe: same rid on both channels of one assistant element counts on
                 { role: "model", parts: [{ text: anchor, thought: true }, { text: resContent(rid, "visible") }] },
             ]),
         },
-        {
-            protocol: "responses",
-            body: responsesBody([
-                { role: "user", content: "hello" },
-                { type: "message", role: "assistant", content: [{ type: "output_text", text: resContent(rid, "visible") + "\n" + anchor }] },
-            ]),
-        },
+        // NOTE the responses wire renders the pair in TWO SEPARATE items (a
+        // `message` item + a `reasoning` item), so a dual-channel pair inside ONE
+        // responses item does not exist — that wire has no positive row (its
+        // repeats are asserted under the rejection table below).
     ];
     for (const { protocol, body } of bodies) {
         const before = body;
         const r = probeIncrResend({ gate: gate(protocol), bodyText: body, gateOn: true });
-        assert.ok(r !== null, `${protocol}: duplicate same-element anchor must arm`);
+        assert.ok(r !== null, `${protocol}: the real dual-channel pair must arm`);
         assert.equal(r.hit.anchorRid, rid, `${protocol}: forks at the receipt anchor rid`);
         assert.equal(r.hit.anchorIndex, 1, `${protocol}: forks on the assistant element`);
         assert.equal(body, before, `${protocol}: probe leaves request bytes untouched`);
     }
+});
+
+test("#10247 probe: a lone rendered copy still arms (the duplicate gate does not over-trigger)", () => {
+    const rid = 7;
+    const body = openaiBody([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: resContent(rid, "one visible copy") },
+    ]);
+    const r = probeIncrResend({ gate: gate("openai"), bodyText: body, gateOn: true });
+    assert.ok(r !== null, "a single content anchor arms");
+    assert.equal(r.hit.anchorRid, rid);
+    assert.equal(r.hit.anchorIndex, 1);
+});
+
+test("#10247 probe: every other repeat shape still hard-rejects (narrowed from #10234)", () => {
+    const rid = 13;
+    const anchor = renderAnchorTag(rid);
+    const rejects: Array<{ protocol: IncrGate["protocol"]; body: string; why: string }> = [
+        {
+            protocol: "openai",
+            why: "two copies inside the CONTENT channel",
+            body: openaiBody([
+                { role: "user", content: "hello" },
+                { role: "assistant", content: `${resContent(rid, "visible")}\n${anchor}` },
+            ]),
+        },
+        {
+            protocol: "anthropic",
+            why: "two copies inside the REASONING channel",
+            body: anthropicBody([
+                { role: "user", content: [{ type: "text", text: "hello" }] },
+                {
+                    role: "assistant",
+                    content: [
+                        { type: "text", text: resContent(rid, "visible") },
+                        { type: "thinking", thinking: `${anchor}\n${anchor}`, signature: "sig-abc" },
+                    ],
+                },
+            ]),
+        },
+        {
+            protocol: "google",
+            why: "two copies inside the REASONING channel",
+            body: googleBody([
+                { role: "user", parts: [{ text: "hello" }] },
+                {
+                    role: "model",
+                    parts: [
+                        { text: resContent(rid, "visible") },
+                        { text: anchor, thought: true },
+                        { text: anchor, thought: true },
+                    ],
+                },
+            ]),
+        },
+        {
+            protocol: "openai",
+            why: "three copies overall (dual channel + one extra content copy)",
+            body: openaiBody([
+                { role: "user", content: "hello" },
+                { role: "assistant", reasoning_content: anchor, content: `${resContent(rid, "visible")}\n${anchor}` },
+            ]),
+        },
+        {
+            protocol: "anthropic",
+            why: "the second copy rides a non-channel field (tool_use input)",
+            body: anthropicBody([
+                { role: "user", content: [{ type: "text", text: "hello" }] },
+                {
+                    role: "assistant",
+                    content: [
+                        { type: "text", text: resContent(rid, "visible") },
+                        { type: "tool_use", id: "toolu_1", name: "read_file", input: { path: anchor } },
+                    ],
+                },
+            ]),
+        },
+        {
+            protocol: "responses",
+            why: "two copies inside one output_text block (responses has no in-item dual channel)",
+            body: responsesBody([
+                { role: "user", content: "hello" },
+                { type: "message", role: "assistant", content: [{ type: "output_text", text: `${resContent(rid, "visible")}\n${anchor}` }] },
+            ]),
+        },
+    ];
+    for (const { protocol, body, why } of rejects) {
+        assert.throws(() => probeIncrResend({ gate: gate(protocol), bodyText: body, gateOn: true }),
+            /ambiguous cut point/,
+            `${protocol}: ${why} must hard-reject`);
+    }
+});
+
+test("#10247 streaming arm: the same narrowing holds where only the LAST anchor is resolved", async () => {
+    // body-stream.ts resolveLastAnchor hands the probe ONE anchor, so the
+    // anchor-set count alone cannot see a repeat — the element-local carrier
+    // scan must judge the pair identically on the streaming arm.
+    const rid = 13;
+    const anchor = renderAnchorTag(rid);
+    const dual = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        {
+            role: "assistant",
+            content: [
+                { type: "thinking", thinking: anchor, signature: "sig-abc" },
+                { type: "text", text: resContent(rid, "visible") },
+            ],
+        },
+    ]);
+    const sameChannel = anthropicBody([
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "assistant", content: [{ type: "text", text: `${resContent(rid, "visible")}\n${anchor}` }] },
+    ]);
+    const dualProbe = await streamProbe("anthropic", dual);
+    assert.ok(dualProbe !== null, "streaming arm: the real dual-channel pair arms");
+    assert.equal(dualProbe.hit.anchorRid, rid);
+    assert.equal(dualProbe.hit.anchorIndex, 1);
+    await assert.rejects(() => streamProbe("anthropic", sameChannel), /ambiguous cut point/,
+        "streaming arm: two content copies still hard-reject");
 });
 
 test("#10234 probe: same rid on two different assistant elements still hard-rejects", () => {
