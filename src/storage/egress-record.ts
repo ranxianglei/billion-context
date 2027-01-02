@@ -1299,18 +1299,27 @@ export function rebaseAppendEgressBatch(args: {
     ledger: EgressBlockLedgerInput | undefined;
     nudgeJson: string | undefined;
 }): EgressViewRow[] {
-    // Cursor first, view second (recordEgressTurn's contract): should the log
-    // move between the two reads, the append's CAS guard refuses rather than
-    // stacking on a moved log.
+    // Cursor first, view second (recordEgressTurn's contract). The store is
+    // synchronous, so nothing can move between these two reads — the append's
+    // CAS guard is a belt-and-braces tripwire here rather than a live mechanism:
+    // it would refuse rather than stack on a moved log should the store ever
+    // grow an await point between the two.
     const baseSeq = args.store.egressStateMaxSeq(args.sessionId);
     const live = args.store.egressStateView(args.sessionId);
     const projected = args.ops.length === 0 ? args.prev : egressReplay(args.prev, args.ops, args.sessionId);
     const rebased = upsertEgressRows(live, projected, args.store.egressStateMaxRid?.(args.sessionId) ?? 0);
-    // The armed U-gate on the re-planned ops — the same gate every record
-    // rides. truncatedRids/reasoningBlankRids are kernel declarations of the
-    // ORIGINAL turn and are not carried on the pending: a U on such a rid
-    // loses its exemption here and refuses the rebase — the conservative
-    // direction (the batch lands by the echo re-record instead).
+    // #7577 D3: an I row IS the message's birth. upsertEgressRows builds fresh
+    // InsertOps without a ts, so carry the batch's prepare-time clock onto them —
+    // a rebased row's birth then matches a normally-flushed row's (every other
+    // append path backfills op.ts the same way: recordEgressTurnCore, recordEgressFoldDelta).
+    for (const op of rebased) if (op.type === "I" && op.ts === undefined) op.ts = args.nowMs;
+    // The armed U-gate on the re-planned ops — the same gate every record rides.
+    // Two provenance facts are NOT carried on the pending, so a U leaning on them
+    // loses its exemption here and refuses the rebase — the conservative direction
+    // (the batch lands by the echo re-record instead): the kernel's
+    // truncatedRids/reasoningBlankRids declarations, and the batch's armed flag (an
+    // unarmed record-only lane may legitimately carry ordinary U; the rebase cannot
+    // tell, so it stays gated — it can only under-land, never over-land).
     assertEgressOpsInvariants(args.sessionId, live, projected, rebased, false, args.ledger, undefined, undefined);
     return appendEgressTurnBatch({
         store: args.store,

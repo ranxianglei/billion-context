@@ -267,6 +267,10 @@ test("#10280 unit: the CAS-refused pre-flush REBASES — the batch lands with it
     // The concurrent writer moves the seq (a DIFFERENT rid — no collision):
     // the pre-flush's original append CAS-refuses on the stale baseSeq.
     concurrentWriterMovesSeq(st, sid);
+    assert.ok(
+        pending.baseSeq! < st.egressStateMaxSeq(sid),
+        "the writer moved the seq past the batch's baseSeq — the pre-flush's original append CAS-refuses (the rebase premise)",
+    );
 
     // THE FIX: rebase instead of dropping.
     preFlushEgressPendingForFold({ sessionId: sid, handle: pending });
@@ -292,6 +296,14 @@ test("#10280 unit: the CAS-refused pre-flush REBASES — the batch lands with it
     for (const rid of [11, 12, 13, 14]) {
         const landed = rows.filter((r) => r.row_type === "I" && r.rid === rid);
         assert.equal(landed.length, 1, "rid " + rid + " booked exactly once (no double-land)");
+    }
+    // #7577 D3 pin: the rebased rows carry their birth clock — the rebase
+    // backfills op.ts onto freshly re-planned rows, so a rebased row's flow
+    // payload matches a normally-flushed row's (no silent ts-NULL asymmetry).
+    for (const rid of [11, 12, 13]) {
+        const row = rows.find((r) => r.row_type === "I" && r.rid === rid);
+        const payload = row?.payload ? JSON.parse(row.payload) : null;
+        assert.ok(payload && typeof payload.ts === "number", "rebased r" + rid + " carries a birth ts in its flow payload (#7577 D3)");
     }
 });
 

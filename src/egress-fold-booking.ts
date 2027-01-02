@@ -223,12 +223,14 @@ export function stampedIdsMissingFromFoldView(args: {
  *  view (rebaseAppendEgressBatch — a synchronous re-plan + append, direct
  *  support rather than a retry) so the stamped rows the wire already cites
  *  land BEFORE the fold reads its source (#10013 stays whole). A rebase that
- *  itself refuses — a true concurrent-turn collision: the same rid re-plans
- *  to a non-exempt U over a concurrently-landed row, the armed U-gate throws,
- *  nothing is written (#9756) — degrades to warn and continue, the batch
- *  self-heals via the echo re-record. Anything else (corrupt log, block-plane
- *  fault) rethrows: applyRanges marks it and surfaces a 500 (rule 0 — never
- *  swallowed).
+ *  itself refuses degrades to warn and continue when the refusal is a benign
+ *  self-healing signal — a CAS trip, a one-shot-rid guard (EgressStateCorruptError),
+ *  or the armed U-gate (EgressInvariantFaultError, e.g. a true concurrent-turn
+ *  collision re-planning a non-exempt U over a concurrently-landed row); the
+ *  batch stays registered and self-heals via the echo re-record, and nothing
+ *  corrupt is written (#9756). Anything else (a block-plane fault, an
+ *  unexpected internal error) rethrows: applyRanges marks it and surfaces a 500
+ *  (rule 0 — never swallowed).
  */
 export function preFlushEgressPendingForFold(args: {
     sessionId: string;
